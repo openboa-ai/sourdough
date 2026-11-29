@@ -9,6 +9,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from ..errors import DomainRefused
+
 TIER_AGENT_SANDBOX = "agent_sandbox"
 TIER_COMPANY_PAPER = "company_paper"
 TIER_COMPANY_LIVE = "company_live"
@@ -45,7 +47,7 @@ _CORE_DIGEST_FILES = (
 )
 
 
-class ExecutionTierRefused(Exception):
+class ExecutionTierRefused(DomainRefused):
     """A three-tier execution account, sandbox trade, or qualification call was refused."""
 
 

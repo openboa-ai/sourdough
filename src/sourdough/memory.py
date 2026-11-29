@@ -9,12 +9,13 @@ from dataclasses import dataclass
 from time import time_ns
 from typing import Any
 from uuid import uuid4
+from .errors import DomainRefused
 
 _OUTCOME_STATUSES = frozenset({"completed", "waiting", "blocked", "failed"})
 _MAX_SUMMARY_CHARS = 4000
 
 
-class MemoryRefused(Exception):
+class MemoryRefused(DomainRefused):
     """Episodic memory operation violated scoping, identity, or validation rules."""
 
 

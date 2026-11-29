@@ -7,6 +7,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from ...agent_runtime.protocol import ToolFlowClass, ToolSpec
+from ...learning.models import (
+    opaque_one_agent_delta_id,
+    opaque_one_agent_method_id,
+)
 
 _PRIVATE_DESK_READ_TOOLS = frozenset(
     {
@@ -242,11 +246,6 @@ def redact_causal_trace_for_audit(
     causal_trace: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Opaque-map one_agent method identifiers before persisting causal_method_trace audit events."""
-    from ...method_learning import (
-        opaque_one_agent_delta_id,
-        opaque_one_agent_method_id,
-    )
-
     one_agent_mids = {
         str(r[0])
         for r in db.execute(

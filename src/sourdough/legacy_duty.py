@@ -7,11 +7,21 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
-if TYPE_CHECKING:
-    from .duty_run import RunAuthority
+from .employment import (
+    STAFFING_REVIEW,
+    DutyRefused,
+    RunAuthority,
+    employment_cutoff,
+    has_active_work_run,
+    has_turn_capacity,
+)
+from .runtime.work_kernel import (
+    reconcile_legacy_fenced_runs,
+    sync_work_item,
+    sync_work_run,
+)
 
 
 @dataclass(frozen=True)
@@ -43,19 +53,6 @@ def start_run(
     purpose: str,
     grant_scope: str,
 ) -> DutyClaim:
-    from .duty_run import (
-        STAFFING_REVIEW,
-        DutyRefused,
-        employment_cutoff,
-        has_active_work_run,
-        has_turn_capacity,
-    )
-    from .runtime.work_kernel import (
-        reconcile_legacy_fenced_runs,
-        sync_work_item,
-        sync_work_run,
-    )
-
     reconcile_legacy_fenced_runs(connection, founder_id)
     active_kernel_run = (
         connection.execute(
@@ -116,8 +113,6 @@ def start_run(
 def resolve_legacy_duty_run(
     connection: sqlite3.Connection, claim: DutyClaim
 ) -> RunAuthority:
-    from .duty_run import DutyRefused, RunAuthority
-
     row = connection.execute(
         """SELECT r.purpose, r.grant_scope, g.scope, d.state, r.is_current
            FROM duty_run r

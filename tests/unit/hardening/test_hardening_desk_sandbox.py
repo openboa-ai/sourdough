@@ -451,7 +451,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
         import time
         from unittest import mock
 
-        from sourdough import harness as harness_mod
+        from sourdough import sandbox as sandbox_mod
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -483,7 +483,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
                 "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
             )
-            with mock.patch.object(harness_mod, "_SANDBOX_EXEC", standin):
+            with mock.patch.object(sandbox_mod, "_SANDBOX_EXEC", standin):
                 res = run_desk_command_sandboxed(
                     session,
                     [sys.executable, "-c", spawner],

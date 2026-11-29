@@ -13,13 +13,14 @@ from typing import Any
 
 from .memory import AgentEpisode
 from .storage.db import BUSY_TIMEOUT_MS, connect_sqlite, open_reader, read_tx
+from .errors import DomainRefused
 
 _SAFE_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
-class EpisodeIndexRefused(Exception):
+class EpisodeIndexRefused(DomainRefused):
     """Derived episode index operation failed path safety or validation."""
 
 

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from ..duty_run import has_turn_capacity
 from ..episode_index import upsert_episode_entry
+from ..errors import DomainRefused, FatalSystemError, TransientTransportError
 from ..memory import update_episode_outcome
 from ..storage.db import open_writer, wal_checkpoint, write_tx
 from ..writer_lease import WriterLease, hold_company_writer
@@ -90,46 +91,8 @@ class CompanyRuntime:
         self, error: Exception, item: WorkItem, fail_now: int
     ) -> tuple[bool, bool, int | None]:
         """Return (return_to_due, increment_attempt, next_retry_at_ns) for a failed run."""
-        from ..agent_runtime.protocol import (
-            AgentRuntimeRefused,
-            AgentTransportInterrupted,
-        )
-        from ..board_control import BoardControlRefused
-        from ..company import FoundingRefused
-        from ..duty_run import DutyRefused
-        from ..general_ledger import JournalRefused
-        from ..storage.checkpoint import CheckpointRefused
-        from ..storage.db import StorageRefused
-        from ..writer_lease import WriterRefused
-        from .domains import DomainActionRefused
-        from .work_kernel import WorkKernelRefused
-
-        if isinstance(error, RunFenced):
-            return False, True, None
-
-        if isinstance(
-            error,
-            (
-                AgentRuntimeRefused,
-                RuntimeRefused,
-                DutyRefused,
-                WorkKernelRefused,
-                JournalRefused,
-                StorageRefused,
-                FoundingRefused,
-                BoardControlRefused,
-                DomainActionRefused,
-                CheckpointRefused,
-                WriterRefused,
-            ),
-        ):
-            return False, True, None
-
-        if isinstance(error, (TypeError, ValueError)):
-            return False, True, None
-
-        next_attempts = item.attempt_count + 1
-        if isinstance(error, AgentTransportInterrupted):
+        if isinstance(error, TransientTransportError):
+            next_attempts = item.attempt_count + 1
             if next_attempts >= self._max_transient_attempts:
                 return False, True, None
             delay_ns = min(
@@ -138,6 +101,10 @@ class CompanyRuntime:
             )
             return True, True, fail_now + delay_ns
 
+        if isinstance(error, (FatalSystemError, DomainRefused, TypeError, ValueError)):
+            return False, True, None
+
+        next_attempts = item.attempt_count + 1
         return next_attempts < self._max_transient_attempts, True, None
 
     def step(

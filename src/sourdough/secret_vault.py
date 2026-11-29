@@ -16,6 +16,7 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
+from .errors import DomainRefused
 
 _SECRET_HANDLE_RE = re.compile(
     r"^(?P<scheme>keychain|envref):(?P<target>[A-Za-z0-9][A-Za-z0-9._:/-]{2,120})$"
@@ -24,7 +25,7 @@ _NON_LIVE_MARKERS = ("paper", "testnet", "sandbox", "mock", "demo")
 _SUPPORTED_ENVIRONMENTS = frozenset({"paper", "external_test", "live", "internal"})
 
 
-class CredentialRefused(Exception):
+class CredentialRefused(DomainRefused):
     """A credential handle was invalid, environment-mismatched, or unresolvable."""
 
 

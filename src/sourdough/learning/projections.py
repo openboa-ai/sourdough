@@ -10,16 +10,16 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from ..agent_desk import (
+from ..desk_layout import (
     desk_directory,
     desks_root,
     write_desk_harness_files,
 )
-from ..agent_runtime.protocol import (
+from ..desk_skills import (
     assign_skill_slugs as _assign_skill_slugs,
     skill_slug as _skill_slug,
 )
-from ..company import _identity
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_reader, read_tx
 from ..writer_lease import WriterLease
 from .lineage import (

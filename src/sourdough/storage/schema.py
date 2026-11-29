@@ -1,6 +1,9 @@
 """Canonical v1 SQLite schema packs, opt-in domain activation, and tamper detection."""
 
+import importlib
+import importlib.metadata
 import json
+import pkgutil
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -9,20 +12,91 @@ from hashlib import sha256
 from pathlib import Path
 from time import time_ns
 
-from .db import SCHEMA_VERSION, StorageRefused
+from ..contracts import SchemaPackDescriptor
+from .conn import SCHEMA_VERSION, StorageRefused
 from .kernel import append_audit_event
 
-VALID_DOMAINS: tuple[str, ...] = ("core", "trading")
 _SCHEMA_ROOT = Path(__file__).resolve().parent / "schema" / "v1"
 
 
+@lru_cache(maxsize=1)
+def _discover_schema_pack_descriptors() -> tuple[
+    dict[str, SchemaPackDescriptor], dict[str, str]
+]:
+    """Discover canonical v1 schema packs via L0 entry points without static workload imports."""
+    descriptors: dict[str, SchemaPackDescriptor] = {
+        "core": SchemaPackDescriptor(domain="core", schema_dir=_SCHEMA_ROOT / "core")
+    }
+    aliases: dict[str, str] = {"core": "core"}
+
+    def _register(desc: object) -> None:
+        if not isinstance(desc, SchemaPackDescriptor):
+            return
+        name = desc.domain.strip().lower()
+        if not name or name == "core" or name in descriptors:
+            return
+        descriptors[name] = desc
+        aliases[name] = name
+        for alias in desc.aliases:
+            norm = alias.strip().lower()
+            if norm and norm not in aliases:
+                aliases[norm] = name
+
+    for ep in importlib.metadata.entry_points(group="sourdough.schema_packs"):
+        obj = ep.load()
+        _register(obj() if callable(obj) else obj)
+
+    root_pkg = importlib.import_module("sourdough")
+    pkg_paths = getattr(root_pkg, "__path__", None)
+    if pkg_paths is not None:
+        for info in sorted(
+            pkgutil.iter_modules(pkg_paths, prefix="sourdough."),
+            key=lambda item: item.name,
+        ):
+            if not info.ispkg:
+                continue
+            sub_name = info.name.rsplit(".", 1)[-1]
+            if sub_name in descriptors or sub_name in (
+                "storage",
+                "runtime",
+                "ipc",
+                "agent_runtime",
+                "connectors",
+                "learning",
+                "trials",
+            ):
+                continue
+            schema_mod_name = f"{info.name}.schema"
+            try:
+                schema_mod = importlib.import_module(schema_mod_name)
+            except ModuleNotFoundError as exc:
+                if exc.name == schema_mod_name:
+                    continue
+                raise
+            loader = getattr(schema_mod, f"load_{sub_name}_v1_schema_pack", None)
+            if callable(loader):
+                _register(loader())
+
+    return descriptors, aliases
+
+
+def discovered_domains() -> tuple[str, ...]:
+    """Return canonical domain names in deterministic order ('core' first)."""
+    descriptors, _ = _discover_schema_pack_descriptors()
+    extras = sorted(d for d in descriptors if d != "core")
+    return ("core", *extras)
+
+
+VALID_DOMAINS: tuple[str, ...] = ("core", "trading")
+
+
 def canonical_domain_name(domain: str) -> str:
-    """Map legacy domain aliases to their canonical schema domain name."""
-    if domain == "core":
-        return "core"
-    if domain in ("trading", "paper"):
-        return "trading"
-    raise StorageRefused(f"Unsupported schema domain: {domain}")
+    """Map canonical domain names and registered aliases to their canonical schema domain."""
+    _, aliases = _discover_schema_pack_descriptors()
+    canonical = aliases.get(domain.strip().lower())
+    if canonical is None:
+        raise StorageRefused(f"Unsupported schema domain: {domain}")
+    return canonical
 
 
 @dataclass(frozen=True)
@@ -57,10 +131,12 @@ def _execute_sql_script_in_tx(connection: sqlite3.Connection, sql: str) -> None:
 
 @lru_cache(maxsize=8)
 def load_domain_pack(domain: str) -> SchemaPack:
-    """Load the bundled canonical v1 SQL files for a domain."""
-    if domain not in VALID_DOMAINS:
+    """Load the bundled canonical v1 SQL files for a discovered domain."""
+    descriptors, _ = _discover_schema_pack_descriptors()
+    descriptor = descriptors.get(domain)
+    if descriptor is None:
         raise StorageRefused(f"Unsupported schema domain: {domain}")
-    domain_dir = _SCHEMA_ROOT / domain
+    domain_dir = descriptor.schema_dir
     if not domain_dir.is_dir():
         raise StorageRefused(f"Missing canonical v1 schema directory for {domain}")
     files: list[tuple[str, str]] = []
@@ -98,10 +174,11 @@ def compute_sqlite_schema_sha256(connection: sqlite3.Connection) -> str:
 
 
 def _canonical_domain_order(domains: frozenset[str]) -> tuple[str, ...]:
-    invalid = set(domains) - set(VALID_DOMAINS)
+    valid = discovered_domains()
+    invalid = set(domains) - set(valid)
     if invalid or "core" not in domains:
         raise StorageRefused(f"Invalid active schema domain set: {sorted(domains)}")
-    return tuple(domain for domain in VALID_DOMAINS if domain in domains)
+    return tuple(domain for domain in valid if domain in domains)
 
 
 @lru_cache(maxsize=8)
@@ -195,7 +272,8 @@ def verify_v1_schema(connection: sqlite3.Connection) -> frozenset[str]:
         )
     records = installed_domains(connection)
     active = frozenset(records)
-    if "core" not in active or not active.issubset(set(VALID_DOMAINS)):
+    valid = set(discovered_domains())
+    if "core" not in active or not active.issubset(valid):
         raise StorageRefused(
             f"Invalid installed schema domains in company store: {sorted(active)}"
         )

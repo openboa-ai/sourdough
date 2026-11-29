@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from time import time_ns
 from typing import Any, Literal
 
+from ..errors import FatalSystemError
 from ..writer_lease import WriterLease
 from .work_kernel import WorkItem, WorkRun
 
 
-class RuntimeRefused(Exception):
+class RuntimeRefused(FatalSystemError):
     """The unified runtime rejected a duty registration or dispatch."""
 
 

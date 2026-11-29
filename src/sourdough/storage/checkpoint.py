@@ -19,6 +19,7 @@ from zipfile import ZIP_STORED, BadZipFile, ZipFile
 if TYPE_CHECKING:
     from ..writer_lease import WriterLease
 
+from ..errors import FatalSystemError
 from .db import (
     RETIRED_SCHEMA_REVISION,
     SCHEMA_VERSION,
@@ -49,7 +50,7 @@ _WATERMARK_EXCLUDED_TABLES = frozenset(
 )
 
 
-class CheckpointRefused(Exception):
+class CheckpointRefused(FatalSystemError):
     """The checkpoint or restore could not be safely verified or published."""
 
 

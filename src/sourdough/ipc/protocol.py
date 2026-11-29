@@ -14,6 +14,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from urllib.parse import unquote
+from ..errors import DomainRefused
 
 CONTROL_PLANE_VERSION = "control-plane-v1"
 WORK_TIMELINE_V1 = "work-timeline-v1"
@@ -49,7 +50,7 @@ _STATUS_PHRASES: dict[int, str] = {
 }
 
 
-class IpcRefused(Exception):
+class IpcRefused(DomainRefused):
     """The local UDS control plane rejected a socket, peer, frame, or request."""
 
 

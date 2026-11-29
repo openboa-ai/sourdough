@@ -959,6 +959,8 @@ def promote_execution_environment(
                 state=replayed_receipt.state,
                 disposition="applied"
                 if replayed_receipt.state == "applied"
+                else "accepted"
+                if replayed_receipt.state == "accepted"
                 else "denied",
                 denial_code=replayed_receipt.denial_code,
                 effective_revision=int(replayed_receipt.applied_seq or 0),
@@ -1272,7 +1274,11 @@ def demote_live_environment(
                 command_id=replayed.command_id,
                 command_type=replayed.command_type,
                 state=replayed.state,
-                disposition="applied" if replayed.state == "applied" else "denied",
+                disposition="applied"
+                if replayed.state == "applied"
+                else "accepted"
+                if replayed.state == "accepted"
+                else "denied",
                 denial_code=replayed.denial_code,
                 effective_revision=int(replayed.applied_seq or 0),
                 recorded_at_ns=replayed.created_at_ns,

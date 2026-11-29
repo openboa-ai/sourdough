@@ -4,7 +4,7 @@ import json
 import sqlite3
 from hashlib import sha256
 
-from ...duty_run import has_turn_capacity
+from ...employment import has_turn_capacity
 from .types import MAX_PEER_EVIDENCE_REFS, WorkKernelRefused, has_active_grant
 
 

@@ -12,10 +12,10 @@ from time import time_ns
 from typing import Any
 
 from ..agent_runtime.protocol import ToolHandler, ToolSpec
+from ..contracts import FlowGuardProtocol
 from ..duty_run import DutyRefused, ExecutionClaim, resolve_run
 from ..general_ledger import JournalEntry, JournalLine, post_journal_in_tx
 from ..runtime.kernel import RunFenced, create_work_item
-from ..runtime.shift.flow_guard import ShiftFlowGuard
 from ..secret_vault import (
     CredentialRefused,
     HostSecretVault,
@@ -32,6 +32,7 @@ from ..storage.kernel import (
     prepare_external_action,
     settle_external_action,
 )
+from ..storage.restrictions import find_connector_blocking_restrictions
 from ..writer_lease import WriterLease
 from .protocol import (
     ConnectorAdapter,
@@ -377,7 +378,7 @@ class ConnectorProxy:
         operation: str,
         request_id: str,
         payload: Mapping[str, Any],
-        flow_guard: ShiftFlowGuard | None = None,
+        flow_guard: FlowGuardProtocol | None = None,
         admission_id: str | None = None,
         expected_environment: str | None = None,
         timeout_seconds: float = 15.0,
@@ -686,6 +687,19 @@ class ConnectorProxy:
                     ts=ts,
                 )
             elif mode_action == "execute":
+                blocking_restrictions = find_connector_blocking_restrictions(
+                    db,
+                    company_id,
+                    binding_id=binding.binding_id,
+                    environment=binding.environment,
+                    operation_mode=op_spec.mode,
+                )
+                if blocking_restrictions:
+                    first = blocking_restrictions[0]
+                    raise ConnectorUnauthorized(
+                        f"Connector '{binding.binding_id}' blocked by active restriction "
+                        f"{first.restriction_id} ({first.scope_ref}): {first.reason}"
+                    )
                 prefix = f"{binding.binding_id}:r"
                 budget_enforced = (
                     binding.budget_ceiling_minor_units > 0
@@ -1583,7 +1597,7 @@ class ConnectorProxy:
         writer: WriterLease,
         claim: ExecutionClaim,
         *,
-        flow_guard: ShiftFlowGuard | None = None,
+        flow_guard: FlowGuardProtocol | None = None,
         timeout_seconds: float = 15.0,
     ) -> ToolHandler:
         """Create an OuterToolBroker tool handler bound to a live fenced claim.

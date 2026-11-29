@@ -8,13 +8,16 @@ from sqlite3 import Connection
 from typing import Any
 
 from ..board_control import BoardControlRefused
+from ..storage.restrictions import (
+    SCOPE_EXECUTION_ALL,
+    SCOPE_EXECUTION_LIVE,
+    SCOPE_EXECUTION_PAPER,
+    find_environment_blocking_restrictions,
+)
 from ..storage.schema import is_domain_installed
 from .domain import ENV_LIVE, ENV_PAPER, ExecutionTierRefused
 
 TRADING_RISK_CAUSE_CATEGORY = "trading_risk_pause"
-SCOPE_EXECUTION_ALL = "execution:all"
-SCOPE_EXECUTION_PAPER = "execution:paper"
-SCOPE_EXECUTION_LIVE = "execution:live"
 TRADING_RISK_SCOPES = frozenset(
     {SCOPE_EXECUTION_ALL, SCOPE_EXECUTION_PAPER, SCOPE_EXECUTION_LIVE}
 )
@@ -34,30 +37,17 @@ def active_trading_risk_restrictions(
     db: Connection, company_id: str, environment: str
 ) -> list[dict[str, Any]]:
     """Return active restriction_cause rows gating the target environment."""
-    scopes = scopes_for_environment(environment)
-    if not scopes:
-        return []
-    placeholders = ", ".join("?" for _ in scopes)
-    rows = db.execute(
-        f"""SELECT restriction_id, cause_category, scope_ref, restriction_revision,
-                   operator_releasable, reason, recorded_at_ns
-            FROM restriction_cause
-            WHERE company_id = ? AND active = 1
-              AND scope_ref IN ({placeholders})
-            ORDER BY restriction_revision DESC, restriction_id ASC""",
-        (company_id, *scopes),
-    ).fetchall()
     return [
         {
-            "restriction_id": str(r[0]),
-            "cause_category": str(r[1]),
-            "scope_ref": str(r[2]),
-            "restriction_revision": int(r[3]),
-            "operator_releasable": bool(r[4]),
-            "reason": str(r[5]),
-            "recorded_at_ns": int(r[6]),
+            "restriction_id": rec.restriction_id,
+            "cause_category": rec.cause_category,
+            "scope_ref": rec.scope_ref,
+            "restriction_revision": rec.restriction_revision,
+            "operator_releasable": rec.operator_releasable,
+            "reason": rec.reason,
+            "recorded_at_ns": rec.recorded_at_ns,
         }
-        for r in rows
+        for rec in find_environment_blocking_restrictions(db, company_id, environment)
     ]
 
 

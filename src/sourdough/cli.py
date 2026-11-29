@@ -12,32 +12,27 @@ from dataclasses import asdict
 from pathlib import Path
 from time import sleep
 
-from sourdough.accounting_close import CloseRefused
 from sourdough.agent_runtime import (
     AgentProfileBinding,
-    AgentRuntimeRefused,
     build_default_adapter_registry,
 )
 from sourdough.assessment_run import run_assessment_company
 from sourdough.board_control import (
-    BoardControlRefused,
     bind_board_principal,
     read_local_command_receipt_status,
 )
-from sourdough.company import FoundingRefused, FoundingTerms, found, reopen
+from sourdough.company import FoundingTerms, found, reopen
 from sourdough.company_assessment import SourceRecord, seal_assessment_source
 from sourdough.company_checkpoint import (
-    CheckpointRefused,
     checkpoint_company,
     inspect_company_checkpoint,
 )
 from sourdough.duty_run import DutyRefused, count_company_runs
 from sourdough.employee_process import EmployeeProcess, EmployeeProcessRefused
-from sourdough.general_ledger import JournalRefused
+from sourdough.errors import SourdoughError
 from sourdough.hiring_run import run_hiring
 from sourdough.ipc import ClientWebBridge, CompanyDaemon, ControlPlaneClient, IpcRefused
 from sourdough.runtime import (
-    DomainCliRefused,
     ResidentCompanyService,
     build_production_duty_registry,
     build_store_profile_lookup,
@@ -45,13 +40,11 @@ from sourdough.runtime import (
     merge_work_policies,
 )
 from sourdough.runtime.registry import RuntimeRefused
-from sourdough.runtime.work_kernel import WorkKernelRefused
 from sourdough.staffing import StaffingAuthority, StaffingNeed, stage_staffing
 from sourdough.storage import migrate_v1_store_to_canonical
-from sourdough.storage.db import StorageRefused
-from sourdough.supervisor import SupervisionRefused, announce_ready, supervise_worker
+from sourdough.supervisor import announce_ready, supervise_worker
 from sourdough.work_projection import WORK_TIMELINE_REVISION, read_local_board_timeline
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.writer_lease import hold_company_writer
 
 
 def _store_key(value: str) -> tuple[int, int]:
@@ -701,21 +694,7 @@ def main() -> int:
                     return handled
             raise DutyRefused(f"Unsupported command: {args.command}")
     except (
-        AgentRuntimeRefused,
-        BoardControlRefused,
-        CheckpointRefused,
-        CloseRefused,
-        DomainCliRefused,
-        DutyRefused,
-        EmployeeProcessRefused,
-        FoundingRefused,
-        IpcRefused,
-        JournalRefused,
-        RuntimeRefused,
-        StorageRefused,
-        SupervisionRefused,
-        WorkKernelRefused,
-        WriterRefused,
+        SourdoughError,
         sqlite3.Error,
         OSError,
     ) as error:

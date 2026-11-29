@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol
 
+from ..errors import DomainRefused, TransientTransportError
 
-class ExternalVenueRefused(Exception):
+
+class ExternalVenueRefused(DomainRefused):
     """External venue request was refused before dispatch or rejected by the venue."""
 
 
@@ -15,7 +17,7 @@ class ExternalEnvironmentMismatch(ExternalVenueRefused):
     """Binding environment, endpoint, or credential scope mismatched fail-closed."""
 
 
-class ExternalOrderReplyUnknown(Exception):
+class ExternalOrderReplyUnknown(TransientTransportError):
     """Order dispatch reached an indeterminate transport/venue state.
 
     Callers MUST retain risk reservations and reconcile via query_order(client_order_id)

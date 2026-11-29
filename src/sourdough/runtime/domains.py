@@ -12,6 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from ..contracts import (
+    RestoreDomainGuard as RestoreDomainGuard,
+    RestrictionClearContext as RestrictionClearContext,
+    RestrictionClearHook as RestrictionClearHook,
+    RestrictionGuard as RestrictionGuard,
+)
+from ..errors import DomainRefused
 from ..writer_lease import WriterLease
 from .registry import DutyDescriptor, RuntimeRefused
 
@@ -28,11 +35,11 @@ else:
     ProfileBindingLookup = Any
 
 
-class DomainActionRefused(Exception):
+class DomainActionRefused(DomainRefused):
     """A domain-registered Board decision action handler refused to apply."""
 
 
-class DomainCliRefused(Exception):
+class DomainCliRefused(DomainRefused):
     """A domain-registered CLI command handler refused execution."""
 
 
@@ -162,20 +169,8 @@ class DecisionActionRegistry:
 
 
 # ---------------------------------------------------------------------------
-# Seam 4: RestoreDomainGuard
+# Seam 4: RestoreDomainGuard (canonical definition in sourdough.contracts)
 # ---------------------------------------------------------------------------
-
-
-@runtime_checkable
-class RestoreDomainGuard(Protocol):
-    @property
-    def domain_name(self) -> str: ...
-
-    def check_original(self, connection: sqlite3.Connection) -> None: ...
-
-    def reconcile(self, shadow_store: Path) -> None: ...
-
-    def external_scope(self) -> tuple[object, ...] | None: ...
 
 
 # ---------------------------------------------------------------------------
@@ -292,43 +287,7 @@ class ProjectionDescriptor:
     requires_domain: str | None = None
 
 
-@dataclass(frozen=True)
-class RestrictionClearContext:
-    connection: sqlite3.Connection
-    company_id: str
-    restriction_id: str
-    cause_category: str
-    scope_ref: str
-    engine_directory: Path | None = None
-    now_ns: int = 0
-
-
-RestrictionClearHook = Callable[[RestrictionClearContext], None]
-
-
-@runtime_checkable
-class RestrictionGuard(Protocol):
-    def handles_scope(self, scope_ref: str) -> bool: ...
-
-    def validate_apply(
-        self,
-        db: sqlite3.Connection,
-        *,
-        company_id: str,
-        scope_ref: str,
-        cause_category: str,
-    ) -> None: ...
-
-    def validate_clear(
-        self,
-        db: sqlite3.Connection,
-        *,
-        company_id: str,
-        scope_ref: str,
-        cause_category: str,
-        now_ns: int,
-        engine_directory: Path | None = None,
-    ) -> None: ...
+# RestrictionClearContext, RestrictionClearHook, RestrictionGuard live in sourdough.contracts.
 
 
 @runtime_checkable

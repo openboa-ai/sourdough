@@ -33,6 +33,11 @@ from ..runtime.domains import (
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, RuntimeRefused
 from ..runtime.work_kernel import WorkItem
 from ..storage.db import open_reader, read_tx
+from ..storage.restrictions import (
+    SCOPE_EXECUTION_ALL,
+    find_blocking_restrictions,
+    find_environment_blocking_restrictions,
+)
 from ..storage.schema import is_domain_installed
 from .accounts import open_agent_sandbox
 from .commands import (
@@ -211,15 +216,59 @@ def _recurring_timer_next_condition(
 def _no_trading_risk_restriction(
     conn: sqlite3.Connection, item: WorkItem
 ) -> tuple[bool, str | None]:
-    row = conn.execute(
-        """SELECT restriction_id FROM restriction_cause
-           WHERE company_id = ? AND active = 1
-             AND scope_ref IN ('company:all', 'execution:all', 'execution:paper')
-           LIMIT 1""",
-        (item.company_id,),
-    ).fetchone()
-    if row is not None:
-        return False, f"blocked_by_restriction:{row[0]}"
+    explicit_env: str | None = None
+    try:
+        payload = json.loads(item.payload_json)
+        if isinstance(payload, dict) and isinstance(payload.get("environment"), str):
+            raw_env = payload["environment"].strip().lower()
+            if raw_env in ("company_live", "live"):
+                explicit_env = ENV_LIVE
+            elif raw_env in ("company_paper", "paper"):
+                explicit_env = ENV_PAPER
+    except json.JSONDecodeError:
+        explicit_env = None
+
+    if explicit_env is not None:
+        blocking = find_environment_blocking_restrictions(
+            conn, item.company_id, explicit_env
+        )
+        if blocking:
+            return False, f"blocked_by_restriction:{blocking[0].restriction_id}"
+        return True, None
+
+    if item.duty_kind == DUTY_QUANT_PAPER_DECISION:
+        blocking = find_environment_blocking_restrictions(
+            conn, item.company_id, ENV_PAPER
+        )
+        if blocking:
+            return False, f"blocked_by_restriction:{blocking[0].restriction_id}"
+        return True, None
+
+    global_blocking = find_blocking_restrictions(
+        conn, item.company_id, target_scope_ref=SCOPE_EXECUTION_ALL
+    )
+    if global_blocking:
+        return False, f"blocked_by_restriction:{global_blocking[0].restriction_id}"
+
+    active_envs = {
+        str(r[0])
+        for r in conn.execute(
+            """SELECT DISTINCT environment FROM execution_environment_binding
+               WHERE company_id = ? AND status = 'active'
+                 AND environment IN (?, ?)""",
+            (item.company_id, ENV_PAPER, ENV_LIVE),
+        ).fetchall()
+    }
+    target_envs = active_envs or {ENV_PAPER}
+    blocked_ids: list[str] = []
+    for env in sorted(target_envs):
+        env_blocks = find_environment_blocking_restrictions(conn, item.company_id, env)
+        if env_blocks:
+            blocked_ids.append(env_blocks[0].restriction_id)
+        else:
+            return True, None
+    if blocked_ids:
+        return False, f"blocked_by_restriction:{blocked_ids[0]}"
     return True, None
 
 

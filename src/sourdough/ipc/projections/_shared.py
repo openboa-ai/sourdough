@@ -13,11 +13,15 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ...agent_desk import _check_no_symlinks, _drafts_directory
+from ...desk_layout import (
+    check_no_symlinks as _check_no_symlinks,
+    drafts_directory as _drafts_directory,
+)
 from ...board_control import ALLOWED_AVATAR_VARIANTS
 from ...duty_run import DutyRefused
 from ...runtime.domains import DomainPlugin, load_domain_plugins
 from ...storage.db import open_reader, read_tx, scoped_reader
+from ...storage.restrictions import list_restrictions
 from ...storage.schema import installed_domains
 
 PROJECTION_AGENTS_GRAPH = "agents-graph-v1"
@@ -221,29 +225,8 @@ def _agent_directory(
 def _active_restrictions_rows(
     db: sqlite3.Connection, company_id: str
 ) -> list[dict[str, Any]]:
-    rows = db.execute(
-        """SELECT restriction_id, cause_category, scope_ref, restriction_revision,
-                  active, operator_releasable, reason, recorded_at_ns, cleared_at_ns,
-                  last_command_id
-           FROM restriction_cause
-           WHERE company_id = ?
-           ORDER BY active DESC, recorded_at_ns DESC""",
-        (company_id,),
-    ).fetchall()
     return [
-        {
-            "restriction_id": str(r[0]),
-            "cause_category": str(r[1]),
-            "scope_ref": str(r[2]),
-            "restriction_revision": int(r[3]),
-            "active": bool(r[4]),
-            "operator_releasable": bool(r[5]),
-            "reason": str(r[6]),
-            "recorded_at_ns": int(r[7]),
-            "cleared_at_ns": None if r[8] is None else int(r[8]),
-            "last_command_id": None if r[9] is None else str(r[9]),
-        }
-        for r in rows
+        rec.to_dict() for rec in list_restrictions(db, company_id, active_only=False)
     ]
 
 

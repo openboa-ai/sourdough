@@ -50,8 +50,10 @@ from ..connectors.registry import (
     revoke_connector_admission,
 )
 from ..duty_run import DutyRefused, ExecutionClaim, resolve_run
+from ..errors import DomainRefused
 from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
+from ..storage.restrictions import find_blocking_restrictions
 from ..writer_lease import WriterLease
 from .kernel import (
     WORK_DECISION_ACTION_KINDS,
@@ -69,7 +71,7 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 MAX_MODEL_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 
-class HybridExecutionRefused(Exception):
+class HybridExecutionRefused(DomainRefused):
     """Base error for refused hybrid execution configuration or inputs."""
 
 
@@ -1505,31 +1507,21 @@ class DeterministicControlPlaneGate:
             if denial_reason is None and (
                 proposal.action_kind not in DEFENSIVE_ACTION_KINDS or effect is not None
             ):
-                checked_scopes = {
-                    "company:all",
-                    "company",
-                    "global",
-                    "all",
-                    f"company:{company_id}".lower(),
-                    proposal.target_scope_ref.lower(),
-                }
-                if effect is not None:
-                    checked_scopes.add(f"connector:{effect.binding_id}".lower())
-                active_restrictions = db.execute(
-                    """SELECT restriction_id, scope_ref, reason
-                       FROM restriction_cause
-                       WHERE company_id = ? AND active = 1
-                       ORDER BY restriction_id""",
-                    (company_id,),
-                ).fetchall()
-                blocking = [
-                    (str(r[0]), str(r[1]), str(r[2]))
-                    for r in active_restrictions
-                    if str(r[1]).lower() in checked_scopes
-                ]
+                extra_scopes = (
+                    (f"connector:{effect.binding_id}",) if effect is not None else ()
+                )
+                blocking = find_blocking_restrictions(
+                    db,
+                    company_id,
+                    target_scope_ref=proposal.target_scope_ref,
+                    extra_scopes=extra_scopes,
+                    include_company_wide=True,
+                )
                 if blocking:
-                    rid, sref, _ = blocking[0]
-                    denial_reason = f"active_restriction:{rid}:{sref}"
+                    first = blocking[0]
+                    denial_reason = (
+                        f"active_restriction:{first.restriction_id}:{first.scope_ref}"
+                    )
 
             # 4. Pre-flight connector authorization, domain effect authorizer & taint validation
             binding = None

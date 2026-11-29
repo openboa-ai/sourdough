@@ -3,8 +3,10 @@
 from dataclasses import dataclass
 from fractions import Fraction
 
+from ..errors import DomainRefused
 
-class ReturnRefused(Exception):
+
+class ReturnRefused(DomainRefused):
     """The source records cannot be interpreted as one coherent valuation series."""
 
 

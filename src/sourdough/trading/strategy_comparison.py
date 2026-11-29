@@ -34,6 +34,7 @@ from ..storage.kernel import (
 )
 from ..storage.schema import enable_domain_v1, is_domain_installed
 from ..writer_lease import WriterLease
+from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
 
 STRATEGY_DEPLOY_CONTRACT = "strategy-deploy-v1"
 ACTIVATE_STRATEGY_CMD = "activate_strategy_release"
@@ -47,8 +48,16 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 AuthorizeDeployment = Callable[[Connection, str, str, str], str | None]
 
 
-class StrategyComparisonRefused(Exception):
+class StrategyComparisonRefused(DomainRefused):
     """Strategy registration, PIT verification, paired trial, or deployment refused."""
+
+
+class StrategyComparisonForbidden(StrategyComparisonRefused, AuthorizationRefused):
+    """Strategy deployment or activation lacked required authorization."""
+
+
+class StrategyComparisonConflict(StrategyComparisonRefused, ConflictRefused):
+    """Strategy deployment or command conflicted with existing revision or receipt."""
 
 
 def _canonical_json(value: Any) -> str:

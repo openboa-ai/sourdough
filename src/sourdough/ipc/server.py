@@ -59,6 +59,7 @@ from ..runtime.domains import (
 )
 from ..storage.db import StorageRefused, open_reader, read_tx
 from ..storage.kernel import max_event_seq
+from ..storage.restrictions import count_active_restrictions
 from ..storage.schema import installed_domains
 from ..work_projection import read_local_board_timeline_with_seq
 from ..writer_lease import WriterLease, WriterRefused, hold_company_writer
@@ -847,13 +848,7 @@ class CompanyDaemon:
                     (self._company_id,),
                 ).fetchone()[0]
             )
-            active_restrictions = int(
-                db.execute(
-                    """SELECT COUNT(*) FROM restriction_cause
-                       WHERE company_id = ? AND active = 1""",
-                    (self._company_id,),
-                ).fetchone()[0]
-            )
+            active_restrictions = count_active_restrictions(db, self._company_id)
         dev, ino = writer.store_key
         board_access: dict[str, Any] = {
             "bootstrap_locked": access.bootstrap_locked,

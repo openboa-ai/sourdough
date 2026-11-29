@@ -5,15 +5,15 @@ import os
 import pwd
 import stat
 from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .company import _require_writable_store, reopen
-from .storage.db import open_reader, read_tx
+from .errors import FatalSystemError
+from .storage.company_identity import verify_company_store_writable
 
 
-class WriterRefused(Exception):
+class WriterRefused(FatalSystemError):
     """This process does not hold the expected company's writer lease."""
 
 
@@ -131,8 +131,6 @@ def hold_company_writer(
             _file_key(lock_info),
         )
         lease.verify()
-        reopen(store, company_id)
-        with closing(open_reader(lease.store)) as connection, read_tx(connection):
-            _require_writable_store(connection)
+        verify_company_store_writable(lease.store, company_id)
         lease.verify()
         yield lease

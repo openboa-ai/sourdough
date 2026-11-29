@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
+from ...desk_layout import PRODUCTION_DESK_LIMITS, draft_at_revision
+from ...employment import DutyRefused
 from ...storage.kernel import append_audit_event
 from .conditions import (
     _arm_next_condition,
@@ -208,9 +210,6 @@ def _validate_private_draft_evidence(
         raise WorkKernelRefused(
             "Cannot validate private_draft without a file-backed company store"
         )
-    from ...agent_desk import PRODUCTION_DESK_LIMITS, draft_at_revision
-    from ...duty_run import DutyRefused
-
     try:
         resolved = draft_at_revision(
             Path(db_file),

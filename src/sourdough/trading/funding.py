@@ -13,6 +13,7 @@ from pathlib import Path
 from time import time_ns
 
 from ..company import _identity
+from ..errors import DomainRefused
 from ..general_ledger import (
     JournalEntry,
     JournalLine,
@@ -33,7 +34,7 @@ _EPOCH = date(1970, 1, 1)
 _MAX_I64 = 2**63 - 1
 
 
-class FundingRefused(Exception):
+class FundingRefused(DomainRefused):
     """The perpetual funding settlement inputs are invalid or conflict with prior books."""
 
 

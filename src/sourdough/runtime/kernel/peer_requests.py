@@ -5,7 +5,7 @@ import sqlite3
 from collections import deque
 from typing import Any
 
-from ...duty_run import employment_cutoff
+from ...employment import employment_cutoff
 from ...storage.kernel import append_audit_event
 from .items import create_work_item, sync_duty_terminal
 from .peer_auth import _authorize_peer_route

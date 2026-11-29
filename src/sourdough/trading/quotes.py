@@ -17,6 +17,7 @@ from time import time_ns
 from typing import Protocol
 
 from ..storage.db import connect_sqlite
+from ..errors import DomainRefused
 
 _INSTRUMENT_RE = re.compile(r"^[A-Z0-9][A-Z0-9._/-]{1,31}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -28,7 +29,7 @@ BINANCE_PUBLIC_TICKER_ENDPOINTS: dict[str, str] = {
 }
 
 
-class QuoteRefused(Exception):
+class QuoteRefused(DomainRefused):
     """A market quote request or observation failed validation or freshness checks."""
 
 
