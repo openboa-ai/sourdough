@@ -27,6 +27,9 @@ export interface SystemSafetyProjection {
     label: string;
     status: "done" | "active" | "pending";
   }>;
+  checkpoint_count?: number;
+  latest_checkpoint_ns?: number | null;
+  has_active_quarantine?: boolean;
   active_restrictions: RestrictionItem[];
 }
 

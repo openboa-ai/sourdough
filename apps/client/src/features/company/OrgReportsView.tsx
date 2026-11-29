@@ -26,7 +26,7 @@ import {
 import { normalizeAvatarVariant } from "../../api/avatar";
 import type { AgentsGraphProjection, OrgProjection } from "../../api/types";
 import { useProjection } from "../../api/useProjection";
-import { formatMinorCurrency } from "../../lib/format";
+import { formatLiveStatusLabel, formatMinorCurrency } from "../../lib/format";
 import { useControlPlane, useRouter } from "../../state/store";
 
 export function OrgReportsView() {
@@ -62,7 +62,7 @@ export function OrgReportsView() {
         map.set(p.author_id, p.author_name);
       }
     }
-    if (meta?.founder_id) {
+    if (meta?.founder_id && !map.has(meta.founder_id)) {
       map.set(meta.founder_id, "Founder · CEO");
     }
     return map;
@@ -256,6 +256,11 @@ export function OrgReportsView() {
                             : agent.onboarding_state === "blocked"
                               ? "blocked"
                               : agent.onboarding_state ?? "active");
+                        const derivedStatusLabel = formatLiveStatusLabel(
+                          derivedLiveStatus,
+                          graphNode?.waiting_on ?? agent.waiting_on,
+                          agent.archived
+                        );
                         const onboardingLabel = agent.onboarding_state ?? "none";
 
                         return (
@@ -266,7 +271,7 @@ export function OrgReportsView() {
                                   agent={{
                                     id: agent.agent_id,
                                     name: agent.display_name,
-                                    role: `${agent.role_label} · ${derivedLiveStatus}`,
+                                    role: `${agent.role_label} · ${derivedStatusLabel}`,
                                     state: derivedAvatarState,
                                     art: normalizeAvatarVariant(agent.avatar_variant),
                                     preview: `${agent.grant_scope || "No grant"} · ${agent.private_draft_count} private drafts`,
@@ -288,7 +293,7 @@ export function OrgReportsView() {
                                     }
                                     dot={false}
                                   >
-                                    {agent.archived ? "Archived" : derivedLiveStatus}
+                                    {derivedStatusLabel}
                                   </Badge>
                                   <Text variant="meta">
                                     Onboarding: {onboardingLabel} ({agent.onboarding_attempts}/3) · Budget:{" "}

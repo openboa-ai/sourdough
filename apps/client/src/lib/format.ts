@@ -7,7 +7,7 @@ export function normalizeToNs(epoch: number | null | undefined): number | null {
   return epoch;
 }
 
-const ISO_FIAT_CODES = new Set([
+export const ISO_FIAT_CODES = new Set([
   "USD",
   "EUR",
   "GBP",
@@ -155,6 +155,195 @@ export function formatDeadlineNs(ns: number | null | undefined): string {
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return `in ${hrs}h`;
   return `in ${Math.floor(hrs / 24)}d`;
+}
+
+export function safeIsoFromNs(ns: number | null | undefined): string | undefined {
+  const normalized = normalizeToNs(ns);
+  if (!normalized) return undefined;
+  const d = new Date(normalized / 1_000_000);
+  if (Number.isNaN(d.getTime())) return undefined;
+  try {
+    return d.toISOString();
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatFutureNsWithClock(
+  ns: number | null | undefined,
+  emptyLabel = "Not scheduled"
+): string {
+  const normalized = normalizeToNs(ns);
+  if (!normalized) return emptyLabel;
+  return `${formatDeadlineNs(normalized)} · ${formatNsClock(normalized)}`;
+}
+
+export function formatPlural(
+  count: number,
+  singular: string,
+  plural = `${singular}s`
+): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+const KNOWN_GL_ACCOUNT_LABELS: Record<string, string> = {
+  cash: "Cash",
+  "equity:paid_in": "Paid-In Capital",
+  "equity:retained_earnings": "Retained Earnings",
+  "expense:inference_compute": "Inference & Compute Opex",
+  "expense:llm_compute": "Agent LLM & Compute Opex",
+  "expense:trading_fees": "Trading & Venue Fees",
+  "expense:funding": "Perp Funding Expense",
+  "revenue:funding": "Perp Funding Income",
+  "revenue:trading_pnl": "Trading P&L",
+  "asset:margin_collateral": "Margin Collateral",
+  "asset:trading_cash": "Trading Cash",
+  "liability:accounts_payable": "Accounts Payable",
+};
+
+export function formatHumanAccountLabel(account: string): string {
+  const trimmed = account.trim();
+  const known = KNOWN_GL_ACCOUNT_LABELS[trimmed.toLowerCase()];
+  if (known) return known;
+  return trimmed
+    .split(":")
+    .map((part) =>
+      part
+        .replace(/_/g, " ")
+        .replace(/\b\w/g, (ch) => ch.toUpperCase())
+    )
+    .join(" · ");
+}
+
+export function formatLiveStatusLabel(
+  liveStatus: string | null | undefined,
+  waitingOn?:
+    | { kind: "peer"; agent_name: string }
+    | { kind: "board"; title?: string }
+    | null,
+  archived = false
+): string {
+  if (archived || liveStatus === "archived") return "Archived";
+  if (liveStatus === "blocked") return "Blocked";
+  if (liveStatus === "working" || liveStatus === "running") return "Working";
+  if (liveStatus === "waiting") {
+    if (waitingOn?.kind === "peer") {
+      return `Waiting on ${waitingOn.agent_name}`;
+    }
+    if (waitingOn?.kind === "board") {
+      return "Needs Board";
+    }
+    return "Waiting";
+  }
+  if (liveStatus === "ready" || liveStatus === "idle" || !liveStatus) {
+    return "Ready";
+  }
+  return liveStatus.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+const IMPACT_META_KEYS = new Set([
+  "what_changes",
+  "what_stays_untouched",
+  "consequence_note",
+  "confirm_verb",
+  "destructive",
+]);
+
+function formatImpactScalar(key: string, val: unknown, currency: string): string {
+  if (val === null || val === undefined) return "Unavailable";
+  if (typeof val === "number") {
+    if (/(minor|_minor_units|_cents)$/i.test(key)) {
+      return formatMinorCurrency(val, currency);
+    }
+    if (/(usd|amount|budget|limit|cap|exposure|notional)$/i.test(key) && Math.abs(val) >= 100) {
+      return new Intl.NumberFormat("en-US", {
+        style: "currency",
+        currency: ISO_FIAT_CODES.has(currency) ? currency : "USD",
+        maximumFractionDigits: 2,
+      }).format(val);
+    }
+    if (/bps$/i.test(key)) return `${val} bps`;
+    return String(val);
+  }
+  if (typeof val === "boolean") return val ? "Yes" : "No";
+  if (typeof val === "string") return val;
+  return JSON.stringify(val);
+}
+
+function humanizeKey(key: string): string {
+  return key
+    .replace(/_(minor_units|minor|usd|bps)$/i, "")
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function extractApprovalImpactRows(
+  impact: Record<string, unknown> | null | undefined
+): Array<{ label: string; value: string }> {
+  if (!impact || typeof impact !== "object") return [];
+  const explicit = impact.what_changes;
+  if (Array.isArray(explicit) && explicit.length > 0) {
+    return explicit
+      .filter(
+        (item): item is { label: string; value: string } =>
+          typeof item === "object" &&
+          item !== null &&
+          typeof (item as { label?: unknown }).label === "string" &&
+          typeof (item as { value?: unknown }).value === "string"
+      )
+      .map((item) => ({ label: item.label, value: item.value }));
+  }
+  const currency =
+    typeof impact.currency === "string" && impact.currency.trim()
+      ? impact.currency.trim().toUpperCase()
+      : "USD";
+  const rows: Array<{ label: string; value: string }> = [];
+  const consumed = new Set<string>();
+  const keys = Object.keys(impact).filter((k) => !IMPACT_META_KEYS.has(k));
+
+  for (const key of keys) {
+    if (consumed.has(key)) continue;
+    const match = /^(current|before|old|previous)_(.+)$/i.exec(key);
+    if (match) {
+      const stemLower = match[2].toLowerCase();
+      const proposedPrefixes = ["proposed_", "after_", "new_", "requested_", "target_"];
+      const proposedKey = keys.find((k) => {
+        const lower = k.toLowerCase();
+        return proposedPrefixes.some((p) => lower === `${p}${stemLower}`);
+      });
+      if (proposedKey) {
+        consumed.add(key);
+        consumed.add(proposedKey);
+        rows.push({
+          label: humanizeKey(match[2]),
+          value: `${formatImpactScalar(key, impact[key], currency)} → ${formatImpactScalar(proposedKey, impact[proposedKey], currency)}`,
+        });
+        continue;
+      }
+    }
+  }
+  for (const key of keys) {
+    if (consumed.has(key) || key === "currency") continue;
+    const val = impact[key];
+    if (val === null || val === undefined || val === "") continue;
+    rows.push({
+      label: humanizeKey(key),
+      value: formatImpactScalar(key, val, currency),
+    });
+  }
+  return rows;
+}
+
+export function isHighImpactApproval(item: {
+  kind: string;
+  impact?: { destructive?: boolean } | Record<string, unknown>;
+}): boolean {
+  if (item.impact && Boolean((item.impact as { destructive?: boolean }).destructive)) {
+    return true;
+  }
+  return /budget|capital|exposure|limit|live_promotion|paper_to_live|execution_promotion|charter|mandate|pause|retire/i.test(
+    item.kind
+  );
 }
 
 export function newCommandId(prefix = "cmd"): string {

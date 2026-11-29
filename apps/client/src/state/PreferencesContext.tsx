@@ -10,6 +10,8 @@ import {
 } from "react";
 import { createYogurtAgent } from "@openboa/yogurt/agent";
 import type { Appearance, Material } from "@openboa/yogurt";
+import { writeLocalPreferencesApi } from "../api/client";
+import type { LocalPreferences } from "../api/types";
 
 export interface ToastItem {
   id: string;
@@ -21,6 +23,11 @@ export interface PreferencesContextValue {
   setAppearance: (next: Appearance) => void;
   material: Material;
   setMaterial: (next: Material) => void;
+  notificationsEnabled: boolean;
+  setNotificationsEnabled: (enabled: boolean) => void;
+  sinceLastVisitDismissedSeq: number;
+  setSinceLastVisitDismissedSeq: (seq: number) => void;
+  hydrateFromHost: (prefs: LocalPreferences) => void;
   toasts: ToastItem[];
   pushToast: (message: string) => void;
   dismissToast: (id: string) => void;
@@ -52,6 +59,35 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     return "neutral";
   });
 
+  const [notificationsEnabled, setNotificationsEnabledState] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem("sd-notifications-enabled");
+      if (saved === "true") return true;
+      if (saved === "false") return false;
+    } catch {
+      // Ignore storage failures.
+    }
+    return (
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.desktopHost === "macos"
+    );
+  });
+
+  const [sinceLastVisitDismissedSeq, setSinceLastVisitDismissedSeqState] = useState<number>(
+    () => {
+      try {
+        const raw = window.localStorage.getItem("sd-since-last-visit-dismissed-seq");
+        if (raw) {
+          const parsed = Number.parseInt(raw, 10);
+          if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+        }
+      } catch {
+        // Ignore storage failures.
+      }
+      return 0;
+    }
+  );
+
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [hostLocked, setHostLocked] = useState(false);
   const hostLockedRef = useRef<boolean>(hostLocked);
@@ -73,6 +109,7 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore storage failures.
     }
+    void writeLocalPreferencesApi({ appearance: next });
   }, []);
 
   const setMaterial = useCallback((next: Material) => {
@@ -81,6 +118,81 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       window.localStorage.setItem("sd-yogurt-material", next);
     } catch {
       // Ignore storage failures.
+    }
+    void writeLocalPreferencesApi({ material: next });
+  }, []);
+
+  const setNotificationsEnabled = useCallback((enabled: boolean) => {
+    setNotificationsEnabledState(enabled);
+    try {
+      window.localStorage.setItem("sd-notifications-enabled", String(enabled));
+    } catch {
+      // Ignore storage failures.
+    }
+    void writeLocalPreferencesApi({ notificationsEnabled: enabled });
+  }, []);
+
+  const setSinceLastVisitDismissedSeq = useCallback((seq: number) => {
+    const safe = Number.isFinite(seq) && seq >= 0 ? Math.floor(seq) : 0;
+    setSinceLastVisitDismissedSeqState(safe);
+    try {
+      window.localStorage.setItem("sd-since-last-visit-dismissed-seq", String(safe));
+    } catch {
+      // Ignore storage failures.
+    }
+    void writeLocalPreferencesApi({ sinceLastVisitDismissedSeq: safe });
+  }, []);
+
+  const hydrateFromHost = useCallback((prefs: LocalPreferences) => {
+    if (
+      prefs.appearance === "light" ||
+      prefs.appearance === "dark" ||
+      prefs.appearance === "auto"
+    ) {
+      setAppearanceState(prefs.appearance);
+      try {
+        window.localStorage.setItem("sd-yogurt-appearance", prefs.appearance);
+      } catch {
+        // Ignore storage failures.
+      }
+    }
+    if (
+      prefs.material === "neutral" ||
+      prefs.material === "paper" ||
+      prefs.material === "mist"
+    ) {
+      setMaterialState(prefs.material);
+      try {
+        window.localStorage.setItem("sd-yogurt-material", prefs.material);
+      } catch {
+        // Ignore storage failures.
+      }
+    }
+    if (typeof prefs.notificationsEnabled === "boolean") {
+      setNotificationsEnabledState(prefs.notificationsEnabled);
+      try {
+        window.localStorage.setItem(
+          "sd-notifications-enabled",
+          String(prefs.notificationsEnabled)
+        );
+      } catch {
+        // Ignore storage failures.
+      }
+    }
+    if (
+      typeof prefs.sinceLastVisitDismissedSeq === "number" &&
+      Number.isSafeInteger(prefs.sinceLastVisitDismissedSeq) &&
+      prefs.sinceLastVisitDismissedSeq >= 0
+    ) {
+      setSinceLastVisitDismissedSeqState(prefs.sinceLastVisitDismissedSeq);
+      try {
+        window.localStorage.setItem(
+          "sd-since-last-visit-dismissed-seq",
+          String(prefs.sinceLastVisitDismissedSeq)
+        );
+      } catch {
+        // Ignore storage failures.
+      }
     }
   }, []);
 
@@ -102,6 +214,11 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       setAppearance,
       material,
       setMaterial,
+      notificationsEnabled,
+      setNotificationsEnabled,
+      sinceLastVisitDismissedSeq,
+      setSinceLastVisitDismissedSeq,
+      hydrateFromHost,
       toasts,
       pushToast,
       dismissToast,
@@ -109,7 +226,21 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       setHostLocked,
       hostLockedRef,
     }),
-    [appearance, setAppearance, material, setMaterial, toasts, pushToast, dismissToast, hostLocked]
+    [
+      appearance,
+      setAppearance,
+      material,
+      setMaterial,
+      notificationsEnabled,
+      setNotificationsEnabled,
+      sinceLastVisitDismissedSeq,
+      setSinceLastVisitDismissedSeq,
+      hydrateFromHost,
+      toasts,
+      pushToast,
+      dismissToast,
+      hostLocked,
+    ]
   );
 
   return (

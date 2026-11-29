@@ -32,7 +32,7 @@ function formatResultValue(value: unknown): string | null {
     return String(value);
   }
   if (Array.isArray(value)) {
-    return `${value.length} item(s)`;
+    return `${value.length} ${value.length === 1 ? "item" : "items"}`;
   }
   return null;
 }
@@ -156,7 +156,7 @@ export function CommandOutboxPanel() {
         <Receipt
           record={record}
           onLookup={
-            outbox.lifecycle === "unknown"
+            outbox.lifecycle === "unknown" || outbox.lifecycle === "accepted"
               ? () => {
                   void lookupUnknownCommand();
                 }
@@ -164,6 +164,38 @@ export function CommandOutboxPanel() {
           }
           pending={outbox.lifecycle === "submitting"}
         />
+
+        {outbox.lifecycle === "accepted" && elapsedSec >= 15 ? (
+          <Inline justify="between" align="center" wrap>
+            <Text variant="help">
+              Still awaiting daemon receipt. Check status now or clear the local lock if the
+              command is no longer active.
+            </Text>
+            <ButtonGroup label="Accepted command recovery" justify="end">
+              <Button
+                emphasis="quiet"
+                size="compact"
+                shape="pill"
+                disabled={!canRetryOrDiscard}
+                onClick={() => {
+                  void discardPendingCommand();
+                }}
+              >
+                Discard draft
+              </Button>
+              <Button
+                emphasis="soft"
+                size="compact"
+                shape="pill"
+                onClick={() => {
+                  void lookupUnknownCommand();
+                }}
+              >
+                Check status
+              </Button>
+            </ButtonGroup>
+          </Inline>
+        ) : null}
 
         {outbox.lifecycle === "not_found_retry_choice" ? (
           <Inline justify="between" align="center" wrap>

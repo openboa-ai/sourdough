@@ -235,6 +235,12 @@ export function RouterProvider({ children }: { children: ReactNode }) {
 
       if (nextPath !== prevSplit.pathname) {
         notifyPathChange(nextPath, prevSplit.pathname);
+        const scrollWrap = document.querySelector<HTMLElement>(".sd-main-wrap");
+        if (scrollWrap && typeof scrollWrap.scrollTo === "function") {
+          scrollWrap.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
+        } else if (scrollWrap) {
+          scrollWrap.scrollTop = 0;
+        }
         if (typeof window.scrollTo === "function") {
           window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
         }

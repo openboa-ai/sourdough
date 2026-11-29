@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Badge,
   Button,
   Card,
   EmptyResult,
   FilterBar,
-  Inline,
   PageHeader,
   Result,
   SegmentedControl,
@@ -89,6 +87,22 @@ export function AgentsActivityView() {
   const { workingCount, waitingCount, readyCount, blockedCount, archivedCount } =
     useMemo(() => summarizeAgentStatuses(nodes), [nodes]);
 
+  const statusOptions = useMemo(() => {
+    const opts: Array<{ id: StatusFilter; label: string }> = [
+      { id: "all", label: `All (${nodes.length})` },
+      { id: "working", label: `Working (${workingCount})` },
+      { id: "waiting", label: `Waiting (${waitingCount})` },
+      { id: "ready", label: `Ready (${readyCount})` },
+    ];
+    if (blockedCount > 0) {
+      opts.push({ id: "blocked", label: `Blocked (${blockedCount})` });
+    }
+    if (archivedCount > 0) {
+      opts.push({ id: "archived", label: `Archived (${archivedCount})` });
+    }
+    return opts;
+  }, [nodes.length, workingCount, waitingCount, readyCount, blockedCount, archivedCount]);
+
   const openAgent = useCallback(
     (agentId: string) => {
       navigate(`/agents/${encodeURIComponent(agentId)}`, {
@@ -131,10 +145,10 @@ export function AgentsActivityView() {
   }
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader
         title="Agents"
-        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${data.edges.length} ${data.edges.length === 1 ? "active interaction" : "active interactions"} · Select any agent to inspect Desk, Authority & Activity`}
+        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${pairGroups.length} ${pairGroups.length === 1 ? "interaction pair" : "interaction pairs"} · Select any agent to inspect Desk, Authority & Activity`}
         action={
           <div className="sd-intrinsic">
             <SegmentedControl
@@ -150,32 +164,6 @@ export function AgentsActivityView() {
         }
       />
 
-      <Inline gap={8} align="center" wrap aria-label="Agent team live status summary">
-        <Badge tone="brand" variant="soft" dot={false}>
-          {workingCount} Working
-        </Badge>
-        <Badge tone="warning" variant="soft" dot={false}>
-          {waitingCount} Waiting
-        </Badge>
-        <Badge tone="success" variant="soft" dot={false}>
-          {readyCount} Ready
-        </Badge>
-        {blockedCount > 0 ? (
-          <Badge tone="danger" variant="soft" dot={false}>
-            {blockedCount} Blocked
-          </Badge>
-        ) : null}
-        {archivedCount > 0 ? (
-          <Badge tone="neutral" variant="outline" dot={false}>
-            {archivedCount} Archived
-          </Badge>
-        ) : null}
-        <Badge tone="neutral" variant="soft" dot={false}>
-          {pairGroups.length}{" "}
-          {pairGroups.length === 1 ? "Interaction Pair" : "Interaction Pairs"}
-        </Badge>
-      </Inline>
-
       <FilterBar
         label="Filter agents"
         hiddenLabel
@@ -189,12 +177,7 @@ export function AgentsActivityView() {
             label="Filter agents by live status"
             value={statusFilter}
             onValueChange={(next) => setStatusFilter(next as StatusFilter)}
-            options={[
-              { id: "all", label: `All (${data.nodes.length})` },
-              { id: "working", label: `Working (${workingCount})` },
-              { id: "waiting", label: `Waiting (${waitingCount})` },
-              { id: "ready", label: `Ready (${readyCount})` },
-            ]}
+            options={statusOptions}
           />
         </div>
       </FilterBar>

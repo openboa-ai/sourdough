@@ -26,7 +26,7 @@ import {
 } from "@openboa/yogurt";
 import { normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentEdgeItem, AgentNodeItem } from "../../../api/types";
-import { formatMinorCurrency } from "../../../lib/format";
+import { formatLiveStatusLabel, formatMinorCurrency } from "../../../lib/format";
 import { useRouter } from "../../../state/store";
 import {
   buildGraphRows,
@@ -447,6 +447,11 @@ export function AgentGraphCanvas({
         node.agent_id !== activeAgentId &&
         !connectedNeighbors.has(node.agent_id));
     const dutyLabel = node.active_run?.duty_kind ?? "Running work turn";
+    const statusLabel = formatLiveStatusLabel(
+      node.live_status,
+      node.waiting_on,
+      node.archived
+    );
 
     return (
       <div
@@ -465,7 +470,7 @@ export function AgentGraphCanvas({
           data-focused={isFocused ? "true" : "false"}
           data-dimmed={isDimmed ? "true" : "false"}
           className="yg-card sd-graph-node-card"
-          aria-label={`${node.display_name}, ${node.role_label}, ${node.live_status}, ${node.current_task}`}
+          aria-label={`${node.display_name}, ${node.role_label}, ${statusLabel}, ${node.current_task}`}
           onClick={() => onOpenAgent(node.agent_id)}
           onKeyDown={(event) => handleCellKeyDown(event, rowIdx, colIdx, node.agent_id)}
           onMouseEnter={() => setHoveredAgent(node.agent_id)}
@@ -488,7 +493,7 @@ export function AgentGraphCanvas({
                   state={node.avatar_state}
                   animated={animateAvatars}
                   size={34}
-                  label={`${node.display_name} (${node.live_status})`}
+                  label={`${node.display_name} (${statusLabel})`}
                 />
                 <div className="sd-graph-card-titles">
                   <Text variant="body" className="sd-graph-card-name">
@@ -503,7 +508,7 @@ export function AgentGraphCanvas({
                   </Badge>
                 </div>
               </div>
-              <Status tone={statusToneFor(node.live_status)}>{node.live_status}</Status>
+              <Status tone={statusToneFor(node.live_status)}>{statusLabel}</Status>
             </div>
 
             <Text variant="help">{node.current_task}</Text>

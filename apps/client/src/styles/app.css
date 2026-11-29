@@ -3,26 +3,42 @@
      Zero literal colors, zero gradients, zero static card shadows, @container responsive. */
 
   .sd-stage {
-    min-block-size: 100dvh;
+    block-size: 100dvh;
+    overflow: hidden;
     background: var(--yg-surface);
     color: var(--yg-text);
   }
 
   .sd-stage > .yg-sidebar-layout {
-    min-block-size: 100dvh;
+    block-size: 100dvh;
+    overflow: hidden;
     background: var(--yg-surface);
   }
 
   .sd-stage > .yg-sidebar-layout > .yg-sidebar-panel {
     background: var(--yg-surface);
     border-inline-end: 1px solid var(--yg-border-subtle);
+    padding: var(--boa-space-10);
+    gap: var(--boa-space-10);
+  }
+
+  .sd-stage > .yg-sidebar-layout > .yg-sidebar-main {
+    display: flex;
+    flex-direction: column;
+    block-size: 100%;
+    min-block-size: 0;
+    overflow: hidden;
   }
 
   .sd-stage > .yg-sidebar-layout > .yg-sidebar-panel > .yg-sidebar-header {
-    min-block-size: var(--boa-control-spacious);
-    padding-inline: var(--boa-space-10);
+    min-block-size: var(--boa-control-compact);
+    padding-inline: var(--boa-space-8);
     display: flex;
     align-items: center;
+  }
+
+  [data-desktop-host="macos"] .sd-stage > .yg-sidebar-layout > .yg-sidebar-panel > .yg-sidebar-header {
+    padding-block-start: var(--boa-space-32);
   }
 
   .sd-brand-title {
@@ -34,8 +50,9 @@
   }
 
   .sd-topbar {
-    min-block-size: var(--boa-space-48);
-    padding-block: var(--boa-space-6);
+    flex: 0 0 auto;
+    min-block-size: 40px;
+    padding-block: var(--boa-space-4);
     padding-inline: var(--boa-space-16);
     background: var(--yg-canvas);
     border-block-end: 1px solid var(--yg-border-subtle);
@@ -43,8 +60,18 @@
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    row-gap: var(--boa-space-6);
+    row-gap: var(--boa-space-4);
     gap: var(--yg-gap-inline);
+  }
+
+  .yg-sidebar-layout[data-panel="full"] .sd-topbar-approvals {
+    display: none;
+  }
+
+  /* Ensure disabled SegmentedControl buttons remain legible in both Light & Dark */
+  .sd-stage .yg-segment button:disabled {
+    color: var(--yg-text-disabled);
+    opacity: 0.85;
   }
 
   .sd-brand-link,
@@ -99,54 +126,126 @@
   }
 
   .sd-main-wrap {
+    flex: 1 1 auto;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
     container-type: inline-size;
     inline-size: 100%;
   }
 
   .sd-main {
-    padding: var(--boa-space-20) var(--boa-space-24) var(--boa-space-40, 40px);
-    max-inline-size: 1380px;
+    padding: var(--boa-space-12) var(--boa-space-20) var(--boa-space-24);
+    max-inline-size: 1420px;
     inline-size: 100%;
     margin-inline: auto;
     display: flex;
     flex-direction: column;
-    gap: var(--yg-gap-panel);
+    gap: var(--boa-space-12);
   }
 
   /* Responsive container grids (Yogurt AP-06: @container instead of @media) */
   .sd-kpi-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: var(--boa-space-12);
+    gap: var(--boa-space-10);
   }
 
   .sd-two-col {
     display: grid;
     grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
-    gap: var(--yg-gap-panel);
+    gap: var(--boa-space-12);
     align-items: start;
   }
 
   .sd-split-equal {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--yg-gap-panel);
+    gap: var(--boa-space-12);
     align-items: start;
   }
 
   .sd-tier-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--boa-space-12);
+    gap: var(--boa-space-10);
     align-items: stretch;
   }
 
   .sd-messages-shell {
     display: grid;
-    grid-template-columns: 280px minmax(0, 1fr);
-    gap: var(--yg-gap-panel);
-    min-block-size: calc(100dvh - 168px);
+    grid-template-columns: 264px minmax(0, 1fr);
+    gap: var(--boa-space-12);
+    min-block-size: calc(100dvh - 148px);
     align-items: stretch;
+  }
+
+  /* Compact 1-row clickable Paper Book switcher strip */
+  .sd-book-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--boa-space-8);
+    align-items: stretch;
+  }
+
+  .sd-book-pill {
+    flex: 1 1 240px;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--boa-space-4);
+    padding: var(--boa-space-8) var(--boa-space-12);
+    border-radius: var(--yg-radius-panel);
+    border: 1px solid var(--yg-border-subtle);
+    background: var(--yg-raised);
+    color: var(--yg-text);
+    text-align: start;
+    cursor: pointer;
+    transition: border-color var(--yg-motion-settle), background-color var(--yg-motion-settle);
+  }
+
+  .sd-book-pill:hover {
+    border-color: var(--yg-border-control);
+  }
+
+  .sd-book-pill[data-selected="true"] {
+    border-color: var(--yg-brand-border);
+    background: var(--yg-brand-soft);
+  }
+
+  .sd-book-pill:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1.5px var(--yg-focus-ring), 0 0 0 3.5px var(--yg-focus-halo);
+  }
+
+  .sd-book-pill-top,
+  .sd-book-pill-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--boa-space-8);
+    min-inline-size: 0;
+  }
+
+  .sd-book-pill-name {
+    font-weight: 560;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sd-bridge-total {
+    font-weight: 600;
+  }
+
+  .sd-advisory-caption {
+    padding-block-end: var(--boa-space-6);
+    border-block-end: 1px solid var(--yg-border-subtle);
+  }
+
+  .sd-since-last-visit {
+    border: 1px solid var(--yg-border-subtle);
+    border-radius: var(--yg-radius-panel);
   }
 
   @container (width < 980px) {
@@ -181,6 +280,11 @@
     justify-self: start;
   }
 
+  .sd-stage .yg-page-header-detail,
+  .sd-stage .yg-page-header p {
+    max-inline-size: none;
+  }
+
   /* Executive KPI typography & motion */
   .sd-kpi-card {
     grid-template-rows: 1fr;
@@ -191,12 +295,12 @@
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    gap: var(--yg-gap-control);
+    gap: var(--boa-space-4);
     block-size: 100%;
   }
 
   .sd-kpi-mid {
-    min-block-size: 32px;
+    min-block-size: 24px;
     display: flex;
     align-items: center;
   }
@@ -264,7 +368,7 @@
 
   .sd-kpi-spark {
     inline-size: 100%;
-    block-size: 32px;
+    block-size: 24px;
     display: block;
     overflow: visible;
   }
@@ -326,7 +430,7 @@
 
   .sd-chart-yaxis {
     position: relative;
-    block-size: 200px;
+    block-size: 172px;
     min-inline-size: 52px;
   }
 
@@ -364,7 +468,7 @@
 
   .sd-chart-svg {
     inline-size: 100%;
-    block-size: 200px;
+    block-size: 172px;
     display: block;
     cursor: crosshair;
     touch-action: pan-y;
@@ -436,7 +540,7 @@
     display: inline-block;
     inline-size: 14px;
     block-size: 2px;
-    border-radius: 1px;
+    border-radius: var(--yg-radius-pill);
     background: var(--yg-brand-ink);
     vertical-align: middle;
   }
@@ -454,29 +558,13 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: var(--boa-space-12);
-    min-block-size: 184px;
-    padding: var(--boa-space-24) var(--boa-space-16);
+    gap: var(--boa-space-10);
+    min-block-size: 156px;
+    padding: var(--boa-space-20) var(--boa-space-16);
     border-radius: var(--yg-radius-panel);
     border: 1px dashed var(--yg-border-control);
     background: var(--yg-surface);
     text-align: center;
-  }
-
-  .sd-book-row-selected {
-    background: var(--yg-brand-soft);
-  }
-
-  .sd-book-row-clickable {
-    cursor: pointer;
-  }
-
-  .sd-book-row-clickable:hover {
-    background: var(--yg-surface);
-  }
-
-  .sd-book-row-selected:hover {
-    background: var(--yg-brand-soft);
   }
 
   .sd-chart-gap {
@@ -783,6 +871,30 @@
     min-inline-size: 0;
     inline-size: 100%;
     max-inline-size: 100%;
+  }
+
+  /* Single-border framing for tables inside titled cards + SR-only duplicate caption */
+  .sd-ledger-card .yg-table-scroll {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .sd-ledger-card .yg-table > caption {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .sd-stage .yg-table th,
+  .sd-stage .yg-table td {
+    padding-block: var(--boa-space-6);
   }
 
   .yg-table-scroll .yg-table :is(td[data-kind="numeric"], td[data-numeric="true"], td[data-kind="role"], td[data-nowrap="true"]) {

@@ -261,7 +261,7 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
 
     const { container } = render(
       <Providers>
-        <AgentDeskAuthoritySection data={SAMPLE_DETAIL} runtimeState="available" />
+        <AgentDeskAuthoritySection data={SAMPLE_DETAIL} />
         <AgentMethodsTab
           activeMethods={SAMPLE_DETAIL.active_methods ?? []}
           activeSnapshotId={SAMPLE_DETAIL.active_snapshot_id ?? null}

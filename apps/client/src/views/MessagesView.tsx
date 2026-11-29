@@ -42,10 +42,12 @@ import type {
 } from "../api/types";
 import { useProjection } from "../api/useProjection";
 import {
+  formatLiveStatusLabel,
   formatMinorCurrency,
   formatNsClock,
   formatRelativeNs,
   newCommandId,
+  safeIsoFromNs,
 } from "../lib/format";
 import {
   useControlPlane,
@@ -563,6 +565,11 @@ export function MessagesView() {
   const ceoMsgs = data.ceo_thread.messages;
   const lastCeoMsg = ceoMsgs[ceoMsgs.length - 1];
   const ceoDisplayName = data.ceo_thread.ceo_display_name || "Founder · CEO";
+  const ceoAvatarState = data.ceo_thread.ceo_avatar_state ?? "ready";
+  const ceoStatusLabel = formatLiveStatusLabel(
+    data.ceo_thread.ceo_live_status,
+    data.ceo_thread.ceo_waiting_on
+  );
   const sendingCeo =
     outbox.intent?.command_type === "send_ceo_message" &&
     (outbox.lifecycle === "submitting" || outbox.lifecycle === "accepted");
@@ -620,7 +627,7 @@ export function MessagesView() {
     : null;
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader
         title="Company Messages"
         detail="Direct advisory channel with the CEO and observable internal company channels"
@@ -636,15 +643,15 @@ export function MessagesView() {
                 agent={{
                   id: "ceo-direct",
                   name: data.ceo_thread.ceo_display_name,
-                  role: "Direct 1:1",
-                  state: sendingCeo ? "working" : "ready",
+                  role: `Direct 1:1 · ${ceoStatusLabel}`,
+                  state: sendingCeo ? "working" : ceoAvatarState,
                   art: normalizeAvatarVariant(data.ceo_thread.ceo_avatar_variant),
                   preview: `${formatMessageCount(ceoMsgs.length)} · ${
                     hasBoardControl ? "Writable" : "Read-only"
                   }`,
                   time: lastCeoMsg ? formatRelativeNs(lastCeoMsg.recorded_at_ns) : undefined,
                   dateTime: lastCeoMsg
-                    ? new Date(lastCeoMsg.recorded_at_ns / 1_000_000).toISOString()
+                    ? safeIsoFromNs(lastCeoMsg.recorded_at_ns)
                     : undefined,
                   unread: unreadCeoReply && !isCeoThread,
                 }}
@@ -680,6 +687,7 @@ export function MessagesView() {
                     const lastMsg = ch.messages[ch.messages.length - 1];
                     const observedNs = liveChannelActivityNs[ch.channel_id];
                     const isUnread = unreadChannelIds.has(ch.channel_id);
+                    const observedIso = safeIsoFromNs(observedNs);
                     return (
                       <li key={ch.channel_id} className="yg-list-item sd-channel-item">
                         <ThreadRow
@@ -690,10 +698,10 @@ export function MessagesView() {
                             preview: lastMsg
                               ? `${lastMsg.sender_name}: ${lastMsg.body}`
                               : formatMessageCount(ch.message_count),
-                            ...(observedNs
+                            ...(observedIso
                               ? {
                                   updatedAt: {
-                                    dateTime: new Date(observedNs / 1_000_000).toISOString(),
+                                    dateTime: observedIso,
                                     label: formatRelativeNs(observedNs),
                                   },
                                 }
@@ -719,21 +727,21 @@ export function MessagesView() {
           </Stack>
         </Card>
 
-        <Card variant="raised" className="sd-thread-pane">
+        <Card variant="raised" density="compact" className="sd-thread-pane">
           {isCeoThread ? (
-            <Stack gap={12} className="sd-thread-stack">
+            <Stack gap={8} className="sd-thread-stack">
               <Inline justify="between" align="center" wrap>
-                <Inline gap={12} align="center">
+                <Inline gap={8} align="center">
                   <AgentAvatar
                     agent={normalizeAvatarVariant(data.ceo_thread.ceo_avatar_variant)}
-                    state={sendingCeo ? "working" : "ready"}
-                    size={36}
+                    state={sendingCeo ? "working" : ceoAvatarState}
+                    size={34}
                     label={data.ceo_thread.ceo_display_name}
                   />
                   <Stack gap={2}>
                     <Heading level={2}>{data.ceo_thread.ceo_display_name}</Heading>
                     <Text variant="meta">
-                      Direct 1:1 Board ↔ CEO Line · Sole writable channel
+                      Direct 1:1 Board ↔ CEO Line · {ceoStatusLabel}
                     </Text>
                   </Stack>
                 </Inline>
@@ -742,9 +750,9 @@ export function MessagesView() {
                 </Badge>
               </Inline>
 
-              <Notice title="Advisory boundary" tone="neutral">
+              <Text variant="help" className="sd-advisory-caption">
                 {data.ceo_thread.advisory_notice}
-              </Notice>
+              </Text>
 
               <div className="sd-thread-scroll">
                 {ceoMsgs.length === 0 ? (
@@ -773,7 +781,7 @@ export function MessagesView() {
                           <Message
                             speaker={msg.sender_name}
                             time={formatNsClock(msg.recorded_at_ns)}
-                            dateTime={new Date(msg.recorded_at_ns / 1_000_000).toISOString()}
+                            dateTime={safeIsoFromNs(msg.recorded_at_ns) ?? ""}
                             variant={msg.sender_kind === "board" ? "sent" : "received"}
                           >
                             <Stack gap={6}>
@@ -798,9 +806,11 @@ export function MessagesView() {
                                 )
                               ) : null}
                               <Text variant="body">{msg.body}</Text>
-                              <Text variant="meta" className="sd-tabular">
-                                {formatDeliveryState(msg.delivery_state)}
-                              </Text>
+                              {msg.sender_kind === "board" ? (
+                                <Text variant="meta" className="sd-tabular">
+                                  {formatDeliveryState(msg.delivery_state)}
+                                </Text>
+                              ) : null}
                             </Stack>
                           </Message>
                         </div>

@@ -7,7 +7,7 @@ export interface DomainNavItem {
   icon: IconName;
   shortcut?: string;
   keywords: string[];
-  matches: (pathname: string) => boolean;
+  matches: (pathname: string, searchParams?: URLSearchParams) => boolean;
 }
 
 export interface DomainModuleDefinition {
@@ -36,7 +36,7 @@ export const TRADING_DOMAIN_MODULE: DomainModuleDefinition = {
     {
       id: "trading-live",
       label: "Live Trading",
-      path: "/",
+      path: "/trading/live",
       icon: "chart",
       shortcut: "G L",
       keywords: [
@@ -48,7 +48,8 @@ export const TRADING_DOMAIN_MODULE: DomainModuleDefinition = {
         "Qualification",
         "Binance",
       ],
-      matches: (p) => p === "/" || p === "/trading/live",
+      matches: (p, sp) =>
+        p === "/trading/live" || (p.startsWith("/orders/") && sp?.get("env") === "live"),
     },
     {
       id: "trading-paper",
@@ -66,7 +67,8 @@ export const TRADING_DOMAIN_MODULE: DomainModuleDefinition = {
         "Performance",
         "PnL",
       ],
-      matches: (p) => p === "/trading/paper" || p.startsWith("/orders/"),
+      matches: (p, sp) =>
+        p === "/trading/paper" || (p.startsWith("/orders/") && sp?.get("env") !== "live"),
     },
     {
       id: "trading-strategies",

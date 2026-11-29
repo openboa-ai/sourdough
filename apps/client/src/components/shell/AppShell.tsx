@@ -17,6 +17,7 @@ import {
   useRouter,
 } from "../../state/store";
 import { CommandOutboxPanel } from "../CommandOutboxPanel";
+import { SinceLastVisitBanner } from "../SinceLastVisitBanner";
 import { AppSidebar } from "./AppSidebar";
 import { AppTopbar } from "./AppTopbar";
 import {
@@ -62,8 +63,31 @@ export function AppShell({ children }: { children: ReactNode }) {
     setHostLocked(true);
   }, [setHostLocked]);
 
+  // Expose host-lock callback for native macOS screen lock / sleep bridge.
+  useEffect(() => {
+    const win = window as unknown as { __sdLockScreen?: () => void };
+    win.__sdLockScreen = handleRequestLock;
+    return () => {
+      if (win.__sdLockScreen === handleRequestLock) {
+        delete win.__sdLockScreen;
+      }
+    };
+  }, [handleRequestLock]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "l"
+      ) {
+        event.preventDefault();
+        if (!hostLocked) {
+          handleRequestLock();
+        }
+        return;
+      }
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "k") {
         if (hostLocked) {
           event.preventDefault();
@@ -113,7 +137,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         const chordTargets: Record<string, string> = {
           ...(tradingActive
             ? {
-                l: homeMode === "multi_overview" ? "/trading/live" : "/",
+                l: "/trading/live",
                 p: "/trading/paper",
                 s: "/trading/strategies",
               }
@@ -140,7 +164,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [commandOpen, hostLocked, navigate, tradingActive, homeMode]);
+  }, [commandOpen, handleRequestLock, hostLocked, navigate, tradingActive, homeMode]);
 
   return (
     <>
@@ -150,7 +174,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <SidebarLayout
           label="Sourdough Board Client"
           navigation={<AppSidebar />}
-          width="16.75rem"
+          width="13rem"
           compactAt={860}
           variant="flat"
           collapse="hide"
@@ -204,6 +228,8 @@ export function AppShell({ children }: { children: ReactNode }) {
                   Affected operations remain gated while unrestricted company work continues undisturbed.
                 </Notice>
               ) : null}
+
+              {linkState !== "unauthorized" ? <SinceLastVisitBanner /> : null}
 
               {linkState !== "unauthorized" ? <CommandOutboxPanel /> : null}
 

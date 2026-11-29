@@ -142,10 +142,24 @@ export function CommandPalette({
     },
     {
       id: "nav:/audit",
-      label: "Audit",
+      label: "Audit Log",
       hint: "System",
       icon: "folder",
-      keywords: ["Audit", "Log", "Evaluations", "Lineage", "Daemon", "Diagnostics", "Events"],
+      keywords: ["Audit", "Log", "Events", "Leases", "Conditions", "Bindings"],
+    },
+    {
+      id: "nav:/evals",
+      label: "Learning & Evals",
+      hint: "System",
+      icon: "puzzle",
+      keywords: ["Evaluations", "Learning", "Methods", "RSI", "Transfer", "Lineage", "DAG"],
+    },
+    {
+      id: "nav:/daemon",
+      label: "Daemon Diagnostics",
+      hint: "System",
+      icon: "clock",
+      keywords: ["Daemon", "Diagnostics", "Health", "Scheduler", "Resident", "Ticks"],
     },
     {
       id: "nav:/settings",
@@ -153,7 +167,7 @@ export function CommandPalette({
       hint: "System",
       icon: "sliders",
       shortcut: "G ,",
-      keywords: ["Settings", "Appearance", "Material", "Modules", "RBAC", "Privacy"],
+      keywords: ["Settings", "Appearance", "Material", "Modules", "RBAC", "Privacy", "Notifications"],
     },
     {
       id: "action:theme",
@@ -167,6 +181,7 @@ export function CommandPalette({
       label: "Lock Board Client Screen",
       hint: "Privacy",
       icon: "close",
+      shortcut: "⇧⌘L",
       keywords: ["Lock", "Privacy", "Shield", "Screen"],
     },
   ];

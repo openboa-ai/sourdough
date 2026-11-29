@@ -121,7 +121,7 @@ export function ChartSvg({
     return () => ro.disconnect();
   }, [visiblePoints.length]);
 
-  const geom = useMemo(() => computeChartGeometry(plotWidth), [plotWidth]);
+  const geom = useMemo(() => computeChartGeometry(plotWidth, 172), [plotWidth]);
 
   const yLayout = useMemo(
     () => computeYTicks(domain, geom, unit, currency),

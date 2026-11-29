@@ -4,7 +4,6 @@ import {
   AgentAvatar,
   Button,
   Inline,
-  Navbar,
   PageHeader,
   Result,
   Skeleton,
@@ -12,7 +11,6 @@ import {
   Status,
   Tabs,
   Text,
-  type RuntimeState,
 } from "@openboa/yogurt";
 import { normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentDetailProjection, ApprovalQuestionItem } from "../../../api/types";
@@ -23,7 +21,11 @@ import {
 } from "../../../components/ContextualApprovalCard";
 import { ControlledInlineConfirm } from "../../../components/ControlledInlineConfirm";
 import { SpaBreadcrumb } from "../../../components/SpaBreadcrumb";
-import { formatMinorCurrency, newCommandId } from "../../../lib/format";
+import {
+  formatLiveStatusLabel,
+  formatMinorCurrency,
+  newCommandId,
+} from "../../../lib/format";
 import {
   useControlPlane,
   useEscapeBack,
@@ -106,7 +108,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
         map.set(h.recipient_id, h.recipient_name);
       }
     }
-    if (meta?.founder_id) {
+    if (meta?.founder_id && !map.has(meta.founder_id)) {
       map.set(meta.founder_id, "Founder · CEO");
     }
     map.set(activeData.profile.agent_id, activeData.profile.display_name);
@@ -149,21 +151,27 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
 
   const profile = activeData.profile;
   const activeRun = profile.active_run;
-
-  const runtimeState: RuntimeState = profile.archived
-    ? "offline"
-    : activeRun?.status === "running"
-      ? "working"
-      : activeRun?.status === "waiting"
-        ? "waiting"
-        : "available";
+  const waitingOn = profile.waiting_on ?? null;
+  const unifiedStatusLabel = formatLiveStatusLabel(
+    profile.live_status,
+    waitingOn,
+    profile.archived
+  );
 
   const canInterruptRun =
     canWrite &&
     Boolean(meta?.supported_commands?.interrupt_run?.includes("work-command-v1"));
 
   const taskBannerLabel = activeRun
-    ? `${profile.display_name} is ${activeRun.status === "running" ? "executing" : "waiting on"} ${activeRun.duty_kind} · Fence #${activeRun.fencing_token}${
+    ? `${profile.display_name} is ${
+        activeRun.status === "running"
+          ? `executing ${activeRun.duty_kind}`
+          : waitingOn?.kind === "peer"
+            ? `waiting on ${waitingOn.agent_name} (${activeRun.duty_kind})`
+            : waitingOn?.kind === "board"
+              ? `awaiting Board decision (${waitingOn.title})`
+              : `waiting on ${activeRun.duty_kind}`
+      } · Fence #${activeRun.fencing_token}${
         activeRun.budget_ceiling_minor > 0
           ? ` · Cap ${formatMinorCurrency(activeRun.budget_ceiling_minor)}`
           : ""
@@ -183,31 +191,35 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
   const effectiveTab = activeTab === "sandbox" && !showSandboxTab ? "work" : activeTab;
 
   return (
-    <Stack gap={16}>
-      <Navbar
-        variant="back"
-        label="Back to Agents"
-        onBack={() => navigate("/agents", { focusReturnId: profile.agent_id })}
-      />
-
-      <SpaBreadcrumb
-        focusReturnId={profile.agent_id}
-        items={[
-          { id: "agents", label: "Agents", href: "/agents" },
-          {
-            id: profile.agent_id,
-            label: profile.display_name,
-            href: `/agents/${encodeURIComponent(profile.agent_id)}`,
-          },
-        ]}
-      />
+    <Stack gap={12}>
+      <Inline justify="between" align="center" gap={8} wrap>
+        <SpaBreadcrumb
+          focusReturnId={profile.agent_id}
+          items={[
+            { id: "agents", label: "Agents", href: "/agents" },
+            {
+              id: profile.agent_id,
+              label: profile.display_name,
+              href: `/agents/${encodeURIComponent(profile.agent_id)}`,
+            },
+          ]}
+        />
+        <Button
+          emphasis="quiet"
+          size="compact"
+          shape="pill"
+          onClick={() => navigate("/agents", { focusReturnId: profile.agent_id })}
+        >
+          Back to Agents
+        </Button>
+      </Inline>
 
       <PageHeader
         leading={
           <AgentAvatar
             agent={normalizeAvatarVariant(profile.avatar_variant)}
             state={profile.avatar_state}
-            size={44}
+            size={40}
             label={profile.display_name}
           />
         }
@@ -218,16 +230,36 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
             <Status
               tone={detailStatusTone(
                 profile.archived,
-                activeRun?.status,
+                activeRun?.status ?? profile.live_status,
                 profile.onboarding_state
               )}
             >
-              {profile.archived
-                ? "Archived"
-                : activeRun
-                  ? activeRun.status
-                  : "Standing watch"}
+              {unifiedStatusLabel}
             </Status>
+            {waitingOn?.kind === "peer" ? (
+              <Button
+                emphasis="quiet"
+                size="compact"
+                shape="pill"
+                onClick={() =>
+                  navigate(`/agents/${encodeURIComponent(waitingOn.agent_id)}`)
+                }
+              >
+                Open {waitingOn.agent_name}
+              </Button>
+            ) : waitingOn?.kind === "board" ? (
+              <Button
+                emphasis="soft"
+                tone="brand"
+                size="compact"
+                shape="pill"
+                onClick={() =>
+                  navigate(`/approvals/${encodeURIComponent(waitingOn.question_id)}`)
+                }
+              >
+                Review Approval
+              </Button>
+            ) : null}
             <Button
               emphasis="soft"
               size="compact"
@@ -340,7 +372,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
 
       <ContextualApprovalList questions={agentApprovals} />
 
-      <AgentDeskAuthoritySection data={activeData} runtimeState={runtimeState} />
+      <AgentDeskAuthoritySection data={activeData} />
 
       <Tabs
         label="Agent individual activity"

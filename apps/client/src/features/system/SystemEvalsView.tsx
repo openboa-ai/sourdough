@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CopyButton } from "@openboa/yogurt/motion-copy-button";
 import {
   Badge,
   Button,
   Card,
   DataTable,
+  DisclosureRow,
   EmptyResult,
   FilterBar,
   Heading,
@@ -23,14 +24,67 @@ import {
 import type { SystemEvalsProjection } from "../../api/types";
 import { useProjection } from "../../api/useProjection";
 import { formatNsWithClock } from "../../lib/format";
+import { useRouter } from "../../state/store";
 import { MethodLearningPanel } from "./MethodLearningPanel";
 import { RsiTransferPanel } from "./RsiTransferPanel";
 
+const VALID_EVAL_TABS = new Set([
+  "method-learning",
+  "rsi-transfer",
+  "qualifications",
+  "dag",
+  "suites",
+]);
+
+function pickDefaultEvalTab(data: SystemEvalsProjection): string {
+  if ((data.method_deltas?.length ?? 0) + (data.method_activations?.length ?? 0) > 0) {
+    return "method-learning";
+  }
+  if ((data.rsi_transfer_summaries?.length ?? 0) > 0) {
+    return "rsi-transfer";
+  }
+  if (data.qualifications.length > 0) {
+    return "qualifications";
+  }
+  if (data.activations.length > 0) {
+    return "dag";
+  }
+  if (data.offline_evaluator.suites.length > 0) {
+    return "suites";
+  }
+  return "method-learning";
+}
+
 export function SystemEvalsView({ embedded = false }: { embedded?: boolean } = {}) {
+  const { routePathname, routeSearchParams, navigate } = useRouter();
   const { data, loading, error, refetch } =
     useProjection<SystemEvalsProjection>("system-evals");
-  const [activeTab, setActiveTab] = useState("qualifications");
+  const urlTab = routeSearchParams.get("tab");
+  const [activeTab, setActiveTab] = useState<string>(() =>
+    urlTab && VALID_EVAL_TABS.has(urlTab) ? urlTab : "method-learning"
+  );
+  const userPickedTabRef = useRef(Boolean(urlTab && VALID_EVAL_TABS.has(urlTab)));
   const [evalQuery, setEvalQuery] = useState("");
+
+  useEffect(() => {
+    if (urlTab && VALID_EVAL_TABS.has(urlTab)) {
+      userPickedTabRef.current = true;
+      setActiveTab(urlTab);
+    }
+  }, [urlTab]);
+
+  useEffect(() => {
+    if (!data || userPickedTabRef.current) return;
+    setActiveTab(pickDefaultEvalTab(data));
+  }, [data]);
+
+  const handleTabChange = (nextTab: string) => {
+    userPickedTabRef.current = true;
+    setActiveTab(nextTab);
+    if (!embedded && routePathname === "/evals") {
+      navigate(`/evals?tab=${encodeURIComponent(nextTab)}`, { replace: true });
+    }
+  };
 
   const filteredQuals = useMemo(() => {
     const q = evalQuery.trim().toLowerCase();
@@ -205,22 +259,24 @@ export function SystemEvalsView({ embedded = false }: { embedded?: boolean } = {
   }));
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       {!embedded ? (
         <PageHeader
-          title="Evaluations"
-          detail="Non-self-evaluated pass^3 tool qualifications, DAG blast-radius lineage, and isolated offline suites"
+          title="Learning & Evals"
+          detail="Method learning qualifications, RSI transfer verdicts, tool activation lineage, and isolated offline suites"
         />
       ) : null}
 
-      <Notice title="Isolated Offline Evaluator Boundary (offline-trial-registry-v1)" tone="neutral">
-        <Stack gap={4}>
+      <Notice title="Isolated Offline Evaluator Boundary" tone="neutral">
+        <Stack gap={6}>
           <Text variant="body">{data.offline_evaluator.isolated_notice}</Text>
           {!data.offline_evaluator.connected || data.offline_evaluator.suites.length === 0 ? (
-            <Text variant="help">
-              No offline evaluator store attached — pass --evaluator-store &lt;offline.sqlite&gt;
-              to serve-company-daemon to inspect isolated blind evaluation suites.
-            </Text>
+            <DisclosureRow label="Technical details" initiallyOpen={false}>
+              <Text variant="help" className="sd-mono">
+                Attach an offline evaluator store by passing --evaluator-store
+                &lt;offline.sqlite&gt; when starting the company daemon.
+              </Text>
+            </DisclosureRow>
           ) : null}
         </Stack>
       </Notice>
@@ -236,10 +292,34 @@ export function SystemEvalsView({ embedded = false }: { embedded?: boolean } = {
 
       <Tabs
         label="Evaluations and tool lineage"
-        presentation="pill"
+        presentation="underline"
         value={activeTab}
-        onValueChange={setActiveTab}
+        onValueChange={handleTabChange}
         items={[
+          {
+            id: "method-learning",
+            label: `Method Learning (${(data.method_deltas?.length ?? 0) + (data.method_activations?.length ?? 0)})`,
+            panel: activeTab === "method-learning" ? (
+              <MethodLearningPanel
+                deltas={data.method_deltas ?? []}
+                qualifications={data.method_qualifications ?? []}
+                activations={data.method_activations ?? []}
+                query={evalQuery}
+                onClearQuery={() => setEvalQuery("")}
+              />
+            ) : null,
+          },
+          {
+            id: "rsi-transfer",
+            label: `RSI Transfer (${data.rsi_transfer_summaries?.length ?? 0})`,
+            panel: activeTab === "rsi-transfer" ? (
+              <RsiTransferPanel
+                summaries={data.rsi_transfer_summaries ?? []}
+                query={evalQuery}
+                onClearQuery={() => setEvalQuery("")}
+              />
+            ) : null,
+          },
           {
             id: "qualifications",
             label: `Tool Qualifications (${filteredQuals.length})`,
@@ -247,6 +327,7 @@ export function SystemEvalsView({ embedded = false }: { embedded?: boolean } = {
               <Card
                 title="Review Tool Qualifications (pass^k)"
                 variant="raised"
+                density="compact"
                 className="sd-ledger-card"
               >
                 {data.qualifications.length === 0 ? (
@@ -263,16 +344,20 @@ export function SystemEvalsView({ embedded = false }: { embedded?: boolean } = {
             id: "dag",
             label: `Activation DAG (${filteredActs.length})`,
             panel: activeTab === "dag" ? (
-              <Card title="Tool Activation DAG & Quarantine Blast Radius" variant="raised">
+              <Card
+                title="Tool Activation DAG & Quarantine Blast Radius"
+                variant="raised"
+                density="compact"
+              >
                 {data.activations.length === 0 ? (
                   <Text variant="help">No review tool activations recorded yet.</Text>
                 ) : filteredActs.length === 0 ? (
                   <EmptyResult query={evalQuery} onClear={() => setEvalQuery("")} />
                 ) : (
-                  <Stack gap={12}>
+                  <Stack gap={8}>
                     {filteredActs.map((act) => (
                       <Surface key={act.request_id} variant="surface" density="compact">
-                        <Stack gap={8}>
+                        <Stack gap={6}>
                           <Inline justify="between" align="center" gap={8} wrap>
                             <Inline gap={6} align="center">
                               <Heading level={4} className="sd-mono">
@@ -321,47 +406,24 @@ export function SystemEvalsView({ embedded = false }: { embedded?: boolean } = {
             ) : null,
           },
           {
-            id: "method-learning",
-            label: `Method Learning (${(data.method_deltas?.length ?? 0) + (data.method_activations?.length ?? 0)})`,
-            panel: activeTab === "method-learning" ? (
-              <MethodLearningPanel
-                deltas={data.method_deltas ?? []}
-                qualifications={data.method_qualifications ?? []}
-                activations={data.method_activations ?? []}
-                query={evalQuery}
-                onClearQuery={() => setEvalQuery("")}
-              />
-            ) : null,
-          },
-          {
-            id: "rsi-transfer",
-            label: `RSI Transfer (${data.rsi_transfer_summaries?.length ?? 0})`,
-            panel: activeTab === "rsi-transfer" ? (
-              <RsiTransferPanel
-                summaries={data.rsi_transfer_summaries ?? []}
-                query={evalQuery}
-                onClearQuery={() => setEvalQuery("")}
-              />
-            ) : null,
-          },
-          {
             id: "suites",
             label: `Offline Suites (${filteredSuites.length})`,
             panel: activeTab === "suites" ? (
               <Card
-                title="Offline Blind Trial Suites (offline-trial-registry-v1)"
+                title="Offline Blind Trial Suites"
                 description={
                   data.offline_evaluator.connected
-                    ? "Connected read-only to external offline evaluator store (offline-trial-registry-v1)"
+                    ? "Connected read-only to external offline evaluator store"
                     : "No offline evaluator store attached to this daemon"
                 }
                 variant="raised"
+                density="compact"
                 className="sd-ledger-card"
               >
                 {data.offline_evaluator.suites.length === 0 ? (
                   <Text variant="help">
-                    Pass --evaluator-store &lt;offline.sqlite&gt; to serve-company-daemon to
-                    inspect isolated blind evaluation suites here.
+                    No offline blind trial suites recorded yet. Connect an external offline
+                    evaluator store when launching the daemon to inspect sealed suites here.
                   </Text>
                 ) : suiteRows.length === 0 ? (
                   <EmptyResult query={evalQuery} onClear={() => setEvalQuery("")} />

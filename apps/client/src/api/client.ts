@@ -3,6 +3,7 @@ import type {
   CommandReceiptResponse,
   ControlPlaneMeta,
   LocalCommandIntent,
+  LocalPreferences,
 } from "./types";
 
 export class ApiError extends Error {
@@ -211,7 +212,8 @@ export async function submitCommandApi(
 
 export async function lookupCommandReceiptApi(
   commandId: string,
-  operation: string
+  operation: string,
+  signal?: AbortSignal
 ): Promise<CommandReceiptResponse> {
   const res = await fetch(
     `/api/v1/commands/${encodeURIComponent(commandId)}?operation=${encodeURIComponent(operation)}`,
@@ -219,6 +221,7 @@ export async function lookupCommandReceiptApi(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      signal,
     }
   );
   if (res.status === 404) {
@@ -285,6 +288,47 @@ export async function deletePendingOutboxApi(): Promise<void> {
     cache: "no-store",
   });
   await parseJsonOrThrow(res);
+}
+
+export async function readLocalPreferencesApi(
+  signal?: AbortSignal
+): Promise<LocalPreferences | null> {
+  try {
+    const res = await fetch("/api/local/preferences", {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+      signal,
+    });
+    if (!res.ok) return null;
+    const data = (await parseJsonOrThrow(res)) as { preferences?: LocalPreferences };
+    return data && typeof data.preferences === "object" && data.preferences !== null
+      ? data.preferences
+      : {};
+  } catch {
+    return null;
+  }
+}
+
+export async function writeLocalPreferencesApi(
+  patch: Partial<LocalPreferences>
+): Promise<LocalPreferences | null> {
+  try {
+    const res = await fetch("/api/local/preferences", {
+      method: "PUT",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) return null;
+    const data = (await parseJsonOrThrow(res)) as { preferences?: LocalPreferences };
+    return data && typeof data.preferences === "object" && data.preferences !== null
+      ? data.preferences
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export {

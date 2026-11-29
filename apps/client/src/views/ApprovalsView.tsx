@@ -27,8 +27,11 @@ import type { ApprovalQuestionItem } from "../api/types";
 import { ControlledInlineConfirm } from "../components/ControlledInlineConfirm";
 import { SpaBreadcrumb } from "../components/SpaBreadcrumb";
 import {
+  extractApprovalImpactRows,
   formatDeadlineNs,
+  formatPlural,
   formatRelativeNs,
+  isHighImpactApproval,
   newCommandId,
   normalizeToNs,
 } from "../lib/format";
@@ -57,6 +60,10 @@ function formatChoiceLabel(choice: string): string {
 }
 
 function buildDecisionMeta(item: ApprovalQuestionItem, choice: string) {
+  const highImpact = isHighImpactApproval(item);
+  const impactRows = extractApprovalImpactRows(
+    item.impact as unknown as Record<string, unknown>
+  );
   if (choice === "decline") {
     return {
       title: "Decline Proposal",
@@ -64,7 +71,10 @@ function buildDecisionMeta(item: ApprovalQuestionItem, choice: string) {
         "Records a formal Board decline and notifies Founder · CEO without applying the proposed change.",
       confirmLabel: "Decline Proposal",
       destructive: true,
-      defaultReason: "Board declined proposal pending further evidence",
+      defaultReason: highImpact ? "" : "Board declined proposal pending further evidence",
+      reasonPlaceholder: highImpact
+        ? "Enter your Board rationale for declining this high-impact proposal..."
+        : undefined,
       whatChanges: [
         { label: "Proposal status", value: "Marked declined" },
         { label: "CEO notification", value: "Delivered with Board rationale" },
@@ -79,10 +89,16 @@ function buildDecisionMeta(item: ApprovalQuestionItem, choice: string) {
         "Records formal Board authorization and delivers the signed decision to the company runtime.",
       confirmLabel: item.impact.confirm_verb ?? "Approve Proposal",
       destructive: Boolean(item.impact.destructive),
-      defaultReason: "Board approved after reviewing impact and untouched scope",
-      whatChanges: item.impact.what_changes ?? [
-        { label: "Decision status", value: "Approved and applied" },
-      ],
+      defaultReason: highImpact
+        ? ""
+        : "Board approved after reviewing impact and untouched scope",
+      reasonPlaceholder: highImpact
+        ? "Enter explicit Board rationale before authorizing capital, limit, or live changes..."
+        : undefined,
+      whatChanges:
+        impactRows.length > 0
+          ? impactRows
+          : [{ label: "Decision status", value: "Approved and applied" }],
     };
   }
   const choiceLabel = formatChoiceLabel(choice);
@@ -91,7 +107,10 @@ function buildDecisionMeta(item: ApprovalQuestionItem, choice: string) {
     consequence: `Records formal Board "${choiceLabel}" response and delivers it to Founder · CEO.`,
     confirmLabel: `Submit "${choiceLabel}"`,
     destructive: false,
-    defaultReason: `Board selected "${choiceLabel}" pending follow-up`,
+    defaultReason: highImpact ? "" : `Board selected "${choiceLabel}" pending follow-up`,
+    reasonPlaceholder: highImpact
+      ? `Enter Board rationale for "${choiceLabel}"...`
+      : undefined,
     whatChanges: [
       { label: "Recorded choice", value: choiceLabel },
       { label: "CEO notification", value: "Delivered with Board rationale" },
@@ -221,6 +240,7 @@ export function ApprovalsView() {
     if (!data) return;
     const reducedMotion =
       typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
 
@@ -261,12 +281,7 @@ export function ApprovalsView() {
     }
 
     handledDeepLinkRef.current = null;
-    if (!autoExpandedOnceRef.current) {
-      autoExpandedOnceRef.current = true;
-      if (data.pending.length === 1) {
-        setExpandedId(data.pending[0].question_id);
-      }
-    }
+    autoExpandedOnceRef.current = true;
   }, [activeApprovalQuestionId, data]);
 
   const uniqueKinds = useMemo(() => {
@@ -412,7 +427,7 @@ export function ApprovalsView() {
 
       <PageHeader
         title="Approvals"
-        detail={`${data.pending_count} pending decisions · Unified action queue synced live with every screen`}
+        detail={`${formatPlural(data.pending_count, "pending decision")} · Unified action queue synced live with every screen`}
       />
 
       {activeApprovalQuestionId && !matchedItem ? (
@@ -515,6 +530,9 @@ export function ApprovalsView() {
                     : `Respond by: ${formatDeadlineNs(deadlineNs)}`
                   : "No deadline";
               const decisionMeta = buildDecisionMeta(item, choice);
+              const impactDiffRows = extractApprovalImpactRows(
+                item.impact as unknown as Record<string, unknown>
+              );
 
               return (
                 <div
@@ -526,6 +544,7 @@ export function ApprovalsView() {
                 >
                   <Card
                     variant="raised"
+                    density="compact"
                     title={item.title}
                     description={`${formatKindLabel(item.kind)} · Requested by ${item.created_by_name} (${item.created_by_role}) · ${formatRelativeNs(item.created_at_ns)} · ${deadlineLabel}`}
                     headerAction={
@@ -553,6 +572,20 @@ export function ApprovalsView() {
                   >
                     <Stack gap={12}>
                       <Text variant="body">{item.summary}</Text>
+
+                      {impactDiffRows.length > 0 ? (
+                        <Surface variant="surface" density="compact">
+                          <RecordFacts
+                            source="Proposed Impact"
+                            asOf={`rev ${item.revision}`}
+                            facts={impactDiffRows.map((row, idx) => ({
+                              id: `${item.question_id}-imp-${idx}`,
+                              label: row.label,
+                              value: <Text className="sd-tabular">{row.value}</Text>,
+                            }))}
+                          />
+                        </Surface>
+                      ) : null}
 
                       {isOpen ? (
                         <Stack gap={12}>
@@ -615,6 +648,7 @@ export function ApprovalsView() {
                               unavailableNotice: isExpired ? null : undefined,
                               requireReason: true,
                               defaultReason: decisionMeta.defaultReason,
+                              reasonPlaceholder: decisionMeta.reasonPlaceholder,
                               whatChanges: decisionMeta.whatChanges,
                               whatStaysUntouched: item.impact.what_stays_untouched ?? [
                                 {

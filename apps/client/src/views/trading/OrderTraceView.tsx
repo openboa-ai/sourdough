@@ -7,7 +7,6 @@ import {
   DataTable,
   Divider,
   Inline,
-  Navbar,
   Notice,
   PageHeader,
   RecordFacts,
@@ -161,9 +160,13 @@ export function OrderTraceView({ orderId }: { orderId: string }) {
     state:
       step.status === "warning"
         ? "flagged"
-        : step.status === "complete"
-          ? "complete"
-          : "working",
+        : step.status === "failed" || step.status === "rejected" || step.status === "denied"
+          ? "failed"
+          : step.status === "complete"
+            ? "complete"
+            : step.status === "working" || step.status === "active"
+              ? "working"
+              : undefined,
   }));
 
   const fillById = new Map(order.fills.map((f) => [f.fill_id, f]));
@@ -276,21 +279,31 @@ export function OrderTraceView({ orderId }: { orderId: string }) {
   }));
 
   return (
-    <Stack gap={16}>
-      <Navbar
-        variant="back"
-        label={backMeta.label}
-        onBack={() => navigate(backLink, { focusReturnId })}
-        action={<CopyButton value={order.order_id} presentation="quiet" />}
-      />
-
-      <SpaBreadcrumb
-        focusReturnId={focusReturnId}
-        items={[
-          ...backMeta.breadcrumbItems,
-          { id: "order", label: `Order ${order.order_id}`, href: `/orders/${order.order_id}` },
-        ]}
-      />
+    <Stack gap={12}>
+      <Inline justify="between" align="center" gap={8} wrap>
+        <SpaBreadcrumb
+          focusReturnId={focusReturnId}
+          items={[
+            ...backMeta.breadcrumbItems,
+            {
+              id: "order",
+              label: `Order ${order.order_id}`,
+              href: `/orders/${encodeURIComponent(order.order_id)}`,
+            },
+          ]}
+        />
+        <Inline gap={6} align="center">
+          <Button
+            emphasis="quiet"
+            size="compact"
+            shape="pill"
+            onClick={() => navigate(backLink, { focusReturnId })}
+          >
+            {backMeta.label}
+          </Button>
+          <CopyButton value={order.order_id} presentation="quiet" />
+        </Inline>
+      </Inline>
 
       <PageHeader
         title={`Order ${order.order_id}`}

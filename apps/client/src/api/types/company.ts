@@ -1,5 +1,5 @@
-import type { AgentVariant } from "@openboa/yogurt";
-import type { AgentNodeItem } from "./agents";
+import type { AgentVariant, GazeState } from "@openboa/yogurt";
+import type { AgentNodeItem, AgentWaitingOn } from "./agents";
 import type { ContextRef, RestrictionItem } from "./common";
 
 export interface MessagesProjection {
@@ -14,6 +14,9 @@ export interface MessagesProjection {
     ceo_display_name: string;
     ceo_role_label: string;
     ceo_avatar_variant: AgentVariant;
+    ceo_avatar_state?: GazeState;
+    ceo_live_status?: string;
+    ceo_waiting_on?: AgentWaitingOn | null;
     writable: boolean;
     advisory_notice: string;
     messages: Array<{
@@ -61,6 +64,7 @@ export interface ApprovalImpact {
   consequence_note?: string;
   confirm_verb?: string;
   destructive?: boolean;
+  [key: string]: unknown;
 }
 
 export interface ApprovalQuestionItem {

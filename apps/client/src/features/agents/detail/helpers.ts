@@ -4,9 +4,9 @@ export function detailStatusTone(
   onboardingState: string | null
 ): "neutral" | "brand" | "warning" | "danger" | "success" {
   if (archived) return "neutral";
-  if (activeRunStatus === "running") return "brand";
+  if (activeRunStatus === "running" || activeRunStatus === "working") return "brand";
   if (activeRunStatus === "waiting") return "warning";
-  if (onboardingState === "blocked") return "danger";
+  if (onboardingState === "blocked" || activeRunStatus === "blocked") return "danger";
   return "success";
 }
 
@@ -20,7 +20,7 @@ export function workEventStateForRun(
   status: string
 ): "running" | "ready" | "waiting" | "failed" | "done" {
   if (status === "running") return "running";
-  if (status === "completed") return "ready";
+  if (status === "completed") return "done";
   if (status === "waiting" || status === "queued") return "waiting";
   if (status === "failed" || status === "cancelled" || status === "fenced") return "failed";
   return "done";
@@ -38,7 +38,7 @@ export function workEventStateForHandoff(
   accepted: boolean
 ): "ready" | "waiting" | "failed" | "done" {
   const effective = resolveHandoffState(state, accepted);
-  if (effective === "accepted") return "ready";
+  if (effective === "accepted") return "done";
   if (effective === "offered") return "waiting";
   if (effective === "declined" || effective === "expired") return "failed";
   return "done";

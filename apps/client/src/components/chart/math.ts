@@ -1,5 +1,9 @@
 import type { ReturnPoint } from "../../api/types";
-import { formatMinorCurrency, formatSignedPct } from "../../lib/format";
+import {
+  formatMinorCurrency,
+  formatSignedPct,
+  ISO_FIAT_CODES,
+} from "../../lib/format";
 
 export type ChartUnit = "pct" | "pnl";
 export type Timeframe = "all" | "30d" | "7d" | "1d";
@@ -345,12 +349,27 @@ export function formatAxisTick(
   if (unit === "pct") {
     return `${value > 0 ? "+" : value < 0 ? "-" : ""}${Math.abs(value).toFixed(1)}%`;
   }
-  const safeCurrency = /^[A-Z]{3}$/.test(currency) ? currency : "USD";
-  const absFormatted = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: safeCurrency,
-    maximumFractionDigits: Math.abs(value) >= 100 ? 0 : 2,
-  }).format(Math.abs(value));
+  const normalizedCode = (currency || "USD").trim().toUpperCase();
+  const maxFrac = Math.abs(value) >= 100 ? 0 : 2;
+  let absFormatted: string;
+  if (ISO_FIAT_CODES.has(normalizedCode)) {
+    absFormatted = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: normalizedCode,
+      maximumFractionDigits: maxFrac,
+    }).format(Math.abs(value));
+  } else if (/^[A-Z][A-Z0-9]{1,4}$/.test(normalizedCode)) {
+    const num = new Intl.NumberFormat("en-US", {
+      maximumFractionDigits: maxFrac,
+    }).format(Math.abs(value));
+    absFormatted = `${num} ${normalizedCode}`;
+  } else {
+    absFormatted = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+      maximumFractionDigits: maxFrac,
+    }).format(Math.abs(value));
+  }
   if (value > 0) return `+${absFormatted}`;
   if (value < 0) return `-${absFormatted}`;
   return absFormatted;

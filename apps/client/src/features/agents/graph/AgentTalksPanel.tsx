@@ -56,7 +56,7 @@ export function AgentTalksPanel({
                           },
                         }
                       : {}),
-                    unread: edge.active === true,
+                    unread: false,
                   }}
                   onOpen={() =>
                     navigate(`/messages?channel=${encodeURIComponent(edge.channel_id)}`)

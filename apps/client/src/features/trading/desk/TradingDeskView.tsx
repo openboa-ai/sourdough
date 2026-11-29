@@ -13,10 +13,23 @@ import { ActiveLiveVenueCard, LiveControlsPanel } from "./LiveControlsPanel";
 import { NewPaperBookCard } from "./NewPaperBookCard";
 import { PositionsOrdersTabs } from "./PositionsOrdersTabs";
 
-const isPromotionApproval = (q: ApprovalQuestionItem): boolean =>
+const isLiveDeskApproval = (q: ApprovalQuestionItem): boolean =>
   q.kind === "live_promotion" ||
   q.kind === "paper_to_live_migration" ||
   q.kind === "execution_promotion";
+
+const isPaperDeskApproval = (q: ApprovalQuestionItem): boolean => {
+  const k = q.kind.toLowerCase();
+  return (
+    isLiveDeskApproval(q) ||
+    k.includes("paper") ||
+    k.includes("budget") ||
+    k.includes("limit") ||
+    k.includes("exposure") ||
+    k.includes("allocation") ||
+    k.includes("trading")
+  );
+};
 
 export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
   const { meta } = useControlPlane();
@@ -46,7 +59,9 @@ export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
 
   const { data, loading, error, refetch } =
     useProjection<TradingDeskProjection>(projectionPath);
-  const promotionApprovals = usePendingApprovals(isPromotionApproval);
+  const deskApprovals = usePendingApprovals(
+    mode === "live" ? isLiveDeskApproval : isPaperDeskApproval
+  );
 
   const activeData = data && data.environment === mode ? data : null;
   const isLive = mode === "live";
@@ -106,7 +121,7 @@ export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
   const canOpenPaperBook = canWrite && supportsOpenPaperBook && Boolean(charterRevision);
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <BookOverviewStrip
         mode={mode}
         data={activeData}
@@ -117,7 +132,7 @@ export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
         onSelectBook={(bindingId) => setBookSelection({ mode, bookId: bindingId })}
         newBookOpen={newBookOpen}
         onToggleNewBook={() => setNewBookOpen((open) => !open)}
-        approvalsSlot={<ContextualApprovalList questions={promotionApprovals} />}
+        approvalsSlot={<ContextualApprovalList questions={deskApprovals} />}
         newBookSlot={
           !isLive && newBookOpen ? (
             <NewPaperBookCard

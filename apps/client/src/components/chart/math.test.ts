@@ -205,8 +205,10 @@ describe("chart/math — tick generation & axis formatting", () => {
     expect(formatAxisTick(0, "pnl", "USD")).toBe("$0.00");
     expect(formatAxisTick(250, "pnl", "USD")).toBe("+$250");
     expect(formatAxisTick(-42.5, "pnl", "USD")).toBe("-$42.50");
-    // Falls back safely on invalid currency code
+    // Falls back safely on invalid currency code, formats crypto codes cleanly
     expect(formatAxisTick(120, "pnl", "INVALID")).toBe("+$120");
+    expect(formatAxisTick(120, "pnl", "USDT")).toBe("+120 USDT");
+    expect(formatAxisTick(-1.5, "pnl", "BTC")).toBe("-1.5 BTC");
   });
 
   it("generates Y-axis ticks respecting minimum vertical spacing", () => {

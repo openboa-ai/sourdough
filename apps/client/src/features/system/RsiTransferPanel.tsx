@@ -62,8 +62,8 @@ export function RsiTransferPanel({
     >
       {summaries.length === 0 ? (
         <Text variant="help">
-          No recursive transfer summaries available. Attach an offline recursive evaluator store
-          via --evaluator-store to inspect paired transfer verdicts.
+          No recursive transfer summaries available yet. Attach an isolated offline evaluator store
+          when starting the company daemon to inspect paired transfer verdicts.
         </Text>
       ) : filtered.length === 0 ? (
         <EmptyResult query={query} onClear={onClearQuery} />

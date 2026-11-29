@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
+  extractApprovalImpactRows,
   formatDeadlineNs,
+  formatFutureNsWithClock,
+  formatHumanAccountLabel,
+  formatLiveStatusLabel,
   formatMinorCurrency,
   formatNsClock,
+  formatPlural,
   formatRelativeNs,
   formatSignedPct,
   formatTimestamp,
+  isHighImpactApproval,
   newCommandId,
   normalizeToNs,
+  safeIsoFromNs,
 } from "./format";
 
 describe("lib/format", () => {
@@ -65,5 +72,59 @@ describe("lib/format", () => {
     expect(a.startsWith("paper-")).toBe(true);
     expect(b.startsWith("paper-")).toBe(true);
     expect(a).not.toBe(b);
+  });
+
+  it("formats safe ISO timestamps, future clocks, plurals, GL labels, and unified statuses", () => {
+    expect(safeIsoFromNs(null)).toBeUndefined();
+    expect(safeIsoFromNs(0)).toBeUndefined();
+    expect(safeIsoFromNs(1_700_000_000_000_000_000)).toBe("2023-11-14T22:13:20.000Z");
+
+    expect(formatFutureNsWithClock(null)).toBe("Not scheduled");
+    const futureNs = (Date.now() + 90 * 60 * 1000) * 1_000_000;
+    expect(formatFutureNsWithClock(futureNs)).toContain("in ");
+    expect(formatFutureNsWithClock(futureNs)).toContain(" · ");
+
+    expect(formatPlural(1, "item")).toBe("1 item");
+    expect(formatPlural(2, "item")).toBe("2 items");
+    expect(formatPlural(0, "approval")).toBe("0 approvals");
+
+    expect(formatHumanAccountLabel("expense:inference_compute")).toBe(
+      "Inference & Compute Opex"
+    );
+    expect(formatHumanAccountLabel("equity:paid_in")).toBe("Paid-In Capital");
+    expect(formatHumanAccountLabel("asset:custom_reserve")).toBe("Asset · Custom Reserve");
+
+    expect(formatLiveStatusLabel("idle")).toBe("Ready");
+    expect(formatLiveStatusLabel("working")).toBe("Working");
+    expect(
+      formatLiveStatusLabel("waiting", { kind: "peer", agent_name: "Quant Lead" })
+    ).toBe("Waiting on Quant Lead");
+    expect(formatLiveStatusLabel("waiting", { kind: "board" })).toBe("Needs Board");
+    expect(formatLiveStatusLabel("ready", null, true)).toBe("Archived");
+  });
+
+  it("extracts structured approval impact diff rows and classifies high-impact kinds", () => {
+    const paired = extractApprovalImpactRows({
+      currency: "USD",
+      current_exposure_limit_minor_units: 2_500_000,
+      proposed_exposure_limit_minor_units: 5_000_000,
+      max_slippage_bps: 15,
+    });
+    expect(paired).toEqual([
+      { label: "Exposure Limit", value: "$25,000.00 → $50,000.00" },
+      { label: "Max Slippage", value: "15 bps" },
+    ]);
+
+    const explicit = extractApprovalImpactRows({
+      what_changes: [{ label: "Active strategy", value: "v3 → v4" }],
+    });
+    expect(explicit).toEqual([{ label: "Active strategy", value: "v3 → v4" }]);
+
+    expect(isHighImpactApproval({ kind: "capital_limit_increase" })).toBe(true);
+    expect(isHighImpactApproval({ kind: "live_promotion" })).toBe(true);
+    expect(isHighImpactApproval({ kind: "routine_note", impact: { destructive: true } })).toBe(
+      true
+    );
+    expect(isHighImpactApproval({ kind: "strategy_promotion" })).toBe(false);
   });
 });

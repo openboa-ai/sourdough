@@ -43,6 +43,10 @@ export function AppTopbar({
     : (meta?.pending_approvals_count ?? 0);
   const isDark = appearance === "dark";
 
+  const companyTitle =
+    meta?.company_name?.trim() ||
+    (meta ? `Company ${meta.company_id.slice(0, 12)}` : "Sourdough");
+
   return (
     <header className="sd-topbar">
       <Inline gap={8} align="center" wrap={false}>
@@ -55,23 +59,23 @@ export function AppTopbar({
             navigate(homeMode === "core_only" ? "/agents" : "/");
           }}
         >
-          <Text variant="body">
-            {meta ? `Company ${meta.company_id.slice(0, 12)}` : "Sourdough"}
-          </Text>
+          <Text variant="body">{companyTitle}</Text>
         </Link>
       </Inline>
 
       <Inline gap={8} align="center" wrap>
         {pendingApprovals > 0 ? (
-          <Button
-            emphasis="soft"
-            tone="brand"
-            size="compact"
-            shape="pill"
-            onClick={() => navigate("/approvals")}
-          >
-            Approvals ({pendingApprovals})
-          </Button>
+          <span className="sd-topbar-approvals">
+            <Button
+              emphasis="soft"
+              tone="brand"
+              size="compact"
+              shape="pill"
+              onClick={() => navigate("/approvals")}
+            >
+              Approvals ({pendingApprovals})
+            </Button>
+          </span>
         ) : null}
         <Button
           emphasis="soft"

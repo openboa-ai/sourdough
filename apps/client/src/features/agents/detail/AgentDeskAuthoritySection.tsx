@@ -3,24 +3,20 @@ import {
   Badge,
   Card,
   RecordFacts,
-  RuntimePanel,
   Stack,
+  Status,
   Text,
   type Fact,
-  type RuntimeState,
 } from "@openboa/yogurt";
 import type { AgentDetailProjection } from "../../../api/types";
-import { formatMinorCurrency } from "../../../lib/format";
+import { formatLiveStatusLabel, formatMinorCurrency } from "../../../lib/format";
+import { detailStatusTone } from "./helpers";
 
 export interface AgentDeskAuthoritySectionProps {
   data: AgentDetailProjection;
-  runtimeState: RuntimeState;
 }
 
-export function AgentDeskAuthoritySection({
-  data,
-  runtimeState,
-}: AgentDeskAuthoritySectionProps) {
+export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionProps) {
   const {
     profile,
     desk_workspace: deskWorkspace,
@@ -163,7 +159,7 @@ export function AgentDeskAuthoritySection({
           authorityBudget.allocated_turns === null
             ? profile.is_ceo
               ? "Founder / Unbounded"
-              : "Unavailable"
+              : "Mandate-governed"
             : `${authorityBudget.allocated_turns} turns`,
       },
       {
@@ -184,36 +180,38 @@ export function AgentDeskAuthoritySection({
     </div>
   );
 
+  const deskStatusLabel = formatLiveStatusLabel(
+    profile.live_status,
+    profile.waiting_on,
+    profile.archived
+  );
+  const deskStatusTone = detailStatusTone(
+    profile.archived,
+    profile.active_run?.status ?? profile.live_status,
+    profile.onboarding_state
+  );
+
   return (
     <div className="sd-split-equal">
-      {profile.archived ? (
-        <Stack gap={12}>
-          <RuntimePanel
-            state="offline"
-            title="Desk & Isolated Harness"
-            detail={deskWorkspace.private_draft_notice}
-          />
-          <Card
-            variant="raised"
-            title="Archived Desk & Workspace Summary"
-            description={profile.archive_reason ?? "Archived (no reason recorded)"}
-          >
-            {deskFactsView}
-          </Card>
-        </Stack>
-      ) : (
-        <RuntimePanel
-          state={runtimeState}
-          title="Desk & Isolated Harness"
-          detail={deskWorkspace.private_draft_notice}
-          preview={deskFactsView}
-        />
-      )}
+      <Card
+        variant="raised"
+        density="compact"
+        title="Desk & Isolated Harness"
+        description={
+          profile.archived
+            ? profile.archive_reason ?? "Archived (no reason recorded)"
+            : deskWorkspace.private_draft_notice
+        }
+        headerAction={<Status tone={deskStatusTone}>{deskStatusLabel}</Status>}
+      >
+        {deskFactsView}
+      </Card>
 
       <Card
         title="Authority, Permissions & Budget"
         description="Scoped standing grants and hard operating ceilings"
         variant="raised"
+        density="compact"
       >
         <Stack gap={12}>
           <div className="sd-facts-wrap">

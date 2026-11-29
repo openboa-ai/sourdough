@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { CopyButton } from "@openboa/yogurt/motion-copy-button";
-import { TaskList } from "@openboa/yogurt/motion-task-list";
 import {
   Badge,
   Button,
@@ -14,6 +13,7 @@ import {
   Result,
   Skeleton,
   Stack,
+  Status,
   Surface,
   Text,
   type DataColumn,
@@ -22,7 +22,12 @@ import {
 import type { SystemSafetyProjection } from "../../api/types";
 import { useProjection } from "../../api/useProjection";
 import { ControlledInlineConfirm } from "../../components/ControlledInlineConfirm";
-import { formatNsWithClock, formatRelativeNs, newCommandId } from "../../lib/format";
+import {
+  formatNsWithClock,
+  formatPlural,
+  formatRelativeNs,
+  newCommandId,
+} from "../../lib/format";
 import { useControlPlane, useOutbox, useRouter } from "../../state/store";
 
 function formatWatermark(wm: Record<string, unknown> | null | undefined): string {
@@ -56,19 +61,17 @@ export function SystemSafetyView() {
     );
   }
 
+  const canCutCheckpoint = Boolean(
+    meta?.supported_commands?.cut_checkpoint?.includes("checkpoint-command-v1")
+  );
   const isPendingCut =
     (outbox.lifecycle === "submitting" || outbox.lifecycle === "accepted") &&
     outbox.intent?.command_type === "cut_checkpoint";
 
-  const tasks = data.safe_custody_hold.map((step) => ({
-    id: step.id,
-    label: step.label,
-    state: (step.status === "done"
-      ? "done"
-      : step.status === "active"
-        ? "running"
-        : "queued") as "done" | "running" | "queued",
-  }));
+  const checkpointCount = data.checkpoint_count ?? data.checkpoints.length;
+  const latestCheckpointNs =
+    data.latest_checkpoint_ns ??
+    (data.checkpoints.length > 0 ? data.checkpoints[0].modified_ns : null);
 
   const cpById = new Map(data.checkpoints.map((cp) => [cp.archive_name, cp]));
   const cpCols: DataColumn[] = [
@@ -103,7 +106,7 @@ export function SystemSafetyView() {
         </Inline>
       ),
       size: <Text className="sd-tabular">{(cp.size_bytes / 1024).toFixed(1)} KB</Text>,
-      modified: <Text className="sd-tabular">{formatRelativeNs(cp.modified_ns)}</Text>,
+      modified: <Text className="sd-tabular">{formatNsWithClock(cp.modified_ns)}</Text>,
     },
   }));
 
@@ -153,33 +156,30 @@ export function SystemSafetyView() {
   }));
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader
         title="Backups"
-        detail="Verified SQLite checkpoint archives, 5-step Safe Custody Hold, and restore receipts"
+        detail="Verified SQLite checkpoint archives, Safe Custody Hold readiness, and restore receipts"
         action={
-          <Inline gap={8} align="center">
-            <Button
-              emphasis="soft"
-              size="compact"
-              shape="pill"
-              onClick={() => navigate("/controls")}
-            >
-              Controls ({data.active_restrictions.length})
-            </Button>
-            <Button
-              emphasis="filled"
-              tone="brand"
-              size="compact"
-              shape="pill"
-              disabled={!canWrite && !isPendingCut}
-              onClick={() => setCutConfirmOpen((v) => !v)}
-            >
-              Cut Verified Checkpoint
-            </Button>
-          </Inline>
+          <Button
+            emphasis="filled"
+            tone="brand"
+            size="compact"
+            shape="pill"
+            disabled={(!canWrite || !canCutCheckpoint) && !isPendingCut}
+            onClick={() => setCutConfirmOpen((v) => !v)}
+          >
+            Cut Verified Checkpoint
+          </Button>
         }
       />
+
+      {checkpointCount === 0 ? (
+        <Notice title="No verified backup checkpoint recorded yet" tone="warning">
+          Cut a verified checkpoint before charter changes, migrations, or production trading so
+          recovery can restore from a checksummed snapshot.
+        </Notice>
+      ) : null}
 
       {meta ? (
         <ControlledInlineConfirm
@@ -194,7 +194,7 @@ export function SystemSafetyView() {
               "Creates a checksummed sourdough-checkpoint-v2 archive under the company's private checkpoints directory without interrupting read projections.",
             confirmLabel: "Cut Verified Checkpoint",
             destructive: false,
-            available: canWrite || isPendingCut,
+            available: (canWrite || isPendingCut) && canCutCheckpoint,
             requireReason: true,
             defaultReason: "Scheduled Board backup checkpoint",
             whatChanges: [
@@ -234,7 +234,7 @@ export function SystemSafetyView() {
       ) : null}
 
       {data.store_retired ? (
-        <Card title="Store Retirement Marker" variant="raised">
+        <Card title="Store Retirement Marker" variant="raised" density="compact">
           <Stack gap={8}>
             <Notice title="Retired Store Marker Present" tone="warning">
               This store carries a retirement marker pointing to a replacement SQLite store.
@@ -275,18 +275,73 @@ export function SystemSafetyView() {
       ) : null}
 
       <div className="sd-split-equal">
-        <Card title="Safe Custody Hold (5-Step Readiness)" variant="raised">
-          <Stack gap={12}>
-            <TaskList label="Safe Custody Hold checklist" tasks={tasks} />
-            {!data.store_retired ? (
-              <Text variant="help">Primary store active (no retired store marker).</Text>
-            ) : null}
+        <Card
+          title="Backup & Custody Readiness"
+          variant="raised"
+          density="compact"
+          headerAction={
+            <Badge tone={checkpointCount > 0 ? "success" : "warning"} variant="soft" dot={false}>
+              {formatPlural(checkpointCount, "checkpoint")}
+            </Badge>
+          }
+        >
+          <Stack gap={8}>
+            <div className="sd-facts-wrap">
+              <RecordFacts
+                source="checkpoints + custody"
+                asOf={`seq #${data.event_seq}`}
+                facts={[
+                  {
+                    id: "coverage",
+                    label: "Verified Checkpoints",
+                    value: formatPlural(checkpointCount, "archive"),
+                  },
+                  {
+                    id: "latest",
+                    label: "Latest Checkpoint",
+                    value: latestCheckpointNs
+                      ? formatNsWithClock(latestCheckpointNs)
+                      : "None recorded",
+                  },
+                  {
+                    id: "store",
+                    label: "Primary Store State",
+                    value: data.store_retired ? "Retired marker present" : "Active single-writer",
+                  },
+                ]}
+              />
+            </div>
+            <List label="Safe Custody Hold checklist" divided>
+              {data.safe_custody_hold.map((step) => (
+                <li key={step.id} className="yg-list-item sd-list-row-padded">
+                  <Inline justify="between" align="center" gap={8}>
+                    <Text variant="body">{step.label}</Text>
+                    <Status
+                      tone={
+                        step.status === "done"
+                          ? "success"
+                          : step.status === "active"
+                            ? "warning"
+                            : "neutral"
+                      }
+                    >
+                      {step.status === "done"
+                        ? "Verified"
+                        : step.status === "active"
+                          ? "Active"
+                          : "Pending"}
+                    </Status>
+                  </Inline>
+                </li>
+              ))}
+            </List>
           </Stack>
         </Card>
 
         <Card
           title="Verified Checkpoint Archives"
           variant="raised"
+          density="compact"
           className="sd-ledger-card"
         >
           {cpRows.length === 0 ? (
@@ -301,6 +356,7 @@ export function SystemSafetyView() {
         title={`Restore Receipts (${data.restore_receipts.length})`}
         description="Read-only historical restore ledger · Restore execution and quarantine release are offline CLI operations"
         variant="raised"
+        density="compact"
         className="sd-ledger-card"
       >
         {restoreRows.length === 0 ? (
@@ -310,23 +366,22 @@ export function SystemSafetyView() {
         )}
       </Card>
 
-      <Card
-        title={`Active Restrictions (${data.active_restrictions.length})`}
-        variant="raised"
-        headerAction={
-          <Button
-            emphasis="soft"
-            size="compact"
-            shape="pill"
-            onClick={() => navigate("/controls")}
-          >
-            Manage in Controls
-          </Button>
-        }
-      >
-        {data.active_restrictions.length === 0 ? (
-          <Text variant="help">No active restrictions blocking company operations.</Text>
-        ) : (
+      {data.active_restrictions.length > 0 ? (
+        <Card
+          title={`Active Restrictions (${data.active_restrictions.length})`}
+          variant="raised"
+          density="compact"
+          headerAction={
+            <Button
+              emphasis="soft"
+              size="compact"
+              shape="pill"
+              onClick={() => navigate("/controls")}
+            >
+              Manage in Controls
+            </Button>
+          }
+        >
           <List label="Active restriction causes" divided>
             {data.active_restrictions.map((c) => (
               <li key={c.restriction_id} className="yg-list-item sd-list-row-padded">
@@ -354,8 +409,8 @@ export function SystemSafetyView() {
               </li>
             ))}
           </List>
-        )}
-      </Card>
+        </Card>
+      ) : null}
     </Stack>
   );
 }
