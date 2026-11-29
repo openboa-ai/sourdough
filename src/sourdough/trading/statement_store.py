@@ -11,7 +11,7 @@ from time import time_ns
 from ..company import _identity
 from .window import WindowRefused, read_window
 from .window_statement import read_paper_statement, reassess_retained_costs
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
 from ..writer_lease import WriterLease
@@ -146,8 +146,7 @@ def retain_paper_statement(
         separators=(",", ":"),
     )
     revision = _revision(payload)
-    with closing(open_writer(store, lease=writer)) as database, write_tx(database):
-        writer.verify()
+    with write_uow(writer) as database:
         if _identity(database) != company_id:
             raise WindowRefused("Statement belongs to another company")
         require_domain(database, "trading")

@@ -7,20 +7,20 @@ import math
 import sqlite3
 from collections import deque
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from pathlib import Path
 from time import time_ns
 from typing import Any
 from uuid import uuid4
 
 from ..employment import ExecutionClaim, employment_cutoff
-from ..storage.company_identity import read_company_identity as _identity
-from ..storage.db import open_writer, write_tx
-from ..storage.kernel import (
-    CommandConflict,
-    admit_command_receipt,
-    append_audit_event,
+from ..storage.command_gate import (
+    CommandAuditSpec,
+    CommandCommit,
+    commit_command_receipt,
 )
+from ..storage.company_identity import read_company_identity as _identity
+from ..storage.db import write_uow
+from ..storage.kernel import append_audit_event
 from ..writer_lease import WriterLease
 from .lineage import (
     _agent_authorized_for_delta_sources,
@@ -495,14 +495,8 @@ def distill_method_delta(
         return _row_to_delta(row)
 
     if isinstance(writer_or_conn, WriterLease):
-        writer_or_conn.verify()
-        with (
-            closing(open_writer(writer_or_conn.store, lease=writer_or_conn)) as db,
-            write_tx(db),
-        ):
-            delta = _run(db, writer_or_conn.store)
-            writer_or_conn.verify()
-            return delta
+        with write_uow(writer_or_conn) as db:
+            return _run(db, writer_or_conn.store)
     if isinstance(writer_or_conn, sqlite3.Connection):
         return _run(writer_or_conn, None)
     raise MethodRefused("Expected WriterLease or sqlite3.Connection")
@@ -640,14 +634,8 @@ def qualify_method_delta(
         )
 
     if isinstance(writer_or_conn, WriterLease):
-        writer_or_conn.verify()
-        with (
-            closing(open_writer(writer_or_conn.store, lease=writer_or_conn)) as db,
-            write_tx(db),
-        ):
-            qual = _run(db)
-            writer_or_conn.verify()
-            return qual
+        with write_uow(writer_or_conn) as db:
+            return _run(db)
     if isinstance(writer_or_conn, sqlite3.Connection):
         return _run(writer_or_conn)
     raise MethodRefused("Expected WriterLease or sqlite3.Connection")
@@ -1014,38 +1002,33 @@ def activate_method_delta(
                 for m, r in snapshot_members
             ],
         }
-        event_seq = append_audit_event(
+        commit_command_receipt(
             db,
             company_id=company_id,
-            domain="learning",
-            entity_type="method_activation",
-            entity_id=audit_act_delta_id,
-            event_type=f"learning.method_{operation}d",
-            actor_id=actor_id,
             command_id=req_id,
-            payload=audit_act_payload,
-            recorded_at_ns=ts,
-        )
-        try:
-            _cmd, replayed = admit_command_receipt(
-                db,
-                company_id=company_id,
-                command_id=req_id,
-                actor_id=actor_id,
-                peer_pid=None,
-                command_type=f"method_learning.{operation}",
-                contract_version=METHOD_CONTRACT_VERSION,
-                payload_sha256=payload_digest,
-                preconditions=preconditions,
+            actor_id=actor_id,
+            peer_pid=None,
+            command_type=f"method_learning.{operation}",
+            contract_version=METHOD_CONTRACT_VERSION,
+            payload_sha256=payload_digest,
+            preconditions=preconditions,
+            commit=CommandCommit(
                 state="applied",
                 result=receipt_result,
-                applied_seq=event_seq,
-                now_ns=ts,
-            )
-        except CommandConflict as exc:
-            raise MethodRefused("Activation request identity conflict") from exc
-        if replayed:
-            raise MethodRefused("Activation request identity already in use")
+                audit=CommandAuditSpec(
+                    domain="learning",
+                    entity_type="method_activation",
+                    entity_id=audit_act_delta_id,
+                    event_type=f"learning.method_{operation}d",
+                    payload=audit_act_payload,
+                ),
+            ),
+            now_ns=ts,
+            on_conflict=lambda _e: MethodRefused(
+                "Activation request identity conflict"
+            ),
+            reject_replay=True,
+        )
 
         db.execute(
             """INSERT INTO method_activation (
@@ -1093,13 +1076,8 @@ def activate_method_delta(
         )
 
     if isinstance(writer_or_conn, WriterLease):
-        writer_or_conn.verify()
-        with (
-            closing(open_writer(writer_or_conn.store, lease=writer_or_conn)) as db,
-            write_tx(db),
-        ):
+        with write_uow(writer_or_conn) as db:
             activation, cid = _run(db)
-            writer_or_conn.verify()
         sync_all_company_desk_projections(writer_or_conn.store, cid)
         return activation
     if isinstance(writer_or_conn, sqlite3.Connection):
@@ -1435,38 +1413,33 @@ def quarantine_method_lineage(
                 for m, r in snapshot_members
             ],
         }
-        event_seq = append_audit_event(
+        commit_command_receipt(
             db,
             company_id=company_id,
-            domain="learning",
-            entity_type="method_activation",
-            entity_id=audit_q_delta_id,
-            event_type="learning.method_lineage_quarantined",
-            actor_id=eff_actor_id,
             command_id=req_id,
-            payload=audit_q_payload,
-            recorded_at_ns=ts,
-        )
-        try:
-            _cmd, replayed = admit_command_receipt(
-                db,
-                company_id=company_id,
-                command_id=req_id,
-                actor_id=eff_actor_id,
-                peer_pid=None,
-                command_type="method_learning.quarantine",
-                contract_version=METHOD_CONTRACT_VERSION,
-                payload_sha256=payload_digest,
-                preconditions=preconditions,
+            actor_id=eff_actor_id,
+            peer_pid=None,
+            command_type="method_learning.quarantine",
+            contract_version=METHOD_CONTRACT_VERSION,
+            payload_sha256=payload_digest,
+            preconditions=preconditions,
+            commit=CommandCommit(
                 state="applied",
                 result=receipt_payload,
-                applied_seq=event_seq,
-                now_ns=ts,
-            )
-        except CommandConflict as exc:
-            raise MethodRefused("Quarantine request identity conflict") from exc
-        if replayed:
-            raise MethodRefused("Quarantine request identity already in use")
+                audit=CommandAuditSpec(
+                    domain="learning",
+                    entity_type="method_activation",
+                    entity_id=audit_q_delta_id,
+                    event_type="learning.method_lineage_quarantined",
+                    payload=audit_q_payload,
+                ),
+            ),
+            now_ns=ts,
+            on_conflict=lambda _e: MethodRefused(
+                "Quarantine request identity conflict"
+            ),
+            reject_replay=True,
+        )
 
         if (
             restored_method_id is not None
@@ -1513,13 +1486,8 @@ def quarantine_method_lineage(
         )
 
     if isinstance(writer_or_conn, WriterLease):
-        writer_or_conn.verify()
-        with (
-            closing(open_writer(writer_or_conn.store, lease=writer_or_conn)) as db,
-            write_tx(db),
-        ):
+        with write_uow(writer_or_conn) as db:
             receipt = _run(db)
-            writer_or_conn.verify()
         sync_all_company_desk_projections(writer_or_conn.store, company_id)
         return receipt
     if isinstance(writer_or_conn, sqlite3.Connection):

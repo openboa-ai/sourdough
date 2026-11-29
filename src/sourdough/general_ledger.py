@@ -2,13 +2,12 @@
 
 import re
 import sqlite3
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
 from uuid import uuid4
 
 from .storage.company_identity import read_company_identity as _identity
-from .storage.db import open_writer, write_tx
+from .storage.db import write_uow
 from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
 
@@ -219,11 +218,6 @@ def post_journal_in_tx(
 def post_journal(writer: WriterLease, entry: JournalEntry) -> str:
     """Persist an internal accounting entry; a writer lease does not authorize a source."""
     writer.verify_for(writer.store, entry.company_id)
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    with write_uow(writer) as database:
         identifier = post_journal_in_tx(database, entry)
-        writer.verify()
     return identifier

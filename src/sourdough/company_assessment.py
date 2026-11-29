@@ -1,7 +1,6 @@
 """Publish a company-only assessment from a hired Agent's scoped evidence."""
 
 import json
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from sqlite3 import Connection
@@ -9,7 +8,7 @@ from time import time
 from uuid import uuid4
 
 from .agent_desk import ensure_private_desk, save_draft
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .company_assets import require_project_onboarding_authority, shared_asset_for
 from .duty_run import ASSESSMENT_REVIEW, DutyClaim, DutyRefused, resolve_run
 from .harness import ScopedWorkflow, tool
@@ -145,8 +144,7 @@ def seal_assessment_source(
         [asdict(record) for record in sorted(records, key=lambda row: row.record_id)]
     )
     revision = _digest(body)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         existing = connection.execute(
             "SELECT revision, records FROM assessment_source WHERE company_id = ?",
             (writer.company_id,),
@@ -184,8 +182,7 @@ def _audience(connection: Connection, claim: DutyClaim) -> str:
 
 def read_assessment_inputs(writer: WriterLease, claim: DutyClaim, *, now: int) -> dict:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         _audience(connection, claim)
         prior = connection.execute(
             "SELECT revision, contents FROM assessment_read WHERE run_id = ?",
@@ -254,8 +251,7 @@ def publish_assessment(
     writer: WriterLease, claim: DutyClaim, proposal: AssessmentProposal, *, now: int
 ) -> AssessmentReceipt:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         recipient = _audience(connection, claim)
         observed = connection.execute(
             "SELECT revision, contents, read_at FROM assessment_read WHERE run_id = ?",
@@ -308,8 +304,7 @@ def pending_publications(
     writer: WriterLease,
 ) -> tuple[tuple[DutyClaim, AssessmentReceipt], ...]:
     writer.verify()
-    with closing(_connect(writer.store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(writer.store) as connection:
         if not connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE name = 'assessment_publication'"
         ).fetchone():
@@ -406,8 +401,7 @@ def settle_assessment(
     writer: WriterLease, claim: DutyClaim, receipt: AssessmentReceipt
 ) -> FollowUp:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         authority = resolve_run(connection, claim)
         authority.require_current(ASSESSMENT)
         row = connection.execute(

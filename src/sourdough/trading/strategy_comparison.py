@@ -26,12 +26,13 @@ from uuid import uuid4
 from ..company import FoundingTerms, _identity, found
 from ..duty_run import employment_cutoff
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, DutyRegistry
-from ..storage.db import StorageRefused, open_reader, open_writer, read_tx, write_tx
-from ..storage.kernel import (
-    CommandConflict,
-    admit_command_receipt,
-    append_audit_event,
+from ..storage.command_gate import (
+    CommandAuditSpec,
+    CommandCommit,
+    run_idempotent_command,
 )
+from ..storage.db import StorageRefused, open_reader, read_tx, write_uow
+from ..storage.kernel import CommandReceipt, append_audit_event
 from ..storage.schema import enable_domain_v1, is_domain_installed
 from ..writer_lease import WriterLease
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
@@ -314,11 +315,7 @@ def register_pit_catalog_manifest(
         files=ordered,
     )
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused("PIT catalog belongs to another company")
         enable_domain_v1(
@@ -515,11 +512,7 @@ def register_strategy_release(
         )
     parameters_json = _canonical_json(parameters)
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused(
                 "Strategy release belongs to another company"
@@ -1268,11 +1261,7 @@ def register_challenger_trial(
     inc_json = _canonical_json(asdict(incumbent_arm))
     chal_json = _canonical_json(asdict(challenger_arm))
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused("Comparison belongs to another company")
         enable_domain_v1(
@@ -1430,11 +1419,7 @@ def invalidate_challenger_trial(
     writer.verify()
     _require_safe_id(comparison_id, "comparison_id")
     _require_token(reason, "invalidation_reason", max_len=512)
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused("Comparison belongs to another company")
         if not is_domain_installed(db, "trading"):
@@ -1508,11 +1493,7 @@ def evaluate_challenger_trial(
     ):
         raise StrategyComparisonRefused("Expected validated ArmObservation inputs")
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused("Comparison belongs to another company")
         if not is_domain_installed(db, "trading"):
@@ -1810,11 +1791,7 @@ def activate_strategy_release(
         "expected_active_deployment_id": expected_active_deployment_id,
     }
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    def _authorize_activate(db: Connection) -> str:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused("Deployment belongs to another company")
         enable_domain_v1(
@@ -1829,7 +1806,6 @@ def activate_strategy_release(
             raise StrategyComparisonRefused(
                 "Explicit strategy deployment grant is required"
             )
-
         release_row = db.execute(
             """SELECT owner_agent_id FROM trading_strategy_release
                WHERE release_id = ? AND company_id = ?""",
@@ -1841,7 +1817,15 @@ def activate_strategy_release(
             raise StrategyComparisonRefused(
                 "Strategy author grant cannot self-activate a deployment"
             )
+        return deployer
 
+    def _on_replay_activate(
+        db: Connection, cmd_receipt: CommandReceipt
+    ) -> StrategyDeployment:
+        if cmd_receipt.state != "applied":
+            raise StrategyComparisonRefused(
+                "Deployment command receipt is not in applied replay state"
+            )
         existing_cmd = db.execute(
             """SELECT deployment_id, company_id, release_id, program_identity,
                       binding_revision, comparison_id, status, command_id,
@@ -1850,30 +1834,13 @@ def activate_strategy_release(
                WHERE company_id = ? AND command_id = ?""",
             (writer.company_id, command_id),
         ).fetchone()
-        if existing_cmd is not None:
-            try:
-                cmd_receipt, replayed = admit_command_receipt(
-                    db,
-                    company_id=writer.company_id,
-                    command_id=command_id,
-                    actor_id=deployer,
-                    peer_pid=effective_pid,
-                    command_type=ACTIVATE_STRATEGY_CMD,
-                    contract_version=contract_version,
-                    payload_sha256=payload_sha,
-                    preconditions=preconditions,
-                    state="applied",
-                )
-            except CommandConflict as error:
-                raise StrategyComparisonRefused(
-                    "Deployment command ID conflicts with prior request"
-                ) from error
-            if not replayed or cmd_receipt.state != "applied":
-                raise StrategyComparisonRefused(
-                    "Deployment command receipt is not in applied replay state"
-                )
-            return StrategyDeployment(*existing_cmd)
+        if existing_cmd is None:
+            raise StrategyComparisonRefused(
+                "Deployment command ID was already recorded without an applied deployment"
+            )
+        return StrategyDeployment(*existing_cmd)
 
+    def _execute_activate(db: Connection, _deployer: str, ts: int) -> CommandCommit:
         _require_active_trading_binding(db, writer.company_id, binding_revision)
 
         active_row = db.execute(
@@ -1921,84 +1888,10 @@ def activate_strategy_release(
                     "Candidate cannot be promoted without a completed PROMOTE trial for the active incumbent"
                 )
 
-        now_ns = (
-            max(time_ns(), int(active_row[2])) if active_row is not None else time_ns()
-        )
+        now_ns = max(ts, int(active_row[2])) if active_row is not None else ts
         deployment_id = f"dep-{uuid4().hex[:16]}"
         program_identity = f"prog-{uuid4().hex[:16]}"
-        applied_seq = append_audit_event(
-            db,
-            company_id=writer.company_id,
-            domain="trading",
-            entity_type="trading_strategy_deployment",
-            entity_id=deployment_id,
-            event_type="paper.strategy_activated",
-            actor_id=deployer,
-            command_id=command_id,
-            payload={
-                "deployment_id": deployment_id,
-                "release_id": release_id,
-                "program_identity": program_identity,
-                "comparison_id": comparison_id,
-                "superseded_deployment_id": active_id,
-            },
-            recorded_at_ns=now_ns,
-        )
-        try:
-            _, replayed = admit_command_receipt(
-                db,
-                company_id=writer.company_id,
-                command_id=command_id,
-                actor_id=deployer,
-                peer_pid=effective_pid,
-                command_type=ACTIVATE_STRATEGY_CMD,
-                contract_version=contract_version,
-                payload_sha256=payload_sha,
-                preconditions=preconditions,
-                state="applied",
-                result={
-                    "deployment_id": deployment_id,
-                    "release_id": release_id,
-                    "program_identity": program_identity,
-                },
-                applied_seq=applied_seq,
-                now_ns=now_ns,
-            )
-        except CommandConflict as error:
-            raise StrategyComparisonRefused(
-                "Deployment command ID conflicts with prior request"
-            ) from error
-        if replayed:
-            raise StrategyComparisonRefused(
-                "Deployment command ID was already recorded without an applied deployment"
-            )
-
-        if active_id is not None:
-            db.execute(
-                """UPDATE trading_strategy_deployment
-                   SET status = 'superseded', retired_at_ns = ?
-                   WHERE deployment_id = ? AND company_id = ? AND status = 'active'""",
-                (now_ns, active_id, writer.company_id),
-            )
-        db.execute(
-            """INSERT INTO trading_strategy_deployment (
-                   deployment_id, company_id, release_id, program_identity,
-                   binding_revision, comparison_id, status, command_id,
-                   activated_at_ns, retired_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)""",
-            (
-                deployment_id,
-                writer.company_id,
-                release_id,
-                program_identity,
-                binding_revision,
-                comparison_id,
-                command_id,
-                now_ns,
-            ),
-        )
-        writer.verify()
-        return StrategyDeployment(
+        deployment = StrategyDeployment(
             deployment_id=deployment_id,
             company_id=writer.company_id,
             release_id=release_id,
@@ -2010,6 +1903,73 @@ def activate_strategy_release(
             activated_at_ns=now_ns,
             retired_at_ns=None,
         )
+
+        def _persist_deployment(conn: Connection, _cmd: CommandReceipt) -> None:
+            if active_id is not None:
+                conn.execute(
+                    """UPDATE trading_strategy_deployment
+                       SET status = 'superseded', retired_at_ns = ?
+                       WHERE deployment_id = ? AND company_id = ? AND status = 'active'""",
+                    (now_ns, active_id, writer.company_id),
+                )
+            conn.execute(
+                """INSERT INTO trading_strategy_deployment (
+                       deployment_id, company_id, release_id, program_identity,
+                       binding_revision, comparison_id, status, command_id,
+                       activated_at_ns, retired_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)""",
+                (
+                    deployment_id,
+                    writer.company_id,
+                    release_id,
+                    program_identity,
+                    binding_revision,
+                    comparison_id,
+                    command_id,
+                    now_ns,
+                ),
+            )
+
+        return CommandCommit(
+            state="applied",
+            result={
+                "deployment_id": deployment_id,
+                "release_id": release_id,
+                "program_identity": program_identity,
+            },
+            audit=CommandAuditSpec(
+                domain="trading",
+                entity_type="trading_strategy_deployment",
+                entity_id=deployment_id,
+                event_type="paper.strategy_activated",
+                payload={
+                    "deployment_id": deployment_id,
+                    "release_id": release_id,
+                    "program_identity": program_identity,
+                    "comparison_id": comparison_id,
+                    "superseded_deployment_id": active_id,
+                },
+            ),
+            after_commit=_persist_deployment,
+            value=deployment,
+        )
+
+    return run_idempotent_command(
+        writer,
+        command_id=command_id,
+        command_type=ACTIVATE_STRATEGY_CMD,
+        contract_version=contract_version,
+        payload_sha256=payload_sha,
+        preconditions=preconditions,
+        authorize=_authorize_activate,
+        execute=_execute_activate,
+        on_replay=_on_replay_activate,
+        peer_pid=effective_pid,
+        on_conflict=lambda _e: StrategyComparisonRefused(
+            "Deployment command ID conflicts with prior request"
+        ),
+        reject_replay_on_commit=True,
+    )
 
 
 def rollback_strategy_deployment(
@@ -2038,11 +1998,7 @@ def rollback_strategy_deployment(
         "expected_active_deployment_id": expected_active_deployment_id,
     }
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    def _authorize_rollback(db: Connection) -> str:
         if _identity(db) != writer.company_id:
             raise StrategyComparisonRefused("Rollback belongs to another company")
         if not is_domain_installed(db, "trading"):
@@ -2056,7 +2012,6 @@ def rollback_strategy_deployment(
         )
         if not isinstance(deployer, str) or not deployer.strip() or len(deployer) > 128:
             raise StrategyComparisonRefused("Explicit rollback grant is required")
-
         target_row = db.execute(
             """SELECT owner_agent_id FROM trading_strategy_release
                WHERE release_id = ? AND company_id = ?""",
@@ -2068,7 +2023,15 @@ def rollback_strategy_deployment(
             raise StrategyComparisonRefused(
                 "Strategy author grant cannot self-activate via rollback"
             )
+        return deployer
 
+    def _on_replay_rollback(
+        db: Connection, cmd_receipt: CommandReceipt
+    ) -> StrategyDeployment:
+        if cmd_receipt.state != "applied":
+            raise StrategyComparisonRefused(
+                "Rollback command receipt is not in applied replay state"
+            )
         existing_cmd = db.execute(
             """SELECT deployment_id, company_id, release_id, program_identity,
                       binding_revision, comparison_id, status, command_id,
@@ -2077,30 +2040,13 @@ def rollback_strategy_deployment(
                WHERE company_id = ? AND command_id = ?""",
             (writer.company_id, command_id),
         ).fetchone()
-        if existing_cmd is not None:
-            try:
-                cmd_receipt, replayed = admit_command_receipt(
-                    db,
-                    company_id=writer.company_id,
-                    command_id=command_id,
-                    actor_id=deployer,
-                    peer_pid=effective_pid,
-                    command_type=ROLLBACK_STRATEGY_CMD,
-                    contract_version=contract_version,
-                    payload_sha256=payload_sha,
-                    preconditions=preconditions,
-                    state="applied",
-                )
-            except CommandConflict as error:
-                raise StrategyComparisonRefused(
-                    "Rollback command ID conflicts with prior request"
-                ) from error
-            if not replayed or cmd_receipt.state != "applied":
-                raise StrategyComparisonRefused(
-                    "Rollback command receipt is not in applied replay state"
-                )
-            return StrategyDeployment(*existing_cmd)
+        if existing_cmd is None:
+            raise StrategyComparisonRefused(
+                "Rollback command ID was already recorded without an applied deployment"
+            )
+        return StrategyDeployment(*existing_cmd)
 
+    def _execute_rollback(db: Connection, _deployer: str, ts: int) -> CommandCommit:
         active_row = db.execute(
             """SELECT deployment_id, release_id, binding_revision, activated_at_ns
                FROM trading_strategy_deployment
@@ -2134,80 +2080,10 @@ def rollback_strategy_deployment(
             db, writer.company_id, active_row[2]
         )
 
-        now_ns = max(time_ns(), int(active_row[3]))
+        now_ns = max(ts, int(active_row[3]))
         deployment_id = f"dep-{uuid4().hex[:16]}"
         program_identity = f"prog-{uuid4().hex[:16]}"
-        applied_seq = append_audit_event(
-            db,
-            company_id=writer.company_id,
-            domain="trading",
-            entity_type="trading_strategy_deployment",
-            entity_id=deployment_id,
-            event_type="paper.strategy_rolled_back",
-            actor_id=deployer,
-            command_id=command_id,
-            payload={
-                "rolled_back_deployment_id": active_row[0],
-                "restored_deployment_id": deployment_id,
-                "target_release_id": target_release_id,
-                "program_identity": program_identity,
-            },
-            recorded_at_ns=now_ns,
-        )
-        try:
-            _, replayed = admit_command_receipt(
-                db,
-                company_id=writer.company_id,
-                command_id=command_id,
-                actor_id=deployer,
-                peer_pid=effective_pid,
-                command_type=ROLLBACK_STRATEGY_CMD,
-                contract_version=contract_version,
-                payload_sha256=payload_sha,
-                preconditions=preconditions,
-                state="applied",
-                result={
-                    "rolled_back_deployment_id": active_row[0],
-                    "deployment_id": deployment_id,
-                    "target_release_id": target_release_id,
-                    "program_identity": program_identity,
-                },
-                applied_seq=applied_seq,
-                now_ns=now_ns,
-            )
-        except CommandConflict as error:
-            raise StrategyComparisonRefused(
-                "Rollback command ID conflicts with prior request"
-            ) from error
-        if replayed:
-            raise StrategyComparisonRefused(
-                "Rollback command ID was already recorded without an applied deployment"
-            )
-
-        db.execute(
-            """UPDATE trading_strategy_deployment
-               SET status = 'rolled_back', retired_at_ns = ?
-               WHERE deployment_id = ? AND company_id = ? AND status = 'active'""",
-            (now_ns, active_row[0], writer.company_id),
-        )
-        db.execute(
-            """INSERT INTO trading_strategy_deployment (
-                   deployment_id, company_id, release_id, program_identity,
-                   binding_revision, comparison_id, status, command_id,
-                   activated_at_ns, retired_at_ns
-               ) VALUES (?, ?, ?, ?, ?, NULL, 'active', ?, ?, NULL)""",
-            (
-                deployment_id,
-                writer.company_id,
-                target_release_id,
-                program_identity,
-                current_binding_rev,
-                command_id,
-                now_ns,
-            ),
-        )
-        writer.verify()
-        return StrategyDeployment(
+        deployment = StrategyDeployment(
             deployment_id=deployment_id,
             company_id=writer.company_id,
             release_id=target_release_id,
@@ -2219,6 +2095,71 @@ def rollback_strategy_deployment(
             activated_at_ns=now_ns,
             retired_at_ns=None,
         )
+
+        def _persist_rollback(conn: Connection, _cmd: CommandReceipt) -> None:
+            conn.execute(
+                """UPDATE trading_strategy_deployment
+                   SET status = 'rolled_back', retired_at_ns = ?
+                   WHERE deployment_id = ? AND company_id = ? AND status = 'active'""",
+                (now_ns, active_row[0], writer.company_id),
+            )
+            conn.execute(
+                """INSERT INTO trading_strategy_deployment (
+                       deployment_id, company_id, release_id, program_identity,
+                       binding_revision, comparison_id, status, command_id,
+                       activated_at_ns, retired_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, NULL, 'active', ?, ?, NULL)""",
+                (
+                    deployment_id,
+                    writer.company_id,
+                    target_release_id,
+                    program_identity,
+                    current_binding_rev,
+                    command_id,
+                    now_ns,
+                ),
+            )
+
+        return CommandCommit(
+            state="applied",
+            result={
+                "rolled_back_deployment_id": active_row[0],
+                "deployment_id": deployment_id,
+                "target_release_id": target_release_id,
+                "program_identity": program_identity,
+            },
+            audit=CommandAuditSpec(
+                domain="trading",
+                entity_type="trading_strategy_deployment",
+                entity_id=deployment_id,
+                event_type="paper.strategy_rolled_back",
+                payload={
+                    "rolled_back_deployment_id": active_row[0],
+                    "restored_deployment_id": deployment_id,
+                    "target_release_id": target_release_id,
+                    "program_identity": program_identity,
+                },
+            ),
+            after_commit=_persist_rollback,
+            value=deployment,
+        )
+
+    return run_idempotent_command(
+        writer,
+        command_id=command_id,
+        command_type=ROLLBACK_STRATEGY_CMD,
+        contract_version=contract_version,
+        payload_sha256=payload_sha,
+        preconditions=preconditions,
+        authorize=_authorize_rollback,
+        execute=_execute_rollback,
+        on_replay=_on_replay_rollback,
+        peer_pid=effective_pid,
+        on_conflict=lambda _e: StrategyComparisonRefused(
+            "Rollback command ID conflicts with prior request"
+        ),
+        reject_replay_on_commit=True,
+    )
 
 
 def read_active_strategy_deployment(

@@ -8,7 +8,8 @@ from time import time
 
 from sourdough.agent_desk import save_draft
 from sourdough.collaboration import company_work_run
-from sourdough.company import FoundingTerms, _connect, found
+from sourdough.company import FoundingTerms, found
+from sourdough.storage.db import open_reader, open_writer
 from sourdough.company_assessment import (
     ASSESSMENT_REVIEW_WORKFLOW,
     MANAGER_ASSESSMENT,
@@ -90,7 +91,7 @@ class CompanyAssets(unittest.TestCase):
                 store, company.company_id, lease_directory=scratch / "leases"
             )
         )
-        with closing(_connect(store, "rw")) as database, database:
+        with closing(open_writer(store)) as database, database:
             self.claims = {}
             for agent in ("author", "peer", "outsider"):
                 grant, duty = f"{agent}-grant", f"{agent}-duty"
@@ -225,7 +226,7 @@ class CompanyAssets(unittest.TestCase):
             ("blocked", "project_access_unavailable", None),
         )
         self.assertIsNone(claim_hired_first(self.writer, hire.agent_id, "profile"))
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             retained = database.execute(
                 "SELECT agent_id,allocated_turns FROM hire_receipt WHERE agent_id=?",
                 (hire.agent_id,),
@@ -289,7 +290,7 @@ class CompanyAssets(unittest.TestCase):
                 replace(question, question="Different question."),
                 now=now,
             )
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT agent_id,state FROM duty WHERE id=?", (claim.duty_id,)
@@ -386,7 +387,7 @@ class CompanyAssets(unittest.TestCase):
         )
         self.assertEqual(resumed.duty_id, claim.duty_id)
         self.assertEqual(read_peer_outcome(self.writer, resumed)["outcome"], "expired")
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT count(*) FROM duty_run WHERE duty_id=?",
@@ -405,7 +406,7 @@ class CompanyAssets(unittest.TestCase):
         self.assertEqual(response.duty_id, waiting.response_duty)
         # Simulate crash during response run and restart after deadline where
         # CompanyRuntime.run_bound_handler() wakes waiting runs before recovery.
-        with closing(_connect(self.writer.store, "rw")) as database, database:
+        with closing(open_writer(self.writer.store)) as database, database:
             database.execute("BEGIN IMMEDIATE")
             wake_waiting_runs(
                 database,
@@ -413,7 +414,7 @@ class CompanyAssets(unittest.TestCase):
                 now_ns=question.expires_at * 1_000_000_000,
             )
         recover_unanswered_peer_runs(self.writer)
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT state FROM duty WHERE id = ?", (waiting.response_duty,)
@@ -470,7 +471,7 @@ class CompanyAssets(unittest.TestCase):
             "assessment",
             Post("onboarding", project.revision, "progress", "Source reviewed.", ""),
         )
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute("SELECT count(*) FROM work_follow_up").fetchone(), (0,)
             )
@@ -495,7 +496,7 @@ class CompanyAssets(unittest.TestCase):
             self.settle_project_assessment()
         )
         allowed = partial(review_result_allowed, company_id=claim.company_id)
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             (manager_duty, due_at, prior_duty) = database.execute(
                 """SELECT w.duty_id,w.due_at,w.previous_duty_id
                    FROM work_follow_up w JOIN duty d ON d.id=w.duty_id
@@ -557,7 +558,7 @@ class CompanyAssets(unittest.TestCase):
             successor_purpose=ASSESSMENT_REVIEW,
             eligible_result=allowed,
         )
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             pending = database.execute(
                 "SELECT id,agent_id FROM duty WHERE state='scheduled'"
             ).fetchall()
@@ -673,7 +674,7 @@ class CompanyAssets(unittest.TestCase):
             )
         with self.assertRaisesRegex(DutyRefused, "project audience"):
             self.publish(selection)
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute("SELECT count(*) FROM shared_publication").fetchone(),
                 (1,),
@@ -955,7 +956,7 @@ class CompanyAssets(unittest.TestCase):
         self.assertEqual(peer.call("read_project_inbox", inbox)["deliveries"], [])
         with self.assertRaisesRegex(DutyRefused, "unavailable"):
             peer.call("acknowledge_project_delivery", acknowledgment)
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT agent_id,state FROM duty WHERE id='author-duty'"
@@ -967,7 +968,7 @@ class CompanyAssets(unittest.TestCase):
             )
 
     def test_review_briefs_follow_the_assigned_claim_not_the_project_audience(self):
-        with closing(_connect(self.writer.store, "rw")) as database, database:
+        with closing(open_writer(self.writer.store)) as database, database:
             for agent in ("author", "peer"):
                 database.execute(
                     "INSERT INTO duty VALUES (?,?,'scheduled')",
@@ -1016,7 +1017,7 @@ class CompanyAssets(unittest.TestCase):
             (tool("finish", "Commit the result.", {}),),
             "finish",
         )
-        with closing(_connect(self.writer.store, "rw")) as database, database:
+        with closing(open_writer(self.writer.store)) as database, database:
             database.execute(
                 "UPDATE duty_run SET is_current = 0 WHERE duty_id IN ('author-duty', 'peer-duty')"
             )
@@ -1056,7 +1057,7 @@ class CompanyAssets(unittest.TestCase):
         self.assertEqual(reopened["instruction"], workflow.instruction)
         self.assertEqual([entry["name"] for entry in reopened["tools"]], ["finish"])
         self.assertIn("Review only shared material.", manifest("peer")["instruction"])
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT count(*) FROM project_review_brief"
@@ -1065,7 +1066,7 @@ class CompanyAssets(unittest.TestCase):
             )
 
     def test_explicit_acceptance_fences_the_old_owner_and_schedules_the_recipient(self):
-        with closing(_connect(self.writer.store, "rw")) as database, database:
+        with closing(open_writer(self.writer.store)) as database, database:
             database.execute(
                 "UPDATE duty_run SET is_current = 0 WHERE duty_id = 'author-duty'"
             )
@@ -1144,7 +1145,7 @@ class CompanyAssets(unittest.TestCase):
             now=22,
             successor_purpose=ASSESSMENT_REVIEW,
         )
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT agent_id,state FROM duty WHERE id=?", (original.duty_id,)
@@ -1175,7 +1176,7 @@ class CompanyAssets(unittest.TestCase):
             accept_handoff(self.writer, target, "assessment", competing_id, now=24)
         with self.assertRaisesRegex(DutyRefused, "current running duty"):
             offer_handoff(self.writer, sender, offered, now=25)
-        with closing(_connect(self.writer.store, "rw")) as database, database:
+        with closing(open_writer(self.writer.store)) as database, database:
             database.execute(
                 "UPDATE duty_run SET is_current = 0 WHERE duty_id = 'peer-duty'"
             )
@@ -1221,7 +1222,7 @@ class CompanyAssets(unittest.TestCase):
             successor_purpose=ASSESSMENT_REVIEW,
         )
         self.assertEqual(follow_up.result.resource_id, asset.asset_id)
-        with closing(_connect(self.writer.store, "ro")) as database:
+        with closing(open_reader(self.writer.store)) as database:
             self.assertEqual(
                 database.execute(
                     "SELECT agent_id,state FROM duty WHERE id=?", (follow_up.duty_id,)

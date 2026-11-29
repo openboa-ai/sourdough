@@ -13,7 +13,7 @@ from typing import Any
 
 from ..board_control import record_system_restriction
 from ..company import _identity
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import (
     ExternalActionConflict,
     prepare_external_action,
@@ -210,8 +210,7 @@ def submit_company_live_book_order(
     ).hexdigest()
 
     # Phase 1: Pre-flight validation + durable outbox intent BEFORE touching network.
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         if not is_domain_installed(db, "trading"):
@@ -320,8 +319,7 @@ def submit_company_live_book_order(
             "venue_status": "unknown",
             "error": str(exc),
         }
-        with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-            writer.verify()
+        with write_uow(writer) as db:
             settle_external_action(
                 db,
                 idem_key,
@@ -346,8 +344,7 @@ def submit_company_live_book_order(
             "venue_status": "rejected",
             "error": str(exc),
         }
-        with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-            writer.verify()
+        with write_uow(writer) as db:
             settle_external_action(
                 db,
                 idem_key,
@@ -398,8 +395,7 @@ def submit_company_live_book_order(
         "fills_booked": len(booked_fills),
         "order_ids": [b["order_id"] for b in booked_fills],
     }
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         settle_external_action(
             db,
             idem_key,
@@ -557,11 +553,7 @@ def reconcile_trading_books(
                     "order_ids": [b["order_id"] for b in booked],
                     "reconciled_at_ns": now,
                 }
-                with (
-                    closing(open_writer(writer.store, lease=writer)) as db,
-                    write_tx(db),
-                ):
-                    writer.verify()
+                with write_uow(writer) as db:
                     settle_external_action(
                         db,
                         idem_key,

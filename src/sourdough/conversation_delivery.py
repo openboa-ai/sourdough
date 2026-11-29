@@ -1,12 +1,11 @@
 """Deliver project messages to a durable inbox without transferring work."""
 
-from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import Connection
 
 from .agent_desk import require_desk
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .duty_run import DutyRefused, ExecutionClaim
 from .writer_lease import WriterLease
 
@@ -78,8 +77,7 @@ def read_inbox(
     if project_id is not None:
         _check_reference(project_id)
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, purpose)
         after_rowid: int | None = None
         if after != "":
@@ -133,8 +131,7 @@ def acknowledge_delivery(
     if expected_membership_revision is not None:
         _check_reference(expected_membership_revision)
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         require_desk(database, claim, purpose)
         row = database.execute(
             """SELECT d.delivery_id,d.message_id,m.project_id,m.sender_id,d.read_run_id,p.revision """

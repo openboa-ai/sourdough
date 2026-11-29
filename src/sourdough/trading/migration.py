@@ -13,7 +13,7 @@ from uuid import uuid4
 from ..board_control import record_decision_question
 from ..company import _identity
 from ..duty_run import employment_cutoff
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed
 from ..writer_lease import WriterLease
@@ -233,8 +233,7 @@ def propose_paper_to_live_migration(
     )
 
     now = time_ns()
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         db.execute(
             """UPDATE execution_environment_binding
                SET book_role = 'nominated', nominated_question_id = ?, updated_at_ns = ?
@@ -310,8 +309,7 @@ def execute_paper_to_live_migration(
     )
     now = time_ns() if now_ns is None else now_ns
 
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         if not is_domain_installed(db, "trading"):

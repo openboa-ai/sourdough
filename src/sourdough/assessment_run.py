@@ -1,7 +1,6 @@
 """Run a hired assessment, peer responses, and reviews through CompanyRuntime and DutyRegistry."""
 
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -9,7 +8,7 @@ from time import monotonic, sleep, time
 
 from .abandoned_work import has_uncommitted_work, requeue_uncommitted_work
 from .collaboration import company_work_run
-from .company import _connect
+from .storage.db import scoped_reader
 from .company_assessment import (
     ASSESSMENT,
     ASSESSMENT_REVIEW_WORKFLOW,
@@ -126,7 +125,7 @@ def _duty_context(
     company_id: str,
     claim: DutyClaim,
 ) -> DutyContext:
-    with closing(_connect(writer.store, "ro")) as database:
+    with scoped_reader(writer.store) as database:
         item_row = database.execute(
             """SELECT work_item_id, company_id, owner_agent_id, duty_kind, state,
                       source_kind, source_id, parent_work_item_id, dedupe_key,
@@ -442,7 +441,7 @@ def _run_review(
     project_id = None
     workflow = ASSESSMENT_REVIEW_WORKFLOW
     if work.result.kind == MANAGER_ASSESSMENT:
-        with closing(_connect(writer.store, "ro")) as connection:
+        with scoped_reader(writer.store) as connection:
             project_id = manager_review_project(
                 connection, work.claim.company_id, work.claim.founder_id, work.result
             )

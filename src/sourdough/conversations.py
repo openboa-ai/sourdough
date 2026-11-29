@@ -1,13 +1,12 @@
 """Append and reopen project discussions without changing work state."""
 
 import json
-from contextlib import closing
 from dataclasses import dataclass, replace
 from sqlite3 import Connection
 from uuid import uuid4
 
 from .agent_desk import require_desk
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .company_assets import project_membership, shared_asset_for
 from .conversation_delivery import enqueue_deliveries
 from .duty_run import DutyRefused, ExecutionClaim
@@ -83,8 +82,7 @@ def append_message(
     ):
         raise DutyRefused("Invalid project discussion reference")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         revision, members = _membership(database, claim, purpose, post.project_id)
         if revision != post.project_revision or (
             expected_membership_revision is not None
@@ -165,8 +163,7 @@ def read_messages(
     ):
         raise DutyRefused("Invalid project discussion reference")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         revision, _ = _membership(database, claim, purpose, project_id)
         if (
             expected_membership_revision is not None

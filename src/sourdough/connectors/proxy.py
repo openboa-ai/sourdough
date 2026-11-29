@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import urllib.parse
 from collections.abc import Mapping
@@ -13,9 +14,9 @@ from typing import Any
 
 from ..agent_runtime.protocol import ToolHandler, ToolSpec
 from ..contracts import FlowGuardProtocol
-from ..duty_run import DutyRefused, ExecutionClaim, resolve_run
+from ..duty_run import ExecutionClaim
 from ..general_ledger import JournalEntry, JournalLine, post_journal_in_tx
-from ..runtime.kernel import RunFenced, create_work_item
+from ..runtime.kernel import create_work_item
 from ..secret_vault import (
     CredentialRefused,
     HostSecretVault,
@@ -34,6 +35,13 @@ from ..storage.kernel import (
 )
 from ..storage.restrictions import find_connector_blocking_restrictions
 from ..writer_lease import WriterLease
+from .preflight import (
+    PreflightDenial,
+    ValidatedConnectorCall,
+    preflight_connector_call,
+    require_connector_preflight,
+    verify_fenced_actor,
+)
 from .protocol import (
     ConnectorAdapter,
     ConnectorBinding,
@@ -47,12 +55,10 @@ from .protocol import (
     ConnectorResponse,
     ConnectorUnauthorized,
     OperationSpec,
-    validate_payload_against_schema,
 )
 from .registry import (
     ConnectorAdapterRegistry,
     read_connector_binding,
-    read_connector_grants,
     validate_endpoint_and_hosts,
     verify_and_consume_connector_admission,
 )
@@ -321,6 +327,34 @@ class ConnectorProxy:
         self._loopback_only = loopback_only
         self._tx_lock = tx_lock
 
+    def preflight(
+        self,
+        db: sqlite3.Connection,
+        *,
+        company_id: str,
+        claim: ExecutionClaim,
+        binding_id: str,
+        operation: str,
+        payload: Mapping[str, Any],
+        expected_environment: str | None = None,
+        flow_guard: FlowGuardProtocol | None = None,
+        validate_endpoint: bool = False,
+    ) -> tuple[ValidatedConnectorCall | None, PreflightDenial | None]:
+        """Run public ExecutionPreFlightGate checks against this proxy's registered adapters."""
+        return preflight_connector_call(
+            db,
+            company_id=company_id,
+            claim=claim,
+            adapters=self._adapters,
+            binding_id=binding_id,
+            operation=operation,
+            payload=payload,
+            expected_environment=expected_environment,
+            flow_guard=flow_guard,
+            loopback_only=self._loopback_only,
+            validate_endpoint=validate_endpoint,
+        )
+
     def _assert_dispatch_still_authorized(
         self,
         writer: WriterLease,
@@ -333,13 +367,7 @@ class ConnectorProxy:
     ) -> None:
         """Re-check sender fencing, standing grant, active binding, and connector grant right before send."""
         with scoped_reader(writer.store) as ro_db:
-            try:
-                authority = resolve_run(ro_db, claim)
-                authority.require_current(claim.purpose)
-            except (DutyRefused, RunFenced) as error:
-                raise ConnectorUnauthorized(str(error)) from error
-            if authority.current_scope == "revoked":
-                raise ConnectorUnauthorized("Agent standing grant is revoked")
+            verify_fenced_actor(ro_db, claim, error_cls=ConnectorUnauthorized)
             cur_binding = read_connector_binding(
                 ro_db,
                 company_id=writer.company_id,
@@ -422,107 +450,32 @@ class ConnectorProxy:
         replay_response: ConnectorResponse | None = None
 
         with write_uow(writer, tx_lock=self._tx_lock) as db:
-            try:
-                authority = resolve_run(db, claim)
-                authority.require_current(claim.purpose)
-            except (DutyRefused, RunFenced) as error:
-                raise ConnectorUnauthorized(str(error)) from error
-            if authority.current_scope == "revoked":
-                raise ConnectorUnauthorized("Agent standing grant is revoked")
+            verify_fenced_actor(
+                db,
+                claim,
+                expected_company_id=company_id,
+                error_cls=ConnectorUnauthorized,
+            )
             agent_id = claim.founder_id
-            standing_grant_id = claim.grant_id
-
-            loaded_binding = read_connector_binding(
-                db, company_id=company_id, binding_id=binding_id.strip()
-            )
-            if loaded_binding is None or loaded_binding.status != "active":
-                raise ConnectorRefused(
-                    f"Active connector binding '{binding_id}' not found"
-                )
-            binding = loaded_binding
-
-            if (
-                expected_environment is not None
-                and binding.environment != expected_environment
-            ):
-                raise ConnectorEnvironmentMismatch(
-                    f"Connector binding '{binding_id}' environment '{binding.environment}' "
-                    f"does not match expected '{expected_environment}'"
-                )
-
-            # Re-verify pinned host allowlist (and loopback-only guard when enabled) at use time.
-            clean_url, clean_hosts = validate_endpoint_and_hosts(
-                binding.endpoint_url,
-                binding.allowed_hosts,
-                allow_loopback=True,
-            )
-            parsed_host = (urllib.parse.urlparse(clean_url).hostname or "").lower()
-            if self._loopback_only and parsed_host not in _LOOPBACK_HOSTS:
-                raise ConnectorEnvironmentMismatch(
-                    f"ConnectorProxy loopback_only mode refused non-loopback host '{parsed_host}'"
-                )
-            if not self._loopback_only and clean_url.startswith("http://"):
-                if parsed_host not in _LOOPBACK_HOSTS:
-                    raise ConnectorEnvironmentMismatch(
-                        "Plaintext http:// connector target is prohibited for non-loopback hosts"
-                    )
-
-            adapter = self._adapters.get(binding.connector_kind)
-            binding_op = binding.operation(operation.strip())
-            manifest_op = adapter.manifest.operation(operation.strip())
-            if binding_op is None or manifest_op is None:
-                raise ConnectorRefused(
-                    f"Operation '{operation}' is not registered on connector '{binding_id}'"
-                )
-            if binding_op.mode != manifest_op.mode:
-                raise ConnectorRefused(
-                    f"Operation '{operation}' mode mismatch between binding and adapter manifest"
-                )
-            # Enforce BOTH the adapter manifest schema and the binding's pinned restrictions
-            # (e.g. model allowlists, token caps, additionalProperties=False) before dispatch.
-            validate_payload_against_schema(payload, manifest_op.request_schema)
-            validate_payload_against_schema(payload, binding_op.request_schema)
-            op_spec = manifest_op
-
-            # Check explicit active connector_grant bound to this exact standing grant & binding revision.
-            grants = read_connector_grants(
+            validated = require_connector_preflight(
                 db,
                 company_id=company_id,
-                agent_id=agent_id,
-                binding_id=binding.binding_id,
-                active_only=True,
+                claim=claim,
+                adapters=self._adapters,
+                binding_id=binding_id,
+                operation=operation,
+                payload=payload,
+                expected_environment=expected_environment,
+                flow_guard=flow_guard,
+                loopback_only=self._loopback_only,
+                validate_endpoint=True,
             )
-            matching_grant = next(
-                (
-                    g
-                    for g in grants
-                    if g.standing_grant_id == standing_grant_id
-                    and g.binding_revision == binding.revision
-                    and op_spec.name in g.allowed_operations
-                ),
-                None,
-            )
-            if matching_grant is None:
-                raise ConnectorUnauthorized(
-                    f"Agent '{agent_id}' lacks an active connector_grant for "
-                    f"'{binding.binding_id}:r{binding.revision}' operation '{op_spec.name}'"
-                )
-            grant = matching_grant
-
-            # Enforce ShiftFlowGuard information-flow taint isolation.
-            if flow_guard is not None:
-                if flow_guard.read_private_desk and binding.environment != "internal":
-                    raise ConnectorUnauthorized(
-                        "Cannot invoke external connector in the same shift after reading private Desk data"
-                    )
-                if flow_guard.read_peer_input and op_spec.mode in (
-                    "write",
-                    "effectful",
-                ):
-                    raise ConnectorUnauthorized(
-                        "Cannot invoke write or effectful connector in the same shift "
-                        "after reading peer-authored messages, handoffs, or shared assets"
-                    )
+            binding = validated.binding
+            clean_url = validated.clean_url
+            clean_hosts = validated.clean_hosts
+            adapter = validated.adapter
+            op_spec = validated.manifest_op
+            grant = validated.grant
 
             # Effectful invocations MUST carry an authoritative service-issued admission
             # bound to exact immutable payload, binding, environment, and endpoint terms.
@@ -1278,13 +1231,12 @@ class ConnectorProxy:
         ts = time_ns() if now_ns is None else now_ns
 
         with write_uow(writer, tx_lock=self._tx_lock) as db:
-            try:
-                authority = resolve_run(db, claim)
-                authority.require_current(claim.purpose)
-            except (DutyRefused, RunFenced) as error:
-                raise ConnectorUnauthorized(str(error)) from error
-            if authority.current_scope == "revoked":
-                raise ConnectorUnauthorized("Agent standing grant is revoked")
+            verify_fenced_actor(
+                db,
+                claim,
+                expected_company_id=company_id,
+                error_cls=ConnectorUnauthorized,
+            )
             agent_id = claim.founder_id
 
             row = db.execute(

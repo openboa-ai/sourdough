@@ -44,7 +44,7 @@ from ..runtime.work_kernel import (
     create_work_item,
     record_work_decision,
 )
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..trial_execution import TrialWorkerInput
 from ..trial_registry import (
     BlindedTrial,
@@ -406,7 +406,7 @@ def _run_gen1_discovery_and_distillation(
     """Execute Gen-1 witness contrast and distill incumbent v1, Gen-1 method, and candidate v2."""
     if ctx.use_live_runtime:
         assert ctx.live_registry is not None
-        with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+        with write_uow(w) as db:
             gen1_item, _ = create_work_item(
                 db,
                 company_id=ctx.company_id,
@@ -475,7 +475,7 @@ def _run_gen1_discovery_and_distillation(
             payload={"generation": 1, "phase": "witness_contrast"},
             now_ns=ctx.base_ns,
         )
-        with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+        with write_uow(w) as db:
             gen1_dec = record_work_decision(
                 db,
                 company_id=ctx.company_id,
@@ -617,7 +617,7 @@ def _run_gen1_discovery_and_distillation(
         now_ns=post_gen1_ns + 160,
     )
 
-    with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+    with write_uow(w) as db:
         complete_work_run(
             db,
             gen1_claim.run_id,
@@ -825,10 +825,7 @@ def _run_gen2_live_arm_case(
     with hold_company_writer(
         slot_store, ctx.company_id, lease_directory=slot_leases
     ) as slot_w:
-        with (
-            closing(open_writer(slot_w.store, lease=slot_w)) as sdb,
-            write_tx(sdb),
-        ):
+        with write_uow(slot_w) as sdb:
             gen2_payload = dict(case_spec)
             gen2_payload["sealed_tool_manifest"] = list(bundle.gen2_sealed_tools)
             item_obj, _ = create_work_item(
@@ -1237,10 +1234,7 @@ def _run_gen2_offline_arm_case(
             holdout_margin=0.25 if has_counterexample_proc else 0.0,
             now_ns=ctx.base_ns + 520 + idx,
         )
-        with (
-            closing(open_writer(slot_w.store, lease=slot_w)) as sdb,
-            write_tx(sdb),
-        ):
+        with write_uow(slot_w) as sdb:
             dec = record_work_decision(
                 sdb,
                 company_id=ctx.company_id,
@@ -1682,7 +1676,7 @@ def _adopt_gen2_and_witness_shift(
     )
     if ctx.use_live_runtime:
         assert ctx.live_registry is not None
-        with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+        with write_uow(w) as db:
             complete_work_run(
                 db,
                 witness_claim.run_id,
@@ -1741,7 +1735,7 @@ def _adopt_gen2_and_witness_shift(
             and skill_file.is_file()
         )
     else:
-        with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+        with write_uow(w) as db:
             witness_dec = record_work_decision(
                 db,
                 company_id=ctx.company_id,
@@ -1874,7 +1868,7 @@ def _verify_regression_quarantine_and_rollback(
     )
     if ctx.use_live_runtime:
         assert ctx.live_registry is not None
-        with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+        with write_uow(w) as db:
             complete_work_run(
                 db,
                 reg_claim.run_id,
@@ -1924,7 +1918,7 @@ def _verify_regression_quarantine_and_rollback(
             ).fetchone()
         rollback_dec_snap = None if rdec_row is None else rdec_row[0]
     else:
-        with closing(open_writer(w.store, lease=w)) as db, write_tx(db):
+        with write_uow(w) as db:
             rollback_dec = record_work_decision(
                 db,
                 company_id=ctx.company_id,

@@ -35,12 +35,16 @@ from .runtime.work_kernel import (
     interrupt_work_run,
 )
 from .storage.checkpoint import CheckpointRefused, checkpoint_store
+from .storage.command_gate import (
+    CommandAuditSpec,
+    CommandCommit,
+    run_idempotent_command,
+)
 from .storage.db import scoped_reader, write_uow
 from .storage.kernel import (
     CommandConflict,
     CommandReceipt,
     CommandUnauthorized,
-    admit_command_receipt,
     append_audit_event,
     read_command_receipt,
 )
@@ -297,73 +301,136 @@ def _upsert_active_restriction_in_tx(
         )
 
 
-def _record_board_receipt(
-    db: Connection,
-    *,
-    company_id: str,
-    command_id: str,
-    actor_id: str,
-    peer_pid: int | None,
-    command_type: str,
-    contract_version: str,
-    payload_sha256: str,
-    preconditions: dict[str, Any],
-    timestamp: int,
-    execution: _CommandExecution,
-) -> BoardCommandOutcome:
-    applied_seq = execution.applied_seq
-    if execution.audit is not None:
-        applied_seq = append_audit_event(
-            db,
-            company_id=company_id,
+def _execution_to_commit(execution: _CommandExecution) -> CommandCommit:
+    audit = (
+        None
+        if execution.audit is None
+        else CommandAuditSpec(
             domain=execution.audit.domain,
             entity_type=execution.audit.entity_type,
             entity_id=execution.audit.entity_id,
             event_type=execution.audit.event_type,
-            actor_id=actor_id,
-            command_id=command_id,
             payload=execution.audit.payload,
-            recorded_at_ns=timestamp,
         )
+    )
     disposition = (
         "applied"
         if execution.state == "applied"
         else (execution.denial_code or "denied")
     )
-    effective_revision = (
-        (applied_seq or 0)
-        if execution.effective_revision is None
-        else execution.effective_revision
-    )
-    result: dict[str, Any] = {
-        "disposition": disposition,
-        "effective_revision": effective_revision,
-        "recorded_at_ns": timestamp,
-    }
-    if execution.extra_result:
-        result.update(execution.extra_result)
-    try:
-        receipt, _ = admit_command_receipt(
-            db,
-            company_id=company_id,
-            command_id=command_id,
-            actor_id=actor_id,
-            peer_pid=peer_pid,
-            command_type=command_type,
-            contract_version=contract_version,
-            payload_sha256=payload_sha256,
-            preconditions=preconditions,
-            state=execution.state,
-            denial_code=execution.denial_code,
-            result=result,
-            applied_seq=applied_seq,
-            now_ns=timestamp,
+
+    def _build_result(applied_seq: int | None, ts: int) -> dict[str, Any]:
+        effective_revision = (
+            (applied_seq or 0)
+            if execution.effective_revision is None
+            else execution.effective_revision
         )
-    except CommandConflict as error:
-        raise BoardControlConflict(
+        res: dict[str, Any] = {
+            "disposition": disposition,
+            "effective_revision": effective_revision,
+            "recorded_at_ns": ts,
+        }
+        if execution.extra_result:
+            res.update(execution.extra_result)
+        return res
+
+    return CommandCommit(
+        state="applied" if execution.state == "applied" else "denied",
+        denial_code=execution.denial_code,
+        result_factory=_build_result,
+        audit=audit,
+        applied_seq=execution.applied_seq,
+    )
+
+
+def run_board_command(
+    writer: WriterLease,
+    *,
+    command_id: str,
+    command_type: str,
+    contract_version: str,
+    payload_sha256: str,
+    preconditions: dict[str, Any],
+    authorize: AuthorizeBoard | None,
+    principal_hint: str | None,
+    peer_pid: int | None,
+    execute: Callable[..., CommandCommit],
+    now_ns: int | None = None,
+    expected_charter_revision: str | None = None,
+    on_charter_conflict: Callable[[Connection, str, str, int], CommandCommit]
+    | None = None,
+    before_replay: Callable[[Connection, str], None] | None = None,
+    pre_check: Callable[[Connection, str, int], CommandCommit | None] | None = None,
+    prepare_outside_tx: Callable[[str], Any] | None = None,
+    two_phase_accept: bool = False,
+    allow_accepted: bool = False,
+    reconcile_accepted: Callable[[Connection, CommandReceipt, str, int], CommandCommit]
+    | None = None,
+    on_receipt: Callable[[CommandReceipt], BoardCommandOutcome] | None = None,
+) -> BoardCommandOutcome:
+    """Tier-2 Board control-plane gate: RBAC, charter preconditions, idempotent receipts, and outcome marshaling."""
+    receipt_mapper = _outcome_from_receipt if on_receipt is None else on_receipt
+
+    def _authorize(db: Connection) -> str:
+        return _require_board_control(
+            db,
+            writer.company_id,
+            authorize_board=authorize,
+            operation=command_type,
+            principal_hint=principal_hint,
+        )
+
+    def _combined_pre_check(
+        db: Connection, principal: str, ts: int
+    ) -> CommandCommit | None:
+        if pre_check is not None:
+            decision = pre_check(db, principal, ts)
+            if decision is not None:
+                return decision
+        if expected_charter_revision is not None:
+            current_charter = _current_charter_revision(db, writer.company_id)
+            if current_charter != expected_charter_revision:
+                if on_charter_conflict is not None:
+                    return on_charter_conflict(db, principal, current_charter, ts)
+                return _execution_to_commit(
+                    _CommandExecution(
+                        state="denied",
+                        denial_code="conflicting_revision",
+                        effective_revision=0,
+                    )
+                )
+        return None
+
+    def _map_conflict(error: CommandConflict) -> Exception:
+        return BoardControlConflict(
             "Command ID is already in use with conflicting terms"
-        ) from error
-    return _outcome_from_receipt(receipt)
+        )
+
+    return run_idempotent_command(
+        writer,
+        command_id=command_id,
+        command_type=command_type,
+        contract_version=contract_version,
+        payload_sha256=payload_sha256,
+        preconditions=preconditions,
+        authorize=_authorize,
+        execute=execute,
+        on_replay=lambda _db, receipt: receipt_mapper(receipt),
+        on_commit=receipt_mapper,
+        peer_pid=peer_pid,
+        now_ns=now_ns,
+        on_conflict=_map_conflict,
+        before_replay=before_replay,
+        pre_check=(
+            _combined_pre_check
+            if (pre_check is not None or expected_charter_revision is not None)
+            else None
+        ),
+        prepare_outside_tx=prepare_outside_tx,
+        two_phase_accept=two_phase_accept,
+        allow_accepted=allow_accepted,
+        reconcile_accepted=reconcile_accepted,
+    )
 
 
 def _run_idempotent_board_command(
@@ -385,100 +452,42 @@ def _run_idempotent_board_command(
 ) -> BoardCommandOutcome:
     """Authorize, check idempotent replay/conflicts, execute, audit, and record a Board command."""
     payload_hash = _canonical_sha256(payload)
-    timestamp = time_ns() if now_ns is None else now_ns
-    conflict_exec = _CommandExecution(
-        state="denied",
-        denial_code="conflicting_revision",
-        effective_revision=0,
-    )
-
-    def _authorize(db: Connection) -> str:
-        return _require_board_control(
-            db,
-            writer.company_id,
-            authorize_board=authorize,
-            operation=command_type,
+    if prepare_outside_tx is None:
+        return run_board_command(
+            writer,
+            command_id=command_id,
+            command_type=command_type,
+            contract_version=contract_version,
+            payload_sha256=payload_hash,
+            preconditions=preconditions,
+            authorize=authorize,
             principal_hint=principal_hint,
-        )
-
-    def _check_replay(db: Connection, principal: str) -> BoardCommandOutcome | None:
-        if before_replay is not None:
-            before_replay(db, principal)
-        return _maybe_replay_receipt(
-            db,
-            company_id=writer.company_id,
-            command_id=command_id,
-            actor_id=principal,
-            command_type=command_type,
-            contract_version=contract_version,
-            payload_sha256=payload_hash,
-            preconditions=preconditions,
-        )
-
-    def _charter_mismatched(db: Connection) -> bool:
-        return (
-            expected_charter_revision is not None
-            and _current_charter_revision(db, writer.company_id)
-            != expected_charter_revision
-        )
-
-    def _admit(
-        db: Connection, principal: str, execution: _CommandExecution
-    ) -> BoardCommandOutcome:
-        return _record_board_receipt(
-            db,
-            company_id=writer.company_id,
-            command_id=command_id,
-            actor_id=principal,
             peer_pid=peer_pid,
-            command_type=command_type,
-            contract_version=contract_version,
-            payload_sha256=payload_hash,
-            preconditions=preconditions,
-            timestamp=timestamp,
-            execution=execution,
+            now_ns=now_ns,
+            expected_charter_revision=expected_charter_revision,
+            before_replay=before_replay,
+            execute=lambda db, principal, ts: _execution_to_commit(
+                execute(db, principal, ts)
+            ),
         )
-
-    if prepare_outside_tx is not None:
-        writer.verify()
-        with scoped_reader(writer.store) as db:
-            principal = _authorize(db)
-            replayed = _check_replay(db, principal)
-            if replayed is not None:
-                return replayed
-            charter_mismatch = _charter_mismatched(db)
-        if charter_mismatch:
-            with write_uow(writer) as db:
-                principal = _authorize(db)
-                replayed = _check_replay(db, principal)
-                if replayed is not None:
-                    return replayed
-                if _charter_mismatched(db):
-                    return _admit(db, principal, conflict_exec)
-        prepare_outside_tx()
-        with write_uow(writer) as db:
-            principal = _authorize(db)
-            replayed = _check_replay(db, principal)
-            if replayed is not None:
-                return replayed
-            execution = (
-                conflict_exec
-                if _charter_mismatched(db)
-                else execute(db, principal, timestamp)
-            )
-            return _admit(db, principal, execution)
-
-    with write_uow(writer) as db:
-        principal = _authorize(db)
-        replayed = _check_replay(db, principal)
-        if replayed is not None:
-            return replayed
-        execution = (
-            conflict_exec
-            if _charter_mismatched(db)
-            else execute(db, principal, timestamp)
-        )
-        return _admit(db, principal, execution)
+    return run_board_command(
+        writer,
+        command_id=command_id,
+        command_type=command_type,
+        contract_version=contract_version,
+        payload_sha256=payload_hash,
+        preconditions=preconditions,
+        authorize=authorize,
+        principal_hint=principal_hint,
+        peer_pid=peer_pid,
+        now_ns=now_ns,
+        expected_charter_revision=expected_charter_revision,
+        before_replay=before_replay,
+        prepare_outside_tx=lambda _actor: prepare_outside_tx(),
+        execute=lambda db, principal, ts, _prepared: _execution_to_commit(
+            execute(db, principal, ts)
+        ),
+    )
 
 
 def resolve_board_access(
@@ -708,23 +717,15 @@ def register_owner_command(
 
     preconditions = {"bootstrap_state": "locked"}
     payload_hash = _canonical_sha256({"principal_id": safe_principal})
-    timestamp = time_ns() if now_ns is None else now_ns
-    with write_uow(writer) as db:
+
+    def _authorize_bootstrap(db: Connection) -> str:
         if _identity(db) != writer.company_id:
             raise BoardControlForbidden("Company identity mismatch")
-        prior = _fetch_command_receipt(db, writer.company_id, safe_cmd)
-        if prior is not None:
-            if (
-                prior.actor_id != safe_principal
-                or prior.command_type != REGISTER_OWNER
-                or prior.contract_version != RBAC_COMMAND
-                or prior.payload_sha256 != payload_hash
-            ):
-                raise BoardControlConflict(
-                    "Command ID is already in use with conflicting terms"
-                )
-            return _outcome_from_receipt(prior)
+        return safe_principal
 
+    def _execute_register(
+        db: Connection, _actor_id: str, timestamp: int
+    ) -> CommandCommit:
         bound_count = int(
             db.execute(
                 "SELECT COUNT(*) FROM board_binding WHERE company_id = ?",
@@ -741,18 +742,8 @@ def register_owner_command(
                ) VALUES (?, ?, 'board_control', 'company:all', 1, ?, NULL)""",
             (safe_principal, writer.company_id, timestamp),
         )
-        return _record_board_receipt(
-            db,
-            company_id=writer.company_id,
-            command_id=safe_cmd,
-            actor_id=safe_principal,
-            peer_pid=peer_pid,
-            command_type=REGISTER_OWNER,
-            contract_version=RBAC_COMMAND,
-            payload_sha256=payload_hash,
-            preconditions=preconditions,
-            timestamp=timestamp,
-            execution=_CommandExecution(
+        return _execution_to_commit(
+            _CommandExecution(
                 state="applied",
                 effective_revision=1,
                 extra_result={"role_name": BOARD_CONTROL_ROLE},
@@ -763,8 +754,26 @@ def register_owner_command(
                     event_type="governance.owner_registered",
                     payload={"role_name": BOARD_CONTROL_ROLE, "binding_revision": 1},
                 ),
-            ),
+            )
         )
+
+    return run_idempotent_command(
+        writer,
+        command_id=safe_cmd,
+        command_type=REGISTER_OWNER,
+        contract_version=RBAC_COMMAND,
+        payload_sha256=payload_hash,
+        preconditions=preconditions,
+        authorize=_authorize_bootstrap,
+        execute=_execute_register,
+        on_replay=lambda _db, receipt: _outcome_from_receipt(receipt),
+        on_commit=_outcome_from_receipt,
+        peer_pid=peer_pid,
+        now_ns=now_ns,
+        on_conflict=lambda _e: BoardControlConflict(
+            "Command ID is already in use with conflicting terms"
+        ),
+    )
 
 
 def upsert_agent_profile(
@@ -2007,34 +2016,6 @@ def _fetch_command_receipt(
         (company_id, command_id),
     ).fetchone()
     return None if row is None else CommandReceipt(*row)
-
-
-def _maybe_replay_receipt(
-    db: Connection,
-    *,
-    company_id: str,
-    command_id: str,
-    actor_id: str,
-    command_type: str,
-    contract_version: str,
-    payload_sha256: str,
-    preconditions: dict[str, Any],
-) -> BoardCommandOutcome | None:
-    prior = _fetch_command_receipt(db, company_id, command_id)
-    if prior is None:
-        return None
-    expected_pre = json.dumps(preconditions, sort_keys=True, separators=(",", ":"))
-    if (
-        prior.actor_id != actor_id
-        or prior.command_type != command_type
-        or prior.contract_version != contract_version
-        or prior.payload_sha256 != payload_sha256
-        or prior.preconditions_json != expected_pre
-    ):
-        raise BoardControlConflict(
-            "Command ID is already in use with conflicting terms"
-        )
-    return _outcome_from_receipt(prior)
 
 
 def _outcome_from_receipt(receipt: CommandReceipt) -> BoardCommandOutcome:

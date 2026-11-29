@@ -20,7 +20,7 @@ from ..general_ledger import (
     JournalRefused,
     post_journal_in_tx,
 )
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import enable_domain_v1, is_domain_installed
 from ..writer_lease import WriterLease
@@ -276,11 +276,7 @@ def book_funding_settlement(
         }
     )
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as db,
-        write_tx(db),
-    ):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise FundingRefused("Funding settlement belongs to another company")
         enable_domain_v1(

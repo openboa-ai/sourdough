@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from ..agent_runtime.protocol import ToolSpec
 from ..runtime.work_kernel import register_responsibility, set_condition
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..writer_lease import WriterLease
 from .domain import (
     ENV_LIVE,
@@ -500,11 +500,7 @@ class CompanyTradingTools:
                 )
             now = self.clock()
             due_at_ns = now + delay * 1_000_000_000
-            with (
-                closing(open_writer(self.writer.store, lease=self.writer)) as db,
-                write_tx(db),
-            ):
-                self.writer.verify()
+            with write_uow(self.writer) as db:
                 resp_row = db.execute(
                     """SELECT responsibility_id FROM work_responsibilities
                        WHERE company_id = ? AND owner_agent_id = ?

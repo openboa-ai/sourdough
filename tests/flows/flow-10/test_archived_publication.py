@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 
-from sourdough.company import _connect
+from sourdough.storage.db import open_writer
 from sourdough.company_assets import Selection, publish_selection
 from sourdough.duty_run import ASSESSMENT_REVIEW, DutyClaim, DutyRefused
 from sourdough.retirement import (
@@ -116,7 +116,7 @@ class ArchivedPublication(unittest.TestCase):
         company_id = company["company_id"]
         seed_assessment_reviews(store, company, profile, int(time()))
         with hold_company_writer(store, company_id):
-            with closing(_connect(store, "rw")) as database, database:
+            with closing(open_writer(store)) as database, database:
                 database.execute(
                     "INSERT INTO agent VALUES ('manager',?,?)", (company_id, profile)
                 )

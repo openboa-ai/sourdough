@@ -36,20 +36,18 @@ from ..agent_runtime.protocol import (
     ShiftResult,
     TokenUsage,
 )
+from ..connectors.preflight import verify_fenced_actor
 from ..connectors.protocol import (
     ConnectorBinding,
     ConnectorRefused,
     ConnectorResponse,
-    validate_payload_against_schema,
 )
 from ..connectors.proxy import ConnectorProxy
 from ..connectors.registry import (
     issue_connector_admission_in_tx,
-    read_connector_binding,
-    read_connector_grants,
     revoke_connector_admission,
 )
-from ..duty_run import DutyRefused, ExecutionClaim, resolve_run
+from ..duty_run import ExecutionClaim
 from ..errors import DomainRefused
 from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
@@ -1481,13 +1479,12 @@ class DeterministicControlPlaneGate:
 
         with write_uow(writer, tx_lock=self._tx_lock) as db:
             # 1. Live WorkRunClaim fencing & active standing_grant
-            try:
-                authority = resolve_run(db, claim)
-                authority.require_current(claim.purpose)
-            except (DutyRefused, RunFenced) as error:
-                raise HybridControlGateDenied(str(error)) from error
-            if authority.current_scope == "revoked":
-                raise HybridControlGateDenied("Agent standing grant is revoked")
+            verify_fenced_actor(
+                db,
+                claim,
+                expected_company_id=company_id,
+                error_cls=HybridControlGateDenied,
+            )
 
             # 2. Plane-specific invariants (LLM offline-eval gate & notional ceiling)
             llm_err = self._verify_llm_eval_gate(proposal)
@@ -1532,90 +1529,23 @@ class DeterministicControlPlaneGate:
                 if self._connector_proxy is None:
                     denial_reason = "connector_proxy_not_configured"
                 else:
-                    binding = read_connector_binding(
-                        db, company_id=company_id, binding_id=effect.binding_id
+                    validated_call, preflight_denial = self._connector_proxy.preflight(
+                        db,
+                        company_id=company_id,
+                        claim=claim,
+                        binding_id=effect.binding_id,
+                        operation=effect.operation,
+                        payload=effect.payload,
+                        expected_environment=effect.expected_environment,
+                        flow_guard=flow_guard,
+                        validate_endpoint=False,
                     )
-                    if binding is None or binding.status != "active":
-                        denial_reason = (
-                            f"connector_binding_inactive:{effect.binding_id}"
-                        )
-                    elif (
-                        effect.expected_environment is not None
-                        and binding.environment != effect.expected_environment
-                    ):
-                        denial_reason = (
-                            f"connector_environment_mismatch:{binding.environment}"
-                        )
+                    if preflight_denial is not None:
+                        denial_reason = preflight_denial.code
                     else:
-                        binding_op = binding.operation(effect.operation)
-                        if binding_op is None:
-                            denial_reason = (
-                                f"connector_operation_unregistered:{effect.operation}"
-                            )
-                        else:
-                            try:
-                                adapter = self._connector_proxy._adapters.get(
-                                    binding.connector_kind
-                                )
-                                manifest_op = adapter.manifest.operation(
-                                    effect.operation
-                                )
-                                if (
-                                    manifest_op is None
-                                    or manifest_op.mode != binding_op.mode
-                                ):
-                                    denial_reason = f"connector_operation_mismatch:{effect.operation}"
-                                else:
-                                    validate_payload_against_schema(
-                                        effect.payload, manifest_op.request_schema
-                                    )
-                                    validate_payload_against_schema(
-                                        effect.payload, binding_op.request_schema
-                                    )
-                            except ConnectorRefused:
-                                denial_reason = (
-                                    f"connector_payload_invalid:{effect.operation}"
-                                )
-                    if (
-                        denial_reason is None
-                        and binding is not None
-                        and binding_op is not None
-                    ):
-                        grants = read_connector_grants(
-                            db,
-                            company_id=company_id,
-                            agent_id=agent_id,
-                            binding_id=binding.binding_id,
-                            active_only=True,
-                        )
-                        matching_grant = next(
-                            (
-                                g
-                                for g in grants
-                                if g.standing_grant_id == claim.grant_id
-                                and g.binding_revision == binding.revision
-                                and binding_op.name in g.allowed_operations
-                            ),
-                            None,
-                        )
-                        if matching_grant is None:
-                            denial_reason = f"connector_grant_missing:{binding.binding_id}:{binding_op.name}"
-                    if (
-                        denial_reason is None
-                        and flow_guard is not None
-                        and binding is not None
-                        and binding_op is not None
-                    ):
-                        if (
-                            flow_guard.read_private_desk
-                            and binding.environment != "internal"
-                        ):
-                            denial_reason = "shift_flow_guard_private_desk_taint"
-                        elif flow_guard.read_peer_input and binding_op.mode in (
-                            "write",
-                            "effectful",
-                        ):
-                            denial_reason = "shift_flow_guard_peer_input_taint"
+                        assert validated_call is not None
+                        binding = validated_call.binding
+                        binding_op = validated_call.binding_op
                     # Effectful connector admissions MUST be authorized & valued by an
                     # authoritative domain/connector EffectAdmissionAuthorizer (never blindly
                     # trusting self-reported notional or skipping domain risk reservations!).

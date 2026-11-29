@@ -2,14 +2,13 @@
 
 import json
 from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from sqlite3 import Connection
 from uuid import uuid4
 
 from .agent_desk import draft_at_revision, require_desk
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .duty_run import ASSESSMENT_REVIEW, DutyRefused, ExecutionClaim
 from .runtime.work_kernel import (
     has_project_peer_policy,
@@ -217,8 +216,7 @@ def assign_project(
     members = tuple(sorted(members))
     publishers = tuple(sorted(publishers))
     writer.verify()
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         if not _current_project_manager(
             database, writer.company_id, manager_grant
         ) or not all(
@@ -314,8 +312,7 @@ def seal_project_review(
     ):
         raise DutyRefused("Project review requires a bounded deliverable")
     writer.verify()
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         if not _current_project_manager(database, writer.company_id, manager_grant):
             raise DutyRefused("Project review requires current company management")
         duty = database.execute(
@@ -363,8 +360,7 @@ def project_review_instruction(
     writer: WriterLease, claim: ExecutionClaim
 ) -> str | None:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, ASSESSMENT_REVIEW)
         row = database.execute(
             """SELECT project_id,manager_grant,deliverable FROM project_review_brief
@@ -458,8 +454,7 @@ def discover_project_references(
     if after and not _label(after):
         raise DutyRefused("Invalid shared asset cursor")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, purpose)
         page = database.execute(
             """WITH scoped AS (
@@ -503,8 +498,7 @@ def project_access(
     purpose: str,
 ) -> tuple[ProjectAccess, ...]:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, purpose)
         result = []
         for project_id, revision, members, publishers in database.execute(
@@ -531,8 +525,7 @@ def publish_selection(
     selection: Selection,
 ) -> SharedAsset:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         require_desk(database, claim, purpose)
         revision, members, publishers = project_membership(
             database, selection.project_id
@@ -620,8 +613,7 @@ def read_shared_asset(
     asset_id: str,
 ) -> SharedAsset:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, purpose)
         return shared_asset_for(database, claim.founder_id, asset_id)
 

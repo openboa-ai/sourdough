@@ -1,11 +1,11 @@
 """Company-facing paper execution contracts, independent of venue storage."""
 
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, get_args
 
-from ..company import _connect, _identity
+from ..company import _identity
+from ..storage.db import scoped_reader
 from ..errors import DomainRefused
 from ..storage.schema import is_domain_installed
 from .domain import ENV_PAPER, TIER_COMPANY_PAPER
@@ -89,7 +89,7 @@ def read_current_binding(connection, company_id: str) -> PaperMandate:
 
 def reopen_binding(store: Path, company_id: str) -> PaperMandate:
     """Load the active company_paper execution_environment_binding as a PaperMandate."""
-    with closing(_connect(store, "ro")) as connection, connection:
+    with scoped_reader(store) as connection:
         return read_current_binding(connection, company_id)
 
 

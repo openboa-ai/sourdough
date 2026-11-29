@@ -3,7 +3,6 @@
 import json
 import re
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 
@@ -13,7 +12,7 @@ from .agent_desk import (
     DeskLimits,
     resolve_desk,
 )
-from .company import _connect
+from .storage.db import scoped_reader
 from .employment import DutyRefused, ExecutionClaim, WorkRunClaim
 from .runtime.work_kernel import WorkKernelRefused, assert_run_fencing
 from .sandbox import (
@@ -139,8 +138,7 @@ class ScopedRun:
         return revision
 
     def _verify_kernel_fencing(self) -> None:
-        with closing(_connect(self._writer.store, "ro")) as database:
-            database.execute("BEGIN")
+        with scoped_reader(self._writer.store) as database:
             exists = database.execute(
                 "SELECT 1 FROM work_runs WHERE run_id = ?", (self._session.run_id,)
             ).fetchone()

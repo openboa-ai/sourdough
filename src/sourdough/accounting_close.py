@@ -11,7 +11,7 @@ from time import time_ns
 
 from .company import _identity
 from .general_ledger import _label, _valid_scale
-from .storage.db import open_reader, open_writer, read_tx, write_tx
+from .storage.db import open_reader, read_tx, write_uow
 from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
 
@@ -306,11 +306,7 @@ def close_period(writer: WriterLease, request: CloseRequest) -> CloseReceipt:
     if request.units_per_whole is None:
         del terms["units_per_whole"]
     payload = _encoded(terms)
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    with write_uow(writer) as database:
         if _identity(database) != request.company_id:
             raise CloseRefused("Period close belongs to another company")
         replay = database.execute(

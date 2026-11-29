@@ -27,7 +27,7 @@ from ..runtime.work_kernel import (
     create_work_item,
     record_work_decision,
 )
-from ..storage.db import connect_sqlite, open_reader, open_writer, read_tx, write_tx
+from ..storage.db import connect_sqlite, open_reader, read_tx, write_uow
 from ..trial_registry import TrialInputs, TrialRefused, TrialSlot
 from ..writer_lease import WriterLease
 
@@ -233,10 +233,7 @@ def _build_default_isolated_case_runner(
     def _handle_trial_review(ctx: DutyContext) -> DutyOutcome:
         if execute_case is not None:
             return DutyOutcome(disposition="completed", result={"delegated": True})
-        with (
-            closing(open_writer(ctx.writer.store, lease=ctx.writer)) as db,
-            write_tx(db),
-        ):
+        with write_uow(ctx.writer) as db:
             dec = record_work_decision(
                 db,
                 company_id=ctx.company_id,
@@ -527,7 +524,7 @@ def _open_claim_for_agent(
     payload: Mapping[str, Any],
     now_ns: int,
 ) -> tuple[str, WorkRunClaim]:
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
+    with write_uow(writer) as db:
         item, _ = create_work_item(
             db,
             company_id=company_id,
