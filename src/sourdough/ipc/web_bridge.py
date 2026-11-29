@@ -58,8 +58,8 @@ _STATIC_ASSET_EXTENSIONS = frozenset(
         ".wasm",
     }
 )
-_ALLOWED_APPEARANCES = frozenset({"system", "light", "dark"})
-_ALLOWED_MATERIALS = frozenset({"solid", "translucent"})
+_ALLOWED_APPEARANCES = frozenset({"auto", "light", "dark"})
+_ALLOWED_MATERIALS = frozenset({"neutral", "paper", "mist"})
 _ALLOWED_PREFERENCE_KEYS = frozenset(
     {
         "appearance",
@@ -120,11 +120,11 @@ def _validate_preferences_patch(patch: Any) -> dict[str, Any]:
     for key, val in patch.items():
         if key == "appearance":
             if not isinstance(val, str) or val not in _ALLOWED_APPEARANCES:
-                raise ValueError("appearance must be 'system', 'light', or 'dark'")
+                raise ValueError("appearance must be 'auto', 'light', or 'dark'")
             cleaned[key] = val
         elif key == "material":
             if not isinstance(val, str) or val not in _ALLOWED_MATERIALS:
-                raise ValueError("material must be 'solid' or 'translucent'")
+                raise ValueError("material must be 'neutral', 'paper', or 'mist'")
             cleaned[key] = val
         elif key in ("lastSeenSeq", "lastMessagesSeq", "sinceLastVisitDismissedSeq"):
             if type(val) is not int or val < 0 or val > 2**63 - 1:

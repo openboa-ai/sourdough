@@ -777,7 +777,7 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
                     body=json.dumps(
                         {
                             "appearance": "dark",
-                            "material": "translucent",
+                            "material": "paper",
                             "lastSeenSeq": 42,
                         }
                     ).encode("utf-8"),
@@ -822,7 +822,7 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 persisted = json.loads(body)["preferences"]
                 self.assertEqual(persisted["appearance"], "dark")
-                self.assertEqual(persisted["material"], "translucent")
+                self.assertEqual(persisted["material"], "paper")
                 self.assertEqual(persisted["lastSeenSeq"], 42)
                 self.assertTrue(persisted["notificationsEnabled"])
 
