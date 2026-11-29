@@ -200,7 +200,12 @@ class ConnectedFlow(unittest.TestCase):
                     store,
                     receipt.founder_id,
                     agents_md="# Agent Desk\n",
-                    skills={"boundary-check": {"SKILL.md": b"# Boundary Check\n"}},
+                    skills={
+                        "boundary-check": {
+                            "SKILL.md": b"# Boundary Check\n",
+                            "scripts/check.py": b"print('ok')\n",
+                        }
+                    },
                 )
                 arm_store = root / "arm" / "company.sqlite"
                 arm_store.parent.mkdir(mode=0o700)
@@ -215,6 +220,16 @@ class ConnectedFlow(unittest.TestCase):
                         / "boundary-check"
                         / "SKILL.md"
                     ).is_file()
+                )
+                self.assertEqual(
+                    (
+                        desk_directory(arm_store, receipt.founder_id)
+                        / "skills"
+                        / "boundary-check"
+                        / "scripts"
+                        / "check.py"
+                    ).read_text(encoding="utf-8"),
+                    "print('ok')\n",
                 )
 
                 project_rev = assign_project(

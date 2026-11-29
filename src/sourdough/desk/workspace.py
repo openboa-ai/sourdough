@@ -338,10 +338,19 @@ def _clone_existing_harness_files(
     *,
     limits: DeskLimits,
 ) -> None:
-    """Copy already-projected AGENTS.md and skills/<slug>/SKILL.md without importing L3 learning."""
+    """Copy already-projected AGENTS.md and complete skills/ tree without importing L3 learning."""
     max_file_bytes = max(limits.max_content_bytes * 8, 65_536)
+    max_total_bytes = max(limits.max_total_bytes, 4_194_304)
+    max_files = max(limits.max_scratch_entries, 512)
+    max_depth = 8
+    total_bytes = 0
+    total_files = 0
 
     def _read_regular_file(path: Path) -> bytes:
+        nonlocal total_bytes, total_files
+        total_files += 1
+        if total_files > max_files:
+            raise DutyRefused("Private Desk harness snapshot exceeds file count bounds")
         fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
         try:
             fst = os.fstat(fd)
@@ -352,9 +361,33 @@ def _clone_existing_harness_files(
             data = os.read(fd, max_file_bytes + 1)
             if len(data) > max_file_bytes:
                 raise DutyRefused("Private Desk harness file exceeds bounds")
+            total_bytes += len(data)
+            if total_bytes > max_total_bytes:
+                raise DutyRefused("Private Desk harness snapshot exceeds byte bounds")
             return data
         finally:
             os.close(fd)
+
+    def _copy_tree(src_dir: Path, dst_dir: Path, depth: int) -> None:
+        if depth > max_depth:
+            raise DutyRefused("Private Desk harness directory depth exceeds bounds")
+        _ensure_private_dir(dst_dir, target_root)
+        for entry in sorted(src_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            if not _check_no_symlinks(entry, source_root):
+                raise DutyRefused("Symlinks are forbidden inside private Desk storage")
+            st = os.lstat(entry)
+            if stat.S_ISLNK(st.st_mode):
+                raise DutyRefused("Symlinks are forbidden inside private Desk storage")
+            if stat.S_ISDIR(st.st_mode):
+                _copy_tree(entry, dst_dir / entry.name, depth + 1)
+            elif stat.S_ISREG(st.st_mode):
+                _write_file_atomic(dst_dir, entry.name, _read_regular_file(entry))
+            else:
+                raise DutyRefused(
+                    "Private Desk harness entry failed regular-file validation"
+                )
 
     agents_src = source_desk / "AGENTS.md"
     if os.path.lexists(agents_src):
@@ -367,27 +400,6 @@ def _clone_existing_harness_files(
     if os.path.lexists(skills_src):
         if not _check_no_symlinks(skills_src, source_root):
             raise DutyRefused("Symlinks are forbidden inside private Desk storage")
-        if skills_src.is_dir():
-            target_skills = target_desk / "skills"
-            _ensure_private_dir(target_skills, target_root)
-            for slug_dir in sorted(skills_src.iterdir(), key=lambda p: p.name):
-                if slug_dir.name.startswith("."):
-                    continue
-                if not _check_no_symlinks(slug_dir, source_root):
-                    raise DutyRefused(
-                        "Symlinks are forbidden inside private Desk storage"
-                    )
-                if not slug_dir.is_dir():
-                    continue
-                skill_md = slug_dir / "SKILL.md"
-                if not os.path.lexists(skill_md):
-                    continue
-                if not _check_no_symlinks(skill_md, source_root):
-                    raise DutyRefused(
-                        "Symlinks are forbidden inside private Desk storage"
-                    )
-                target_slug = target_skills / slug_dir.name
-                _ensure_private_dir(target_slug, target_root)
-                _write_file_atomic(
-                    target_slug, "SKILL.md", _read_regular_file(skill_md)
-                )
+        st_skills = os.lstat(skills_src)
+        if stat.S_ISDIR(st_skills.st_mode):
+            _copy_tree(skills_src, target_desk / "skills", depth=0)

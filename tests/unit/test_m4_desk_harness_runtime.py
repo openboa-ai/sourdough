@@ -411,6 +411,15 @@ class M4DeskHarnessRuntimeTests(unittest.TestCase):
                 / "SKILL.md"
             ).is_file()
         )
+        cloned_script = (
+            desk_directory(arm_store, self.founder_id)
+            / "skills"
+            / "sla-helper"
+            / "scripts"
+            / "check_sla.py"
+        )
+        self.assertTrue(cloned_script.is_file())
+        self.assertEqual(cloned_script.read_text(encoding="utf-8"), "print('sla-ok')\n")
 
         # Verify restore_core_checkpoint restores the checkpointed skills cleanly
         restored_dir = self.root / "restored"
