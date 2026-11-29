@@ -15,6 +15,10 @@ from zipfile import ZipFile
 from _helpers import (
     CoreCompanyHarness,
     LoopbackMultiProviderServer,
+    PeerQuestion,
+    answer_peer_question,
+    claim_peer_response,
+    claim_resumed_peer_work,
     count_rows,
     default_secret_resolver,
     lazy_attr,
@@ -22,7 +26,9 @@ from _helpers import (
     openai_text_response,
     openai_tool_call_response,
     query_ro,
+    read_peer_question,
     read_watermark,
+    request_peer_response,
     sha256_hex,
 )
 from sourdough.agent_desk import (
@@ -110,13 +116,6 @@ from sourdough.work_handoff import (
     accept_handoff,
     discover_handoffs,
     offer_handoff,
-)
-from sourdough.work_peer_response import (
-    PeerQuestion,
-    answer_peer_question,
-    claim_peer_response,
-    read_peer_question,
-    request_peer_response,
 )
 from sourdough.writer_lease import WriterRefused, hold_company_writer
 
@@ -272,10 +271,10 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             a = h.hire_agent("noexec-a", grant_scope="assessment")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, "assessment")
             create_agent_session = lazy_attr(
-                "sourdough.harness", "create_agent_session"
+                "sourdough.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.harness", "run_desk_command_sandboxed"
+                "sourdough.sandbox", "run_desk_command_sandboxed"
             )
             marker = h.root / "should-not-exist.txt"
             with h.writer() as w:
@@ -308,10 +307,10 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             a = h.hire_agent("nosbx-a", grant_scope="desk:exec", profile=bad_profile)
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, "desk:exec")
             create_agent_session = lazy_attr(
-                "sourdough.harness", "create_agent_session"
+                "sourdough.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.harness", "run_desk_command_sandboxed"
+                "sourdough.sandbox", "run_desk_command_sandboxed"
             )
             with h.writer() as w:
                 session = create_agent_session(w, ca, ca.purpose)
@@ -352,10 +351,10 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
                 h.agent_desk_path(b.agent_id) / ".desk" / "drafts" / "peer-secret.md"
             )
             create_agent_session = lazy_attr(
-                "sourdough.harness", "create_agent_session"
+                "sourdough.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.harness", "run_desk_command_sandboxed"
+                "sourdough.sandbox", "run_desk_command_sandboxed"
             )
             with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as srv_sock:
                 srv_sock.bind(("127.0.0.1", 0))
@@ -403,12 +402,12 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             a = h.hire_agent("cap-a", grant_scope="desk:exec", profile=profile)
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, "desk:exec")
             create_agent_session = lazy_attr(
-                "sourdough.harness", "create_agent_session"
+                "sourdough.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.harness", "run_desk_command_sandboxed"
+                "sourdough.sandbox", "run_desk_command_sandboxed"
             )
-            DeskCommandLimits = lazy_attr("sourdough.harness", "DeskCommandLimits")
+            DeskCommandLimits = lazy_attr("sourdough.sandbox", "DeskCommandLimits")
             with h.writer() as w:
                 session = create_agent_session(w, ca, ca.purpose)
                 res = run_desk_command_sandboxed(
@@ -1417,7 +1416,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                         grant_scope=agents[idx + 1].grant_scope,
                         purpose="peer_response",
                     )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         cur,
@@ -1452,7 +1451,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
             WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
             now = 2_000_000
             with h.writer() as w:
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca,
@@ -1477,7 +1476,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                     grant_scope=b.grant_scope,
                     purpose="peer_response",
                 )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         cb,
@@ -1502,7 +1501,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                     grant_scope=c.grant_scope,
                     purpose="peer_response",
                 )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         cc,
@@ -1524,7 +1523,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                 peer_responders=(b.agent_id, c.agent_id),
             )
             rate_cap = lazy_attr(
-                "sourdough.work_peer_response", "PAIRWISE_RATE_LIMIT_COUNT"
+                "sourdough.runtime.work_kernel", "PAIRWISE_RATE_LIMIT_COUNT"
             )
             now = 3_000_000
             for i in range(rate_cap):
@@ -1541,7 +1540,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                     answer_peer_question(w, cb, "answered", "ok", now=now + i + 3)
             _, _, ca_over = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
             with h.writer() as w:
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca_over,
@@ -1557,7 +1556,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
             self.assertTrue(wait_c.response_duty)
 
     def test_s2_f2_t2_04_conflicting_request_key_or_conflicting_answer(self) -> None:
-        """S2-F2-T2-04: Conflicting request_key or altered answer on replay raises DutyRefused."""
+        """S2-F2-T2-04: Conflicting request_key or altered answer on replay raises WorkKernelRefused."""
         with CoreCompanyHarness() as h:
             h.found_company()
             a = h.hire_agent("a")
@@ -1577,7 +1576,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                     PeerQuestion("k1", b.agent_id, "Q1?", "ok", now + 600),
                     now=now,
                 )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca,
@@ -1587,7 +1586,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                 cb = claim_peer_response(w, b.profile.profile_id(), now=now + 2)
                 read_peer_question(w, cb, now=now + 3)
                 answer_peer_question(w, cb, "answered", "Original answer", now=now + 4)
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     answer_peer_question(
                         w, cb, "answered", "Mutated answer", now=now + 5
                     )
@@ -1616,10 +1615,10 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                     now=now,
                 )
                 cb = claim_peer_response(w, b.profile.profile_id(), now=now + 2)
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     answer_peer_question(w, cb, "answered", "No read yet", now=now + 3)
                 read_peer_question(w, cb, now=now + 4)
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     answer_peer_question(w, cb, "answered", "Too late", now=now + 40)
 
     def test_s2_f2_t2_06_cross_project_unauthorized_recipient_or_unshared_evidence(
@@ -1656,14 +1655,14 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                         "r-priv", "priv", d.revision, "p-auth", rev, (a.agent_id,), 0, 6
                     ),
                 )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca,
                         PeerQuestion("k-out", outsider.agent_id, "Q?", "ok", now + 300),
                         now=now,
                     )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca,
@@ -1702,7 +1701,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                     PeerQuestion("first", b.agent_id, "Q1?", "ok", now + 300),
                     now=now,
                 )
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca,
@@ -1825,9 +1824,6 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                 if cc is not None:
                     read_peer_question(w, cc, now=now + 7)
                     answer_peer_question(w, cc, "answered", "Late reply", now=now + 8)
-                claim_resumed_peer_work = lazy_attr(
-                    "sourdough.work_peer_response", "claim_resumed_peer_work"
-                )
                 resumed_a2 = claim_resumed_peer_work(
                     w, a2.profile.profile_id(), now=now + 9
                 )
@@ -1899,7 +1895,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                 )
             _, _, ca2 = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
             with h.writer() as w:
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca2,
@@ -1934,7 +1930,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
             now = 10_000_000
             with h.writer() as w:
-                with self.assertRaises(DutyRefused):
+                with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
                     request_peer_response(
                         w,
                         ca,

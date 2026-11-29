@@ -33,18 +33,35 @@ from sourdough.agent_runtime import (
 )
 from sourdough.company import FoundingReceipt, FoundingTerms, found
 from sourdough.company_assets import assign_project
-from sourdough.duty_run import DutyClaim, start_run
+from sourdough.duty_run import WorkRunClaim
+from sourdough.employment import employment_cutoff
 from sourdough.runtime.engine import CompanyRuntime
 from sourdough.runtime.registry import DutyRegistry
 from sourdough.runtime.work_kernel import (
     WorkItem,
+    WorkKernelRefused,
     WorkRun,
     claim_work_run,
+    complete_work_run,
     create_work_item,
+    has_active_grant,
+    has_authorized_peer_response_item,
+    mark_peer_request_resumed,
+    open_peer_request,
+    read_peer_request_outcome,
+    record_peer_request_read,
     register_responsibility,
+    resolve_peer_request,
 )
 from sourdough.storage.checkpoint import LogicalWatermark, compute_logical_watermark
-from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
+from sourdough.storage.db import (
+    open_reader,
+    open_writer,
+    read_tx,
+    scoped_reader,
+    write_tx,
+    write_uow,
+)
 from sourdough.storage.kernel import append_audit_event, max_event_seq
 from sourdough.storage.schema import installed_domains, verify_v1_schema
 from sourdough.writer_lease import hold_company_writer
@@ -604,12 +621,32 @@ class CoreCompanyHarness:
                 choice_id = f"hire-choice-{agent_id}-{uuid4().hex[:6]}"
                 req_id = f"hire-req-{agent_id}-{uuid4().hex[:6]}"
                 db.execute(
-                    "INSERT INTO duty VALUES (?, ?, 'settled')",
-                    (history_id, self.founder_id),
+                    """INSERT INTO work_items (
+                           work_item_id, company_id, owner_agent_id, duty_kind, state,
+                           source_kind, source_id, payload_json, created_at_ns, updated_at_ns
+                       ) VALUES (?, ?, ?, 'work.staffing', 'settled', 'staffing', ?, '{}', ?, ?)""",
+                    (
+                        history_id,
+                        self.company_id,
+                        self.founder_id,
+                        history_id,
+                        now,
+                        now,
+                    ),
                 )
                 db.execute(
-                    "INSERT INTO duty_run VALUES (?, ?, ?, 'manage-company', 'staffing', 0)",
-                    (hire_run_id, history_id, manager_grant),
+                    """INSERT INTO work_runs (
+                           run_id, company_id, work_item_id, agent_id, duty_kind, status,
+                           fencing_token, budget_ceiling_minor, created_at_ns, updated_at_ns
+                       ) VALUES (?, ?, ?, ?, 'work.staffing', 'completed', 1, 0, ?, ?)""",
+                    (
+                        hire_run_id,
+                        self.company_id,
+                        history_id,
+                        self.founder_id,
+                        now,
+                        now,
+                    ),
                 )
                 evidence = json.dumps({"project_id": project_id} if project_id else {})
                 db.execute(
@@ -741,54 +778,6 @@ class CoreCompanyHarness:
             purpose=purpose,
         )
         return item, run, claim
-
-    def open_legacy_duty_claim(
-        self,
-        agent: HiredAgent,
-        *,
-        purpose: str = "assessment",
-        project_id: str | None = None,
-    ) -> DutyClaim:
-        """Create legacy duty + duty_run + onboarding rows when testing DutyClaim parity."""
-        duty_id = f"duty-{uuid4().hex[:8]}"
-        with self.writer() as w:
-            with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
-                db.execute(
-                    "INSERT INTO duty VALUES (?, ?, 'due')",
-                    (duty_id, agent.agent_id),
-                )
-                inserted_onboarding = False
-                if project_id is not None:
-                    cur = db.execute(
-                        """INSERT OR IGNORE INTO hire_onboarding (
-                               agent_id, purpose, state, attempts, retry_at, reason, first_duty_id
-                           ) VALUES (?, ?, 'ready', 1, NULL, NULL, ?)""",
-                        (agent.agent_id, purpose, duty_id),
-                    )
-                    inserted_onboarding = cur.rowcount == 1
-                claim = start_run(
-                    db,
-                    self.company_id,
-                    agent.agent_id,
-                    agent.grant_id,
-                    duty_id,
-                    agent.profile.profile_id(),
-                    purpose=purpose,
-                    grant_scope=agent.grant_scope,
-                )
-                if inserted_onboarding:
-                    db.execute(
-                        """INSERT OR IGNORE INTO onboarding_read (run_id, revision)
-                           VALUES (?, 'seed')""",
-                        (claim.run_id,),
-                    )
-                    db.execute(
-                        """INSERT OR IGNORE INTO onboarding_acceptance (
-                               duty_id, run_id, revision, rationale
-                           ) VALUES (?, ?, 'seed', 'accepted')""",
-                        (duty_id, claim.run_id),
-                    )
-                return claim
 
     def make_runtime(
         self,
@@ -992,3 +981,333 @@ def run_shift_for_claim(
         return _invoke(writer)
     with harness.writer() as w:
         return _invoke(w)
+
+
+@dataclass(frozen=True)
+class PeerQuestion:
+    request_key: str
+    recipient_id: str
+    question: str
+    expected_response: str
+    expires_at: int
+    asset_id: str = ""
+    asset_revision: str = ""
+
+
+@dataclass(frozen=True)
+class PeerWait:
+    request_id: str
+    response_duty: str
+    requester_duty: str
+
+
+def _peer_now_ns(now: int | None) -> int:
+    return time_ns() if now is None else int(now) * 1_000_000_000
+
+
+def _peer_lease_ttl_ns(now_ns: int) -> int:
+    wall = time_ns()
+    return max(60_000_000_000, wall - now_ns + 60_000_000_000)
+
+
+def request_peer_response(
+    writer: Any,
+    claim: WorkRunClaim,
+    question: PeerQuestion,
+    *,
+    now: int | None = None,
+) -> PeerWait:
+    """Open a canonical work_peer_requests round-trip on the Work Kernel."""
+    now_ns = _peer_now_ns(now)
+    evidence_refs: list[str] = []
+    if question.asset_id or question.asset_revision:
+        evidence_refs.append(
+            f"shared_publication:{question.asset_id}@{question.asset_revision}"
+        )
+    with write_uow(writer) as db:
+        req, _ = open_peer_request(
+            db,
+            company_id=writer.company_id,
+            requester_work_item_id=claim.duty_id,
+            requester_run_id=claim.run_id,
+            fencing_token=claim.fencing_token,
+            recipient_agent_id=question.recipient_id,
+            question=question.question,
+            expected_decision=question.expected_response,
+            evidence_refs=evidence_refs,
+            deadline_ns=int(question.expires_at) * 1_000_000_000,
+            request_id=f"peer-req-{claim.duty_id}-{question.request_key}",
+            request_key=question.request_key,
+            now_ns=now_ns,
+        )
+    return PeerWait(
+        request_id=req.request_id,
+        response_duty=req.response_work_item_id,
+        requester_duty=req.requester_work_item_id,
+    )
+
+
+def claim_peer_response(
+    writer: Any,
+    profile: str,
+    *,
+    now: int | None = None,
+) -> WorkRunClaim | None:
+    """Claim the next due work.peer_response item for an active agent matching profile."""
+    now_ns = _peer_now_ns(now)
+    with write_uow(writer) as db:
+        rows = db.execute(
+            """SELECT wi.work_item_id, wi.owner_agent_id, a.execution_profile,
+                      pr.request_id, pr.deadline_ns
+               FROM work_items wi
+               JOIN agent a ON a.id = wi.owner_agent_id
+               JOIN work_peer_requests pr
+                 ON pr.company_id = wi.company_id
+                AND pr.response_work_item_id = wi.work_item_id
+               WHERE wi.company_id = ?
+                 AND wi.duty_kind = 'work.peer_response'
+                 AND wi.state = 'due'
+                 AND a.execution_profile = ?
+               ORDER BY wi.created_at_ns, wi.rowid""",
+            (writer.company_id, profile),
+        ).fetchall()
+        for work_item_id, owner_id, exec_profile, req_id, deadline_ns in rows:
+            if now_ns >= int(deadline_ns):
+                resolve_peer_request(
+                    db,
+                    company_id=writer.company_id,
+                    request_id=str(req_id),
+                    actor_id="work_scheduler",
+                    resolution_state="expired",
+                    response_payload={"reason": "deadline_elapsed"},
+                    now_ns=now_ns,
+                )
+                continue
+            if not has_authorized_peer_response_item(
+                db, writer.company_id, str(work_item_id)
+            ):
+                continue
+            grant_row = db.execute(
+                """SELECT sg.id, sg.scope FROM standing_grant sg
+                   WHERE sg.agent_id = ?
+                     AND lower(trim(sg.scope)) != 'revoked'
+                   ORDER BY sg.rowid LIMIT 1""",
+                (str(owner_id),),
+            ).fetchone()
+            if grant_row is None:
+                continue
+            run = claim_work_run(
+                db,
+                company_id=writer.company_id,
+                work_item_id=str(work_item_id),
+                lease_owner="e2e-peer-worker",
+                lease_ttl_ns=_peer_lease_ttl_ns(now_ns),
+                now_ns=now_ns,
+            )
+            return WorkRunClaim(
+                company_id=writer.company_id,
+                founder_id=str(owner_id),
+                duty_id=str(work_item_id),
+                run_id=run.run_id,
+                fencing_token=run.fencing_token,
+                grant_id=str(grant_row[0]),
+                grant_scope=str(grant_row[1]),
+                purpose="peer_response",
+                execution_profile=str(exec_profile),
+            )
+    return None
+
+
+def read_peer_question(
+    writer: Any,
+    claim: WorkRunClaim,
+    *,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Record a canonical peer request read and load any referenced shared publication."""
+    now_ns = _peer_now_ns(now)
+    with write_uow(writer) as db:
+        row = db.execute(
+            """SELECT request_id FROM work_peer_requests
+               WHERE company_id = ? AND response_work_item_id = ?""",
+            (writer.company_id, claim.duty_id),
+        ).fetchone()
+        if row is None:
+            raise WorkKernelRefused("Peer request not found")
+        req = record_peer_request_read(
+            db,
+            company_id=writer.company_id,
+            request_id=str(row[0]),
+            actor_id=claim.founder_id,
+            response_run_id=claim.run_id,
+            response_fencing_token=claim.fencing_token,
+            now_ns=now_ns,
+        )
+        evidence: dict[str, Any] | None = None
+        refs = json.loads(req.evidence_refs_json)
+        for ref in refs if isinstance(refs, list) else ():
+            if isinstance(ref, str) and ref.startswith("shared_publication:"):
+                asset_id = ref.removeprefix("shared_publication:").split("@", 1)[0]
+                pub = db.execute(
+                    """SELECT asset_id, author_id, content
+                       FROM shared_publication
+                       WHERE company_id = ? AND asset_id = ?""",
+                    (writer.company_id, asset_id),
+                ).fetchone()
+                if pub is not None:
+                    evidence = {
+                        "asset_id": str(pub[0]),
+                        "author_id": str(pub[1]),
+                        "content": str(pub[2]),
+                    }
+                    break
+        return {
+            "request_id": req.request_id,
+            "question": req.question,
+            "expected_response": req.expected_decision,
+            "evidence": evidence,
+        }
+
+
+def answer_peer_question(
+    writer: Any,
+    claim: WorkRunClaim,
+    outcome: str,
+    answer: str,
+    *,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Resolve a canonical peer request and complete the response run on first settlement."""
+    now_ns = _peer_now_ns(now)
+    with write_uow(writer) as db:
+        row = db.execute(
+            """SELECT request_id FROM work_peer_requests
+               WHERE company_id = ? AND response_work_item_id = ?""",
+            (writer.company_id, claim.duty_id),
+        ).fetchone()
+        if row is None:
+            raise WorkKernelRefused("Peer request not found")
+        req, resolved = resolve_peer_request(
+            db,
+            company_id=writer.company_id,
+            request_id=str(row[0]),
+            actor_id=claim.founder_id,
+            resolution_state=outcome,
+            response_payload={"answer": answer},
+            response_run_id=claim.run_id,
+            response_fencing_token=claim.fencing_token,
+            strict_replay=True,
+            now_ns=now_ns,
+        )
+        if resolved:
+            complete_work_run(
+                db,
+                claim.run_id,
+                claim.fencing_token,
+                outcome={"state": outcome},
+                now_ns=now_ns,
+            )
+        return {
+            "request_id": req.request_id,
+            "outcome": req.state,
+            "answer": answer,
+        }
+
+
+def claim_resumed_peer_work(
+    writer: Any,
+    profile: str,
+    *,
+    now: int | None = None,
+) -> WorkRunClaim | None:
+    """Expire timed-out peer requests, then claim and bind the next woken requester work item."""
+    now_ns = _peer_now_ns(now)
+    with write_uow(writer) as db:
+        expired_rows = db.execute(
+            """SELECT request_id FROM work_peer_requests
+               WHERE company_id = ? AND state = 'open' AND deadline_ns <= ?
+               ORDER BY deadline_ns, rowid""",
+            (writer.company_id, now_ns),
+        ).fetchall()
+        for (exp_req_id,) in expired_rows:
+            resolve_peer_request(
+                db,
+                company_id=writer.company_id,
+                request_id=str(exp_req_id),
+                actor_id="work_scheduler",
+                resolution_state="expired",
+                response_payload={"reason": "deadline_elapsed"},
+                now_ns=now_ns,
+            )
+        rows = db.execute(
+            """SELECT pr.request_id, wi.work_item_id, wi.owner_agent_id,
+                      wi.duty_kind, a.execution_profile
+               FROM work_peer_requests pr
+               JOIN work_items wi
+                 ON wi.company_id = pr.company_id
+                AND wi.work_item_id = pr.requester_work_item_id
+               JOIN agent a ON a.id = wi.owner_agent_id
+               WHERE pr.company_id = ?
+                 AND pr.state != 'open'
+                 AND pr.resumed_run_id IS NULL
+                 AND wi.state = 'due'
+                 AND a.execution_profile = ?
+               ORDER BY pr.resolved_at_ns, pr.rowid""",
+            (writer.company_id, profile),
+        ).fetchall()
+        for req_id, work_item_id, owner_id, duty_kind, exec_profile in rows:
+            if employment_cutoff(db, str(owner_id)) is not None:
+                continue
+            if not has_active_grant(db, writer.company_id, str(owner_id)):
+                continue
+            grant_row = db.execute(
+                """SELECT sg.id, sg.scope FROM standing_grant sg
+                   WHERE sg.agent_id = ?
+                     AND lower(trim(sg.scope)) != 'revoked'
+                   ORDER BY sg.rowid LIMIT 1""",
+                (str(owner_id),),
+            ).fetchone()
+            if grant_row is None:
+                continue
+            run = claim_work_run(
+                db,
+                company_id=writer.company_id,
+                work_item_id=str(work_item_id),
+                lease_owner="e2e-peer-resume",
+                lease_ttl_ns=_peer_lease_ttl_ns(now_ns),
+                now_ns=now_ns,
+            )
+            mark_peer_request_resumed(
+                db,
+                company_id=writer.company_id,
+                request_id=str(req_id),
+                resumed_run_id=run.run_id,
+            )
+            purpose = (
+                "peer_response"
+                if str(duty_kind) == "work.peer_response"
+                else "assessment_review"
+            )
+            return WorkRunClaim(
+                company_id=writer.company_id,
+                founder_id=str(owner_id),
+                duty_id=str(work_item_id),
+                run_id=run.run_id,
+                fencing_token=run.fencing_token,
+                grant_id=str(grant_row[0]),
+                grant_scope=str(grant_row[1]),
+                purpose=purpose,
+                execution_profile=str(exec_profile),
+            )
+    return None
+
+
+def read_peer_outcome(writer: Any, claim: WorkRunClaim) -> dict[str, Any] | None:
+    """Read the resolved peer outcome for a resumed requester work item."""
+    with scoped_reader(writer.store) as db:
+        return read_peer_request_outcome(
+            db,
+            company_id=writer.company_id,
+            requester_work_item_id=claim.duty_id,
+            actor_id=claim.founder_id,
+        )

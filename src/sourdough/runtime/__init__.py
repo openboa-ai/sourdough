@@ -19,7 +19,6 @@ from .domains import (
     DutyContributor,
     DutyRuntimeServices,
     IndependentProcessGuard,
-    MergedWorkPolicy,
     ProjectionDescriptor,
     RestoreDomainGuard,
     RestrictionClearContext,
@@ -28,11 +27,9 @@ from .domains import (
     ToolContribution,
     ToolContributor,
     ToolQueryContext,
-    WorkDomainPolicy,
     WorkTimelineContribution,
     load_domain_plugins,
     merge_tool_contributions,
-    merge_work_policies,
 )
 from .engine import CompanyRuntime, RuntimeStepSummary, build_default_registry
 from .registry import (
@@ -160,7 +157,6 @@ __all__ = [
     "DutyRegistry",
     "DutyRuntimeServices",
     "IndependentProcessGuard",
-    "MergedWorkPolicy",
     "PeerRequest",
     "ProfileBindingLookup",
     "ProjectionDescriptor",
@@ -179,7 +175,6 @@ __all__ = [
     "WorkCondition",
     "WorkDecision",
     "WorkDiscoveryState",
-    "WorkDomainPolicy",
     "WorkEventBatch",
     "WorkItem",
     "WorkKernelRefused",
@@ -204,7 +199,6 @@ __all__ = [
     "list_conditions",
     "load_domain_plugins",
     "merge_tool_contributions",
-    "merge_work_policies",
     "open_peer_request",
     "reclaim_expired_runs",
     "record_discovery_hysteresis",

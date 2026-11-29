@@ -109,9 +109,10 @@ with hold_company_writer(Path(sys.argv[1]), sys.argv[2], lease_directory=Path(sy
         ) as lease:
             with closing(sqlite3.connect(self.store)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                db.execute("UPDATE duty SET state = 'running'")
+                db.execute("UPDATE work_items SET state = 'running'")
             lease.verify()
             with closing(sqlite3.connect(self.store)) as db:
                 self.assertEqual(
-                    db.execute("SELECT state FROM duty").fetchall(), [("running",)]
+                    db.execute("SELECT state FROM work_items").fetchall(),
+                    [("running",)],
                 )

@@ -19,18 +19,6 @@ class ConnectedFlow(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         store = folder / "company.sqlite"
         leases = folder / "leases"
-        peer = folder / "scripted-peer"
-        peer.write_text(
-            f"#!{sys.executable}\n"
-            "import json, sys\n"
-            "request = json.load(sys.stdin)\n"
-            "if request['operation'] == 'identify':\n"
-            "    print(json.dumps({'provider':'test','model':'scripted','revision':'1'}))\n"
-            "else:\n"
-            "    print(json.dumps({'ready': True}))\n",
-            encoding="utf-8",
-        )
-        peer.chmod(0o700)
 
         def cli(*args):
             return json.loads(
@@ -42,7 +30,7 @@ class ConnectedFlow(unittest.TestCase):
                 ).stdout
             )
 
-        profile = cli("employee-profile", peer)["execution_profile"]
+        profile = "test/scripted@1"
         company = cli(
             "found",
             store,

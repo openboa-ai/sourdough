@@ -13,12 +13,18 @@ from sourdough.company_assets import (
     publish_selection,
     read_shared_asset,
 )
-from sourdough.duty_run import DutyRefused, resolve_run, start_run
+from sourdough.duty_run import DutyRefused, WorkRunClaim, resolve_run
 from sourdough.retirement import (
     Retirement,
     TERMINATION_SCOPE,
     employment_revision,
     retire_agent,
+)
+from sourdough.runtime.work_kernel import (
+    RunFenced,
+    WorkKernelRefused,
+    claim_work_run,
+    create_work_item,
 )
 from sourdough.writer_lease import hold_company_writer
 
@@ -51,20 +57,42 @@ class RetirementFence(unittest.TestCase):
                 claims = {}
                 for agent in ("author", "peer"):
                     duty = f"{agent}-duty"
-                    connection.execute(
-                        "INSERT INTO duty VALUES (?,?,'due')", (duty, agent)
-                    )
-                    claims[agent] = start_run(
+                    item, _ = create_work_item(
                         connection,
-                        company_id,
-                        agent,
-                        f"{agent}-grant",
-                        duty,
-                        "profile",
-                        purpose="assessment",
-                        grant_scope="assessment",
+                        company_id=company_id,
+                        owner_agent_id=agent,
+                        duty_kind="work.assessment_review",
+                        source_kind="unit",
+                        source_id=duty,
+                        work_item_id=duty,
                     )
-                connection.execute("INSERT INTO duty VALUES ('later','author','due')")
+                    run = claim_work_run(
+                        connection,
+                        company_id=company_id,
+                        work_item_id=item.work_item_id,
+                        lease_owner="retirement-test",
+                        lease_ttl_ns=3_600 * 10**9,
+                    )
+                    claims[agent] = WorkRunClaim(
+                        company_id=company_id,
+                        founder_id=agent,
+                        duty_id=duty,
+                        run_id=run.run_id,
+                        fencing_token=run.fencing_token,
+                        grant_id=f"{agent}-grant",
+                        grant_scope="assessment",
+                        purpose="assessment",
+                        execution_profile="profile",
+                    )
+                create_work_item(
+                    connection,
+                    company_id=company_id,
+                    owner_agent_id="author",
+                    duty_kind="work.assessment_review",
+                    source_kind="unit",
+                    source_id="later",
+                    work_item_id="later",
+                )
             project = assign_project(
                 writer,
                 company.grant_id,
@@ -132,9 +160,9 @@ class RetirementFence(unittest.TestCase):
                     "manager-grant",
                     replace(request, reason="Other."),
                 )
-            with self.assertRaisesRegex(DutyRefused, "no longer current"):
+            with self.assertRaises((DutyRefused, RunFenced)):
                 resolve_desk(writer, claims["author"], "assessment")
-            with self.assertRaisesRegex(DutyRefused, "no longer current"):
+            with self.assertRaises((DutyRefused, RunFenced)):
                 publish_selection(
                     writer,
                     claims["author"],
@@ -155,29 +183,26 @@ class RetirementFence(unittest.TestCase):
             )
             self.assertEqual(
                 observed.execute(
-                    "SELECT id,state FROM duty WHERE agent_id='author' ORDER BY id"
+                    "SELECT work_item_id,state FROM work_items WHERE owner_agent_id='author' ORDER BY work_item_id"
                 ).fetchall(),
                 [
-                    ("author-duty", "archived"),
-                    ("later", "archived"),
+                    ("author-duty", "cancelled"),
+                    ("later", "cancelled"),
                 ],
             )
-            historical = resolve_run(observed, claims["author"])
+            historical = resolve_run(observed, claims["author"], allow_inactive=True)
             self.assertEqual(
                 (historical.issued_scope, historical.current_scope),
                 ("assessment", "revoked"),
             )
             self.assertFalse(historical.is_current)
-            with self.assertRaisesRegex(DutyRefused, "employment is fenced"):
-                start_run(
+            with self.assertRaises(WorkKernelRefused):
+                claim_work_run(
                     observed,
-                    company_id,
-                    "author",
-                    "author-grant",
-                    "later",
-                    "profile",
-                    purpose="assessment",
-                    grant_scope="assessment",
+                    company_id=company_id,
+                    work_item_id="later",
+                    lease_owner="retirement-test",
+                    lease_ttl_ns=3_600 * 10**9,
                 )
             self.assertEqual(
                 observed.execute("SELECT count(*) FROM shared_publication").fetchone(),

@@ -109,40 +109,6 @@ DOMAIN_TABLE_OWNERS: dict[str, frozenset[str]] = {
     "project_delivery": frozenset({"conversation_delivery.py"}),
     "agent_archive": frozenset({"retirement.py"}),
     "work_handoff": frozenset({"work_handoff.py"}),
-    # Work & assessment tables
-    "duty": frozenset(
-        {
-            "company.py",
-            "legacy_duty.py",
-            "first_duty.py",
-            "work.py",
-            "abandoned_work.py",
-            "onboarding.py",
-            "staffing.py",
-            "company_assessment.py",
-            "retirement.py",
-            "work_handoff.py",
-            "work_peer_response.py",
-        }
-    ),
-    "duty_run": frozenset(
-        {
-            "legacy_duty.py",
-            "first_duty.py",
-            "abandoned_work.py",
-            "onboarding.py",
-            "staffing.py",
-            "retirement.py",
-            "work_handoff.py",
-            "work_peer_response.py",
-        }
-    ),
-    "work_follow_up": frozenset({"work.py", "abandoned_work.py", "work_handoff.py"}),
-    "work_result_read": frozenset({"work.py"}),
-    "work_review_decision": frozenset({"work.py"}),
-    "assessment_source": frozenset({"company_assessment.py"}),
-    "assessment_read": frozenset({"company_assessment.py"}),
-    "assessment_publication": frozenset({"company_assessment.py"}),
     # Evidence review qualification, activation & method learning tables
     "review_qualification": frozenset({"review_qualification_store.py"}),
     "review_tool_activation": frozenset({"review_tool_activation.py"}),

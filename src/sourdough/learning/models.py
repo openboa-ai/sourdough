@@ -325,7 +325,7 @@ def _validate_claim(
     company_id: str,
 ) -> None:
     if not isinstance(claim, ExecutionClaim):
-        raise MethodRefused("A valid DutyClaim or WorkRunClaim is required")
+        raise MethodRefused("A valid WorkRunClaim is required")
     if claim.company_id != company_id:
         raise MethodRefused("Claim company_id does not match store identity")
     if employment_cutoff(db, claim.founder_id) is not None:

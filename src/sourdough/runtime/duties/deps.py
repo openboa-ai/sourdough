@@ -141,7 +141,8 @@ def read_company_status(store: Path, company_id: str) -> dict[str, Any]:
         due_work = int(
             db.execute(
                 """SELECT COUNT(*) FROM work_items
-                   WHERE company_id = ? AND state IN ('due', 'running', 'waiting')""",
+                   WHERE company_id = ? AND state IN ('due', 'running', 'waiting')
+                     AND duty_kind != 'company.founding'""",
                 (company_id,),
             ).fetchone()[0]
         )

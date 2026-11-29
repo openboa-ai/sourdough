@@ -621,8 +621,6 @@ class ConvergenceGatesTest(unittest.TestCase):
             "storage/db.py",
             "storage/checkpoint.py",
             "company.py",
-            "first_duty.py",
-            "work.py",
         }
 
         admit_violations: list[str] = []

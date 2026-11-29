@@ -41,16 +41,8 @@ def _rows(store, sql, parameters=()):
 class ArchivedPaper(unittest.TestCase):
     def test_existing_fill_is_retained_without_reopening_the_archived_agent(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        employee, store = (root / name for name in ("employee", "book"))
-        employee.write_text(
-            f"#!{sys.executable}\n"
-            "import json, sys\n"
-            "req = json.load(sys.stdin)\n"
-            "print(json.dumps({'provider': 'fixture', 'model': 'm', 'revision': '1'}) "
-            "if req['operation'] == 'identify' else {'ready': True})\n"
-        )
-        employee.chmod(0o700)
-        profile = _cli("employee-profile", employee)["execution_profile"]
+        store = root / "book"
+        profile = "fixture/m@1"
         company = _cli(
             "found",
             store,

@@ -56,14 +56,6 @@ def claim_work_run(
     _, _, agent_id, duty_kind, state = item_row
     if state != "due":
         raise WorkKernelRefused(f"Work item is not claimable in state {state}")
-    if (
-        connection.execute(
-            "SELECT 1 FROM duty WHERE agent_id = ? AND state = 'running' LIMIT 1",
-            (agent_id,),
-        ).fetchone()
-        is not None
-    ):
-        raise WorkKernelRefused("Agent already has an active running execution")
     timestamp = time_ns() if now_ns is None else now_ns
     if duty_kind == "work.peer_response":
         req_row = connection.execute(

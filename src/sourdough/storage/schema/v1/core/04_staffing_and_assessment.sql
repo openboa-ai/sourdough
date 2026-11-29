@@ -1,4 +1,4 @@
--- Canonical v1 core staffing, onboarding, private Desk anchor, and company assessment tables.
+-- Canonical v1 core staffing, onboarding, and private Desk anchor tables.
 
 CREATE TABLE staffing_authority (
     grant_id TEXT PRIMARY KEY NOT NULL REFERENCES standing_grant(id),
@@ -10,7 +10,7 @@ CREATE TABLE staffing_authority (
 ) STRICT;
 
 CREATE TABLE staffing_assignment (
-    duty_id TEXT PRIMARY KEY NOT NULL REFERENCES duty(id),
+    duty_id TEXT PRIMARY KEY NOT NULL REFERENCES work_items(work_item_id),
     manager_grant_id TEXT NOT NULL REFERENCES staffing_authority(grant_id),
     evidence TEXT NOT NULL,
     evidence_revision TEXT NOT NULL,
@@ -18,7 +18,7 @@ CREATE TABLE staffing_assignment (
 ) STRICT;
 
 CREATE TABLE staffing_read (
-    run_id TEXT PRIMARY KEY NOT NULL REFERENCES duty_run(run_id),
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES work_runs(run_id),
     snapshot TEXT NOT NULL,
     revision TEXT NOT NULL,
     read_at INTEGER NOT NULL
@@ -50,7 +50,7 @@ CREATE TABLE staffing_follow_up (
 
 CREATE TABLE hire_admission_run (
     request_id TEXT PRIMARY KEY NOT NULL REFERENCES hire_receipt(request_id),
-    run_id TEXT NOT NULL REFERENCES duty_run(run_id)
+    run_id TEXT NOT NULL REFERENCES work_runs(run_id)
 ) STRICT;
 
 CREATE TABLE hire_onboarding (
@@ -60,7 +60,7 @@ CREATE TABLE hire_onboarding (
     attempts INTEGER NOT NULL,
     retry_at INTEGER,
     reason TEXT,
-    first_duty_id TEXT UNIQUE REFERENCES duty(id)
+    first_duty_id TEXT UNIQUE REFERENCES work_items(work_item_id)
 ) STRICT;
 
 CREATE TABLE private_desk (
@@ -69,7 +69,7 @@ CREATE TABLE private_desk (
 ) STRICT;
 
 CREATE TABLE onboarding_read (
-    run_id TEXT PRIMARY KEY NOT NULL REFERENCES duty_run(run_id),
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES work_runs(run_id),
     revision TEXT NOT NULL
 ) STRICT;
 
@@ -78,29 +78,4 @@ CREATE TABLE onboarding_acceptance (
     run_id TEXT NOT NULL REFERENCES onboarding_read(run_id),
     revision TEXT NOT NULL,
     rationale TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE assessment_source (
-    company_id TEXT PRIMARY KEY NOT NULL REFERENCES company(id),
-    revision TEXT NOT NULL,
-    records TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE assessment_read (
-    run_id TEXT PRIMARY KEY NOT NULL REFERENCES duty_run(run_id),
-    revision TEXT NOT NULL,
-    contents TEXT NOT NULL,
-    read_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE assessment_publication (
-    duty_id TEXT PRIMARY KEY NOT NULL REFERENCES duty(id),
-    run_id TEXT NOT NULL REFERENCES assessment_read(run_id),
-    action_id TEXT NOT NULL UNIQUE,
-    revision TEXT NOT NULL,
-    contents TEXT NOT NULL,
-    author_id TEXT NOT NULL REFERENCES agent(id),
-    audience_id TEXT NOT NULL REFERENCES agent(id),
-    published_at INTEGER NOT NULL,
-    review_at INTEGER NOT NULL
 ) STRICT;

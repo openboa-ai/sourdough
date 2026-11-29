@@ -1,0 +1,363 @@
+"""Wave 3B guards: Gen-1 SQLite table retirement, legacy module deletion, 0-SCC DAG, and sandbox invariants."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import os
+import re
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from sourdough import cli, duty_run
+from sourdough.agent_desk import desks_root, save_draft
+from sourdough.company import FoundingTerms, found, reopen
+from sourdough.duty_run import DutyRefused, WorkRunClaim
+from sourdough.runtime import domains, work_kernel
+from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.sandbox import (
+    DeskCommandLimits,
+    create_agent_session,
+    run_desk_command_sandboxed,
+)
+from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
+from sourdough.storage.ownership import DOMAIN_TABLE_OWNERS
+from sourdough.writer_lease import hold_company_writer
+
+SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
+
+RETIRED_GEN1_MODULES = (
+    "work_peer_response",
+    "assessment_run",
+    "company_assessment",
+    "collaboration",
+    "legacy_duty",
+    "first_duty",
+    "abandoned_work",
+    "work",
+    "hiring_run",
+    "employee_process",
+    "harness",
+)
+
+RETIRED_GEN1_TABLES = (
+    "duty",
+    "work_follow_up",
+    "duty_run",
+    "work_result_read",
+    "work_review_decision",
+    "assessment_source",
+    "assessment_read",
+    "assessment_publication",
+)
+
+RETIRED_CLI_COMMANDS = (
+    "supervise-assessment",
+    "_assessment-worker",
+    "stage-assessment-source",
+    "operate-hiring",
+    "employee-profile",
+)
+
+_SQL_TABLE_REF_RE = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE(?:\s+IF\s+NOT\s+EXISTS)?|ON)\s+"
+    r"(?:main\.)?(" + "|".join(RETIRED_GEN1_TABLES) + r")\b",
+    re.IGNORECASE,
+)
+
+
+def _compute_sccs(graph: dict[str, set[str]]) -> list[list[str]]:
+    index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    sccs: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal index
+        indices[node] = index
+        lowlink[node] = index
+        index += 1
+        stack.append(node)
+        on_stack.add(node)
+        for dep in graph.get(node, ()):
+            if dep not in indices:
+                strongconnect(dep)
+                lowlink[node] = min(lowlink[node], lowlink[dep])
+            elif dep in on_stack:
+                lowlink[node] = min(lowlink[node], indices[dep])
+        if lowlink[node] == indices[node]:
+            component: list[str] = []
+            while True:
+                member = stack.pop()
+                on_stack.remove(member)
+                component.append(member)
+                if member == node:
+                    break
+            if len(component) > 1 or node in graph.get(node, ()):
+                sccs.append(sorted(component))
+
+    for node in sorted(graph):
+        if node not in indices:
+            strongconnect(node)
+    return sccs
+
+
+def _iter_runtime_import_nodes(
+    tree: ast.Module, *, include_local: bool
+) -> list[ast.Import | ast.ImportFrom]:
+    results: list[ast.Import | ast.ImportFrom] = []
+
+    def _is_type_checking_guard(node: ast.If) -> bool:
+        test = node.test
+        return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+            isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+        )
+
+    def _walk(stmts: list[ast.stmt], recurse_defs: bool) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                results.append(stmt)
+            elif isinstance(stmt, ast.If):
+                if not _is_type_checking_guard(stmt):
+                    _walk(stmt.body, recurse_defs)
+                _walk(stmt.orelse, recurse_defs)
+            elif recurse_defs:
+                for child in ast.iter_child_nodes(stmt):
+                    if isinstance(child, (ast.Import, ast.ImportFrom)):
+                        results.append(child)
+                    elif isinstance(child, ast.If):
+                        if not _is_type_checking_guard(child):
+                            _walk(child.body, True)
+                        _walk(child.orelse, True)
+                    elif hasattr(child, "body") and isinstance(child.body, list):
+                        _walk(child.body, True)
+
+    _walk(tree.body, include_local)
+    return results
+
+
+def _build_import_graph(*, include_local: bool) -> dict[str, set[str]]:
+    modules: dict[str, Path] = {}
+    for py_file in SRC_ROOT.rglob("*.py"):
+        rel = py_file.relative_to(SRC_ROOT.parent)
+        parts = list(rel.with_suffix("").parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        modules[".".join(parts)] = py_file
+
+    graph: dict[str, set[str]] = {mod: set() for mod in modules}
+    for mod, py_file in modules.items():
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        is_pkg = py_file.name == "__init__.py"
+        pkg_parts = mod.split(".") if is_pkg else mod.split(".")[:-1]
+        for node in _iter_runtime_import_nodes(tree, include_local=include_local):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    target = alias.name
+                    if target in graph and target != mod:
+                        graph[mod].add(target)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                    prefix = ".".join(base + ([node.module] if node.module else []))
+                else:
+                    prefix = node.module or ""
+                if prefix in graph and prefix != mod:
+                    graph[mod].add(prefix)
+                for alias in node.names:
+                    cand = f"{prefix}.{alias.name}" if prefix else alias.name
+                    if cand in graph and cand != mod:
+                        graph[mod].add(cand)
+    return graph
+
+
+class TestConvergenceLegacyTables(unittest.TestCase):
+    def test_retired_gen1_modules_and_symbols_are_absent(self) -> None:
+        for name in RETIRED_GEN1_MODULES:
+            self.assertFalse(
+                (SRC_ROOT / f"{name}.py").exists(),
+                f"Gen-1 module {name}.py must be deleted",
+            )
+            with self.assertRaises(ModuleNotFoundError):
+                importlib.import_module(f"sourdough.{name}")
+
+        self.assertFalse(hasattr(duty_run, "DutyClaim"))
+        self.assertFalse(hasattr(duty_run, "start_run"))
+        self.assertFalse(hasattr(domains, "WorkDomainPolicy"))
+        self.assertFalse(hasattr(domains, "MergedWorkPolicy"))
+        self.assertFalse(hasattr(domains, "merge_work_policies"))
+        self.assertFalse(hasattr(work_kernel, "reconcile_legacy_fenced_runs"))
+
+    def test_retired_gen1_cli_subcommands_are_absent(self) -> None:
+        parser = cli._build_parser() if hasattr(cli, "_build_parser") else None
+        source = (SRC_ROOT / "cli.py").read_text(encoding="utf-8")
+        for subcommand in RETIRED_CLI_COMMANDS:
+            self.assertNotIn(f'"{subcommand}"', source)
+            if parser is not None:
+                subparsers = next(
+                    a for a in parser._actions if hasattr(a, "choices") and a.choices
+                )
+                self.assertNotIn(subcommand, subparsers.choices)
+
+    def test_zero_sql_references_to_dropped_gen1_tables_in_src(self) -> None:
+        hits: list[str] = []
+        for path in sorted(SRC_ROOT.rglob("*")):
+            if path.suffix not in (".py", ".sql") or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            for match in _SQL_TABLE_REF_RE.finditer(text):
+                line_no = text.count("\n", 0, match.start()) + 1
+                hits.append(f"{path.relative_to(SRC_ROOT)}:{line_no}: {match.group(0)}")
+        self.assertEqual(hits, [])
+
+    def test_core_schema_has_56_strict_tables_and_founding_anchor(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = Path(tmp) / "company.sqlite"
+            receipt = found(
+                store,
+                FoundingTerms("wave3b-setup", "charter-v1", "manage-company", "p1"),
+            )
+            reopened = reopen(store, receipt.company_id)
+            self.assertEqual(reopened.company_id, receipt.company_id)
+            self.assertEqual(reopened.due_work_ids, (receipt.due_work_id,))
+
+            with closing(open_reader(store)) as db, read_tx(db):
+                tables = {
+                    str(row[0]): str(row[1])
+                    for row in db.execute(
+                        """SELECT name, sql FROM sqlite_schema
+                           WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"""
+                    ).fetchall()
+                }
+                self.assertEqual(len(tables), 56)
+                for dropped in RETIRED_GEN1_TABLES:
+                    self.assertNotIn(dropped, tables)
+                    self.assertNotIn(dropped, DOMAIN_TABLE_OWNERS)
+                for name, ddl in tables.items():
+                    self.assertIn("STRICT", ddl.upper(), f"Table {name} must be STRICT")
+                anchor = db.execute(
+                    """SELECT work_item_id, owner_agent_id, duty_kind, state
+                       FROM work_items WHERE work_item_id = ?""",
+                    (receipt.due_work_id,),
+                ).fetchone()
+                self.assertEqual(
+                    anchor,
+                    (
+                        receipt.due_work_id,
+                        receipt.founder_id,
+                        "company.founding",
+                        "due",
+                    ),
+                )
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_zero_import_sccs_across_src_top_level_and_all_imports(self) -> None:
+        self.assertEqual(_compute_sccs(_build_import_graph(include_local=False)), [])
+        self.assertEqual(_compute_sccs(_build_import_graph(include_local=True)), [])
+
+    def test_desk_workspace_symlink_rejection_and_macos_sandbox_isolation(self) -> None:
+        """Preserved private Desk 0o700/0o600 & sandbox-exec boundary guard on canonical WorkRunClaim."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "company.sqlite"
+            receipt = found(
+                store,
+                FoundingTerms("sbx-setup", "charter-v1", "desk:exec", "profile-sbx"),
+            )
+            with hold_company_writer(store, receipt.company_id) as writer:
+                with closing(open_writer(store, lease=writer)) as db, write_tx(db):
+                    item, _ = create_work_item(
+                        db,
+                        company_id=receipt.company_id,
+                        owner_agent_id=receipt.founder_id,
+                        duty_kind="work.assessment_review",
+                        source_kind="manual",
+                        source_id="sbx-1",
+                    )
+                    run = claim_work_run(
+                        db,
+                        company_id=receipt.company_id,
+                        work_item_id=item.work_item_id,
+                        lease_owner="test-sbx",
+                        lease_ttl_ns=60_000_000_000,
+                    )
+                claim = WorkRunClaim(
+                    company_id=receipt.company_id,
+                    founder_id=receipt.founder_id,
+                    duty_id=item.work_item_id,
+                    run_id=run.run_id,
+                    fencing_token=run.fencing_token,
+                    grant_id=receipt.grant_id,
+                    grant_scope="desk:exec",
+                    purpose="assessment_review",
+                    execution_profile="profile-sbx",
+                )
+                session = create_agent_session(writer, claim, claim.purpose)
+                draft = save_draft(
+                    writer,
+                    claim,
+                    claim.purpose,
+                    name="probe",
+                    content="private-only",
+                    expected_revision=None,
+                )
+                self.assertTrue(draft.revision)
+                self.assertEqual(os.stat(session.desk_path).st_mode & 0o777, 0o700)
+                draft_json = session.desk_path / ".desk" / "drafts" / "probe.json"
+                self.assertEqual(os.stat(draft_json).st_mode & 0o777, 0o600)
+
+                # Symlink escape on a tracked private Desk draft must be refused
+                escape_target = root / "outside.txt"
+                escape_target.write_text("secret", encoding="utf-8")
+                original_bytes = draft_json.read_bytes()
+                draft_json.unlink()
+                draft_json.symlink_to(escape_target)
+                with self.assertRaises(DutyRefused):
+                    save_draft(
+                        writer,
+                        claim,
+                        claim.purpose,
+                        name="probe",
+                        content="updated-private",
+                        expected_revision=draft.revision,
+                    )
+                draft_json.unlink()
+                draft_json.write_bytes(original_bytes)
+                os.chmod(draft_json, 0o600)
+
+                # Enforce sandbox boundary
+                with self.assertRaises(DutyRefused):
+                    run_desk_command_sandboxed(
+                        session,
+                        [sys.executable, "-c", "print('blocked')"],
+                        store=store,
+                        sandbox_backend="none",
+                    )
+                if sys.platform == "darwin":
+                    probe = (
+                        "import pathlib\n"
+                        "try:\n"
+                        f"    pathlib.Path({str(store)!r}).read_bytes()\n"
+                        "    print('LEAK')\n"
+                        "except PermissionError:\n"
+                        "    print('DENIED')\n"
+                    )
+                    result = run_desk_command_sandboxed(
+                        session,
+                        [sys.executable, "-c", probe],
+                        store=store,
+                        sandbox_backend="local-macos",
+                        limits=DeskCommandLimits(max_stdout_bytes=4096),
+                    )
+                    self.assertIn("DENIED", result["stdout"])
+                    self.assertNotIn("LEAK", result["stdout"])
+                    self.assertEqual(os.stat(desks_root(store)).st_mode & 0o777, 0o700)
+
+
+if __name__ == "__main__":
+    unittest.main()

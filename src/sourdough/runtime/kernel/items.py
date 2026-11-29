@@ -1,4 +1,4 @@
-"""Durable work item creation, cancellation, and legacy duty synchronization."""
+"""Durable work item creation, cancellation, and terminal state transitions."""
 
 import json
 import sqlite3
@@ -112,17 +112,24 @@ def sync_work_run(
     return token
 
 
-def reconcile_legacy_fenced_runs(connection: sqlite3.Connection, agent_id: str) -> None:
-    """Fence any work_runs row whose legacy duty_run was fenced directly."""
+def seed_founding_work_item(
+    connection: sqlite3.Connection,
+    *,
+    company_id: str,
+    owner_agent_id: str,
+    work_item_id: str,
+    now_ns: int | None = None,
+) -> None:
+    """Seed the initial founding work anchor row inside company.found()."""
+    timestamp = time_ns() if now_ns is None else now_ns
     connection.execute(
-        """UPDATE work_runs
-           SET status = 'fenced', lease_owner = NULL, lease_expires_at_ns = NULL
-           WHERE agent_id = ? AND status = 'running'
-             AND EXISTS (
-                 SELECT 1 FROM duty_run dr
-                 WHERE dr.run_id = work_runs.run_id AND dr.is_current = 0
-             )""",
-        (agent_id,),
+        """INSERT INTO work_items (
+               work_item_id, company_id, owner_agent_id, duty_kind, state,
+               source_kind, source_id, parent_work_item_id, dedupe_key,
+               payload_json, created_at_ns, updated_at_ns
+           ) VALUES (?, ?, ?, 'company.founding', 'due',
+                     'company_founding', ?, NULL, NULL, '{}', ?, ?)""",
+        (work_item_id, company_id, owner_agent_id, company_id, timestamp, timestamp),
     )
 
 

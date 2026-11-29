@@ -21,13 +21,8 @@ TABLES = (
     "agent",
     "agent_runtime_binding",
     "standing_grant",
-    "duty",
-    "founding_receipt",
-    "work_follow_up",
-    "duty_run",
-    "work_result_read",
-    "work_review_decision",
     "work_items",
+    "founding_receipt",
     "work_runs",
     "work_responsibilities",
     "work_conditions",
@@ -47,9 +42,6 @@ TABLES = (
     "private_desk",
     "onboarding_read",
     "onboarding_acceptance",
-    "assessment_source",
-    "assessment_read",
-    "assessment_publication",
     "shared_project",
     "shared_publication",
     "project_review_brief",
@@ -136,7 +128,10 @@ class Founding(unittest.TestCase):
         self.assertEqual(
             original["standing_grant"], [(grant, founder, "manage-company")]
         )
-        self.assertEqual(original["duty"], [(duty, founder, "due")])
+        self.assertEqual(
+            [(row[0], row[2], row[3], row[4]) for row in original["work_items"]],
+            [(duty, founder, "company.founding", "due")],
+        )
         self.assertEqual(
             self.success(self.command("found", **self.terms)),
             {
@@ -204,10 +199,10 @@ class Founding(unittest.TestCase):
                     "company",
                     "agent",
                     "standing_grant",
-                    "duty",
+                    "work_items",
                     "founding_receipt",
-                    "work_follow_up",
-                    "duty_run",
+                    "work_conditions",
+                    "work_runs",
                 )
             ],
             [1, 1, 1, 1, 1, 0, 0],

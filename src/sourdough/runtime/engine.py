@@ -418,9 +418,6 @@ class CompanyRuntime:
                      AND owner_agent_id NOT IN (
                          SELECT agent_id FROM work_runs WHERE status = 'running'
                      )
-                     AND owner_agent_id NOT IN (
-                         SELECT agent_id FROM duty WHERE state = 'running'
-                     )
                    ORDER BY
                        CASE
                            WHEN duty_kind IN ('ceo.respond_message', 'board.apply_decision') THEN 0
@@ -442,6 +439,11 @@ class CompanyRuntime:
             for row in rows:
                 item = WorkItem(*row)
                 if item.work_item_id in blocked:
+                    continue
+                if (
+                    item.duty_kind == "company.founding"
+                    and item.duty_kind not in self._registry.registered_kinds()
+                ):
                     continue
                 if item.duty_kind == "work.peer_response":
                     if cancel_closed_peer_response_item(

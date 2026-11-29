@@ -17,15 +17,12 @@ from sourdough.board_control import (
 )
 from sourdough.company import FoundingTerms, found
 from sourdough.duty_run import (
-    DutyClaim,
     ExecutionClaim,
     WorkRunClaim,
     resolve_run,
 )
 from sourdough.ipc import projections as projections_pkg
 from sourdough.ipc import redaction as redaction_mod
-from sourdough.legacy_duty import DutyClaim as LegacyDutyClaim
-from sourdough.legacy_duty import start_run as legacy_start_run
 from sourdough.runtime import work_kernel as wk_facade
 from sourdough.runtime.kernel import (
     claim_work_run,
@@ -47,7 +44,7 @@ from sourdough.trading.ledger import (
     submit_agent_sandbox_order,
     submit_company_paper_book_order,
 )
-from sourdough.trading.policy import TRADING_WORK_POLICY, has_trading_committed_result
+from sourdough.trading.policy import has_trading_committed_result
 from sourdough.writer_lease import WriterRefused, hold_company_writer
 
 _SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
@@ -155,8 +152,6 @@ class TestP0KernelModularization(unittest.TestCase):
 
     def test_storage_domain_ownership_and_facades_remain_intact(self) -> None:
         self.assertEqual(audit_domain_write_ownership(_SRC_ROOT), [])
-        self.assertIs(DutyClaim, LegacyDutyClaim)
-        self.assertIsNotNone(legacy_start_run)
         self.assertIs(wk_facade.create_work_item, create_work_item)
         self.assertIs(wk_facade.evaluate_conditions, evaluate_conditions)
         self.assertIs(wk_facade.record_work_decision, record_work_decision)
@@ -164,10 +159,9 @@ class TestP0KernelModularization(unittest.TestCase):
             projections_pkg.redact_audit_entity_id_for_board,
             redaction_mod.redact_audit_entity_id_for_board,
         )
-        self.assertEqual(TRADING_WORK_POLICY.domain_name, "trading")
         self.assertTrue(callable(has_trading_committed_result))
 
-    def test_execution_claim_protocol_accepts_work_run_and_legacy_duty_claims(
+    def test_execution_claim_protocol_accepts_work_run_claims(
         self,
     ) -> None:
         now = time_ns()
@@ -204,16 +198,6 @@ class TestP0KernelModularization(unittest.TestCase):
                 auth = resolve_run(db, work_claim, now_ns=now)
                 self.assertTrue(auth.is_current)
                 self.assertEqual(auth.current_scope, "manage-company")
-
-        legacy_claim = DutyClaim(
-            company_id=self.company_id,
-            founder_id=self.founder_id,
-            grant_id=self.grant_id,
-            duty_id="d-1",
-            run_id="r-1",
-            execution_profile=self.profile.profile_id(),
-        )
-        self.assertIsInstance(legacy_claim, ExecutionClaim)
 
     def test_board_control_write_uow_fences_stale_lease_and_enforces_idempotency(
         self,

@@ -17,6 +17,7 @@ def dreaming_precondition(conn: Any, item: WorkItem) -> tuple[bool, str]:
     blocking = conn.execute(
         """SELECT 1 FROM work_items
            WHERE company_id = ? AND work_item_id != ? AND state = 'due'
+             AND duty_kind != 'company.founding'
              AND (
                  duty_kind NOT IN ('work.dreaming', 'work.discovery_review')
                  OR (owner_agent_id = ? AND duty_kind != 'work.dreaming')

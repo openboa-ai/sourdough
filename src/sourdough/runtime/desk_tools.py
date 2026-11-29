@@ -36,7 +36,7 @@ from ..sandbox import (
 from ..storage.db import scoped_reader
 from ..writer_lease import WriterLease
 from .domains import ToolContribution
-from .shift.offload_reader import (
+from ..desk_layout import (
     _DEFAULT_OFFLOAD_READ_BYTES,
     _MAX_OFFLOAD_READ_BYTES,
     read_offloaded_log_slice,

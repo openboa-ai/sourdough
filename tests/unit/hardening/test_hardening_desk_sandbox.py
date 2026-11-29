@@ -36,7 +36,7 @@ from sourdough.episode_index import (
     search_episodes,
     upsert_episode_entry,
 )
-from sourdough.harness import (
+from sourdough.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,
@@ -840,7 +840,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R9 P2: resumed shift offloading at same seq/tool must not overwrite prior run log."""
-        from sourdough.harness import offload_large_output
+        from sourdough.sandbox import offload_large_output
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):

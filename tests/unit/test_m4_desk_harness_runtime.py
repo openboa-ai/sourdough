@@ -39,7 +39,7 @@ from sourdough.company import FoundingTerms, found
 from sourdough.storage.checkpoint import checkpoint_company
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.duty_run import DutyRefused, WorkRunClaim
-from sourdough.harness import (
+from sourdough.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,

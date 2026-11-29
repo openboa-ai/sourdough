@@ -65,34 +65,6 @@ def _cli(*args: object) -> dict:
     return json.loads(run.stdout)
 
 
-def _scripted_peer(directory: Path) -> Path:
-    peer = directory / "scripted-peer"
-    peer.write_text(
-        f"#!{sys.executable}\n"
-        "import json, socket, sys\n"
-        "request = json.load(sys.stdin)\n"
-        "op = request['operation']\n"
-        "if op == 'identify':\n"
-        "    print(json.dumps({'provider':'test','model':'scripted','revision':'1'}))\n"
-        "elif op == 'ready':\n"
-        "    print(json.dumps({'ready': True}))\n"
-        "elif op == 'first_duty':\n"
-        "    print(json.dumps({'tool': 'paper_buy', 'call_id': 'wave-a-call',"
-        " 'quantity': 2, 'limit_minor_units': 110}))\n"
-        "else:\n"
-        "    with socket.socket(socket.AF_UNIX) as client:\n"
-        "        client.connect(request['read_endpoint'])\n"
-        "        with client.makefile() as stream:\n"
-        "            observation = json.load(stream)\n"
-        "    print(json.dumps({'tool': 'record_review_decision', 'call_id': 'wave-a-rev',"
-        " 'observation_revision': observation['revision'],"
-        " 'action': 'hold', 'rationale': 'Verified position', 'next_check_seconds': 60}))\n",
-        encoding="utf-8",
-    )
-    peer.chmod(0o700)
-    return peer
-
-
 class ConnectedFlow(unittest.TestCase):
     def test_end_to_end(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -177,8 +149,7 @@ class ConnectedFlow(unittest.TestCase):
         # 2. Installed CLI paper trade + continuation through unified CompanyRuntime & WAL store
         store = root / "company.sqlite"
         venue_db = root / "venue.sqlite"
-        peer = _scripted_peer(root)
-        profile = _cli("employee-profile", peer)["execution_profile"]
+        profile = "test/scripted@1"
         company = _cli(
             "found",
             store,

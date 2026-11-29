@@ -547,9 +547,8 @@ def read_order_trace_projection(
 
         run_row = (
             db.execute(
-                """SELECT wr.work_item_id, wr.duty_kind, wr.status, dr.duty_id
+                """SELECT wr.work_item_id, wr.duty_kind, wr.status
                    FROM work_runs wr
-                   LEFT JOIN duty_run dr ON dr.run_id = wr.run_id
                    WHERE wr.company_id = ? AND wr.run_id = ?
                    LIMIT 1""",
                 (company_id, run_id),
@@ -557,7 +556,7 @@ def read_order_trace_projection(
             if run_id
             else None
         )
-        duty_id = str(run_row[3]) if run_row and run_row[3] is not None else None
+        duty_id = str(run_row[0]) if run_row and run_row[0] is not None else None
         duty_kind = str(run_row[1]) if run_row and run_row[1] is not None else None
 
         ext_row = db.execute(
