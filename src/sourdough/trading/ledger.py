@@ -208,6 +208,7 @@ def _apply_fill_to_position_in_tx(
     exposure_limit_error: str,
     cash_limit_error: str,
     metrics_before: dict[str, int] | None = None,
+    enforce_limits: bool = True,
 ) -> int:
     """Validate risk/cash limits, apply weighted-average fill math, upsert position, and return net realized PnL."""
     if metrics_before is None:
@@ -251,10 +252,11 @@ def _apply_fill_to_position_in_tx(
             new_avg = fill_price_minor_units
 
     projected_exposure = other_exposure + abs(new_qty) * fill_price_minor_units
-    if projected_exposure > binding.exposure_limit_minor_units:
-        raise ExecutionTierRefused(exposure_limit_error)
-    if side == "buy" and notional + fee_minor_units > cash_available:
-        raise ExecutionTierRefused(cash_limit_error)
+    if enforce_limits:
+        if projected_exposure > binding.exposure_limit_minor_units:
+            raise ExecutionTierRefused(exposure_limit_error)
+        if side == "buy" and notional + fee_minor_units > cash_available:
+            raise ExecutionTierRefused(cash_limit_error)
 
     realized_net = realized_delta - fee_minor_units
     db.execute(
@@ -1295,6 +1297,7 @@ def reconcile_managed_paper_orders(
                     exposure_limit_error=_COMPANY_PAPER_ORDER_SPEC.exposure_limit_error,
                     cash_limit_error=_COMPANY_PAPER_ORDER_SPEC.cash_limit_error,
                     metrics_before=metrics_before,
+                    enforce_limits=False,
                 )
                 db.execute(
                     """UPDATE trading_book_order
@@ -1418,6 +1421,58 @@ def reconcile_managed_paper_orders(
         "cancelled_orders": cancelled_orders,
         "unresolved": unresolved,
     }
+
+
+def cancel_refused_managed_paper_order(
+    writer: WriterLease,
+    *,
+    binding_id: str,
+    actor_id: str,
+    action_id: str,
+    now_ns: int | None = None,
+    tx_lock: object | None = None,
+) -> bool:
+    """Cancel an open pre-persisted managed paper order after a definitive venue refusal."""
+    writer.verify()
+    now = time_ns() if now_ns is None else now_ns
+    with write_uow(writer, tx_lock=tx_lock) as db:
+        row = db.execute(
+            """SELECT order_id FROM trading_book_order
+               WHERE company_id = ? AND binding_id = ? AND environment = 'paper'
+                 AND action_id = ? AND status = 'open'""",
+            (writer.company_id, binding_id, action_id),
+        ).fetchone()
+        if row is None:
+            return False
+        order_id = str(row[0])
+        changed = db.execute(
+            """UPDATE trading_book_order
+               SET status = 'cancelled',
+                   cancelled_at_ns = ?,
+                   cancel_reason = 'venue:refused',
+                   updated_at_ns = ?
+               WHERE company_id = ? AND order_id = ? AND status = 'open'""",
+            (now, now, writer.company_id, order_id),
+        )
+        if changed.rowcount == 1:
+            append_audit_event(
+                db,
+                company_id=writer.company_id,
+                domain="trading",
+                entity_type="trading_book_order",
+                entity_id=order_id,
+                event_type="company_paper.order_cancelled",
+                actor_id=actor_id,
+                payload={
+                    "order_id": order_id,
+                    "binding_id": binding_id,
+                    "environment": ENV_PAPER,
+                    "reason": "venue:refused",
+                },
+                recorded_at_ns=now,
+            )
+            return True
+    return False
 
 
 def _binding_has_paper_soak_evidence(

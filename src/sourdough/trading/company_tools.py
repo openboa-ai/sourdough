@@ -30,6 +30,7 @@ from .ledger import (
     _assert_active_agent,
     _compute_unified_book_metrics_in_tx,
     cancel_company_paper_book_order,
+    cancel_refused_managed_paper_order,
     read_trading_book_state_from_db,
     reconcile_managed_paper_orders,
     submit_company_paper_book_order,
@@ -394,19 +395,24 @@ class CompanyTradingTools:
                        LIMIT 1""",
                     (binding.binding_id, binding.environment),
                 ).fetchone()
-                metrics_before = _compute_unified_book_metrics_in_tx(db, binding)
             if still_open is not None:
                 raise ExecutionTierRefused(
                     "Managed paper book has an unresolved order; reconcile before submitting new orders"
                 )
 
+        # Compute settlement-equivalent projected exposure by marking existing
+        # position in norm_instrument at limit_minor_units before dispatch.
+        with closing(open_reader(self.writer.store)) as db, read_tx(db):
+            metrics_at_limit = _compute_unified_book_metrics_in_tx(
+                db, binding, mark_prices={norm_instrument: limit_minor_units}
+            )
         notional = quantity * limit_minor_units
-        if notional > metrics_before["cash_minor_units"]:
+        if notional > metrics_at_limit["cash_minor_units"]:
             raise ExecutionTierRefused(
                 "Company paper book order exceeds available virtual cash"
             )
         if (
-            metrics_before["gross_exposure_minor_units"] + notional
+            metrics_at_limit["gross_exposure_minor_units"] + notional
             > binding.exposure_limit_minor_units
         ):
             raise ExecutionTierRefused(
@@ -485,7 +491,7 @@ class CompanyTradingTools:
             ) from exc
         except VenueRefused as exc:
             # Reconcile first in case the venue actually accepted/filled; only
-            # cancel locally if the venue did not record any fill.
+            # cancel locally via trading/ledger.py if no venue fill was recorded.
             reconcile_managed_paper_orders(
                 self.writer,
                 venue,
@@ -494,24 +500,14 @@ class CompanyTradingTools:
                 now_ns=self.clock(),
                 tx_lock=self.tx_lock,
             )
-            with write_uow(self.writer, tx_lock=self.tx_lock) as db:
-                db.execute(
-                    """UPDATE trading_book_order
-                       SET status = 'cancelled',
-                           cancelled_at_ns = ?,
-                           cancel_reason = 'venue:refused',
-                           updated_at_ns = ?
-                       WHERE company_id = ? AND binding_id = ?
-                         AND environment = 'paper' AND action_id = ?
-                         AND status = 'open'""",
-                    (
-                        self.clock(),
-                        self.clock(),
-                        self.writer.company_id,
-                        binding.binding_id,
-                        opaque_action_id,
-                    ),
-                )
+            cancel_refused_managed_paper_order(
+                self.writer,
+                binding_id=binding.binding_id,
+                actor_id=self.agent_id,
+                action_id=opaque_action_id,
+                now_ns=self.clock(),
+                tx_lock=self.tx_lock,
+            )
             raise ExecutionTierRefused(str(exc)) from exc
 
         # Phase 3: Reconcile authoritative venue fills/cancellations through the

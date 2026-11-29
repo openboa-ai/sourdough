@@ -819,6 +819,23 @@ class WindowRunDutiesTests(unittest.TestCase):
             self.assertEqual(rec_timeout["managed_paper_settled"], 1)
             self.assertEqual(rec_timeout["managed_paper_unresolved"], 0)
 
+            # Code P2: Projected exposure revalues existing position at limit_minor_units before dispatch
+            # Current position = 100 + 20 + 10 + 12 + 10 = 152 lots; requesting 20 lots at 60M -> 172 * 60M = 10.32B > 10B ceiling!
+            submissions_before_exp = len(submitted)
+            with self.assertRaisesRegex(ExecutionTierRefused, "exceeds exposure limit"):
+                wired.invoke(
+                    "submit_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "action_id": "act-rising-exposure",
+                        "instrument_id": "BTC-USDT",
+                        "side": "buy",
+                        "quantity": 20,
+                        "limit_minor_units": 60_000_000,
+                    },
+                )
+            self.assertEqual(len(submitted), submissions_before_exp)
+
     def test_window_worker_preserves_advancing_live_clock_inside_duty_execution(self):
         from sourdough.runtime.engine import CompanyRuntime
 
