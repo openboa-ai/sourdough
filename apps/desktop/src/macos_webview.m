@@ -297,6 +297,10 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         return;
     }
     if ([message.name isEqualToString:@"sdNotify"]) {
+        if (!message.frameInfo.isMainFrame ||
+            ![self isAllowedPinnedURL:message.frameInfo.request.URL]) {
+            return;
+        }
         if (![message.body isKindOfClass:[NSDictionary class]]) return;
         NSDictionary *dict = (NSDictionary *)message.body;
         NSString *title = [dict[@"title"] isKindOfClass:[NSString class]] ? dict[@"title"] : @"";
@@ -305,6 +309,22 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         if (title.length == 0) return;
         if (![self isSafeRelativeRoute:route]) route = @"/";
         [self postLocalNotificationTitle:title body:body route:route];
+        return;
+    }
+    if ([message.name isEqualToString:@"sdShutdown"]) {
+        if (!message.frameInfo.isMainFrame ||
+            ![self isAllowedPinnedURL:message.frameInfo.request.URL]) {
+            return;
+        }
+        if (self.captureDir.length > 0 && self.shots.count > 0) return;
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)),
+            dispatch_get_main_queue(),
+            ^{
+                [NSApp terminate:nil];
+            }
+        );
+        return;
     }
 }
 
@@ -381,6 +401,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     [config.userContentController addUserScript:script];
     [config.userContentController addScriptMessageHandler:self name:@"sdLog"];
     [config.userContentController addScriptMessageHandler:self name:@"sdNotify"];
+    [config.userContentController addScriptMessageHandler:self name:@"sdShutdown"];
 
     NSRect frame = NSMakeRect(80, 80, self.defaultWidth, self.defaultHeight);
     NSWindowStyleMask style =

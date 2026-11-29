@@ -16,6 +16,8 @@ from .access import (
     CANCEL_WORK,
     CHECKPOINT_COMMAND,
     CUT_CHECKPOINT,
+    SYSTEM_CONTROL_COMMAND,
+    EMERGENCY_SHUTDOWN,
     RBAC_COMMAND,
     REGISTER_OWNER,
     BIND_BOARD_PRINCIPAL,
@@ -61,6 +63,7 @@ from .restrictions import (
     clear_company_restriction,
     execute_work_control_command,
     execute_cut_checkpoint_command,
+    execute_emergency_shutdown,
 )
 
 
@@ -80,6 +83,7 @@ __all__ = [
     "CHECKPOINT_COMMAND",
     "CUT_CHECKPOINT",
     "DECISION_COMMAND",
+    "EMERGENCY_SHUTDOWN",
     "INTERRUPT_RUN",
     "PAUSE_COMPANY",
     "RBAC_COMMAND",
@@ -88,6 +92,7 @@ __all__ = [
     "RESUME_COMPANY",
     "SEND_CEO_MESSAGE",
     "SUBMIT_DECISION_ANSWER",
+    "SYSTEM_CONTROL_COMMAND",
     "VALID_APPLICATION_STATUSES",
     "VALID_DELIVERY_STATUSES",
     "WORK_COMMAND",
@@ -95,6 +100,7 @@ __all__ = [
     "bind_board_principal",
     "clear_company_restriction",
     "execute_cut_checkpoint_command",
+    "execute_emergency_shutdown",
     "execute_work_control_command",
     "make_board_authorizer",
     "mark_ceo_message_delivered",

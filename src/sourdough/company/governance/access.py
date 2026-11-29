@@ -43,6 +43,10 @@ CHECKPOINT_COMMAND = "checkpoint-command-v1"
 
 CUT_CHECKPOINT = "cut_checkpoint"
 
+SYSTEM_CONTROL_COMMAND = "system-control-v1"
+
+EMERGENCY_SHUTDOWN = "emergency_shutdown"
+
 RBAC_COMMAND = "rbac-command-v1"
 
 REGISTER_OWNER = "register_owner"

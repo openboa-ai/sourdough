@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Connection
@@ -22,15 +22,22 @@ from ...storage.contracts import (
 from ...storage.db import write_uow
 from ...storage.kernel import append_audit_event
 from ...storage.lease import WriterLease
-from ...work import WorkKernelRefused, cancel_work_item, interrupt_work_run
+from ...work import (
+    WorkKernelRefused,
+    cancel_work_item,
+    interrupt_all_active_work_runs,
+    interrupt_work_run,
+)
 from .access import (
     CANCEL_WORK,
     CHECKPOINT_COMMAND,
     CUT_CHECKPOINT,
+    EMERGENCY_SHUTDOWN,
     INTERRUPT_RUN,
     PAUSE_COMPANY,
     RESTRICTION_COMMAND,
     RESUME_COMPANY,
+    SYSTEM_CONTROL_COMMAND,
     WORK_COMMAND,
     AuthorizeBoard,
     BoardCommandOutcome,
@@ -639,3 +646,119 @@ def execute_cut_checkpoint_command(
         prepare_outside_tx=_prepare_checkpoint,
         execute=_execute,
     )
+
+
+def execute_emergency_shutdown(
+    writer: WriterLease,
+    *,
+    command_id: str,
+    charter_revision: str,
+    restriction_id: str,
+    reason: str,
+    authorize: AuthorizeBoard | None = None,
+    principal_hint: str | None = None,
+    peer_pid: int | None = None,
+    now_ns: int | None = None,
+    on_fresh_apply: Callable[[], None] | None = None,
+) -> BoardCommandOutcome:
+    """Atomically pause company:all, interrupt all active work runs, and record shutdown audit."""
+    safe_cmd = require_text(command_id, "command_id", max_len=128)
+    safe_charter = require_text(charter_revision, "charter_revision", max_len=128)
+    safe_rid = require_text(restriction_id, "restriction_id", max_len=128)
+    safe_reason = require_text(reason, "reason", max_len=1000)
+    freshly_applied = False
+
+    def _execute(db: Connection, principal: str, timestamp: int) -> _CommandExecution:
+        nonlocal freshly_applied
+        current_charter = _current_charter_revision(db, writer.company_id)
+        if current_charter != safe_charter:
+            return _CommandExecution(
+                state="denied",
+                denial_code="conflicting_revision",
+                effective_revision=0,
+                extra_result={"current_charter_revision": current_charter},
+            )
+        existing = db.execute(
+            """SELECT restriction_revision
+               FROM restriction_cause
+               WHERE company_id = ? AND restriction_id = ?""",
+            (writer.company_id, safe_rid),
+        ).fetchone()
+        next_rev = (int(existing[0]) if existing is not None else 0) + 1
+        _upsert_active_restriction_in_tx(
+            db,
+            exists=existing is not None,
+            company_id=writer.company_id,
+            restriction_id=safe_rid,
+            cause_category="emergency_shutdown",
+            scope_ref="company:all",
+            next_revision=next_rev,
+            operator_releasable=True,
+            reason=safe_reason,
+            timestamp=timestamp,
+            last_command_id=safe_cmd,
+        )
+        append_audit_event(
+            db,
+            company_id=writer.company_id,
+            domain="governance",
+            entity_type="restriction_cause",
+            entity_id=safe_rid,
+            event_type="governance.restriction_applied",
+            actor_id=principal,
+            command_id=safe_cmd,
+            payload={
+                "cause_category": "emergency_shutdown",
+                "scope_ref": "company:all",
+                "effective_revision": next_rev,
+            },
+            recorded_at_ns=timestamp,
+        )
+        interrupted_ids = interrupt_all_active_work_runs(
+            db,
+            company_id=writer.company_id,
+            actor_id=principal,
+            reason=safe_reason,
+            command_id=safe_cmd,
+            now_ns=timestamp,
+        )
+        shutdown_payload = {
+            "restriction_id": safe_rid,
+            "effective_revision": next_rev,
+            "interrupted_run_ids": list(interrupted_ids),
+            "interrupted_count": len(interrupted_ids),
+            "reason": safe_reason,
+        }
+        freshly_applied = True
+        return _CommandExecution(
+            state="applied",
+            effective_revision=next_rev,
+            extra_result=shutdown_payload,
+            audit=_AuditSpec(
+                domain="governance",
+                entity_type="company",
+                entity_id=writer.company_id,
+                event_type="governance.emergency_shutdown_initiated",
+                payload=shutdown_payload,
+            ),
+        )
+
+    outcome = _run_idempotent_board_command(
+        writer,
+        command_id=safe_cmd,
+        command_type=EMERGENCY_SHUTDOWN,
+        contract_version=SYSTEM_CONTROL_COMMAND,
+        preconditions={
+            "charter_revision": safe_charter,
+            "restriction_id": safe_rid,
+        },
+        payload={"reason": safe_reason},
+        authorize=authorize,
+        principal_hint=principal_hint,
+        peer_pid=peer_pid,
+        now_ns=now_ns,
+        execute=_execute,
+    )
+    if freshly_applied and outcome.state == "applied" and on_fresh_apply is not None:
+        on_fresh_apply()
+    return outcome

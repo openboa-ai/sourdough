@@ -55,6 +55,8 @@ class ResidentCompanyService:
         lease_ttl_ns: int = 300_000_000_000,
         clock: Callable[[], int] | None = None,
         domain_plugins: Sequence[DomainPlugin] = (),
+        on_shutdown_requested: Callable[[], None] | None = None,
+        shutdown_delay_seconds: float = 0.25,
     ) -> None:
         if tick_interval_seconds <= 0:
             raise RuntimeRefused("tick_interval_seconds must be positive")
@@ -68,6 +70,7 @@ class ResidentCompanyService:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._state_cond = threading.Condition()
+        self._on_shutdown_requested = on_shutdown_requested
         self._started = False
         self._ticks_completed = 0
         self._runs_executed = 0
@@ -96,6 +99,8 @@ class ResidentCompanyService:
             bootstrap_challenge=bootstrap_challenge,
             request_timeout=request_timeout,
             on_commit=lambda: self.trigger_now("ipc_commit"),
+            on_shutdown_requested=self.request_shutdown,
+            shutdown_delay_seconds=shutdown_delay_seconds,
             domain_plugins=domain_plugins,
             health_provider=lambda: asdict(self.health),
         )
@@ -146,6 +151,13 @@ class ResidentCompanyService:
         with self._state_cond:
             self._pending_wake_reason = reason
         self._wake_event.set()
+
+    def request_shutdown(self) -> None:
+        """Halt the autonomous scheduler immediately and notify any host shutdown hook."""
+        self._stop_event.set()
+        self._wake_event.set()
+        if self._on_shutdown_requested is not None:
+            self._on_shutdown_requested()
 
     def _run_company_tick(
         self,

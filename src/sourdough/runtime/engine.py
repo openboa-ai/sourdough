@@ -16,6 +16,7 @@ from ..errors import DomainRefused, FatalSystemError, TransientTransportError
 from ..desk.memory import update_episode_outcome
 from ..storage.db import checkpoint_wal, write_uow
 from ..storage.lease import WriterLease, hold_company_writer
+from ..storage.restrictions import find_blocking_restrictions
 from .domains import IndependentProcessGuard
 from .registry import (
     DutyContext,
@@ -399,6 +400,19 @@ class CompanyRuntime:
         target_work_item_id: str | None = None,
     ) -> tuple[WorkItem, Any, DutyDescriptor] | None:
         with write_uow(writer) as conn:
+            company_restrictions = find_blocking_restrictions(
+                conn,
+                self._company_id,
+                include_company_wide=True,
+            )
+            if any(
+                rec.cause_category == "emergency_shutdown"
+                for rec in company_restrictions
+            ):
+                return None
+            board_paused = any(
+                rec.cause_category == "board_pause" for rec in company_restrictions
+            )
             target_filter = (
                 " AND work_item_id = ?" if target_work_item_id is not None else ""
             )
@@ -440,6 +454,12 @@ class CompanyRuntime:
             for row in rows:
                 item = WorkItem(*row)
                 if item.work_item_id in blocked:
+                    continue
+                if board_paused and item.duty_kind in (
+                    "work.discovery_review",
+                    "work.dreaming",
+                ):
+                    blocked.append(item.work_item_id)
                     continue
                 if (
                     item.duty_kind in ("company.founding", "staffing_review")
