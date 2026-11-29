@@ -19,6 +19,7 @@ from sourdough.company import FoundingTerms, found, reopen
 from sourdough.company_assets import assign_project, enroll_project_participant
 from sourdough.duty_run import DutyRefused, WorkRunClaim
 from sourdough.runtime import domains, work_kernel
+from sourdough.runtime.duties.dreaming import dreaming_precondition
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
 from sourdough.runtime.handlers import build_production_duty_registry
 from sourdough.runtime.registry import DutyContext, DutyOutcome
@@ -33,7 +34,12 @@ from sourdough.sandbox import (
     create_agent_session,
     run_desk_command_sandboxed,
 )
-from sourdough.staffing import StaffingAuthority, StaffingNeed, stage_staffing
+from sourdough.staffing import (
+    StaffingAuthority,
+    StaffingNeed,
+    claim_staffing,
+    stage_staffing,
+)
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.ownership import DOMAIN_TABLE_OWNERS
 from sourdough.writer_lease import hold_company_writer
@@ -370,7 +376,7 @@ class TestConvergenceLegacyTables(unittest.TestCase):
                     self.assertEqual(os.stat(desks_root(store)).st_mode & 0o777, 0o700)
 
     def test_staged_staffing_does_not_block_production_runtime_dispatch(self) -> None:
-        """Staged staffing_review items skip cleanly in production runtime and honor available_at."""
+        """Future staffing is scheduled (never blocks dreaming); due staffing skips cleanly in prod runtime."""
         with TemporaryDirectory() as tmp:
             store = Path(tmp) / "company.sqlite"
             receipt = found(
@@ -396,6 +402,42 @@ class TestConvergenceLegacyTables(unittest.TestCase):
                         available_at=2_000_000_000,
                     ),
                 )
+                with closing(open_writer(store, lease=writer)) as db, write_tx(db):
+                    state_row = db.execute(
+                        "SELECT state FROM work_items WHERE work_item_id = 'future-staffing'"
+                    ).fetchone()
+                    self.assertEqual(state_row, ("scheduled",))
+                    dream_item, _ = create_work_item(
+                        db,
+                        company_id=receipt.company_id,
+                        owner_agent_id=receipt.founder_id,
+                        duty_kind="work.dreaming",
+                        source_kind="condition",
+                        source_id="dream-check",
+                    )
+                    self.assertEqual(
+                        dreaming_precondition(db, dream_item), (True, "idle_window")
+                    )
+
+                # Immediate staffing need (state='due') must not crash production runtime dispatch
+                stage_staffing(
+                    writer,
+                    StaffingAuthority(
+                        manager_grant_id=receipt.grant_id,
+                        execution_profile="p1",
+                        allowed_scope="assessment",
+                        slots=1,
+                        turns=3,
+                    ),
+                    StaffingNeed(
+                        duty_id="immediate-staffing",
+                        summary="Hire now",
+                        backlog=2,
+                        available_capacity=0,
+                        assigned_capacity=1,
+                        available_at=1_000_000_000,
+                    ),
+                )
                 prod_registry = build_production_duty_registry(
                     adapter_registry=build_default_adapter_registry(),
                     profile_bindings={},
@@ -407,26 +449,41 @@ class TestConvergenceLegacyTables(unittest.TestCase):
                 )
                 self.assertEqual(summary.executed_runs, ())
 
-                # Even when a custom staffing_review handler is registered, future available_at is deferred
+                # Custom handler sees immediate staffing only once available_at is reached
                 ran: list[str] = []
 
                 def handle_staffing(ctx: DutyContext) -> DutyOutcome:
                     ran.append(ctx.work_item.work_item_id)
                     return DutyOutcome(disposition="completed", result={"ok": True})
 
+                def handle_dream(ctx: DutyContext) -> DutyOutcome:
+                    ran.append(ctx.work_item.duty_kind)
+                    return DutyOutcome(disposition="completed", result={"ok": True})
+
                 custom_rt = CompanyRuntime(
                     store,
                     receipt.company_id,
-                    build_default_registry({"staffing_review": handle_staffing}),
+                    build_default_registry(
+                        {
+                            "staffing_review": handle_staffing,
+                            "work.dreaming": handle_dream,
+                        }
+                    ),
                 )
                 custom_rt.step_with_writer(
-                    writer, max_dispatches=4, now_ns=1_000_000_000 * 1_000_000_000
+                    writer, max_dispatches=4, now_ns=999_999_999 * 1_000_000_000
                 )
-                self.assertEqual(ran, [])
+                self.assertEqual(ran, ["work.dreaming"])
                 custom_rt.step_with_writer(
-                    writer, max_dispatches=4, now_ns=2_000_000_001 * 1_000_000_000
+                    writer, max_dispatches=4, now_ns=1_000_000_001 * 1_000_000_000
                 )
-                self.assertEqual(ran, ["future-staffing"])
+                self.assertEqual(ran, ["work.dreaming", "immediate-staffing"])
+
+                # Scheduled future staffing becomes claimable via claim_staffing once available_at passes
+                self.assertIsNone(claim_staffing(writer, "p1", now=1_999_999_999))
+                claimed_future = claim_staffing(writer, "p1", now=2_000_000_001)
+                self.assertIsNotNone(claimed_future)
+                self.assertEqual(claimed_future.duty_id, "future-staffing")
 
     def test_revoked_solo_project_responder_is_not_restored_on_onboarding(self) -> None:
         """Explicit revoke_responsibility clears dormant responder_enabled before first-hire enroll."""

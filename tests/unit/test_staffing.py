@@ -177,7 +177,7 @@ class Staffing(unittest.TestCase):
                    WHERE f.previous_duty_id = ?""",
                 (claim.duty_id,),
             ),
-            [(claim.founder_id, "due")],
+            [(claim.founder_id, "scheduled")],
         )
 
     def test_second_committed_choice_cannot_reuse_the_first_allocation(self):

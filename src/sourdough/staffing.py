@@ -158,7 +158,7 @@ def stage_staffing(
                         "manager_grant_id": authority.manager_grant_id,
                         "available_at": need.available_at,
                     },
-                    state="due",
+                    state="scheduled" if need.available_at > int(time()) else "due",
                     actor_id=manager_id,
                 )
             except WorkKernelRefused as error:
@@ -191,7 +191,7 @@ def claim_staffing(
                JOIN staffing_authority delegation ON delegation.grant_id = g.id
                     AND delegation.manager_scope = g.scope
                WHERE a.company_id = ? AND a.execution_profile = ? AND s.available_at <= ?
-                 AND (wi.state='due' OR (? AND wi.state='running' AND NOT EXISTS (
+                 AND (wi.state IN ('due', 'scheduled') OR (? AND wi.state='running' AND NOT EXISTS (
                      SELECT 1 FROM staffing_choice c JOIN hire_receipt h ON h.choice_id=c.choice_id
                      WHERE c.duty_id=wi.work_item_id
                  )))
@@ -209,7 +209,7 @@ def claim_staffing(
         if row is None:
             return None
         manager_id, grant_id, item_id, profile, grant_scope, item_state = row
-        if item_state == "running":
+        if item_state in ("running", "scheduled"):
             sync_duty_terminal(
                 connection, item_id, item_state="due", run_status="fenced"
             )
@@ -387,7 +387,7 @@ def _schedule_staffing_review(
         parent_work_item_id=claim.duty_id,
         work_item_id=successor,
         payload={"manager_grant_id": claim.grant_id, "available_at": due_at},
-        state="due",
+        state="scheduled",
         actor_id=claim.founder_id,
     )
     connection.execute(
