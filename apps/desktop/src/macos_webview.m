@@ -58,6 +58,104 @@
     return YES;
 }
 
+- (NSImage *)buildSourdoughAppIcon {
+    NSSize size = NSMakeSize(512.0, 512.0);
+    return [NSImage imageWithSize:size
+                          flipped:YES
+                   drawingHandler:^BOOL(NSRect dstRect) {
+        (void)dstRect;
+        CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+        if (ctx == NULL) return NO;
+
+        // macOS Dock rounded-square tile with crisp ivory canvas and soft elevation shadow.
+        NSRect tileRect = NSMakeRect(50.0, 50.0, 412.0, 412.0);
+        NSBezierPath *tile = [NSBezierPath bezierPathWithRoundedRect:tileRect
+                                                             xRadius:92.0
+                                                             yRadius:92.0];
+        [NSGraphicsContext saveGraphicsState];
+        NSShadow *shadow = [[NSShadow alloc] init];
+        shadow.shadowColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.20];
+        shadow.shadowOffset = NSMakeSize(0.0, -8.0);
+        shadow.shadowBlurRadius = 18.0;
+        [shadow set];
+        [[NSColor colorWithSRGBRed:0.980 green:0.973 blue:0.957 alpha:1.0] setFill];
+        [tile fill];
+        [NSGraphicsContext restoreGraphicsState];
+
+        [[NSColor colorWithSRGBRed:0.459 green:0.333 blue:0.118 alpha:0.16] setStroke];
+        tile.lineWidth = 2.0;
+        [tile stroke];
+
+        // Canonical Sourdough loaf mark (viewBox 0 0 64 64) optically centered inside the tile.
+        CGContextSaveGState(ctx);
+        CGFloat scale = 5.15;
+        CGContextTranslateCTM(ctx, 256.0 - 33.05 * scale, 256.0 - 33.5 * scale);
+        CGContextScaleCTM(ctx, scale, scale);
+
+        // Even-odd contour clip matching the canonical sourdough.svg mask.
+        CGMutablePathRef clipPath = CGPathCreateMutable();
+        CGPathAddRect(clipPath, NULL, CGRectMake(0.0, 0.0, 64.0, 64.0));
+        CGPathMoveToPoint(clipPath, NULL, 24.9, 5.9);
+        CGPathAddLineToPoint(clipPath, NULL, 31.7, 5.9);
+        CGPathAddLineToPoint(clipPath, NULL, 33.9, 11.3);
+        CGPathAddCurveToPoint(clipPath, NULL, 32.7, 11.5, 32.3, 12.1, 32.1, 13.5);
+        CGPathAddCurveToPoint(clipPath, NULL, 31.9, 14.7, 31.6, 15.6, 30.9, 15.8);
+        CGPathAddCurveToPoint(clipPath, NULL, 30.0, 16.0, 29.4, 15.1, 29.2, 14.1);
+        CGPathAddCurveToPoint(clipPath, NULL, 28.9, 13.1, 28.6, 12.8, 27.6, 13.3);
+        CGPathAddLineToPoint(clipPath, NULL, 24.9, 5.9);
+        CGPathCloseSubpath(clipPath);
+        CGContextAddPath(ctx, clipPath);
+        CGContextEOClip(ctx);
+        CGPathRelease(clipPath);
+
+        // Heel (#75551E)
+        CGMutablePathRef heel = CGPathCreateMutable();
+        CGPathMoveToPoint(heel, NULL, 4.2, 40.9);
+        CGPathAddCurveToPoint(heel, NULL, 4.1, 32.7, 13.7, 22.4, 24.9, 16.6);
+        CGPathAddCurveToPoint(heel, NULL, 36.8, 10.4, 47.4, 11.1, 54.5, 17.3);
+        CGPathAddCurveToPoint(heel, NULL, 61.1, 23.1, 62.0, 31.6, 57.6, 39.3);
+        CGPathAddCurveToPoint(heel, NULL, 52.9, 47.4, 42.8, 51.9, 28.8, 55.0);
+        CGPathAddCurveToPoint(heel, NULL, 15.0, 58.0, 5.2, 52.6, 4.2, 43.8);
+        CGPathCloseSubpath(heel);
+        CGContextSetRGBFillColor(ctx, 117.0 / 255.0, 85.0 / 255.0, 30.0 / 255.0, 1.0);
+        CGContextAddPath(ctx, heel);
+        CGContextFillPath(ctx);
+        CGPathRelease(heel);
+
+        // Crust (#C4A569)
+        CGMutablePathRef crust = CGPathCreateMutable();
+        CGPathMoveToPoint(crust, NULL, 4.2, 40.9);
+        CGPathAddCurveToPoint(crust, NULL, 4.1, 32.7, 13.0, 21.4, 24.4, 15.1);
+        CGPathAddCurveToPoint(crust, NULL, 36.4, 8.5, 48.1, 9.0, 54.5, 15.4);
+        CGPathAddCurveToPoint(crust, NULL, 58.8, 19.7, 58.4, 24.3, 54.3, 27.7);
+        CGPathAddCurveToPoint(crust, NULL, 50.3, 31.0, 47.0, 31.3, 42.9, 36.7);
+        CGPathAddCurveToPoint(crust, NULL, 39.1, 41.7, 33.4, 42.5, 26.8, 44.4);
+        CGPathAddCurveToPoint(crust, NULL, 19.7, 46.6, 16.8, 49.3, 11.1, 48.6);
+        CGPathAddCurveToPoint(crust, NULL, 6.6, 48.1, 4.3, 45.5, 4.2, 40.9);
+        CGPathCloseSubpath(crust);
+        CGContextSetRGBFillColor(ctx, 196.0 / 255.0, 165.0 / 255.0, 105.0 / 255.0, 1.0);
+        CGContextAddPath(ctx, crust);
+        CGContextFillPath(ctx);
+        CGPathRelease(crust);
+
+        // Sweeping score (#F1E7CC)
+        CGMutablePathRef score = CGPathCreateMutable();
+        CGPathMoveToPoint(score, NULL, 11.0, 40.5);
+        CGPathAddCurveToPoint(score, NULL, 16.0, 34.4, 21.4, 33.1, 27.4, 26.9);
+        CGPathAddCurveToPoint(score, NULL, 35.0, 19.2, 41.6, 15.5, 49.6, 16.9);
+        CGPathAddCurveToPoint(score, NULL, 42.2, 19.5, 39.7, 22.5, 33.1, 29.1);
+        CGPathAddCurveToPoint(score, NULL, 26.3, 36.0, 19.1, 35.8, 11.0, 40.5);
+        CGPathCloseSubpath(score);
+        CGContextSetRGBFillColor(ctx, 241.0 / 255.0, 231.0 / 255.0, 204.0 / 255.0, 1.0);
+        CGContextAddPath(ctx, score);
+        CGContextFillPath(ctx);
+        CGPathRelease(score);
+
+        CGContextRestoreGState(ctx);
+        return YES;
+    }];
+}
+
 - (void)setupMainMenu {
     NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@"MainMenu"];
 
@@ -397,6 +495,10 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     self.jsErrors = [NSMutableArray array];
+    NSImage *appIcon = [self buildSourdoughAppIcon];
+    if (appIcon != nil) {
+        [NSApp setApplicationIconImage:appIcon];
+    }
     [self setupMainMenu];
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];

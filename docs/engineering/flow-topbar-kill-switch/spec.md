@@ -51,9 +51,10 @@ Give the Board immediate, always-accessible flight controls in the top navigatio
   - **Fail-Closed RBAC**: interactive Pause/Resume and Kill Switch controls disable when `!canWrite`, `bootstrap_locked`, or command is unsupported.
   - **Graceful Halted Client State (Client Stays Open)**: upon applied `emergency_shutdown` (or receiving `governance.emergency_shutdown_initiated` over `/api/events`), `ControlPlaneContext` halts reconnect/SSE loops cleanly while keeping the client window open, rendering an authoritative **Engine Halted & Stopped** view with receipt details and either a **Restart Engine (Paused)** action (in managed desktop mode via `sdRestart`) or a **Reconnect** action (in standalone browser/attach mode).
 
-### R6: Native Zig macOS Client Persistence & Managed Engine Restart
+### R6: Native Zig macOS Client Persistence, Managed Engine Restart, and App Icon
 - Keep the native macOS desktop window open when `emergency_shutdown` stops the managed daemon; only `Cmd+Q` / window close / POSIX signals terminate the desktop app itself.
 - Register `sdRestart` in `apps/desktop/src/macos_webview.m`, verify `message.frameInfo.isMainFrame && [self isAllowedPinnedURL:message.frameInfo.request.URL]`, invoke the Zig `on_restart` callback off the main queue to reap the exited daemon and spawn a fresh `sourdough.cli run-company`, update the pinned loopback origin/port, and reload the `WKWebView` cleanly into the persisted `Paused` state.
+- Render the canonical Sourdough loaf mark via CoreGraphics (`NSApp.applicationIconImage`) on launch so the macOS Dock, App Switcher, and About panel display the Sourdough icon (with matching SVG favicon in `apps/client/index.html`) without committing binary image assets.
 
 ## Lifecycle Failures and Compatibility
 
