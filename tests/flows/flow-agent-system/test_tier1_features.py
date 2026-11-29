@@ -49,7 +49,7 @@ from sourdough.company_assets import (
     publish_selection,
     read_shared_asset,
 )
-from sourdough.company_checkpoint import checkpoint_company, inspect_company_checkpoint
+from sourdough.storage.checkpoint import checkpoint_company, inspect_company_checkpoint
 from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
 from sourdough.conversations import Post, append_message, read_messages
 from sourdough.ipc.projections import (
@@ -2926,7 +2926,7 @@ class TestF41MethodDistillationTier1(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("learn-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 delta = ml.distill_method_delta(
                     w,
@@ -2950,7 +2950,7 @@ class TestF41MethodDistillationTier1(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("learn-b")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 m1 = ml.distill_method_delta(
                     w,
@@ -3014,7 +3014,7 @@ class TestF41MethodDistillationTier1(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("meta-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 proc = ml.distill_method_delta(
                     w,
@@ -3070,7 +3070,7 @@ class TestF41MethodDistillationTier1(unittest.TestCase):
                         20,
                     ),
                 )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 cleaned = ml.redact_for_shared_scope(
                     w,
@@ -3095,7 +3095,7 @@ class TestF41MethodDistillationTier1(unittest.TestCase):
             r = h.found_company(profile=profile)
             a = h.hire_agent("causal-a", profile=profile)
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,
@@ -3174,7 +3174,7 @@ class TestF42QualificationRollbackTier1(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("qual-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 delta = ml.distill_method_delta(
                     w,
@@ -3212,7 +3212,7 @@ class TestF42QualificationRollbackTier1(unittest.TestCase):
             a = h.hire_agent("a")
             b = h.hire_agent("b")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 m_priv = ml.distill_method_delta(
                     w,
@@ -3284,7 +3284,7 @@ class TestF42QualificationRollbackTier1(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("cache-a", profile=profile)
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 m = ml.distill_method_delta(
                     w,
@@ -3353,7 +3353,7 @@ class TestF42QualificationRollbackTier1(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("dag-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
 
                 def add_and_activate(
@@ -3406,7 +3406,7 @@ class TestF42QualificationRollbackTier1(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("requal-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 m0 = ml.distill_method_delta(
                     w,
@@ -3571,7 +3571,7 @@ class TestF43OfflineTrialsRsiTier1(unittest.TestCase):
             rev, suite, _ = self._build_recursive_suite(
                 h.evaluator_store, ("fam-1", "fam-2")
             )
-            tr = lazy_module("sourdough.trial_runner")
+            tr = lazy_module("sourdough.trials")
             TrialWorkerInput = lazy_attr(
                 "sourdough.trial_execution", "TrialWorkerInput"
             )
@@ -3762,7 +3762,7 @@ class TestF43OfflineTrialsRsiTier1(unittest.TestCase):
         with CoreCompanyHarness() as h:
             r = h.found_company()
             meta = h.hire_agent("meta-learner")
-            tr = lazy_module("sourdough.trial_runner")
+            tr = lazy_module("sourdough.trials")
             with h.writer() as w:
                 cycle = tr.run_recursive_learning_cycle(
                     w,
@@ -3792,7 +3792,7 @@ class TestF44ProjectionsTier1(unittest.TestCase):
             record_work_decision = lazy_attr(
                 "sourdough.runtime.work_kernel", "record_work_decision"
             )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 save_draft(
                     w,
@@ -3860,7 +3860,7 @@ class TestF44ProjectionsTier1(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("eval-proj-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 m = ml.distill_method_delta(
                     w,

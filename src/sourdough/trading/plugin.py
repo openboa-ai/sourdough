@@ -65,6 +65,7 @@ from .company_tools import (
     read_trading_books_summary,
 )
 from .domain import ENV_EXTERNAL_TEST, ENV_LIVE, ENV_PAPER, ExecutionTierRefused
+from .execution import PaperExecution
 from .policy import TRADING_WORK_POLICY, has_trading_committed_result
 from .external_venue import ExternalVenueAdapter
 from .migration import execute_paper_to_live_migration, read_execution_tiers_snapshot
@@ -521,9 +522,11 @@ class TradingDomainPlugin(BaseDomainPlugin):
         *,
         quote_provider: MarketQuoteProvider | None = None,
         live_venue_resolver: Callable[[str], ExternalVenueAdapter | None] | None = None,
+        managed_paper_venue: PaperExecution | None = None,
         auto_resolve_live_venues: bool = False,
         live_venue_environment: str | None = None,
         max_quote_age_ns: int = 60 * 10**9,
+        paper_only: bool = False,
     ) -> None:
         if quote_provider is None:
             env_spec = os.environ.get("SOURDOUGH_TRADING_QUOTE_SOURCE", "").strip()
@@ -539,14 +542,65 @@ class TradingDomainPlugin(BaseDomainPlugin):
                 f"SOURDOUGH_TRADING_LIVE_ENV must be '{ENV_LIVE}' or '{ENV_EXTERNAL_TEST}'"
             )
         self._quote_provider = quote_provider
-        self._live_venue_resolver = live_venue_resolver
-        self._auto_resolve_live_venues = auto_resolve_live_venues or bool(env_live)
-        self._default_live_env = env_live or ENV_LIVE
+        self._managed_paper_venue = managed_paper_venue
+        self._paper_only = bool(paper_only)
+        if self._paper_only:
+            self._live_venue_resolver = None
+            self._auto_resolve_live_venues = False
+            self._explicit_live_env: str | None = None
+            self._default_live_env = ENV_LIVE
+        else:
+            self._live_venue_resolver = live_venue_resolver
+            self._auto_resolve_live_venues = auto_resolve_live_venues or bool(env_live)
+            self._explicit_live_env = env_live or None
+            self._default_live_env = env_live or ENV_LIVE
         self._max_quote_age_ns = max_quote_age_ns
+
+    def with_window_context(
+        self,
+        *,
+        quote_provider: MarketQuoteProvider | None = None,
+        managed_paper_venue: PaperExecution | None = None,
+    ) -> TradingDomainPlugin:
+        """Return a paper-only clone bound to window quotes and managed paper venue."""
+        return TradingDomainPlugin(
+            quote_provider=(
+                quote_provider if quote_provider is not None else self._quote_provider
+            ),
+            live_venue_resolver=None,
+            managed_paper_venue=(
+                managed_paper_venue
+                if managed_paper_venue is not None
+                else self._managed_paper_venue
+            ),
+            auto_resolve_live_venues=False,
+            live_venue_environment="",
+            max_quote_age_ns=self._max_quote_age_ns,
+            paper_only=True,
+        )
+
+    def with_quote_provider(
+        self, quote_provider: MarketQuoteProvider | None
+    ) -> TradingDomainPlugin:
+        return TradingDomainPlugin(
+            quote_provider=(
+                quote_provider if quote_provider is not None else self._quote_provider
+            ),
+            live_venue_resolver=self._live_venue_resolver,
+            managed_paper_venue=self._managed_paper_venue,
+            auto_resolve_live_venues=self._auto_resolve_live_venues,
+            live_venue_environment=(
+                self._explicit_live_env if self._explicit_live_env is not None else ""
+            ),
+            max_quote_age_ns=self._max_quote_age_ns,
+            paper_only=self._paper_only,
+        )
 
     def _effective_live_venue_resolver(
         self, store: Path, company_id: str, *, for_recovery: bool = False
     ) -> Callable[[str], ExternalVenueAdapter | None] | None:
+        if self._paper_only:
+            return None
         if self._live_venue_resolver is not None:
             return self._live_venue_resolver
         if self._auto_resolve_live_venues:
@@ -684,6 +738,8 @@ class TradingDomainPlugin(BaseDomainPlugin):
                 live_venue_resolver=self._effective_live_venue_resolver(
                     ctx.writer.store, ctx.company_id
                 ),
+                managed_paper_venue=self._managed_paper_venue,
+                tx_lock=ctx.tx_lock,
                 max_quote_age_ns=self._max_quote_age_ns,
             )
             broker_handlers: dict[str, Any] = {
@@ -694,7 +750,12 @@ class TradingDomainPlugin(BaseDomainPlugin):
                     ctx.writer.store, ctx.company_id
                 ),
             }
-            for spec in COMPANY_TRADING_TOOL_SPECS:
+            active_trading_specs = tuple(
+                spec
+                for spec in COMPANY_TRADING_TOOL_SPECS
+                if not (self._paper_only and spec.name == "submit_company_live_order")
+            )
+            for spec in active_trading_specs:
                 tool_name = spec.name
                 broker_handlers[tool_name] = (
                     lambda a, _name=tool_name: trading_tools.invoke(_name, a)
@@ -706,7 +767,7 @@ class TradingDomainPlugin(BaseDomainPlugin):
                     parameters={"type": "object", "properties": {}, "required": []},
                 ),
                 _READ_EXECUTION_TIERS_SPEC,
-                *COMPANY_TRADING_TOOL_SPECS,
+                *active_trading_specs,
             )
             run_res = services.shift_runner.run(
                 ctx,
@@ -754,8 +815,10 @@ class TradingDomainPlugin(BaseDomainPlugin):
                 live_venue_resolver=self._effective_live_venue_resolver(
                     ctx.writer.store, ctx.company_id, for_recovery=True
                 ),
+                managed_paper_venue=self._managed_paper_venue,
                 max_quote_age_ns=self._max_quote_age_ns,
                 now_ns=ctx.now_ns,
+                tx_lock=ctx.tx_lock,
             )
             snapshot = _read_tiers(ctx.writer.store, ctx.company_id)
             next_cond = _recurring_timer_next_condition(
@@ -1028,7 +1091,12 @@ class TradingDomainPlugin(BaseDomainPlugin):
     def handle_cli_command(self, args: argparse.Namespace) -> int | None:
         from .cli import handle_trading_cli_command
 
-        return handle_trading_cli_command(args)
+        return handle_trading_cli_command(
+            args,
+            plugin_factory=lambda qp, venue: self.with_window_context(
+                quote_provider=qp, managed_paper_venue=venue
+            ),
+        )
 
     def contribute_connectors(self) -> tuple[Any, ...]:
         """Seam #9: expose trading external venue adapter through Core ConnectorProxy."""

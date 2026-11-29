@@ -8,7 +8,7 @@ from typing import Any
 
 from ...company_assets import shared_asset_for
 from ...duty_run import DutyRefused, work_run_claim_from_context
-from ...method_learning import compute_active_snapshot_id
+from ...learning import compute_active_snapshot_id
 from ...storage.db import scoped_reader, write_uow
 from ..collab_tools import build_core_collab_tool_contribution
 from ..domains import merge_tool_contributions

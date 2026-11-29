@@ -8,6 +8,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
+from ..agent_desk import require_desk
 from ..agent_runtime.protocol import ToolFlowClass, ToolHandler, ToolSpec
 from ..company_assets import shared_asset_for
 from ..conversation_delivery import acknowledge_delivery, read_inbox
@@ -358,7 +359,7 @@ def build_core_collab_tool_contribution(
 
         now_ns = _now_ns()
         with kit.fenced_write_uow(
-            verify_desk=True, verify_fencing=False, verify_writer=False
+            verify_desk=False, verify_fencing=False, verify_writer=False
         ) as db:
             row = db.execute(
                 f"""SELECT {_PEER_REQUEST_COLUMNS}
@@ -373,6 +374,8 @@ def build_core_collab_tool_contribution(
             peer = PeerRequest(*row)
             if peer.recipient_agent_id != claim.founder_id:
                 raise DutyRefused("Only the named recipient Agent may respond")
+            if peer.state == "open":
+                require_desk(db, claim, purpose)
             if refs:
                 for ref in refs:
                     asset_id = (
@@ -381,29 +384,10 @@ def build_core_collab_tool_contribution(
                         else ref
                     )
                     shared_asset_for(db, claim.founder_id, asset_id)
-            if peer.state != "open":
-                saved = (
-                    json.loads(peer.response_json)
-                    if peer.response_json is not None
-                    else {}
-                )
-                saved_answer = saved.get("answer") if isinstance(saved, dict) else None
-                if (peer.state, saved_answer, peer.answered_run_id) != (
-                    outcome,
-                    answer,
-                    claim.run_id,
-                ):
-                    raise DutyRefused("Peer outcome conflicts with the original result")
-                return {
-                    "ok": True,
-                    "request_id": peer.request_id,
-                    "outcome": peer.state,
-                    "response_work_item_id": peer.response_work_item_id,
-                }
             payload: dict[str, Any] = {"answer": answer}
             if refs is not None:
                 payload["evidence_refs"] = refs
-            resolved, applied = resolve_peer_request(
+            resolved, _applied = resolve_peer_request(
                 db,
                 company_id=claim.company_id,
                 request_id=peer.request_id,
@@ -412,13 +396,9 @@ def build_core_collab_tool_contribution(
                 response_payload=payload,
                 response_run_id=claim.run_id,
                 response_fencing_token=claim.fencing_token,
+                strict_replay=True,
                 now_ns=now_ns,
             )
-            if not applied and (resolved.state, resolved.answered_run_id) != (
-                outcome,
-                claim.run_id,
-            ):
-                raise DutyRefused("Peer request is no longer open")
         return {
             "ok": True,
             "request_id": resolved.request_id,

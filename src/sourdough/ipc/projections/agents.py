@@ -9,7 +9,7 @@ from time import time_ns
 from typing import Any
 
 from ...company import FoundingRefused, _identity
-from ...method_learning import (
+from ...learning import (
     compute_active_snapshot_id,
     resolve_active_methods,
 )

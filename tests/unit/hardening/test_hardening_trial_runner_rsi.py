@@ -28,7 +28,7 @@ from sourdough.agent_runtime import (
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
 from sourdough.company_assets import assign_project
 from sourdough.duty_run import DutyRefused
-from sourdough.method_learning import (
+from sourdough.learning import (
     MethodRefused,
 )
 from sourdough.runtime import (
@@ -44,7 +44,7 @@ from sourdough.runtime.work_kernel import (
     set_condition,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.trial_runner import (
+from sourdough.trials import (
     _score_live_gen2_observables,
     run_recursive_learning_cycle,
 )
@@ -221,7 +221,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             reserve_trial_launch,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import run_blind_pairwise_judge
+        from sourdough.trials import run_blind_pairwise_judge
 
         def _cjson(obj: object) -> str:
             return json.dumps(obj, sort_keys=True, separators=(",", ":"))
@@ -389,7 +389,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
     ) -> None:
         """PR #191 R3 P1: Gen-2 transfer suite must seal genuinely distinct problem families."""
         from sourdough.trial_registry import TrialRefused
-        from sourdough.trial_runner import run_recursive_learning_cycle
+        from sourdough.trials import run_recursive_learning_cycle
 
         eval_dir = self.root / "evals_distinct"
         eval_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -510,7 +510,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _backup_sqlite_private,
             _compute_source_store_fixture,
             run_isolated_trial_slot,
@@ -674,7 +674,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _compute_source_store_fixture,
             run_isolated_trial_slot,
         )
@@ -799,7 +799,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _compute_source_store_fixture,
             run_isolated_trial_slot,
         )
@@ -926,7 +926,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _compute_source_store_fixture,
             run_isolated_trial_slot,
         )
@@ -1032,7 +1032,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R17 P2: Gen-2 live transfer dispatch must target its newly created transfer item, ignoring older pending work."""
-        from sourdough.trial_runner import run_recursive_learning_cycle
+        from sourdough.trials import run_recursive_learning_cycle
 
         # Seed an older pending ('due') discovery item in source_store BEFORE running the live cycle.
         with hold_company_writer(self.store, self.company_id) as w:
@@ -1235,7 +1235,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import run_isolated_trial_slot
+        from sourdough.trials import run_isolated_trial_slot
 
         eval_store = self.root / "evals_r19" / "evaluator.sqlite"
         eval_store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1307,7 +1307,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _compute_source_store_fixture,
             run_isolated_trial_slot,
         )
@@ -1424,7 +1424,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _compute_source_store_fixture,
             grade_trial_observation,
             run_isolated_trial_slot,
@@ -1700,7 +1700,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TrialSuite,
             seal_trial_suite,
         )
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _compute_source_store_fixture,
             grade_trial_observation,
             run_isolated_trial_slot,
@@ -1923,7 +1923,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         )
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
         from sourdough.trial_registry import TrialRefused
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _score_live_gen2_observables,
             run_recursive_learning_cycle,
         )
@@ -1967,7 +1967,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         # citations against save_draft()'s canonical revision and rejects tampered revisions!
         from sourdough.agent_desk import save_draft
         from sourdough.runtime.work_kernel import complete_work_run
-        from sourdough.trial_runner import _verify_case_grounded_evidence
+        from sourdough.trials import _verify_case_grounded_evidence
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):

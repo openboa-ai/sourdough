@@ -32,6 +32,7 @@ from ..writer_lease import WriterLease
 
 
 _MAX_SEGMENT_NS = PAPER_ACTIVATION_LIMIT_SECONDS * 10**9
+_SAMPLER_TX_LOCKS: dict[int, object] = {}
 
 
 def _verify_scope(
@@ -73,7 +74,13 @@ class WindowSampler:
     observe_through_ns: int | None = None
 
     @contextmanager
-    def activate(self, writer: WriterLease, venue: PaperExecution):
+    def activate(
+        self,
+        writer: WriterLease,
+        venue: PaperExecution,
+        *,
+        tx_lock: object | None = None,
+    ):
         window = read_window(writer.store, writer.company_id, self.window_id)
         if window is None:
             raise WindowRefused("Sampling requires an existing sealed window")
@@ -95,25 +102,30 @@ class WindowSampler:
             raise WindowRefused("Sampling cannot use a separate execution destination")
         _verify_scope(writer, venue, window.plan)
         stop = Event()
-        with ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="paper-samples"
-        ) as pool:
-            sampler = pool.submit(self._collect, writer, window, stop)
-            body_failed = False
-            try:
-                yield window
-                if cutoff is not None:
-                    sampler.result()
-            except BaseException:
-                body_failed = True
-                raise
-            finally:
-                stop.set()
+        if tx_lock is not None:
+            _SAMPLER_TX_LOCKS[id(stop)] = tx_lock
+        try:
+            with ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="paper-samples"
+            ) as pool:
+                sampler = pool.submit(self._collect, writer, window, stop)
+                body_failed = False
                 try:
-                    sampler.result()
-                except Exception:
-                    if not body_failed:
-                        raise
+                    yield window
+                    if cutoff is not None:
+                        sampler.result()
+                except BaseException:
+                    body_failed = True
+                    raise
+                finally:
+                    stop.set()
+                    try:
+                        sampler.result()
+                    except Exception:
+                        if not body_failed:
+                            raise
+        finally:
+            _SAMPLER_TX_LOCKS.pop(id(stop), None)
 
     def _collect(
         self, writer: WriterLease, window: RegisteredWindow, stop: Event
@@ -124,6 +136,7 @@ class WindowSampler:
             if self.observe_through_ns is not None
             else plan.closes_ns
         )
+        tx_lock = _SAMPLER_TX_LOCKS.get(id(stop))
         captured = None
         while not stop.is_set():
             now = time_ns()
@@ -146,6 +159,7 @@ class WindowSampler:
                             self.window_id,
                             slot,
                             through_ns=cutoff,
+                            tx_lock=tx_lock,
                         )
                     except (VenueRefused, ValuationRefused, sqlite3.OperationalError):
                         pass

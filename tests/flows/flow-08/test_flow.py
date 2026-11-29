@@ -17,12 +17,15 @@ from sourdough.cli import main
 from sourdough.company import FoundingTerms, found
 from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
 from sourdough.trading.accounts import register_company_paper_tier
-from sourdough.trading.duty import claim_paper_first_duty as claim_first_duty
+from functools import partial
+
+from sourdough.first_duty import claim_first_duty as _claim_first_duty
 from sourdough.trading.engine import VERSION
 from sourdough.trading.execution import PaperIntent
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
 from sourdough.trading.nautilus_runtime import VALUATION_SOURCE_REVISION
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.trading.valuation import (
     BEST_BID_POLICY,
     ValuationRefused,
@@ -31,6 +34,10 @@ from sourdough.trading.valuation import (
 from sourdough.trading.window import WindowPlan
 from sourdough.trading.window_costs import CostInventory
 from sourdough.writer_lease import hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
 
 
 class ConnectedFlow(unittest.TestCase):

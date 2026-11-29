@@ -12,8 +12,15 @@ from sourdough.abandoned_work import requeue_uncommitted_work
 from sourdough.company import FoundingTerms, found
 from sourdough.storage.checkpoint import compute_logical_watermark
 from sourdough.storage.db import open_reader, read_tx
-from sourdough.trading.duty import claim_paper_first_duty as claim_first_duty
+from functools import partial
+
+from sourdough.first_duty import claim_first_duty as _claim_first_duty
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.writer_lease import hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
 
 
 class CompanyCheckpoint(unittest.TestCase):

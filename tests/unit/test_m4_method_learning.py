@@ -24,7 +24,7 @@ from sourdough.company import FoundingTerms, found
 from sourdough.company_assets import Selection, assign_project, publish_selection
 from sourdough.duty_run import WorkRunClaim
 from sourdough.memory import record_episode
-from sourdough.method_learning import (
+from sourdough.learning import (
     MethodRefused,
     activate_method_delta,
     audit_episodes_for_dreaming,

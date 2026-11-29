@@ -8,22 +8,100 @@ from sourdough.abandoned_work import requeue_uncommitted_work
 from sourdough.company import FoundingTerms, found
 from sourdough.duty_run import DutyRefused
 from sourdough.trading.accounts import open_company_paper_book
-from sourdough.trading.duty import (
-    POSITION_REVIEW,
-    claim_paper_first_duty as claim_first_duty,
-    claim_paper_follow_up as claim_follow_up,
-    finish_paper_first_duty as finish_first_duty,
-    has_trading_committed_result,
-    require_paper_authority,
-    settle_paper_review as settle_review,
+from functools import partial
+
+from sourdough.first_duty import (
+    claim_first_duty as _claim_first_duty,
+    require_scope_authority,
 )
 from sourdough.trading.ledger import submit_company_paper_book_order
+from sourdough.trading.policy import (
+    FIRST_DUTY_SCOPE,
+    PAPER_EXECUTION,
+    POSITION_REVIEW,
+    allow_trading_review_transition,
+    has_trading_committed_result,
+)
 from sourdough.work import (
     ResultReference,
     ReviewDecision,
+    claim_follow_up as _claim_follow_up,
+    finish_first_duty as _finish_first_duty,
     read_follow_up_result,
+    settle_review as _settle_review,
 )
 from sourdough.writer_lease import hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
+require_paper_authority = partial(
+    require_scope_authority, purpose=PAPER_EXECUTION, scope=FIRST_DUTY_SCOPE
+)
+finish_first_duty = partial(
+    _finish_first_duty,
+    purpose=POSITION_REVIEW,
+    first_purpose=PAPER_EXECUTION,
+    expected_scope=FIRST_DUTY_SCOPE,
+    allowed_purposes=(PAPER_EXECUTION, POSITION_REVIEW),
+)
+
+
+def claim_follow_up(
+    store,
+    company_id,
+    execution_profile,
+    *,
+    now,
+    allow_paper_execution=False,
+    eligible_paper_result=None,
+):
+    return _claim_follow_up(
+        store,
+        company_id,
+        execution_profile,
+        now=now,
+        purposes=(
+            (POSITION_REVIEW, PAPER_EXECUTION)
+            if allow_paper_execution
+            else (POSITION_REVIEW,)
+        ),
+        eligible_by_purpose=(
+            {PAPER_EXECUTION: eligible_paper_result}
+            if eligible_paper_result is not None
+            else None
+        ),
+    )
+
+
+def settle_review(
+    store,
+    follow_up,
+    decision,
+    *,
+    now,
+    successor_purpose=POSITION_REVIEW,
+    successor_result=None,
+    historical_paper=False,
+    paper_review_only=False,
+    eligible_result=None,
+):
+    return _settle_review(
+        store,
+        follow_up,
+        decision,
+        now=now,
+        successor_purpose=successor_purpose,
+        successor_result=successor_result,
+        eligible_result=eligible_result,
+        allow_transition=lambda frm, to, res: allow_trading_review_transition(
+            frm,
+            to,
+            res,
+            historical_paper=historical_paper,
+            paper_review_only=paper_review_only,
+        ),
+    )
 
 
 class RecoverAbandonedWork(unittest.TestCase):

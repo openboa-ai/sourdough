@@ -13,7 +13,9 @@ from sourdough.company import FoundingTerms, found
 from sourdough.general_ledger import JournalRefused
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.trading.accounts import register_company_paper_tier
-from sourdough.trading.duty import claim_paper_first_duty as claim_first_duty
+from functools import partial
+
+from sourdough.first_duty import claim_first_duty as _claim_first_duty
 from sourdough.trading.execution import PaperIntent, VenueRefused
 from sourdough.trading.fee_bridge import (
     FeeChart,
@@ -24,7 +26,12 @@ from sourdough.trading.fee_bridge import (
 from sourdough.trading.ledger import submit_company_paper_book_order
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.writer_lease import hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
 
 
 class PaperFeeBridge(unittest.TestCase):

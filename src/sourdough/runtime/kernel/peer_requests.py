@@ -56,6 +56,10 @@ def open_peer_request(
         _require_nonempty(request_key, "request_key")
     if project_id is not None:
         _require_nonempty(project_id, "project_id")
+    if type(deadline_ns) is not int or not 0 < deadline_ns < (1 << 63):
+        raise WorkKernelRefused(
+            "Peer request deadline must be a positive 64-bit integer timestamp"
+        )
     _require_agent(connection, company_id, recipient_agent_id)
     evidence_json = _canonical_json(sorted(evidence_refs))
     timestamp = time_ns() if now_ns is None else now_ns
@@ -130,6 +134,36 @@ def open_peer_request(
         ):
             raise WorkKernelRefused("Peer request conflicts with the original receipt")
         return prior, True
+
+    waiting_row = connection.execute(
+        """SELECT run_id, company_id, work_item_id, agent_id, duty_kind, status,
+                  fencing_token, lease_owner, lease_expires_at_ns, wait_until_ns,
+                  wait_event_key, budget_ceiling_minor, dedupe_key, outcome_json,
+                  created_at_ns, updated_at_ns
+           FROM work_runs
+           WHERE run_id = ?""",
+        (requester_run_id,),
+    ).fetchone()
+    if waiting_row is not None:
+        waiting_run = WorkRun(*waiting_row)
+        if (
+            waiting_run.status == "waiting"
+            and waiting_run.fencing_token == fencing_token
+            and waiting_run.company_id == company_id
+            and waiting_run.work_item_id == requester_work_item_id
+            and employment_cutoff(connection, waiting_run.agent_id) is None
+            and has_active_grant(connection, company_id, waiting_run.agent_id)
+        ):
+            has_open = connection.execute(
+                """SELECT 1 FROM work_peer_requests
+                   WHERE company_id = ? AND requester_work_item_id = ? AND state = 'open'
+                   LIMIT 1""",
+                (company_id, requester_work_item_id),
+            ).fetchone()
+            if has_open is not None:
+                raise WorkKernelRefused(
+                    "Requester work item already has an open blocking peer request"
+                )
 
     run = assert_run_fencing(
         connection, requester_run_id, fencing_token, now_ns=timestamp
@@ -415,6 +449,7 @@ def resolve_peer_request(
     response_run_id: str | None = None,
     response_fencing_token: int | None = None,
     caller_response_run_id: str | None = None,
+    strict_replay: bool = False,
     now_ns: int | None = None,
 ) -> tuple[PeerRequest, bool]:
     """Answer, decline, or expire an open peer request and wake the requester once."""
@@ -432,6 +467,65 @@ def resolve_peer_request(
         raise WorkKernelRefused("Peer request not found")
     prior = PeerRequest(*row)
     if prior.state != "open":
+        if resolution_state in ("answered", "declined"):
+            if actor_id != prior.recipient_agent_id:
+                raise WorkKernelRefused(
+                    "Only the named recipient Agent may answer or decline a peer request"
+                )
+            if not response_run_id or response_fencing_token is None:
+                raise WorkKernelRefused(
+                    "Peer response requires an active response_run_id and response_fencing_token"
+                )
+            run_row = connection.execute(
+                """SELECT run_id, company_id, work_item_id, agent_id, duty_kind, status,
+                          fencing_token, lease_owner, lease_expires_at_ns, wait_until_ns,
+                          wait_event_key, budget_ceiling_minor, dedupe_key, outcome_json,
+                          created_at_ns, updated_at_ns
+                   FROM work_runs
+                   WHERE run_id = ?""",
+                (response_run_id,),
+            ).fetchone()
+            if run_row is None:
+                raise RunFenced("Work run does not exist")
+            replay_run = WorkRun(*run_row)
+            if replay_run.fencing_token != response_fencing_token:
+                raise RunFenced(
+                    f"Run {response_run_id} is fenced (token={replay_run.fencing_token} != {response_fencing_token})"
+                )
+            if replay_run.status not in ("running", "completed"):
+                raise RunFenced(
+                    f"Run {response_run_id} is fenced (status={replay_run.status})"
+                )
+            if (
+                replay_run.company_id != company_id
+                or replay_run.work_item_id != prior.response_work_item_id
+                or replay_run.agent_id != prior.recipient_agent_id
+            ):
+                raise WorkKernelRefused(
+                    "Response run does not match the named recipient's response duty"
+                )
+            if employment_cutoff(connection, replay_run.agent_id) is not None:
+                raise RunFenced(
+                    f"Agent {replay_run.agent_id} employment has been retired"
+                )
+            if not has_active_grant(connection, company_id, replay_run.agent_id):
+                raise RunFenced(
+                    f"Agent {replay_run.agent_id} no longer holds an active grant"
+                )
+            if strict_replay and (
+                prior.state,
+                prior.response_json,
+                prior.answered_run_id,
+            ) != (
+                resolution_state,
+                _canonical_json(response_payload),
+                response_run_id,
+            ):
+                raise WorkKernelRefused(
+                    "Peer outcome conflicts with the original result"
+                )
+        elif strict_replay and prior.state != "expired":
+            raise WorkKernelRefused("Peer outcome conflicts with the original result")
         return prior, False
 
     timestamp = time_ns() if now_ns is None else now_ns
@@ -639,6 +733,16 @@ def mark_peer_request_resumed(
     resumed_run_id: str,
 ) -> None:
     """Bind the resumed requester run to its resolved peer request."""
+    row = connection.execute(
+        """SELECT requester_work_item_id, requester_run_id
+           FROM work_peer_requests
+           WHERE company_id = ? AND request_id = ?
+             AND state != 'open' AND resumed_run_id IS NULL""",
+        (company_id, request_id),
+    ).fetchone()
+    if row is None:
+        raise WorkKernelRefused("Peer request is not eligible for resume binding")
+    requester_work_item_id, requester_run_id = str(row[0]), str(row[1])
     changed = connection.execute(
         """UPDATE work_peer_requests
            SET resumed_run_id = ?
@@ -648,6 +752,13 @@ def mark_peer_request_resumed(
     )
     if changed.rowcount != 1:
         raise WorkKernelRefused("Peer request is not eligible for resume binding")
+    advance_peer_read_on_resume(
+        connection,
+        company_id=company_id,
+        response_work_item_id=requester_work_item_id,
+        old_run_id=requester_run_id,
+        new_run_id=resumed_run_id,
+    )
 
 
 def read_peer_request_outcome(

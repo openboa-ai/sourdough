@@ -38,7 +38,7 @@ from sourdough.company_assets import (
     publish_selection,
     read_shared_asset,
 )
-from sourdough.company_checkpoint import checkpoint_company, inspect_company_checkpoint
+from sourdough.storage.checkpoint import checkpoint_company, inspect_company_checkpoint
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.duty_run import DutyRefused, WorkRunClaim, resolve_run
 from sourdough.harness import (

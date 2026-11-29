@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +13,8 @@ from time import time_ns
 from uuid import uuid4
 
 from ..duty_run import DutyRefused, count_company_runs
-from ..runtime.domains import DomainCliRefused
+from ..runtime.domains import DomainCliRefused, DomainPlugin
+from ..runtime.registry import RuntimeRefused
 from ..runtime.work_kernel import (
     WorkKernelRefused,
     cancel_condition,
@@ -38,7 +40,7 @@ from .credentials import (
 )
 from .domain import ENV_EXTERNAL_TEST, ExecutionTierRefused
 from .engine import EngineRefused, prepare_engine
-from .execution import BindingRefused, VenueRefused
+from .execution import BindingRefused, PaperExecution, VenueRefused
 from .external_venue import (
     ExternalEnvironmentMismatch,
     ExternalOrderReplyUnknown,
@@ -48,7 +50,7 @@ from .fund_returns import ReturnRefused
 from .market_runtime import observe_market
 from .market_worker import MarketRefused
 from .nautilus_runtime import prepare_paper, supervise_paper
-from .quotes import QuoteRefused, build_quote_provider_from_spec
+from .quotes import MarketQuoteProvider, QuoteRefused, build_quote_provider_from_spec
 from .reconcile import reconcile_trading_books
 from .statement_store import (
     StatementRequest,
@@ -66,11 +68,13 @@ from .window import WindowPlan, WindowRefused
 from .window_run import run_window
 from .window_sampler import WindowSampler, register_managed_window
 from .window_statement import read_paper_statement
+from .window_worker import run_paper_window_segment
 
 TRADING_CLI_COMMANDS = frozenset(
     {
         "seal-paper-window",
         "run-paper-window",
+        "_paper-window-worker",
         "inspect-paper-window",
         "close-paper-window",
         "prepare-trading-engine",
@@ -85,6 +89,16 @@ TRADING_CLI_COMMANDS = frozenset(
         "arm-trading-schedule",
     }
 )
+
+
+def _store_key(value: str) -> tuple[int, int]:
+    try:
+        device, inode = (int(part) for part in value.split(":"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Expected device:inode") from error
+    if device < 0 or inode <= 0:
+        raise argparse.ArgumentTypeError("Invalid device:inode")
+    return device, inode
 
 
 def _emit_event(event: dict) -> None:
@@ -110,12 +124,18 @@ def _start_supervisor(args, *, emit=_emit_event):
         "-I",
         "-m",
         "sourdough.cli",
-        "_assessment-worker",
+        "_paper-window-worker",
         str(args.store),
         "--company-id",
         args.company_id,
-        "--employee",
-        str(args.employee),
+        "--directory",
+        str(args.directory),
+        "--observe-window",
+        str(args.observe_window),
+        "--observe-through-ns",
+        str(args.observe_through_ns),
+        "--start-work-before-ns",
+        str(args.start_work_before_ns),
         "--turn-budget",
         str(args.turn_budget),
         "--idle-seconds",
@@ -123,6 +143,12 @@ def _start_supervisor(args, *, emit=_emit_event):
         "--budget-from",
         str(count_company_runs(args.store, args.company_id)),
     ]
+    profiles_json = getattr(args, "profiles_json", None)
+    if profiles_json is not None:
+        command.extend(["--profiles-json", str(profiles_json)])
+    lease_dir = getattr(args, "lease_dir", None)
+    if lease_dir is not None:
+        command.extend(["--lease-dir", str(lease_dir)])
     return supervise_worker(
         command,
         args.store,
@@ -140,9 +166,8 @@ def _run_paper_window(args):
             **(
                 vars(args)
                 | {
-                    "command": "supervise-paper",
-                    "journal": args.directory,
-                    "managed_engine": True,
+                    "command": "_paper-window-worker",
+                    "directory": args.directory,
                     "observe_window": args.window_id,
                     "observe_through_ns": through_ns,
                     "start_work_before_ns": work_before_ns,
@@ -180,11 +205,25 @@ def register_trading_subcommands(
     operating.add_argument("store", type=Path)
     operating.add_argument("directory", type=Path)
     operating.add_argument("--company-id", required=True)
-    operating.add_argument("--employee", required=True, type=Path)
     operating.add_argument("--window-id", required=True)
+    operating.add_argument("--profiles-json", type=Path)
+    operating.add_argument("--lease-dir", type=Path)
     operating.add_argument("--segment-seconds", type=int, default=600)
     operating.add_argument("--turn-budget", type=int, choices=range(1, 9), default=8)
-    operating.add_argument("--repeat-paper", action="store_true")
+    worker = commands.add_parser("_paper-window-worker")
+    worker.add_argument("store", type=Path)
+    worker.add_argument("--company-id", required=True)
+    worker.add_argument("--directory", required=True, type=Path)
+    worker.add_argument("--observe-window", required=True)
+    worker.add_argument("--observe-through-ns", required=True, type=int)
+    worker.add_argument("--start-work-before-ns", required=True, type=int)
+    worker.add_argument("--budget-from", required=True, type=int)
+    worker.add_argument("--turn-budget", type=int, choices=range(1, 9), default=8)
+    worker.add_argument("--idle-seconds", required=True, type=int)
+    worker.add_argument("--profiles-json", type=Path)
+    worker.add_argument("--lease-dir", type=Path)
+    worker.add_argument("--ready-fd", type=int)
+    worker.add_argument("--store-key", type=_store_key)
     for command in ("inspect-paper-window", "close-paper-window"):
         statement = commands.add_parser(command)
         statement.add_argument("store", type=Path)
@@ -321,11 +360,18 @@ def register_trading_subcommands(
     )
 
 
-def handle_trading_cli_command(args: argparse.Namespace) -> int | None:
+def handle_trading_cli_command(
+    args: argparse.Namespace,
+    *,
+    plugin_factory: Callable[
+        [MarketQuoteProvider | None, PaperExecution | None], DomainPlugin
+    ]
+    | None = None,
+) -> int | None:
     if args.command not in TRADING_CLI_COMMANDS:
         return None
     try:
-        return _dispatch_trading_command(args)
+        return _dispatch_trading_command(args, plugin_factory=plugin_factory)
     except (
         BindingRefused,
         CredentialRefused,
@@ -338,6 +384,7 @@ def handle_trading_cli_command(args: argparse.Namespace) -> int | None:
         MarketRefused,
         QuoteRefused,
         ReturnRefused,
+        RuntimeRefused,
         SupervisionRefused,
         ValuationRefused,
         VenueRefused,
@@ -347,11 +394,37 @@ def handle_trading_cli_command(args: argparse.Namespace) -> int | None:
         raise DomainCliRefused(str(error)) from error
 
 
-def _dispatch_trading_command(args: argparse.Namespace) -> int:
+def _dispatch_trading_command(
+    args: argparse.Namespace,
+    *,
+    plugin_factory: Callable[
+        [MarketQuoteProvider | None, PaperExecution | None], DomainPlugin
+    ]
+    | None = None,
+) -> int:
     if args.command == "run-paper-window":
         result = _run_paper_window(args)
         print(json.dumps(asdict(result)))
         return 0 if result.completed else 1
+    if args.command == "_paper-window-worker":
+        segment = run_paper_window_segment(
+            args.store,
+            args.company_id,
+            args.directory,
+            args.observe_window,
+            observe_through_ns=args.observe_through_ns,
+            start_work_before_ns=args.start_work_before_ns,
+            budget_from=args.budget_from,
+            turn_budget=args.turn_budget,
+            idle_seconds=args.idle_seconds,
+            profiles_json=args.profiles_json,
+            ready_fd=args.ready_fd,
+            expected_store_key=args.store_key,
+            lease_directory=args.lease_dir,
+            plugin_factory=plugin_factory,
+        )
+        print(json.dumps(asdict(segment), sort_keys=True))
+        return 0
     if args.command == "inspect-paper-window":
         if args.report_id is not None:
             saved = read_retained_statement(args.store, args.company_id, args.report_id)

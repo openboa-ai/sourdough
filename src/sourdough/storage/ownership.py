@@ -37,13 +37,13 @@ SEPARATE_DB_MODULES: frozenset[str] = frozenset(
 )
 
 # Dedicated schema migration modules permitted to execute transactional table rebuild DDL.
-SCHEMA_MIGRATION_MODULES: frozenset[str] = frozenset({"storage/migration.py"})
+SCHEMA_MIGRATION_MODULES: frozenset[str] = frozenset()
 
 # Maps each authoritative SQLite table to the set of module paths (relative to
 # src/sourdough/) authorized to execute SQL mutations against it.
 DOMAIN_TABLE_OWNERS: dict[str, frozenset[str]] = {
     # Storage & kernel tables
-    "installed_domains": frozenset({"storage/schema.py", "storage/migration.py"}),
+    "installed_domains": frozenset({"storage/schema.py"}),
     "audit_event": frozenset({"storage/kernel.py"}),
     "command_receipt": frozenset({"storage/kernel.py"}),
     "external_actions": frozenset({"storage/kernel.py"}),
@@ -121,7 +121,6 @@ DOMAIN_TABLE_OWNERS: dict[str, frozenset[str]] = {
             "staffing.py",
             "company_assessment.py",
             "retirement.py",
-            "storage/migration.py",
             "work_handoff.py",
             "work_peer_response.py",
         }
@@ -138,9 +137,7 @@ DOMAIN_TABLE_OWNERS: dict[str, frozenset[str]] = {
             "work_peer_response.py",
         }
     ),
-    "work_follow_up": frozenset(
-        {"work.py", "abandoned_work.py", "storage/migration.py", "work_handoff.py"}
-    ),
+    "work_follow_up": frozenset({"work.py", "abandoned_work.py", "work_handoff.py"}),
     "work_result_read": frozenset({"work.py"}),
     "work_review_decision": frozenset({"work.py"}),
     "assessment_source": frozenset({"company_assessment.py"}),
@@ -169,52 +166,28 @@ DOMAIN_TABLE_OWNERS: dict[str, frozenset[str]] = {
     # Board Client governance, messaging, restriction & profile tables
     "board_binding": frozenset({"board_control.py"}),
     "ceo_message": frozenset({"board_control.py"}),
-    "decision_question": frozenset({"board_control.py", "storage/migration.py"}),
-    "restriction_cause": frozenset({"board_control.py", "storage/migration.py"}),
+    "decision_question": frozenset({"board_control.py"}),
+    "restriction_cause": frozenset({"board_control.py"}),
     "agent_profile": frozenset({"board_control.py"}),
     # Canonical opt-in Trading domain tables (company store)
     "execution_environment_binding": frozenset(
-        {"trading/accounts.py", "trading/migration.py", "storage/migration.py"}
+        {"trading/accounts.py", "trading/migration.py"}
     ),
-    "trading_book_order": frozenset({"trading/ledger.py", "storage/migration.py"}),
-    "trading_book_fill": frozenset({"trading/ledger.py", "storage/migration.py"}),
-    "trading_book_position": frozenset({"trading/ledger.py", "storage/migration.py"}),
-    "trading_book_valuation": frozenset(
-        {"trading/ledger.py", "trading/valuation.py", "storage/migration.py"}
-    ),
-    "venue_qualification_receipt": frozenset(
-        {"trading/accounts.py", "storage/migration.py"}
-    ),
-    "environment_promotion_record": frozenset(
-        {"trading/accounts.py", "storage/migration.py"}
-    ),
-    "trading_live_migration_record": frozenset(
-        {"trading/migration.py", "storage/migration.py"}
-    ),
-    "trading_operating_window": frozenset(
-        {"trading/window.py", "storage/migration.py"}
-    ),
-    "trading_statement": frozenset(
-        {"trading/statement_store.py", "storage/migration.py"}
-    ),
-    "trading_funding_settlement": frozenset(
-        {"trading/funding.py", "storage/migration.py"}
-    ),
-    "trading_fee_delivery": frozenset(
-        {"trading/fee_bridge.py", "storage/migration.py"}
-    ),
-    "trading_pit_catalog_manifest": frozenset(
-        {"trading/strategy_comparison.py", "storage/migration.py"}
-    ),
-    "trading_strategy_release": frozenset(
-        {"trading/strategy_comparison.py", "storage/migration.py"}
-    ),
-    "trading_challenger_trial": frozenset(
-        {"trading/strategy_comparison.py", "storage/migration.py"}
-    ),
-    "trading_strategy_deployment": frozenset(
-        {"trading/strategy_comparison.py", "storage/migration.py"}
-    ),
+    "trading_book_order": frozenset({"trading/ledger.py"}),
+    "trading_book_fill": frozenset({"trading/ledger.py"}),
+    "trading_book_position": frozenset({"trading/ledger.py"}),
+    "trading_book_valuation": frozenset({"trading/ledger.py", "trading/valuation.py"}),
+    "venue_qualification_receipt": frozenset({"trading/accounts.py"}),
+    "environment_promotion_record": frozenset({"trading/accounts.py"}),
+    "trading_live_migration_record": frozenset({"trading/migration.py"}),
+    "trading_operating_window": frozenset({"trading/window.py"}),
+    "trading_statement": frozenset({"trading/statement_store.py"}),
+    "trading_funding_settlement": frozenset({"trading/funding.py"}),
+    "trading_fee_delivery": frozenset({"trading/fee_bridge.py"}),
+    "trading_pit_catalog_manifest": frozenset({"trading/strategy_comparison.py"}),
+    "trading_strategy_release": frozenset({"trading/strategy_comparison.py"}),
+    "trading_challenger_trial": frozenset({"trading/strategy_comparison.py"}),
+    "trading_strategy_deployment": frozenset({"trading/strategy_comparison.py"}),
     # Separate venue / market SQLite databases (outside company store)
     "replay_decision_cut": frozenset({"trading/nautilus_paper.py"}),
     "venue_account": frozenset({"trading/venue.py"}),

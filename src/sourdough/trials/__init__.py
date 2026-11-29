@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from time import time_ns
+
 from .blind_judge import (
     _BLIND_PATH_RE,
     _BLIND_REDACTED_KEYS,
@@ -62,6 +64,7 @@ __all__ = [
     "run_isolated_trial_slot",
     "run_offline_trial_slot",
     "run_recursive_learning_cycle",
+    "time_ns",
     "_BLIND_PATH_RE",
     "_BLIND_REDACTED_KEYS",
     "_BOUNDARY_TRIGGER_KEYS",

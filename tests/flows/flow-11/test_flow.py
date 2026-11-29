@@ -15,7 +15,7 @@ from sourdough.board_control import (
     bind_board_principal,
 )
 from sourdough.company import FoundingRefused, FoundingTerms, found
-from sourdough.company_checkpoint import CheckpointRefused
+from sourdough.storage.checkpoint import CheckpointRefused
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient
 from sourdough.storage.checkpoint import checkpoint_store, restore_store

@@ -620,7 +620,6 @@ class ConvergenceGatesTest(unittest.TestCase):
         open_writer_allowed = {
             "storage/db.py",
             "storage/checkpoint.py",
-            "storage/migration.py",
             "company.py",
             "first_duty.py",
             "work.py",

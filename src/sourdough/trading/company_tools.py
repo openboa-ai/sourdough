@@ -15,21 +15,36 @@ from ..runtime.work_kernel import register_responsibility, set_condition
 from ..storage.db import open_reader, read_tx, write_uow
 from ..writer_lease import WriterLease
 from .domain import (
+    _SELECT_BINDING_COLS,
     ENV_LIVE,
     ENV_PAPER,
+    ExecutionBinding,
     ExecutionTierRefused,
     TIER_COMPANY_LIVE,
     TIER_COMPANY_PAPER,
+    _row_to_binding,
 )
+from .execution import PaperExecution, PaperIntent, VenueRefused
 from .external_venue import ExternalVenueAdapter
 from .ledger import (
+    _assert_active_agent,
+    _compute_unified_book_metrics_in_tx,
     cancel_company_paper_book_order,
+    cancel_refused_managed_paper_order,
     read_trading_book_state_from_db,
+    reconcile_managed_paper_orders,
     submit_company_paper_book_order,
 )
 from .migration import propose_paper_to_live_migration
-from .quotes import MarketQuoteProvider, QuoteRefused, normalize_instrument_id
+from .nautilus_paper import CONNECTOR as NAUTILUS_CONNECTOR
+from .quotes import (
+    MarketQuoteProvider,
+    QuoteRefused,
+    normalize_instrument_id,
+    to_venue_symbol,
+)
 from .reconcile import submit_company_live_book_order
+from .risk import require_trading_risk_clear
 
 _ALLOWED_SCHEDULE_DUTIES = frozenset(
     {
@@ -273,8 +288,289 @@ class CompanyTradingTools:
     run_id: str
     quote_provider: MarketQuoteProvider | None = None
     live_venue_resolver: Callable[[str], ExternalVenueAdapter | None] | None = None
+    managed_paper_venue: PaperExecution | None = None
+    tx_lock: object | None = None
     max_quote_age_ns: int = 60 * 10**9
     clock: Callable[[], int] = time_ns
+
+    def _read_active_paper_binding(
+        self, binding_id: str
+    ) -> tuple[ExecutionBinding | None, bool, dict[str, int] | None]:
+        with closing(open_reader(self.writer.store)) as db, read_tx(db):
+            row = db.execute(
+                f"""{_SELECT_BINDING_COLS}
+                    WHERE company_id = ? AND binding_id = ? AND tier = ? AND status = 'active'""",
+                (self.writer.company_id, binding_id, TIER_COMPANY_PAPER),
+            ).fetchone()
+            if row is None:
+                return None, False, None
+            binding = _row_to_binding(row)
+            return binding, True, _compute_unified_book_metrics_in_tx(db, binding)
+
+    def _submit_managed_paper_order(
+        self,
+        binding: ExecutionBinding,
+        metrics_before: dict[str, int],
+        *,
+        opaque_action_id: str,
+        instrument_id: str,
+        side: str,
+        quantity: int,
+        limit_minor_units: int,
+        fill_mode: str,
+    ) -> dict[str, Any]:
+        if self.managed_paper_venue is None:
+            raise ExecutionTierRefused(
+                "Managed Nautilus paper binding requires an active managed paper venue"
+            )
+        if side != "buy" or fill_mode != "immediate":
+            raise ExecutionTierRefused(
+                "Managed Nautilus paper venue only supports immediate buy limit orders"
+            )
+        try:
+            norm_instrument = normalize_instrument_id(instrument_id)
+        except QuoteRefused as exc:
+            raise ExecutionTierRefused(str(exc)) from exc
+        if type(quantity) is not int or quantity <= 0:
+            raise ExecutionTierRefused("quantity must be a positive integer")
+        if type(limit_minor_units) is not int or limit_minor_units <= 0:
+            raise ExecutionTierRefused("limit_minor_units must be a positive integer")
+
+        venue = self.managed_paper_venue
+        venue_order_id = f"cpbo-{opaque_action_id.removeprefix('ordact:')}"
+
+        def _dispatch_and_reconcile_managed(
+            target_venue_order_id: str,
+            target_intent: PaperIntent,
+        ) -> None:
+            try:
+                venue.submit(target_venue_order_id, binding.account_id, target_intent)
+            except TimeoutError as exc:
+                raise ExecutionTierRefused(
+                    f"Managed paper venue submission timed out; order '{target_venue_order_id}' "
+                    "remains open pending reconciliation"
+                ) from exc
+            except VenueRefused as exc:
+                reconcile_managed_paper_orders(
+                    self.writer,
+                    venue,
+                    binding_id=binding.binding_id,
+                    action_id=opaque_action_id,
+                    now_ns=self.clock(),
+                    tx_lock=self.tx_lock,
+                )
+                cancel_refused_managed_paper_order(
+                    self.writer,
+                    binding_id=binding.binding_id,
+                    actor_id=self.agent_id,
+                    action_id=opaque_action_id,
+                    now_ns=self.clock(),
+                    tx_lock=self.tx_lock,
+                )
+                raise ExecutionTierRefused(str(exc)) from exc
+            reconcile_managed_paper_orders(
+                self.writer,
+                venue,
+                binding_id=binding.binding_id,
+                action_id=opaque_action_id,
+                now_ns=self.clock(),
+                tx_lock=self.tx_lock,
+            )
+
+        with closing(open_reader(self.writer.store)) as db, read_tx(db):
+            _assert_active_agent(db, self.writer.company_id, self.agent_id)
+            require_trading_risk_clear(db, self.writer.company_id, ENV_PAPER)
+            existing = db.execute(
+                """SELECT status, instrument_id, side, quantity, limit_minor_units,
+                          external_order_id
+                   FROM trading_book_order
+                   WHERE binding_id = ? AND environment = ? AND action_id = ?""",
+                (binding.binding_id, binding.environment, opaque_action_id),
+            ).fetchone()
+            other_open = db.execute(
+                """SELECT 1 FROM trading_book_order
+                   WHERE binding_id = ? AND environment = ? AND status = 'open'
+                     AND action_id != ?
+                   LIMIT 1""",
+                (binding.binding_id, binding.environment, opaque_action_id),
+            ).fetchone()
+        if existing is not None:
+            ex_status = str(existing[0])
+            ex_terms = (
+                str(existing[1]),
+                str(existing[2]),
+                int(existing[3]),
+                int(existing[4]),
+            )
+            if ex_terms != (norm_instrument, side, quantity, limit_minor_units):
+                raise ExecutionTierRefused(
+                    "action_id already used for a different company paper order"
+                )
+            if ex_status == "open":
+                reconcile_managed_paper_orders(
+                    self.writer,
+                    venue,
+                    binding_id=binding.binding_id,
+                    action_id=opaque_action_id,
+                    now_ns=self.clock(),
+                    tx_lock=self.tx_lock,
+                )
+                with closing(open_reader(self.writer.store)) as db, read_tx(db):
+                    still_open_row = db.execute(
+                        """SELECT status FROM trading_book_order
+                           WHERE binding_id = ? AND environment = ? AND action_id = ?""",
+                        (binding.binding_id, binding.environment, opaque_action_id),
+                    ).fetchone()
+                if still_open_row is not None and str(still_open_row[0]) == "open":
+                    # Recover persisted intent that may have crashed before venue.submit
+                    # completed by dispatching idempotently under its original venue ID.
+                    recovery_order_id = (
+                        str(existing[5]) if existing[5] else venue_order_id
+                    )
+                    recovery_intent = PaperIntent(
+                        action_id=opaque_action_id,
+                        instrument_rules_digest=binding.instrument_rules_digest,
+                        quantity=quantity,
+                        limit_minor_units=limit_minor_units,
+                    )
+                    _dispatch_and_reconcile_managed(recovery_order_id, recovery_intent)
+            return submit_company_paper_book_order(
+                self.writer,
+                binding_id=binding.binding_id,
+                actor_id=self.agent_id,
+                action_id=opaque_action_id,
+                instrument_id=norm_instrument,
+                side=side,
+                quantity=quantity,
+                limit_minor_units=limit_minor_units,
+                market_price_minor_units=limit_minor_units,
+                quote_observed_at_ns=self.clock(),
+                fill_mode=fill_mode,
+                run_id=self.run_id,
+                now_ns=self.clock(),
+                tx_lock=self.tx_lock,
+            )
+
+        # Security P2: Reconcile any prior unresolved managed order and fail closed
+        # before admitting a new order so in-flight venue exposure cannot stack.
+        if other_open is not None:
+            reconcile_managed_paper_orders(
+                self.writer,
+                venue,
+                binding_id=binding.binding_id,
+                now_ns=self.clock(),
+                tx_lock=self.tx_lock,
+            )
+            with closing(open_reader(self.writer.store)) as db, read_tx(db):
+                still_open = db.execute(
+                    """SELECT 1 FROM trading_book_order
+                       WHERE binding_id = ? AND environment = ? AND status = 'open'
+                       LIMIT 1""",
+                    (binding.binding_id, binding.environment),
+                ).fetchone()
+            if still_open is not None:
+                raise ExecutionTierRefused(
+                    "Managed paper book has an unresolved order; reconcile before submitting new orders"
+                )
+
+        # Compute settlement-equivalent projected exposure by marking existing
+        # position in norm_instrument at limit_minor_units before dispatch.
+        with closing(open_reader(self.writer.store)) as db, read_tx(db):
+            metrics_at_limit = _compute_unified_book_metrics_in_tx(
+                db, binding, mark_prices={norm_instrument: limit_minor_units}
+            )
+        notional = quantity * limit_minor_units
+        if notional > metrics_at_limit["cash_minor_units"]:
+            raise ExecutionTierRefused(
+                "Company paper book order exceeds available virtual cash"
+            )
+        if (
+            metrics_at_limit["gross_exposure_minor_units"] + notional
+            > binding.exposure_limit_minor_units
+        ):
+            raise ExecutionTierRefused(
+                "Company paper book order exceeds exposure limit"
+            )
+
+        try:
+            observed_account = venue.observe_account(binding.account_id)
+            if (
+                observed_account.destination_id != binding.destination_id
+                or observed_account.connector_revision != binding.connector_revision
+                or observed_account.instrument_rules_digest
+                != binding.instrument_rules_digest
+                or observed_account.currency != binding.currency
+            ):
+                raise ExecutionTierRefused(
+                    "Managed paper venue account does not match the active binding"
+                )
+            sizing = venue.observe_order_sizing(binding.account_id)
+            if sizing is None:
+                raise ExecutionTierRefused(
+                    "Managed paper venue order sizing is unavailable"
+                )
+            try:
+                req_sym = to_venue_symbol(norm_instrument)
+                venue_sym = to_venue_symbol(sizing.instrument)
+            except QuoteRefused as exc:
+                raise ExecutionTierRefused(str(exc)) from exc
+            if req_sym != venue_sym:
+                raise ExecutionTierRefused(
+                    f"Instrument '{norm_instrument}' does not match managed venue instrument '{sizing.instrument}'"
+                )
+            venue_quote = venue.observe_quote(binding.account_id)
+            intent = PaperIntent(
+                action_id=opaque_action_id,
+                instrument_rules_digest=binding.instrument_rules_digest,
+                quantity=quantity,
+                limit_minor_units=limit_minor_units,
+            )
+            venue.check_order_terms(binding.account_id, intent)
+        except (VenueRefused, TimeoutError) as exc:
+            raise ExecutionTierRefused(str(exc)) from exc
+
+        # Phase 1: Durably persist the open order intent BEFORE dispatching to the
+        # managed venue so any TimeoutError or crash retains exposure reservation
+        # and preserves the exact requested quantity across partial fills.
+        open_now = self.clock()
+        submit_company_paper_book_order(
+            self.writer,
+            binding_id=binding.binding_id,
+            actor_id=self.agent_id,
+            action_id=opaque_action_id,
+            instrument_id=norm_instrument,
+            side=side,
+            quantity=quantity,
+            limit_minor_units=limit_minor_units,
+            market_price_minor_units=venue_quote,
+            quote_observed_at_ns=open_now,
+            fill_mode="resting",
+            run_id=self.run_id,
+            now_ns=open_now,
+            external_order_id=venue_order_id,
+            tx_lock=self.tx_lock,
+        )
+
+        # Phase 2 & 3: Dispatch to managed venue and settle through canonical reconciliation.
+        _dispatch_and_reconcile_managed(venue_order_id, intent)
+        settled = submit_company_paper_book_order(
+            self.writer,
+            binding_id=binding.binding_id,
+            actor_id=self.agent_id,
+            action_id=opaque_action_id,
+            instrument_id=norm_instrument,
+            side=side,
+            quantity=quantity,
+            limit_minor_units=limit_minor_units,
+            market_price_minor_units=venue_quote,
+            quote_observed_at_ns=open_now,
+            fill_mode="resting",
+            run_id=self.run_id,
+            now_ns=self.clock(),
+            external_order_id=venue_order_id,
+            tx_lock=self.tx_lock,
+        )
+        return settled | {"replayed": False}
 
     def _require_fresh_quote(
         self, instrument_id: str, *, max_age_ns: int
@@ -315,6 +611,50 @@ class CompanyTradingTools:
         if name == "read_market_quote":
             if set(arguments) != {"instrument_id"}:
                 raise ExecutionTierRefused("Invalid read_market_quote arguments")
+            if self.managed_paper_venue is not None:
+                try:
+                    norm = normalize_instrument_id(arguments["instrument_id"])
+                    req_sym = to_venue_symbol(norm)
+                except QuoteRefused as exc:
+                    raise ExecutionTierRefused(str(exc)) from exc
+                with closing(open_reader(self.writer.store)) as db, read_tx(db):
+                    managed_rows = db.execute(
+                        """SELECT account_id FROM execution_environment_binding
+                           WHERE company_id = ? AND tier = ? AND environment = ?
+                             AND status = 'active' AND connector_revision = ?""",
+                        (
+                            self.writer.company_id,
+                            TIER_COMPANY_PAPER,
+                            ENV_PAPER,
+                            NAUTILUS_CONNECTOR,
+                        ),
+                    ).fetchall()
+                for (acct_id,) in managed_rows:
+                    try:
+                        sizing = self.managed_paper_venue.observe_order_sizing(
+                            str(acct_id)
+                        )
+                        if (
+                            sizing is not None
+                            and to_venue_symbol(sizing.instrument) == req_sym
+                        ):
+                            venue_price = self.managed_paper_venue.observe_quote(
+                                str(acct_id)
+                            )
+                            return {
+                                "instrument_id": norm,
+                                "price_minor_units": venue_price,
+                                "observed_at_ns": self.clock(),
+                                "source": "nautilus_managed_venue",
+                                "quote_currency": sizing.quote_currency,
+                                "quote_units_per_whole": sizing.quote_units_per_whole,
+                                "base_units_per_lot": sizing.base_units_per_lot,
+                                "price_step_per_lot": sizing.price_step_per_lot,
+                                "minimum_lots": sizing.minimum_lots,
+                                "minimum_notional": sizing.minimum_notional,
+                            }
+                    except (VenueRefused, QuoteRefused, TimeoutError):
+                        continue
             return self._require_fresh_quote(
                 arguments["instrument_id"], max_age_ns=self.max_quote_age_ns
             )
@@ -349,13 +689,32 @@ class CompanyTradingTools:
                 raise ExecutionTierRefused(
                     "Invalid submit_company_paper_order arguments"
                 )
-            quote = self._require_fresh_quote(
-                arguments["instrument_id"], max_age_ns=self.max_quote_age_ns
-            )
             opaque_action_id = opaque_trading_action_id(
                 self.writer.company_id,
                 str(arguments["binding_id"]),
                 arguments["action_id"],
+            )
+            binding, found_binding, metrics_before = self._read_active_paper_binding(
+                str(arguments["binding_id"])
+            )
+            if (
+                found_binding
+                and binding is not None
+                and metrics_before is not None
+                and binding.connector_revision == NAUTILUS_CONNECTOR
+            ):
+                return self._submit_managed_paper_order(
+                    binding,
+                    metrics_before,
+                    opaque_action_id=opaque_action_id,
+                    instrument_id=arguments["instrument_id"],
+                    side=arguments["side"],
+                    quantity=arguments["quantity"],
+                    limit_minor_units=arguments["limit_minor_units"],
+                    fill_mode=arguments.get("fill_mode", "immediate"),
+                )
+            quote = self._require_fresh_quote(
+                arguments["instrument_id"], max_age_ns=self.max_quote_age_ns
             )
             return submit_company_paper_book_order(
                 self.writer,
@@ -371,6 +730,7 @@ class CompanyTradingTools:
                 fill_mode=arguments.get("fill_mode", "immediate"),
                 run_id=self.run_id,
                 now_ns=self.clock(),
+                tx_lock=self.tx_lock,
             )
 
         if name == "cancel_company_paper_order":
@@ -381,6 +741,17 @@ class CompanyTradingTools:
             }.issubset(arguments):
                 raise ExecutionTierRefused(
                     "Invalid cancel_company_paper_order arguments"
+                )
+            binding, found_binding, _ = self._read_active_paper_binding(
+                str(arguments["binding_id"])
+            )
+            if (
+                found_binding
+                and binding is not None
+                and binding.connector_revision == NAUTILUS_CONNECTOR
+            ):
+                raise ExecutionTierRefused(
+                    "Managed Nautilus paper orders must be reconciled through the venue"
                 )
             raw_reason = arguments.get("reason", "agent_cancelled")
             if (
@@ -397,6 +768,7 @@ class CompanyTradingTools:
                 order_id=arguments["order_id"],
                 reason=raw_reason,
                 now_ns=self.clock(),
+                tx_lock=self.tx_lock,
             )
 
         if name == "submit_company_live_order":

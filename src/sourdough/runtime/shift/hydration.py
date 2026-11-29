@@ -26,7 +26,7 @@ from ...agent_runtime.protocol import (
 )
 from ...duty_run import DutyRefused, WorkRunClaim, work_run_claim_from_context
 from ...memory import list_recent_episodes
-from ...method_learning import (
+from ...learning import (
     compute_active_snapshot_id,
     default_active_methods_provider,
     resolve_active_methods,

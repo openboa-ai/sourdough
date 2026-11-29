@@ -8,10 +8,21 @@ from tempfile import TemporaryDirectory
 
 from sourdough.company import FoundingTerms, found, reopen
 from sourdough.duty_run import DutyRefused
-from sourdough.trading.duty import (
-    claim_paper_first_duty as claim_first_duty,
-    require_historical_paper_claim as require_historical_claim,
-    require_paper_authority,
+from functools import partial
+
+from sourdough.first_duty import (
+    claim_first_duty as _claim_first_duty,
+    require_historical_claim as _require_historical_claim,
+    require_scope_authority,
+)
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
+require_historical_claim = partial(_require_historical_claim, purpose=PAPER_EXECUTION)
+require_paper_authority = partial(
+    require_scope_authority, purpose=PAPER_EXECUTION, scope=FIRST_DUTY_SCOPE
 )
 
 

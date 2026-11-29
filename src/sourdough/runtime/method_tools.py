@@ -19,7 +19,7 @@ from typing import Any
 from ..agent_desk import desk_directory
 from ..agent_runtime.protocol import ToolHandler, ToolSpec, assign_skill_slugs
 from ..duty_run import DutyRefused, WorkRunClaim
-from ..method_learning import (
+from ..learning import (
     MethodRefused,
     compute_active_snapshot_id,
     distill_method_delta,

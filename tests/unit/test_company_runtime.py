@@ -451,7 +451,14 @@ class UnifiedCompanyRuntime(unittest.TestCase):
     def test_cross_path_active_agent_exclusion_and_expired_peer_response_skip(self):
         from sourdough.duty_run import DutyRefused
         from sourdough.runtime.work_kernel import WorkKernelRefused
-        from sourdough.trading.duty import claim_paper_first_duty as claim_first_duty
+        from functools import partial
+
+        from sourdough.first_duty import claim_first_duty as _claim_first_duty
+        from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
+
+        claim_first_duty = partial(
+            _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+        )
 
         # Upgrade founding grant to paper scope so claim_first_duty is otherwise eligible
         with closing(open_writer(self.store)) as conn, write_tx(conn):

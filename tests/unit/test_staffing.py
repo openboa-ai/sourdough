@@ -50,19 +50,57 @@ from sourdough.staffing import (
     stage_staffing,
 )
 from sourdough.staffing_tools import StaffingTools
-from sourdough.trading.duty import (
+from functools import partial
+
+from sourdough.trading.policy import (
     FIRST_DUTY_SCOPE,
     PAPER_EXECUTION,
-    claim_paper_follow_up,
-    finish_paper_first_duty,
+    POSITION_REVIEW,
 )
 from sourdough.work import (
     ResultReference,
     ReviewDecision,
     claim_assessment_review,
+    claim_follow_up as _claim_follow_up,
+    finish_first_duty as _finish_first_duty,
     settle_review,
 )
 from sourdough.writer_lease import hold_company_writer
+
+finish_paper_first_duty = partial(
+    _finish_first_duty,
+    purpose=POSITION_REVIEW,
+    first_purpose=PAPER_EXECUTION,
+    expected_scope=FIRST_DUTY_SCOPE,
+    allowed_purposes=(PAPER_EXECUTION, POSITION_REVIEW),
+)
+
+
+def claim_paper_follow_up(
+    store,
+    company_id,
+    execution_profile,
+    *,
+    now,
+    allow_paper_execution=False,
+    eligible_paper_result=None,
+):
+    return _claim_follow_up(
+        store,
+        company_id,
+        execution_profile,
+        now=now,
+        purposes=(
+            (POSITION_REVIEW, PAPER_EXECUTION)
+            if allow_paper_execution
+            else (POSITION_REVIEW,)
+        ),
+        eligible_by_purpose=(
+            {PAPER_EXECUTION: eligible_paper_result}
+            if eligible_paper_result is not None
+            else None
+        ),
+    )
 
 
 class Staffing(unittest.TestCase):
