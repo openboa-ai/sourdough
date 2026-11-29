@@ -406,7 +406,7 @@ def wake_waiting_runs(
                 (company_id, expired_req_id),
             ).fetchone()
             if open_peer is not None:
-                connection.execute(
+                expired_cur = connection.execute(
                     """UPDATE work_peer_requests
                        SET state = 'expired',
                            response_json = COALESCE(response_json, '{"reason":"deadline_elapsed"}'),
@@ -414,6 +414,18 @@ def wake_waiting_runs(
                        WHERE company_id = ? AND request_id = ? AND state = 'open'""",
                     (now_ns, company_id, expired_req_id),
                 )
+                if expired_cur.rowcount == 1:
+                    append_audit_event(
+                        connection,
+                        company_id=company_id,
+                        domain="work",
+                        entity_type="peer_request",
+                        entity_id=expired_req_id,
+                        event_type="work.peer_request_expired",
+                        actor_id="work_scheduler",
+                        payload={"requester_work_item_id": work_item_id},
+                        recorded_at_ns=now_ns,
+                    )
                 resp_item_row = connection.execute(
                     """SELECT state FROM work_items
                        WHERE company_id = ? AND work_item_id = ?""",

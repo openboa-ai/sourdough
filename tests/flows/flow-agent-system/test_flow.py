@@ -37,7 +37,7 @@ from sourdough.agent_runtime import (
     AgentProfileMismatch,
 )
 from sourdough.company_assets import Selection, publish_selection, read_shared_asset
-from sourdough.company_checkpoint import checkpoint_company
+from sourdough.storage.checkpoint import checkpoint_company
 from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
 from sourdough.conversations import Post, append_message, read_messages
 from sourdough.duty_run import DutyRefused
@@ -301,7 +301,7 @@ class ConnectedFlow(unittest.TestCase):
             self.assertEqual(manifest.watermark, read_watermark(h.store, h.company_id))
 
             # 8. Analyst distills work_method -> redaction gate -> 3-stage gate -> adoption -> ContextPack v2 -> quarantine rollback
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             _, _, ca_learn = h.open_work_run_claim(
                 analyst.agent_id, analyst.grant_id, analyst.grant_scope
             )
@@ -1006,7 +1006,7 @@ raise SystemExit(main())
             jr = h.hire_agent("jr")
             _, _, cjr = h.open_work_run_claim(jr.agent_id, jr.grant_id, jr.grant_scope)
             _, _, cqa = h.open_work_run_claim(qa.agent_id, qa.grant_id, qa.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 with self.assertRaises(ml.MethodRefused):
                     ml.distill_method_delta(
@@ -1077,7 +1077,7 @@ raise SystemExit(main())
         with CoreCompanyHarness(prefix="sd-t4-07-") as h:
             r = h.found_company()
             meta = h.hire_agent("meta")
-            tr = lazy_module("sourdough.trial_runner")
+            tr = lazy_module("sourdough.trials")
             with h.writer() as w:
                 cycle = tr.run_recursive_learning_cycle(
                     w,

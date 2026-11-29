@@ -13,7 +13,7 @@ from time import time_ns
 from typing import Any
 
 from ...company import FoundingRefused, _identity
-from ...method_learning import (
+from ...learning import (
     collect_lineage_blast_radii,
     opaque_one_agent_method_id,
 )

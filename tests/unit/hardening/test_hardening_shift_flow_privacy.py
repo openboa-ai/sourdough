@@ -34,7 +34,7 @@ from sourdough.company_assets import Selection, assign_project, publish_selectio
 from sourdough.episode_index import (
     search_episodes,
 )
-from sourdough.method_learning import (
+from sourdough.learning import (
     MethodRefused,
     activate_method_delta,
     distill_method_delta,
@@ -1667,7 +1667,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R22 Security #19 + Code P2: peer-enabled shifts hide desk_manifest, block desk_publish_selection after peer reads, and latch private context."""
-        from sourdough.method_learning import (
+        from sourdough.learning import (
             activate_method_delta,
             distill_method_delta,
             qualify_method_delta,
@@ -2013,7 +2013,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R24 Code P2: mentioning an indexed method in output prose must not record retrieval or invocation."""
-        from sourdough.method_learning import (
+        from sourdough.learning import (
             activate_method_delta,
             distill_method_delta,
             qualify_method_delta,
@@ -2677,7 +2677,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
             seal_trial_suite,
             summarize_rsi_transfer,
         )
-        from sourdough.trial_runner import grade_trial_observation
+        from sourdough.trials import grade_trial_observation
 
         now_ns = time_ns()
         draft_marker = "private-desk-alpha-8842"
@@ -3078,7 +3078,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
 
         # Part D (Security #25): Missing/unverified source_refs are opaque-mapped before persisting
         # into method_delta.source_refs_json, uncertainty_note, and audit_event.payload_json.
-        from sourdough.method_learning import distill_method_delta
+        from sourdough.learning import distill_method_delta
 
         missing_label = "acquisition-memo-7731"
         with hold_company_writer(self.store, self.company_id) as w:
@@ -3392,7 +3392,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         from sourdough.runtime.engine import CompanyRuntime
         from sourdough.runtime.handlers import build_production_duty_registry
         from sourdough.runtime.work_kernel import complete_work_run, create_work_item
-        from sourdough.trial_runner import (
+        from sourdough.trials import (
             _GEN2_TRANSFER_TOOL_MANIFEST,
             run_recursive_learning_cycle,
         )

@@ -1,6 +1,9 @@
 import argparse
+import inspect
 import json
+import threading
 import unittest
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
@@ -9,9 +12,15 @@ from unittest.mock import patch
 from sourdough.company import FoundingTerms, found
 from sourdough.general_ledger import JournalRefused
 from sourdough.runtime.registry import DutyContext, DutyRegistry
-from sourdough.runtime.work_kernel import WorkItem, WorkRun
+from sourdough.runtime.work_kernel import WorkItem, WorkRun, create_work_item
+from sourdough.storage.db import open_writer, write_tx
 from sourdough.trading.accounts import register_company_paper_tier
-from sourdough.trading.cli import _run_paper_window
+from sourdough.trading.cli import (
+    TRADING_CLI_COMMANDS,
+    _run_paper_window,
+    _start_supervisor,
+)
+from sourdough.trading.engine import VERSION
 from sourdough.trading.fee_bridge import FeeChart, deliver_managed_paper_fee
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import (
@@ -19,17 +28,24 @@ from sourdough.trading.nautilus_paper import (
     SandboxFeeEvidence,
     SandboxPlan,
 )
-from sourdough.trading.nautilus_runtime import paper_venue
+from sourdough.trading.nautilus_runtime import VALUATION_SOURCE_REVISION, paper_venue
+from sourdough.trading.plugin import TradingDomainPlugin
+from sourdough.trading.quotes import MarketJournalQuoteProvider
 from sourdough.trading.valuation import (
     BEST_BID_POLICY,
     ValuationRefused,
     ValuationRequest,
 )
-from sourdough.trading.window import WindowPlan, WindowRefused
+from sourdough.trading.window import WindowPlan, WindowRefused, register_window
 from sourdough.trading.window_run import (
     RECONCILE_DUTY_KIND,
     WINDOW_CLOSE_DUTY_KIND,
     register_window_duties,
+)
+from sourdough.trading.window_sampler import WindowSampler
+from sourdough.trading.window_worker import (
+    _resolve_journal_quote_provider,
+    run_paper_window_segment,
 )
 from sourdough.writer_lease import hold_company_writer
 
@@ -174,8 +190,8 @@ class WindowRunDutiesTests(unittest.TestCase):
             directory=self.engine,
             window_id="w1",
             segment_seconds=600,
-            employee="emp",
-            repeat_paper=False,
+            profiles_json=None,
+            lease_dir=self.leases,
             turn_budget=1,
         )
         with (
@@ -185,6 +201,167 @@ class WindowRunDutiesTests(unittest.TestCase):
         ):
             _run_paper_window(args)
         self.assertEqual(captured, [120])
+
+    def test_start_supervisor_spawns_canonical_paper_window_worker(self):
+        self.assertIn("_paper-window-worker", TRADING_CLI_COMMANDS)
+        seen_commands: list[list[str]] = []
+
+        def fake_supervise(command, store, company_id, **kwargs):
+            seen_commands.append(list(command))
+            return {"ok": True}
+
+        profiles = self.root / "profiles.json"
+        profiles.write_text("{}", encoding="utf-8")
+        options = argparse.Namespace(
+            store=self.store,
+            company_id=self.company,
+            directory=self.engine,
+            observe_window="win-1",
+            observe_through_ns=2_000_000_000_000,
+            start_work_before_ns=1_850_000_000_000,
+            turn_budget=3,
+            idle_seconds=60,
+            profiles_json=profiles,
+            lease_dir=self.leases,
+            max_restarts=1,
+            startup_seconds=35,
+            max_seconds=120,
+        )
+        with patch(
+            "sourdough.trading.cli.supervise_worker", side_effect=fake_supervise
+        ):
+            _start_supervisor(options)
+        self.assertEqual(len(seen_commands), 1)
+        cmd = seen_commands[0]
+        self.assertIn("_paper-window-worker", cmd)
+        self.assertNotIn("_assessment-worker", cmd)
+        self.assertNotIn("--employee", cmd)
+        self.assertNotIn("--repeat-paper", cmd)
+        self.assertIn("--directory", cmd)
+        self.assertIn("--observe-window", cmd)
+        self.assertIn("--observe-through-ns", cmd)
+        self.assertIn("--start-work-before-ns", cmd)
+        self.assertIn("--budget-from", cmd)
+        self.assertIn("--profiles-json", cmd)
+
+    def test_window_sampler_collect_keeps_three_arg_signature_and_accepts_tx_lock(self):
+        params = list(inspect.signature(WindowSampler._collect).parameters)
+        self.assertEqual(params, ["self", "writer", "window", "stop"])
+        activate_params = inspect.signature(WindowSampler.activate).parameters
+        self.assertIn("tx_lock", activate_params)
+
+    def test_window_worker_enforces_runway_turn_budget_shared_lock_and_market_quotes(
+        self,
+    ):
+        market_file = self.engine / f"nautilus-{VERSION}" / "market.sqlite"
+        market_file.parent.mkdir(parents=True, exist_ok=True)
+        market_file.write_bytes(b"")
+        provider = _resolve_journal_quote_provider(self.engine)
+        self.assertIsInstance(provider, MarketJournalQuoteProvider)
+
+        now = time_ns()
+        opens = now + 10 * 10**9
+        closes = opens + 600 * 10**9
+        plan = WindowPlan(
+            window_id="win-canon-1",
+            binding_revision=self.binding.binding_revision,
+            operating_revision="op-1",
+            evaluation_mandate_revision="eval-1",
+            source_revision=VALUATION_SOURCE_REVISION,
+            valuation_revision=BEST_BID_POLICY,
+            cost_inventory_revision="cost-1",
+            execution_assumptions_revision="exec-1",
+            cash_reference_revision="cash-1",
+            contingency_revision="cont-1",
+            opens_ns=opens,
+            closes_ns=closes,
+            cadence_ns=60 * 10**9,
+            minimum_observations=2,
+            max_exposure_minor=10_000_000_000,
+            max_spend_minor=100_000,
+            max_drawdown_bps=500,
+            hurdle_bps=10,
+            agent_turn_limit=1,
+        )
+        with hold_company_writer(
+            self.store, self.company, lease_directory=self.leases
+        ) as writer:
+            registered = register_window(writer, plan)
+            with closing(open_writer(self.store, lease=writer)) as conn, write_tx(conn):
+                agent_id = conn.execute(
+                    "SELECT id FROM agent WHERE company_id = ? LIMIT 1",
+                    (self.company,),
+                ).fetchone()[0]
+                for idx in range(2):
+                    create_work_item(
+                        conn,
+                        company_id=self.company,
+                        owner_agent_id=str(agent_id),
+                        duty_kind=RECONCILE_DUTY_KIND,
+                        source_kind="manual",
+                        source_id=f"rec-{idx}",
+                        now_ns=opens + idx,
+                    )
+
+        seen_tx_locks: list[object] = []
+
+        class _FakeSampler:
+            def __init__(self, directory, window_id, observe_through_ns):
+                self.window_id = window_id
+                self.observe_through_ns = observe_through_ns
+
+            @contextmanager
+            def activate(self, writer, venue, *, tx_lock=None):
+                seen_tx_locks.append(tx_lock)
+                yield registered
+
+        # Clock advances past start_work_before_ns after first tick, and agent_turn_limit=1 caps total runs to 1
+        clock_ticks = iter(
+            [
+                opens + 1 * 10**9,  # started_ns
+                opens + 2 * 10**9,  # tick 1 now_ns (< start_work_before_ns)
+                opens + 10 * 10**9,  # step internal
+                opens + 11 * 10**9,  # step internal
+                opens + 12 * 10**9,  # step internal
+                opens + 13 * 10**9,  # step internal
+                opens + 20 * 10**9,  # after tick 1
+                opens + 500 * 10**9,  # tick 2 now_ns (>= start_work_before_ns)
+                opens + 501 * 10**9,
+                opens + 502 * 10**9,
+                opens + 601 * 10**9,  # past observe_through_ns -> break
+            ]
+        )
+        last_ts = opens + 601 * 10**9
+
+        def _fake_clock() -> int:
+            nonlocal last_ts
+            try:
+                last_ts = next(clock_ticks)
+            except StopIteration:
+                pass
+            return last_ts
+
+        res = run_paper_window_segment(
+            self.store,
+            self.company,
+            self.engine,
+            plan.window_id,
+            observe_through_ns=closes,
+            start_work_before_ns=closes - 150 * 10**9,
+            budget_from=0,
+            turn_budget=4,
+            idle_seconds=0,
+            lease_directory=self.leases,
+            domain_plugins=(TradingDomainPlugin(quote_provider=provider),),
+            clock=_fake_clock,
+            poll_interval_seconds=0.01,
+            sampler_factory=_FakeSampler,
+        )
+        self.assertEqual(len(seen_tx_locks), 1)
+        self.assertIsInstance(seen_tx_locks[0], type(threading.RLock()))
+        # Sealed agent_turn_limit=1 caps dispatched work items to 1 even though 2 items were due and turn_budget=4
+        self.assertEqual(len(res.executed_runs), 1)
+        self.assertEqual(res.runs_at_end, 1)
 
     def test_whitespace_padded_identifiers_and_overflow_timestamps_are_refused(self):
         with self.assertRaises(WindowRefused):

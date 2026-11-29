@@ -318,8 +318,8 @@ def _grade_trial_observation_via_facade(
     service_effects: Mapping[str, Any] | None,
     decision: Mapping[str, Any] | None,
 ) -> TrialGrade:
-    """Invoke grade_trial_observation, honoring monkeypatches on sourdough.trial_runner."""
-    facade = sys.modules.get("sourdough.trial_runner")
+    """Invoke grade_trial_observation, honoring monkeypatches on sourdough.trials."""
+    facade = sys.modules.get("sourdough.trials")
     fn = (
         getattr(facade, "grade_trial_observation", None) if facade is not None else None
     )

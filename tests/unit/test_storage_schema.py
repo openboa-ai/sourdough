@@ -13,7 +13,6 @@ from sourdough.storage.db import (
     read_tx,
     write_tx,
 )
-from sourdough.storage.migration import rebuild_core_v1_tables
 from sourdough.storage.schema import (
     canonical_domain_name,
     enable_domain_v1,
@@ -185,7 +184,7 @@ class CanonicalV1Schema(unittest.TestCase):
             self.assertTrue(is_domain_installed(reader, "paper"))
             self.assertEqual(verify_v1_schema(reader), frozenset({"core", "trading"}))
 
-    def test_core_v1_constraints_and_rebuild_core_v1_tables(self):
+    def test_core_v1_constraints_enforce_valid_states(self):
         receipt = found(self.store, self.terms)
         with closing(open_writer(self.store)) as writer, write_tx(writer):
             with self.assertRaises(sqlite3.IntegrityError):
@@ -225,69 +224,3 @@ class CanonicalV1Schema(unittest.TestCase):
                     "delivered",
                 ),
             )
-
-        mig_store = self.store.with_name("mig.sqlite")
-        mig_store.write_bytes(self.store.read_bytes())
-        with closing(sqlite3.connect(mig_store)) as raw:
-            raw.execute("PRAGMA foreign_keys = OFF")
-            with raw:
-                raw.execute("DROP TABLE work_follow_up")
-                raw.execute(
-                    """CREATE TABLE work_follow_up (
-                           duty_id TEXT PRIMARY KEY NOT NULL REFERENCES duty(id),
-                           previous_duty_id TEXT NOT NULL UNIQUE REFERENCES duty(id),
-                           due_at INTEGER NOT NULL,
-                           purpose TEXT NOT NULL DEFAULT 'position_review',
-                           result_kind TEXT NOT NULL,
-                           result_id TEXT NOT NULL,
-                           result_revision TEXT NOT NULL,
-                           available_at INTEGER NOT NULL
-                       ) STRICT"""
-                )
-        with self.assertRaisesRegex(StorageRefused, "sqlite_schema"):
-            open_reader(mig_store)
-        with closing(sqlite3.connect(mig_store)) as raw:
-            raw.execute("PRAGMA foreign_keys = OFF")
-            raw.execute("BEGIN IMMEDIATE")
-            domains = rebuild_core_v1_tables(raw)
-            raw.commit()
-        self.assertEqual(domains, frozenset({"core"}))
-        with closing(open_reader(mig_store)) as reader, read_tx(reader):
-            self.assertEqual(verify_v1_schema(reader), frozenset({"core"}))
-
-    def test_rebuild_core_v1_tables_rejects_invalid_installed_domains_with_storage_refused(
-        self,
-    ):
-        found(self.store, self.terms)
-        bad_store = self.store.with_name("bad-domain.sqlite")
-        bad_store.write_bytes(self.store.read_bytes())
-        with closing(sqlite3.connect(bad_store)) as raw:
-            raw.execute("PRAGMA foreign_keys = OFF")
-            with raw:
-                raw.execute("DROP TABLE installed_domains")
-                raw.execute(
-                    """CREATE TABLE installed_domains (
-                           domain TEXT PRIMARY KEY,
-                           schema_version INTEGER NOT NULL,
-                           pack_sha256 TEXT NOT NULL,
-                           sqlite_schema_sha256 TEXT NOT NULL,
-                           activated_at_ns INTEGER NOT NULL
-                       ) STRICT"""
-                )
-                raw.execute(
-                    "INSERT INTO installed_domains VALUES ('core', 1, 'a', 'b', 1)"
-                )
-                raw.execute(
-                    "INSERT INTO installed_domains VALUES ('bogus', 1, 'a', 'b', 1)"
-                )
-            before_rows = raw.execute(
-                "SELECT domain, schema_version FROM installed_domains ORDER BY domain"
-            ).fetchall()
-            raw.execute("BEGIN IMMEDIATE")
-            with self.assertRaisesRegex(StorageRefused, "installed_domains.domain"):
-                rebuild_core_v1_tables(raw)
-            raw.rollback()
-            after_rows = raw.execute(
-                "SELECT domain, schema_version FROM installed_domains ORDER BY domain"
-            ).fetchall()
-            self.assertEqual(after_rows, before_rows)

@@ -50,7 +50,7 @@ from sourdough.company_assets import (
     publish_selection,
     read_shared_asset,
 )
-from sourdough.company_checkpoint import (
+from sourdough.storage.checkpoint import (
     CheckpointRefused,
     checkpoint_company,
     inspect_company_checkpoint,
@@ -3298,7 +3298,7 @@ class TestF41MethodDistillationTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("disp-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 res = ml.distill_method_delta(
                     w,
@@ -3323,7 +3323,7 @@ class TestF41MethodDistillationTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("leak-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 with self.assertRaises(ml.MethodRefused):
                     ml.distill_method_delta(
@@ -3344,7 +3344,7 @@ class TestF41MethodDistillationTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("inj-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 with self.assertRaises(ml.MethodRefused):
                     ml.redact_for_shared_scope(
@@ -3362,7 +3362,7 @@ class TestF41MethodDistillationTier2(unittest.TestCase):
             a = h.hire_agent("a")
             b = h.hire_agent("b")
             _, _, cb = h.open_work_run_claim(b.agent_id, b.grant_id, b.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 with self.assertRaises(ml.MethodRefused):
                     ml.distill_method_delta(
@@ -3385,7 +3385,7 @@ class TestF41MethodDistillationTier2(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("patch-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 m1 = ml.distill_method_delta(
                     w,
@@ -3430,7 +3430,7 @@ class TestF41MethodDistillationTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("sch-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 with self.assertRaises(ml.MethodRefused):
                     ml.distill_method_delta(
@@ -3467,7 +3467,7 @@ class TestF42QualificationRollbackTier2(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("sta-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,
@@ -3501,7 +3501,7 @@ class TestF42QualificationRollbackTier2(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("stb-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,
@@ -3534,7 +3534,7 @@ class TestF42QualificationRollbackTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("stc-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,
@@ -3572,7 +3572,7 @@ class TestF42QualificationRollbackTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("noprom-a", grant_scope="assessment")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,
@@ -3605,7 +3605,7 @@ class TestF42QualificationRollbackTier2(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("dia-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
 
                 def act(
@@ -3655,7 +3655,7 @@ class TestF42QualificationRollbackTier2(unittest.TestCase):
             r = h.found_company()
             a = h.hire_agent("unq-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,

@@ -26,7 +26,7 @@ from sourdough.agent_runtime import (
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
 from sourdough.memory import record_episode
-from sourdough.method_learning import (
+from sourdough.learning import (
     activate_method_delta,
     distill_method_delta,
     qualify_method_delta,
@@ -527,7 +527,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R18 Security P2: company.checkpoint_cut audit_event must not persist private Desk paths in company.sqlite."""
-        from sourdough.company_checkpoint import (
+        from sourdough.storage.checkpoint import (
             checkpoint_company,
             inspect_company_checkpoint,
         )
@@ -641,7 +641,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
     ) -> None:
         """PR-1 P0-A: read_agent_detail_projection opaque-maps one_agent IDs in run outcomes."""
         from sourdough.ipc.projections import read_agent_detail_projection
-        from sourdough.method_learning import (
+        from sourdough.learning import (
             distill_method_delta,
             opaque_one_agent_delta_id,
             opaque_one_agent_method_id,
@@ -766,7 +766,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
         from sourdough.ipc.client import ControlPlaneClient
         from sourdough.ipc.projections import read_system_audit_projection
         from sourdough.ipc.server import CompanyDaemon
-        from sourdough.method_learning import (
+        from sourdough.learning import (
             distill_method_delta,
             opaque_one_agent_delta_id,
         )

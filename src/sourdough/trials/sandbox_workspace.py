@@ -74,8 +74,8 @@ class RecursiveLearningCycleResult:
 
 
 def _current_time_ns() -> int:
-    """Read wall-clock nanoseconds, honoring patches on the sourdough.trial_runner facade."""
-    facade = sys.modules.get("sourdough.trial_runner")
+    """Read wall-clock nanoseconds, honoring patches on sourdough.trials."""
+    facade = sys.modules.get("sourdough.trials")
     fn = getattr(facade, "time_ns", None) if facade is not None else None
     if callable(fn):
         return int(fn())

@@ -22,7 +22,7 @@ from sourdough.ipc.projections import (
     read_system_evals_projection,
 )
 from sourdough.memory import record_episode
-from sourdough.method_learning import (
+from sourdough.learning import (
     activate_method_delta,
     collect_lineage_blast_radius,
     default_active_methods_provider,

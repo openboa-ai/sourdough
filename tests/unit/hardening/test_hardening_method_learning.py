@@ -24,7 +24,7 @@ from sourdough.agent_runtime import (
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
 from sourdough.company_assets import Selection, assign_project, publish_selection
 from sourdough.duty_run import DutyRefused
-from sourdough.method_learning import (
+from sourdough.learning import (
     MethodRefused,
     activate_method_delta,
     distill_method_delta,
@@ -38,7 +38,7 @@ from sourdough.runtime.work_kernel import (
     complete_work_run,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.trial_runner import (
+from sourdough.trials import (
     _score_live_gen2_observables,
     run_recursive_learning_cycle,
 )
@@ -360,7 +360,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
         eval_dir = self.root / "evals_grec3"
         eval_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         eval_store = eval_dir / "evaluator.sqlite"
-        import sourdough.trial_runner as tr_mod
+        import sourdough.trials as tr_mod
 
         captured_traces: list[dict[str, Any]] = []
         orig_grade = tr_mod.grade_trial_observation
@@ -683,7 +683,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R2 P2: quarantining an adopted DEPRECATE restores the clean prior incumbent."""
-        from sourdough.method_learning import resolve_active_methods
+        from sourdough.learning import resolve_active_methods
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -790,7 +790,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R7 P2: ADD -> DEPRECATE -> ADD then quarantining final ADD must NOT resurrect first ADD."""
-        from sourdough.method_learning import resolve_active_methods
+        from sourdough.learning import resolve_active_methods
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -1284,7 +1284,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R9 P2: revisionless quarantine must not sweep another Agent's unrelated method_id."""
-        from sourdough.method_learning import resolve_active_methods
+        from sourdough.learning import resolve_active_methods
 
         with hold_company_writer(self.store, self.company_id) as w:
             alice_id, alice_g = _hire_active_agent(
@@ -1548,7 +1548,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R15 P2: resolve_active_methods revalidates cited shared_publication access when project/company audience expands."""
-        from sourdough.method_learning import resolve_active_methods
+        from sourdough.learning import resolve_active_methods
 
         with hold_company_writer(self.store, self.company_id) as w:
             # Part 1: Project membership expansion after activation (direct + transitive child method).
@@ -1756,7 +1756,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R18 P2: PATCH linked only via superseded_revision must inherit predecessor shared_publication restrictions."""
-        from sourdough.method_learning import resolve_active_methods
+        from sourdough.learning import resolve_active_methods
 
         with hold_company_writer(self.store, self.company_id) as w:
             proj_rev_1 = assign_project(
@@ -1897,7 +1897,7 @@ class TestHardeningMethodLearning(HardeningTestCase):
             read_system_audit_projection,
             read_system_evals_projection,
         )
-        from sourdough.method_learning import (
+        from sourdough.learning import (
             MethodRefused,
             activate_method_delta,
             distill_method_delta,

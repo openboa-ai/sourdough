@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from ..method_learning import default_active_methods_provider
+from ..learning import default_active_methods_provider
 from .domains import (
     DecisionActionRegistry,
     DomainPlugin,

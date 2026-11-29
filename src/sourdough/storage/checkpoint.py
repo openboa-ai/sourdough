@@ -1776,3 +1776,21 @@ def restore_store(
             checkpoint_sha256=manifest.sha256,
             watermark=manifest.watermark,
         )
+
+
+def checkpoint_company(
+    store: Path, company_id: str, archive: Path
+) -> CheckpointManifest:
+    """Create a normalized company checkpoint including its sibling desks directory if present."""
+    desks = store.resolve(strict=False).parent / "desks"
+    return checkpoint_store(
+        store,
+        company_id,
+        archive,
+        desk_root=desks if os.path.lexists(desks) else None,
+    )
+
+
+def inspect_company_checkpoint(archive: Path, company_id: str) -> CheckpointManifest:
+    """Verify and return the manifest for a company checkpoint archive."""
+    return inspect_checkpoint(archive, company_id)

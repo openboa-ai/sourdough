@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from hashlib import sha256
 from typing import Any
 
-from ..method_learning import (
+from ..learning import (
     opaque_one_agent_delta_id,
     opaque_one_agent_method_id,
 )

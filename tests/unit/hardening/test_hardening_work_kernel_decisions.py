@@ -24,7 +24,7 @@ from sourdough.agent_runtime import (
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
 from sourdough.company_assets import Selection, assign_project, publish_selection
 from sourdough.duty_run import WorkRunClaim
-from sourdough.method_learning import (
+from sourdough.learning import (
     distill_method_delta,
     redact_for_shared_scope,
 )

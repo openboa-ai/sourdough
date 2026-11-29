@@ -18,11 +18,15 @@ from sourdough.company_assets import Selection, assign_project, publish_selectio
 from sourdough.duty_run import DutyRefused, start_run
 from sourdough.employee_process import EmployeeProcess, _ToolEndpoint
 from sourdough.harness import ScopedRun, ScopedWorkflow, tool
-from sourdough.trading.duty import (
-    PAPER_EXECUTION,
-    claim_paper_first_duty as claim_first_duty,
-)
+from functools import partial
+
+from sourdough.first_duty import claim_first_duty as _claim_first_duty
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.writer_lease import hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
 
 
 ADAPTER = Path(__file__).resolve().parents[2] / "tools/codex_employee.py"

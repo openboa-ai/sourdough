@@ -544,6 +544,17 @@ class TradingDomainPlugin(BaseDomainPlugin):
         self._default_live_env = env_live or ENV_LIVE
         self._max_quote_age_ns = max_quote_age_ns
 
+    def with_quote_provider(
+        self, quote_provider: MarketQuoteProvider | None
+    ) -> TradingDomainPlugin:
+        return TradingDomainPlugin(
+            quote_provider=quote_provider,
+            live_venue_resolver=self._live_venue_resolver,
+            auto_resolve_live_venues=self._auto_resolve_live_venues,
+            live_venue_environment=self._default_live_env,
+            max_quote_age_ns=self._max_quote_age_ns,
+        )
+
     def _effective_live_venue_resolver(
         self, store: Path, company_id: str, *, for_recovery: bool = False
     ) -> Callable[[str], ExternalVenueAdapter | None] | None:
@@ -1028,7 +1039,10 @@ class TradingDomainPlugin(BaseDomainPlugin):
     def handle_cli_command(self, args: argparse.Namespace) -> int | None:
         from .cli import handle_trading_cli_command
 
-        return handle_trading_cli_command(args)
+        return handle_trading_cli_command(
+            args,
+            plugin_factory=lambda qp: self.with_quote_provider(qp),
+        )
 
     def contribute_connectors(self) -> tuple[Any, ...]:
         """Seam #9: expose trading external venue adapter through Core ConnectorProxy."""

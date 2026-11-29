@@ -12,7 +12,7 @@ from sourdough.agent_runtime import (
     build_default_adapter_registry,
 )
 from sourdough.company import FoundingTerms, found
-from sourdough.company_checkpoint import checkpoint_company
+from sourdough.storage.checkpoint import checkpoint_company
 from sourdough.company_restore import CheckpointRefused, restore_core_checkpoint
 from sourdough.employee_process import EmployeeProcessRefused
 from sourdough.first_duty import claim_first_duty
@@ -30,7 +30,7 @@ from sourdough.runtime.handlers import (
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.storage.schema import enable_domain_v1
 from sourdough.trading.accounts import open_company_paper_book
-from sourdough.trading.duty import (
+from sourdough.trading.policy import (
     PAPER_EXECUTION,
     has_trading_committed_result,
 )
@@ -101,7 +101,6 @@ _CORE_SINGLE_MODULES = (
     "company.py",
     "company_assessment.py",
     "company_assets.py",
-    "company_checkpoint.py",
     "company_restore.py",
     "contracts.py",
     "conversation_delivery.py",
@@ -119,7 +118,6 @@ _CORE_SINGLE_MODULES = (
     "harness.py",
     "hiring_run.py",
     "memory.py",
-    "method_learning.py",
     "onboarding.py",
     "retirement.py",
     "review_qualification_store.py",
@@ -130,7 +128,6 @@ _CORE_SINGLE_MODULES = (
     "supervisor.py",
     "trial_execution.py",
     "trial_registry.py",
-    "trial_runner.py",
     "work.py",
     "work_handoff.py",
     "work_peer_response.py",

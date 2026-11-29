@@ -190,6 +190,7 @@ def capture_window_sample(
     slot: int,
     *,
     through_ns: int | None = None,
+    tx_lock: object | None = None,
 ) -> WindowValuation:
     writer.verify()
     window = read_window(writer.store, writer.company_id, window_id)
@@ -214,6 +215,7 @@ def capture_window_sample(
         request,
         lambda cut: _require_slot_cut(window, slot, request, cut),
         admit=admit,
+        tx_lock=tx_lock,
     )
     return WindowValuation(window.revision, saved)
 
@@ -276,6 +278,7 @@ def _capture(
     validate: Callable[[dict], None] | None = None,
     *,
     admit: Callable[[dict], None] | None = None,
+    tx_lock: object | None = None,
 ) -> PaperValuation:
     writer.verify()
     saved = read_paper_valuation(writer.store, writer.company_id, request)
@@ -300,7 +303,7 @@ def _capture(
         admit(values)
     evidence = json.dumps(values, sort_keys=True, separators=(",", ":"))
     revision = _revision(request, evidence, nav)
-    with write_uow(writer) as database:
+    with write_uow(writer, tx_lock=tx_lock) as database:
         if _identity(database) != writer.company_id:
             raise ValuationRefused("Valuation belongs to another company")
         require_domain(database, "trading")

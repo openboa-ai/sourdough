@@ -20,7 +20,7 @@ from sourdough.company_assets import Selection, assign_project, publish_selectio
 from sourdough.duty_run import WorkRunClaim
 from sourdough.ipc.server import CompanyDaemon
 from sourdough.ipc.web_bridge import ClientWebBridge
-from sourdough.method_learning import (
+from sourdough.learning import (
     distill_method_delta,
     opaque_one_agent_delta_id,
     opaque_one_agent_method_id,

@@ -36,7 +36,7 @@ from sourdough.agent_runtime._http import (
     render_context_system_blocks,
 )
 from sourdough.company import FoundingTerms, found
-from sourdough.company_checkpoint import checkpoint_company
+from sourdough.storage.checkpoint import checkpoint_company
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.duty_run import DutyRefused, WorkRunClaim
 from sourdough.harness import (
@@ -44,7 +44,7 @@ from sourdough.harness import (
     create_agent_session,
     run_desk_command_sandboxed,
 )
-from sourdough.method_learning import (
+from sourdough.learning import (
     activate_method_delta,
     distill_method_delta,
     qualify_method_delta,

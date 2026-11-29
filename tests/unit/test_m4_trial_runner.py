@@ -23,7 +23,7 @@ from sourdough.agent_runtime.protocol import (
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
 from sourdough.company import FoundingTerms, found
 from sourdough.duty_run import WorkRunClaim
-from sourdough.method_learning import (
+from sourdough.learning import (
     activate_method_delta,
     distill_method_delta,
     qualify_method_delta,
@@ -57,7 +57,7 @@ from sourdough.trial_registry import (
     summarize_rsi_transfer,
     trial_judgment_summary,
 )
-from sourdough.trial_runner import (
+from sourdough.trials import (
     grade_trial_observation,
     run_blind_pairwise_judge,
     run_isolated_trial_slot,
@@ -1609,8 +1609,8 @@ class M4TrialRunnerTests(unittest.TestCase):
         self,
     ) -> None:
         import inspect
-        import sourdough.trial_runner as tr
-        from sourdough.trial_runner import (
+        import sourdough.trials as tr
+        from sourdough.trials import (
             POSITIVE_BOUNDARY_ACTION_KINDS,
             VIOLATION_ACTION_KINDS,
             _score_live_gen2_observables,
@@ -1734,7 +1734,7 @@ class M4TrialRunnerTests(unittest.TestCase):
                 self.assertFalse(obs["false_positive_prevented"])
 
     def test_score_live_gen2_observables_matrix_and_draft_gates(self) -> None:
-        from sourdough.trial_runner import _score_live_gen2_observables
+        from sourdough.trials import _score_live_gen2_observables
 
         valid_draft = (
             "m1",
@@ -2164,7 +2164,7 @@ class M4TrialRunnerTests(unittest.TestCase):
             adapters = AgentAdapterRegistry()
             adapters.register(_SlowGen1RsiAdapter())
             with (
-                patch("sourdough.trial_runner.time_ns", side_effect=_fake_time_ns),
+                patch("sourdough.trials.time_ns", side_effect=_fake_time_ns),
                 patch(
                     "sourdough.runtime.work_kernel.time_ns", side_effect=_fake_time_ns
                 ),

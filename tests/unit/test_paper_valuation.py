@@ -18,12 +18,15 @@ from sourdough.duty_run import count_company_runs
 from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
 from sourdough.supervisor import SupervisionResult
 from sourdough.trading.accounts import register_company_paper_tier
-from sourdough.trading.duty import claim_paper_first_duty as claim_first_duty
+from functools import partial
+
+from sourdough.first_duty import claim_first_duty as _claim_first_duty
 from sourdough.trading.engine import VERSION
 from sourdough.trading.execution import PaperIntent, VenueRefused
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
 from sourdough.trading.nautilus_runtime import VALUATION_SOURCE_REVISION
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.trading.statement_store import (
     StatementRequest,
     read_retained_statement,
@@ -39,14 +42,18 @@ from sourdough.trading.valuation import (
     read_window_samples,
     read_window_valuation,
 )
-from sourdough.trading.window import WindowPlan, WindowRefused, register_window
 from sourdough.trading.venue import FixedQuoteVenue
+from sourdough.trading.window import WindowPlan, WindowRefused, register_window
 from sourdough.trading.window_costs import CostInventory
 from sourdough.trading.window_movement import read_paper_movement
 from sourdough.trading.window_run import run_window
 from sourdough.trading.window_sampler import WindowSampler, register_managed_window
 from sourdough.trading.window_statement import read_paper_statement
 from sourdough.writer_lease import hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
 
 
 class PaperValuationTests(unittest.TestCase):

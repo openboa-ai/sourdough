@@ -8,11 +8,18 @@ from tempfile import TemporaryDirectory
 
 from sourdough.company import FoundingRefused, FoundingTerms, found, reopen
 from sourdough.storage.db import StorageRefused, open_writer
-from sourdough.company_checkpoint import CheckpointRefused, checkpoint_company
+from sourdough.storage.checkpoint import CheckpointRefused, checkpoint_company
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.trading.accounts import open_company_paper_book
-from sourdough.trading.duty import claim_paper_first_duty as claim_first_duty
+from functools import partial
+
+from sourdough.first_duty import claim_first_duty as _claim_first_duty
+from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.writer_lease import WriterRefused, hold_company_writer
+
+claim_first_duty = partial(
+    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
+)
 
 
 class CoreCompanyRestore(unittest.TestCase):

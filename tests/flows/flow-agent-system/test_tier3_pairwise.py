@@ -37,7 +37,7 @@ from sourdough.agent_runtime import (
     AgentProfileBinding,
 )
 from sourdough.company_assets import Selection, publish_selection, read_shared_asset
-from sourdough.company_checkpoint import checkpoint_company
+from sourdough.storage.checkpoint import checkpoint_company
 from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
 from sourdough.conversations import Post, append_message, read_messages
 from sourdough.duty_run import DutyRefused
@@ -1336,7 +1336,7 @@ class TestFullStackPairwise(unittest.TestCase):
                             ),
                             decision_at_ns=100,
                         )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 delta = ml.distill_method_delta(
                     w,
@@ -1388,7 +1388,7 @@ class TestFullStackPairwise(unittest.TestCase):
                         25,
                     ),
                 )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 clean = ml.redact_for_shared_scope(
                     w,
@@ -1437,7 +1437,7 @@ class TestFullStackPairwise(unittest.TestCase):
             it_a, run_a, ca = h.open_work_run_claim(
                 a.agent_id, a.grant_id, a.grant_scope
             )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d = ml.distill_method_delta(
                     w,
@@ -1496,7 +1496,7 @@ class TestFullStackPairwise(unittest.TestCase):
             it_a, run_a, ca = h.open_work_run_claim(
                 a.agent_id, a.grant_id, a.grant_scope
             )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 d0 = ml.distill_method_delta(
                     w,
@@ -1640,7 +1640,7 @@ class TestFullStackPairwise(unittest.TestCase):
             it_a, run_a, ca = h.open_work_run_claim(
                 a.agent_id, a.grant_id, a.grant_scope
             )
-            ml = lazy_module("sourdough.method_learning")
+            ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 disp = ml.distill_method_delta(
                     w,
@@ -1720,7 +1720,7 @@ class TestFullStackPairwise(unittest.TestCase):
         with CoreCompanyHarness() as h:
             r = h.found_company()
             meta = h.hire_agent("meta")
-            tr = lazy_module("sourdough.trial_runner")
+            tr = lazy_module("sourdough.trials")
             with h.writer() as w:
                 cycle = tr.run_recursive_learning_cycle(
                     w,

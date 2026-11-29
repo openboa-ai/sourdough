@@ -42,7 +42,7 @@ from sourdough.harness import (
     run_desk_command_sandboxed,
 )
 from sourdough.memory import record_episode
-from sourdough.method_learning import (
+from sourdough.learning import (
     MethodRefused,
     distill_method_delta,
     redact_for_shared_scope,
@@ -967,7 +967,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R20 P2: offloaded skill_read receipts under desks/<agent>/.desk/logs resolve to actual method_id and item_kind."""
-        from sourdough.trial_runner import _read_offloaded_receipt_payload
+        from sourdough.trials import _read_offloaded_receipt_payload
 
         # Simulate ShiftRunner writing an offloaded skill_read log under desks/<agent>/.desk/logs/
         agent_desk = desk_directory(self.store, self.founder_id)

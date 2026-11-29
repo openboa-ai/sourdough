@@ -248,12 +248,13 @@ def cancel_closed_peer_response_item(
                WHERE company_id = ? AND request_id = ? AND state = 'open'""",
             (now_ns, company_id, str(req_id)),
         )
+    target_state = "settled" if str(state) == "answered" else "cancelled"
     connection.execute(
         """UPDATE work_items
-           SET state = 'cancelled', updated_at_ns = ?
+           SET state = ?, updated_at_ns = ?
            WHERE company_id = ? AND work_item_id = ?
              AND state IN ('due', 'scheduled')""",
-        (now_ns, company_id, work_item_id),
+        (target_state, now_ns, company_id, work_item_id),
     )
     return True
 
