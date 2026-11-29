@@ -215,6 +215,8 @@ export function ControlPlaneProvider({
   const dismissedSeqRef = useRef(sinceLastVisitDismissedSeq);
   dismissedSeqRef.current = sinceLastVisitDismissedSeq;
   const lastNotifiedDaemonErrorRef = useRef<string | null>(null);
+  const latestDaemonErrorRef = useRef<string | null>(null);
+  const prefsHydratedScopeRef = useRef<string | null>(null);
   const startupMsgCheckedRef = useRef<string | null>(null);
   const prevBootstrapLockedRef = useRef<boolean | undefined>(undefined);
   const clearListenersRef = useRef<Set<() => void>>(new Set());
@@ -293,6 +295,8 @@ export function ControlPlaneProvider({
       setUnreadCeoReply(false);
       setSinceLastVisit(null);
       lastNotifiedDaemonErrorRef.current = null;
+      latestDaemonErrorRef.current = null;
+      prefsHydratedScopeRef.current = null;
       startupMsgCheckedRef.current = null;
       lastMetaLoadedAtRef.current = 0;
       clearPendingAskContextDirect();
@@ -312,6 +316,24 @@ export function ControlPlaneProvider({
     },
     [clearData]
   );
+
+  const maybeNotifyDaemonError = useCallback((daemonErr: string | null) => {
+    if (
+      daemonErr &&
+      daemonErr !== lastNotifiedDaemonErrorRef.current &&
+      notificationsEnabledRef.current
+    ) {
+      lastNotifiedDaemonErrorRef.current = daemonErr;
+      postNativeNotification({
+        title: "Sourdough Daemon Error",
+        body: daemonErr.slice(0, 160),
+        category: "daemon_error",
+        route: "/daemon",
+      });
+    } else if (!daemonErr) {
+      lastNotifiedDaemonErrorRef.current = null;
+    }
+  }, []);
 
   const loadMeta = useCallback(
     async (signal?: AbortSignal, opts?: { retryTransientNetwork?: boolean }) => {
@@ -348,30 +370,25 @@ export function ControlPlaneProvider({
         setMetaReady(true);
 
         const nextDaemonErr = nextMeta.resident_health?.last_error?.trim() || null;
-        if (
-          nextDaemonErr &&
-          nextDaemonErr !== lastNotifiedDaemonErrorRef.current &&
-          notificationsEnabledRef.current
-        ) {
-          lastNotifiedDaemonErrorRef.current = nextDaemonErr;
-          postNativeNotification({
-            title: "Sourdough Daemon Error",
-            body: nextDaemonErr.slice(0, 160),
-            category: "daemon_error",
-            route: "/daemon",
-          });
-        } else if (!nextDaemonErr) {
-          lastNotifiedDaemonErrorRef.current = null;
-        }
+        latestDaemonErrorRef.current = nextDaemonErr;
 
         const scopeKey = `${nextMeta.company_id}:${nextPrincipal ?? "unbound"}`;
+        if (prefsHydratedScopeRef.current === scopeKey) {
+          maybeNotifyDaemonError(nextDaemonErr);
+        }
+
         if (startupMsgCheckedRef.current !== scopeKey) {
           startupMsgCheckedRef.current = scopeKey;
           void readLocalPreferencesApi(signal).then((hostPrefs) => {
             if (signal?.aborted) return;
             if (hostPrefs) {
+              if (typeof hostPrefs.notificationsEnabled === "boolean") {
+                notificationsEnabledRef.current = hostPrefs.notificationsEnabled;
+              }
               hydrateFromHost(hostPrefs);
             }
+            prefsHydratedScopeRef.current = scopeKey;
+            maybeNotifyDaemonError(latestDaemonErrorRef.current);
             const hostLastMsg =
               typeof hostPrefs?.lastMessagesSeq === "number" ? hostPrefs.lastMessagesSeq : 0;
             const localLastMsg = readStoredSeq(
@@ -460,7 +477,7 @@ export function ControlPlaneProvider({
         metaInFlightCountRef.current = Math.max(0, metaInFlightCountRef.current - 1);
       }
     },
-    [clearData, hydrateFromHost, markMessagesVisited, markSeenSeq, routeRef]
+    [clearData, hydrateFromHost, markMessagesVisited, markSeenSeq, maybeNotifyDaemonError, routeRef]
   );
 
   // Redirect away from /bootstrap once bootstrap_locked clears.
@@ -607,7 +624,11 @@ export function ControlPlaneProvider({
                 setUnreadCeoReply(true);
               }
             }
-            if (notificationsEnabledRef.current) {
+            const currentScopeKey = `${companyIdRef.current ?? ""}:${principalIdRef.current ?? "unbound"}`;
+            if (
+              prefsHydratedScopeRef.current === currentScopeKey &&
+              notificationsEnabledRef.current
+            ) {
               for (const ev of events) {
                 if (isApprovalOpenedEvent(ev.event_type)) {
                   postNativeNotification({

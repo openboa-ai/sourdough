@@ -290,4 +290,76 @@ describe("ControlPlaneContext resident_health idle refresh", () => {
 
     delete (window as unknown as Record<string, unknown>).webkit;
   });
+
+  it("hydrates host notificationsEnabled=false before evaluating startup daemon error alerts on macOS restart", async () => {
+    window.localStorage.clear();
+    document.documentElement.dataset.desktopHost = "macos";
+    const postedNotifications: Array<Record<string, unknown>> = [];
+    (window as unknown as Record<string, unknown>).webkit = {
+      messageHandlers: {
+        sdNotify: {
+          postMessage: (msg: Record<string, unknown>) => {
+            postedNotifications.push(msg);
+          },
+        },
+      },
+    };
+
+    let resolvePrefs!: (res: Response) => void;
+    const prefsPromise = new Promise<Response>((resolve) => {
+      resolvePrefs = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/v1/meta")) {
+        return new Response(
+          JSON.stringify(makeMeta({ last_error: "broker websocket disconnected" })),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/local/preferences" && method === "GET") {
+        return await prefsPromise;
+      }
+      if (url.includes("/api/v1/events")) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(
+      <PreferencesProvider>
+        <RouterProvider>
+          <ControlPlaneProvider idleMetaRefreshMs={60_000}>
+            <HealthProbe />
+          </ControlPlaneProvider>
+        </RouterProvider>
+      </PreferencesProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("broker websocket disconnected")).toBeTruthy();
+    });
+    // Before preferences hydrate, no startup alert may fire.
+    expect(postedNotifications).toHaveLength(0);
+
+    // Resolve host preferences with notifications muted.
+    resolvePrefs(
+      new Response(
+        JSON.stringify({ preferences: { notificationsEnabled: false, lastSeenSeq: 12 } }),
+        { status: 200 }
+      )
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(postedNotifications).toHaveLength(0);
+
+    delete document.documentElement.dataset.desktopHost;
+    delete (window as unknown as Record<string, unknown>).webkit;
+  });
 });

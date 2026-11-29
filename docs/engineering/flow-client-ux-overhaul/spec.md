@@ -65,6 +65,6 @@ Upgrade Sourdough's Board Client (`apps/client`) to consume the fail-closed proj
 
 ## 4. Verification & Acceptance Evidence
 
-- TypeScript typecheck (`npm run typecheck`), Vitest suite (`npm test`), Yogurt linter (`npm run check:yogurt`), and Vite production build (`npm run build` confirming zero chunks > 500 kB) must all pass cleanly.
-- Dedicated unit tests covering: multi-currency & `safeIsoFromNs` formatting, Outbox `accepted` polling & recovery, fail-closed `Company Net P&L`, approval diff display + collapsed default + blank high-impact rationale, graph edge pill non-occlusion, and system safety/evals/audit edge cases.
-- End-to-end flow test `tests/flows/flow-client-ux-overhaul/test_flow.py` verifying built client dist assets, dotted SPA route fallback, `/api/local/preferences`, and projection payload compatibility with the live daemon + `ClientWebBridge`.
+- TypeScript typecheck (`npm run typecheck`), Vitest suite (`npm test`), Yogurt linter (`npm run check:yogurt`), and Vite production build (`npm run build` confirming zero JS chunks > 500 kB) must all pass cleanly.
+- Dedicated unit tests covering: multi-currency & `safeIsoFromNs` formatting, Outbox `accepted` polling & stale-lookup invalidation, preference-hydrated notifications & paginated `sinceLastVisit` summaries, fail-closed `Company Net P&L`, approval diff display + collapsed default + blank high-impact rationale, cold-load `AgentsActivityView` render & graph edge pill non-occlusion, and system safety/evals/audit edge cases.
+- End-to-end Python flow test `tests/flows/flow-client-ux-overhaul/test_flow.py` verifying live `CompanyDaemon` + `ClientWebBridge` SPA HTML & chunked static asset serving, dotted SPA route fallback (`/orders/ord.v1.2026?env=paper`, `/evals`, `/daemon`), `/api/v1/meta` (`company_name`, `supported_commands`), `/api/local/preferences` round-trip, and fail-closed `company_net_pnl` / `agent_llm_opex` projection payloads unconditionally in Python CI.

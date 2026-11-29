@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  AgentsGraphProjection,
   ApprovalsProjection,
   SystemEvalsProjection,
   TradingDeskBookSummary,
@@ -15,6 +16,7 @@ import { OutboxProvider } from "../state/OutboxContext";
 import { PreferencesProvider } from "../state/PreferencesContext";
 import { RouterProvider } from "../state/RouterContext";
 import { ApprovalsView } from "../views/ApprovalsView";
+import { AgentsActivityView } from "./agents/graph/AgentsActivityView";
 import { SystemEvalsView } from "./system/SystemEvalsView";
 import { BookOverviewStrip } from "./trading/desk/BookOverviewStrip";
 
@@ -390,6 +392,88 @@ describe("UX/UI overhaul regression contracts", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/risk-check-v2/i)).toBeTruthy();
+    });
+  });
+
+  it("renders AgentsActivityView across cold loading -> populated transition without hook-order errors", async () => {
+    let resolveGraph!: (res: Response) => void;
+    const graphPromise = new Promise<Response>((resolve) => {
+      resolveGraph = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.startsWith("/api/v1/meta")) {
+        return new Response(JSON.stringify(MOCK_META), { status: 200 });
+      }
+      if (url.startsWith("/api/v1/events")) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      if (url === "/api/local/pending") {
+        return new Response(JSON.stringify({ pending: null }), { status: 200 });
+      }
+      if (url === "/api/local/preferences") {
+        return new Response(JSON.stringify({ preferences: {} }), { status: 200 });
+      }
+      if (url.startsWith("/api/v1/projections/agents-graph")) {
+        return await graphPromise;
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    window.history.replaceState({}, "", "/agents");
+    render(
+      <Providers>
+        <AgentsActivityView />
+      </Providers>
+    );
+
+    // Cold render hits loading skeleton first.
+    await waitFor(() => {
+      expect(screen.getByText(/Loading live team interaction graph/i)).toBeTruthy();
+    });
+
+    const graphPayload: AgentsGraphProjection = {
+      projection: "agents_graph",
+      company_id: "co-ux-1",
+      as_of_ns: 1_700_000_000_000_000_000,
+      event_seq: 12,
+      default_view_mode: "graph",
+      nodes: [
+        {
+          agent_id: "agent-ceo",
+          display_name: "Aria Chen",
+          role_label: "CEO",
+          is_ceo: true,
+          avatar_variant: "wide-oval-top",
+          avatar_state: "working",
+          live_status: "working",
+          archived: false,
+          current_task: "Reviewing paper risk posture",
+          active_run: null,
+          monthly_budget_minor: 120_000,
+          private_draft_count: 0,
+          published_count: 1,
+          grant_scope: "executive.all",
+        },
+      ],
+      edges: [],
+    };
+
+    resolveGraph(new Response(JSON.stringify(graphPayload), { status: 200 }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Aria Chen")).toBeTruthy();
+      expect(screen.getByText("All (1)")).toBeTruthy();
     });
   });
 });

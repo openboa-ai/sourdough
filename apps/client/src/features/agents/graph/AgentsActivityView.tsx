@@ -87,6 +87,22 @@ export function AgentsActivityView() {
   const { workingCount, waitingCount, readyCount, blockedCount, archivedCount } =
     useMemo(() => summarizeAgentStatuses(nodes), [nodes]);
 
+  const statusOptions = useMemo(() => {
+    const opts: Array<{ id: StatusFilter; label: string }> = [
+      { id: "all", label: `All (${nodes.length})` },
+      { id: "working", label: `Working (${workingCount})` },
+      { id: "waiting", label: `Waiting (${waitingCount})` },
+      { id: "ready", label: `Ready (${readyCount})` },
+    ];
+    if (blockedCount > 0) {
+      opts.push({ id: "blocked", label: `Blocked (${blockedCount})` });
+    }
+    if (archivedCount > 0) {
+      opts.push({ id: "archived", label: `Archived (${archivedCount})` });
+    }
+    return opts;
+  }, [nodes.length, workingCount, waitingCount, readyCount, blockedCount, archivedCount]);
+
   const openAgent = useCallback(
     (agentId: string) => {
       navigate(`/agents/${encodeURIComponent(agentId)}`, {
@@ -127,22 +143,6 @@ export function AgentsActivityView() {
       </Result>
     );
   }
-
-  const statusOptions = useMemo(() => {
-    const opts: Array<{ id: StatusFilter; label: string }> = [
-      { id: "all", label: `All (${nodes.length})` },
-      { id: "working", label: `Working (${workingCount})` },
-      { id: "waiting", label: `Waiting (${waitingCount})` },
-      { id: "ready", label: `Ready (${readyCount})` },
-    ];
-    if (blockedCount > 0) {
-      opts.push({ id: "blocked", label: `Blocked (${blockedCount})` });
-    }
-    if (archivedCount > 0) {
-      opts.push({ id: "archived", label: `Archived (${archivedCount})` });
-    }
-    return opts;
-  }, [nodes.length, workingCount, waitingCount, readyCount, blockedCount, archivedCount]);
 
   return (
     <Stack gap={12}>

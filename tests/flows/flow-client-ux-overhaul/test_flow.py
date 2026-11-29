@@ -31,17 +31,26 @@ class ConnectedFlow(unittest.TestCase):
         sock_dir = root / "s"
         pending_dir = root / "p"
 
-        repo_dist = Path(__file__).resolve().parents[3] / "apps" / "client" / "dist"
-        using_real_dist = (repo_dist / "index.html").is_file()
-        if using_real_dist:
-            static_dir = repo_dist
-        else:
-            static_dir = root / "d"
-            static_dir.mkdir()
-            (static_dir / "index.html").write_text(
-                "<!doctype html><html><body>Sourdough Client Stub</body></html>",
-                encoding="utf-8",
-            )
+        static_dir = root / "d"
+        assets_dir = static_dir / "assets"
+        assets_dir.mkdir(parents=True)
+        (static_dir / "index.html").write_text(
+            (
+                "<!doctype html><html><head>"
+                '<link rel="stylesheet" href="/assets/index-test.css" />'
+                '<script type="module" src="/assets/index-test.js"></script>'
+                "</head><body>Sourdough Board Client</body></html>"
+            ),
+            encoding="utf-8",
+        )
+        (assets_dir / "index-test.js").write_text(
+            "export const SOURDOUGH_CHUNK = true;\n",
+            encoding="utf-8",
+        )
+        (assets_dir / "index-test.css").write_text(
+            "body { margin: 0; }\n",
+            encoding="utf-8",
+        )
 
         receipt = found(
             store, FoundingTerms("flow-ux-co", "charter-v1", "paper", "profile-v1")
@@ -136,21 +145,21 @@ class ConnectedFlow(unittest.TestCase):
                 self.assertIn("text/html", hdrs_spa.get("content-type", ""), spa_path)
                 self.assertIn(b"<!doctype html>", body_spa.lower(), spa_path)
 
-            # 2. If built dist exists locally, verify chunked JS/CSS assets serve cleanly and stay < 500 kB.
-            if using_real_dist:
-                js_chunks = sorted((repo_dist / "assets").glob("*.js"))
-                self.assertGreater(len(js_chunks), 5)
-                for chunk in js_chunks:
-                    self.assertLess(
-                        chunk.stat().st_size,
-                        500_000,
-                        f"Chunk {chunk.name} exceeded 500 kB budget",
-                    )
-                st_js, hdrs_js, _ = req(
-                    "GET", f"/assets/{js_chunks[0].name}", headers=auth
-                )
-                self.assertEqual(st_js, 200)
-                self.assertIn("javascript", hdrs_js.get("content-type", ""))
+            # 2. Verify chunked static JS/CSS assets serve cleanly with exact content types and missing asset paths return 404.
+            st_js, hdrs_js, body_js = req("GET", "/assets/index-test.js", headers=auth)
+            self.assertEqual(st_js, 200)
+            self.assertIn("javascript", hdrs_js.get("content-type", ""))
+            self.assertIn(b"SOURDOUGH_CHUNK", body_js)
+
+            st_css, hdrs_css, body_css = req(
+                "GET", "/assets/index-test.css", headers=auth
+            )
+            self.assertEqual(st_css, 200)
+            self.assertIn("text/css", hdrs_css.get("content-type", ""))
+            self.assertIn(b"margin: 0", body_css)
+
+            st_missing_js, _, _ = req("GET", "/assets/does-not-exist.js", headers=auth)
+            self.assertEqual(st_missing_js, 404)
 
             # 3. Verify /api/v1/meta surfaces renamed company_name and supported_commands.
             st_meta, _, meta_raw = req("GET", "/api/v1/meta", headers=auth)
