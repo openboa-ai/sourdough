@@ -20,6 +20,8 @@
 @property (nonatomic, copy) NSString *captureDir;
 @property (nonatomic, strong) NSArray<NSDictionary *> *shots;
 @property (nonatomic, assign) NSInteger shotIndex;
+@property (nonatomic, assign) NSInteger capturedCount;
+@property (nonatomic, assign) NSInteger failedCount;
 @property (nonatomic, assign) NSInteger pollCount;
 @property (nonatomic, strong) NSMutableArray<NSString *> *jsErrors;
 @property (nonatomic, assign) double defaultWidth;
@@ -441,8 +443,25 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     dispatch_resume(self.sigtermSource);
 
     if (self.captureDir.length > 0 && self.shots.count > 0) {
+        NSError *dirErr = nil;
+        BOOL dirOK = [[NSFileManager defaultManager]
+            createDirectoryAtPath:self.captureDir
+      withIntermediateDirectories:YES
+                       attributes:nil
+                            error:&dirErr];
+        if (!dirOK) {
+            fprintf(stderr, "CAPTURE_DIR_ERR(%s): %s\n",
+                    [self.captureDir UTF8String],
+                    dirErr ? [[dirErr localizedDescription] UTF8String] : "unable to create directory");
+            [self cleanupBeforeExit];
+            fflush(stdout);
+            fflush(stderr);
+            exit(1);
+        }
         [self.window orderBack:nil];
         self.shotIndex = 0;
+        self.capturedCount = 0;
+        self.failedCount = 0;
         [self startCurrentShot];
     } else {
         [self.window center];
@@ -466,13 +485,21 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 
 - (void)startCurrentShot {
     if (self.shotIndex >= (NSInteger)self.shots.count) {
-        fprintf(stdout, "{\"status\":\"ok\",\"captured\":%ld,\"js_errors\":%lu}\n",
-                (long)self.shots.count, (unsigned long)self.jsErrors.count);
+        const char *status = (self.failedCount == 0) ? "ok" : "error";
+        fprintf(stdout, "{\"status\":\"%s\",\"captured\":%ld,\"failed\":%ld,\"js_errors\":%lu}\n",
+                status,
+                (long)self.capturedCount,
+                (long)self.failedCount,
+                (unsigned long)self.jsErrors.count);
         for (NSString *err in self.jsErrors) {
             fprintf(stderr, "JS_ERR: %s\n", [err UTF8String]);
         }
         fflush(stdout);
         fflush(stderr);
+        if (self.failedCount > 0) {
+            [self cleanupBeforeExit];
+            exit(1);
+        }
         [NSApp terminate:nil];
         return;
     }
@@ -610,26 +637,41 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 
     [self.webView takeSnapshotWithConfiguration:snapCfg completionHandler:^(NSImage *image, NSError *error) {
         if (error != nil || image == nil) {
+            self.failedCount += 1;
             fprintf(stderr, "SNAP_ERR(%s): %s\n", [filename UTF8String],
                     error ? [[error localizedDescription] UTF8String] : "nil image");
         } else {
             CGImageRef cgImg = [image CGImageForProposedRect:NULL context:nil hints:nil];
-            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
-            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            [png writeToFile:outPath atomically:YES];
-            fprintf(stdout, "CAPTURED %s (%s, %s, %.0fx%.0f) -> %s\n",
-                    [filename UTF8String], [route UTF8String], [theme UTF8String],
-                    self.webView.bounds.size.width, self.webView.bounds.size.height,
-                    [outPath UTF8String]);
-            fflush(stdout);
+            NSBitmapImageRep *rep = cgImg ? [[NSBitmapImageRep alloc] initWithCGImage:cgImg] : nil;
+            NSData *png = rep ? [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] : nil;
+            if (png == nil) {
+                self.failedCount += 1;
+                fprintf(stderr, "SNAP_ERR(%s): failed to encode PNG\n", [filename UTF8String]);
+            } else {
+                NSError *writeErr = nil;
+                BOOL wrote = [png writeToFile:outPath
+                                      options:NSDataWritingAtomic
+                                        error:&writeErr];
+                if (!wrote) {
+                    self.failedCount += 1;
+                    fprintf(stderr, "WRITE_ERR(%s): %s\n", [outPath UTF8String],
+                            writeErr ? [[writeErr localizedDescription] UTF8String] : "write failed");
+                } else {
+                    self.capturedCount += 1;
+                    fprintf(stdout, "CAPTURED %s (%s, %s, %.0fx%.0f) -> %s\n",
+                            [filename UTF8String], [route UTF8String], [theme UTF8String],
+                            self.webView.bounds.size.width, self.webView.bounds.size.height,
+                            [outPath UTF8String]);
+                    fflush(stdout);
+                }
+            }
         }
         self.shotIndex += 1;
         [self startCurrentShot];
     }];
 }
 
-- (void)applicationWillTerminate:(NSNotification *)notification {
-    (void)notification;
+- (void)cleanupBeforeExit {
     if (self.observingTitle && self.webView != nil) {
         [self.webView removeObserver:self forKeyPath:@"title"];
         self.observingTitle = NO;
@@ -637,8 +679,15 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     if (self.onTerminateCallback != NULL) {
-        self.onTerminateCallback();
+        void (*cb)(void) = self.onTerminateCallback;
+        self.onTerminateCallback = NULL;
+        cb();
     }
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    [self cleanupBeforeExit];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {

@@ -10,6 +10,7 @@ const ManagedChild = struct {
     fn stopGracefully(self: *ManagedChild) void {
         if (self.stopped) return;
         self.stopped = true;
+        active_child_pid.store(0, .release);
         if (self.child.id) |pid| {
             if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
                 std.posix.kill(pid, std.posix.SIG.TERM) catch {};
@@ -21,10 +22,35 @@ const ManagedChild = struct {
     }
 };
 
+// Async-signal-safe tracking of the spawned child PID so SIGTERM/SIGINT arriving
+// during startup (before AppKit installs its own signal dispatch sources) forwards
+// SIGTERM to the managed `sourdough.cli run-company` child instead of orphaning it.
+var active_child_pid: std.atomic.Value(i32) = .init(0);
+var termination_signal: std.atomic.Value(u32) = .init(0);
+
 // Active managed child pointer so Cocoa's `applicationWillTerminate:` (invoked
 // right before `[NSApp terminate:]` exits the process) stops the child daemon
 // cleanly with SIGTERM before AppKit calls `exit(0)`.
 var active_managed_child: ?*ManagedChild = null;
+
+fn handleStartupSignal(sig: std.posix.SIG) callconv(.c) void {
+    termination_signal.store(@intFromEnum(sig), .release);
+    const pid = active_child_pid.swap(0, .acq_rel);
+    if (pid > 0) {
+        std.posix.kill(@as(std.posix.pid_t, @intCast(pid)), std.posix.SIG.TERM) catch {};
+    }
+}
+
+fn installStartupSignalHandlers() void {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleStartupSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+}
 
 fn onAppWillTerminate() callconv(.c) void {
     if (active_managed_child) |mc| {
@@ -70,6 +96,8 @@ fn startManagedCompany(
     io: std.Io,
     opts: origin.CliOptions,
 ) !struct { child: ManagedChild, url: []u8 } {
+    if (termination_signal.load(.acquire) != 0) return error.Interrupted;
+
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
 
@@ -109,21 +137,38 @@ fn startManagedCompany(
     var managed = ManagedChild{ .child = child, .io = io };
     errdefer managed.stopGracefully();
 
+    if (comptime builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        if (managed.child.id) |pid| {
+            active_child_pid.store(@intCast(pid), .release);
+        }
+    }
+    // Close the tiny race window if SIGTERM/SIGINT arrived right before storing pid.
+    if (termination_signal.load(.acquire) != 0) return error.Interrupted;
+
     const stdout_file = managed.child.stdout orelse return error.MissingChildStdout;
     var read_buf: [16 * 1024]u8 = undefined;
     var reader = stdout_file.readerStreaming(io, &read_buf);
 
     var lines_seen: usize = 0;
     while (lines_seen < 64) : (lines_seen += 1) {
+        if (termination_signal.load(.acquire) != 0) return error.Interrupted;
         const maybe_line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
             error.StreamTooLong => return error.AnnouncementLineTooLong,
-            else => return err,
+            else => {
+                if (termination_signal.load(.acquire) != 0) return error.Interrupted;
+                return err;
+            },
         };
         const line = maybe_line orelse break;
         if (try origin.extractWebUrlFromAnnouncement(allocator, line)) |web_url| {
+            if (termination_signal.load(.acquire) != 0) {
+                allocator.free(web_url);
+                return error.Interrupted;
+            }
             return .{ .child = managed, .url = web_url };
         }
     }
+    if (termination_signal.load(.acquire) != 0) return error.Interrupted;
     return error.BridgeAnnouncementMissing;
 }
 
@@ -155,6 +200,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // Install POSIX SIGINT/SIGTERM handling BEFORE spawning any managed child.
+    installStartupSignalHandlers();
+
     var managed_child: ?ManagedChild = null;
     defer {
         active_managed_child = null;
@@ -173,6 +221,8 @@ pub fn main(init: std.process.Init) !void {
         owned_url = started.url;
         break :blk started.url;
     };
+
+    if (termination_signal.load(.acquire) != 0) return error.Interrupted;
 
     const parsed_origin = try origin.parseLoopbackOrigin(start_url_slice);
 
