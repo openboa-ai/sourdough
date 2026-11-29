@@ -7,22 +7,68 @@ export function normalizeToNs(epoch: number | null | undefined): number | null {
   return epoch;
 }
 
+const ISO_FIAT_CODES = new Set([
+  "USD",
+  "EUR",
+  "GBP",
+  "JPY",
+  "KRW",
+  "CHF",
+  "CAD",
+  "AUD",
+  "NZD",
+  "SGD",
+  "HKD",
+  "CNY",
+  "SEK",
+  "NOK",
+  "DKK",
+]);
+
 export function formatMinorCurrency(
   minor: number | null | undefined,
   currency = "USD",
-  opts?: { signed?: boolean }
+  opts?: { signed?: boolean; unitsPerWhole?: number }
 ): string {
   if (minor === null || minor === undefined || !Number.isFinite(minor)) {
     return "Unavailable";
   }
-  const major = minor / 100;
-  const safeCurrency = /^[A-Z]{3}$/.test(currency) ? currency : "USD";
-  const absFormatted = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: safeCurrency,
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(Math.abs(major));
+  const unitsPerWhole =
+    opts?.unitsPerWhole && Number.isFinite(opts.unitsPerWhole) && opts.unitsPerWhole > 0
+      ? opts.unitsPerWhole
+      : 100;
+  const major = minor / unitsPerWhole;
+  const normalizedCode = (currency || "USD").trim().toUpperCase();
+  const minFraction = unitsPerWhole === 1 ? 0 : 2;
+  const maxFraction =
+    unitsPerWhole <= 1
+      ? 0
+      : unitsPerWhole <= 100
+        ? 2
+        : Math.min(8, Math.max(2, Math.ceil(Math.log10(unitsPerWhole))));
+
+  let absFormatted: string;
+  if (ISO_FIAT_CODES.has(normalizedCode)) {
+    absFormatted = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: normalizedCode,
+      minimumFractionDigits: minFraction,
+      maximumFractionDigits: maxFraction,
+    }).format(Math.abs(major));
+  } else if (/^[A-Z][A-Z0-9]{1,4}$/.test(normalizedCode)) {
+    const num = new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: minFraction,
+      maximumFractionDigits: maxFraction,
+    }).format(Math.abs(major));
+    absFormatted = `${num} ${normalizedCode}`;
+  } else {
+    absFormatted = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency: "USD",
+      minimumFractionDigits: minFraction,
+      maximumFractionDigits: maxFraction,
+    }).format(Math.abs(major));
+  }
   if (minor < 0) return `-${absFormatted}`;
   if (opts?.signed && minor > 0) return `+${absFormatted}`;
   return absFormatted;

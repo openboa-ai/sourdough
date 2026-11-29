@@ -27,6 +27,15 @@ describe("lib/format", () => {
     expect(formatMinorCurrency(123456, "USD", { signed: true })).toBe("+$1,234.56");
     expect(formatMinorCurrency(-5025, "USD", { signed: true })).toBe("-$50.25");
     expect(formatMinorCurrency(1000, "INVALID")).toBe("$10.00");
+    expect(
+      formatMinorCurrency(150_000_000, "USDT", { signed: true, unitsPerWhole: 100_000_000 })
+    ).toBe("+1.50 USDT");
+    expect(
+      formatMinorCurrency(-25_000_000, "BTC", { signed: true, unitsPerWhole: 100_000_000 })
+    ).toBe("-0.25 BTC");
+    expect(formatMinorCurrency(1234567, "USDC", { unitsPerWhole: 1_000_000 })).toBe(
+      "1.234567 USDC"
+    );
   });
 
   it("formats signed percentages accurately", () => {

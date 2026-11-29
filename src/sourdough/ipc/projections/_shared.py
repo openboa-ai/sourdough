@@ -476,9 +476,10 @@ def _resolve_agent_live_states(
 ]:
     """Compute representative run, latest work item, and unified live status per agent."""
     active_runs: dict[str, dict[str, Any]] = {}
+    run_wait_keys: dict[str, str | None] = {}
     for r in db.execute(
         """SELECT run_id, agent_id, work_item_id, duty_kind, status,
-                  fencing_token, budget_ceiling_minor, updated_at_ns
+                  fencing_token, budget_ceiling_minor, updated_at_ns, wait_event_key
            FROM work_runs
            WHERE company_id = ?
            ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,
@@ -496,6 +497,12 @@ def _resolve_agent_live_states(
                 "budget_ceiling_minor": int(r[6]),
                 "updated_at_ns": int(r[7]),
             }
+            raw_wait_key = r[8]
+            run_wait_keys[aid] = (
+                str(raw_wait_key).strip()
+                if isinstance(raw_wait_key, str) and raw_wait_key.strip()
+                else None
+            )
 
     latest_items: dict[str, dict[str, Any]] = {}
     for r in db.execute(
@@ -521,42 +528,48 @@ def _resolve_agent_live_states(
                 "updated_at_ns": int(r[5]),
             }
 
-    open_peer_by_requester: dict[str, dict[str, Any]] = {}
+    open_peer_by_id: dict[str, tuple[str, str, dict[str, Any]]] = {}
     for r in db.execute(
-        """SELECT request_id, requester_agent_id, recipient_agent_id, question, created_at_ns
+        """SELECT request_id, requester_agent_id, recipient_agent_id,
+                  requester_work_item_id, question
            FROM work_peer_requests
-           WHERE company_id = ? AND state = 'open'
-           ORDER BY created_at_ns DESC, rowid DESC""",
+           WHERE company_id = ? AND state = 'open'""",
         (company_id,),
     ).fetchall():
+        req_id = str(r[0])
         req_aid = str(r[1])
-        if req_aid not in open_peer_by_requester:
-            recip_aid = str(r[2])
-            open_peer_by_requester[req_aid] = {
+        recip_aid = str(r[2])
+        req_work_item_id = str(r[3])
+        open_peer_by_id[req_id] = (
+            req_aid,
+            req_work_item_id,
+            {
                 "kind": "peer",
                 "agent_id": recip_aid,
                 "agent_name": directory.get(recip_aid, {}).get(
                     "display_name", recip_aid
                 ),
-                "request_id": str(r[0]),
-                "question": str(r[3]),
-            }
+                "request_id": req_id,
+                "question": str(r[4]),
+            },
+        )
 
-    open_board_by_creator: dict[str, dict[str, Any]] = {}
+    open_board_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
     for r in db.execute(
-        """SELECT question_id, created_by_agent_id, title, created_at_ns
+        """SELECT question_id, created_by_agent_id, title
            FROM decision_question
-           WHERE company_id = ? AND state = 'open'
-           ORDER BY created_at_ns DESC, rowid DESC""",
+           WHERE company_id = ? AND state = 'open'""",
         (company_id,),
     ).fetchall():
-        creator_aid = str(r[1])
-        if creator_aid not in open_board_by_creator:
-            open_board_by_creator[creator_aid] = {
+        q_id = str(r[0])
+        open_board_by_id[q_id] = (
+            str(r[1]),
+            {
                 "kind": "board",
-                "question_id": str(r[0]),
+                "question_id": q_id,
                 "title": str(r[2]),
-            }
+            },
+        )
 
     live_states: dict[str, dict[str, Any]] = {}
     for aid, info in directory.items():
@@ -575,9 +588,31 @@ def _resolve_agent_live_states(
         elif run and run["status"] == "waiting":
             live_status = "waiting"
             avatar_state = "waiting"
-            waiting_on = open_peer_by_requester.get(aid) or open_board_by_creator.get(
-                aid
-            )
+            wait_key = run_wait_keys.get(aid)
+            if wait_key:
+                if wait_key.startswith("peer_response:"):
+                    req_id = wait_key.removeprefix("peer_response:")
+                    peer_entry = open_peer_by_id.get(req_id)
+                    if (
+                        peer_entry is not None
+                        and peer_entry[0] == aid
+                        and peer_entry[1] == run["work_item_id"]
+                    ):
+                        waiting_on = peer_entry[2]
+                else:
+                    candidate_qid = wait_key
+                    for prefix in (
+                        "decision_question:",
+                        "board_decision:",
+                        "decision:",
+                        "approval:",
+                    ):
+                        if wait_key.startswith(prefix):
+                            candidate_qid = wait_key.removeprefix(prefix)
+                            break
+                    board_entry = open_board_by_id.get(candidate_qid)
+                    if board_entry is not None:
+                        waiting_on = board_entry[1]
         elif item and item["state"] in ("due", "scheduled"):
             live_status = "ready"
             avatar_state = "ready"

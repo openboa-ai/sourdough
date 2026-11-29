@@ -112,18 +112,25 @@ export interface FinanceProjection {
   as_of_ns: number;
   event_seq: number;
   trading_enabled: boolean;
-  account_balances: Array<{ account: string; balance_minor: number }>;
+  account_balances: Array<{
+    account: string;
+    currency?: string;
+    units_per_whole?: number;
+    balance_minor: number;
+  }>;
   journals: Array<{
     entry_id: string;
     source: string;
     source_event: string;
     effective_date: string;
     currency: string;
+    units_per_whole?: number;
     lines: Array<{ ordinal: number; account: string; amount_minor: number }>;
   }>;
   accounting_closes: Array<{
     request_id: string;
     scope: string;
+    scope_label?: string;
     supersedes: string | null;
     status: string;
     assessed_ns: number | null;
@@ -137,6 +144,8 @@ export interface FinanceProjection {
     interval_end_ns: number;
     signed_position_lots: number;
     funding_cashflow_atoms: number | null;
+    currency?: string;
+    units_per_whole?: number;
     status: string;
     unavailable_reason: string | null;
   }>;

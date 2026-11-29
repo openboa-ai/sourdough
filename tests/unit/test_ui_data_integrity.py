@@ -139,6 +139,21 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
             )
             self.assertEqual(renamed, "Sourdough Quant Partners")
 
+        # After rename, replaying the ORIGINAL founding terms still succeeds (immutable founding receipt).
+        self.assertEqual(found(self.store, terms), receipt)
+        # Replaying with the mutated post-rename display name is refused.
+        with self.assertRaises(FoundingRefused):
+            found(
+                self.store,
+                FoundingTerms(
+                    "setup-alpha",
+                    "charter-v1",
+                    "paper",
+                    "profile-v1",
+                    company_name="Sourdough Quant Partners",
+                ),
+            )
+
         with (
             CompanyDaemon(
                 self.store,
@@ -522,9 +537,9 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
                 db.execute(
                     """INSERT INTO work_runs (
                            run_id, company_id, work_item_id, agent_id, duty_kind,
-                           status, fencing_token, budget_ceiling_minor,
+                           status, fencing_token, wait_event_key, budget_ceiling_minor,
                            created_at_ns, updated_at_ns
-                       ) VALUES (?, ?, ?, ?, ?, ?, 1, 1000, ?, ?)""",
+                       ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 1000, ?, ?)""",
                     (
                         "run-wait",
                         cid,
@@ -532,6 +547,7 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
                         founder,
                         "work.analysis",
                         "waiting",
+                        "peer_response:pr-1",
                         now - 4000,
                         now - 4000,
                     ),
@@ -650,6 +666,32 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
         self.assertEqual(msgs["ceo_thread"]["ceo_live_status"], "waiting")
         self.assertEqual(msgs["ceo_thread"]["ceo_avatar_state"], "waiting")
 
+        # Timer-only waiting run must NOT falsely attribute an unrelated open Board question or peer request.
+        with hold_company_writer(
+            self.store, cid, lease_directory=self.leases
+        ) as writer:
+            with write_uow(writer) as db:
+                db.execute(
+                    """UPDATE work_runs
+                       SET wait_event_key = NULL, wait_until_ns = ?
+                       WHERE run_id = 'run-wait'""",
+                    (now + 120_000_000_000,),
+                )
+                db.execute(
+                    """INSERT INTO decision_question (
+                           question_id, company_id, kind, title, summary,
+                           impact_json, options_json, revision, payload_hash, state,
+                           created_by_agent_id, created_at_ns, application_status, delivery_status
+                       ) VALUES (?, ?, 'budget', 'Unrelated proposal', 'Summary',
+                                 '{}', '["approve","decline"]', 1, 'hash-u', 'open',
+                                 ?, ?, 'pending', 'pending')""",
+                    ("dq-unrelated", cid, founder, now - 500),
+                )
+        g_timer, _ = read_agents_graph_projection(self.store, cid)
+        ceo_timer = next(n for n in g_timer["nodes"] if n["agent_id"] == founder)
+        self.assertEqual(ceo_timer["live_status"], "waiting")
+        self.assertIsNone(ceo_timer["waiting_on"])
+
     def test_system_safety_honest_zero_checkpoint_custody(self) -> None:
         receipt = found(
             self.store, FoundingTerms("setup-safe", "charter-1", "paper", "profile-1")
@@ -665,15 +707,29 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
 
         ckpt_dir = self.store.parent / "checkpoints"
         ckpt_dir.mkdir(mode=0o700)
+        old_zip = ckpt_dir / "z-old.zip"
+        new_zip = ckpt_dir / "a-new.zip"
         checkpoint_store(
             self.store,
             cid,
-            ckpt_dir / "cp-1.zip",
+            old_zip,
             lease_directory=self.leases,
         )
+        checkpoint_store(
+            self.store,
+            cid,
+            new_zip,
+            lease_directory=self.leases,
+        )
+        old_ns = 1_700_000_000_000_000_000
+        new_ns = 1_750_000_000_000_000_000
+        os.utime(old_zip, ns=(old_ns, old_ns))
+        os.utime(new_zip, ns=(new_ns, new_ns))
+
         safety_after, _ = read_system_safety_projection(self.store, cid)
-        self.assertEqual(safety_after["checkpoint_count"], 1)
-        self.assertIsNotNone(safety_after["latest_checkpoint_ns"])
+        self.assertEqual(safety_after["checkpoint_count"], 2)
+        self.assertEqual(safety_after["latest_checkpoint_ns"], new_ns)
+        self.assertEqual(safety_after["checkpoints"][0]["archive_name"], "a-new.zip")
         data_cut_after = next(
             s for s in safety_after["safe_custody_hold"] if s["id"] == "data_cut"
         )
@@ -801,6 +857,47 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
                 self.assertEqual(merged["lastSeenSeq"], 42)
                 self.assertTrue(merged["notificationsEnabled"])
 
+                # Concurrent PUT patches to distinct keys must NOT drop either update.
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _patch(payload: dict[str, object]) -> int:
+                    status_code, _, _ = self._raw_http(
+                        port1,
+                        "PUT",
+                        "/api/local/preferences",
+                        headers={
+                            "Cookie": cookie_pair,
+                            "Content-Type": "application/json",
+                        }
+                        | same_origin,
+                        body=json.dumps(payload).encode("utf-8"),
+                    )
+                    return status_code
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(_patch, {"material": "mist"}),
+                        pool.submit(_patch, {"lastMessagesSeq": 99}),
+                        pool.submit(_patch, {"sinceLastVisitDismissedSeq": 37}),
+                        pool.submit(_patch, {"notificationsEnabled": False}),
+                    ]
+                    self.assertEqual(
+                        [f.result() for f in futures], [200, 200, 200, 200]
+                    )
+
+                st, _, body = self._raw_http(
+                    port1,
+                    "GET",
+                    "/api/local/preferences",
+                    headers={"Cookie": cookie_pair},
+                )
+                self.assertEqual(st, 200)
+                concurrent_merged = json.loads(body)["preferences"]
+                self.assertEqual(concurrent_merged["material"], "mist")
+                self.assertEqual(concurrent_merged["lastMessagesSeq"], 99)
+                self.assertEqual(concurrent_merged["sinceLastVisitDismissedSeq"], 37)
+                self.assertFalse(concurrent_merged["notificationsEnabled"])
+
                 stored_files = list(self.prefs_dir.rglob("*.json"))
                 self.assertEqual(len(stored_files), 1)
                 self.assertEqual(stat.S_IMODE(os.lstat(stored_files[0]).st_mode), 0o600)
@@ -822,9 +919,11 @@ class UiDataIntegrityUnitTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 persisted = json.loads(body)["preferences"]
                 self.assertEqual(persisted["appearance"], "dark")
-                self.assertEqual(persisted["material"], "paper")
+                self.assertEqual(persisted["material"], "mist")
                 self.assertEqual(persisted["lastSeenSeq"], 42)
-                self.assertTrue(persisted["notificationsEnabled"])
+                self.assertEqual(persisted["lastMessagesSeq"], 99)
+                self.assertEqual(persisted["sinceLastVisitDismissedSeq"], 37)
+                self.assertFalse(persisted["notificationsEnabled"])
 
 
 if __name__ == "__main__":

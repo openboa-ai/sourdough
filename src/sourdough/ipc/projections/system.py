@@ -47,13 +47,13 @@ def read_system_safety_projection(
 ) -> tuple[dict[str, Any], int]:
     """Read checkpoints, restore quarantine status, and 5-step Safe Custody Hold."""
     checkpoints_dir = store.resolve(strict=False).parent / "checkpoints"
-    checkpoints: list[dict[str, Any]] = []
+    all_checkpoints: list[dict[str, Any]] = []
     if checkpoints_dir.is_dir():
-        for entry in sorted(checkpoints_dir.glob("*.zip"), reverse=True)[:20]:
+        for entry in checkpoints_dir.glob("*.zip"):
             try:
                 st = os.lstat(entry)
                 if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-                    checkpoints.append(
+                    all_checkpoints.append(
                         {
                             "archive_name": entry.name,
                             "size_bytes": int(st.st_size),
@@ -62,6 +62,15 @@ def read_system_safety_projection(
                     )
             except OSError:
                 continue
+    all_checkpoints.sort(
+        key=lambda item: (int(item["modified_ns"]), str(item["archive_name"])),
+        reverse=True,
+    )
+    checkpoint_count = len(all_checkpoints)
+    latest_checkpoint_ns = (
+        int(all_checkpoints[0]["modified_ns"]) if all_checkpoints else None
+    )
+    checkpoints = all_checkpoints[:20]
 
     with _open_projection_snapshot(store) as db:
         if _identity(db) != company_id:
@@ -92,10 +101,6 @@ def read_system_safety_projection(
         active_causes = [
             c for c in _active_restrictions_rows(db, company_id) if c["active"]
         ]
-        checkpoint_count = len(checkpoints)
-        latest_checkpoint_ns = (
-            int(checkpoints[0]["modified_ns"]) if checkpoints else None
-        )
         has_active_quarantine = any(
             c["cause_category"] == "restore_quarantine" for c in active_causes
         )

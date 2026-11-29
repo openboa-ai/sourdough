@@ -179,7 +179,12 @@ export function FinanceView() {
     );
   }
 
-  const balById = new Map(data.account_balances.map((b) => [b.account, b]));
+  const balanceRowId = (b: {
+    account: string;
+    currency?: string;
+    units_per_whole?: number;
+  }) => `${b.account}::${b.currency ?? "USD"}::${b.units_per_whole ?? 100}`;
+  const balById = new Map(data.account_balances.map((b) => [balanceRowId(b), b]));
   const balCols: DataColumn[] = [
     {
       id: "acct",
@@ -188,20 +193,45 @@ export function FinanceView() {
       sortValue: (row) => balById.get(row.id)?.account,
     },
     {
+      id: "currency",
+      label: "Currency",
+      kind: "role",
+      sortValue: (row) => balById.get(row.id)?.currency ?? "USD",
+    },
+    {
       id: "bal",
       label: "Balance",
       kind: "numeric",
       align: "end",
-      sortValue: (row) => balById.get(row.id)?.balance_minor,
+      sortValue: (row) => {
+        const entry = balById.get(row.id);
+        if (!entry) return undefined;
+        return entry.balance_minor / (entry.units_per_whole ?? 100);
+      },
     },
   ];
-  const balRows: DataRow[] = data.account_balances.map((b) => ({
-    id: b.account,
-    cells: {
-      acct: b.account,
-      bal: <Text className="sd-tabular">{formatMinorCurrency(b.balance_minor)}</Text>,
-    },
-  }));
+  const balRows: DataRow[] = data.account_balances.map((b) => {
+    const currency = b.currency ?? "USD";
+    const unitsPerWhole = b.units_per_whole ?? 100;
+    return {
+      id: balanceRowId(b),
+      cells: {
+        acct: b.account,
+        currency: (
+          <Badge tone="neutral" variant="outline" dot={false}>
+            {currency}
+          </Badge>
+        ),
+        bal: (
+          <Text className="sd-tabular">
+            {formatMinorCurrency(b.balance_minor, currency, {
+              unitsPerWhole,
+            })}
+          </Text>
+        ),
+      },
+    };
+  });
 
   const toggleClose = (requestId: string) => {
     setExpandedCloses((prev) => {
@@ -446,7 +476,7 @@ export function FinanceView() {
                   const lineSummary = orderedLines
                     .map(
                       (l) =>
-                        `${l.amount_minor >= 0 ? "DR" : "CR"} ${l.account} ${formatMinorCurrency(Math.abs(l.amount_minor), j.currency)}`
+                        `${l.amount_minor >= 0 ? "DR" : "CR"} ${l.account} ${formatMinorCurrency(Math.abs(l.amount_minor), j.currency, { unitsPerWhole: j.units_per_whole })}`
                     )
                     .join(" · ");
 
@@ -518,7 +548,9 @@ export function FinanceView() {
                                         <Text className="sd-mono">{line.account}</Text>
                                       </Inline>
                                       <Text className="sd-tabular">
-                                        {formatMinorCurrency(Math.abs(line.amount_minor), j.currency)}
+                                        {formatMinorCurrency(Math.abs(line.amount_minor), j.currency, {
+                                          unitsPerWhole: j.units_per_whole,
+                                        })}
                                       </Text>
                                     </Inline>
                                   </li>
@@ -556,7 +588,14 @@ export function FinanceView() {
                       detail:
                         f.status === "unavailable"
                           ? `Unavailable (${f.unavailable_reason ?? "missing"})`
-                          : formatMinorCurrency(f.funding_cashflow_atoms),
+                          : formatMinorCurrency(
+                              f.funding_cashflow_atoms,
+                              f.currency ?? "USD",
+                              {
+                                signed: true,
+                                unitsPerWhole: f.units_per_whole,
+                              }
+                            ),
                       time: formatNsWithClock(f.interval_end_ns),
                       state: f.status === "unavailable" ? "waiting" : "done",
                     }}

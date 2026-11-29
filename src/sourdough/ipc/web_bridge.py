@@ -137,13 +137,15 @@ def _validate_preferences_patch(patch: Any) -> dict[str, Any]:
     return cleaned
 
 
-def read_local_preferences(
+_PREFERENCES_LOCK = threading.RLock()
+
+
+def _read_local_preferences_unlocked(
     base_dir: Path,
     *,
     company_id: str,
     principal_id: str,
 ) -> dict[str, Any]:
-    """Read (company_id, principal_id) local UI preferences safely via dir_fd + O_NOFOLLOW."""
     try:
         raw = read_pending_intent(
             base_dir, company_id=company_id, principal_id=principal_id
@@ -155,6 +157,19 @@ def read_local_preferences(
     return {k: v for k, v in raw.items() if k in _ALLOWED_PREFERENCE_KEYS}
 
 
+def read_local_preferences(
+    base_dir: Path,
+    *,
+    company_id: str,
+    principal_id: str,
+) -> dict[str, Any]:
+    """Read (company_id, principal_id) local UI preferences safely via dir_fd + O_NOFOLLOW."""
+    with _PREFERENCES_LOCK:
+        return _read_local_preferences_unlocked(
+            base_dir, company_id=company_id, principal_id=principal_id
+        )
+
+
 def write_local_preferences(
     base_dir: Path,
     *,
@@ -164,20 +179,23 @@ def write_local_preferences(
 ) -> dict[str, Any]:
     """Atomically write validated (company_id, principal_id) local UI preferences."""
     validated = _validate_preferences_patch(preferences)
-    existing = read_local_preferences(
-        base_dir, company_id=company_id, principal_id=principal_id
-    )
-    merged = existing | validated
-    encoded = json.dumps(merged, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > _MAX_PREFERENCES_BYTES:
-        raise IpcRefused("Preferences payload exceeds maximum allowed size")
-    write_pending_intent(
-        base_dir,
-        company_id=company_id,
-        principal_id=principal_id,
-        intent=merged,
-    )
-    return merged
+    with _PREFERENCES_LOCK:
+        existing = _read_local_preferences_unlocked(
+            base_dir, company_id=company_id, principal_id=principal_id
+        )
+        merged = existing | validated
+        encoded = json.dumps(merged, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        if len(encoded) > _MAX_PREFERENCES_BYTES:
+            raise IpcRefused("Preferences payload exceeds maximum allowed size")
+        write_pending_intent(
+            base_dir,
+            company_id=company_id,
+            principal_id=principal_id,
+            intent=merged,
+        )
+        return merged
 
 
 def default_static_dir() -> Path:

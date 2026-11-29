@@ -132,13 +132,14 @@ def found(store: Path, terms: FoundingTerms) -> FoundingReceipt:
                 work_item_id=receipt.due_work_id,
             )
             connection.execute(
-                "INSERT INTO founding_receipt VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO founding_receipt VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     terms.setup_identity,
                     receipt.company_id,
                     receipt.founder_id,
                     receipt.grant_id,
                     receipt.due_work_id,
+                    display_name,
                 ),
             )
             append_audit_event(
@@ -164,7 +165,7 @@ def found(store: Path, terms: FoundingTerms) -> FoundingReceipt:
 def _replay(connection: sqlite3.Connection, terms: FoundingTerms) -> FoundingReceipt:
     _company_version(connection)
     row = connection.execute(
-        """SELECT c.charter_revision, g.scope, f.execution_profile, c.display_name,
+        """SELECT c.charter_revision, g.scope, f.execution_profile, r.company_name,
                   r.company_id, r.founder_id, r.grant_id, r.due_work_id
            FROM founding_receipt r
            JOIN company c ON c.id = r.company_id
