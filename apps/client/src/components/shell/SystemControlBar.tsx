@@ -113,10 +113,11 @@ export function SystemControlBar() {
           : "running";
   const activeRunsCount = op?.active_runs_count ?? 0;
 
-  const singleReleasablePause =
-    companyPauses.length === 1 && companyPauses[0].operator_releasable
-      ? companyPauses[0]
-      : null;
+  const allCompanyPausesReleasable =
+    companyPauses.length > 0 &&
+    companyPauses.every((pause) => pause.operator_releasable);
+  const hasNonReleasablePause =
+    companyPauses.length > 0 && !allCompanyPausesReleasable;
 
   const canPauseCommand = Boolean(
     meta.supported_commands?.pause_company?.includes("restriction-command-v1")
@@ -138,10 +139,10 @@ export function SystemControlBar() {
     isInFlight && outbox.intent?.command_type === "emergency_shutdown";
 
   const canDirectResume = Boolean(
-    companyPaused && singleReleasablePause && canWrite && canResumeCommand
+    companyPaused && allCompanyPausesReleasable && canWrite && canResumeCommand
   );
   const needsControlsReviewToResume = Boolean(
-    companyPaused && !singleReleasablePause
+    companyPaused && (hasNonReleasablePause || companyPauses.length === 0)
   );
   const canDirectPause = Boolean(!companyPaused && canWrite && canPauseCommand);
   const toggleDisabled =
@@ -166,31 +167,41 @@ export function SystemControlBar() {
 
   const handleTogglePause = async () => {
     if (companyPaused) {
-      if (!singleReleasablePause) {
+      if (!allCompanyPausesReleasable) {
         navigate("/controls");
-        pushToast("Review active restrictions in Controls before resuming.");
+        pushToast(
+          "System-gated restriction requires review in Controls before resuming."
+        );
         return;
       }
-      const lifecycle = await dispatchCommand({
-        company_id: meta.company_id,
-        command_id: newCommandId("topbar-resume"),
-        command_type: "resume_company",
-        contract_version: "restriction-command-v1",
-        preconditions: {
-          charter_revision: meta.charter_revision,
-          restriction_id: singleReleasablePause.restriction_id,
-          expected_restriction_revision:
-            singleReleasablePause.restriction_revision,
-        },
-        payload: {
-          reason: "Resumed from top bar",
-        },
-        label: `Resume company (${singleReleasablePause.restriction_id})`,
-        sent_ns: Date.now() * 1_000_000,
-      });
-      if (lifecycle === "applied") {
-        pushToast("Company operations resumed.");
+      let clearedCount = 0;
+      for (const pause of companyPauses) {
+        const lifecycle = await dispatchCommand({
+          company_id: meta.company_id,
+          command_id: newCommandId("topbar-resume"),
+          command_type: "resume_company",
+          contract_version: "restriction-command-v1",
+          preconditions: {
+            charter_revision: meta.charter_revision,
+            restriction_id: pause.restriction_id,
+            expected_restriction_revision: pause.restriction_revision,
+          },
+          payload: {
+            reason: "Resumed from top bar",
+          },
+          label: `Resume company (${pause.restriction_id})`,
+          sent_ns: Date.now() * 1_000_000,
+        });
+        if (lifecycle !== "applied") {
+          return;
+        }
+        clearedCount += 1;
       }
+      pushToast(
+        clearedCount > 1
+          ? `Cleared ${clearedCount} pauses — company operations resumed.`
+          : "Company operations resumed."
+      );
       return;
     }
 
@@ -243,9 +254,11 @@ export function SystemControlBar() {
   };
 
   const toggleLabel = companyPaused
-    ? singleReleasablePause
-      ? "Resume company operations"
-      : "Review active restrictions in Controls"
+    ? allCompanyPausesReleasable
+      ? companyPauses.length > 1
+        ? `Resume company operations (clear ${companyPauses.length} pauses)`
+        : "Resume company operations"
+      : "Review gated restrictions in Controls"
     : "Pause company operations";
 
   return (

@@ -259,6 +259,97 @@ describe("SystemControlBar & Emergency Kill Switch", () => {
     });
   });
 
+  it("clears stacked operator-releasable pauses (e.g. board_pause + emergency_shutdown) on single Resume click", async () => {
+    const submitted: Array<Record<string, unknown>> = [];
+    const stackedMeta = buildMeta({
+      active_restrictions_count: 2,
+      operational_status: {
+        state: "paused",
+        company_paused: true,
+        active_company_pauses: [
+          {
+            restriction_id: "kill-switch-2",
+            cause_category: "emergency_shutdown",
+            scope_ref: "company:all",
+            restriction_revision: 1,
+            operator_releasable: true,
+            reason: "Board emergency kill switch",
+          },
+          {
+            restriction_id: "rest-board-2",
+            cause_category: "board_pause",
+            scope_ref: "company:all",
+            restriction_revision: 1,
+            operator_releasable: true,
+            reason: "Paused from top bar",
+          },
+        ],
+        active_runs_count: 0,
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("/api/v1/meta")) {
+        return new Response(JSON.stringify(stackedMeta), { status: 200 });
+      }
+      if (url.startsWith("/api/v1/events")) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      if (url === "/api/local/pending") {
+        return new Response(JSON.stringify({ pending: null }), { status: 200 });
+      }
+      if (url === "/api/local/preferences") {
+        return new Response(JSON.stringify({ preferences: {} }), { status: 200 });
+      }
+      if (url === "/api/v1/commands" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}"));
+        submitted.push(body);
+        return new Response(
+          JSON.stringify({
+            status: "found",
+            company_id: "co-sysctrl-1",
+            command_id: body.command_id,
+            command_type: body.command_type,
+            state: "applied",
+            disposition: "applied",
+            effective_revision: 2,
+            recorded_at_ns: 2000,
+            result: {
+              restriction_id: body.preconditions.restriction_id,
+              remaining_active_causes: Math.max(0, 2 - submitted.length),
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    render(
+      <Providers>
+        <AppShell>
+          <div>Stacked pause body</div>
+        </AppShell>
+      </Providers>
+    );
+
+    const resumeBtn = await screen.findByRole("button", {
+      name: /Resume company operations \(clear 2 pauses\)/i,
+    });
+    await waitFor(() => expect(resumeBtn).not.toBeDisabled());
+    fireEvent.click(resumeBtn);
+
+    await waitFor(() => expect(submitted.length).toBe(2));
+    expect(submitted.map((c) => (c.preconditions as Record<string, unknown>).restriction_id)).toEqual([
+      "kill-switch-2",
+      "rest-board-2",
+    ]);
+  });
+
   it("disables Pause and Kill Switch fail-closed for board_viewer", async () => {
     const viewerMeta = buildMeta({
       board_access: {
