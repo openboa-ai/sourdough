@@ -785,8 +785,10 @@ class TradingDomainPlugin(BaseDomainPlugin):
                 live_venue_resolver=self._effective_live_venue_resolver(
                     ctx.writer.store, ctx.company_id, for_recovery=True
                 ),
+                managed_paper_venue=self._managed_paper_venue,
                 max_quote_age_ns=self._max_quote_age_ns,
                 now_ns=ctx.now_ns,
+                tx_lock=ctx.tx_lock,
             )
             snapshot = _read_tiers(ctx.writer.store, ctx.company_id)
             next_cond = _recurring_timer_next_condition(

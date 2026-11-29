@@ -31,6 +31,8 @@ from .domain import (
     _require_text,
     _row_to_binding,
 )
+from .execution import PaperExecution, VenueRefused
+from .nautilus_paper import CONNECTOR as NAUTILUS_CONNECTOR
 from .risk import require_trading_risk_clear
 
 
@@ -766,6 +768,7 @@ def record_trading_book_valuation(
     mark_prices: dict[str, int] | None = None,
     source: str = "book_mark",
     now_ns: int | None = None,
+    tx_lock: object | None = None,
 ) -> dict[str, Any]:
     """Seal a mark-to-market NAV valuation cut for any active company_paper or company_live book."""
     writer.verify()
@@ -779,7 +782,7 @@ def record_trading_book_valuation(
             _require_safe_id(inst, "instrument_id")
             _require_positive_int(px, f"mark_price[{inst}]")
 
-    with write_uow(writer) as db:
+    with write_uow(writer, tx_lock=tx_lock) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         if not is_domain_installed(db, "trading"):
@@ -1187,6 +1190,259 @@ def cancel_company_paper_book_order(
             "status": "cancelled",
             "replayed": False,
         }
+
+
+def reconcile_managed_paper_orders(
+    writer: WriterLease,
+    managed_paper_venue: PaperExecution,
+    *,
+    binding_id: str | None = None,
+    action_id: str | None = None,
+    now_ns: int | None = None,
+    tx_lock: object | None = None,
+) -> dict[str, int]:
+    """Reconcile open managed Nautilus paper orders against authoritative venue fills or cancellations."""
+    writer.verify()
+    now = time_ns() if now_ns is None else now_ns
+    with scoped_reader(writer.store) as db:
+        if _identity(db) != writer.company_id or not is_domain_installed(db, "trading"):
+            return {"settled_orders": 0, "cancelled_orders": 0, "unresolved": 0}
+        clauses = [
+            "o.company_id = ?",
+            "o.environment = 'paper'",
+            "o.status = 'open'",
+            "o.external_order_id IS NOT NULL",
+            "b.tier = ?",
+            "b.connector_revision = ?",
+        ]
+        params: list[Any] = [writer.company_id, TIER_COMPANY_PAPER, NAUTILUS_CONNECTOR]
+        if binding_id is not None:
+            clauses.append("o.binding_id = ?")
+            params.append(binding_id)
+        if action_id is not None:
+            clauses.append("o.action_id = ?")
+            params.append(action_id)
+        open_orders = db.execute(
+            f"""SELECT o.order_id, o.binding_id, o.actor_id, o.action_id,
+                       o.instrument_id, o.side, o.quantity, o.limit_minor_units,
+                       o.external_order_id
+                FROM trading_book_order o
+                JOIN execution_environment_binding b
+                  ON b.binding_id = o.binding_id AND b.company_id = o.company_id
+                WHERE {" AND ".join(clauses)}
+                ORDER BY o.created_at_ns ASC, o.order_id ASC""",
+            params,
+        ).fetchall()
+
+    settled_orders = 0
+    cancelled_orders = 0
+    unresolved = 0
+    for (
+        order_id,
+        ord_binding_id,
+        actor_id,
+        ord_action_id,
+        instrument_id,
+        side,
+        quantity,
+        limit_minor_units,
+        external_order_id,
+    ) in open_orders:
+        with scoped_reader(writer.store) as db:
+            b_row = db.execute(
+                f"""{_SELECT_BINDING_COLS}
+                    WHERE company_id = ? AND binding_id = ? AND tier = ?""",
+                (writer.company_id, str(ord_binding_id), TIER_COMPANY_PAPER),
+            ).fetchone()
+        if b_row is None:
+            unresolved += 1
+            continue
+        binding = _row_to_binding(b_row)
+        try:
+            acct = managed_paper_venue.observe_account(binding.account_id)
+            if (
+                acct.destination_id != binding.destination_id
+                or acct.connector_revision != binding.connector_revision
+                or acct.instrument_rules_digest != binding.instrument_rules_digest
+                or acct.currency != binding.currency
+            ):
+                unresolved += 1
+                continue
+            fills = managed_paper_venue.read_fills(
+                binding.account_id, str(external_order_id), account_sync=True
+            )
+            cancel = (
+                None
+                if fills
+                else managed_paper_venue.read_cancellation(
+                    binding.account_id, str(external_order_id), account_sync=True
+                )
+            )
+        except (VenueRefused, TimeoutError):
+            unresolved += 1
+            continue
+
+        if fills:
+            total_qty = sum(
+                f.filled_quantity if f.filled_quantity is not None else f.quantity
+                for f in fills
+            )
+            if total_qty <= 0:
+                unresolved += 1
+                continue
+            total_notional = sum(
+                (f.filled_quantity if f.filled_quantity is not None else f.quantity)
+                * int(f.fill_price_minor_units or limit_minor_units)
+                for f in fills
+            )
+            fill_price = total_notional // total_qty
+            total_fee = sum(int(f.fee_minor_units) for f in fills)
+            ext_fill_id = fills[-1].fill_id
+            with write_uow(writer, tx_lock=tx_lock) as db:
+                current = db.execute(
+                    """SELECT status FROM trading_book_order
+                       WHERE company_id = ? AND order_id = ? AND environment = 'paper'""",
+                    (writer.company_id, str(order_id)),
+                ).fetchone()
+                if current is None or str(current[0]) != "open":
+                    continue
+                metrics_before = _compute_unified_book_metrics_in_tx(db, binding)
+                realized_net = _apply_fill_to_position_in_tx(
+                    db,
+                    binding,
+                    company_id=writer.company_id,
+                    instrument_id=str(instrument_id),
+                    side=str(side),
+                    quantity=total_qty,
+                    fill_price_minor_units=fill_price,
+                    fee_minor_units=total_fee,
+                    recorded_at_ns=now,
+                    exposure_limit_error=_COMPANY_PAPER_ORDER_SPEC.exposure_limit_error,
+                    cash_limit_error=_COMPANY_PAPER_ORDER_SPEC.cash_limit_error,
+                    metrics_before=metrics_before,
+                )
+                db.execute(
+                    """UPDATE trading_book_order
+                       SET status = 'filled',
+                           filled_quantity = ?,
+                           fill_price_minor_units = ?,
+                           fee_minor_units = ?,
+                           updated_at_ns = ?
+                       WHERE company_id = ? AND order_id = ? AND status = 'open'""",
+                    (
+                        total_qty,
+                        fill_price,
+                        total_fee,
+                        now,
+                        writer.company_id,
+                        str(order_id),
+                    ),
+                )
+                fill_id = (
+                    f"{_COMPANY_PAPER_ORDER_SPEC.fill_id_prefix}-{uuid4().hex[:16]}"
+                )
+                db.execute(
+                    """INSERT INTO trading_book_fill (
+                           fill_id, order_id, binding_id, environment, company_id,
+                           actor_id, external_fill_id, instrument_id, side, quantity,
+                           price_minor_units, fee_minor_units, realized_pnl_minor_units,
+                           filled_at_ns
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        fill_id,
+                        str(order_id),
+                        binding.binding_id,
+                        binding.environment,
+                        writer.company_id,
+                        str(actor_id),
+                        ext_fill_id,
+                        str(instrument_id),
+                        str(side),
+                        total_qty,
+                        fill_price,
+                        total_fee,
+                        realized_net,
+                        now,
+                    ),
+                )
+                _insert_book_valuation_in_tx(
+                    db,
+                    binding,
+                    label=f"{str(side).upper()} {instrument_id}",
+                    mark_prices={str(instrument_id): fill_price},
+                    source="paper_fill",
+                    recorded_at_ns=now,
+                )
+                append_audit_event(
+                    db,
+                    company_id=writer.company_id,
+                    domain="trading",
+                    entity_type="trading_book_fill",
+                    entity_id=fill_id,
+                    event_type=_COMPANY_PAPER_ORDER_SPEC.filled_event_type,
+                    actor_id=str(actor_id),
+                    payload={
+                        "order_id": str(order_id),
+                        "fill_id": fill_id,
+                        "binding_id": binding.binding_id,
+                        "environment": binding.environment,
+                        "instrument_id": str(instrument_id),
+                        "side": str(side),
+                        "quantity": total_qty,
+                        "price_minor_units": fill_price,
+                        "fee_minor_units": total_fee,
+                        "external_order_id": str(external_order_id),
+                        "external_fill_id": ext_fill_id,
+                        "reconciled": True,
+                    },
+                    recorded_at_ns=now,
+                )
+            settled_orders += 1
+        elif cancel is not None and cancel.filled_quantity == 0:
+            with write_uow(writer, tx_lock=tx_lock) as db:
+                changed = db.execute(
+                    """UPDATE trading_book_order
+                       SET status = 'cancelled',
+                           cancelled_at_ns = ?,
+                           cancel_reason = ?,
+                           updated_at_ns = ?
+                       WHERE company_id = ? AND order_id = ? AND status = 'open'""",
+                    (
+                        now,
+                        f"venue:{cancel.outcome}",
+                        now,
+                        writer.company_id,
+                        str(order_id),
+                    ),
+                )
+                if changed.rowcount == 1:
+                    append_audit_event(
+                        db,
+                        company_id=writer.company_id,
+                        domain="trading",
+                        entity_type="trading_book_order",
+                        entity_id=str(order_id),
+                        event_type="company_paper.order_cancelled",
+                        actor_id=str(actor_id),
+                        payload={
+                            "order_id": str(order_id),
+                            "binding_id": binding.binding_id,
+                            "environment": ENV_PAPER,
+                            "external_order_id": str(external_order_id),
+                            "reason": f"venue:{cancel.outcome}",
+                            "reconciled": True,
+                        },
+                        recorded_at_ns=now,
+                    )
+                    cancelled_orders += 1
+        else:
+            unresolved += 1
+
+    return {
+        "settled_orders": settled_orders,
+        "cancelled_orders": cancelled_orders,
+        "unresolved": unresolved,
+    }
 
 
 def _binding_has_paper_soak_evidence(

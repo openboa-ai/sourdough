@@ -369,7 +369,9 @@ class WindowRunDutiesTests(unittest.TestCase):
         from sourdough.runtime.work_kernel import claim_work_run
         from sourdough.trading.company_tools import CompanyTradingTools
         from sourdough.trading.domain import ExecutionTierRefused
-        from sourdough.trading.execution import VenueExecution
+        from sourdough.trading.execution import PaperOrderSizing, VenueExecution
+        from sourdough.trading.quotes import MarketQuote, StaticQuoteProvider
+        from sourdough.trading.reconcile import reconcile_trading_books
 
         with hold_company_writer(
             self.store, self.company, lease_directory=self.leases
@@ -420,13 +422,29 @@ class WindowRunDutiesTests(unittest.TestCase):
 
             # With a bound managed_paper_venue, order submits to the venue and records exact venue fill
             submitted: list[tuple[str, str, int, int]] = []
+            delayed_fills: dict[str, tuple[VenueExecution, ...]] = {}
 
             class _StubManagedVenue:
+                def __init__(self, account) -> None:
+                    self.account = account
+                    self.quote_atoms = 49_000_000
+
                 def observe_account(self, account_id: str):
                     return self.account
 
+                def observe_order_sizing(self, account_id: str):
+                    return PaperOrderSizing(
+                        instrument="BTCUSDT",
+                        base_units_per_lot="0.00001",
+                        quote_currency="USDT",
+                        quote_units_per_whole=10**8,
+                        price_step_per_lot=1_000,
+                        minimum_lots=1,
+                        minimum_notional=5 * 10**8,
+                    )
+
                 def observe_quote(self, account_id: str) -> int:
-                    return 49_000_000
+                    return self.quote_atoms
 
                 def check_order_terms(self, account_id: str, intent):
                     return self.account
@@ -444,6 +462,8 @@ class WindowRunDutiesTests(unittest.TestCase):
                 def read_fills(
                     self, account_id: str, order_id: str, *, account_sync: bool = False
                 ):
+                    if order_id in delayed_fills:
+                        return delayed_fills[order_id]
                     return (
                         VenueExecution(
                             order_id=order_id,
@@ -458,14 +478,52 @@ class WindowRunDutiesTests(unittest.TestCase):
                         ),
                     )
 
-            stub_venue = _StubManagedVenue()
-            stub_venue.account = self.account
+                def read_cancellation(
+                    self, account_id: str, order_id: str, *, account_sync: bool = False
+                ):
+                    return None
+
+            stub_venue = _StubManagedVenue(self.account)
+            cents_quotes = StaticQuoteProvider(
+                {
+                    "BTC-USDT": MarketQuote(
+                        instrument_id="BTC-USDT",
+                        price_minor_units=5_000_000,  # $50,000 in cents (incompatible unit scale!)
+                        observed_at_ns=time_ns(),
+                        source="test_cents_feed",
+                    )
+                }
+            )
             wired = CompanyTradingTools(
                 writer=writer,
                 agent_id=agent_id,
                 run_id=run.run_id,
+                quote_provider=cents_quotes,
                 managed_paper_venue=stub_venue,  # type: ignore[arg-type]
             )
+            # P1-B: read_market_quote returns venue atoms-per-lot (NOT cents-per-whole) for managed instrument
+            quoted = wired.invoke("read_market_quote", {"instrument_id": "BTC-USDT"})
+            self.assertEqual(quoted["price_minor_units"], 49_000_000)
+            self.assertEqual(quoted["source"], "nautilus_managed_venue")
+            self.assertEqual(quoted["quote_units_per_whole"], 10**8)
+
+            # P1-A: Mismatched instrument (ETH-USDT on BTCUSDT managed venue) is rejected before venue.submit
+            with self.assertRaisesRegex(
+                ExecutionTierRefused, "does not match managed venue instrument"
+            ):
+                wired.invoke(
+                    "submit_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "action_id": "act-wrong-inst",
+                        "instrument_id": "ETH-USDT",
+                        "side": "buy",
+                        "quantity": 100,
+                        "limit_minor_units": 50_000_000,
+                    },
+                )
+            self.assertEqual(len(submitted), 0)
+
             # Sell is refused on buy-only Nautilus spot paper venue
             with self.assertRaisesRegex(ExecutionTierRefused, "immediate buy"):
                 wired.invoke(
@@ -494,6 +552,24 @@ class WindowRunDutiesTests(unittest.TestCase):
             self.assertEqual(receipt["status"], "filled")
             self.assertEqual(receipt["fill_price_minor_units"], 49_500_000)
             self.assertEqual(receipt["fee_minor_units"], 1_250)
+
+            # P1-B: reconcile_trading_books NEVER applies cents-per-whole quotes to nautilus-paper-v1 bindings
+            skip_rec = reconcile_trading_books(
+                writer, quote_provider=cents_quotes, managed_paper_venue=None
+            )
+            self.assertEqual(skip_rec["books_marked"], [])
+            venue_rec = reconcile_trading_books(
+                writer,
+                quote_provider=cents_quotes,
+                managed_paper_venue=stub_venue,  # type: ignore[arg-type]
+            )
+            self.assertEqual(len(venue_rec["books_marked"]), 1)
+            # NAV = (100_000_000_000 - 100 * 49_500_000 - 1_250) + 100 * 49_000_000
+            expected_nav = 100_000_000_000 - 100 * 49_500_000 - 1_250 + 100 * 49_000_000
+            self.assertEqual(
+                venue_rec["books_marked"][0]["nav_minor_units"], expected_nav
+            )
+
             # Idempotent replay does NOT re-submit to the venue
             replay = wired.invoke(
                 "submit_company_paper_order",
@@ -508,6 +584,98 @@ class WindowRunDutiesTests(unittest.TestCase):
             )
             self.assertEqual(len(submitted), 1)
             self.assertTrue(replay["replayed"])
+
+            # P1-C: Delayed fill arrives after initial empty read_fills -> reconciled on replay & reconcile_trading_books
+            from sourdough.trading.company_tools import opaque_trading_action_id
+
+            delayed_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-delayed-1"
+            )
+            delayed_order_id = f"cpbo-{delayed_opaque.removeprefix('ordact:')}"
+            delayed_fills[delayed_order_id] = ()
+            open_receipt = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-delayed-1",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 20,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(open_receipt["status"], "open")
+            self.assertEqual(open_receipt["filled_quantity"], 0)
+            # Venue now delivers the late fill -> replay settles it atomically without re-submitting
+            delayed_fills[delayed_order_id] = (
+                VenueExecution(
+                    order_id=delayed_order_id,
+                    account_id=self.account.account_id,
+                    instrument_rules_digest=self.account.instrument_rules_digest,
+                    quantity=20,
+                    limit_minor_units=50_000_000,
+                    fill_id="naut-fill-late-1",
+                    fill_price_minor_units=49_200_000,
+                    fee_minor_units=600,
+                    filled_quantity=20,
+                ),
+            )
+            settled_replay = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-delayed-1",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 20,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(len(submitted), 2)
+            self.assertEqual(settled_replay["status"], "filled")
+            self.assertEqual(settled_replay["filled_quantity"], 20)
+            self.assertEqual(settled_replay["fill_price_minor_units"], 49_200_000)
+            self.assertEqual(settled_replay["fee_minor_units"], 600)
+
+            # Second delayed order is settled via reconcile_trading_books
+            delayed2_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-delayed-2"
+            )
+            delayed2_order_id = f"cpbo-{delayed2_opaque.removeprefix('ordact:')}"
+            delayed_fills[delayed2_order_id] = ()
+            open2 = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-delayed-2",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 10,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(open2["status"], "open")
+            delayed_fills[delayed2_order_id] = (
+                VenueExecution(
+                    order_id=delayed2_order_id,
+                    account_id=self.account.account_id,
+                    instrument_rules_digest=self.account.instrument_rules_digest,
+                    quantity=10,
+                    limit_minor_units=50_000_000,
+                    fill_id="naut-fill-late-2",
+                    fill_price_minor_units=49_100_000,
+                    fee_minor_units=300,
+                    filled_quantity=10,
+                ),
+            )
+            late_rec = reconcile_trading_books(
+                writer,
+                quote_provider=cents_quotes,
+                managed_paper_venue=stub_venue,  # type: ignore[arg-type]
+            )
+            self.assertEqual(late_rec["managed_paper_settled"], 1)
+            self.assertEqual(late_rec["managed_paper_unresolved"], 0)
+
             # Local cancellation on managed Nautilus paper binding is refused
             with self.assertRaisesRegex(
                 ExecutionTierRefused, "reconciled through the venue"

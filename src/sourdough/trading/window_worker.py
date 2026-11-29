@@ -28,6 +28,7 @@ from ..supervisor import announce_ready
 from ..writer_lease import hold_company_writer
 from .engine import VERSION
 from .execution import PaperExecution
+from .ledger import reconcile_managed_paper_orders
 from .nautilus_runtime import paper_venue
 from .quotes import MarketJournalQuoteProvider, MarketQuoteProvider
 from .window import WindowRefused
@@ -242,6 +243,12 @@ def run_paper_window_segment(
                 summary = runtime.step_with_writer(
                     writer,
                     max_dispatches=max_dispatches,
+                    tx_lock=tx_lock,
+                )
+                reconcile_managed_paper_orders(
+                    writer,
+                    venue,
+                    now_ns=read_clock(),
                     tx_lock=tx_lock,
                 )
                 ticks += 1

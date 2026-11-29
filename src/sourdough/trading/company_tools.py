@@ -31,11 +31,17 @@ from .ledger import (
     _compute_unified_book_metrics_in_tx,
     cancel_company_paper_book_order,
     read_trading_book_state_from_db,
+    reconcile_managed_paper_orders,
     submit_company_paper_book_order,
 )
 from .migration import propose_paper_to_live_migration
 from .nautilus_paper import CONNECTOR as NAUTILUS_CONNECTOR
-from .quotes import MarketQuoteProvider, QuoteRefused, normalize_instrument_id
+from .quotes import (
+    MarketQuoteProvider,
+    QuoteRefused,
+    normalize_instrument_id,
+    to_venue_symbol,
+)
 from .reconcile import submit_company_live_book_order
 from .risk import require_trading_risk_clear
 
@@ -333,11 +339,20 @@ class CompanyTradingTools:
             _assert_active_agent(db, self.writer.company_id, self.agent_id)
             require_trading_risk_clear(db, self.writer.company_id, ENV_PAPER)
             existing = db.execute(
-                """SELECT 1 FROM trading_book_order
+                """SELECT status FROM trading_book_order
                    WHERE binding_id = ? AND environment = ? AND action_id = ?""",
                 (binding.binding_id, binding.environment, opaque_action_id),
             ).fetchone()
         if existing is not None:
+            if str(existing[0]) == "open":
+                reconcile_managed_paper_orders(
+                    self.writer,
+                    self.managed_paper_venue,
+                    binding_id=binding.binding_id,
+                    action_id=opaque_action_id,
+                    now_ns=self.clock(),
+                    tx_lock=self.tx_lock,
+                )
             return submit_company_paper_book_order(
                 self.writer,
                 binding_id=binding.binding_id,
@@ -380,6 +395,20 @@ class CompanyTradingTools:
             ):
                 raise ExecutionTierRefused(
                     "Managed paper venue account does not match the active binding"
+                )
+            sizing = venue.observe_order_sizing(binding.account_id)
+            if sizing is None:
+                raise ExecutionTierRefused(
+                    "Managed paper venue order sizing is unavailable"
+                )
+            try:
+                req_sym = to_venue_symbol(norm_instrument)
+                venue_sym = to_venue_symbol(sizing.instrument)
+            except QuoteRefused as exc:
+                raise ExecutionTierRefused(str(exc)) from exc
+            if req_sym != venue_sym:
+                raise ExecutionTierRefused(
+                    f"Instrument '{norm_instrument}' does not match managed venue instrument '{sizing.instrument}'"
                 )
             venue_quote = venue.observe_quote(binding.account_id)
             intent = PaperIntent(
@@ -487,6 +516,50 @@ class CompanyTradingTools:
         if name == "read_market_quote":
             if set(arguments) != {"instrument_id"}:
                 raise ExecutionTierRefused("Invalid read_market_quote arguments")
+            if self.managed_paper_venue is not None:
+                try:
+                    norm = normalize_instrument_id(arguments["instrument_id"])
+                    req_sym = to_venue_symbol(norm)
+                except QuoteRefused as exc:
+                    raise ExecutionTierRefused(str(exc)) from exc
+                with closing(open_reader(self.writer.store)) as db, read_tx(db):
+                    managed_rows = db.execute(
+                        """SELECT account_id FROM execution_environment_binding
+                           WHERE company_id = ? AND tier = ? AND environment = ?
+                             AND status = 'active' AND connector_revision = ?""",
+                        (
+                            self.writer.company_id,
+                            TIER_COMPANY_PAPER,
+                            ENV_PAPER,
+                            NAUTILUS_CONNECTOR,
+                        ),
+                    ).fetchall()
+                for (acct_id,) in managed_rows:
+                    try:
+                        sizing = self.managed_paper_venue.observe_order_sizing(
+                            str(acct_id)
+                        )
+                        if (
+                            sizing is not None
+                            and to_venue_symbol(sizing.instrument) == req_sym
+                        ):
+                            venue_price = self.managed_paper_venue.observe_quote(
+                                str(acct_id)
+                            )
+                            return {
+                                "instrument_id": norm,
+                                "price_minor_units": venue_price,
+                                "observed_at_ns": self.clock(),
+                                "source": "nautilus_managed_venue",
+                                "quote_currency": sizing.quote_currency,
+                                "quote_units_per_whole": sizing.quote_units_per_whole,
+                                "base_units_per_lot": sizing.base_units_per_lot,
+                                "price_step_per_lot": sizing.price_step_per_lot,
+                                "minimum_lots": sizing.minimum_lots,
+                                "minimum_notional": sizing.minimum_notional,
+                            }
+                    except (VenueRefused, QuoteRefused, TimeoutError):
+                        continue
             return self._require_fresh_quote(
                 arguments["instrument_id"], max_age_ns=self.max_quote_age_ns
             )

@@ -15,6 +15,7 @@ from ..storage.db import open_reader, read_tx
 from ..storage.schema import is_domain_installed
 from ..supervisor import SupervisionResult
 from .execution import reopen_binding
+from .ledger import reconcile_managed_paper_orders
 from .nautilus_runtime import (
     PAPER_ACTIVATION_LIMIT_SECONDS,
     PAPER_READY_SECONDS,
@@ -100,7 +101,13 @@ def register_window_duties(
         context.writer.verify_for(context.writer.store, context.company_id)
         venue = paper_venue(context.writer.store, engine_directory)
         BoundedVenueCoordinator(context.writer.store, venue).verify_independence()
-        settled_orders = 0
+        reconciled = reconcile_managed_paper_orders(
+            context.writer,
+            venue,
+            now_ns=context.now_ns,
+            tx_lock=context.tx_lock,
+        )
+        settled_orders = reconciled["settled_orders"]
         unresolved = 0
         with closing(open_reader(context.writer.store)) as db, read_tx(db):
             if is_domain_installed(db, "trading"):

@@ -30,6 +30,7 @@ from .domain import (
     _require_positive_int,
     _require_safe_id,
 )
+from .execution import PaperExecution, VenueRefused
 from .external_venue import (
     ExternalFillRecord,
     ExternalOrderReplyUnknown,
@@ -39,9 +40,11 @@ from .external_venue import (
 )
 from .ledger import (
     read_trading_book_state_from_db,
+    reconcile_managed_paper_orders,
     record_live_book_order_fill,
     record_trading_book_valuation,
 )
+from .nautilus_paper import CONNECTOR as NAUTILUS_CONNECTOR
 from .quotes import (
     MarketQuoteProvider,
     QuoteRefused,
@@ -424,12 +427,27 @@ def reconcile_trading_books(
     *,
     quote_provider: MarketQuoteProvider | None = None,
     live_venue_resolver: Callable[[str], ExternalVenueAdapter | None] | None = None,
+    managed_paper_venue: PaperExecution | None = None,
     max_quote_age_ns: int = 60 * 10**9,
     now_ns: int | None = None,
+    tx_lock: object | None = None,
 ) -> dict[str, Any]:
-    """Run live venue outbox recovery, external drift detection, and mark-to-market valuations."""
+    """Run live venue outbox recovery, managed paper order settlement, drift detection, and MTM."""
     writer.verify()
     now = time_ns() if now_ns is None else now_ns
+    if managed_paper_venue is not None:
+        managed_paper_summary = reconcile_managed_paper_orders(
+            writer,
+            managed_paper_venue,
+            now_ns=now,
+            tx_lock=tx_lock,
+        )
+    else:
+        managed_paper_summary = {
+            "settled_orders": 0,
+            "cancelled_orders": 0,
+            "unresolved": 0,
+        }
 
     with closing(open_reader(writer.store)) as db, read_tx(db):
         if _identity(db) != writer.company_id:
@@ -440,15 +458,18 @@ def reconcile_trading_books(
                 "books_marked": [],
                 "live_actions_reconciled": 0,
                 "live_fills_booked": 0,
+                "managed_paper_settled": 0,
+                "managed_paper_cancelled": 0,
+                "managed_paper_unresolved": 0,
                 "drift_detected": False,
                 "restrictions_applied": [],
                 "reconciled_at_ns": now,
             }
 
         active_bindings = [
-            (str(r[0]), str(r[1]), str(r[2]))
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4]))
             for r in db.execute(
-                """SELECT binding_id, tier, environment
+                """SELECT binding_id, tier, environment, connector_revision, account_id
                    FROM execution_environment_binding
                    WHERE company_id = ? AND status = 'active'
                      AND tier IN (?, ?)
@@ -581,7 +602,7 @@ def reconcile_trading_books(
             if isinstance(b_id, str) and isinstance(sym, str):
                 symbols_by_binding.setdefault(b_id, set()).add(sym)
 
-        for bid, tier, env in active_bindings:
+        for bid, tier, env, _connector_rev, _acct_id in active_bindings:
             if tier != TIER_COMPANY_LIVE or env != ENV_LIVE:
                 continue
             adapter = live_venue_resolver(bid)
@@ -632,8 +653,8 @@ def reconcile_trading_books(
 
     # 3. Mark-to-Market active Paper (including Shadow Benchmarks) and Live books!
     books_marked: list[dict[str, Any]] = []
-    if quote_provider is not None:
-        for bid, _tier, _env in active_bindings:
+    if quote_provider is not None or managed_paper_venue is not None:
+        for bid, _tier, _env, connector_rev, acct_id in active_bindings:
             with closing(open_reader(writer.store)) as db, read_tx(db):
                 book = read_trading_book_state_from_db(db, writer.company_id, bid)
             if book is None:
@@ -645,14 +666,29 @@ def reconcile_trading_books(
             ]
             if not open_instruments:
                 continue
-            quotes = quote_provider.latest_quotes(open_instruments)
             fresh_marks: dict[str, int] = {}
-            for inst in open_instruments:
-                q = quotes.get(inst)
-                if q is not None and q.is_fresh(
-                    now_ns=now, max_age_ns=max_quote_age_ns
-                ):
-                    fresh_marks[inst] = q.price_minor_units
+            if connector_rev == NAUTILUS_CONNECTOR:
+                # Managed Nautilus bindings use quote atoms per lot; never apply
+                # cents-per-whole quote_provider prices to them.
+                if managed_paper_venue is not None:
+                    try:
+                        sizing = managed_paper_venue.observe_order_sizing(acct_id)
+                        if sizing is not None:
+                            venue_sym = to_venue_symbol(sizing.instrument)
+                            venue_px = managed_paper_venue.observe_quote(acct_id)
+                            for inst in open_instruments:
+                                if to_venue_symbol(inst) == venue_sym:
+                                    fresh_marks[inst] = venue_px
+                    except (VenueRefused, QuoteRefused, TimeoutError):
+                        pass
+            elif quote_provider is not None:
+                quotes = quote_provider.latest_quotes(open_instruments)
+                for inst in open_instruments:
+                    q = quotes.get(inst)
+                    if q is not None and q.is_fresh(
+                        now_ns=now, max_age_ns=max_quote_age_ns
+                    ):
+                        fresh_marks[inst] = q.price_minor_units
             if not fresh_marks:
                 continue
             val = record_trading_book_valuation(
@@ -662,6 +698,7 @@ def reconcile_trading_books(
                 mark_prices=fresh_marks,
                 source="market_mark",
                 now_ns=now,
+                tx_lock=tx_lock,
             )
             books_marked.append(
                 {
@@ -678,6 +715,9 @@ def reconcile_trading_books(
         "books_marked": books_marked,
         "live_actions_reconciled": live_actions_reconciled,
         "live_fills_booked": live_fills_booked,
+        "managed_paper_settled": managed_paper_summary["settled_orders"],
+        "managed_paper_cancelled": managed_paper_summary["cancelled_orders"],
+        "managed_paper_unresolved": managed_paper_summary["unresolved"],
         "drift_detected": drift_detected,
         "restrictions_applied": restrictions_applied,
         "reconciled_at_ns": now,
