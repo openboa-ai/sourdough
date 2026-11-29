@@ -363,6 +363,242 @@ class WindowRunDutiesTests(unittest.TestCase):
         self.assertEqual(len(res.executed_runs), 1)
         self.assertEqual(res.runs_at_end, 1)
 
+    def test_managed_nautilus_paper_order_routes_to_venue_and_fails_closed_without_venue(
+        self,
+    ):
+        from sourdough.runtime.work_kernel import claim_work_run
+        from sourdough.trading.company_tools import CompanyTradingTools
+        from sourdough.trading.domain import ExecutionTierRefused
+        from sourdough.trading.execution import VenueExecution
+
+        with hold_company_writer(
+            self.store, self.company, lease_directory=self.leases
+        ) as writer:
+            with closing(open_writer(self.store, lease=writer)) as conn, write_tx(conn):
+                agent_id = str(
+                    conn.execute(
+                        "SELECT id FROM agent WHERE company_id = ? LIMIT 1",
+                        (self.company,),
+                    ).fetchone()[0]
+                )
+                item, _ = create_work_item(
+                    conn,
+                    company_id=self.company,
+                    owner_agent_id=agent_id,
+                    duty_kind="quant.paper_decision",
+                    source_kind="manual",
+                    source_id="managed-venue-test",
+                    now_ns=time_ns(),
+                )
+                run = claim_work_run(
+                    conn,
+                    company_id=self.company,
+                    work_item_id=item.work_item_id,
+                    lease_owner="test-worker",
+                    lease_ttl_ns=60_000_000_000,
+                    now_ns=time_ns(),
+                )
+
+            # Without a bound managed_paper_venue, trading a nautilus-paper-v1 binding MUST fail closed
+            unwired = CompanyTradingTools(
+                writer=writer, agent_id=agent_id, run_id=run.run_id
+            )
+            with self.assertRaisesRegex(
+                ExecutionTierRefused, "active managed paper venue"
+            ):
+                unwired.invoke(
+                    "submit_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "action_id": "act-unwired",
+                        "instrument_id": "BTC-USDT",
+                        "side": "buy",
+                        "quantity": 100,
+                        "limit_minor_units": 50_000_000,
+                    },
+                )
+
+            # With a bound managed_paper_venue, order submits to the venue and records exact venue fill
+            submitted: list[tuple[str, str, int, int]] = []
+
+            class _StubManagedVenue:
+                def observe_account(self, account_id: str):
+                    return self.account
+
+                def observe_quote(self, account_id: str) -> int:
+                    return 49_000_000
+
+                def check_order_terms(self, account_id: str, intent):
+                    return self.account
+
+                def submit(self, order_id: str, account_id: str, intent) -> None:
+                    submitted.append(
+                        (
+                            order_id,
+                            account_id,
+                            intent.quantity,
+                            intent.limit_minor_units,
+                        )
+                    )
+
+                def read_fills(
+                    self, account_id: str, order_id: str, *, account_sync: bool = False
+                ):
+                    return (
+                        VenueExecution(
+                            order_id=order_id,
+                            account_id=account_id,
+                            instrument_rules_digest=self.account.instrument_rules_digest,
+                            quantity=100,
+                            limit_minor_units=50_000_000,
+                            fill_id="naut-fill-1",
+                            fill_price_minor_units=49_500_000,
+                            fee_minor_units=1_250,
+                            filled_quantity=100,
+                        ),
+                    )
+
+            stub_venue = _StubManagedVenue()
+            stub_venue.account = self.account
+            wired = CompanyTradingTools(
+                writer=writer,
+                agent_id=agent_id,
+                run_id=run.run_id,
+                managed_paper_venue=stub_venue,  # type: ignore[arg-type]
+            )
+            # Sell is refused on buy-only Nautilus spot paper venue
+            with self.assertRaisesRegex(ExecutionTierRefused, "immediate buy"):
+                wired.invoke(
+                    "submit_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "action_id": "act-sell",
+                        "instrument_id": "BTC-USDT",
+                        "side": "sell",
+                        "quantity": 100,
+                        "limit_minor_units": 50_000_000,
+                    },
+                )
+            receipt = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-buy-1",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 100,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(len(submitted), 1)
+            self.assertEqual(receipt["status"], "filled")
+            self.assertEqual(receipt["fill_price_minor_units"], 49_500_000)
+            self.assertEqual(receipt["fee_minor_units"], 1_250)
+            # Idempotent replay does NOT re-submit to the venue
+            replay = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-buy-1",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 100,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(len(submitted), 1)
+            self.assertTrue(replay["replayed"])
+            # Local cancellation on managed Nautilus paper binding is refused
+            with self.assertRaisesRegex(
+                ExecutionTierRefused, "reconciled through the venue"
+            ):
+                wired.invoke(
+                    "cancel_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "order_id": receipt["order_id"],
+                    },
+                )
+
+    def test_window_worker_preserves_advancing_live_clock_inside_duty_execution(self):
+        from sourdough.runtime.engine import CompanyRuntime
+
+        now = time_ns()
+        opens = now + 10 * 10**9
+        closes = opens + 600 * 10**9
+        plan = WindowPlan(
+            window_id="win-live-clock",
+            binding_revision=self.binding.binding_revision,
+            operating_revision="op-1",
+            evaluation_mandate_revision="eval-1",
+            source_revision=VALUATION_SOURCE_REVISION,
+            valuation_revision=BEST_BID_POLICY,
+            cost_inventory_revision="cost-1",
+            execution_assumptions_revision="exec-1",
+            cash_reference_revision="cash-1",
+            contingency_revision="cont-1",
+            opens_ns=opens,
+            closes_ns=closes,
+            cadence_ns=60 * 10**9,
+            minimum_observations=2,
+            max_exposure_minor=10_000_000_000,
+            max_spend_minor=100_000,
+            max_drawdown_bps=500,
+            hurdle_bps=10,
+            agent_turn_limit=1,
+        )
+        with hold_company_writer(
+            self.store, self.company, lease_directory=self.leases
+        ) as writer:
+            registered = register_window(writer, plan)
+
+        class _FakeSampler:
+            def __init__(self, directory, window_id, observe_through_ns):
+                pass
+
+            @contextmanager
+            def activate(self, writer, venue, *, tx_lock=None):
+                yield registered
+
+        step_kwargs_seen: list[dict] = []
+        orig_step = CompanyRuntime.step_with_writer
+
+        def _spy_step(runtime_self, writer, **kwargs):
+            step_kwargs_seen.append(dict(kwargs))
+            return orig_step(runtime_self, writer, **kwargs)
+
+        ticks = iter([opens + 1, opens + 2, opens + 3, closes + 1])
+        last_t = closes + 1
+
+        def _advancing_clock() -> int:
+            nonlocal last_t
+            try:
+                last_t = next(ticks)
+            except StopIteration:
+                pass
+            return last_t
+
+        with patch.object(CompanyRuntime, "step_with_writer", _spy_step):
+            run_paper_window_segment(
+                self.store,
+                self.company,
+                self.engine,
+                plan.window_id,
+                observe_through_ns=closes,
+                start_work_before_ns=closes - 150 * 10**9,
+                budget_from=0,
+                turn_budget=1,
+                idle_seconds=0,
+                lease_directory=self.leases,
+                domain_plugins=(TradingDomainPlugin(),),
+                clock=_advancing_clock,
+                poll_interval_seconds=0.01,
+                sampler_factory=_FakeSampler,
+            )
+        self.assertGreaterEqual(len(step_kwargs_seen), 1)
+        # step_with_writer must NOT receive a frozen now_ns override
+        self.assertNotIn("now_ns", step_kwargs_seen[0])
+
     def test_whitespace_padded_identifiers_and_overflow_timestamps_are_refused(self):
         with self.assertRaises(WindowRefused):
             WindowPlan(

@@ -40,7 +40,7 @@ from .credentials import (
 )
 from .domain import ENV_EXTERNAL_TEST, ExecutionTierRefused
 from .engine import EngineRefused, prepare_engine
-from .execution import BindingRefused, VenueRefused
+from .execution import BindingRefused, PaperExecution, VenueRefused
 from .external_venue import (
     ExternalEnvironmentMismatch,
     ExternalOrderReplyUnknown,
@@ -363,7 +363,10 @@ def register_trading_subcommands(
 def handle_trading_cli_command(
     args: argparse.Namespace,
     *,
-    plugin_factory: Callable[[MarketQuoteProvider | None], DomainPlugin] | None = None,
+    plugin_factory: Callable[
+        [MarketQuoteProvider | None, PaperExecution | None], DomainPlugin
+    ]
+    | None = None,
 ) -> int | None:
     if args.command not in TRADING_CLI_COMMANDS:
         return None
@@ -394,7 +397,10 @@ def handle_trading_cli_command(
 def _dispatch_trading_command(
     args: argparse.Namespace,
     *,
-    plugin_factory: Callable[[MarketQuoteProvider | None], DomainPlugin] | None = None,
+    plugin_factory: Callable[
+        [MarketQuoteProvider | None, PaperExecution | None], DomainPlugin
+    ]
+    | None = None,
 ) -> int:
     if args.command == "run-paper-window":
         result = _run_paper_window(args)

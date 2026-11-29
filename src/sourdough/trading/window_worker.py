@@ -27,6 +27,7 @@ from ..runtime.registry import RuntimeRefused
 from ..supervisor import announce_ready
 from ..writer_lease import hold_company_writer
 from .engine import VERSION
+from .execution import PaperExecution
 from .nautilus_runtime import paper_venue
 from .quotes import MarketJournalQuoteProvider, MarketQuoteProvider
 from .window import WindowRefused
@@ -90,22 +91,41 @@ def _resolve_journal_quote_provider(directory: Path) -> MarketQuoteProvider | No
 
 def _resolve_plugins(
     quote_provider: MarketQuoteProvider | None,
+    managed_paper_venue: PaperExecution,
     *,
     domain_plugins: Sequence[DomainPlugin] | None,
-    plugin_factory: Callable[[MarketQuoteProvider | None], DomainPlugin] | None,
+    plugin_factory: Callable[
+        [MarketQuoteProvider | None, PaperExecution | None], DomainPlugin
+    ]
+    | None,
 ) -> tuple[DomainPlugin, ...]:
     if domain_plugins is not None:
-        return tuple(domain_plugins)
+        resolved_explicit: list[DomainPlugin] = []
+        for plugin in domain_plugins:
+            binder = getattr(plugin, "with_window_context", None)
+            if callable(binder):
+                resolved_explicit.append(
+                    binder(
+                        quote_provider=quote_provider,
+                        managed_paper_venue=managed_paper_venue,
+                    )
+                )
+            else:
+                resolved_explicit.append(plugin)
+        return tuple(resolved_explicit)
     if plugin_factory is not None:
-        return (plugin_factory(quote_provider),)
+        return (plugin_factory(quote_provider, managed_paper_venue),)
     loaded = load_domain_plugins()
-    if quote_provider is None:
-        return loaded
     resolved: list[DomainPlugin] = []
     for plugin in loaded:
-        binder = getattr(plugin, "with_quote_provider", None)
+        binder = getattr(plugin, "with_window_context", None)
         if callable(binder):
-            resolved.append(binder(quote_provider))
+            resolved.append(
+                binder(
+                    quote_provider=quote_provider,
+                    managed_paper_venue=managed_paper_venue,
+                )
+            )
         else:
             resolved.append(plugin)
     return tuple(resolved)
@@ -128,7 +148,10 @@ def run_paper_window_segment(
     lease_directory: Path | None = None,
     adapter_registry: AgentAdapterRegistry | None = None,
     domain_plugins: Sequence[DomainPlugin] | None = None,
-    plugin_factory: Callable[[MarketQuoteProvider | None], DomainPlugin] | None = None,
+    plugin_factory: Callable[
+        [MarketQuoteProvider | None, PaperExecution | None], DomainPlugin
+    ]
+    | None = None,
     clock: Callable[[], int] | None = None,
     poll_interval_seconds: float = 0.25,
     sampler_factory: Callable[[Path, str, int], WindowSampler] = WindowSampler,
@@ -151,8 +174,10 @@ def run_paper_window_segment(
     read_clock = clock or time_ns
     overrides = _load_profile_overrides(profiles_json)
     quote_provider = _resolve_journal_quote_provider(directory)
+    venue = paper_venue(store, directory)
     plugins = _resolve_plugins(
         quote_provider,
+        venue,
         domain_plugins=domain_plugins,
         plugin_factory=plugin_factory,
     )
@@ -179,7 +204,6 @@ def run_paper_window_segment(
         lease_directory=lease_directory,
         expected_store_key=expected_store_key,
     ) as writer:
-        venue = paper_venue(store, directory)
         sampler = sampler_factory(directory, window_id, observe_through_ns)
         with sampler.activate(writer, venue, tx_lock=tx_lock) as window:
             if ready_fd is not None:
@@ -219,7 +243,6 @@ def run_paper_window_segment(
                     writer,
                     max_dispatches=max_dispatches,
                     tx_lock=tx_lock,
-                    now_ns=now_ns,
                 )
                 ticks += 1
                 executed.extend(summary.executed_runs)
