@@ -8,8 +8,8 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 import threading
 
-from ..general_ledger import JournalEntry, JournalLine, post_journal
-from ..writer_lease import WriterLease
+from ..finance.ledger import JournalEntry, JournalLine, post_journal
+from ..storage.lease import WriterLease
 from .protocol import (
     PROVIDER_ANTHROPIC,
     PROVIDER_CODE_PLANE,

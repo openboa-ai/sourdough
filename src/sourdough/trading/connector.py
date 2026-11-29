@@ -17,7 +17,7 @@ from ..connectors.protocol import (
     ConnectorResponse,
     OperationSpec,
 )
-from ..secret_vault import MaskedSecret, MaskedSecretBundle
+from ..security.vault import MaskedSecret, MaskedSecretBundle
 from .binance_venue import (
     MARKET_SPOT,
     BinanceVenueAdapter,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .accounts import open_agent_sandbox
 from .company_tools import opaque_trading_action_id
 from .domain import ExecutionTierRefused

@@ -7,9 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.runtime.registry import DutyContext, DutyRegistry
-from sourdough.runtime.work_kernel import WorkItem, WorkRun
+from sourdough.work import WorkItem, WorkRun
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.fund_returns import ReturnScope, measure
 from sourdough.trading.funding import (
@@ -36,7 +36,7 @@ from sourdough.trading.strategy_comparison import (
     verify_arm_isolation,
     verify_pit_manifest,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _statement_from_fund_returns(

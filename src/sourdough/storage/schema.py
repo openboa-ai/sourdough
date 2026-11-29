@@ -12,7 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from time import time_ns
 
-from ..contracts import SchemaPackDescriptor
+from .contracts import SchemaPackDescriptor
 from .conn import SCHEMA_VERSION, StorageRefused
 from .kernel import append_audit_event
 
@@ -57,13 +57,19 @@ def _discover_schema_pack_descriptors() -> tuple[
                 continue
             sub_name = info.name.rsplit(".", 1)[-1]
             if sub_name in descriptors or sub_name in (
+                "security",
                 "storage",
-                "runtime",
-                "ipc",
+                "finance",
+                "work",
+                "desk",
+                "company",
+                "collaboration",
+                "learning",
+                "ops",
                 "agent_runtime",
                 "connectors",
-                "learning",
-                "trials",
+                "runtime",
+                "ipc",
             ):
                 continue
             schema_mod_name = f"{info.name}.schema"
@@ -87,7 +93,10 @@ def discovered_domains() -> tuple[str, ...]:
     return ("core", *extras)
 
 
-VALID_DOMAINS: tuple[str, ...] = ("core", "trading")
+def __getattr__(name: str) -> object:
+    if name == "VALID_DOMAINS":
+        return discovered_domains()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def canonical_domain_name(domain: str) -> str:

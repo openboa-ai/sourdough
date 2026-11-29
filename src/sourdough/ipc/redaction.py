@@ -18,7 +18,7 @@ from ..learning import (
     opaque_one_agent_delta_id,
     opaque_one_agent_method_id,
 )
-from ..runtime.work_kernel import WORK_DECISION_ACTION_KINDS
+from ..work import WORK_DECISION_ACTION_KINDS
 
 AUDIT_ONE_AGENT_ENTITY_TYPES: frozenset[str] = frozenset(
     {"method_delta", "method_activation", "method_qualification"}

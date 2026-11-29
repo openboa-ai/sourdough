@@ -19,7 +19,7 @@ from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from ..board_control import (
+from ..company.governance import (
     CANCEL_WORK,
     CEO_CHAT_COMMAND,
     CHECKPOINT_COMMAND,
@@ -48,7 +48,8 @@ from ..board_control import (
     resolve_board_access,
     submit_decision_answer,
 )
-from ..company import FoundingRefused, _identity
+from ..company.founding import FoundingRefused
+from ..storage.company_identity import read_company_identity as _identity
 from ..runtime.domains import (
     CommandDescriptor,
     CommandDispatchContext,
@@ -61,8 +62,8 @@ from ..storage.db import StorageRefused, open_reader, read_tx
 from ..storage.kernel import max_event_seq
 from ..storage.restrictions import count_active_restrictions
 from ..storage.schema import installed_domains
-from ..work_projection import read_local_board_timeline_with_seq
-from ..writer_lease import WriterLease, WriterRefused, hold_company_writer
+from .projections.work_timeline import read_local_board_timeline_with_seq
+from ..storage.lease import WriterLease, WriterRefused, hold_company_writer
 from .projections import (
     AUDIT_ONE_AGENT_ENTITY_TYPES,
     CORE_CLIENT_PROJECTIONS,

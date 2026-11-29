@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from sourdough.agent_desk import desk_directory
+from sourdough.desk.workspace import desk_directory
 from sourdough.agent_runtime import (
     PROVIDER_CODEX_CLI,
     AgentProfileBinding,
@@ -23,8 +23,8 @@ from sourdough.agent_runtime import (
     hydrate_shift_context,
 )
 from sourdough.agent_runtime.codex_cli import confinement_arguments
-from sourdough.duty_run import DutyRefused
-from sourdough.runtime.work_kernel import RunFenced
+from sourdough.work.claims import DutyRefused
+from sourdough.work import RunFenced
 
 _FAKE_CODEX_SCRIPT = """\
 import json
@@ -343,7 +343,7 @@ class CodexCliBridgeTests(unittest.TestCase):
     def test_codex_cli_posts_gl_on_fatal_exit0_with_usage(self) -> None:
         from contextlib import closing
         from sourdough.agent_runtime import AgentAdapterRegistry
-        from sourdough.company import FoundingTerms, found
+        from sourdough.company.founding import FoundingTerms, found
         from sourdough.runtime import (
             CompanyRuntime,
             build_production_duty_registry,

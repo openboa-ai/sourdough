@@ -11,7 +11,7 @@ from time import time_ns
 from typing import Any, Literal, TypeVar
 
 import sourdough.storage.kernel as _storage_kernel
-from ..contracts import WriterLeaseProtocol
+from .contracts import WriterLeaseProtocol
 from ..errors import CommandInProgressError
 from .db import scoped_reader, write_uow
 from .kernel import CommandConflict, CommandReceipt

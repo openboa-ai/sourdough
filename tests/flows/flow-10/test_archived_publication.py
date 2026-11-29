@@ -10,18 +10,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 
-from sourdough.company_assets import Selection, publish_selection
-from sourdough.duty_run import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
-from sourdough.retirement import (
+from sourdough.collaboration.assets import Selection, publish_selection
+from sourdough.work.claims import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
     retire_agent,
 )
-from sourdough.runtime.work_kernel import RunFenced
+from sourdough.work import RunFenced
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.supervisor import supervise_worker
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ops.supervisor import supervise_worker
+from sourdough.storage.lease import hold_company_writer
 
 from test_flow import cli, rows, seed_assessment_reviews
 
@@ -35,17 +35,17 @@ from hashlib import sha256
 from pathlib import Path
 from time import time_ns
 
-from sourdough.agent_desk import resolve_desk, save_draft
-from sourdough.company_assets import (
+from sourdough.desk.workspace import resolve_desk, save_draft
+from sourdough.collaboration.assets import (
     Selection,
     discover_project_references,
     project_access,
     publish_selection,
     read_shared_asset,
 )
-from sourdough.duty_run import ASSESSMENT_REVIEW, WorkRunClaim
-from sourdough.employment import employment_cutoff
-from sourdough.runtime.work_kernel import (
+from sourdough.work.claims import ASSESSMENT_REVIEW, WorkRunClaim
+from sourdough.work.employment import employment_cutoff
+from sourdough.work import (
     DecisionEvidence,
     claim_work_run,
     complete_work_run,
@@ -53,8 +53,8 @@ from sourdough.runtime.work_kernel import (
     sync_duty_terminal,
 )
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.supervisor import announce_ready
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ops.supervisor import announce_ready
+from sourdough.storage.lease import hold_company_writer
 
 
 def main() -> int:

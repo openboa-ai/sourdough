@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ..errors import DomainRefused
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 
 
 VERSION = "1.231.0"

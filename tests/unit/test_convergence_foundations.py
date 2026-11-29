@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from unittest.mock import patch
 
-from sourdough.agent_desk import (
+from sourdough.desk.workspace import (
     _active_scratch_run_ids,
     allocate_run_scratch,
     scratch_directory,
@@ -25,17 +25,19 @@ from sourdough.agent_runtime.protocol import (
     _is_fatal_tool_exception,
     _is_recoverable_tool_exception,
 )
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BoardControlConflict,
     BoardControlRefused,
-    _CommandExecution,
-    _outcome_from_receipt,
-    _run_idempotent_board_command,
     apply_company_restriction,
     bind_board_principal,
 )
+from sourdough.company.governance.access import (
+    _CommandExecution,
+    _outcome_from_receipt,
+)
+from sourdough.company.governance.commands import _run_idempotent_board_command
 from sourdough.cli import main as cli_main
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors.protocol import (
     ConnectorIndeterminate,
     ConnectorManifest,
@@ -51,7 +53,7 @@ from sourdough.connectors.registry import (
     issue_connector_admission,
     register_connector_binding,
 )
-from sourdough.duty_run import WorkRunClaim
+from sourdough.work.claims import WorkRunClaim
 from sourdough.errors import (
     AuthorizationRefused,
     ConflictRefused,
@@ -60,21 +62,21 @@ from sourdough.errors import (
     SourdoughError,
     TransientTransportError,
 )
-from sourdough.evidence_review import ReviewRuleRefused
+from sourdough.ops.change_review.rules import ReviewRuleRefused
 from sourdough.learning.models import MethodRefused
-from sourdough.runtime.hybrid_execution import (
+from sourdough.runtime.hybrid import (
     DeterministicControlPlaneGate,
     HybridControlGateDenied,
     PlaneExecutionProposal,
 )
-from sourdough.runtime.kernel import (
+from sourdough.work import (
     DecisionEvidence,
     RunFenced,
     WorkKernelRefused,
     claim_work_run,
     create_work_item,
 )
-from sourdough.secret_vault import InMemorySecretVault
+from sourdough.security.vault import InMemorySecretVault
 from sourdough.storage.db import StorageRefused, scoped_reader, write_uow
 from sourdough.storage.kernel import CommandReceipt, admit_command_receipt
 from sourdough.storage.restrictions import (
@@ -100,7 +102,7 @@ from sourdough.trading.plugin import (
     TradingDomainPlugin,
     _no_trading_risk_restriction,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
 
@@ -371,7 +373,7 @@ class LiveBugRegressionTests(unittest.TestCase):
 
             # A real sqlite3.Error while querying an open store must NOT collapse to set().
             with patch(
-                "sourdough.desk_layout._has_table",
+                "sourdough.desk.paths._has_table",
                 side_effect=sqlite3.OperationalError("simulated disk I/O error"),
             ):
                 with self.assertRaises(sqlite3.OperationalError):

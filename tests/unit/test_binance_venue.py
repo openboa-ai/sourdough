@@ -11,7 +11,7 @@ from sourdough.trading.binance_venue import (
     BinanceVenueAdapter,
     BinanceVenueConfig,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.credentials import InMemoryTestCredentialProvider
 from sourdough.trading.domain import ENV_EXTERNAL_TEST, ENV_LIVE, ENV_PAPER
 from sourdough.trading.external_venue import (
@@ -20,7 +20,7 @@ from sourdough.trading.external_venue import (
     ExternalVenueRefused,
 )
 from sourdough.trading.venue_qualification import run_binance_testnet_qualification
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class BinanceVenueTests(unittest.TestCase):

@@ -4,7 +4,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingRefused, FoundingTerms, found, reopen
+from sourdough.company.founding import FoundingRefused, FoundingTerms, found, reopen
 from sourdough.storage.db import (
     SCHEMA_VERSION,
     StorageRefused,

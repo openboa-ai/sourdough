@@ -8,12 +8,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.board_control import apply_company_restriction, clear_company_restriction
-from sourdough.company import FoundingRefused, FoundingTerms, found
+from sourdough.company.governance import (
+    apply_company_restriction,
+    clear_company_restriction,
+)
+from sourdough.company.founding import FoundingRefused, FoundingTerms, found
 from sourdough.trading import TradingDomainPlugin
 from sourdough.trading.risk import TRADING_RISK_CAUSE_CATEGORY, TradingRestrictionGuard
-from sourdough.work_projection import read_local_board_timeline
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ipc.projections.work_timeline import read_local_board_timeline
+from sourdough.storage.lease import hold_company_writer
 
 
 class BoardTimeline(unittest.TestCase):
@@ -177,7 +180,8 @@ class BoardTimeline(unittest.TestCase):
         with self.assertRaisesRegex(FoundingRefused, "identity mismatch"):
             read_local_board_timeline(self.store, "another-company")
         with patch(
-            "sourdough.work_projection.os.geteuid", return_value=os.geteuid() + 1
+            "sourdough.ipc.projections.work_timeline.os.geteuid",
+            return_value=os.geteuid() + 1,
         ):
             with self.assertRaisesRegex(FoundingRefused, "store owner"):
                 read_local_board_timeline(self.store, self.receipt.company_id)

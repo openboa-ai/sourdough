@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from zipfile import ZipFile
 
-from sourdough.agent_desk import (
+from sourdough.desk.workspace import (
     LEGACY_DESK_LIMITS,
     PRODUCTION_DESK_LIMITS,
     DeskLimits,
@@ -25,13 +25,13 @@ from sourdough.agent_desk import (
     resolve_desk,
     save_draft,
 )
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     bind_board_principal,
     execute_cut_checkpoint_command,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import (
     Selection,
     assign_project,
     discover_project_references,
@@ -39,14 +39,14 @@ from sourdough.company_assets import (
     read_shared_asset,
 )
 from sourdough.storage.checkpoint import checkpoint_company, inspect_company_checkpoint
-from sourdough.company_restore import restore_core_checkpoint
-from sourdough.duty_run import DutyRefused, WorkRunClaim, resolve_run
-from sourdough.sandbox import (
+from sourdough.ops.restore import restore_core_checkpoint
+from sourdough.work.claims import DutyRefused, WorkRunClaim, resolve_run
+from sourdough.desk.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     claim_work_run,
     complete_work_run,
@@ -55,7 +55,7 @@ from sourdough.runtime.work_kernel import (
 )
 from sourdough.storage.checkpoint import CheckpointRefused, checkpoint_store
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class AgentDeskAndCheckpointV2Tests(unittest.TestCase):

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from sourdough.trading.accounts import open_company_paper_book
 from sourdough.trading.ledger import submit_company_paper_book_order
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

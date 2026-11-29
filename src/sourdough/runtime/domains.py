@@ -12,20 +12,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-from ..contracts import (
+from ..storage.contracts import (
     RestoreDomainGuard as RestoreDomainGuard,
     RestrictionClearContext as RestrictionClearContext,
     RestrictionClearHook as RestrictionClearHook,
     RestrictionGuard as RestrictionGuard,
 )
 from ..errors import DomainRefused
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .registry import DutyDescriptor, RuntimeRefused
 
 if TYPE_CHECKING:
     from ..agent_runtime.protocol import AgentProfileBinding, ToolHandler, ToolSpec
     from ..agent_runtime.registry import AgentAdapterRegistry
-    from ..board_control import AuthorizeBoard, BoardCommandOutcome
+    from ..company.governance import AuthorizeBoard, BoardCommandOutcome
     from .shift_runner import ShiftRunner
 
     ProfileBindingLookup = (

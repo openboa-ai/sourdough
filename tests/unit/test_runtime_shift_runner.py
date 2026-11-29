@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from sourdough.agent_desk import desk_directory, scratch_directory
+from sourdough.desk.workspace import desk_directory, scratch_directory
 from sourdough.agent_runtime import (
     PROVIDER_ANTHROPIC,
     PROVIDER_OPENAI,
@@ -31,15 +31,15 @@ from sourdough.agent_runtime import (
     settle_shift_cost_to_ledger,
 )
 from sourdough.agent_runtime._http import render_context_system_blocks
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     bind_board_principal,
     post_ceo_message,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import assign_project
-from sourdough.duty_run import DutyRefused
-from sourdough.episode_index import search_episodes
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import assign_project
+from sourdough.work.claims import DutyRefused
+from sourdough.desk.episode_index import search_episodes
 from sourdough.runtime import (
     CompanyRuntime,
     DutyContext,
@@ -54,7 +54,7 @@ from sourdough.runtime import (
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.schema import enable_domain_v1
 from sourdough.trading import DUTY_QUANT_AGENT_SANDBOX, TradingDomainPlugin
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _Phase0MockServer:
@@ -877,8 +877,8 @@ class RuntimeShiftRunnerTests(unittest.TestCase):
             with hold_company_writer(
                 store, founding.company_id, lease_directory=leases
             ) as writer:
-                from sourdough.duty_run import work_run_claim_from_context
-                from sourdough.runtime.work_kernel import claim_work_run
+                from sourdough.work.claims import work_run_claim_from_context
+                from sourdough.work import claim_work_run
 
                 assign_project(
                     writer,
@@ -1199,7 +1199,7 @@ class RuntimeShiftRunnerTests(unittest.TestCase):
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
         from sourdough.runtime.domains import ToolContribution
         from sourdough.runtime.shift_runner import ShiftRunner
-        from sourdough.runtime.work_kernel import (
+        from sourdough.work import (
             assert_run_fencing,
             claim_work_run,
             reclaim_expired_runs,

@@ -11,10 +11,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from sourdough.agent_runtime import PROVIDER_OPENAI, AgentProfileBinding
-from sourdough.board_control import bind_board_principal
-from sourdough.company import FoundingTerms, found
+from sourdough.company.governance import bind_board_principal
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import CompanyDaemon
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _CLIENT_SRC = _REPO_ROOT / "apps" / "client" / "src"

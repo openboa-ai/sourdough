@@ -10,18 +10,14 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from ..desk_layout import (
-    desk_directory,
-    desks_root,
-    write_desk_harness_files,
-)
-from ..desk_skills import (
+from ..desk.paths import desk_directory, desks_root, write_desk_harness_files
+from ..desk.skills import (
     assign_skill_slugs as _assign_skill_slugs,
     skill_slug as _skill_slug,
 )
 from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_reader, read_tx
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .lineage import (
     _agent_authorized_for_delta_sources,
     _all_lineage_edges,

@@ -9,9 +9,7 @@ from hashlib import sha256
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import (
-    save_draft,
-)
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -22,8 +20,8 @@ from sourdough.agent_runtime import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.duty_run import WorkRunClaim
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.work.claims import WorkRunClaim
 from sourdough.learning import (
     distill_method_delta,
     redact_for_shared_scope,
@@ -34,7 +32,7 @@ from sourdough.runtime import (
     create_work_item,
     register_responsibility,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     DecisionEvidence,
     WorkKernelRefused,
     claim_work_run,
@@ -45,7 +43,7 @@ from sourdough.runtime.work_kernel import (
     set_condition,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,
@@ -591,7 +589,7 @@ class TestHardeningWorkKernelDecisions(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 Security P2: tool_call_receipt citations must authenticate digest, run, and time."""
-        from sourdough.runtime.work_kernel import complete_work_run
+        from sourdough.work import complete_work_run
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -710,10 +708,7 @@ class TestHardeningWorkKernelDecisions(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R5 P2: peer_response conditions must fire immediately despite discovery backoff."""
-        from sourdough.runtime.work_kernel import (
-            record_peer_request_read,
-            resolve_peer_request,
-        )
+        from sourdough.work import record_peer_request_read, resolve_peer_request
 
         with hold_company_writer(self.store, self.company_id) as w:
             peer_id, _peer_g = _hire_active_agent(
@@ -1010,7 +1005,7 @@ class TestHardeningWorkKernelDecisions(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R9 Security P2: work_run, work_item, and peer_request evidence must verify canonical revision & time."""
-        from sourdough.runtime.work_kernel import (
+        from sourdough.work import (
             peer_request_evidence_revision,
             work_item_evidence_revision,
             work_run_evidence_revision,
@@ -1494,7 +1489,7 @@ class TestHardeningWorkKernelDecisions(HardeningTestCase):
         from sourdough.runtime.proactive_tools import (
             build_core_proactive_tool_contribution,
         )
-        from sourdough.runtime.work_kernel import DEFAULT_DISCOVERY_WAKE_BUDGET
+        from sourdough.work import DEFAULT_DISCOVERY_WAKE_BUDGET
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -1879,7 +1874,7 @@ class TestHardeningWorkKernelDecisions(HardeningTestCase):
         from sourdough.runtime.proactive_tools import (
             build_core_proactive_tool_contribution,
         )
-        from sourdough.runtime.work_kernel import (
+        from sourdough.work import (
             arm_result_continuation,
             open_peer_request,
             record_peer_request_read,
@@ -2227,7 +2222,7 @@ class TestHardeningWorkKernelDecisions(HardeningTestCase):
         from sourdough.runtime.proactive_tools import (
             build_core_proactive_tool_contribution,
         )
-        from sourdough.runtime.work_kernel import (
+        from sourdough.work import (
             DEFAULT_DISCOVERY_WAKE_BUDGET,
             arm_result_continuation,
         )

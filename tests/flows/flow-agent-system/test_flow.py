@@ -35,7 +35,7 @@ from _helpers import (
     run_shift_for_claim,
     sha256_hex,
 )
-from sourdough.agent_desk import resolve_desk, save_draft
+from sourdough.desk.workspace import resolve_desk, save_draft
 from sourdough.agent_runtime import (
     PROVIDER_ANTHROPIC,
     PROVIDER_OPENAI,
@@ -43,16 +43,20 @@ from sourdough.agent_runtime import (
     AgentProfileBinding,
     AgentProfileMismatch,
 )
-from sourdough.company_assets import Selection, publish_selection, read_shared_asset
+from sourdough.collaboration.assets import (
+    Selection,
+    publish_selection,
+    read_shared_asset,
+)
 from sourdough.storage.checkpoint import checkpoint_company
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import Post, append_message, read_messages
-from sourdough.duty_run import DutyRefused
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
+from sourdough.work.claims import DutyRefused
 from sourdough.ipc.projections import (
     read_agent_detail_projection,
     read_system_evals_projection,
 )
-from sourdough.retirement import (
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
@@ -60,7 +64,7 @@ from sourdough.retirement import (
 )
 from sourdough.runtime.handlers import build_production_duty_registry
 from sourdough.runtime.registry import DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     claim_work_run,
     complete_work_run,
@@ -69,7 +73,7 @@ from sourdough.runtime.work_kernel import (
     set_condition,
 )
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.work_handoff import HandoffOffer, accept_handoff, offer_handoff
+from sourdough.collaboration.handoff import HandoffOffer, accept_handoff, offer_handoff
 
 
 class ConnectedFlow(unittest.TestCase):
@@ -251,12 +255,8 @@ class ConnectedFlow(unittest.TestCase):
             self.assertEqual(outcome["answer"], "Confirmed for Q4 renewals.")
 
             # 6. Legal records grounded work_decision + next timer condition
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
-            DecisionEvidence = lazy_attr(
-                "sourdough.runtime.work_kernel", "DecisionEvidence"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
+            DecisionEvidence = lazy_attr("sourdough.work", "DecisionEvidence")
             dec_ns = (now + 11) * 1_000_000_000
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
@@ -496,7 +496,7 @@ raise SystemExit(main())
                 encoding="utf-8",
             )
             worker.chmod(0o700)
-            supervise_worker = lazy_attr("sourdough.supervisor", "supervise_worker")
+            supervise_worker = lazy_attr("sourdough.ops.supervisor", "supervise_worker")
             sup = supervise_worker(
                 [
                     sys.executable,
@@ -781,7 +781,7 @@ raise SystemExit(main())
             )
             now = 5_000_000
             arm_result_continuation = lazy_attr(
-                "sourdough.runtime.work_kernel", "arm_result_continuation"
+                "sourdough.work", "arm_result_continuation"
             )
             with h.writer() as w:
                 d = save_draft(

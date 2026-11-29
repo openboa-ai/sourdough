@@ -1,4 +1,4 @@
-"""Unified CompanyRuntime, ResidentCompanyService, DutyRegistry, Work kernel, and domain contracts."""
+"""Unified CompanyRuntime, DutyRegistry, Work kernel, and domain contracts."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ from .registry import (
     DutyRegistry,
     RuntimeRefused,
 )
-from .work_kernel import (
+from ..work import (
     DecisionEvidence,
     PeerRequest,
     RunFenced,
@@ -91,7 +91,6 @@ if TYPE_CHECKING:
         sync_board_triggers,
     )
     from .method_tools import build_core_skill_tool_contribution
-    from .resident import ResidentCompanyService, ResidentHealth
 
 _LAZY_HANDLERS = frozenset(
     {
@@ -109,7 +108,6 @@ _LAZY_HANDLERS = frozenset(
         "sync_board_triggers",
     }
 )
-_LAZY_RESIDENT = frozenset({"ResidentCompanyService", "ResidentHealth"})
 _LAZY_METHOD_TOOLS = frozenset({"build_core_skill_tool_contribution"})
 
 
@@ -118,10 +116,6 @@ def __getattr__(name: str) -> Any:
         from . import handlers
 
         return getattr(handlers, name)
-    if name in _LAZY_RESIDENT:
-        from . import resident
-
-        return getattr(resident, name)
     if name in _LAZY_METHOD_TOOLS:
         from . import method_tools
 
@@ -160,8 +154,6 @@ __all__ = [
     "PeerRequest",
     "ProfileBindingLookup",
     "ProjectionDescriptor",
-    "ResidentCompanyService",
-    "ResidentHealth",
     "RestoreDomainGuard",
     "RestrictionClearContext",
     "RestrictionClearHook",

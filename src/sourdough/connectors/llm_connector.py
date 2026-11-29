@@ -21,11 +21,7 @@ from ..agent_runtime.cost_accounting import (
     compute_usage_cost_minor_units,
 )
 from ..agent_runtime.protocol import PROVIDER_OPENAI, TokenUsage
-from ..secret_vault import (
-    MaskedSecret,
-    MaskedSecretBundle,
-    redact_secret_values,
-)
+from ..security.vault import MaskedSecret, MaskedSecretBundle, redact_secret_values
 from .protocol import (
     ConnectorIndeterminate,
     ConnectorManifest,

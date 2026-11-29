@@ -12,9 +12,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import (
-    save_draft,
-)
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -25,7 +23,7 @@ from sourdough.agent_runtime import (
     ShiftResult,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.memory import record_episode
+from sourdough.desk.memory import record_episode
 from sourdough.learning import (
     activate_method_delta,
     distill_method_delta,
@@ -34,12 +32,9 @@ from sourdough.learning import (
 from sourdough.runtime import (
     create_work_item,
 )
-from sourdough.runtime.work_kernel import (
-    DecisionEvidence,
-    record_work_decision,
-)
+from sourdough.work import DecisionEvidence, record_work_decision
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,
@@ -54,7 +49,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
     ) -> None:
         """PR #191 P2: read_system_evals_projection must never weaken sealed analysis criteria."""
         from sourdough.ipc.projections import read_system_evals_projection
-        from sourdough.trial_registry import (
+        from sourdough.trials.registry import (
             PairwiseJudgment,
             TrialCeiling,
             TrialGrade,
@@ -461,7 +456,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
         """PR #191 R9 P2: run-company --once must allow permitted shift duration (>120s) without premature timeout."""
         from unittest.mock import patch
 
-        from sourdough.runtime.resident import ResidentHealth
+        from sourdough.resident import ResidentHealth
 
         from sourdough import cli
 
@@ -646,7 +641,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
             opaque_one_agent_delta_id,
             opaque_one_agent_method_id,
         )
-        from sourdough.runtime.work_kernel import complete_work_run
+        from sourdough.work import complete_work_run
 
         secret_mid = "private-secret-alpha-method-canary"
         shared_mid = "company-shared-checklist-method"
@@ -844,7 +839,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
         self,
     ) -> None:
         """PR-1 P0-A: agents-graph and agent-detail project all 5 work_handoff states accurately."""
-        from sourdough.company_assets import (
+        from sourdough.collaboration.assets import (
             Selection,
             assign_project,
             publish_selection,
@@ -853,7 +848,7 @@ class TestHardeningBoardProjectionsCheckpoint(HardeningTestCase):
             read_agent_detail_projection,
             read_agents_graph_projection,
         )
-        from sourdough.work_handoff import (
+        from sourdough.collaboration.handoff import (
             HandoffOffer,
             accept_handoff,
             decline_handoff,

@@ -17,7 +17,7 @@ from uuid import uuid4
 from zipfile import ZIP_STORED, BadZipFile, ZipFile
 
 if TYPE_CHECKING:
-    from ..writer_lease import WriterLease
+    from .lease import WriterLease
 
 from ..errors import FatalSystemError
 from .db import (
@@ -524,7 +524,7 @@ def checkpoint_store(
     writer: WriterLease | None = None,
 ) -> CheckpointManifest:
     """Capture a verified, DELETE-normalized checkpoint archive under WriterLease."""
-    from ..writer_lease import hold_company_writer
+    from .lease import hold_company_writer
 
     if writer is not None:
         writer.verify_for(store, company_id)
@@ -1541,7 +1541,7 @@ def restore_store(
     artifacts are preserved across post-retirement publication failures so a
     matching retry can finish publication without re-enabling the retired store.
     """
-    from ..writer_lease import hold_company_writer
+    from .lease import hold_company_writer
 
     target = destination.parent.resolve(strict=True) / destination.name
     os.close(_open_private_parent_dir(target.parent))

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors import (
     ConnectorAdapterRegistry,
     ConnectorBudgetExceeded,
@@ -28,11 +28,11 @@ from sourdough.connectors import (
     register_connector_binding,
     revoke_connector_grant,
 )
-from sourdough.duty_run import WorkRunClaim
+from sourdough.work.claims import WorkRunClaim
 from sourdough.runtime.domains import DomainPluginRegistry
-from sourdough.runtime.kernel import claim_work_run, create_work_item
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.runtime.shift.flow_guard import ProvenanceIndex, ShiftFlowGuard
-from sourdough.secret_vault import (
+from sourdough.security.vault import (
     InMemorySecretVault,
     MaskedSecret,
     MaskedSecretBundle,
@@ -52,7 +52,7 @@ from sourdough.trading.connector import (
 )
 from sourdough.trading.credentials import InMemoryTestCredentialProvider
 from sourdough.trading.plugin import TradingDomainPlugin
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _FakeAdapter:
@@ -2153,7 +2153,7 @@ class ConnectorSubsystemTests(unittest.TestCase):
                 ) -> MaskedSecret:
                     del expected_environment
                     if handle_ref not in available_secret:
-                        from sourdough.secret_vault import CredentialRefused
+                        from sourdough.security.vault import CredentialRefused
 
                         raise CredentialRefused(f"Missing secret {handle_ref}")
                     return MaskedSecret(
@@ -2356,7 +2356,7 @@ class ConnectorSubsystemTests(unittest.TestCase):
         self,
     ) -> None:
         from unittest.mock import patch
-        from sourdough.general_ledger import JournalRefused
+        from sourdough.finance.ledger import JournalRefused
 
         with TemporaryDirectory(prefix="sd-c-glatom-") as tmp:
             store, leases, founding, claim, now = _setup_company_and_claim(Path(tmp))

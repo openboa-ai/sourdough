@@ -11,12 +11,9 @@ from tempfile import TemporaryDirectory
 from time import time
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import (
-    DutyRefused,
-    count_company_runs,
-)
-from sourdough.onboarding import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import DutyRefused, count_company_runs
+from sourdough.company.onboarding import (
     accept_first_duty,
     claim_hired_first,
     invoke_onboarding,
@@ -24,13 +21,13 @@ from sourdough.onboarding import (
     provision_hire,
     read_first_duty,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     WorkKernelRefused,
     claim_work_run,
     complete_work_run,
     create_work_item,
 )
-from sourdough.staffing import (
+from sourdough.company.staffing import (
     HireRequest,
     StaffingAuthority,
     StaffingChoice,
@@ -42,10 +39,10 @@ from sourdough.staffing import (
     record_choice,
     stage_staffing,
 )
-from sourdough.staffing_tools import StaffingTools
+from sourdough.company.staffing_tools import StaffingTools
 from sourdough.storage.db import write_uow
 from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class Staffing(unittest.TestCase):
@@ -494,7 +491,7 @@ class Staffing(unittest.TestCase):
             rationale="Re-check available capacity before spending.",
             alternatives=("hire", "reassign"),
         )
-        with patch("sourdough.staffing.time", return_value=self.now):
+        with patch("sourdough.company.staffing.time", return_value=self.now):
             original = record_choice(self.writer, first, judgment)
         self.assertEqual(record_choice(self.writer, first, judgment), original)
         outcome = read_staffing_outcome(self.writer, first)

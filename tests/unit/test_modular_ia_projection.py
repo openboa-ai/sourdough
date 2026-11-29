@@ -7,15 +7,15 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import upsert_agent_profile
-from sourdough.company import FoundingTerms, found
+from sourdough.company.governance import upsert_agent_profile
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.sandbox_tools import AgentSandboxTools
 from sourdough.ipc.projections import (
     read_agent_detail_projection,
     read_agents_graph_projection,
 )
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class TestModularIaSandboxGating(unittest.TestCase):

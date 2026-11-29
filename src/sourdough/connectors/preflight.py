@@ -8,9 +8,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, NoReturn
 
-from ..contracts import FlowGuardProtocol
-from ..duty_run import DutyRefused, ExecutionClaim, RunAuthority, resolve_run
-from ..runtime.kernel import RunFenced
+from ..storage.contracts import FlowGuardProtocol
+from ..work.claims import DutyRefused, ExecutionClaim, RunAuthority, resolve_run
+from ..work import RunFenced
 from .protocol import (
     ConnectorAdapter,
     ConnectorBinding,

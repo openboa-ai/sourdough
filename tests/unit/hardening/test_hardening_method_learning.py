@@ -8,10 +8,7 @@ from contextlib import closing
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import (
-    save_draft,
-    write_desk_harness_files,
-)
+from sourdough.desk.workspace import save_draft, write_desk_harness_files
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -22,8 +19,8 @@ from sourdough.agent_runtime import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.duty_run import DutyRefused
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.work.claims import DutyRefused
 from sourdough.learning import (
     MethodRefused,
     activate_method_delta,
@@ -34,15 +31,13 @@ from sourdough.learning import (
     sync_desk_harness_projections,
 )
 from sourdough.runtime.method_tools import build_core_skill_tool_contribution
-from sourdough.runtime.work_kernel import (
-    complete_work_run,
-)
+from sourdough.work import complete_work_run
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.trials import (
     _score_live_gen2_observables,
     run_recursive_learning_cycle,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,

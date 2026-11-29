@@ -8,8 +8,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingRefused, FoundingTerms, found
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.company.founding import FoundingRefused, FoundingTerms, found
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class WriterLeaseTest(unittest.TestCase):
@@ -26,7 +26,7 @@ class WriterLeaseTest(unittest.TestCase):
 from pathlib import Path
 import sys
 import time
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 with hold_company_writer(Path(sys.argv[1]), sys.argv[2], lease_directory=Path(sys.argv[3])) as lease:
     lease.verify()

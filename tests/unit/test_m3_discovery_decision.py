@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from sourdough.agent_desk import ensure_private_desk, save_draft
+from sourdough.desk.workspace import ensure_private_desk, save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AgentProfileBinding,
@@ -21,9 +21,9 @@ from sourdough.agent_runtime import (
     build_default_adapter_registry,
 )
 from sourdough.agent_runtime.protocol import _FORBIDDEN_TOOL_ARG_KEYS
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.work.claims import WorkRunClaim
 from sourdough.runtime import (
     DUTY_WORK_DISCOVERY_REVIEW,
     BaseDomainPlugin,
@@ -44,7 +44,7 @@ from sourdough.runtime import (
 from sourdough.runtime.proactive_tools import build_core_proactive_tool_contribution
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.kernel import append_audit_event
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _QueuedOpenAiServer:

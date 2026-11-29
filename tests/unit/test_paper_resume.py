@@ -8,14 +8,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     BoardControlRefused,
     apply_company_restriction,
     bind_board_principal,
     clear_company_restriction,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.storage.kernel import prepare_external_action
 from sourdough.trading.accounts import open_company_paper_book
@@ -30,7 +30,7 @@ from sourdough.trading.risk import (
     TRADING_RISK_CAUSE_CATEGORY,
     TradingRestrictionGuard,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class TradingRestrictionResumeTests(unittest.TestCase):

@@ -23,8 +23,9 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..company import FoundingTerms, _identity, found
-from ..duty_run import employment_cutoff
+from ..company.founding import FoundingTerms, found
+from ..storage.company_identity import read_company_identity as _identity
+from ..work.claims import employment_cutoff
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, DutyRegistry
 from ..storage.command_gate import (
     CommandAuditSpec,
@@ -34,7 +35,7 @@ from ..storage.command_gate import (
 from ..storage.db import StorageRefused, open_reader, read_tx, write_uow
 from ..storage.kernel import CommandReceipt, append_audit_event
 from ..storage.schema import enable_domain_v1, is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
 
 STRATEGY_DEPLOY_CONTRACT = "strategy-deploy-v1"

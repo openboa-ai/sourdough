@@ -31,7 +31,7 @@ from _helpers import (
     sha256_hex,
     write_codex_shim,
 )
-from sourdough.agent_desk import (
+from sourdough.desk.workspace import (
     desks_root,
     draft_at_revision,
     resolve_desk,
@@ -43,16 +43,20 @@ from sourdough.agent_runtime import (
     AgentBudgetExceeded,
     AgentProfileBinding,
 )
-from sourdough.company_assets import Selection, publish_selection, read_shared_asset
+from sourdough.collaboration.assets import (
+    Selection,
+    publish_selection,
+    read_shared_asset,
+)
 from sourdough.storage.checkpoint import checkpoint_company
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import Post, append_message, read_messages
-from sourdough.duty_run import DutyRefused
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
+from sourdough.work.claims import DutyRefused
 from sourdough.ipc.projections import (
     read_agent_detail_projection,
     read_system_evals_projection,
 )
-from sourdough.retirement import (
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
@@ -60,7 +64,7 @@ from sourdough.retirement import (
 )
 from sourdough.runtime.handlers import build_production_duty_registry
 from sourdough.runtime.registry import DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     WorkKernelRefused,
     complete_work_run,
     create_work_item,
@@ -69,7 +73,7 @@ from sourdough.runtime.work_kernel import (
 )
 from sourdough.storage.checkpoint import restore_store
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.trial_registry import (
+from sourdough.trials.registry import (
     TrialCeiling,
     TrialInputs,
     TrialSlot,
@@ -78,11 +82,7 @@ from sourdough.trial_registry import (
     seal_trial_suite,
     summarize_rsi_transfer,
 )
-from sourdough.work_handoff import (
-    HandoffOffer,
-    accept_handoff,
-    offer_handoff,
-)
+from sourdough.collaboration.handoff import HandoffOffer, accept_handoff, offer_handoff
 
 
 class TestS1S2Pairwise(unittest.TestCase):
@@ -332,7 +332,7 @@ print(json.dumps({{"type": "terminal", "output_text": "Done", "usage": {{"input_
                 lease_directory=h.leases,
             )
             self.assertEqual(read_watermark(rstore, r.company_id), manifest.watermark)
-            from sourdough.writer_lease import hold_company_writer
+            from sourdough.storage.lease import hold_company_writer
 
             with hold_company_writer(
                 rstore, r.company_id, lease_directory=h.leases
@@ -409,7 +409,7 @@ print(json.dumps({{"type": "terminal", "output_text": "Done", "usage": {{"input_
                 desk_destination=rdir / "desks",
                 lease_directory=h.leases,
             )
-            from sourdough.writer_lease import hold_company_writer
+            from sourdough.storage.lease import hold_company_writer
 
             with hold_company_writer(
                 rstore, r.company_id, lease_directory=h.leases
@@ -657,7 +657,7 @@ print(json.dumps({{"type": "terminal", "output_text": "Done", "usage": {{"input_
                     expected_revision=None,
                 )
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
-                    memory_mod = lazy_module("sourdough.memory")
+                    memory_mod = lazy_module("sourdough.desk.memory")
                     memory_mod.record_episode(
                         db,
                         company_id=h.company_id,
@@ -678,7 +678,7 @@ print(json.dumps({{"type": "terminal", "output_text": "Done", "usage": {{"input_
                         now_ns=5_000,
                     )
             wm_before = read_watermark(h.store, h.company_id)
-            ep_idx = lazy_module("sourdough.episode_index")
+            ep_idx = lazy_module("sourdough.desk.episode_index")
             ep_idx.sync_episodes_index(h.store, h.company_id)
             fts_path = ep_idx.episode_index_path(h.store, h.company_id)
             self.assertTrue(fts_path.is_file())
@@ -697,7 +697,7 @@ print(json.dumps({{"type": "terminal", "output_text": "Done", "usage": {{"input_
                 [],
             )
             clone_desk_snapshot = lazy_attr(
-                "sourdough.agent_desk", "clone_desk_snapshot"
+                "sourdough.desk.workspace", "clone_desk_snapshot"
             )
             arm1_store = h.root / "arm1" / "company.sqlite"
             arm2_store = h.root / "arm2" / "company.sqlite"
@@ -753,7 +753,9 @@ print(json.dumps({{"type": "terminal", "output_text": "Done", "usage": {{"input_
                     name="big-report",
                     content="R" * 5500,
                     expected_revision=None,
-                    limits=lazy_attr("sourdough.agent_desk", "PRODUCTION_DESK_LIMITS"),
+                    limits=lazy_attr(
+                        "sourdough.desk.workspace", "PRODUCTION_DESK_LIMITS"
+                    ),
                 )
             srv.openai_queue.put(
                 openai_tool_call_response(
@@ -1135,7 +1137,7 @@ class TestFullStackPairwise(unittest.TestCase):
                         source_id="cont-crash",
                         now_ns=1_000,
                     )
-                    from sourdough.runtime.work_kernel import claim_work_run
+                    from sourdough.work import claim_work_run
 
                     run1 = claim_work_run(
                         db,
@@ -1309,12 +1311,8 @@ class TestFullStackPairwise(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("a")
             item, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
-            DecisionEvidence = lazy_attr(
-                "sourdough.runtime.work_kernel", "DecisionEvidence"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
+            DecisionEvidence = lazy_attr("sourdough.work", "DecisionEvidence")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
                     with self.assertRaises(WorkKernelRefused):

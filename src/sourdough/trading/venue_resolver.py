@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from ..storage.db import open_reader, read_tx
 from ..storage.schema import is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .accounts import record_venue_qualification_receipt
 from .binance_venue import (
     BINANCE_ADAPTER_REVISION,

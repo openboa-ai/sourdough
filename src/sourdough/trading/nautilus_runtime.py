@@ -14,8 +14,8 @@ from .market_worker import SpotInstrumentTerms, read_spot_terms, reopen
 from .nautilus_paper import NautilusPaperVenue, SandboxPlan, SandboxValuationCut
 from .replay_tape import ReplayTape
 from .sender_lease import hold_sender_lease, verify_sender_lease
-from ..supervisor import SupervisionResult, supervise_worker
-from ..writer_lease import WriterLease, hold_company_writer
+from ..ops.supervisor import SupervisionResult, supervise_worker
+from ..storage.lease import WriterLease, hold_company_writer
 
 
 _WORKER = """import importlib, sys

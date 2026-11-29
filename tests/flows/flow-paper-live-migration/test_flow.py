@@ -18,16 +18,16 @@ from sourdough.agent_runtime.protocol import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     DECISION_COMMAND,
     SUBMIT_DECISION_ANSWER,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ClientWebBridge
 from sourdough.runtime.handlers import build_production_duty_registry
-from sourdough.runtime.resident import ResidentCompanyService
+from sourdough.resident import ResidentCompanyService
 from sourdough.trading import TradingDomainPlugin
 from sourdough.trading.accounts import (
     open_company_paper_book,
@@ -37,7 +37,7 @@ from sourdough.trading.accounts import (
 from sourdough.trading.domain import ENV_EXTERNAL_TEST, compute_trading_core_digest
 from sourdough.trading.ledger import submit_company_paper_book_order
 from sourdough.trading.migration import propose_paper_to_live_migration
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _bridge_json(

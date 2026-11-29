@@ -28,7 +28,7 @@ from .window import (
     read_window,
     register_window,
 )
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 
 
 _MAX_SEGMENT_NS = PAPER_ACTIVATION_LIMIT_SECONDS * 10**9

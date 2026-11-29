@@ -9,12 +9,12 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..company import _identity
-from ..duty_run import employment_cutoff
+from ..storage.company_identity import read_company_identity as _identity
+from ..work.claims import employment_cutoff
 from ..storage.db import scoped_reader, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domain import (
     _SELECT_BINDING_COLS,
     ENV_AGENT_SANDBOX,

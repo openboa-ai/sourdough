@@ -6,7 +6,7 @@ import json
 from time import time_ns
 
 from ...agent_runtime.protocol import ToolHandler, ToolSpec
-from ...board_control import (
+from ...company.governance import (
     ALLOWED_AVATAR_VARIANTS,
     BoardControlRefused,
     mark_ceo_message_delivered,
@@ -15,10 +15,10 @@ from ...board_control import (
     upsert_agent_profile,
 )
 from ...storage.db import scoped_reader, write_uow
-from ...writer_lease import WriterLease
+from ...storage.lease import WriterLease
 from ..domains import DecisionActionContext, DomainActionRefused
 from ..registry import DutyContext, DutyOutcome
-from ..work_kernel import create_work_item
+from ...work import create_work_item
 from .deps import (
     DUTY_BOARD_APPLY_DECISION,
     DUTY_CEO_RESPOND_MESSAGE,

@@ -16,9 +16,9 @@ from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Any
 
-from ..agent_desk import desk_directory
+from ..desk.workspace import desk_directory
 from ..agent_runtime.protocol import ToolHandler, ToolSpec, assign_skill_slugs
-from ..duty_run import DutyRefused, WorkRunClaim
+from ..work.claims import DutyRefused, WorkRunClaim
 from ..learning import (
     MethodRefused,
     compute_active_snapshot_id,
@@ -27,7 +27,7 @@ from ..learning import (
     resolve_active_methods,
     skill_precedence_key,
 )
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domains import ToolContribution
 from .tool_kit import (
     FencedToolBase,
@@ -35,7 +35,7 @@ from .tool_kit import (
     require_object as _require_object,
     require_str as _require_str,
 )
-from .work_kernel import WorkKernelRefused
+from ..work import WorkKernelRefused
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 

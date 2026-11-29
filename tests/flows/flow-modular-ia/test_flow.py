@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     DECISION_COMMAND,
     SUBMIT_DECISION_ANSWER,
@@ -19,11 +19,11 @@ from sourdough.board_control import (
     record_decision_question,
     upsert_agent_profile,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.sandbox_tools import AgentSandboxTools
 from sourdough.ipc import ClientWebBridge, CompanyDaemon
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _bridge_json(

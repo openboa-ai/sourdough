@@ -10,10 +10,7 @@ from hashlib import sha256
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import (
-    desk_directory,
-    save_draft,
-)
+from sourdough.desk.workspace import desk_directory, save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -26,8 +23,8 @@ from sourdough.agent_runtime import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.company_assets import assign_project
-from sourdough.duty_run import DutyRefused
+from sourdough.collaboration.assets import assign_project
+from sourdough.work.claims import DutyRefused
 from sourdough.learning import (
     MethodRefused,
 )
@@ -37,7 +34,7 @@ from sourdough.runtime import (
     create_work_item,
     register_responsibility,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     WorkKernelRefused,
     complete_work_run,
     record_work_decision,
@@ -48,7 +45,7 @@ from sourdough.trials import (
     _score_live_gen2_observables,
     run_recursive_learning_cycle,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,
@@ -105,7 +102,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         eval_dir = self.root / "evals_fail"
         eval_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         eval_store = eval_dir / "evaluator.sqlite"
-        from sourdough.trial_registry import TrialRefused, read_sealed_suite_meta
+        from sourdough.trials.registry import TrialRefused, read_sealed_suite_meta
 
         with self.assertRaises(TrialRefused):
             with hold_company_writer(self.store, self.company_id) as w:
@@ -180,7 +177,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         eval_dir = self.root / "evals_duty_refused"
         eval_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         eval_store = eval_dir / "evaluator.sqlite"
-        from sourdough.trial_registry import TrialRefused
+        from sourdough.trials.registry import TrialRefused
 
         with self.assertRaises(TrialRefused):
             with hold_company_writer(self.store, self.company_id) as w:
@@ -210,7 +207,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R2 P2: judge must keep >16KB evidence intact and refuse oversized packets."""
-        from sourdough.trial_registry import (
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialRefused,
@@ -388,7 +385,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R3 P1: Gen-2 transfer suite must seal genuinely distinct problem families."""
-        from sourdough.trial_registry import TrialRefused
+        from sourdough.trials.registry import TrialRefused
         from sourdough.trials import run_recursive_learning_cycle
 
         eval_dir = self.root / "evals_distinct"
@@ -501,8 +498,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R5 P2: source_store trial execution verifies actual inputs before slot launch."""
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialRefused,
@@ -666,8 +663,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
     ) -> None:
         """PR #191 R12 P2: default agent_ids=() clones founder Desk, and grading ignores historical rows."""
         from sourdough.runtime.registry import DutyDescriptor, DutyRegistry
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialSlot,
@@ -791,8 +788,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
     ) -> None:
         """PR #191 R14 P2: Isolated trial dispatch executes ONLY the new trial_item, ignoring older pending cloned work."""
         from sourdough.runtime.registry import DutyDescriptor, DutyRegistry
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialSlot,
@@ -918,8 +915,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R16 P2: run_isolated_trial_slot rejects production trials exceeding the sealed token ceiling."""
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialSlot,
@@ -1226,8 +1223,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R19 P2: fixture-backed run_isolated_trial_slot without execute_case refuses without consuming the sealed slot."""
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialRefused,
@@ -1299,8 +1296,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R20 P2: source_store isolated trial delivers verified case_inputs and worker_context to handler and Agent."""
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             TrialCeiling,
             TrialInputs,
             TrialSlot,
@@ -1414,8 +1411,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R22 Code P2: source_store fixture seals DB+Desk state, and trial evidence counts authority refusals without counting input errors."""
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             BlindedTrial,
             TrialCeiling,
             TrialInputs,
@@ -1690,8 +1687,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R23 Code P2: source_store requires executor, enforces sealed tool manifest, and scopes store grading to trial runs."""
-        from sourdough.trial_execution import TrialWorkerInput
-        from sourdough.trial_registry import (
+        from sourdough.trials.execution import TrialWorkerInput
+        from sourdough.trials.registry import (
             BlindedTrial,
             TrialCeiling,
             TrialInputs,
@@ -1922,7 +1919,7 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
             TokenUsage,
         )
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
-        from sourdough.trial_registry import TrialRefused
+        from sourdough.trials.registry import TrialRefused
         from sourdough.trials import (
             _score_live_gen2_observables,
             run_recursive_learning_cycle,
@@ -1965,8 +1962,8 @@ class TestHardeningTrialRunnerRsi(HardeningTestCase):
 
         # Verify _verify_case_grounded_evidence resolves persisted private_draft:opaque:<hash>
         # citations against save_draft()'s canonical revision and rejects tampered revisions!
-        from sourdough.agent_desk import save_draft
-        from sourdough.runtime.work_kernel import complete_work_run
+        from sourdough.desk.workspace import save_draft
+        from sourdough.work import complete_work_run
         from sourdough.trials import _verify_case_grounded_evidence
 
         with hold_company_writer(self.store, self.company_id) as w:

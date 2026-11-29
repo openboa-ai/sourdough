@@ -12,10 +12,10 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from unittest.mock import patch
 
-from sourdough.agent_desk import allocate_run_scratch
-from sourdough.board_control import apply_company_restriction, bind_board_principal
+from sourdough.desk.workspace import allocate_run_scratch
+from sourdough.company.governance import apply_company_restriction, bind_board_principal
 from sourdough.cli import main as cli_main
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors.protocol import (
     ConnectorManifest,
     ConnectorRequest,
@@ -30,18 +30,14 @@ from sourdough.connectors.registry import (
     issue_connector_admission,
     register_connector_binding,
 )
-from sourdough.duty_run import WorkRunClaim
-from sourdough.runtime.hybrid_execution import (
+from sourdough.work.claims import WorkRunClaim
+from sourdough.runtime.hybrid import (
     DeterministicControlPlaneGate,
     HybridControlGateDenied,
     PlaneExecutionProposal,
 )
-from sourdough.runtime.kernel import (
-    DecisionEvidence,
-    claim_work_run,
-    create_work_item,
-)
-from sourdough.secret_vault import InMemorySecretVault
+from sourdough.work import DecisionEvidence, claim_work_run, create_work_item
+from sourdough.security.vault import InMemorySecretVault
 from sourdough.storage.db import scoped_reader, write_uow
 from sourdough.storage.schema import (
     canonical_domain_name,
@@ -50,7 +46,7 @@ from sourdough.storage.schema import (
     verify_v1_schema,
 )
 from sourdough.trading.plugin import TradingDomainPlugin
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _SRC_ROOT = Path(__file__).resolve().parents[3] / "src" / "sourdough"
 

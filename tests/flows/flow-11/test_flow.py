@@ -7,16 +7,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     PAUSE_COMPANY,
     RESTRICTION_COMMAND,
     RESUME_COMPANY,
     bind_board_principal,
 )
-from sourdough.company import FoundingRefused, FoundingTerms, found
+from sourdough.company.founding import FoundingRefused, FoundingTerms, found
 from sourdough.storage.checkpoint import CheckpointRefused
-from sourdough.company_restore import restore_core_checkpoint
+from sourdough.ops.restore import restore_core_checkpoint
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient
 from sourdough.storage.checkpoint import checkpoint_store, restore_store
 from sourdough.storage.db import open_writer, write_tx
@@ -29,7 +29,7 @@ from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
 from sourdough.trading.risk import SCOPE_EXECUTION_ALL, TRADING_RISK_CAUSE_CATEGORY
 from sourdough.trading.sender_lease import hold_sender_lease
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

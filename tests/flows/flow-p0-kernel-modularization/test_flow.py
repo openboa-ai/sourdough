@@ -8,12 +8,9 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 
 from sourdough.agent_runtime import PROVIDER_OPENAI, AgentProfileBinding
-from sourdough.board_control import (
-    bind_board_principal,
-    post_ceo_message,
-)
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import ExecutionClaim, WorkRunClaim, resolve_run
+from sourdough.company.governance import bind_board_principal, post_ceo_message
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import ExecutionClaim, WorkRunClaim, resolve_run
 from sourdough.ipc.projections import (
     read_agent_detail_projection,
     read_agents_graph_projection,
@@ -21,7 +18,7 @@ from sourdough.ipc.projections import (
     read_system_audit_projection,
 )
 from sourdough.learning import distill_method_delta, resolve_active_methods
-from sourdough.runtime.kernel import (
+from sourdough.work import (
     claim_work_run,
     complete_work_run,
     evaluate_conditions,
@@ -31,7 +28,7 @@ from sourdough.runtime.kernel import (
 from sourdough.storage.db import write_uow
 from sourdough.trading.accounts import open_company_paper_book
 from sourdough.trading.ledger import submit_company_paper_book_order
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

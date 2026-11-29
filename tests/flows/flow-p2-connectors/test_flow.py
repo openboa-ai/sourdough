@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors import (
     CONNECTOR_KIND_LLM_INFERENCE,
     LLM_COMPLETE_OP,
@@ -26,9 +26,9 @@ from sourdough.connectors import (
     register_connector_binding,
     revoke_connector_grant,
 )
-from sourdough.secret_vault import InMemorySecretVault
-from sourdough.duty_run import WorkRunClaim
-from sourdough.runtime.kernel import claim_work_run, create_work_item
+from sourdough.security.vault import InMemorySecretVault
+from sourdough.work.claims import WorkRunClaim
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.storage.db import scoped_reader, write_uow
 from sourdough.trading.connector import (
     CONNECTOR_KIND_TRADING_VENUE,
@@ -43,7 +43,7 @@ from sourdough.trading.external_venue import (
     ExternalOrderStatus,
     VenueCapabilities,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _CANARY_LLM_SECRET = "sk-live-canary-connector-secret-847291"
 _CANARY_VENUE_KEY = "vk-testnet-canary-1111"

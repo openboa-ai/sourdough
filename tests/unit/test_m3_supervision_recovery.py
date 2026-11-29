@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import ensure_private_desk, save_draft
+from sourdough.desk.workspace import ensure_private_desk, save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AgentProfileBinding,
@@ -27,13 +27,13 @@ from sourdough.agent_runtime import (
     build_default_adapter_registry,
 )
 from sourdough.agent_runtime.protocol import AdapterManifest
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import WorkRunClaim
+from sourdough.resident import ResidentCompanyService
 from sourdough.runtime import (
     DUTY_WORK_DISCOVERY_REVIEW,
     CompanyRuntime,
     DutyOutcome,
-    ResidentCompanyService,
     RunFenced,
     RuntimeRefused,
     build_default_registry,
@@ -47,8 +47,8 @@ from sourdough.runtime import (
     yield_run_to_wait,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.supervisor import SupervisionRefused, supervise_worker
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ops.supervisor import SupervisionRefused, supervise_worker
+from sourdough.storage.lease import hold_company_writer
 
 
 class _FlakyAdapter:

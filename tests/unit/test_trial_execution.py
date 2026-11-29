@@ -9,13 +9,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from sourdough.company import FoundingTerms, found
-from sourdough.trial_execution import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.trials.execution import (
     CompanyRuntimeOfflineAdapter,
     TrialWorkerInput,
     dispatch_registered_trial,
 )
-from sourdough.trial_registry import (
+from sourdough.trials.registry import (
     TrialCeiling,
     TrialInputs,
     TrialRefused,

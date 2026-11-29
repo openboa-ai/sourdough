@@ -7,14 +7,14 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     BoardControlRefused,
     apply_company_restriction,
     bind_board_principal,
     clear_company_restriction,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.db import open_reader, read_tx
 from sourdough.trading.accounts import (
     open_company_paper_book,
@@ -43,7 +43,7 @@ from sourdough.trading.risk import (
     is_environment_suspended,
     verify_trading_restriction_clear,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class UnifiedTradingRiskControlTests(unittest.TestCase):

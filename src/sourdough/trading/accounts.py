@@ -8,18 +8,18 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..board_control import (
+from ..company.governance import (
     AuthorizeBoard,
     BoardCommandOutcome,
     BoardControlRefused,
     run_board_command,
 )
-from ..company import _identity
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.command_gate import CommandAuditSpec, CommandCommit
 from ..storage.db import write_uow
 from ..storage.kernel import CommandReceipt, append_audit_event
 from ..storage.schema import enable_domain_v1, is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domain import (
     _SELECT_BINDING_COLS,
     DEMOTE_LIVE_ENVIRONMENT,

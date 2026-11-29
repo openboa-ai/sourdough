@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from unittest.mock import patch
 
-from sourdough.agent_desk import desk_directory, ensure_private_desk
+from sourdough.desk.workspace import desk_directory, ensure_private_desk
 from sourdough.agent_runtime.protocol import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -21,22 +21,22 @@ from sourdough.agent_runtime.protocol import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import WorkRunClaim
 from sourdough.learning import (
     activate_method_delta,
     distill_method_delta,
     qualify_method_delta,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     claim_work_run,
     complete_work_run,
     create_work_item,
     register_responsibility,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.trial_execution import TrialWorkerInput
-from sourdough.trial_registry import (
+from sourdough.trials.execution import TrialWorkerInput
+from sourdough.trials.registry import (
     PairwiseJudgment,
     TrialCeiling,
     TrialGrade,
@@ -64,7 +64,7 @@ from sourdough.trials import (
     run_offline_trial_slot,
     run_recursive_learning_cycle,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _sha(raw: bytes | str) -> str:
@@ -2165,9 +2165,7 @@ class M4TrialRunnerTests(unittest.TestCase):
             adapters.register(_SlowGen1RsiAdapter())
             with (
                 patch("sourdough.trials.time_ns", side_effect=_fake_time_ns),
-                patch(
-                    "sourdough.runtime.work_kernel.time_ns", side_effect=_fake_time_ns
-                ),
+                patch("sourdough.work.time_ns", side_effect=_fake_time_ns),
             ):
                 with hold_company_writer(
                     store, rec.company_id, lease_directory=leases

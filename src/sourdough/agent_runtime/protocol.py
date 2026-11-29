@@ -12,8 +12,7 @@ from pathlib import Path
 from time import time_ns
 from typing import Any, Literal, Protocol
 
-from ..desk_skills import (
-    _skill_slug as _skill_slug,
+from ..desk.skills import (
     assign_skill_slugs as assign_skill_slugs,
     skill_slug as skill_slug,
     summarize_when_to_use as summarize_when_to_use,
@@ -24,13 +23,15 @@ from ..errors import (
     LimitExceededRefused,
     TransientTransportError,
 )
-from ..secret_vault import (
+from ..security.vault import (
     CredentialRefused,
     HostSecretVault,
     InMemorySecretVault,
     MaskedSecret as _CoreMaskedSecret,
     parse_secret_handle as _core_parse_secret_handle,
 )
+
+_skill_slug = skill_slug
 
 ToolFlowClass = Literal[
     "neutral",

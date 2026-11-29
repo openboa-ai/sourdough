@@ -5,9 +5,9 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.supervisor import supervise_worker
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.ops.supervisor import supervise_worker
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class LocalSupervision(unittest.TestCase):
@@ -45,8 +45,8 @@ import os
 from pathlib import Path
 import signal
 import sys
-from sourdough.supervisor import announce_ready
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ops.supervisor import announce_ready
+from sourdough.storage.lease import hold_company_writer
 
 store, company_id, root, _, descriptor, _, key = sys.argv[1:]
 root = Path(root)

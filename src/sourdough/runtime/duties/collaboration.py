@@ -6,14 +6,14 @@ import json
 from hashlib import sha256
 from typing import Any
 
-from ...company_assets import project_membership, shared_asset_for
-from ...duty_run import DutyRefused, work_run_claim_from_context
+from ...collaboration.assets import project_membership, shared_asset_for
+from ...work.claims import DutyRefused, work_run_claim_from_context
 from ...storage.db import write_uow
 from ..collab_tools import build_core_collab_tool_contribution
 from ..registry import DutyContext, DutyOutcome, RuntimeRefused
 from ..shift_runner import reconcile_shift_episode_outcome
-from ..work_kernel import (
-    _PEER_REQUEST_COLUMNS,
+from ...work import (
+    PEER_REQUEST_COLUMNS as _PEER_REQUEST_COLUMNS,
     PeerRequest,
     record_peer_request_read,
     resolve_peer_request,

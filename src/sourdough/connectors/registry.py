@@ -14,13 +14,10 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..secret_vault import (
-    CredentialRefused,
-    assert_handle_environment_isolation,
-)
+from ..security.vault import CredentialRefused, assert_handle_environment_isolation
 from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .protocol import (
     VALID_CONNECTOR_ENVIRONMENTS,
     ConnectorAdapter,

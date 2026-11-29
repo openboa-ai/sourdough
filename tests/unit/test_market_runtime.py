@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.market_runtime import observe_market
 from sourdough.trading.market_worker import (
     MarketRefused,
@@ -21,7 +21,7 @@ from sourdough.trading.market_worker import (
     reopen,
     spot_trade_time_ns,
 )
-from sourdough.supervisor import ChildAttempt, SupervisionResult
+from sourdough.ops.supervisor import ChildAttempt, SupervisionResult
 from sourdough.trading.engine import EngineInstallation
 
 

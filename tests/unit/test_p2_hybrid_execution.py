@@ -32,7 +32,7 @@ from sourdough.agent_runtime import (
     UdsToolBrokerServer,
     hydrate_shift_context,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors import (
     ConnectorAdapterRegistry,
     ConnectorManifest,
@@ -43,8 +43,8 @@ from sourdough.connectors import (
     grant_connector_access,
     register_connector_binding,
 )
-from sourdough.duty_run import WorkRunClaim
-from sourdough.runtime.hybrid_execution import (
+from sourdough.work.claims import WorkRunClaim
+from sourdough.runtime.hybrid import (
     CodePlaneExecutor,
     CodePlaneRuntimeAdapter,
     CodeRuleDecision,
@@ -66,16 +66,16 @@ from sourdough.runtime.hybrid_execution import (
     PlaneExecutionProposal,
     PolicyPatchProposal,
 )
-from sourdough.runtime.kernel import (
+from sourdough.work import (
     DecisionEvidence,
     claim_work_run,
     create_work_item,
     work_run_evidence_revision,
 )
 from sourdough.runtime.shift.flow_guard import ProvenanceIndex, ShiftFlowGuard
-from sourdough.secret_vault import InMemorySecretVault, MaskedSecret
+from sourdough.security.vault import InMemorySecretVault, MaskedSecret
 from sourdough.storage.db import scoped_reader, write_uow
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _send_uds_json(sock_path: Path, payload: bytes) -> dict[str, Any]:
@@ -1163,7 +1163,7 @@ class HybridExecutionPlaneTests(unittest.TestCase):
     def test_canonical_company_all_restriction_and_extra_nonnumeric_llm_delta_denied(
         self,
     ) -> None:
-        from sourdough.board_control import record_system_restriction
+        from sourdough.company.governance import record_system_restriction
 
         with TemporaryDirectory(prefix="sd-hyb-rest-") as tmp:
             store, leases, founding, claim, evidence, now = _setup_company_and_run(

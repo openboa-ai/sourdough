@@ -9,15 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_runtime.protocol import AgentProfileBinding, ToolHandler
-from ...duty_run import WorkRunClaim
+from ...work.claims import WorkRunClaim
 from ...storage.db import scoped_reader
 from ...storage.restrictions import list_restrictions
-from ...writer_lease import WriterLease
+from ...storage.lease import WriterLease
 from ..domains import DecisionActionRegistry, DomainPlugin, ProfileBindingLookup
 from ..proactive_tools import build_core_proactive_tool_contribution
 from ..registry import RuntimeRefused
 from ..shift_runner import ActiveMethodsProvider, ShiftRunner
-from ..work_kernel import mark_peer_request_resumed, read_peer_request_outcome
+from ...work import mark_peer_request_resumed, read_peer_request_outcome
 
 DUTY_CEO_RESPOND_MESSAGE = "ceo.respond_message"
 DUTY_BOARD_APPLY_DECISION = "board.apply_decision"

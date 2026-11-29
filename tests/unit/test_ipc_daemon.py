@@ -10,12 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     PAUSE_COMPANY,
     RESTRICTION_COMMAND,
     RESUME_COMPANY,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import (
     CONTROL_PLANE_VERSION,
     WORK_TIMELINE_V1,
@@ -27,7 +27,7 @@ from sourdough.ipc import (
     default_socket_path,
 )
 from sourdough.trading import TradingDomainPlugin
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class CompanyDaemonControlPlaneTests(unittest.TestCase):
@@ -495,8 +495,8 @@ class CompanyDaemonControlPlaneTests(unittest.TestCase):
     def test_concurrent_readers_and_long_poll_survive_rapid_daemon_restart_cycles(self):
         import threading
         from sourdough.agent_runtime import build_default_adapter_registry
+        from sourdough.resident import ResidentCompanyService
         from sourdough.runtime import (
-            ResidentCompanyService,
             build_production_duty_registry,
             load_domain_plugins,
         )

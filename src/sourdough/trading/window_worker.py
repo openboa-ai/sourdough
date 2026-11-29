@@ -16,7 +16,7 @@ from ..agent_runtime import (
     AgentProfileBinding,
     build_default_adapter_registry,
 )
-from ..duty_run import count_company_runs
+from ..work.claims import count_company_runs
 from ..runtime.domains import DomainPlugin, load_domain_plugins
 from ..runtime.engine import CompanyRuntime
 from ..runtime.handlers import (
@@ -24,8 +24,8 @@ from ..runtime.handlers import (
     build_store_profile_lookup,
 )
 from ..runtime.registry import RuntimeRefused
-from ..supervisor import announce_ready
-from ..writer_lease import hold_company_writer
+from ..ops.supervisor import announce_ready
+from ..storage.lease import hold_company_writer
 from .engine import VERSION
 from .execution import PaperExecution
 from .ledger import reconcile_managed_paper_orders

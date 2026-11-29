@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     CEO_CHAT_COMMAND,
     DECISION_COMMAND,
     PAUSE_COMPANY,
@@ -19,11 +19,11 @@ from sourdough.board_control import (
     record_decision_question,
     upsert_agent_profile,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ClientWebBridge, CompanyDaemon
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.storage.schema import enable_domain_v1
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

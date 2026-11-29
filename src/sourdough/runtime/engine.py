@@ -10,12 +10,12 @@ from time import time_ns
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from ..duty_run import has_turn_capacity
-from ..episode_index import upsert_episode_entry
+from ..work.claims import has_turn_capacity
+from ..desk.episode_index import upsert_episode_entry
 from ..errors import DomainRefused, FatalSystemError, TransientTransportError
-from ..memory import update_episode_outcome
+from ..desk.memory import update_episode_outcome
 from ..storage.db import checkpoint_wal, write_uow
-from ..writer_lease import WriterLease, hold_company_writer
+from ..storage.lease import WriterLease, hold_company_writer
 from .domains import IndependentProcessGuard
 from .registry import (
     DutyContext,
@@ -24,7 +24,7 @@ from .registry import (
     DutyRegistry,
     RuntimeRefused,
 )
-from .work_kernel import (
+from ..work import (
     RunFenced,
     WorkEventBatch,
     WorkItem,

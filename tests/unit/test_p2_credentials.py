@@ -13,7 +13,7 @@ from sourdough.agent_runtime.protocol import (
     InMemorySecretResolver,
     MaskedSecret as RuntimeMaskedSecret,
 )
-from sourdough.secret_vault import (
+from sourdough.security.vault import (
     CredentialRefused,
     HostSecretVault,
     InMemorySecretVault,
@@ -112,7 +112,7 @@ class UnifiedSecretVaultTests(unittest.TestCase):
             returncode = 0
             stdout = "kc-secret-value\n"
 
-        with patch("sourdough.secret_vault.subprocess.run", return_value=_FakeProc()):
+        with patch("sourdough.security.vault.subprocess.run", return_value=_FakeProc()):
             kc = vault.resolve_secret("keychain:sourdough.openai/bot")
             self.assertEqual(kc.value, "kc-secret-value")
 

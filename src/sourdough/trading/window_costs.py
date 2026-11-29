@@ -6,13 +6,8 @@ from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
-from ..accounting_close import (
-    CloseRequest,
-    ClosedPeriod,
-    ExpectedCost,
-    read_period_close,
-)
-from ..general_ledger import _valid_scale
+from ..finance.close import CloseRequest, ClosedPeriod, ExpectedCost, read_period_close
+from ..finance.ledger import is_valid_scale as _valid_scale
 from .fee_bridge import PAPER_FILL_FEE_SOURCE
 from .window import WindowRefused, read_window
 

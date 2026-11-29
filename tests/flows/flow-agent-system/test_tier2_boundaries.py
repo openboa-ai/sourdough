@@ -31,7 +31,7 @@ from _helpers import (
     request_peer_response,
     sha256_hex,
 )
-from sourdough.agent_desk import (
+from sourdough.desk.workspace import (
     desks_root,
     draft_at_revision,
     resolve_desk,
@@ -49,8 +49,8 @@ from sourdough.agent_runtime import (
     hydrate_shift_context,
     settle_shift_cost_to_ledger,
 )
-from sourdough.company import FoundingTerms, FoundingRefused, found
-from sourdough.company_assets import (
+from sourdough.company.founding import FoundingTerms, FoundingRefused, found
+from sourdough.collaboration.assets import (
     Selection,
     discover_project_references,
     publish_selection,
@@ -61,15 +61,15 @@ from sourdough.storage.checkpoint import (
     checkpoint_company,
     inspect_company_checkpoint,
 )
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import Post, append_message, read_messages
-from sourdough.duty_run import DutyRefused
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
+from sourdough.work.claims import DutyRefused
 from sourdough.ipc.projections import (
     _count_private_drafts,
     read_agent_detail_projection,
     read_system_evals_projection,
 )
-from sourdough.retirement import (
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
@@ -77,7 +77,7 @@ from sourdough.retirement import (
 )
 from sourdough.runtime.handlers import build_production_duty_registry
 from sourdough.runtime.registry import DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     WorkKernelRefused,
     cancel_condition,
@@ -92,7 +92,7 @@ from sourdough.runtime.work_kernel import (
 )
 from sourdough.storage.checkpoint import restore_store
 from sourdough.storage.db import StorageRefused, open_reader, open_writer, write_tx
-from sourdough.trial_registry import (
+from sourdough.trials.registry import (
     PairwiseJudgment,
     TrialCeiling,
     TrialGrade,
@@ -111,13 +111,13 @@ from sourdough.trial_registry import (
     seal_trial_suite,
     summarize_rsi_transfer,
 )
-from sourdough.work_handoff import (
+from sourdough.collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     discover_handoffs,
     offer_handoff,
 )
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
@@ -271,10 +271,10 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             a = h.hire_agent("noexec-a", grant_scope="assessment")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, "assessment")
             create_agent_session = lazy_attr(
-                "sourdough.sandbox", "create_agent_session"
+                "sourdough.desk.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.sandbox", "run_desk_command_sandboxed"
+                "sourdough.desk.sandbox", "run_desk_command_sandboxed"
             )
             marker = h.root / "should-not-exist.txt"
             with h.writer() as w:
@@ -307,10 +307,10 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             a = h.hire_agent("nosbx-a", grant_scope="desk:exec", profile=bad_profile)
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, "desk:exec")
             create_agent_session = lazy_attr(
-                "sourdough.sandbox", "create_agent_session"
+                "sourdough.desk.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.sandbox", "run_desk_command_sandboxed"
+                "sourdough.desk.sandbox", "run_desk_command_sandboxed"
             )
             with h.writer() as w:
                 session = create_agent_session(w, ca, ca.purpose)
@@ -351,10 +351,10 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
                 h.agent_desk_path(b.agent_id) / ".desk" / "drafts" / "peer-secret.md"
             )
             create_agent_session = lazy_attr(
-                "sourdough.sandbox", "create_agent_session"
+                "sourdough.desk.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.sandbox", "run_desk_command_sandboxed"
+                "sourdough.desk.sandbox", "run_desk_command_sandboxed"
             )
             with closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as srv_sock:
                 srv_sock.bind(("127.0.0.1", 0))
@@ -402,12 +402,12 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             a = h.hire_agent("cap-a", grant_scope="desk:exec", profile=profile)
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, "desk:exec")
             create_agent_session = lazy_attr(
-                "sourdough.sandbox", "create_agent_session"
+                "sourdough.desk.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.sandbox", "run_desk_command_sandboxed"
+                "sourdough.desk.sandbox", "run_desk_command_sandboxed"
             )
-            DeskCommandLimits = lazy_attr("sourdough.sandbox", "DeskCommandLimits")
+            DeskCommandLimits = lazy_attr("sourdough.desk.sandbox", "DeskCommandLimits")
             with h.writer() as w:
                 session = create_agent_session(w, ca, ca.purpose)
                 res = run_desk_command_sandboxed(
@@ -447,7 +447,7 @@ class TestS1F1PrivateDeskReopenTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("rev-a")
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            delete_draft = lazy_attr("sourdough.agent_desk", "delete_draft")
+            delete_draft = lazy_attr("sourdough.desk.workspace", "delete_draft")
             with h.writer() as w:
                 d1 = save_draft(
                     w, ca, ca.purpose, name="memo", content="v1", expected_revision=None
@@ -525,7 +525,7 @@ class TestS1F2CheckpointCloningTier2(unittest.TestCase):
                 "{}", encoding="utf-8"
             )
             clone_desk_snapshot = lazy_attr(
-                "sourdough.agent_desk", "clone_desk_snapshot"
+                "sourdough.desk.workspace", "clone_desk_snapshot"
             )
             arm_store = h.root / "cloned-arm" / "company.sqlite"
             arm_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -573,7 +573,7 @@ class TestS1F2CheckpointCloningTier2(unittest.TestCase):
                 0,
             )
             clone_desk_snapshot = lazy_attr(
-                "sourdough.agent_desk", "clone_desk_snapshot"
+                "sourdough.desk.workspace", "clone_desk_snapshot"
             )
             bad_clone_store = h.root / "bad-clone" / "company.sqlite"
             bad_clone_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1113,7 +1113,7 @@ class TestS1F3PublishAndMcpBridgeTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("wrc-a")
             item, run, _ = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+            WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
             bad_token_claim = WorkRunClaim(
                 company_id=h.company_id,
                 founder_id=a.agent_id,
@@ -1296,7 +1296,9 @@ class TestS2F1ConversationsInboxTier2(unittest.TestCase):
                 "p-cap", [h.founder_id, a.agent_id, b.agent_id], publishers=[a.agent_id]
             )
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            per_run_cap = lazy_attr("sourdough.conversations", "PER_RUN_MESSAGE_CAP")
+            per_run_cap = lazy_attr(
+                "sourdough.collaboration.conversations", "PER_RUN_MESSAGE_CAP"
+            )
             with h.writer() as w:
                 for i in range(per_run_cap):
                     append_message(
@@ -1385,7 +1387,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
             _, _, c0 = h.open_work_run_claim(
                 agents[0].agent_id, agents[0].grant_id, agents[0].grant_scope
             )
-            WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+            WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
             now = 1_000_000
             cur = c0
             with h.writer() as w:
@@ -1448,7 +1450,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                 peer_responders=(a.agent_id, b.agent_id, c.agent_id),
             )
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+            WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
             now = 2_000_000
             with h.writer() as w:
                 with self.assertRaises((DutyRefused, WorkKernelRefused, RunFenced)):
@@ -1522,9 +1524,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
                 publishers=[a.agent_id],
                 peer_responders=(b.agent_id, c.agent_id),
             )
-            rate_cap = lazy_attr(
-                "sourdough.runtime.work_kernel", "PAIRWISE_RATE_LIMIT_COUNT"
-            )
+            rate_cap = lazy_attr("sourdough.work", "PAIRWISE_RATE_LIMIT_COUNT")
             now = 3_000_000
             for i in range(rate_cap):
                 _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
@@ -1847,7 +1847,7 @@ class TestS2F2PeerResponseTier2(unittest.TestCase):
             self.assertTrue(rev2)
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
-                    from sourdough.runtime.work_kernel import (
+                    from sourdough.work import (
                         mark_peer_request_resumed,
                         read_peer_request_outcome,
                     )
@@ -1986,7 +1986,9 @@ class TestS2F3HandoffCasTier2(unittest.TestCase):
         """S2-F3-T2-01: Concurrent/sequential CAS transition on state='offered' allows exactly one winner."""
         with CoreCompanyHarness() as h:
             _, b, _, _, ca, cb, _, asset = self._seed_offer(h)
-            withdraw_handoff = lazy_attr("sourdough.work_handoff", "withdraw_handoff")
+            withdraw_handoff = lazy_attr(
+                "sourdough.collaboration.handoff", "withdraw_handoff"
+            )
             now = 1_000_000
             with h.writer() as w:
                 offer_id = offer_handoff(
@@ -2216,7 +2218,9 @@ class TestS2F3HandoffCasTier2(unittest.TestCase):
         """S2-F3-T2-09: Agent C cannot accept or decline a handoff addressed to Agent B."""
         with CoreCompanyHarness() as h:
             _, b, _, _, ca, _, cc, asset = self._seed_offer(h)
-            decline_handoff = lazy_attr("sourdough.work_handoff", "decline_handoff")
+            decline_handoff = lazy_attr(
+                "sourdough.collaboration.handoff", "decline_handoff"
+            )
             now = 9_000_000
             with h.writer() as w:
                 offer_id = offer_handoff(
@@ -2583,12 +2587,8 @@ class TestF32DiscoveryDecisionTier2(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("fl-a")
             item, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
-            DecisionEvidence = lazy_attr(
-                "sourdough.runtime.work_kernel", "DecisionEvidence"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
+            DecisionEvidence = lazy_attr("sourdough.work", "DecisionEvidence")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
                     for bad_ev in (
@@ -2718,12 +2718,8 @@ class TestF32DiscoveryDecisionTier2(unittest.TestCase):
                         len(d_ev2.content),
                     ),
                 )
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
-            DecisionEvidence = lazy_attr(
-                "sourdough.runtime.work_kernel", "DecisionEvidence"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
+            DecisionEvidence = lazy_attr("sourdough.work", "DecisionEvidence")
             pub_ns = time_ns()
             ev1 = (
                 DecisionEvidence(
@@ -2797,12 +2793,8 @@ class TestF32DiscoveryDecisionTier2(unittest.TestCase):
             b = h.hire_agent("b")
             resp_a = h.register_discovery_responsibility(a.agent_id, now_ns=1_000)
             item_b, _, cb = h.open_work_run_claim(b.agent_id, b.grant_id, b.grant_scope)
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
-            DecisionEvidence = lazy_attr(
-                "sourdough.runtime.work_kernel", "DecisionEvidence"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
+            DecisionEvidence = lazy_attr("sourdough.work", "DecisionEvidence")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
                     c_a = set_condition(
@@ -2895,9 +2887,7 @@ class TestF32DiscoveryDecisionTier2(unittest.TestCase):
         with CoreCompanyHarness() as h:
             h.found_company()
             a = h.hire_agent("dep-a")
-            arm_result_dep = lazy_attr(
-                "sourdough.runtime.work_kernel", "arm_result_continuation"
-            )
+            arm_result_dep = lazy_attr("sourdough.work", "arm_result_continuation")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
                     arm_result_dep(
@@ -2945,8 +2935,10 @@ class TestF33SupervisionRecoveryTier2(unittest.TestCase):
             r = h.found_company()
             alias = h.root / "alias.sqlite"
             os.link(h.store, alias)
-            supervise_worker = lazy_attr("sourdough.supervisor", "supervise_worker")
-            SupervisionRefused = lazy_attr("sourdough.supervisor", "SupervisionRefused")
+            supervise_worker = lazy_attr("sourdough.ops.supervisor", "supervise_worker")
+            SupervisionRefused = lazy_attr(
+                "sourdough.ops.supervisor", "SupervisionRefused"
+            )
             with self.assertRaises((SupervisionRefused, WriterRefused)):
                 supervise_worker(
                     ["true"],
@@ -2972,8 +2964,10 @@ class TestF33SupervisionRecoveryTier2(unittest.TestCase):
             r = h.found_company()
             st = h.store.stat(follow_symlinks=False)
             bad_key = (st.st_dev, st.st_ino + 1)
-            supervise_worker = lazy_attr("sourdough.supervisor", "supervise_worker")
-            SupervisionRefused = lazy_attr("sourdough.supervisor", "SupervisionRefused")
+            supervise_worker = lazy_attr("sourdough.ops.supervisor", "supervise_worker")
+            SupervisionRefused = lazy_attr(
+                "sourdough.ops.supervisor", "SupervisionRefused"
+            )
             with self.assertRaises(SupervisionRefused):
                 supervise_worker(
                     ["true"],
@@ -2996,7 +2990,7 @@ class TestF33SupervisionRecoveryTier2(unittest.TestCase):
         """T2_F3_3_03: Persistently failing worker hits max_restarts=1 and emits supervision_exhausted."""
         with CoreCompanyHarness() as h:
             r = h.found_company()
-            supervise_worker = lazy_attr("sourdough.supervisor", "supervise_worker")
+            supervise_worker = lazy_attr("sourdough.ops.supervisor", "supervise_worker")
             events: list[dict] = []
             res = supervise_worker(
                 [sys.executable, "-c", "import sys; sys.exit(2)"],
@@ -3024,9 +3018,7 @@ class TestF33SupervisionRecoveryTier2(unittest.TestCase):
             item, run1, stale_claim = h.open_work_run_claim(
                 a.agent_id, a.grant_id, a.grant_scope
             )
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
             build_proactive_tools = lazy_attr(
                 "sourdough.runtime.handlers", "build_proactive_tool_handlers"
             )
@@ -3255,7 +3247,7 @@ class TestF33SupervisionRecoveryTier2(unittest.TestCase):
                         source_id="incomplete",
                         now_ns=1_000,
                     )
-                    from sourdough.runtime.work_kernel import claim_work_run
+                    from sourdough.work import claim_work_run
 
                     r1 = claim_work_run(
                         db,

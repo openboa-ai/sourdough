@@ -18,7 +18,7 @@ from sourdough.agent_runtime import (
     InMemorySecretResolver,
     build_default_adapter_registry,
 )
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     CEO_CHAT_COMMAND,
     DECISION_COMMAND,
@@ -28,16 +28,16 @@ from sourdough.board_control import (
     record_decision_question,
     upsert_agent_profile,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ControlPlaneClient
+from sourdough.resident import ResidentCompanyService
 from sourdough.runtime import (
-    ResidentCompanyService,
     build_production_duty_registry,
     create_work_item,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.trading import DUTY_QUANT_AGENT_SANDBOX, TradingDomainPlugin
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _LiveResidentMockServer:

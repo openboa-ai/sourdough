@@ -12,29 +12,31 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough import cli, duty_run
-from sourdough.agent_desk import desks_root, save_draft
+from sourdough import cli
+from sourdough.work import claims as duty_run
+from sourdough.desk.workspace import desks_root, save_draft
 from sourdough.agent_runtime import build_default_adapter_registry
-from sourdough.company import FoundingTerms, found, reopen
-from sourdough.company_assets import assign_project, enroll_project_participant
-from sourdough.duty_run import DutyRefused, WorkRunClaim
-from sourdough.runtime import domains, work_kernel
+from sourdough.company.founding import FoundingTerms, found, reopen
+from sourdough.collaboration.assets import assign_project, enroll_project_participant
+from sourdough.work.claims import DutyRefused, WorkRunClaim
+from sourdough.runtime import domains
+from sourdough import work as work_kernel
 from sourdough.runtime.duties.dreaming import dreaming_precondition
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
 from sourdough.runtime.handlers import build_production_duty_registry
 from sourdough.runtime.registry import DutyContext, DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     claim_work_run,
     create_work_item,
     list_project_peer_responders,
     revoke_responsibility,
 )
-from sourdough.sandbox import (
+from sourdough.desk.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,
 )
-from sourdough.staffing import (
+from sourdough.company.staffing import (
     StaffingAuthority,
     StaffingNeed,
     claim_staffing,
@@ -42,7 +44,7 @@ from sourdough.staffing import (
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.ownership import DOMAIN_TABLE_OWNERS
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
 
@@ -195,13 +197,20 @@ def _build_import_graph(*, include_local: bool) -> dict[str, set[str]]:
 
 class TestConvergenceLegacyTables(unittest.TestCase):
     def test_retired_gen1_modules_and_symbols_are_absent(self) -> None:
+        canonical_packages = frozenset({"work", "collaboration"})
         for name in RETIRED_GEN1_MODULES:
             self.assertFalse(
                 (SRC_ROOT / f"{name}.py").exists(),
                 f"Gen-1 module {name}.py must be deleted",
             )
-            with self.assertRaises(ModuleNotFoundError):
-                importlib.import_module(f"sourdough.{name}")
+            if name in canonical_packages:
+                pkg = importlib.import_module(f"sourdough.{name}")
+                self.assertTrue(hasattr(pkg, "__path__"))
+                self.assertFalse(hasattr(pkg, "start_duty"))
+                self.assertFalse(hasattr(pkg, "complete_duty"))
+            else:
+                with self.assertRaises(ModuleNotFoundError):
+                    importlib.import_module(f"sourdough.{name}")
 
         self.assertFalse(hasattr(duty_run, "DutyClaim"))
         self.assertFalse(hasattr(duty_run, "start_run"))

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from sourdough.company import SCHEMA_REVISION
+from sourdough.company.founding import SCHEMA_REVISION
 
 TABLES = (
     "installed_domains",

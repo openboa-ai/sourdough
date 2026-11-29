@@ -10,18 +10,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.agent_desk import save_draft
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import PROVIDER_OPENAI, AgentProfileBinding
-from sourdough.board_control import bind_board_principal
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.governance import bind_board_principal
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import WorkRunClaim
 from sourdough.learning import (
     activate_method_delta,
     distill_method_delta,
     qualify_method_delta,
 )
-from sourdough.memory import record_episode
-from sourdough.runtime.kernel import (
+from sourdough.desk.memory import record_episode
+from sourdough.work import (
     DecisionEvidence,
     claim_work_run,
     complete_work_run,
@@ -35,9 +35,9 @@ from sourdough.runtime.kernel import (
     work_run_evidence_revision,
 )
 from sourdough.runtime.registry import DutyRegistry
-from sourdough.runtime.resident import ResidentCompanyService
+from sourdough.resident import ResidentCompanyService
 from sourdough.storage.db import write_uow
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _CANARY_METHOD_ID = "canary-private-secret-method-id"
 _CANARY_METHOD_BODY = "CANARY_ONE_AGENT_BODY_TOP_SECRET_999"

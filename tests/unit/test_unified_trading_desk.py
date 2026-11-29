@@ -8,8 +8,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import BOARD_CONTROL_ROLE, bind_board_principal
-from sourdough.company import FoundingTerms, found
+from sourdough.company.governance import BOARD_CONTROL_ROLE, bind_board_principal
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.accounts import (
     open_agent_sandbox,
     open_company_paper_book,
@@ -40,7 +40,7 @@ from sourdough.trading.projections import (
     read_trading_desk_projection,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class TestUnifiedTradingDesk(unittest.TestCase):

@@ -8,7 +8,7 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from ..company import FoundingRefused, _identity
+from ..company.founding import FoundingRefused
 from ..ipc.projections import (
     PROJECTION_AGENT_DETAIL,
     PROJECTION_AGENTS_GRAPH,
@@ -16,12 +16,15 @@ from ..ipc.projections import (
     PROJECTION_FINANCE,
     PROJECTION_RESTRICTIONS,
     PROJECTION_SYSTEM_SAFETY,
-    _active_restrictions_rows,
-    _agent_directory,
-    _close_issues_summary,
-    _json_loads_safe,
-    _sum_gl_accounts,
 )
+from ..ipc.projections.sdk import (
+    active_restrictions_rows as _active_restrictions_rows,
+    agent_directory as _agent_directory,
+    close_issues_summary as _close_issues_summary,
+    json_loads_safe as _json_loads_safe,
+    sum_gl_accounts as _sum_gl_accounts,
+)
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_reader, read_tx
 from ..storage.kernel import max_event_seq
 from ..storage.schema import installed_domains, is_domain_installed

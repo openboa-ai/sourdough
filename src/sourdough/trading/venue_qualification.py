@@ -27,7 +27,7 @@ from .external_venue import (
     ExternalOrderRequest,
     ExternalVenueRefused,
 )
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 
 
 @dataclass(frozen=True)

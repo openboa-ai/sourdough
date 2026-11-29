@@ -8,21 +8,21 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from ..agent_desk import require_desk
+from ..desk.workspace import require_desk
 from ..agent_runtime.protocol import ToolFlowClass, ToolHandler, ToolSpec
-from ..company_assets import shared_asset_for
-from ..conversation_delivery import acknowledge_delivery, read_inbox
-from ..conversations import Post, append_message, read_messages
-from ..duty_run import DutyRefused, WorkRunClaim
+from ..collaboration.assets import shared_asset_for
+from ..collaboration.delivery import acknowledge_delivery, read_inbox
+from ..collaboration.conversations import Post, append_message, read_messages
+from ..work.claims import DutyRefused, WorkRunClaim
 from ..storage.db import scoped_reader
-from ..work_handoff import (
+from ..collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     decline_handoff,
     discover_handoffs,
     offer_handoff,
 )
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domains import ToolContribution
 from .tool_kit import (
     FencedToolBase,
@@ -31,8 +31,8 @@ from .tool_kit import (
     require_object as _require_object,
     require_str as _require_str,
 )
-from .work_kernel import (
-    _PEER_REQUEST_COLUMNS,
+from ..work import (
+    PEER_REQUEST_COLUMNS as _PEER_REQUEST_COLUMNS,
     PeerRequest,
     WorkKernelRefused,
     open_peer_request,

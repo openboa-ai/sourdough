@@ -21,7 +21,7 @@ from sourdough.agent_runtime import (
     InMemorySecretResolver,
     build_default_adapter_registry,
 )
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     apply_company_restriction,
     bind_board_principal,
@@ -30,11 +30,11 @@ from sourdough.board_control import (
     submit_decision_answer,
     upsert_agent_profile,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ControlPlaneClient
+from sourdough.resident import ResidentCompanyService
 from sourdough.runtime import (
     CompanyRuntime,
-    ResidentCompanyService,
     build_production_duty_registry,
     create_work_item,
     sync_board_triggers,
@@ -47,7 +47,7 @@ from sourdough.trading import (
     DUTY_QUANT_RECONCILE,
     TradingDomainPlugin,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _MockLlmServer:
@@ -800,7 +800,7 @@ class ResidentRuntimeTests(unittest.TestCase):
                 self.assertEqual(sandbox_count, 0)
 
     def test_update_agent_budget_normalizes_legacy_avatar_variant(self) -> None:
-        from sourdough.board_control import (
+        from sourdough.company.governance import (
             ALLOWED_AVATAR_VARIANTS,
             record_decision_question,
             submit_decision_answer,
@@ -877,7 +877,7 @@ class ResidentRuntimeTests(unittest.TestCase):
                 self.assertEqual(prof[1], 120_000)
 
     def test_resident_health_sleep_wake_telemetry_and_meta_exposure(self) -> None:
-        from sourdough.runtime.work_kernel import claim_work_run
+        from sourdough.work import claim_work_run
 
         with TemporaryDirectory(prefix="sd-rt-") as tmp:
             root = Path(tmp)

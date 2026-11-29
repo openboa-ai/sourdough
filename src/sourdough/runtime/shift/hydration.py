@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from ...agent_desk import (
+from ...desk.workspace import (
     PRODUCTION_DESK_LIMITS,
     allocate_run_scratch,
     desk_directory,
@@ -24,8 +24,8 @@ from ...agent_runtime.protocol import (
     assign_skill_slugs,
     hydrate_shift_context,
 )
-from ...duty_run import DutyRefused, WorkRunClaim, work_run_claim_from_context
-from ...memory import list_recent_episodes
+from ...work.claims import DutyRefused, WorkRunClaim, work_run_claim_from_context
+from ...desk.memory import list_recent_episodes
 from ...learning import (
     compute_active_snapshot_id,
     default_active_methods_provider,
