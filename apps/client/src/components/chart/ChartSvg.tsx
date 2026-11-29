@@ -55,7 +55,8 @@ function measureTickWidth(text: string, fontSpec: string): number {
   const ctx = getTickMeasureContext();
   if (ctx) {
     ctx.font = fontSpec;
-    return Math.max(24, Math.ceil(ctx.measureText(text).width) + 2);
+    const measured = Math.ceil(ctx.measureText(text).width * 1.12) + 8;
+    return Math.max(24, measured, Math.ceil(text.length * 7.8));
   }
   return defaultMeasureTickWidth(text);
 }
@@ -133,9 +134,10 @@ export function ChartSvg({
       return '420 12px "Rethink Sans", sans-serif';
     }
     const style = window.getComputedStyle(plotRef.current);
-    const size = style.getPropertyValue("--yg-type-help-size").trim() || "12px";
+    const rawSize = style.getPropertyValue("--yg-type-help-size").trim();
+    const size = /^\d+(?:\.\d+)?px$/.test(rawSize) ? rawSize : "12px";
     const family = style.fontFamily || '"Rethink Sans", sans-serif';
-    return `420 ${size} ${family}`;
+    return `500 ${size} ${family}`;
   }, [fontGen, plotWidth]);
 
   const xTicks = useMemo(

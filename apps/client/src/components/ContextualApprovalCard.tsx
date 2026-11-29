@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Badge, Button, Card, Inline, RecordFacts, Stack, Surface, Text } from "@openboa/yogurt";
+import { Badge, Button, Card, Inline, Stack, Text } from "@openboa/yogurt";
 import {
   extractApprovalImpactRows,
   formatDeadlineNs,
@@ -84,17 +84,18 @@ export function ContextualApprovalCard({
     >
       <Stack gap={8}>
         {impactRows.length > 0 ? (
-          <Surface variant="surface" density="compact">
-            <RecordFacts
-              source="Proposed Impact"
-              asOf={`rev ${question.revision}`}
-              facts={impactRows.map((row, idx) => ({
-                id: `${question.question_id}-ctx-${idx}`,
-                label: row.label,
-                value: <Text className="sd-tabular">{row.value}</Text>,
-              }))}
-            />
-          </Surface>
+          <div className="sd-ctx-impact-strip" aria-label="Proposed impact summary">
+            {impactRows.map((row, idx) => (
+              <span key={`${question.question_id}-ctx-${idx}`} className="sd-ctx-impact-item">
+                <Text variant="meta" className="sd-tone-muted">
+                  {row.label}:
+                </Text>
+                <Text variant="meta" className="sd-tabular">
+                  {row.value}
+                </Text>
+              </span>
+            ))}
+          </div>
         ) : null}
         <Inline justify="between" align="center" gap={8} wrap>
           <Inline gap={8} align="center" wrap>
