@@ -362,4 +362,88 @@ describe("ControlPlaneContext resident_health idle refresh", () => {
     delete document.documentElement.dataset.desktopHost;
     delete (window as unknown as Record<string, unknown>).webkit;
   });
+
+  it("buffers live approval interrupts arriving before preference hydration and delivers them once enabled", async () => {
+    window.localStorage.clear();
+    const postedNotifications: Array<Record<string, unknown>> = [];
+    (window as unknown as Record<string, unknown>).webkit = {
+      messageHandlers: {
+        sdNotify: {
+          postMessage: (msg: Record<string, unknown>) => {
+            postedNotifications.push(msg);
+          },
+        },
+      },
+    };
+
+    let resolvePrefs!: (res: Response) => void;
+    const prefsPromise = new Promise<Response>((resolve) => {
+      resolvePrefs = resolve;
+    });
+    let liveSent = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/v1/meta")) {
+        return new Response(JSON.stringify(makeMeta({ last_error: null })), { status: 200 });
+      }
+      if (url === "/api/local/preferences" && method === "GET") {
+        return await prefsPromise;
+      }
+      if (url.includes("/api/v1/events")) {
+        if (!liveSent) {
+          liveSent = true;
+          return new Response(
+            JSON.stringify({
+              event_seq: 13,
+              event_type: "governance.decision_opened",
+              entity_id: "q-early",
+              recorded_at_ns: 1_700_000_000_000_000_000,
+            }) + "\n",
+            { status: 200, headers: { "Content-Type": "application/x-ndjson" } }
+          );
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(
+      <PreferencesProvider>
+        <RouterProvider>
+          <ControlPlaneProvider idleMetaRefreshMs={60_000}>
+            <HealthProbe />
+          </ControlPlaneProvider>
+        </RouterProvider>
+      </PreferencesProvider>
+    );
+
+    // Wait for the early live event to be consumed while prefs are still pending.
+    await waitFor(() => expect(liveSent).toBe(true));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(postedNotifications).toHaveLength(0);
+
+    // Hydrate host preferences with notificationsEnabled: true -> buffered interrupt delivers!
+    resolvePrefs(
+      new Response(
+        JSON.stringify({ preferences: { notificationsEnabled: true, lastSeenSeq: 12 } }),
+        { status: 200 }
+      )
+    );
+
+    await waitFor(() => {
+      expect(postedNotifications).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ category: "approval", route: "/approvals/q-early" }),
+        ])
+      );
+    });
+
+    delete (window as unknown as Record<string, unknown>).webkit;
+  });
 });

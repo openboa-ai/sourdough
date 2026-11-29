@@ -72,6 +72,28 @@ function isOrderFilledEvent(eventType: string): boolean {
   return eventType.endsWith(".order_filled");
 }
 
+function buildEventNotifications(events: AuditEventItem[]): NativeNotifyPayload[] {
+  const notifications: NativeNotifyPayload[] = [];
+  for (const ev of events) {
+    if (isApprovalOpenedEvent(ev.event_type)) {
+      notifications.push({
+        title: "New Board Approval Required",
+        body: `Approval request ${ev.entity_id} is awaiting your decision.`,
+        category: "approval",
+        route: `/approvals/${encodeURIComponent(ev.entity_id)}`,
+      });
+    } else if (isRestrictionAppliedEvent(ev.event_type)) {
+      notifications.push({
+        title: "Operational Restriction Applied",
+        body: `Restriction ${ev.entity_id} is now active.`,
+        category: "restriction",
+        route: "/controls",
+      });
+    }
+  }
+  return notifications;
+}
+
 const MAX_STARTUP_EVENT_PAGES = 50;
 
 async function fetchEventsRange(
@@ -217,6 +239,7 @@ export function ControlPlaneProvider({
   const lastNotifiedDaemonErrorRef = useRef<string | null>(null);
   const latestDaemonErrorRef = useRef<string | null>(null);
   const prefsHydratedScopeRef = useRef<string | null>(null);
+  const pendingNotificationsRef = useRef<NativeNotifyPayload[]>([]);
   const startupMsgCheckedRef = useRef<string | null>(null);
   const prevBootstrapLockedRef = useRef<boolean | undefined>(undefined);
   const clearListenersRef = useRef<Set<() => void>>(new Set());
@@ -297,6 +320,7 @@ export function ControlPlaneProvider({
       lastNotifiedDaemonErrorRef.current = null;
       latestDaemonErrorRef.current = null;
       prefsHydratedScopeRef.current = null;
+      pendingNotificationsRef.current = [];
       startupMsgCheckedRef.current = null;
       lastMetaLoadedAtRef.current = 0;
       clearPendingAskContextDirect();
@@ -388,6 +412,12 @@ export function ControlPlaneProvider({
               hydrateFromHost(hostPrefs);
             }
             prefsHydratedScopeRef.current = scopeKey;
+            const bufferedNotifications = pendingNotificationsRef.current.splice(0);
+            if (notificationsEnabledRef.current) {
+              for (const payload of bufferedNotifications) {
+                postNativeNotification(payload);
+              }
+            }
             maybeNotifyDaemonError(latestDaemonErrorRef.current);
             const hostLastMsg =
               typeof hostPrefs?.lastMessagesSeq === "number" ? hostPrefs.lastMessagesSeq : 0;
@@ -624,26 +654,14 @@ export function ControlPlaneProvider({
                 setUnreadCeoReply(true);
               }
             }
-            const currentScopeKey = `${companyIdRef.current ?? ""}:${principalIdRef.current ?? "unbound"}`;
-            if (
-              prefsHydratedScopeRef.current === currentScopeKey &&
-              notificationsEnabledRef.current
-            ) {
-              for (const ev of events) {
-                if (isApprovalOpenedEvent(ev.event_type)) {
-                  postNativeNotification({
-                    title: "New Board Approval Required",
-                    body: `Approval request ${ev.entity_id} is awaiting your decision.`,
-                    category: "approval",
-                    route: `/approvals/${encodeURIComponent(ev.entity_id)}`,
-                  });
-                } else if (isRestrictionAppliedEvent(ev.event_type)) {
-                  postNativeNotification({
-                    title: "Operational Restriction Applied",
-                    body: `Restriction ${ev.entity_id} is now active.`,
-                    category: "restriction",
-                    route: "/controls",
-                  });
+            const liveNotifications = buildEventNotifications(events);
+            if (liveNotifications.length > 0) {
+              const currentScopeKey = `${companyIdRef.current ?? ""}:${principalIdRef.current ?? "unbound"}`;
+              if (prefsHydratedScopeRef.current !== currentScopeKey) {
+                pendingNotificationsRef.current.push(...liveNotifications);
+              } else if (notificationsEnabledRef.current) {
+                for (const payload of liveNotifications) {
+                  postNativeNotification(payload);
                 }
               }
             }
