@@ -10,24 +10,24 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time, time_ns
 
-from sourdough.agent_desk import resolve_desk, save_draft
-from sourdough.company import FoundingTerms, found, reopen
-from sourdough.company_assets import (
+from sourdough.desk.workspace import resolve_desk, save_draft
+from sourdough.company.founding import FoundingTerms, found, reopen
+from sourdough.collaboration.assets import (
     Selection,
     assign_project,
     publish_selection,
     read_shared_asset,
 )
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import Post, append_message, read_messages
-from sourdough.duty_run import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
-from sourdough.onboarding import (
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
+from sourdough.work.claims import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
+from sourdough.company.onboarding import (
     accept_first_duty,
     claim_hired_first,
     provision_hire,
     read_first_duty,
 )
-from sourdough.retirement import (
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
@@ -35,7 +35,7 @@ from sourdough.retirement import (
 )
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
 from sourdough.runtime.registry import DutyContext, DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     DecisionEvidence,
     RunFenced,
     claim_work_run,
@@ -48,7 +48,7 @@ from sourdough.runtime.work_kernel import (
     record_work_decision,
     resolve_peer_request,
 )
-from sourdough.staffing import (
+from sourdough.company.staffing import (
     HireCommitment,
     StaffingAuthority,
     StaffingChoice,
@@ -59,14 +59,14 @@ from sourdough.staffing import (
     submit_staffing_decision,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.work_handoff import (
+from sourdough.collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     discover_handoffs,
     offer_handoff,
 )
-from sourdough.work_projection import read_local_board_timeline
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ipc.projections.work_timeline import read_local_board_timeline
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

@@ -6,8 +6,8 @@ import json
 from hashlib import sha256
 from typing import Any
 
-from ...company_assets import shared_asset_for
-from ...duty_run import DutyRefused, work_run_claim_from_context
+from ...collaboration.assets import shared_asset_for
+from ...work.claims import DutyRefused, work_run_claim_from_context
 from ...learning import compute_active_snapshot_id
 from ...storage.db import scoped_reader, write_uow
 from ..collab_tools import build_core_collab_tool_contribution
@@ -15,7 +15,7 @@ from ..domains import merge_tool_contributions
 from ..proactive_tools import build_core_proactive_tool_contribution
 from ..registry import DutyContext, DutyOutcome, RuntimeRefused
 from ..shift_runner import reconcile_shift_episode_outcome
-from ..work_kernel import assert_run_fencing
+from ...work import assert_run_fencing
 from .deps import CoreDutyDeps, hydrate_resolved_child_peer_outcome
 
 

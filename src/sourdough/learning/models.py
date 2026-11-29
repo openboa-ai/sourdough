@@ -10,16 +10,11 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from ..desk_skills import (
+from ..desk.skills import (
     skill_slug as _skill_slug,
     summarize_when_to_use as _summarize_when_to_use,
 )
-from ..duty_run import (
-    DutyRefused,
-    ExecutionClaim,
-    employment_cutoff,
-    resolve_run,
-)
+from ..work.claims import DutyRefused, ExecutionClaim, employment_cutoff, resolve_run
 from ..errors import DomainRefused
 
 METHOD_CONTRACT_VERSION = "method-learning-v1"

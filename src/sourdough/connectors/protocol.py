@@ -13,7 +13,7 @@ from ..errors import (
     LimitExceededRefused,
     TransientTransportError,
 )
-from ..secret_vault import MaskedSecret, MaskedSecretBundle
+from ..security.vault import MaskedSecret, MaskedSecretBundle
 
 ConnectorEnvironment = Literal["paper", "external_test", "live", "internal"]
 OperationMode = Literal["read", "write", "effectful"]

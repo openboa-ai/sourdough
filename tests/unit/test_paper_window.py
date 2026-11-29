@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.execution import PaperAccount
 from sourdough.trading.window import (
@@ -20,7 +20,7 @@ from sourdough.trading.window import (
     register_window,
 )
 from sourdough.storage.db import open_writer as real_open_writer
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ProspectiveWindowTests(unittest.TestCase):

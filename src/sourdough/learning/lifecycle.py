@@ -12,7 +12,7 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..employment import ExecutionClaim, employment_cutoff
+from ..work.employment import ExecutionClaim, employment_cutoff
 from ..storage.command_gate import (
     CommandAuditSpec,
     CommandCommit,
@@ -21,7 +21,7 @@ from ..storage.command_gate import (
 from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .lineage import (
     _agent_authorized_for_delta_sources,
     _all_lineage_edges,

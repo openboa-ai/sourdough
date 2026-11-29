@@ -10,13 +10,13 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..board_control import record_decision_question
-from ..company import _identity
-from ..duty_run import employment_cutoff
+from ..company.governance import record_decision_question
+from ..storage.company_identity import read_company_identity as _identity
+from ..work.claims import employment_cutoff
 from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domain import (
     _SELECT_BINDING_COLS,
     ENV_EXTERNAL_TEST,

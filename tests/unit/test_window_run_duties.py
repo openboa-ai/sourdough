@@ -9,10 +9,10 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
-from sourdough.general_ledger import JournalRefused
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.finance.ledger import JournalRefused
 from sourdough.runtime.registry import DutyContext, DutyRegistry
-from sourdough.runtime.work_kernel import WorkItem, WorkRun, create_work_item
+from sourdough.work import WorkItem, WorkRun, create_work_item
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.cli import (
@@ -47,7 +47,7 @@ from sourdough.trading.window_worker import (
     _resolve_journal_quote_provider,
     run_paper_window_segment,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class WindowRunDutiesTests(unittest.TestCase):
@@ -366,7 +366,7 @@ class WindowRunDutiesTests(unittest.TestCase):
     def test_managed_nautilus_paper_order_routes_to_venue_and_fails_closed_without_venue(
         self,
     ):
-        from sourdough.runtime.work_kernel import claim_work_run
+        from sourdough.work import claim_work_run
         from sourdough.trading.company_tools import CompanyTradingTools
         from sourdough.trading.domain import ExecutionTierRefused
         from sourdough.trading.execution import PaperOrderSizing, VenueExecution

@@ -7,8 +7,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import BOARD_CONTROL_ROLE, bind_board_principal
-from sourdough.company import FoundingTerms, found
+from sourdough.company.governance import BOARD_CONTROL_ROLE, bind_board_principal
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient
 from sourdough.storage.db import open_reader, read_tx
 from sourdough.trading.accounts import (
@@ -31,7 +31,7 @@ from sourdough.trading.credentials import InMemoryTestCredentialProvider
 from sourdough.trading.domain import ENV_EXTERNAL_TEST
 from sourdough.trading.ledger import record_trading_book_valuation
 from sourdough.trading.venue_qualification import run_binance_testnet_qualification
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

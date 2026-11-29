@@ -9,9 +9,9 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time_ns
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
-from sourdough.general_ledger import JournalRefused
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.finance.ledger import JournalRefused
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.storage.db import open_writer, write_tx, write_uow
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.execution import PaperIntent, VenueRefused
@@ -24,7 +24,7 @@ from sourdough.trading.fee_bridge import (
 from sourdough.trading.ledger import submit_company_paper_book_order
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class PaperFeeBridge(unittest.TestCase):

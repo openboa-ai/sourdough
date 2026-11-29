@@ -7,14 +7,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.company import FoundingRefused, FoundingTerms, found
-from sourdough.general_ledger import (
+from sourdough.company.founding import FoundingRefused, FoundingTerms, found
+from sourdough.finance.ledger import (
     JournalEntry,
     JournalLine,
     JournalRefused,
     post_journal,
 )
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class GeneralLedger(unittest.TestCase):
@@ -118,7 +118,7 @@ class GeneralLedger(unittest.TestCase):
         self.post(self.entry)
         with (
             patch(
-                "sourdough.general_ledger.append_audit_event",
+                "sourdough.finance.ledger.append_audit_event",
                 side_effect=OSError("cut"),
             ),
             self.assertRaisesRegex(OSError, "cut"),

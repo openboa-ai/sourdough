@@ -7,8 +7,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import upsert_agent_profile
-from sourdough.company import FoundingTerms, found
+from sourdough.company.governance import upsert_agent_profile
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.accounts import (
     open_agent_sandbox,
     record_venue_qualification_receipt,
@@ -23,7 +23,7 @@ from sourdough.trading.domain import (
 )
 from sourdough.trading.projections import read_trading_desk_projection
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class TierUiProjectionTests(unittest.TestCase):

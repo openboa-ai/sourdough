@@ -11,10 +11,7 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import (
-    desk_directory,
-    save_draft,
-)
+from sourdough.desk.workspace import desk_directory, save_draft
 from sourdough.agent_runtime import (
     PROVIDER_ANTHROPIC,
     PROVIDER_GEMINI,
@@ -30,10 +27,8 @@ from sourdough.agent_runtime import (
     build_default_adapter_registry,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.episode_index import (
-    search_episodes,
-)
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.desk.episode_index import search_episodes
 from sourdough.learning import (
     MethodRefused,
     activate_method_delta,
@@ -46,7 +41,7 @@ from sourdough.runtime import (
     create_work_item,
     register_responsibility,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     DecisionEvidence,
     WorkItem,
     WorkKernelRefused,
@@ -54,7 +49,7 @@ from sourdough.runtime.work_kernel import (
     record_work_decision,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,
@@ -830,7 +825,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R19 Security P2: peer-directed work.peer_response must not expose Desk tools, desk_manifest, desk_path, or one_agent methods."""
-        from sourdough.runtime.work_kernel import open_peer_request
+        from sourdough.work import open_peer_request
 
         with hold_company_writer(self.store, self.company_id) as w:
             peer_b, peer_b_grant = _hire_active_agent(
@@ -1021,7 +1016,11 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R20 Security P2: handoff_followup disables Desk tools, and ShiftRunner blocks read-private -> write-peer exfiltration."""
-        from sourdough.work_handoff import HandoffOffer, accept_handoff, offer_handoff
+        from sourdough.collaboration.handoff import (
+            HandoffOffer,
+            accept_handoff,
+            offer_handoff,
+        )
 
         with hold_company_writer(self.store, self.company_id) as w:
             peer_b, peer_b_grant = _hire_active_agent(
@@ -1484,7 +1483,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R21 Security #18: peer-authored shared_asset discovery disables Desk tools, desk_publish_selection, and Desk context."""
-        from sourdough.runtime.work_kernel import (
+        from sourdough.work import (
             evaluate_conditions,
             register_responsibility,
             set_condition,
@@ -2127,8 +2126,8 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R24 Code P2: offloaded public outputs are readable with default limit (no re-offload) while unrelated Desk logs stay refused."""
-        from sourdough.agent_desk import PRODUCTION_DESK_LIMITS
-        from sourdough.conversations import Post, append_message
+        from sourdough.desk.workspace import PRODUCTION_DESK_LIMITS
+        from sourdough.collaboration.conversations import Post, append_message
 
         now_ns = time_ns()
         with hold_company_writer(self.store, self.company_id) as w:
@@ -2350,7 +2349,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
             ToolSpec,
             hydrate_shift_context,
         )
-        from sourdough.conversations import Post, append_message
+        from sourdough.collaboration.conversations import Post, append_message
 
         # Part A (Security #23): confinement_arguments denies .desk AND CodexCliAdapter never binds Desk cwd on collab shifts
         conf = " ".join(confinement_arguments())
@@ -2492,7 +2491,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
 
         # Also verify Seatbelt profile denies .desk reads in CodexCliAdapter shim mode
         # and isolates collaborative shifts completely from the desks root.
-        from sourdough.sandbox import build_desk_sandbox_profile
+        from sourdough.desk.sandbox import build_desk_sandbox_profile
 
         sbpl_non_collab = build_desk_sandbox_profile(
             self.store,
@@ -2626,7 +2625,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
 
     def test_pr191_r26_security_and_code_review_hardening(self) -> None:
         """PR #191 R26: trading action_id opaque mapping + Desk flow guard, unavailable evidence grading, sealed analysis plan enforcement."""
-        from sourdough.agent_desk import save_draft
+        from sourdough.desk.workspace import save_draft
         from sourdough.agent_runtime.codex_cli import CodexCliAdapter
         from sourdough.agent_runtime.protocol import (
             PROVIDER_CODEX_CLI,
@@ -2644,7 +2643,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
         from sourdough.runtime.engine import CompanyRuntime
         from sourdough.runtime.handlers import build_production_duty_registry
-        from sourdough.runtime.work_kernel import complete_work_run, create_work_item
+        from sourdough.work import complete_work_run, create_work_item
         from sourdough.storage.schema import enable_domain_v1
         from sourdough.trading.accounts import open_company_paper_book
         from sourdough.trading.company_tools import (
@@ -2658,7 +2657,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         )
         from sourdough.trading.projections import read_trading_desk_projection
         from sourdough.trading.quotes import MarketQuote, StaticQuoteProvider
-        from sourdough.trial_registry import (
+        from sourdough.trials.registry import (
             BlindedTrial,
             PairwiseJudgment,
             TrialCeiling,
@@ -3141,7 +3140,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R28 Security #26: Track project/audience provenance so Project A assets cannot leak into Project B."""
-        from sourdough.agent_desk import save_draft
+        from sourdough.desk.workspace import save_draft
         from sourdough.agent_runtime.protocol import (
             PROVIDER_OPENAI,
             AdapterManifest,
@@ -3150,15 +3149,15 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
             TokenUsage,
         )
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
-        from sourdough.company_assets import (
+        from sourdough.collaboration.assets import (
             Selection,
             assign_project,
             publish_selection,
         )
-        from sourdough.conversations import Post, append_message
+        from sourdough.collaboration.conversations import Post, append_message
         from sourdough.runtime.engine import CompanyRuntime
         from sourdough.runtime.handlers import build_production_duty_registry
-        from sourdough.runtime.work_kernel import complete_work_run, create_work_item
+        from sourdough.work import complete_work_run, create_work_item
 
         now_ns = time_ns()
         project_a_marker = "proj-a-restricted-memo-9412"
@@ -3387,11 +3386,11 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
             TokenUsage,
         )
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
-        from sourdough.company_assets import assign_project
-        from sourdough.conversations import Post, append_message
+        from sourdough.collaboration.assets import assign_project
+        from sourdough.collaboration.conversations import Post, append_message
         from sourdough.runtime.engine import CompanyRuntime
         from sourdough.runtime.handlers import build_production_duty_registry
-        from sourdough.runtime.work_kernel import complete_work_run, create_work_item
+        from sourdough.work import complete_work_run, create_work_item
         from sourdough.trials import (
             _GEN2_TRANSFER_TOOL_MANIFEST,
             run_recursive_learning_cycle,

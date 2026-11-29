@@ -4,7 +4,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     CEO_CHAT_COMMAND,
     CHECKPOINT_COMMAND,
     CUT_CHECKPOINT,
@@ -25,11 +25,11 @@ from sourdough.board_control import (
     record_decision_question,
     upsert_agent_profile,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient, IpcRefused
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class BoardControlPlaneTests(unittest.TestCase):

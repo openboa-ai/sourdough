@@ -2,28 +2,26 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
 import sqlite3
 import stat
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from ...company import FoundingRefused, _identity
+from ...company.founding import FoundingRefused
+from ...errors import DomainRefused
 from ...learning import (
     collect_lineage_blast_radii,
     opaque_one_agent_method_id,
 )
 from ...runtime.domains import DomainPlugin
+from ...storage.company_identity import read_company_identity as _identity
+from ...storage.contracts import OfflineEvaluatorReader
 from ...storage.kernel import max_event_seq
-from ...trial_registry import (
-    TrialRefused,
-    read_sealed_suite_meta,
-    summarize_rsi_transfer,
-)
 from ..redaction import (
     _redact_condition_source_for_board,
     _redact_one_agent_ref_for_board,
@@ -156,12 +154,23 @@ def read_system_safety_projection(
         return payload, event_seq
 
 
+def _resolve_offline_evaluator_reader() -> OfflineEvaluatorReader | None:
+    """Discover an installed OfflineEvaluatorReader via the 'sourdough.offline_evaluators' entry point."""
+    for ep in importlib.metadata.entry_points(group="sourdough.offline_evaluators"):
+        loaded = ep.load()
+        candidate = loaded() if callable(loaded) else loaded
+        if isinstance(candidate, OfflineEvaluatorReader):
+            return candidate
+    return None
+
+
 def read_system_evals_projection(
     store: Path,
     company_id: str,
     *,
     evaluator_store: Path | None = None,
     analysis_plan: Mapping[str, Any] | None = None,
+    evaluator_reader: OfflineEvaluatorReader | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Read Flow 12 review tool pass^3 / DAG lineage + optional isolated Flow 13 offline DB."""
     with _open_projection_snapshot(store) as db:
@@ -442,65 +451,73 @@ def read_system_evals_projection(
     }
     rsi_transfer_summaries: list[dict[str, Any]] = []
     if evaluator_store is not None:
-        try:
-            st = os.lstat(evaluator_store)
-            if (
-                not stat.S_ISLNK(st.st_mode)
-                and stat.S_ISREG(st.st_mode)
-                and st.st_uid == os.geteuid()
-                and st.st_nlink == 1
-            ):
-                meta = read_sealed_suite_meta(evaluator_store)
-                offline_evals["connected"] = True
-                offline_evals["suites"] = [
-                    {
-                        "revision": meta["revision"],
-                        "suite_id": meta["suite_id"],
-                        "purpose": meta["purpose"],
-                        "sealed_at_ns": int(st.st_mtime_ns),
-                        "observation_count": meta["observation_count"],
-                        "grade_count": meta["grade_count"],
-                        "pairwise_grade_count": meta["pairwise_grade_count"],
-                    }
-                ]
-                if meta["purpose"] == "recursive":
-                    effective_plan = (
-                        analysis_plan
-                        if analysis_plan is not None
-                        else meta.get("analysis_plan")
-                    )
-                    if effective_plan is not None:
-                        summary = summarize_rsi_transfer(
-                            evaluator_store,
-                            revision=meta["revision"],
-                            analysis_plan=effective_plan,
+        reader = (
+            evaluator_reader
+            if evaluator_reader is not None
+            else _resolve_offline_evaluator_reader()
+        )
+        if reader is not None:
+            try:
+                st = os.lstat(evaluator_store)
+                if (
+                    not stat.S_ISLNK(st.st_mode)
+                    and stat.S_ISREG(st.st_mode)
+                    and st.st_uid == os.geteuid()
+                    and st.st_nlink == 1
+                ):
+                    meta = reader.read_sealed_suite_meta(evaluator_store)
+                    offline_evals["connected"] = True
+                    offline_evals["suites"] = [
+                        {
+                            "revision": meta["revision"],
+                            "suite_id": meta["suite_id"],
+                            "purpose": meta["purpose"],
+                            "sealed_at_ns": int(st.st_mtime_ns),
+                            "observation_count": meta["observation_count"],
+                            "grade_count": meta["grade_count"],
+                            "pairwise_grade_count": meta["pairwise_grade_count"],
+                        }
+                    ]
+                    if meta["purpose"] == "recursive":
+                        effective_plan = (
+                            analysis_plan
+                            if analysis_plan is not None
+                            else meta.get("analysis_plan")
                         )
-                        rsi_transfer_summaries.append(
-                            {
-                                "suite_id": meta["suite_id"],
-                                "revision": meta["revision"],
-                                **asdict(summary),
-                            }
-                        )
-                    else:
-                        rsi_transfer_summaries.append(
-                            {
-                                "suite_id": meta["suite_id"],
-                                "revision": meta["revision"],
-                                "verdict": "UNAVAILABLE",
-                                "reasons": ("sealed-analysis-plan-unavailable",),
-                                "analysis_plan_digest": meta["analysis_plan_digest"],
-                                "planned_pairs": meta["planned_pairs"],
-                                "complete_pairs": meta["pairwise_grade_count"],
-                                "distinct_transfer_families": meta[
-                                    "distinct_transfer_families"
-                                ],
-                            }
-                        )
-        except (TrialRefused, OSError, sqlite3.Error):
-            offline_evals["connected"] = False
-            offline_evals["suites"] = []
-            rsi_transfer_summaries = []
+                        if effective_plan is not None:
+                            summary_dict = reader.summarize_rsi_transfer(
+                                evaluator_store,
+                                revision=meta["revision"],
+                                analysis_plan=effective_plan,
+                            )
+                            rsi_transfer_summaries.append(
+                                {
+                                    "suite_id": meta["suite_id"],
+                                    "revision": meta["revision"],
+                                    **summary_dict,
+                                }
+                            )
+                        else:
+                            rsi_transfer_summaries.append(
+                                {
+                                    "suite_id": meta["suite_id"],
+                                    "revision": meta["revision"],
+                                    "verdict": "UNAVAILABLE",
+                                    "reasons": ("sealed-analysis-plan-unavailable",),
+                                    "analysis_plan_digest": meta[
+                                        "analysis_plan_digest"
+                                    ],
+                                    "planned_pairs": meta["planned_pairs"],
+                                    "complete_pairs": meta["pairwise_grade_count"],
+                                    "distinct_transfer_families": meta[
+                                        "distinct_transfer_families"
+                                    ],
+                                }
+                            )
+            except (DomainRefused, OSError, sqlite3.Error):
+                offline_evals["connected"] = False
+                offline_evals["suites"] = []
+                rsi_transfer_summaries = []
 
     return (
         {

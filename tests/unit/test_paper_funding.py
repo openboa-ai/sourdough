@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.funding import (
     FUNDING_INTERVAL_NS,
     FundingChart,
@@ -16,7 +16,7 @@ from sourdough.trading.funding import (
     book_funding_settlement,
     read_funding_settlements,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class PaperFundingTests(unittest.TestCase):

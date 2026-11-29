@@ -8,7 +8,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, Literal
 
-from ..contracts import WriterLeaseProtocol
+from .contracts import WriterLeaseProtocol
 from .conn import (
     BUSY_TIMEOUT_MS as BUSY_TIMEOUT_MS,
     JOURNAL_SIZE_LIMIT_BYTES as JOURNAL_SIZE_LIMIT_BYTES,

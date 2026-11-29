@@ -13,7 +13,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from sourdough.agent_desk import ensure_private_desk, save_draft
+from sourdough.desk.workspace import ensure_private_desk, save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AgentProfileBinding,
@@ -21,9 +21,9 @@ from sourdough.agent_runtime import (
     build_default_adapter_registry,
 )
 from sourdough.agent_runtime.protocol import _FORBIDDEN_TOOL_ARG_KEYS
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.duty_run import DutyRefused, WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.work.claims import DutyRefused, WorkRunClaim
 from sourdough.runtime import (
     DUTY_BOARD_APPLY_DECISION,
     DUTY_CEO_RESPOND_MESSAGE,
@@ -40,13 +40,9 @@ from sourdough.runtime import (
     create_work_item,
 )
 from sourdough.runtime.collab_tools import build_core_collab_tool_contribution
-from sourdough.runtime.work_kernel import (
-    claim_work_run,
-    complete_work_run,
-    interrupt_work_run,
-)
+from sourdough.work import claim_work_run, complete_work_run, interrupt_work_run
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _QueuedOpenAiServer:
@@ -800,7 +796,7 @@ class M2CollabRuntimeTests(unittest.TestCase):
                         39,
                     ),
                 )
-                from sourdough.work_handoff import HandoffOffer, offer_handoff
+                from sourdough.collaboration.handoff import HandoffOffer, offer_handoff
 
                 offer_id = offer_handoff(
                     w,

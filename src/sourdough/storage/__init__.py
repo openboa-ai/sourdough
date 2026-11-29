@@ -59,15 +59,18 @@ from .kernel import (
     settle_external_action,
 )
 from .ownership import (
+    CORE_SEPARATE_DB_MODULES,
+    CORE_TABLE_OWNERS,
     DOMAIN_TABLE_OWNERS,
+    SEPARATE_DB_MODULES,
     audit_domain_write_ownership,
 )
 from .schema import (
-    VALID_DOMAINS,
     SchemaPack,
     apply_core_v1,
     canonical_domain_name,
     compute_sqlite_schema_sha256,
+    discovered_domains,
     enable_domain_v1,
     expected_sqlite_schema_sha256,
     installed_domains,
@@ -78,12 +81,21 @@ from .schema import (
     verify_v1_schema,
 )
 
+
+def __getattr__(name: str) -> object:
+    if name == "VALID_DOMAINS":
+        return discovered_domains()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AuditEvent",
     "BUSY_TIMEOUT_MS",
     "CHECKPOINT_FORMAT",
     "CheckpointManifest",
     "CheckpointRefused",
+    "CORE_SEPARATE_DB_MODULES",
+    "CORE_TABLE_OWNERS",
     "CommandAuditSpec",
     "CommandCommit",
     "CommandConflict",
@@ -98,6 +110,7 @@ __all__ = [
     "ManagedConnection",
     "RETIRED_SCHEMA_REVISION",
     "SCHEMA_VERSION",
+    "SEPARATE_DB_MODULES",
     "SchemaPack",
     "StorageRefused",
     "StoreRetirement",
@@ -116,6 +129,7 @@ __all__ = [
     "compute_logical_watermark",
     "compute_sqlite_schema_sha256",
     "connect_sqlite",
+    "discovered_domains",
     "enable_domain_v1",
     "expected_sqlite_schema_sha256",
     "finalize_command_receipt",

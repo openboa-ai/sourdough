@@ -16,7 +16,7 @@ from ..agent_runtime.protocol import (
     ShiftRequest,
     hydrate_shift_context,
 )
-from ..trial_registry import (
+from .registry import (
     BlindedTrial,
     BlindPairwisePacket,
     PairwiseBlindResult,

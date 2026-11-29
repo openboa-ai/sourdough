@@ -20,8 +20,8 @@ from .market_worker import (
     register,
 )
 from ..storage.db import connect_sqlite
-from ..supervisor import ChildAttempt, supervise_worker
-from ..writer_lease import hold_company_writer
+from ..ops.supervisor import ChildAttempt, supervise_worker
+from ..storage.lease import hold_company_writer
 
 
 @dataclass(frozen=True)

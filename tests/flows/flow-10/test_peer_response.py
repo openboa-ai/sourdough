@@ -10,8 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time, time_ns
 
-from sourdough.company_assets import assign_project
-from sourdough.onboarding import (
+from sourdough.collaboration.assets import assign_project
+from sourdough.company.onboarding import (
     accept_first_duty,
     claim_hired_first,
     provision_hire,
@@ -19,7 +19,7 @@ from sourdough.onboarding import (
 )
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
 from sourdough.runtime.registry import DutyContext, DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     mark_peer_request_resumed,
     open_peer_request,
     read_peer_request_outcome,
@@ -27,7 +27,7 @@ from sourdough.runtime.work_kernel import (
     record_work_decision,
     resolve_peer_request,
 )
-from sourdough.staffing import (
+from sourdough.company.staffing import (
     HireCommitment,
     StaffingChoice,
     claim_staffing,
@@ -35,7 +35,7 @@ from sourdough.staffing import (
     submit_staffing_decision,
 )
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def cli(command, *arguments):

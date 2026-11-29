@@ -10,8 +10,8 @@ from hashlib import sha256
 from sqlite3 import Connection
 from typing import TYPE_CHECKING
 
-from ..company import _identity
-from ..general_ledger import (
+from ..storage.company_identity import read_company_identity as _identity
+from ..finance.ledger import (
     JournalEntry,
     JournalLine,
     JournalRefused,
@@ -20,7 +20,7 @@ from ..general_ledger import (
 from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 
 if TYPE_CHECKING:
     from .nautilus_paper import NautilusPaperVenue

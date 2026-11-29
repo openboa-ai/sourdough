@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_STORED, ZipFile
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.checkpoint import (
     CheckpointRefused,
     checkpoint_store,
@@ -577,7 +577,7 @@ class StorageCheckpointAndRestore(unittest.TestCase):
         )
         verify_no_wal_sidecars(replacement)
         self.assertEqual(replacement.stat(follow_symlinks=False).st_nlink, 1)
-        from sourdough.writer_lease import hold_company_writer
+        from sourdough.storage.lease import hold_company_writer
 
         with hold_company_writer(
             replacement, self.company_id, lease_directory=self.leases
@@ -1068,7 +1068,7 @@ class StorageCheckpointAndRestore(unittest.TestCase):
         import stat
         from unittest.mock import patch
 
-        from sourdough.writer_lease import hold_company_writer
+        from sourdough.storage.lease import hold_company_writer
 
         archive = self.root / "checkpoint-post-link-crash.zip"
         checkpoint_store(

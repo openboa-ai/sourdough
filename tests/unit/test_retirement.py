@@ -4,29 +4,29 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.agent_desk import resolve_desk, save_draft
-from sourdough.company import FoundingTerms, found
+from sourdough.desk.workspace import resolve_desk, save_draft
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.db import open_writer
-from sourdough.company_assets import (
+from sourdough.collaboration.assets import (
     Selection,
     assign_project,
     publish_selection,
     read_shared_asset,
 )
-from sourdough.duty_run import DutyRefused, WorkRunClaim, resolve_run
-from sourdough.retirement import (
+from sourdough.work.claims import DutyRefused, WorkRunClaim, resolve_run
+from sourdough.company.retirement import (
     Retirement,
     TERMINATION_SCOPE,
     employment_revision,
     retire_agent,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     WorkKernelRefused,
     claim_work_run,
     create_work_item,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class RetirementFence(unittest.TestCase):

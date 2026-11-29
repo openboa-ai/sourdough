@@ -16,13 +16,18 @@ trading = "sourdough.trading.plugin:TradingDomainPlugin"
 [project.entry-points."sourdough.schema_packs"]
 trading = "sourdough.trading.schema:load_trading_v1_schema_pack"
 
+[project.entry-points."sourdough.offline_evaluators"]
+trials = "sourdough.trials.registry:TrialEvaluatorReader"
+
 [tool.setuptools.package-data]
 sourdough = [
     "nautilus-macos-arm64.lock",
     "storage/schema/v1/core/*.sql",
-    "storage/schema/v1/trading/*.sql",
+    "trading/schema/v1/*.sql",
 ]
 "sourdough.storage" = [
     "schema/v1/core/*.sql",
-    "schema/v1/trading/*.sql",
+]
+"sourdough.trading" = [
+    "schema/v1/*.sql",
 ]

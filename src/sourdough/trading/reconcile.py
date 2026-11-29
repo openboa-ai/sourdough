@@ -11,8 +11,8 @@ from hashlib import sha256
 from time import time_ns
 from typing import Any
 
-from ..board_control import record_system_restriction
-from ..company import _identity
+from ..company.governance import record_system_restriction
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import (
     ExternalActionConflict,
@@ -20,7 +20,7 @@ from ..storage.kernel import (
     settle_external_action,
 )
 from ..storage.schema import is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domain import (
     ENV_EXTERNAL_TEST,
     ENV_LIVE,

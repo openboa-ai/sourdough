@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, get_args
 
-from ..company import _identity
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import scoped_reader
 from ..errors import DomainRefused
 from ..storage.schema import is_domain_installed

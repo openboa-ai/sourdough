@@ -12,11 +12,11 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from unittest.mock import patch
 
-from sourdough.accounting_close import CloseRequest, ExpectedCost, close_period
+from sourdough.finance.close import CloseRequest, ExpectedCost, close_period
 from sourdough.cli import main
-from sourdough.company import FoundingTerms, found
-from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.finance.ledger import JournalEntry, JournalLine, post_journal
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.engine import VERSION
@@ -31,7 +31,7 @@ from sourdough.trading.valuation import (
 )
 from sourdough.trading.window import WindowPlan
 from sourdough.trading.window_costs import CostInventory
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):
@@ -244,7 +244,7 @@ class ConnectedFlow(unittest.TestCase):
         self.assertIsNone(first["statement"]["company"]["pnl_minor"])
         self.assertIn("accounting-close", first["statement"]["company"]["missing"])
         with (
-            patch("sourdough.accounting_close.time_ns", return_value=closes + 2),
+            patch("sourdough.finance.close.time_ns", return_value=closes + 2),
             hold_company_writer(store, company_id) as writer,
         ):
             post_journal(

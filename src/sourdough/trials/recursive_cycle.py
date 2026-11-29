@@ -13,40 +13,40 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
-from ..agent_desk import clone_desk_snapshot, desk_directory, desks_root
+from ..desk.workspace import clone_desk_snapshot, desk_directory, desks_root
 from ..agent_runtime.protocol import (
     AgentBudgetExceeded,
     AgentRuntimeRefused,
     AgentTransportInterrupted,
 )
 from ..agent_runtime.registry import AgentAdapterRegistry
-from ..company import _identity
-from ..duty_run import DutyRefused
+from ..storage.company_identity import read_company_identity as _identity
+from ..work.claims import DutyRefused
 from ..learning import (
     MethodDelta,
     MethodRefused,
-    _rehydrate_desk,
     activate_method_delta,
     compute_active_snapshot_id,
     distill_method_delta,
     qualify_method_delta,
     quarantine_method_lineage,
+    rehydrate_desk,
     resolve_active_methods,
     sync_desk_harness_projections,
 )
-from ..memory import record_episode
+from ..desk.memory import record_episode
 from ..runtime.domains import ProfileBindingLookup
 from ..runtime.engine import CompanyRuntime
 from ..runtime.registry import DutyRegistry, RuntimeRefused
-from ..runtime.work_kernel import (
+from ..work import (
     WorkKernelRefused,
     complete_work_run,
     create_work_item,
     record_work_decision,
 )
 from ..storage.db import open_reader, read_tx, write_uow
-from ..trial_execution import TrialWorkerInput
-from ..trial_registry import (
+from .execution import TrialWorkerInput
+from .registry import (
     BlindedTrial,
     BlindPairwisePacket,
     PairwiseJudgment,
@@ -62,7 +62,7 @@ from ..trial_registry import (
     seal_trial_suite,
     summarize_rsi_transfer,
 )
-from ..writer_lease import WriterLease, hold_company_writer
+from ..storage.lease import WriterLease, hold_company_writer
 from .blind_judge import run_blind_pairwise_judge
 from .evidence_grading import (
     _score_live_gen2_observables,
@@ -659,7 +659,15 @@ def _freeze_arms_and_seal_gen2_suite(
     base_arm_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     base_arm_store = base_arm_dir / "company.sqlite"
     _backup_sqlite_private(w.store, base_arm_store)
-    clone_desk_snapshot(w.store, ctx.company_id, (ctx.meta_agent_id,), base_arm_store)
+    clone_desk_snapshot(
+        w.store,
+        ctx.company_id,
+        (ctx.meta_agent_id,),
+        base_arm_store,
+        on_post_clone=lambda src, cid, aid, dst: sync_desk_harness_projections(
+            src, cid, aid, target_store=dst
+        ),
+    )
     arm_stores: dict[str, Path] = {
         "incumbent": base_arm_store,
         "candidate": base_arm_store,
@@ -2035,7 +2043,7 @@ def run_recursive_learning_cycle(
 
         # Keep Desk projections cleanly synchronized at cycle end.
         if desks_root(w.store).exists():
-            _rehydrate_desk(w.store, company_id, meta_agent_id)
+            rehydrate_desk(w.store, company_id, meta_agent_id)
 
         return RecursiveLearningCycleResult(
             company_id=company_id,

@@ -8,27 +8,23 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.episode_index import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.desk.episode_index import (
     episode_index_path,
     rebuild_episodes_index,
     search_episodes,
     sync_episodes_index,
     upsert_episode_entry,
 )
-from sourdough.memory import (
+from sourdough.desk.memory import (
     MemoryRefused,
     list_recent_episodes,
     read_episode,
     record_episode,
 )
-from sourdough.runtime.work_kernel import (
-    claim_work_run,
-    complete_work_run,
-    create_work_item,
-)
+from sourdough.work import claim_work_run, complete_work_run, create_work_item
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class EpisodicMemoryAndSeparateFtsTests(unittest.TestCase):

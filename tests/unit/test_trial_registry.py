@@ -10,8 +10,8 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.trial_registry import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.trials.registry import (
     PairwiseJudgment,
     TrialCeiling,
     TrialGrade,
@@ -102,7 +102,7 @@ class OfflineTrialRegistry(unittest.TestCase):
         script = """
 import json, os, sys
 from pathlib import Path
-from sourdough.trial_registry import TrialCeiling, TrialInputs, reserve_trial_launch
+from sourdough.trials.registry import TrialCeiling, TrialInputs, reserve_trial_launch
 inputs, limits = json.load(sys.stdin)
 receipt = reserve_trial_launch(
     Path(sys.argv[1]), revision=sys.argv[2], slot_id="slot-one", run_id="first",
@@ -143,7 +143,7 @@ os._exit(74)
         script = """
 import json, os, sys
 from pathlib import Path
-from sourdough.trial_registry import TrialTerminalEvidence, commit_trial_observation
+from sourdough.trials.registry import TrialTerminalEvidence, commit_trial_observation
 commit_trial_observation(
     Path(sys.argv[1]), revision=sys.argv[2], slot_id="slot-one",
     run_id="first", evidence=TrialTerminalEvidence(**json.load(sys.stdin)),
@@ -294,7 +294,7 @@ os._exit(75)
         script = """
 import json, sys
 from dataclasses import asdict
-from sourdough.trial_registry import TrialGrade
+from sourdough.trials.registry import TrialGrade
 packet = json.load(sys.stdin)
 assert set(packet) == {
     "result_id", "rubric_digest", "evaluator_digest", "outcome",

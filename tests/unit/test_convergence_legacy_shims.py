@@ -11,11 +11,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from sourdough import cli as sourdough_cli
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import assign_project
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import assign_project
+from sourdough.work.claims import WorkRunClaim
 from sourdough.runtime.collab_tools import build_core_collab_tool_contribution
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     WorkKernelRefused,
     advance_peer_read_on_resume,
@@ -32,7 +32,7 @@ from sourdough.runtime.work_kernel import (
 )
 from sourdough.storage.checkpoint import checkpoint_company, inspect_company_checkpoint
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_ROOT = _REPO_ROOT / "src" / "sourdough"

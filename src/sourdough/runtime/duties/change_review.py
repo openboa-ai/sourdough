@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import json
 
-from ...evidence_review import PASS_K_TRIALS, ReviewRuleRefused, TrialEvaluator
-from ...review_qualification_store import (
+from ...ops.change_review.rules import PASS_K_TRIALS, ReviewRuleRefused, TrialEvaluator
+from ...ops.change_review.qualification import (
     CHANGE_QUALIFY_DUTY_KIND,
     PublishedRuleResolver,
-    _candidate_authors,
-    _parse_cases,
-    _record_review_qualification_in_tx,
-    _resolve_published_asset,
-    _valid_asset_id,
+    candidate_authors as _candidate_authors,
+    is_valid_asset_id as _valid_asset_id,
+    parse_cases as _parse_cases,
+    record_review_qualification_in_tx as _record_review_qualification_in_tx,
+    resolve_published_asset as _resolve_published_asset,
     resolve_shared_review_rule,
 )
 from ...storage.company_identity import read_company_identity

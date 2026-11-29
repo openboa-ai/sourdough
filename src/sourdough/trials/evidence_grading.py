@@ -9,10 +9,10 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ..agent_desk import PRODUCTION_DESK_LIMITS, draft_at_revision
-from ..duty_run import DutyRefused
+from ..desk.workspace import PRODUCTION_DESK_LIMITS, draft_at_revision
+from ..work.claims import DutyRefused
 from ..storage.db import open_reader, read_tx
-from ..trial_registry import BlindedTrial, TrialGrade, TrialRefused
+from .registry import BlindedTrial, TrialGrade, TrialRefused
 from .sandbox_workspace import (
     _HEX64,
     _canonical_digest,

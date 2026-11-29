@@ -12,13 +12,13 @@ from threading import Event
 from time import monotonic, sleep, time_ns
 from unittest.mock import Mock, patch
 
-from sourdough.accounting_close import CloseRequest, ExpectedCost, close_period
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import count_company_runs
-from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.finance.close import CloseRequest, ExpectedCost, close_period
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import count_company_runs
+from sourdough.finance.ledger import JournalEntry, JournalLine, post_journal
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.storage.db import write_uow
-from sourdough.supervisor import SupervisionResult
+from sourdough.ops.supervisor import SupervisionResult
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.engine import VERSION
 from sourdough.trading.execution import PaperIntent, VenueRefused
@@ -47,7 +47,7 @@ from sourdough.trading.window_movement import read_paper_movement
 from sourdough.trading.window_run import run_window
 from sourdough.trading.window_sampler import WindowSampler, register_managed_window
 from sourdough.trading.window_statement import read_paper_statement
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _record_paper_run(store: Path, company_id: str) -> None:
@@ -734,7 +734,7 @@ class PaperValuationTests(unittest.TestCase):
             retained_original.as_receipt()["statement"]["company"]["pnl_minor"]
         )
         with (
-            patch("sourdough.accounting_close.time_ns", return_value=closes + 2),
+            patch("sourdough.finance.close.time_ns", return_value=closes + 2),
             hold_company_writer(self.store, self.company_id) as writer,
         ):
             post_journal(

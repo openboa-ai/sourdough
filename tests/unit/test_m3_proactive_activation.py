@@ -10,15 +10,15 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.agent_desk import ensure_private_desk, save_draft
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.conversations import Post, append_message
-from sourdough.duty_run import WorkRunClaim
+from sourdough.desk.workspace import ensure_private_desk, save_draft
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.collaboration.conversations import Post, append_message
+from sourdough.work.claims import WorkRunClaim
+from sourdough.resident import ResidentCompanyService
 from sourdough.runtime import (
     CompanyRuntime,
     DutyOutcome,
-    ResidentCompanyService,
     WorkKernelRefused,
     build_default_registry,
     cancel_condition,
@@ -35,8 +35,8 @@ from sourdough.runtime import (
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.kernel import append_audit_event
-from sourdough.work_handoff import HandoffOffer, offer_handoff
-from sourdough.writer_lease import hold_company_writer
+from sourdough.collaboration.handoff import HandoffOffer, offer_handoff
+from sourdough.storage.lease import hold_company_writer
 
 
 class ProactiveActivationTests(unittest.TestCase):
@@ -618,7 +618,7 @@ class ProactiveActivationTests(unittest.TestCase):
                         readable_scope={"allowed_requesters": [key_scope]},
                         now_ns=1_000,
                     )
-                from sourdough.runtime.work_kernel import yield_run_to_wait
+                from sourdough.work import yield_run_to_wait
 
                 ia, _ = create_work_item(
                     db,

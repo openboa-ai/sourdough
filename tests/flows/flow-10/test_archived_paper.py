@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from sourdough.storage.db import open_reader, open_writer
-from sourdough.retirement import (
+from sourdough.company.retirement import (
     Retirement,
     TERMINATION_SCOPE,
     employment_cutoff,
@@ -18,7 +18,7 @@ from sourdough.retirement import (
 from sourdough.trading.accounts import open_agent_sandbox
 from sourdough.trading.domain import ExecutionTierRefused
 from sourdough.trading.ledger import submit_agent_sandbox_order
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _cli(command, *arguments):

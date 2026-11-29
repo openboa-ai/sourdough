@@ -10,12 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     bind_board_principal,
     upsert_agent_profile,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ClientWebBridge, CompanyDaemon
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.trading.accounts import (
@@ -31,7 +31,7 @@ from sourdough.trading.commands import (
 from sourdough.trading.domain import ENV_EXTERNAL_TEST, compute_trading_core_digest
 from sourdough.trading.ledger import record_trading_book_valuation
 from sourdough.trading.sandbox_tools import AgentSandboxTools
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _bridge_json(

@@ -6,13 +6,13 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingRefused, FoundingTerms, found, reopen
-from sourdough.runtime.work_kernel import claim_work_run
+from sourdough.company.founding import FoundingRefused, FoundingTerms, found, reopen
+from sourdough.work import claim_work_run
 from sourdough.storage.db import StorageRefused, open_writer, write_uow
 from sourdough.storage.checkpoint import CheckpointRefused, checkpoint_company
-from sourdough.company_restore import restore_core_checkpoint
+from sourdough.ops.restore import restore_core_checkpoint
 from sourdough.trading.accounts import open_company_paper_book
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class CoreCompanyRestore(unittest.TestCase):
@@ -45,7 +45,7 @@ class CoreCompanyRestore(unittest.TestCase):
                 """
 import os, sys
 from pathlib import Path
-from sourdough import company_restore
+from sourdough.ops import restore as company_restore
 from sourdough.storage import checkpoint as storage_checkpoint
 storage_checkpoint._publish_authenticated_replacement = lambda *args, **kwargs: os._exit(73)
 company_restore.restore_core_checkpoint(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))
@@ -158,7 +158,7 @@ company_restore.restore_core_checkpoint(Path(sys.argv[1]), sys.argv[2], Path(sys
                 """
 import os, sys
 from pathlib import Path
-from sourdough import company_restore
+from sourdough.ops import restore as company_restore
 
 target_name = Path(sys.argv[4]).name
 original_link = os.link

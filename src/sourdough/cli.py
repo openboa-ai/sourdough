@@ -16,29 +16,32 @@ from sourdough.agent_runtime import (
     AgentProfileBinding,
     build_default_adapter_registry,
 )
-from sourdough.board_control import (
+from sourdough.company.governance import (
     bind_board_principal,
     read_local_command_receipt_status,
 )
-from sourdough.company import FoundingTerms, found, reopen
+from sourdough.company.founding import FoundingTerms, found, reopen
 from sourdough.storage.checkpoint import (
     checkpoint_company,
     inspect_company_checkpoint,
 )
-from sourdough.duty_run import DutyRefused
+from sourdough.work.claims import DutyRefused
 from sourdough.errors import SourdoughError
 from sourdough.ipc import ClientWebBridge, CompanyDaemon, ControlPlaneClient, IpcRefused
+from sourdough.resident import ResidentCompanyService
 from sourdough.runtime import (
-    ResidentCompanyService,
     build_production_duty_registry,
     build_store_profile_lookup,
     load_domain_plugins,
 )
 from sourdough.runtime.registry import RuntimeRefused
-from sourdough.staffing import StaffingAuthority, StaffingNeed, stage_staffing
-from sourdough.supervisor import announce_ready, supervise_worker
-from sourdough.work_projection import WORK_TIMELINE_REVISION, read_local_board_timeline
-from sourdough.writer_lease import hold_company_writer
+from sourdough.company.staffing import StaffingAuthority, StaffingNeed, stage_staffing
+from sourdough.ops.supervisor import announce_ready, supervise_worker
+from sourdough.ipc.projections.work_timeline import (
+    WORK_TIMELINE_REVISION,
+    read_local_board_timeline,
+)
+from sourdough.storage.lease import hold_company_writer
 
 
 def _store_key(value: str) -> tuple[int, int]:

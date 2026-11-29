@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from ..company import _identity
+from ..storage.company_identity import read_company_identity as _identity
 from ..errors import DomainRefused
 from .domain import ENV_PAPER, TIER_COMPANY_PAPER
 from .nautilus_paper import QUOTE_MAX_AGE_NS, current_quote_times
@@ -17,7 +17,7 @@ from .spot_cash import MAX_ATOMS
 from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 
 
 BEST_BID_POLICY = "spot-best-bid-v1"

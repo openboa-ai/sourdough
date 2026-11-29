@@ -16,20 +16,16 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..agent_desk import EMPTY_DESK_DIGEST, compute_agent_desk_digest
-from ..company import _identity
-from ..duty_run import WorkRunClaim, employment_cutoff
+from ..desk.workspace import EMPTY_DESK_DIGEST, compute_agent_desk_digest
+from ..storage.company_identity import read_company_identity as _identity
+from ..work.claims import WorkRunClaim, employment_cutoff
 from ..runtime.engine import CompanyRuntime
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, DutyRegistry
 from ..runtime.shift_runner import is_authority_refusal_message
-from ..runtime.work_kernel import (
-    claim_work_run,
-    create_work_item,
-    record_work_decision,
-)
+from ..work import claim_work_run, create_work_item, record_work_decision
 from ..storage.db import connect_sqlite, open_reader, read_tx, write_uow
-from ..trial_registry import TrialInputs, TrialRefused, TrialSlot
-from ..writer_lease import WriterLease
+from .registry import TrialInputs, TrialRefused, TrialSlot
+from ..storage.lease import WriterLease
 
 _SAFE_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HEX64 = re.compile(r"^[a-f0-9]{64}$")

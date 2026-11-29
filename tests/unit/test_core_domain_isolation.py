@@ -10,9 +10,9 @@ from sourdough.agent_runtime import (
     InMemorySecretResolver,
     build_default_adapter_registry,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.checkpoint import checkpoint_company
-from sourdough.company_restore import CheckpointRefused, restore_core_checkpoint
+from sourdough.ops.restore import CheckpointRefused, restore_core_checkpoint
 from sourdough.runtime.domains import DomainPluginRegistry, load_domain_plugins
 from sourdough.runtime.handlers import (
     DUTY_BOARD_APPLY_DECISION,
@@ -24,20 +24,25 @@ from sourdough.runtime.handlers import (
     DUTY_WORK_PEER_RESPONSE,
     build_production_duty_registry,
 )
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.work import claim_work_run, create_work_item
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.storage.schema import enable_domain_v1
 from sourdough.trading.accounts import open_company_paper_book
 from sourdough.trading.policy import has_trading_committed_result
 from sourdough.trading.ledger import submit_company_paper_book_order
-from sourdough.work_projection import read_local_board_timeline_with_seq
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ipc.projections.work_timeline import read_local_board_timeline_with_seq
+from sourdough.storage.lease import hold_company_writer
 
 _SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
 
-_FORBIDDEN_TRADING_ROOTS = frozenset(
+_WORKLOAD_PACKAGES = frozenset({"trading", "trials"})
+
+_FORBIDDEN_WORKLOAD_ROOTS = frozenset(
     {
         "trading",
+        "trials",
+        "trial_execution",
+        "trial_registry",
         "binance_emulator",
         "binance_venue",
         "company_run",
@@ -85,46 +90,15 @@ _FORBIDDEN_TRADING_ROOTS = frozenset(
     }
 )
 
-_CORE_SINGLE_MODULES = (
-    "accounting_close.py",
-    "agent_desk.py",
-    "board_control.py",
-    "cli.py",
-    "company.py",
-    "company_assets.py",
-    "company_restore.py",
-    "contracts.py",
-    "conversation_delivery.py",
-    "conversations.py",
-    "desk_layout.py",
-    "desk_skills.py",
-    "duty_run.py",
-    "employment.py",
-    "episode_index.py",
-    "errors.py",
-    "evidence_review.py",
-    "general_ledger.py",
-    "memory.py",
-    "onboarding.py",
-    "retirement.py",
-    "review_qualification_store.py",
-    "review_tool_activation.py",
-    "sandbox.py",
-    "staffing.py",
-    "staffing_tools.py",
-    "supervisor.py",
-    "trial_execution.py",
-    "trial_registry.py",
-    "work_handoff.py",
-    "work_projection.py",
-    "writer_lease.py",
-)
-
 
 def _core_module_paths() -> list[Path]:
-    paths = [_SRC_ROOT / name for name in _CORE_SINGLE_MODULES]
-    for package_dir in ("agent_runtime", "ipc", "runtime", "storage"):
-        paths.extend(sorted((_SRC_ROOT / package_dir).rglob("*.py")))
+    """Return every Python file in src/sourdough outside Workload packages (denylist)."""
+    paths: list[Path] = []
+    for path in sorted(_SRC_ROOT.rglob("*.py")):
+        rel = path.relative_to(_SRC_ROOT)
+        if rel.parts and rel.parts[0] in _WORKLOAD_PACKAGES:
+            continue
+        paths.append(path)
     return paths
 
 
@@ -145,21 +119,24 @@ def _resolve_import_target(file_path: Path, module: str | None, level: int) -> s
 
 
 class CoreDomainIsolationTests(unittest.TestCase):
-    def test_core_modules_have_no_trading_imports_and_retired_files_removed(self):
+    def test_core_modules_have_no_workload_imports_and_retired_files_removed(self):
         self.assertFalse((_SRC_ROOT / "company_run.py").exists())
         self.assertFalse((_SRC_ROOT / "runtime" / "venue_coordinator.py").exists())
         self.assertFalse((_SRC_ROOT / "trading" / "company_run.py").exists())
         self.assertFalse((_SRC_ROOT / "storage" / "schema" / "v1" / "paper").exists())
+        self.assertFalse((_SRC_ROOT / "storage" / "schema" / "v1" / "trading").exists())
 
-        root_trading_files = [
+        root_workload_files = [
             path.name
             for path in _SRC_ROOT.glob("*.py")
-            if path.stem in _FORBIDDEN_TRADING_ROOTS
+            if path.stem in _FORBIDDEN_WORKLOAD_ROOTS
         ]
-        self.assertEqual(root_trading_files, [])
+        self.assertEqual(root_workload_files, [])
 
+        core_paths = _core_module_paths()
+        self.assertGreater(len(core_paths), 40)
         violations: list[str] = []
-        for path in _core_module_paths():
+        for path in core_paths:
             self.assertTrue(path.is_file(), f"Missing core module {path}")
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for node in ast.walk(tree):
@@ -167,19 +144,19 @@ class CoreDomainIsolationTests(unittest.TestCase):
                     for alias in node.names:
                         target = _resolve_import_target(path, alias.name, 0)
                         root = target.split(".", 1)[0]
-                        if root in _FORBIDDEN_TRADING_ROOTS:
+                        if root in _FORBIDDEN_WORKLOAD_ROOTS:
                             violations.append(
                                 f"{path.relative_to(_SRC_ROOT)}:{node.lineno}: import {alias.name}"
                             )
                 elif isinstance(node, ast.ImportFrom):
                     target = _resolve_import_target(path, node.module, node.level)
                     root = target.split(".", 1)[0]
-                    if root in _FORBIDDEN_TRADING_ROOTS:
+                    if root in _FORBIDDEN_WORKLOAD_ROOTS:
                         violations.append(
                             f"{path.relative_to(_SRC_ROOT)}:{node.lineno}: from {target}"
                         )
                     elif target == "" and any(
-                        alias.name in _FORBIDDEN_TRADING_ROOTS for alias in node.names
+                        alias.name in _FORBIDDEN_WORKLOAD_ROOTS for alias in node.names
                     ):
                         violations.append(
                             f"{path.relative_to(_SRC_ROOT)}:{node.lineno}: from sourdough import ..."
@@ -322,8 +299,8 @@ class CoreDomainIsolationTests(unittest.TestCase):
         import sys
 
         for stmt in (
-            "import sourdough.sandbox, sourdough.agent_runtime, sourdough.runtime",
-            "import sourdough.agent_runtime, sourdough.sandbox, sourdough.runtime",
+            "import sourdough.desk.sandbox, sourdough.agent_runtime, sourdough.runtime",
+            "import sourdough.agent_runtime, sourdough.desk.sandbox, sourdough.runtime",
         ):
             with self.subTest(stmt=stmt):
                 proc = subprocess.run(
@@ -337,7 +314,7 @@ class CoreDomainIsolationTests(unittest.TestCase):
     def test_core_only_pause_company_never_leaks_trading_domain_into_work_timeline(
         self,
     ):
-        from sourdough.board_control import (
+        from sourdough.company.governance import (
             BOARD_CONTROL_ROLE,
             apply_company_restriction,
             bind_board_principal,

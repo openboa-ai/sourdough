@@ -8,14 +8,14 @@ from pathlib import Path
 from sqlite3 import Connection
 from time import time_ns
 
-from ..company import _identity
+from ..storage.company_identity import read_company_identity as _identity
 from ..errors import DomainRefused
-from ..duty_run import count_company_runs_in_tx
+from ..work.claims import count_company_runs_in_tx
 from .execution import PaperAccount, read_current_binding
 from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 
 
 class WindowRefused(DomainRefused):

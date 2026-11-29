@@ -7,21 +7,21 @@ from collections.abc import Callable
 from sqlite3 import Connection
 from typing import Any
 
-from ..board_control import (
+from ..company.governance import (
     AuthorizeBoard,
     BoardCommandOutcome,
     BoardControlConflict,
     BoardControlForbidden,
     BoardControlRefused,
-    _require_text,
     make_board_authorizer,
+    require_text as _require_text,
     run_board_command,
 )
 from ..errors import AuthorizationRefused, ConflictRefused
 from ..storage.command_gate import CommandAuditSpec, CommandCommit
 from ..storage.kernel import CommandReceipt
 from ..storage.schema import is_domain_installed
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .accounts import (
     demote_live_environment,
     promote_execution_environment,

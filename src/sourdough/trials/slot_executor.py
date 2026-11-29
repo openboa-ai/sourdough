@@ -11,25 +11,27 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from ..agent_desk import clone_desk_snapshot
-from ..company import FoundingTerms, _identity, found
+from ..desk.workspace import clone_desk_snapshot
+from ..company.founding import FoundingTerms, found
+from ..learning import sync_desk_harness_projections
+from ..storage.company_identity import read_company_identity as _identity
 from ..runtime.engine import CompanyRuntime
 from ..runtime.registry import DutyRegistry
-from ..runtime.work_kernel import create_work_item
+from ..work import create_work_item
 from ..storage.db import open_reader, read_tx, write_uow
-from ..trial_execution import (
+from .execution import (
     CompanyRuntimeOfflineAdapter,
     TrialWorkerInput,
     dispatch_registered_trial,
 )
-from ..trial_registry import (
+from .registry import (
     TrialInputs,
     TrialRefused,
     TrialTerminalEvidence,
     read_sealed_slot,
     reserve_trial_launch,
 )
-from ..writer_lease import hold_company_writer
+from ..storage.lease import hold_company_writer
 from .sandbox_workspace import (
     _MAX_I64,
     _SAFE_RUN_ID,
@@ -204,6 +206,9 @@ def run_isolated_trial_slot(
             clone_agents,
             run_store,
             expected_revisions=expected_desk_digests,
+            on_post_clone=lambda src, cid, aid, dst: sync_desk_harness_projections(
+                src, cid, aid, target_store=dst
+            ),
         )
         cloned_fixture_bytes, _, _ = _compute_source_store_fixture(
             run_store, company_id, agent_ids=clone_agents

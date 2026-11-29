@@ -1,6 +1,6 @@
 import unittest
 
-from sourdough.evidence_review import (
+from sourdough.ops.change_review.rules import (
     PASS_K_TRIALS,
     REVIEW_FORMAT,
     EvidenceClass,

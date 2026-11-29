@@ -9,10 +9,10 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import PAUSE_COMPANY, RESTRICTION_COMMAND
-from sourdough.company import FoundingTerms, found
+from sourdough.company.governance import PAUSE_COMPANY, RESTRICTION_COMMAND
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

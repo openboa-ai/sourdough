@@ -5,8 +5,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.evidence_review import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.ops.change_review.rules import (
     PASS_K_TRIALS,
     REVIEW_FORMAT,
     EvidenceClass,
@@ -15,7 +15,7 @@ from sourdough.evidence_review import (
     ReviewRuleRefused,
     qualify_review_rule,
 )
-from sourdough.review_qualification_store import (
+from sourdough.ops.change_review.qualification import (
     CHANGE_QUALIFY_DUTY_KIND,
     PublishedReviewRule,
     read_review_qualification,
@@ -25,9 +25,9 @@ from sourdough.review_qualification_store import (
 from sourdough.runtime.duties.change_review import register_change_qualification_duty
 from sourdough.runtime.engine import CompanyRuntime
 from sourdough.runtime.registry import DutyRegistry
-from sourdough.runtime.work_kernel import create_work_item
+from sourdough.work import create_work_item
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 SOURCE = EvidenceClass.SOURCE_REFERENCE

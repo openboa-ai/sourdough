@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found, reopen
+from sourdough.company.founding import FoundingTerms, found, reopen
 from sourdough.trading.execution import VenueRefused
 from sourdough.trading.venue import FixedQuoteVenue
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
@@ -19,7 +19,7 @@ from sourdough.trading.venue_coordinator import (
     BoundedVenueCoordinator,
     VenueSegmentPolicy,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     assert_run_fencing,
     claim_work_run,
@@ -51,7 +51,7 @@ from sourdough.storage.kernel import (
 from sourdough.storage.schema import is_domain_installed, verify_v1_schema
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.ledger import submit_company_paper_book_order
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _cli(*args: object) -> dict:

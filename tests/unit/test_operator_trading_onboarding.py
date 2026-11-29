@@ -13,14 +13,14 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     BOARD_VIEWER_ROLE,
     BoardControlConflict,
     BoardControlForbidden,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.schema import enable_domain_v1
 from sourdough.trading.accounts import (
@@ -61,7 +61,7 @@ from sourdough.trading.venue_resolver import (
     infer_binance_market_kind,
     run_live_binance_testnet_qualification,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _run_cli(*args: str) -> dict[str, Any]:

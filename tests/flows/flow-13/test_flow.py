@@ -6,13 +6,13 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.trial_execution import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.trials.execution import (
     CompanyRuntimeOfflineAdapter,
     TrialWorkerInput,
     dispatch_registered_trial,
 )
-from sourdough.trial_registry import (
+from sourdough.trials.registry import (
     PairwiseJudgment,
     TrialCeiling,
     TrialGrade,

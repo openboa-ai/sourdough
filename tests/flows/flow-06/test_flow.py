@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 
-from sourdough.supervisor import supervise_worker
+from sourdough.ops.supervisor import supervise_worker
 
 WORKER = r'''
 import argparse
@@ -23,22 +23,22 @@ from contextlib import closing
 from pathlib import Path
 from time import time, time_ns
 
-from sourdough.agent_desk import resolve_desk, save_draft
-from sourdough.duty_run import WorkRunClaim
-from sourdough.onboarding import (
+from sourdough.desk.workspace import resolve_desk, save_draft
+from sourdough.work.claims import WorkRunClaim
+from sourdough.company.onboarding import (
     accept_first_duty,
     claim_hired_first,
     provision_hire,
     read_first_duty,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     DecisionEvidence,
     claim_work_run,
     complete_work_run,
     create_work_item,
     record_work_decision,
 )
-from sourdough.staffing import (
+from sourdough.company.staffing import (
     HireRequest,
     StaffingChoice,
     admit_hire,
@@ -47,8 +47,8 @@ from sourdough.staffing import (
     record_choice,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.supervisor import announce_ready
-from sourdough.writer_lease import hold_company_writer
+from sourdough.ops.supervisor import announce_ready
+from sourdough.storage.lease import hold_company_writer
 
 
 def main() -> int:

@@ -6,9 +6,9 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.runtime.registry import DutyContext, DutyRegistry
-from sourdough.runtime.work_kernel import WorkItem, WorkRun
+from sourdough.work import WorkItem, WorkRun
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.storage.kernel import admit_command_receipt
 from sourdough.trading.accounts import register_company_paper_tier
@@ -35,7 +35,7 @@ from sourdough.trading.strategy_comparison import (
     verify_pit_manifest,
     verify_strategy_release_source,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _hex(seed: str) -> str:

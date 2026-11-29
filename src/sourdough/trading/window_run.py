@@ -13,7 +13,7 @@ from time import sleep, time_ns
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, DutyRegistry
 from ..storage.db import open_reader, read_tx
 from ..storage.schema import is_domain_installed
-from ..supervisor import SupervisionResult
+from ..ops.supervisor import SupervisionResult
 from .execution import reopen_binding
 from .ledger import reconcile_managed_paper_orders
 from .nautilus_runtime import (

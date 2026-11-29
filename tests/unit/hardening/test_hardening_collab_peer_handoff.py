@@ -8,9 +8,7 @@ from contextlib import closing
 from hashlib import sha256
 from time import time_ns
 
-from sourdough.agent_desk import (
-    save_draft,
-)
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -21,16 +19,16 @@ from sourdough.agent_runtime import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     bind_board_principal,
     post_ceo_message,
 )
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.conversation_delivery import read_inbox
-from sourdough.conversations import Post, append_message, read_messages
-from sourdough.duty_run import DutyRefused
-from sourdough.retirement import (
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.collaboration.delivery import read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
+from sourdough.work.claims import DutyRefused
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
@@ -43,7 +41,7 @@ from sourdough.runtime import (
 )
 from sourdough.runtime.collab_tools import build_core_collab_tool_contribution
 from sourdough.runtime.handlers import sync_board_triggers
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     WorkKernelRefused,
     claim_work_run,
@@ -55,8 +53,8 @@ from sourdough.runtime.work_kernel import (
     set_condition,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.work_handoff import HandoffOffer, accept_handoff, offer_handoff
-from sourdough.writer_lease import hold_company_writer
+from sourdough.collaboration.handoff import HandoffOffer, accept_handoff, offer_handoff
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,
@@ -885,8 +883,8 @@ class TestHardeningCollabPeerHandoff(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R17 P2: colon-prefixed project IDs ('risk' vs 'risk:review') must not cross-contaminate peer responders."""
-        from sourdough.company_assets import enroll_project_participant
-        from sourdough.runtime.work_kernel import (
+        from sourdough.collaboration.assets import enroll_project_participant
+        from sourdough.work import (
             list_project_peer_responders,
             sync_project_peer_responsibilities,
         )

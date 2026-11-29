@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from sourdough.agent_desk import (
+from sourdough.desk.workspace import (
     allocate_run_scratch,
     assert_writable_desk_relative_path,
     compute_agent_desk_digest,
@@ -30,18 +30,18 @@ from sourdough.agent_runtime import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.duty_run import DutyRefused
-from sourdough.episode_index import (
+from sourdough.work.claims import DutyRefused
+from sourdough.desk.episode_index import (
     episode_index_path,
     search_episodes,
     upsert_episode_entry,
 )
-from sourdough.sandbox import (
+from sourdough.desk.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,
 )
-from sourdough.memory import record_episode
+from sourdough.desk.memory import record_episode
 from sourdough.learning import (
     MethodRefused,
     distill_method_delta,
@@ -53,13 +53,9 @@ from sourdough.runtime import (
     build_production_duty_registry,
     create_work_item,
 )
-from sourdough.runtime.work_kernel import (
-    claim_work_run,
-    complete_work_run,
-    reclaim_expired_runs,
-)
+from sourdough.work import claim_work_run, complete_work_run, reclaim_expired_runs
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from ._fixtures import (
     HardeningTestCase,
@@ -451,7 +447,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
         import time
         from unittest import mock
 
-        from sourdough import sandbox as sandbox_mod
+        from sourdough.desk import sandbox as sandbox_mod
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -765,7 +761,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
         """PR #191 R4 P2: multi-file scratch writes exceeding aggregate quota must fail and clean up."""
         if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
             self.skipTest("macOS sandbox-exec required")
-        from sourdough.agent_desk import DeskLimits, _dir_bytes
+        from sourdough.desk.workspace import DeskLimits, _dir_bytes
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
@@ -840,7 +836,7 @@ class TestHardeningDeskSandbox(HardeningTestCase):
         self,
     ) -> None:
         """PR #191 R9 P2: resumed shift offloading at same seq/tool must not overwrite prior run log."""
-        from sourdough.sandbox import offload_large_output
+        from sourdough.desk.sandbox import offload_large_output
 
         with hold_company_writer(self.store, self.company_id) as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):

@@ -6,11 +6,11 @@ import json
 from time import time
 from typing import Any
 
-from ...duty_run import work_run_claim_from_context
+from ...work.claims import work_run_claim_from_context
 from ...learning import audit_episodes_for_dreaming
 from ...storage.db import write_uow
 from ..registry import DutyContext, DutyOutcome
-from ..work_kernel import WorkItem, assert_run_fencing
+from ...work import WorkItem, assert_run_fencing
 from .deps import DUTY_WORK_DREAMING, CoreDutyDeps
 
 

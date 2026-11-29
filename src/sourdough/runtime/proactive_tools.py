@@ -8,8 +8,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from ..agent_runtime.protocol import ToolHandler, ToolSpec
-from ..duty_run import DutyRefused, WorkRunClaim
-from ..writer_lease import WriterLease
+from ..work.claims import DutyRefused, WorkRunClaim
+from ..storage.lease import WriterLease
 from .domains import DomainPlugin, ToolContribution
 from .tool_kit import (
     FencedToolBase,
@@ -19,7 +19,7 @@ from .tool_kit import (
     require_object as _require_object,
     require_str as _require_str,
 )
-from .work_kernel import (
+from ..work import (
     WORK_DECISION_ACTION_KINDS,
     DecisionEvidence,
     WorkCondition,

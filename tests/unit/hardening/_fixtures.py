@@ -15,12 +15,12 @@ from time import time_ns
 from typing import Any
 
 from sourdough.agent_runtime import PROVIDER_OPENAI, AgentProfileBinding
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import WorkRunClaim
 from sourdough.runtime import create_work_item
-from sourdough.runtime.work_kernel import WorkItem, claim_work_run
+from sourdough.work import WorkItem, claim_work_run
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _LoopbackJsonServer:

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import save_draft
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -21,15 +21,15 @@ from sourdough.agent_runtime import (
     ToolSpec,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     bind_board_principal,
     post_ceo_message,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import assign_project
-from sourdough.conversations import Post, append_message
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import assign_project
+from sourdough.collaboration.conversations import Post, append_message
+from sourdough.work.claims import WorkRunClaim
 from sourdough.runtime import (
     CompanyRuntime,
     build_production_duty_registry,
@@ -40,9 +40,9 @@ from sourdough.runtime.handlers import (
     DUTY_WORK_ASSESSMENT_REVIEW,
     sync_board_triggers,
 )
-from sourdough.runtime.work_kernel import claim_work_run, complete_work_run
+from sourdough.work import claim_work_run, complete_work_run
 from sourdough.storage.db import scoped_reader, write_uow
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _CustomSinkPlugin:

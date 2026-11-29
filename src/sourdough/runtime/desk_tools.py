@@ -8,7 +8,7 @@ from collections.abc import Callable
 from hashlib import sha256
 from typing import Any
 
-from ..agent_desk import (
+from ..desk.workspace import (
     PRODUCTION_DESK_LIMITS,
     DeskLimits,
     compute_agent_desk_digest,
@@ -17,28 +17,28 @@ from ..agent_desk import (
     save_draft,
 )
 from ..agent_runtime.protocol import ToolHandler, ToolSpec
-from ..company_assets import (
+from ..collaboration.assets import (
     Selection,
     discover_project_references,
     project_access,
     publish_selection,
     read_shared_asset,
 )
-from ..duty_run import DutyRefused, WorkRunClaim
-from ..episode_index import search_episodes
-from ..memory import read_episode
-from ..sandbox import (
+from ..work.claims import DutyRefused, WorkRunClaim
+from ..desk.episode_index import search_episodes
+from ..desk.memory import read_episode
+from ..desk.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     has_desk_exec_grant,
     run_desk_command_sandboxed,
 )
 from ..storage.db import scoped_reader
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domains import ToolContribution
-from ..desk_layout import (
-    _DEFAULT_OFFLOAD_READ_BYTES,
-    _MAX_OFFLOAD_READ_BYTES,
+from ..desk.paths import (
+    DEFAULT_OFFLOAD_READ_BYTES as _DEFAULT_OFFLOAD_READ_BYTES,
+    MAX_OFFLOAD_READ_BYTES as _MAX_OFFLOAD_READ_BYTES,
     read_offloaded_log_slice,
 )
 from .tool_kit import (

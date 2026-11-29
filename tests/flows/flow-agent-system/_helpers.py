@@ -22,7 +22,7 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from sourdough.agent_desk import desk_directory, desks_root, ensure_private_desk
+from sourdough.desk.workspace import desk_directory, desks_root, ensure_private_desk
 from sourdough.agent_runtime import (
     PROVIDER_ANTHROPIC,
     PROVIDER_OPENAI,
@@ -31,13 +31,13 @@ from sourdough.agent_runtime import (
     OuterToolBroker,
     build_default_adapter_registry,
 )
-from sourdough.company import FoundingReceipt, FoundingTerms, found
-from sourdough.company_assets import assign_project
-from sourdough.duty_run import WorkRunClaim
-from sourdough.employment import employment_cutoff
+from sourdough.company.founding import FoundingReceipt, FoundingTerms, found
+from sourdough.collaboration.assets import assign_project
+from sourdough.work.claims import WorkRunClaim
+from sourdough.work.employment import employment_cutoff
 from sourdough.runtime.engine import CompanyRuntime
 from sourdough.runtime.registry import DutyRegistry
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     WorkItem,
     WorkKernelRefused,
     WorkRun,
@@ -64,7 +64,7 @@ from sourdough.storage.db import (
 )
 from sourdough.storage.kernel import append_audit_event, max_event_seq
 from sourdough.storage.schema import installed_domains, verify_v1_schema
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 CORE_FORBIDDEN_TRADING_MODULES: frozenset[str] = frozenset(
@@ -745,7 +745,7 @@ class CoreCompanyHarness:
         budget_ceiling_minor: int = 5000,
     ) -> tuple[WorkItem, WorkRun, Any]:
         """Create and claim a canonical WorkItem + WorkRun and return a WorkRunClaim."""
-        WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+        WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
         ts = time_ns() if now_ns is None else now_ns
         with self.writer() as w:
             with closing(open_writer(self.store, lease=w)) as db, write_tx(db):

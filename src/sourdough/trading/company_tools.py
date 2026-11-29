@@ -11,9 +11,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..agent_runtime.protocol import ToolSpec
-from ..runtime.work_kernel import register_responsibility, set_condition
+from ..work import register_responsibility, set_condition
 from ..storage.db import open_reader, read_tx, write_uow
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .domain import (
     _SELECT_BINDING_COLS,
     ENV_LIVE,

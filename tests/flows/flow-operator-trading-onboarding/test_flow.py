@@ -22,7 +22,7 @@ from sourdough.trading.commands import (
 )
 from sourdough.trading.ledger import submit_company_paper_book_order
 from sourdough.trading.quotes import MarketQuote, StaticQuoteProvider
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _run_cli(*args: str) -> dict[str, Any]:

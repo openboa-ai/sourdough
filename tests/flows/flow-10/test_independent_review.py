@@ -8,17 +8,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time, time_ns
 
-from sourdough.agent_desk import resolve_desk, save_draft
-from sourdough.duty_run import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
+from sourdough.desk.workspace import resolve_desk, save_draft
+from sourdough.work.claims import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
 from sourdough.runtime.registry import DutyContext, DutyOutcome
-from sourdough.runtime.work_kernel import (
-    DecisionEvidence,
-    RunFenced,
-    record_work_decision,
-)
+from sourdough.work import DecisionEvidence, RunFenced, record_work_decision
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 from test_flow import cli, rows, seed_assessment_reviews
 

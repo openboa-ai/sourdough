@@ -12,12 +12,12 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from sourdough.agent_desk import save_draft
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import PROVIDER_OPENAI, AgentProfileBinding
-from sourdough.board_control import BOARD_CONTROL_ROLE, bind_board_principal
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.duty_run import WorkRunClaim
+from sourdough.company.governance import BOARD_CONTROL_ROLE, bind_board_principal
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.work.claims import WorkRunClaim
 from sourdough.ipc.server import CompanyDaemon
 from sourdough.ipc.web_bridge import ClientWebBridge
 from sourdough.learning import (
@@ -25,13 +25,9 @@ from sourdough.learning import (
     opaque_one_agent_delta_id,
     opaque_one_agent_method_id,
 )
-from sourdough.runtime.work_kernel import (
-    claim_work_run,
-    complete_work_run,
-    create_work_item,
-)
+from sourdough.work import claim_work_run, complete_work_run, create_work_item
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.work_handoff import (
+from sourdough.collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     decline_handoff,
@@ -39,7 +35,7 @@ from sourdough.work_handoff import (
     offer_handoff,
     withdraw_handoff,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _bridge_get_ndjson(url: str, token: str) -> tuple[int, list[dict[str, Any]]]:

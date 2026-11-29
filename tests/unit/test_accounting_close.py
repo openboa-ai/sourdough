@@ -6,15 +6,15 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.accounting_close import (
+from sourdough.finance.close import (
     CloseRefused,
     CloseRequest,
     ExpectedCost,
     close_period,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
-from sourdough.writer_lease import hold_company_writer
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.finance.ledger import JournalEntry, JournalLine, post_journal
+from sourdough.storage.lease import hold_company_writer
 
 
 class AccountingClose(unittest.TestCase):

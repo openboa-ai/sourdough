@@ -13,12 +13,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from ...desk_layout import (
+from ...desk.paths import (
     check_no_symlinks as _check_no_symlinks,
     drafts_directory as _drafts_directory,
 )
-from ...board_control import ALLOWED_AVATAR_VARIANTS
-from ...duty_run import DutyRefused
+from ...company.governance import ALLOWED_AVATAR_VARIANTS
+from ...work.claims import DutyRefused
 from ...runtime.domains import DomainPlugin, load_domain_plugins
 from ...storage.db import open_reader, read_tx, scoped_reader
 from ...storage.restrictions import list_restrictions

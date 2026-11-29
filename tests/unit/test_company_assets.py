@@ -5,9 +5,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time, time_ns
 
-from sourdough.agent_desk import save_draft
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import (
+from sourdough.desk.workspace import save_draft
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import (
     Selection,
     assign_project,
     discover_project_references,
@@ -17,16 +17,16 @@ from sourdough.company_assets import (
     read_shared_asset,
     seal_project_review,
 )
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import Post, append_message, read_messages
-from sourdough.duty_run import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
-from sourdough.onboarding import (
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
+from sourdough.work.claims import ASSESSMENT_REVIEW, DutyRefused, WorkRunClaim
+from sourdough.company.onboarding import (
     accept_first_duty,
     claim_hired_first,
     provision_hire,
     read_first_duty,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     WorkKernelRefused,
     claim_work_run,
     complete_work_run,
@@ -38,7 +38,7 @@ from sourdough.runtime.work_kernel import (
     resolve_peer_request,
     wake_waiting_runs,
 )
-from sourdough.staffing import (
+from sourdough.company.staffing import (
     HireRequest,
     StaffingAuthority,
     StaffingChoice,
@@ -50,14 +50,14 @@ from sourdough.staffing import (
     stage_staffing,
 )
 from sourdough.storage.db import open_reader, open_writer, write_tx
-from sourdough.work_handoff import (
+from sourdough.collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     accepted_handoff,
     discover_handoffs,
     offer_handoff,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class CompanyAssets(unittest.TestCase):

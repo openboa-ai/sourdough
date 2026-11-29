@@ -30,7 +30,7 @@ from ..runtime.domains import (
     WorkTimelineContribution,
 )
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, RuntimeRefused
-from ..runtime.work_kernel import WorkItem
+from ..work import WorkItem
 from ..storage.db import open_reader, read_tx
 from ..storage.restrictions import (
     SCOPE_EXECUTION_ALL,

@@ -21,16 +21,16 @@ from sourdough.agent_runtime import (
     InMemorySecretResolver,
     build_default_adapter_registry,
 )
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     DECISION_COMMAND,
     SUBMIT_DECISION_ANSWER,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ClientWebBridge
+from sourdough.resident import ResidentCompanyService
 from sourdough.runtime import (
-    ResidentCompanyService,
     build_production_duty_registry,
     create_work_item,
 )
@@ -58,7 +58,7 @@ from sourdough.trading.domain import (
     compute_trading_core_digest,
 )
 from sourdough.trading.quotes import MarketQuote, StaticQuoteProvider
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _bridge_json(

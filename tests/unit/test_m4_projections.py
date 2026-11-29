@@ -10,9 +10,9 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.agent_desk import desks_root, ensure_private_desk, save_draft
-from sourdough.company import FoundingTerms, FoundingRefused, found
-from sourdough.duty_run import WorkRunClaim
+from sourdough.desk.workspace import desks_root, ensure_private_desk, save_draft
+from sourdough.company.founding import FoundingTerms, FoundingRefused, found
+from sourdough.work.claims import WorkRunClaim
 from sourdough.ipc.projections import (
     PROJECTION_AGENT_DETAIL,
     PROJECTION_SYSTEM_EVALS,
@@ -21,7 +21,7 @@ from sourdough.ipc.projections import (
     read_agent_detail_projection,
     read_system_evals_projection,
 )
-from sourdough.memory import record_episode
+from sourdough.desk.memory import record_episode
 from sourdough.learning import (
     activate_method_delta,
     collect_lineage_blast_radius,
@@ -30,7 +30,7 @@ from sourdough.learning import (
     qualify_method_delta,
     quarantine_method_lineage,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     claim_work_run,
     complete_work_run,
     create_work_item,
@@ -39,7 +39,7 @@ from sourdough.runtime.work_kernel import (
 )
 from sourdough.storage.checkpoint import compute_logical_watermark
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.trial_registry import (
+from sourdough.trials.registry import (
     PairwiseJudgment,
     TrialCeiling,
     TrialGrade,
@@ -55,7 +55,7 @@ from sourdough.trial_registry import (
     reserve_trial_launch,
     seal_trial_suite,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _sha(raw: bytes | str) -> str:

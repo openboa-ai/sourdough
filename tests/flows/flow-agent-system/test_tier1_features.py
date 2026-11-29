@@ -37,7 +37,12 @@ from _helpers import (
     sha256_hex,
     write_codex_shim,
 )
-from sourdough.agent_desk import desks_root, draft_at_revision, resolve_desk, save_draft
+from sourdough.desk.workspace import (
+    desks_root,
+    draft_at_revision,
+    resolve_desk,
+    save_draft,
+)
 from sourdough.agent_runtime import (
     PROVIDER_ANTHROPIC,
     PROVIDER_CODEX_CLI,
@@ -49,16 +54,16 @@ from sourdough.agent_runtime import (
     hydrate_shift_context,
     settle_shift_cost_to_ledger,
 )
-from sourdough.company import FoundingTerms, found, reopen
-from sourdough.company_assets import (
+from sourdough.company.founding import FoundingTerms, found, reopen
+from sourdough.collaboration.assets import (
     Selection,
     discover_project_references,
     publish_selection,
     read_shared_asset,
 )
 from sourdough.storage.checkpoint import checkpoint_company, inspect_company_checkpoint
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import Post, append_message, read_messages
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import Post, append_message, read_messages
 from sourdough.ipc.projections import (
     PROJECTION_AGENT_DETAIL,
     PROJECTION_SYSTEM_EVALS,
@@ -69,7 +74,7 @@ from sourdough.ipc.projections import (
 from sourdough.runtime.domains import BaseDomainPlugin
 from sourdough.runtime.handlers import build_production_duty_registry
 from sourdough.runtime.registry import DutyOutcome
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     claim_work_run,
     complete_work_run,
     create_work_item,
@@ -78,7 +83,7 @@ from sourdough.runtime.work_kernel import (
 )
 from sourdough.storage.checkpoint import CHECKPOINT_FORMAT, restore_store
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.trial_registry import (
+from sourdough.trials.registry import (
     PairwiseJudgment,
     TrialCeiling,
     TrialGrade,
@@ -94,7 +99,7 @@ from sourdough.trial_registry import (
     summarize_rsi_transfer,
     trial_judgment_summary,
 )
-from sourdough.work_handoff import (
+from sourdough.collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     accepted_handoff,
@@ -284,10 +289,10 @@ class TestS1F1PrivateDeskReopenTier1(unittest.TestCase):
                 "sourdough.runtime.desk_tools", "build_core_desk_tool_contribution"
             )
             create_agent_session = lazy_attr(
-                "sourdough.sandbox", "create_agent_session"
+                "sourdough.desk.sandbox", "create_agent_session"
             )
             offload_large_output = lazy_attr(
-                "sourdough.sandbox", "offload_large_output"
+                "sourdough.desk.sandbox", "offload_large_output"
             )
             with h.writer() as w:
                 contrib = build_desk_contrib(
@@ -382,8 +387,8 @@ class TestS1F1PrivateDeskReopenTier1(unittest.TestCase):
             assert_core_only_store(self, h.store)
             assert_strict_tables_only(self, h.store)
 
-            ep_idx = lazy_module("sourdough.episode_index")
-            memory_mod = lazy_module("sourdough.memory")
+            ep_idx = lazy_module("sourdough.desk.episode_index")
+            memory_mod = lazy_module("sourdough.desk.memory")
             hits = ep_idx.search_episodes(
                 h.store, h.company_id, agent.agent_id, "output_digest"
             )
@@ -409,10 +414,10 @@ class TestS1F1PrivateDeskReopenTier1(unittest.TestCase):
                 agent.agent_id, agent.grant_id, "desk:exec"
             )
             create_agent_session = lazy_attr(
-                "sourdough.sandbox", "create_agent_session"
+                "sourdough.desk.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.sandbox", "run_desk_command_sandboxed"
+                "sourdough.desk.sandbox", "run_desk_command_sandboxed"
             )
             with h.writer() as w:
                 session = create_agent_session(w, claim, claim.purpose)
@@ -597,7 +602,7 @@ class TestS1F2CheckpointCloningTier1(unittest.TestCase):
                     expected_revision=None,
                 )
             clone_desk_snapshot = lazy_attr(
-                "sourdough.agent_desk", "clone_desk_snapshot"
+                "sourdough.desk.workspace", "clone_desk_snapshot"
             )
             arm_a_store = h.root / "arms" / "arm-a" / "company.sqlite"
             arm_b_store = h.root / "arms" / "arm-b" / "company.sqlite"
@@ -661,7 +666,7 @@ class TestS1F2CheckpointCloningTier1(unittest.TestCase):
             )
             self.assertTrue(fts_path.is_file())
             fts_path.unlink()
-            ep_idx = lazy_module("sourdough.episode_index")
+            ep_idx = lazy_module("sourdough.desk.episode_index")
             ep_idx.rebuild_episodes_index(h.store, h.company_id)
             self.assertTrue(fts_path.is_file())
             self.assertEqual(read_watermark(h.store, h.company_id), wm_before)
@@ -823,7 +828,7 @@ class TestS1F3PublishAndMcpBridgeTier1(unittest.TestCase):
                         "UPDATE work_items SET state = 'due' WHERE work_item_id = ?",
                         (item_a.work_item_id,),
                     )
-                    from sourdough.runtime.work_kernel import claim_work_run
+                    from sourdough.work import claim_work_run
 
                     run2 = claim_work_run(
                         db,
@@ -832,7 +837,7 @@ class TestS1F3PublishAndMcpBridgeTier1(unittest.TestCase):
                         lease_owner="reopen",
                         lease_ttl_ns=60_000_000_000,
                     )
-                WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+                WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
                 ca2 = WorkRunClaim(
                     company_id=h.company_id,
                     founder_id=a.agent_id,
@@ -1467,7 +1472,7 @@ class TestS2F2PeerResponseTier1(unittest.TestCase):
                 agents[0].agent_id, agents[0].grant_id, agents[0].grant_scope
             )
             now = 5_000_000
-            WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+            WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
             claims = [c0]
             with h.writer() as w:
                 for idx in range(4):
@@ -1683,10 +1688,10 @@ class TestS2F3HandoffCasTier1(unittest.TestCase):
                         outcome={"accepted": offer_id},
                         now_ns=now + 6,
                     )
-            WorkRunClaim = lazy_attr("sourdough.duty_run", "WorkRunClaim")
+            WorkRunClaim = lazy_attr("sourdough.work.claims", "WorkRunClaim")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
-                    from sourdough.runtime.work_kernel import claim_work_run
+                    from sourdough.work import claim_work_run
 
                     succ_run = claim_work_run(
                         db,
@@ -1717,7 +1722,9 @@ class TestS2F3HandoffCasTier1(unittest.TestCase):
         """S2-F3-T1-04: decline_handoff transitions offered->declined (state_version=2); sender keeps duty."""
         with CoreCompanyHarness() as h:
             _, b, _, ca, cb, asset = self._seed_offer_context(h)
-            decline_handoff = lazy_attr("sourdough.work_handoff", "decline_handoff")
+            decline_handoff = lazy_attr(
+                "sourdough.collaboration.handoff", "decline_handoff"
+            )
             now = 4_000_000
             with h.writer() as w:
                 offer_id = offer_handoff(
@@ -1740,8 +1747,12 @@ class TestS2F3HandoffCasTier1(unittest.TestCase):
         """S2-F3-T1-05: withdraw_handoff and expire_handoffs CAS transition offered->withdrawn/expired."""
         with CoreCompanyHarness() as h:
             _, b, _, ca, cb, asset = self._seed_offer_context(h)
-            withdraw_handoff = lazy_attr("sourdough.work_handoff", "withdraw_handoff")
-            expire_handoffs = lazy_attr("sourdough.work_handoff", "expire_handoffs")
+            withdraw_handoff = lazy_attr(
+                "sourdough.collaboration.handoff", "withdraw_handoff"
+            )
+            expire_handoffs = lazy_attr(
+                "sourdough.collaboration.handoff", "expire_handoffs"
+            )
             now = 5_000_000
             with h.writer() as w:
                 o1 = offer_handoff(
@@ -2335,9 +2346,7 @@ class TestF32DiscoveryDecisionTier1(unittest.TestCase):
             item, _, ca = h.open_work_run_claim(
                 a.agent_id, a.grant_id, a.grant_scope, duty_kind="work.discovery_review"
             )
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
                     dec = record_work_decision(
@@ -2400,9 +2409,7 @@ class TestF32DiscoveryDecisionTier1(unittest.TestCase):
                     "proj-cont", [h.founder_id, a.agent_id], publishers=[a.agent_id]
                 )
                 _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-                arm_result_dep = lazy_attr(
-                    "sourdough.runtime.work_kernel", "arm_result_continuation"
-                )
+                arm_result_dep = lazy_attr("sourdough.work", "arm_result_continuation")
                 with h.writer() as w:
                     d = save_draft(
                         w,
@@ -2503,12 +2510,8 @@ class TestF32DiscoveryDecisionTier1(unittest.TestCase):
             h.found_company()
             a = h.hire_agent("hook-a")
             item, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
-            DecisionEvidence = lazy_attr(
-                "sourdough.runtime.work_kernel", "DecisionEvidence"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
+            DecisionEvidence = lazy_attr("sourdough.work", "DecisionEvidence")
             with h.writer() as w:
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
                     record_work_decision(
@@ -2577,7 +2580,7 @@ class TestF33SupervisionRecoveryTier1(unittest.TestCase):
                         source_id="crash-1",
                         now_ns=1_000,
                     )
-                    from sourdough.runtime.work_kernel import claim_work_run
+                    from sourdough.work import claim_work_run
 
                     claim_ts = time_ns()
                     run1 = claim_work_run(
@@ -2604,7 +2607,7 @@ raise SystemExit(main())
                 encoding="utf-8",
             )
             worker.chmod(0o700)
-            supervise_worker = lazy_attr("sourdough.supervisor", "supervise_worker")
+            supervise_worker = lazy_attr("sourdough.ops.supervisor", "supervise_worker")
             events: list[dict] = []
             sup = supervise_worker(
                 [
@@ -2758,9 +2761,7 @@ raise SystemExit(main())
             h.found_company(profile=profile)
             a = h.hire_agent("recov-a", profile=profile)
             ToolSpec = lazy_attr("sourdough.agent_runtime.protocol", "ToolSpec")
-            cancel_cond_fn = lazy_attr(
-                "sourdough.runtime.work_kernel", "cancel_condition"
-            )
+            cancel_cond_fn = lazy_attr("sourdough.work", "cancel_condition")
             registry = srv.build_registry(secret_resolver=resolver)
             srv.openai_queue.put(
                 openai_tool_call_response(
@@ -3544,7 +3545,7 @@ class TestF43OfflineTrialsRsiTier1(unittest.TestCase):
             )
             self.assertEqual(file_mode_bits(h.evaluator_store) & 0o077, 0)
             clone_desk_snapshot = lazy_attr(
-                "sourdough.agent_desk", "clone_desk_snapshot"
+                "sourdough.desk.workspace", "clone_desk_snapshot"
             )
             arm_store = h.root / "trial-arms" / "arm-1" / "company.sqlite"
             arm_store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3571,7 +3572,7 @@ class TestF43OfflineTrialsRsiTier1(unittest.TestCase):
             )
             tr = lazy_module("sourdough.trials")
             TrialWorkerInput = lazy_attr(
-                "sourdough.trial_execution", "TrialWorkerInput"
+                "sourdough.trials.execution", "TrialWorkerInput"
             )
             fix_b = b"core-fixture-v1"
             tools_b = b'{"tools":["desk_read_draft","record_work_decision"]}'
@@ -3637,7 +3638,7 @@ class TestF43OfflineTrialsRsiTier1(unittest.TestCase):
             rev, suite, specs = self._build_recursive_suite(
                 h.evaluator_store, ("fam-1", "fam-2")
             )
-            from sourdough.trial_registry import (
+            from sourdough.trials.registry import (
                 TrialTerminalEvidence,
                 reserve_trial_launch,
             )
@@ -3692,7 +3693,7 @@ class TestF43OfflineTrialsRsiTier1(unittest.TestCase):
                 h.evaluator_store,
                 ("fam-1", "fam-2", "fam-3", "fam-4", "fam-5", "fam-6"),
             )
-            from sourdough.trial_registry import (
+            from sourdough.trials.registry import (
                 TrialTerminalEvidence,
                 reserve_trial_launch,
             )
@@ -3787,9 +3788,7 @@ class TestF44ProjectionsTier1(unittest.TestCase):
             a = h.hire_agent("proj-a")
             resp_id = h.register_discovery_responsibility(a.agent_id, now_ns=1_000)
             item, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            record_work_decision = lazy_attr(
-                "sourdough.runtime.work_kernel", "record_work_decision"
-            )
+            record_work_decision = lazy_attr("sourdough.work", "record_work_decision")
             ml = lazy_module("sourdough.learning")
             with h.writer() as w:
                 save_draft(

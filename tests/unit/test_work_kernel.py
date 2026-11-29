@@ -5,14 +5,14 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.retirement import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
     retire_agent,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     WorkKernelRefused,
     assert_run_fencing,
@@ -39,7 +39,7 @@ from sourdough.runtime.work_kernel import (
     yield_run_to_wait,
 )
 from sourdough.storage.db import open_writer, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class WorkKernel(unittest.TestCase):

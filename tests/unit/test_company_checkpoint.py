@@ -8,14 +8,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from sourdough.company import FoundingTerms, found
-from sourdough.runtime.work_kernel import (
-    claim_work_run,
-    reclaim_expired_runs,
-)
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work import claim_work_run, reclaim_expired_runs
 from sourdough.storage.checkpoint import compute_logical_watermark
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx, write_uow
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _claim_founding_work(

@@ -295,7 +295,7 @@ class CodexCliAdapter:
                         raise AgentRuntimeRefused(
                             "store_path is required when use_macos_sandbox=True"
                         )
-                    from ..sandbox import build_desk_sandbox_profile
+                    from ..desk.sandbox import build_desk_sandbox_profile
 
                     sandbox_desk = (
                         request.desk_path

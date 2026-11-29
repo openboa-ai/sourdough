@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.trading.engine import (
     LOCK,
     VERSION,
@@ -16,7 +16,7 @@ from sourdough.trading.engine import (
     _inspect_installation,
     prepare_engine,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class TradingEngineSetup(unittest.TestCase):

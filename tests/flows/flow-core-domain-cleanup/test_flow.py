@@ -21,21 +21,21 @@ from sourdough.agent_runtime.protocol import (
     TokenUsage,
 )
 from sourdough.agent_runtime.registry import AgentAdapterRegistry
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     DECISION_COMMAND,
     RESTRICTION_COMMAND,
     SUBMIT_DECISION_ANSWER,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ClientWebBridge
 from sourdough.runtime.handlers import build_production_duty_registry
-from sourdough.runtime.resident import ResidentCompanyService
+from sourdough.resident import ResidentCompanyService
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.schema import enable_domain_v1, installed_domains
 from sourdough.trading import TradingDomainPlugin
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _resolve_attr(module_candidates: tuple[str, ...], attr: str) -> Any:
@@ -808,7 +808,7 @@ class ConnectedFlow(unittest.TestCase):
                 self.assertEqual(paper_trace["order"]["environment"], "paper")
 
                 # Sanitized avatar_variant for legacy 'cobalt' profile & fail-closed unknown book_id.
-                from sourdough.board_control import ALLOWED_AVATAR_VARIANTS
+                from sourdough.company.governance import ALLOWED_AVATAR_VARIANTS
 
                 st_ag, ag_body = _bridge_json(
                     f"{base}/api/v1/projections/agents-graph", tok

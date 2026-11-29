@@ -12,10 +12,10 @@ from pathlib import Path
 from time import time_ns
 from uuid import uuid4
 
-from ..duty_run import DutyRefused, count_company_runs
+from ..work.claims import DutyRefused, count_company_runs
 from ..runtime.domains import DomainCliRefused, DomainPlugin
 from ..runtime.registry import RuntimeRefused
-from ..runtime.work_kernel import (
+from ..work import (
     WorkKernelRefused,
     cancel_condition,
     create_work_item,
@@ -24,8 +24,8 @@ from ..runtime.work_kernel import (
 )
 from ..storage.db import write_uow
 from ..storage.schema import enable_domain_v1
-from ..supervisor import SupervisionRefused, supervise_worker
-from ..writer_lease import hold_company_writer
+from ..ops.supervisor import SupervisionRefused, supervise_worker
+from ..storage.lease import hold_company_writer
 from .accounts import open_company_paper_book, register_live_candidate_binding
 from .binance_emulator import BinanceWireEmulator
 from .binance_venue import (

@@ -6,21 +6,21 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.evidence_review import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.ops.change_review.rules import (
     PASS_K_TRIALS,
     REVIEW_FORMAT,
     EvidenceClass,
     ReviewCase,
     ReviewRuleRefused,
 )
-from sourdough.review_qualification_store import (
+from sourdough.ops.change_review.qualification import (
     CHANGE_QUALIFY_DUTY_KIND,
     read_review_qualification_record,
     resolve_shared_review_rule,
 )
 from sourdough.runtime.duties.change_review import register_change_qualification_duty
-from sourdough.review_tool_activation import (
+from sourdough.ops.change_review.activation import (
     ReviewActivation,
     ReviewToolAuthority,
     ReviewWorkInput,
@@ -30,7 +30,7 @@ from sourdough.review_tool_activation import (
 )
 from sourdough.runtime.engine import CompanyRuntime
 from sourdough.runtime.registry import DutyRegistry
-from sourdough.runtime.work_kernel import create_work_item
+from sourdough.work import create_work_item
 from sourdough.storage.db import (
     SCHEMA_VERSION,
     open_reader,
@@ -38,7 +38,7 @@ from sourdough.storage.db import (
     read_tx,
     write_tx,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 SOURCE = EvidenceClass.SOURCE_REFERENCE

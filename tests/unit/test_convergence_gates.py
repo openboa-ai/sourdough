@@ -12,14 +12,14 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     BoardControlConflict,
     BoardControlForbidden,
     bind_board_principal,
     run_board_command,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors import (
     ConnectorAdapter,
     ConnectorAdapterRegistry,
@@ -33,10 +33,10 @@ from sourdough.connectors import (
     register_connector_binding,
     verify_fenced_actor,
 )
-from sourdough.employment import WorkRunClaim
+from sourdough.work.employment import WorkRunClaim
 from sourdough.errors import CommandInProgressError
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
-from sourdough.secret_vault import InMemorySecretVault
+from sourdough.work import claim_work_run, create_work_item
+from sourdough.security.vault import InMemorySecretVault
 from sourdough.storage.command_gate import (
     CommandAuditSpec,
     CommandCommit,
@@ -45,7 +45,7 @@ from sourdough.storage.command_gate import (
 )
 from sourdough.storage.db import open_reader, read_tx, scoped_reader
 from sourdough.storage.kernel import CommandConflict, CommandReceipt
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_ROOT = _REPO_ROOT / "src" / "sourdough"
@@ -620,7 +620,7 @@ class ConvergenceGatesTest(unittest.TestCase):
         open_writer_allowed = {
             "storage/db.py",
             "storage/checkpoint.py",
-            "company.py",
+            "company/founding.py",
         }
 
         admit_violations: list[str] = []

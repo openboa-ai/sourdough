@@ -7,12 +7,12 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     BOARD_VIEWER_ROLE,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.trading.accounts import (
@@ -29,7 +29,7 @@ from sourdough.trading.migration import build_promotion_payload_hash
 from sourdough.trading.domain import ENV_EXTERNAL_TEST, compute_trading_core_digest
 from sourdough.trading.ledger import record_trading_book_valuation
 from sourdough.trading.sandbox_tools import AgentSandboxTools
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

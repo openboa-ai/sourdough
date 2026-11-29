@@ -3,8 +3,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import count_company_runs, has_turn_capacity
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import count_company_runs, has_turn_capacity
 from sourdough.trading.execution import VenueRefused
 from sourdough.trading.venue import FixedQuoteVenue
 from sourdough.runtime.engine import CompanyRuntime, build_default_registry
@@ -18,7 +18,7 @@ from sourdough.trading.venue_coordinator import (
     BoundedVenueCoordinator,
     VenueSegmentPolicy,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     claim_work_run,
     create_work_item,
     open_peer_request,
@@ -305,7 +305,7 @@ class UnifiedCompanyRuntime(unittest.TestCase):
             )
 
     def test_hired_agent_turn_allocation_enforced_and_counted_by_work_kernel(self):
-        from sourdough.runtime.work_kernel import WorkKernelRefused
+        from sourdough.work import WorkKernelRefused
 
         hired_id = "hired-1-turn"
         with closing(open_writer(self.store)) as conn, write_tx(conn):
@@ -409,7 +409,7 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                     )
 
     def test_revoked_standing_grant_refuses_kernel_claim_and_runtime_dispatch(self):
-        from sourdough.runtime.work_kernel import WorkKernelRefused
+        from sourdough.work import WorkKernelRefused
 
         with closing(open_writer(self.store)) as conn, write_tx(conn):
             item, _ = create_work_item(
@@ -457,7 +457,7 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                     )
 
     def test_single_active_agent_exclusion_and_expired_peer_response_skip(self):
-        from sourdough.runtime.work_kernel import WorkKernelRefused
+        from sourdough.work import WorkKernelRefused
 
         with closing(open_writer(self.store)) as conn, write_tx(conn):
             conn.execute(
@@ -592,7 +592,7 @@ class UnifiedCompanyRuntime(unittest.TestCase):
     def test_runtime_step_refreshes_clock_between_dispatches_and_during_handler_commits(
         self,
     ):
-        from sourdough.runtime.work_kernel import WorkKernelRefused
+        from sourdough.work import WorkKernelRefused
 
         peer_id = "peer-clock"
         with closing(open_writer(self.store)) as conn, write_tx(conn):
@@ -802,14 +802,14 @@ class UnifiedCompanyRuntime(unittest.TestCase):
         self.assertTrue(executed)
 
     def test_wake_priority_ordering_and_duplicate_signal_coalescing(self):
-        from sourdough.runtime.work_kernel import (
+        from sourdough.work import (
             arm_result_continuation,
             complete_work_run,
             evaluate_conditions,
             record_work_decision,
         )
         from sourdough.storage.kernel import append_audit_event
-        from sourdough.writer_lease import hold_company_writer
+        from sourdough.storage.lease import hold_company_writer
 
         execution_order: list[tuple[str, str]] = []
         with hold_company_writer(

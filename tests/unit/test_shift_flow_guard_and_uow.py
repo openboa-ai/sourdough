@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from unittest import mock
 
-from sourdough.agent_desk import save_draft
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AgentProfileBinding,
@@ -23,11 +23,11 @@ from sourdough.agent_runtime import (
     hydrate_shift_context,
 )
 from sourdough.agent_runtime._http import compute_stable_prefix_sha256
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.conversations import Post, append_message
-from sourdough.duty_run import DutyRefused, WorkRunClaim
-from sourdough.sandbox import create_agent_session
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.collaboration.conversations import Post, append_message
+from sourdough.work.claims import DutyRefused, WorkRunClaim
+from sourdough.desk.sandbox import create_agent_session
 from sourdough.runtime.registry import DutyContext
 from sourdough.runtime.shift import (
     ProvenanceIndex,
@@ -37,7 +37,7 @@ from sourdough.runtime.shift import (
 )
 from sourdough.runtime.shift import finalizer as finalizer_mod
 from sourdough.runtime.tool_kit import FencedToolBase
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     RunFenced,
     claim_work_run,
     complete_work_run,
@@ -51,7 +51,7 @@ from sourdough.storage.db import (
     write_tx,
     write_uow,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class TestShiftFlowGuardAndUow(unittest.TestCase):
@@ -707,7 +707,7 @@ class TestShiftFlowGuardAndUow(unittest.TestCase):
             hydrate_shift_session,
         )
         from sourdough.runtime.domains import ToolContribution
-        from sourdough.runtime.work_kernel import fail_work_run
+        from sourdough.work import fail_work_run
 
         item, run1, claim1 = self._open_claim()
         custom_peer = ToolSpec(

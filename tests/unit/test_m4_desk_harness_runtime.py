@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.agent_desk import (
+from sourdough.desk.workspace import (
     assert_writable_desk_relative_path,
     clone_desk_snapshot,
     desk_directory,
@@ -35,11 +35,11 @@ from sourdough.agent_runtime._http import (
     compute_stable_prefix_sha256,
     render_context_system_blocks,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.checkpoint import checkpoint_company
-from sourdough.company_restore import restore_core_checkpoint
-from sourdough.duty_run import DutyRefused, WorkRunClaim
-from sourdough.sandbox import (
+from sourdough.ops.restore import restore_core_checkpoint
+from sourdough.work.claims import DutyRefused, WorkRunClaim
+from sourdough.desk.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,
@@ -59,9 +59,9 @@ from sourdough.runtime import (
     register_responsibility,
 )
 from sourdough.runtime.method_tools import build_core_skill_tool_contribution
-from sourdough.runtime.work_kernel import claim_work_run, complete_work_run
+from sourdough.work import claim_work_run, complete_work_run
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _M4MockOpenAIServer:
@@ -411,6 +411,15 @@ class M4DeskHarnessRuntimeTests(unittest.TestCase):
                 / "SKILL.md"
             ).is_file()
         )
+        cloned_script = (
+            desk_directory(arm_store, self.founder_id)
+            / "skills"
+            / "sla-helper"
+            / "scripts"
+            / "check_sla.py"
+        )
+        self.assertTrue(cloned_script.is_file())
+        self.assertEqual(cloned_script.read_text(encoding="utf-8"), "print('sla-ok')\n")
 
         # Verify restore_core_checkpoint restores the checkpointed skills cleanly
         restored_dir = self.root / "restored"

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_runtime.protocol import ToolHandler, ToolSpec
-from ...duty_run import DutyRefused
+from ...work.claims import DutyRefused
 from ...storage.db import scoped_reader
 from .policy import (
     is_external_write_sink,

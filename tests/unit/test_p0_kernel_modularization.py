@@ -9,22 +9,18 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 
 from sourdough.agent_runtime import PROVIDER_OPENAI, AgentProfileBinding
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BoardControlConflict,
     apply_company_restriction,
     bind_board_principal,
     post_ceo_message,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.duty_run import (
-    ExecutionClaim,
-    WorkRunClaim,
-    resolve_run,
-)
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.work.claims import ExecutionClaim, WorkRunClaim, resolve_run
 from sourdough.ipc import projections as projections_pkg
 from sourdough.ipc import redaction as redaction_mod
-from sourdough.runtime import work_kernel as wk_facade
-from sourdough.runtime.kernel import (
+from sourdough import work as wk_facade
+from sourdough.work import (
     claim_work_run,
     create_work_item,
     evaluate_conditions,
@@ -45,7 +41,7 @@ from sourdough.trading.ledger import (
     submit_company_paper_book_order,
 )
 from sourdough.trading.policy import has_trading_committed_result
-from sourdough.writer_lease import WriterRefused, hold_company_writer
+from sourdough.storage.lease import WriterRefused, hold_company_writer
 
 _SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
 
@@ -125,7 +121,14 @@ class TestP0KernelModularization(unittest.TestCase):
     def test_split_subpackages_are_strictly_acyclic_and_clean_of_trading_imports(
         self,
     ) -> None:
-        for rel in ("runtime/kernel", "learning", "trials", "ipc/projections"):
+        for rel in (
+            "work",
+            "company/governance",
+            "runtime/hybrid",
+            "learning",
+            "trials",
+            "ipc/projections",
+        ):
             pkg_dir = _SRC_ROOT / rel
             graph = _package_import_graph(pkg_dir)
             self.assertGreater(len(graph), 2, f"Expected split modules in {rel}")
@@ -151,7 +154,26 @@ class TestP0KernelModularization(unittest.TestCase):
                         )
 
     def test_storage_domain_ownership_and_facades_remain_intact(self) -> None:
-        self.assertEqual(audit_domain_write_ownership(_SRC_ROOT), [])
+        from sourdough.trading.schema import (
+            TRADING_SEPARATE_DB_MODULES,
+            TRADING_TABLE_OWNERS,
+        )
+        from sourdough.trials.registry import (
+            TRIALS_SEPARATE_DB_MODULES,
+            TRIALS_TABLE_OWNERS,
+        )
+
+        self.assertEqual(
+            audit_domain_write_ownership(
+                _SRC_ROOT,
+                extra_table_owners=(TRADING_TABLE_OWNERS, TRIALS_TABLE_OWNERS),
+                extra_separate_db_modules=(
+                    TRADING_SEPARATE_DB_MODULES,
+                    TRIALS_SEPARATE_DB_MODULES,
+                ),
+            ),
+            [],
+        )
         self.assertIs(wk_facade.create_work_item, create_work_item)
         self.assertIs(wk_facade.evaluate_conditions, evaluate_conditions)
         self.assertIs(wk_facade.record_work_decision, record_work_decision)

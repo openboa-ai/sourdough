@@ -8,13 +8,14 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from ...company import FoundingRefused, _identity
+from ...company.founding import FoundingRefused
+from ...storage.company_identity import read_company_identity as _identity
 from ...learning import (
     compute_active_snapshot_id,
     resolve_active_methods,
 )
 from ...runtime.domains import DomainPlugin
-from ...runtime.work_kernel import WORK_DECISION_ACTION_KINDS
+from ...work import WORK_DECISION_ACTION_KINDS
 from ...storage.kernel import max_event_seq
 from ..redaction import (
     _redact_active_method_for_board,

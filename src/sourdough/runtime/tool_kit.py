@@ -8,11 +8,11 @@ from contextlib import contextmanager, nullcontext
 from time import time_ns
 from typing import Any
 
-from ..agent_desk import require_desk
-from ..duty_run import DutyRefused, WorkRunClaim
+from ..desk.workspace import require_desk
+from ..work.claims import DutyRefused, WorkRunClaim
 from ..storage.db import ManagedConnection, scoped_reader, write_uow
-from ..writer_lease import WriterLease
-from .work_kernel import assert_run_fencing
+from ..storage.lease import WriterLease
+from ..work import assert_run_fencing
 
 
 def require_object(

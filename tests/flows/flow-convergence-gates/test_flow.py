@@ -11,13 +11,13 @@ from tempfile import TemporaryDirectory
 from time import time_ns
 from typing import Any
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     BOARD_CONTROL_ROLE,
     BoardControlConflict,
     apply_company_restriction,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.connectors import (
     ConnectorAdapter,
     ConnectorAdapterRegistry,
@@ -29,22 +29,22 @@ from sourdough.connectors import (
     grant_connector_access,
     register_connector_binding,
 )
-from sourdough.employment import WorkRunClaim
+from sourdough.work.employment import WorkRunClaim
 from sourdough.errors import CommandInProgressError
-from sourdough.runtime.hybrid_execution import (
+from sourdough.runtime.hybrid import (
     ConnectorEffectIntent,
     DeterministicControlPlaneGate,
     EffectAdmissionDecision,
     HybridControlGateDenied,
     PlaneExecutionProposal,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     DecisionEvidence,
     claim_work_run,
     create_work_item,
     work_item_evidence_revision,
 )
-from sourdough.secret_vault import InMemorySecretVault
+from sourdough.security.vault import InMemorySecretVault
 from sourdough.storage.checkpoint import checkpoint_store, restore_store
 from sourdough.storage.command_gate import (
     CommandAuditSpec,
@@ -59,7 +59,7 @@ from sourdough.trading.commands import (
     execute_execution_tier_command,
 )
 from sourdough.trading.plugin import TradingDomainPlugin
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 _SRC_ROOT = Path(__file__).resolve().parents[3] / "src" / "sourdough"
 

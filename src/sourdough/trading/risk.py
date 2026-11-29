@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlite3 import Connection
 from typing import Any
 
-from ..board_control import BoardControlRefused
+from ..company.governance import BoardControlRefused
 from ..storage.restrictions import (
     SCOPE_EXECUTION_ALL,
     SCOPE_EXECUTION_LIVE,

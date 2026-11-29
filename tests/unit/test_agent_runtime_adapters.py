@@ -40,10 +40,10 @@ from sourdough.agent_runtime import (
     hydrate_shift_context,
     settle_shift_cost_to_ledger,
 )
-from sourdough.agent_desk import desk_directory
-from sourdough.company import FoundingTerms, found
+from sourdough.desk.workspace import desk_directory
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.storage.db import open_reader, read_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class _MultiProviderMockServer:

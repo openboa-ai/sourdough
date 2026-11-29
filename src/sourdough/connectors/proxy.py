@@ -13,11 +13,11 @@ from time import time_ns
 from typing import Any
 
 from ..agent_runtime.protocol import ToolHandler, ToolSpec
-from ..contracts import FlowGuardProtocol
-from ..duty_run import ExecutionClaim
-from ..general_ledger import JournalEntry, JournalLine, post_journal_in_tx
-from ..runtime.kernel import create_work_item
-from ..secret_vault import (
+from ..storage.contracts import FlowGuardProtocol
+from ..work.claims import ExecutionClaim
+from ..finance.ledger import JournalEntry, JournalLine, post_journal_in_tx
+from ..work import create_work_item
+from ..security.vault import (
     CredentialRefused,
     HostSecretVault,
     MaskedSecret,
@@ -34,7 +34,7 @@ from ..storage.kernel import (
     settle_external_action,
 )
 from ..storage.restrictions import find_connector_blocking_restrictions
-from ..writer_lease import WriterLease
+from ..storage.lease import WriterLease
 from .preflight import (
     PreflightDenial,
     ValidatedConnectorCall,

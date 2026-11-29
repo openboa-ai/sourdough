@@ -43,11 +43,16 @@ class CommandInProgressError(ConflictRefused):
     """A two-phase command receipt is still in the 'accepted' state and awaiting settlement."""
 
 
+class DutyRefused(DomainRefused):
+    """No eligible duty, private Desk precondition, or required authority exists."""
+
+
 __all__ = [
     "AuthorizationRefused",
     "CommandInProgressError",
     "ConflictRefused",
     "DomainRefused",
+    "DutyRefused",
     "FatalSystemError",
     "LimitExceededRefused",
     "SourdoughError",

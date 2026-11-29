@@ -7,20 +7,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.accounting_close import (
+from sourdough.finance.close import (
     CloseRefused,
     CloseRequest,
     ExpectedCost,
     close_period,
     read_period_close,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.finance.ledger import JournalEntry, JournalLine, post_journal
 from sourdough.trading.accounts import register_company_paper_tier
 from sourdough.trading.fee_bridge import PAPER_FILL_FEE_SOURCE
 from sourdough.trading.window import WindowPlan, register_window
 from sourdough.trading.window_costs import CostInventory, read_window_costs
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 DAY_NS = 86_400_000_000_000
@@ -106,7 +106,7 @@ class WindowCostsTests(unittest.TestCase):
     def close(self, request, assessed_ns):
         with (
             self.writer() as writer,
-            patch("sourdough.accounting_close.time_ns", return_value=assessed_ns),
+            patch("sourdough.finance.close.time_ns", return_value=assessed_ns),
         ):
             return close_period(writer, request)
 

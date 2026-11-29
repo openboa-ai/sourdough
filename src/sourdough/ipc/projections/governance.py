@@ -7,7 +7,8 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from ...company import FoundingRefused, _identity
+from ...company.founding import FoundingRefused
+from ...storage.company_identity import read_company_identity as _identity
 from ...runtime.domains import DomainPlugin
 from ...storage.kernel import max_event_seq
 from ._shared import (

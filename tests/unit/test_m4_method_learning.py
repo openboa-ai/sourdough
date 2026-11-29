@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.agent_desk import save_draft
+from sourdough.desk.workspace import save_draft
 from sourdough.agent_runtime import (
     PROVIDER_OPENAI,
     AdapterManifest,
@@ -20,10 +20,10 @@ from sourdough.agent_runtime import (
     TokenUsage,
     build_default_adapter_registry,
 )
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import Selection, assign_project, publish_selection
-from sourdough.duty_run import WorkRunClaim
-from sourdough.memory import record_episode
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import Selection, assign_project, publish_selection
+from sourdough.work.claims import WorkRunClaim
+from sourdough.desk.memory import record_episode
 from sourdough.learning import (
     MethodRefused,
     activate_method_delta,
@@ -38,7 +38,7 @@ from sourdough.learning import (
     redact_for_shared_scope,
     resolve_active_methods,
 )
-from sourdough.retirement import (
+from sourdough.company.retirement import (
     TERMINATION_SCOPE,
     Retirement,
     employment_revision,
@@ -51,7 +51,7 @@ from sourdough.runtime import (
     DutyOutcome,
     build_production_duty_registry,
 )
-from sourdough.runtime.work_kernel import (
+from sourdough.work import (
     claim_work_run,
     complete_work_run,
     create_work_item,
@@ -59,7 +59,7 @@ from sourdough.runtime.work_kernel import (
     set_condition,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class MethodLearningTests(unittest.TestCase):

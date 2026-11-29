@@ -7,23 +7,23 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.agent_desk import ensure_private_desk, save_draft
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import (
+from sourdough.desk.workspace import ensure_private_desk, save_draft
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import (
     Selection,
     assign_project,
     enroll_project_participant,
     publish_selection,
 )
-from sourdough.conversation_delivery import acknowledge_delivery, read_inbox
-from sourdough.conversations import (
+from sourdough.collaboration.delivery import acknowledge_delivery, read_inbox
+from sourdough.collaboration.conversations import (
     PER_RUN_MESSAGE_CAP,
     Post,
     append_message,
     read_messages,
 )
-from sourdough.duty_run import DutyRefused, WorkRunClaim
-from sourdough.runtime.work_kernel import (
+from sourdough.work.claims import DutyRefused, WorkRunClaim
+from sourdough.work import (
     MAX_PEER_CHAIN_DEPTH,
     PAIR_WINDOW_NS,
     PAIRWISE_RATE_LIMIT_COUNT,
@@ -42,7 +42,7 @@ from sourdough.runtime.work_kernel import (
     wake_waiting_runs,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
-from sourdough.work_handoff import (
+from sourdough.collaboration.handoff import (
     HandoffOffer,
     accept_handoff,
     accepted_handoff,
@@ -52,7 +52,7 @@ from sourdough.work_handoff import (
     offer_handoff,
     withdraw_handoff,
 )
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 def _sha256(text: str) -> str:

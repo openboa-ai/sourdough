@@ -8,14 +8,14 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     ALLOWED_AVATAR_VARIANTS,
     BOARD_CONTROL_ROLE,
     PAUSE_COMPANY,
     RESTRICTION_COMMAND,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import CompanyDaemon, ControlPlaneClient, IpcRefused
 from sourdough.ipc.projections import (
     ALL_CLIENT_PROJECTIONS,
@@ -42,7 +42,7 @@ from sourdough.trading.projections import (
     read_trading_desk_projection,
 )
 from sourdough.trading.risk import SCOPE_EXECUTION_PAPER, TRADING_RISK_CAUSE_CATEGORY
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class IpcConsolidationTests(unittest.TestCase):

@@ -19,8 +19,8 @@ from ..agent_runtime.protocol import (
     ToolSpec,
 )
 from ..learning.projections import default_active_methods_provider
-from ..memory import AgentEpisode
-from ..sandbox import create_agent_session
+from ..desk.memory import AgentEpisode
+from ..desk.sandbox import create_agent_session
 from ..storage.db import scoped_reader
 from .domains import ProfileBindingLookup, ToolContribution, ToolQueryContext
 from .registry import DutyContext
@@ -44,7 +44,7 @@ from .shift import (
     reconcile_shift_episode_outcome,
 )
 from .shift.hydration import ActiveMethodsProvider
-from .work_kernel import assert_run_fencing
+from ..work import assert_run_fencing
 
 if TYPE_CHECKING:
     from ..agent_runtime.registry import AgentAdapterRegistry

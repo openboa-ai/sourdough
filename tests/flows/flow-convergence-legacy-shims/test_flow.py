@@ -11,9 +11,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
 
-from sourdough.company import FoundingTerms, found
-from sourdough.company_assets import assign_project
-from sourdough.runtime.work_kernel import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.collaboration.assets import assign_project
+from sourdough.work import (
     WorkKernelRefused,
     claim_work_run,
     create_work_item,
@@ -34,7 +34,7 @@ from sourdough.trading.nautilus_runtime import VALUATION_SOURCE_REVISION, paper_
 from sourdough.trading.valuation import BEST_BID_POLICY
 from sourdough.trading.window import WindowPlan, register_window
 from sourdough.trading.window_run import RECONCILE_DUTY_KIND
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ConnectedFlow(unittest.TestCase):

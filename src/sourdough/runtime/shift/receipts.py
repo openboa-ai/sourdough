@@ -11,20 +11,20 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_runtime.protocol import ToolSpec
-from ...employment import DutyRefused
-from ...sandbox import (
+from ...work.employment import DutyRefused
+from ...desk.sandbox import (
     DEFAULT_OFFLOAD_THRESHOLD_BYTES,
     AgentSession,
     offload_large_output,
 )
 from ...storage.db import write_uow
 from ...storage.kernel import append_audit_event
-from ...writer_lease import WriterLease
+from ...storage.lease import WriterLease
 from ..domains import ToolContribution
 from ..registry import RuntimeRefused
-from ...desk_layout import (
-    _DEFAULT_OFFLOAD_READ_BYTES,
-    _MAX_OFFLOAD_READ_BYTES,
+from ...desk.paths import (
+    DEFAULT_OFFLOAD_READ_BYTES as _DEFAULT_OFFLOAD_READ_BYTES,
+    MAX_OFFLOAD_READ_BYTES as _MAX_OFFLOAD_READ_BYTES,
     read_offloaded_log_slice,
 )
 from .policy import (

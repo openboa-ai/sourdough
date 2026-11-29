@@ -6,15 +6,15 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.board_control import (
+from sourdough.company.governance import (
     CEO_CHAT_COMMAND,
     SEND_CEO_MESSAGE,
     bind_board_principal,
 )
-from sourdough.company import FoundingTerms, found
+from sourdough.company.founding import FoundingTerms, found
 from sourdough.ipc import ClientWebBridge, CompanyDaemon, IpcRefused
 from sourdough.ipc.web_bridge import write_pending_intent
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 class ClientWebBridgeSecurityTests(unittest.TestCase):
@@ -301,7 +301,7 @@ class ClientWebBridgeSecurityTests(unittest.TestCase):
         import io
         import socket
         from contextlib import redirect_stderr
-        from sourdough.board_control import PAUSE_COMPANY, RESTRICTION_COMMAND
+        from sourdough.company.governance import PAUSE_COMPANY, RESTRICTION_COMMAND
 
         with (
             CompanyDaemon(

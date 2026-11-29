@@ -5,18 +5,18 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingTerms, found
-from sourdough.evidence_review import (
+from sourdough.company.founding import FoundingTerms, found
+from sourdough.ops.change_review.rules import (
     EvidenceClass,
     ReviewCase,
     ReviewRule,
     ReviewRuleRefused,
 )
-from sourdough.review_qualification_store import (
+from sourdough.ops.change_review.qualification import (
     PublishedReviewRule,
     record_review_qualification,
 )
-from sourdough.review_tool_activation import (
+from sourdough.ops.change_review.activation import (
     ReviewActivation,
     ReviewToolAuthority,
     ReviewWorkInput,
@@ -25,7 +25,7 @@ from sourdough.review_tool_activation import (
     quarantine_review_tool_lineage,
 )
 from sourdough.storage.db import open_reader, read_tx
-from sourdough.writer_lease import hold_company_writer
+from sourdough.storage.lease import hold_company_writer
 
 
 SOURCE = EvidenceClass.SOURCE_REFERENCE
