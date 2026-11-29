@@ -41,6 +41,7 @@ class FillAccountingSource:
     mapping_revision: str
     recorded_at_ns: int
     fee_minor_units: int
+    external_order_id: str | None = None
 
 
 def read_fill_accounting_source_in_tx(
@@ -53,13 +54,18 @@ def read_fill_accounting_source_in_tx(
     row = db.execute(
         """SELECT b.destination_id, b.account_id, f.fill_id, o.order_id,
                   COALESCE(o.mandate_revision, b.binding_revision),
-                  b.currency, ?, f.filled_at_ns, f.fee_minor_units
+                  b.currency, ?, f.filled_at_ns, f.fee_minor_units,
+                  o.external_order_id
            FROM trading_book_fill f
            JOIN trading_book_order o ON o.order_id = f.order_id
            JOIN execution_environment_binding b
              ON b.binding_id = f.binding_id AND b.environment = f.environment
-           WHERE f.company_id = ? AND f.fill_id = ?""",
-        (FILL_ACCOUNTING_MAPPING_REVISION, company_id, fill_id),
+           WHERE f.company_id = ?
+             AND (f.fill_id = ? OR f.external_fill_id = ?)
+           ORDER BY CASE WHEN f.fill_id = ? THEN 0 ELSE 1 END,
+                    f.filled_at_ns ASC, f.fill_id ASC
+           LIMIT 1""",
+        (FILL_ACCOUNTING_MAPPING_REVISION, company_id, fill_id, fill_id, fill_id),
     ).fetchone()
     return FillAccountingSource(*row) if row is not None else None
 
@@ -157,7 +163,10 @@ def deliver_paper_fee(
             raise JournalRefused(
                 "Verified fee does not match its original paper source"
             )
-        if order_id is not None and order_id != source.order_id:
+        if order_id is not None and order_id not in (
+            source.order_id,
+            source.external_order_id,
+        ):
             raise JournalRefused("Verified fee does not match its original paper order")
         require_domain(database, "trading")
         source_event = _digest(

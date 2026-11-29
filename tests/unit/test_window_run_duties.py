@@ -891,6 +891,98 @@ class WindowRunDutiesTests(unittest.TestCase):
             exact_debit = 1 * 49_000_000 + 2 * 49_000_010 + 10 + 20
             self.assertEqual(cash_before_multi - cash_after_multi, exact_debit)
 
+            # Code P2: deliver_managed_paper_fee translates venue fill_id + order_id to local records
+            buy1_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-buy-1"
+            )
+            buy1_ext_order_id = f"cpbo-{buy1_opaque.removeprefix('ordact:')}"
+            fee_chart = FeeChart(
+                "chart-managed",
+                "paper-quote-fee-v1",
+                "USDT",
+                100_000_000,
+                "fees",
+                "cash",
+            )
+            fee_evidence = SandboxFeeEvidence(
+                self.account.destination_id,
+                self.account.account_id,
+                buy1_ext_order_id,
+                "naut-fill-1",
+                time_ns(),
+                "USDT",
+                100_000_000,
+                1_250,
+            )
+            with patch.object(
+                NautilusPaperVenue, "read_fill_fee", return_value=fee_evidence
+            ):
+                delivered = deliver_managed_paper_fee(
+                    writer, self.venue, "paper", "naut-fill-1", fee_chart
+                )
+            self.assertEqual(delivered.amount_minor, 1_250)
+            self.assertIsNotNone(delivered.journal_id)
+
+            # Code P2: Replay recovers a persisted open managed intent that crashed before venue.submit
+            from sourdough.trading.ledger import submit_company_paper_book_order
+
+            crash_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-crash-before-submit"
+            )
+            crash_ext_order_id = f"cpbo-{crash_opaque.removeprefix('ordact:')}"
+            # Simulate Phase 1 persisted open order without venue.submit having run
+            submit_company_paper_book_order(
+                writer,
+                binding_id=self.binding.binding_id,
+                actor_id=agent_id,
+                action_id=crash_opaque,
+                instrument_id="BTC-USDT",
+                side="buy",
+                quantity=2,
+                limit_minor_units=50_000_000,
+                market_price_minor_units=49_000_000,
+                fill_mode="resting",
+                run_id=run.run_id,
+                external_order_id=crash_ext_order_id,
+            )
+            # Venue only produces a fill once venue.submit is actually invoked for crash_ext_order_id
+            delayed_fills[crash_ext_order_id] = ()
+
+            def _recover_submit(order_id: str, account_id: str, intent) -> None:
+                orig_submit(order_id, account_id, intent)
+                if order_id == crash_ext_order_id:
+                    delayed_fills[crash_ext_order_id] = (
+                        VenueExecution(
+                            order_id=crash_ext_order_id,
+                            account_id=account_id,
+                            instrument_rules_digest=self.account.instrument_rules_digest,
+                            quantity=2,
+                            limit_minor_units=50_000_000,
+                            fill_id="naut-fill-recovered-intent",
+                            fill_price_minor_units=49_000_000,
+                            fee_minor_units=50,
+                            filled_quantity=2,
+                        ),
+                    )
+
+            stub_venue.submit = _recover_submit  # type: ignore[method-assign]
+            subs_before_recovery = len(submitted)
+            recovered = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-crash-before-submit",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 2,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(len(submitted), subs_before_recovery + 1)
+            self.assertEqual(submitted[-1][0], crash_ext_order_id)
+            self.assertEqual(recovered["status"], "filled")
+            self.assertEqual(recovered["filled_quantity"], 2)
+
     def test_window_worker_preserves_advancing_live_clock_inside_duty_execution(self):
         from sourdough.runtime.engine import CompanyRuntime
 

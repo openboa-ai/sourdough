@@ -336,11 +336,54 @@ class CompanyTradingTools:
         if type(limit_minor_units) is not int or limit_minor_units <= 0:
             raise ExecutionTierRefused("limit_minor_units must be a positive integer")
 
+        venue = self.managed_paper_venue
+        venue_order_id = f"cpbo-{opaque_action_id.removeprefix('ordact:')}"
+
+        def _dispatch_and_reconcile_managed(
+            target_venue_order_id: str,
+            target_intent: PaperIntent,
+        ) -> None:
+            try:
+                venue.submit(target_venue_order_id, binding.account_id, target_intent)
+            except TimeoutError as exc:
+                raise ExecutionTierRefused(
+                    f"Managed paper venue submission timed out; order '{target_venue_order_id}' "
+                    "remains open pending reconciliation"
+                ) from exc
+            except VenueRefused as exc:
+                reconcile_managed_paper_orders(
+                    self.writer,
+                    venue,
+                    binding_id=binding.binding_id,
+                    action_id=opaque_action_id,
+                    now_ns=self.clock(),
+                    tx_lock=self.tx_lock,
+                )
+                cancel_refused_managed_paper_order(
+                    self.writer,
+                    binding_id=binding.binding_id,
+                    actor_id=self.agent_id,
+                    action_id=opaque_action_id,
+                    now_ns=self.clock(),
+                    tx_lock=self.tx_lock,
+                )
+                raise ExecutionTierRefused(str(exc)) from exc
+            reconcile_managed_paper_orders(
+                self.writer,
+                venue,
+                binding_id=binding.binding_id,
+                action_id=opaque_action_id,
+                now_ns=self.clock(),
+                tx_lock=self.tx_lock,
+            )
+
         with closing(open_reader(self.writer.store)) as db, read_tx(db):
             _assert_active_agent(db, self.writer.company_id, self.agent_id)
             require_trading_risk_clear(db, self.writer.company_id, ENV_PAPER)
             existing = db.execute(
-                """SELECT status FROM trading_book_order
+                """SELECT status, instrument_id, side, quantity, limit_minor_units,
+                          external_order_id
+                   FROM trading_book_order
                    WHERE binding_id = ? AND environment = ? AND action_id = ?""",
                 (binding.binding_id, binding.environment, opaque_action_id),
             ).fetchone()
@@ -352,15 +395,45 @@ class CompanyTradingTools:
                 (binding.binding_id, binding.environment, opaque_action_id),
             ).fetchone()
         if existing is not None:
-            if str(existing[0]) == "open":
+            ex_status = str(existing[0])
+            ex_terms = (
+                str(existing[1]),
+                str(existing[2]),
+                int(existing[3]),
+                int(existing[4]),
+            )
+            if ex_terms != (norm_instrument, side, quantity, limit_minor_units):
+                raise ExecutionTierRefused(
+                    "action_id already used for a different company paper order"
+                )
+            if ex_status == "open":
                 reconcile_managed_paper_orders(
                     self.writer,
-                    self.managed_paper_venue,
+                    venue,
                     binding_id=binding.binding_id,
                     action_id=opaque_action_id,
                     now_ns=self.clock(),
                     tx_lock=self.tx_lock,
                 )
+                with closing(open_reader(self.writer.store)) as db, read_tx(db):
+                    still_open_row = db.execute(
+                        """SELECT status FROM trading_book_order
+                           WHERE binding_id = ? AND environment = ? AND action_id = ?""",
+                        (binding.binding_id, binding.environment, opaque_action_id),
+                    ).fetchone()
+                if still_open_row is not None and str(still_open_row[0]) == "open":
+                    # Recover persisted intent that may have crashed before venue.submit
+                    # completed by dispatching idempotently under its original venue ID.
+                    recovery_order_id = (
+                        str(existing[5]) if existing[5] else venue_order_id
+                    )
+                    recovery_intent = PaperIntent(
+                        action_id=opaque_action_id,
+                        instrument_rules_digest=binding.instrument_rules_digest,
+                        quantity=quantity,
+                        limit_minor_units=limit_minor_units,
+                    )
+                    _dispatch_and_reconcile_managed(recovery_order_id, recovery_intent)
             return submit_company_paper_book_order(
                 self.writer,
                 binding_id=binding.binding_id,
@@ -383,7 +456,7 @@ class CompanyTradingTools:
         if other_open is not None:
             reconcile_managed_paper_orders(
                 self.writer,
-                self.managed_paper_venue,
+                venue,
                 binding_id=binding.binding_id,
                 now_ns=self.clock(),
                 tx_lock=self.tx_lock,
@@ -419,8 +492,6 @@ class CompanyTradingTools:
                 "Company paper book order exceeds exposure limit"
             )
 
-        venue = self.managed_paper_venue
-        venue_order_id = f"cpbo-{opaque_action_id.removeprefix('ordact:')}"
         try:
             observed_account = venue.observe_account(binding.account_id)
             if (
@@ -480,46 +551,8 @@ class CompanyTradingTools:
             tx_lock=self.tx_lock,
         )
 
-        # Phase 2: Dispatch to managed Nautilus venue. On TimeoutError, keep the
-        # durable open order row in place for reconciliation (fail closed).
-        try:
-            venue.submit(venue_order_id, binding.account_id, intent)
-        except TimeoutError as exc:
-            raise ExecutionTierRefused(
-                f"Managed paper venue submission timed out; order '{venue_order_id}' "
-                "remains open pending reconciliation"
-            ) from exc
-        except VenueRefused as exc:
-            # Reconcile first in case the venue actually accepted/filled; only
-            # cancel locally via trading/ledger.py if no venue fill was recorded.
-            reconcile_managed_paper_orders(
-                self.writer,
-                venue,
-                binding_id=binding.binding_id,
-                action_id=opaque_action_id,
-                now_ns=self.clock(),
-                tx_lock=self.tx_lock,
-            )
-            cancel_refused_managed_paper_order(
-                self.writer,
-                binding_id=binding.binding_id,
-                actor_id=self.agent_id,
-                action_id=opaque_action_id,
-                now_ns=self.clock(),
-                tx_lock=self.tx_lock,
-            )
-            raise ExecutionTierRefused(str(exc)) from exc
-
-        # Phase 3: Reconcile authoritative venue fills/cancellations through the
-        # single canonical settlement path and return the authoritative receipt.
-        reconcile_managed_paper_orders(
-            self.writer,
-            venue,
-            binding_id=binding.binding_id,
-            action_id=opaque_action_id,
-            now_ns=self.clock(),
-            tx_lock=self.tx_lock,
-        )
+        # Phase 2 & 3: Dispatch to managed venue and settle through canonical reconciliation.
+        _dispatch_and_reconcile_managed(venue_order_id, intent)
         settled = submit_company_paper_book_order(
             self.writer,
             binding_id=binding.binding_id,
