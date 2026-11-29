@@ -79,6 +79,22 @@ export function OutboxProvider({
   const submittingRef = useRef<boolean>(false);
   const outboxRef = useRef<CommandOutboxState>(outbox);
   outboxRef.current = outbox;
+  const lookupEpochRef = useRef<number>(0);
+  const lookupAbortRef = useRef<AbortController | null>(null);
+
+  const invalidateLookups = useCallback(() => {
+    lookupEpochRef.current += 1;
+    if (lookupAbortRef.current) {
+      lookupAbortRef.current.abort();
+      lookupAbortRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      invalidateLookups();
+    };
+  }, [invalidateLookups]);
 
   const sessionKey =
     metaReady && meta
@@ -95,10 +111,11 @@ export function OutboxProvider({
   // Reset outbox when control plane session clears.
   useEffect(() => {
     return subscribeSessionClear(() => {
+      invalidateLookups();
       setRecoveredSessionKey(null);
       setOutbox(IDLE_OUTBOX_STATE);
     });
-  }, [subscribeSessionClear]);
+  }, [invalidateLookups, subscribeSessionClear]);
 
   // Pending outbox recovery keyed strictly by primitive sessionKey so same-session
   // metadata refreshes never cancel an in-flight readPendingOutboxApi() call, and only
@@ -206,6 +223,7 @@ export function OutboxProvider({
   const dispatchCommand = useCallback(
     async (intent: LocalCommandIntent): Promise<CommandLifecycle> => {
       if (submittingRef.current) return outboxRef.current.lifecycle;
+      invalidateLookups();
       submittingRef.current = true;
       try {
         setOutbox({
@@ -316,17 +334,30 @@ export function OutboxProvider({
         submittingRef.current = false;
       }
     },
-    [bumpRefresh, clearData, loadMeta]
+    [bumpRefresh, clearData, invalidateLookups, loadMeta]
   );
 
   const lookupUnknownCommand = useCallback(async () => {
     const intent = outboxRef.current.intent;
     if (!intent) return;
+    invalidateLookups();
+    const epoch = lookupEpochRef.current;
+    const targetCommandId = intent.command_id;
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
+
+    const isStillCurrent = () =>
+      !controller.signal.aborted &&
+      lookupEpochRef.current === epoch &&
+      outboxRef.current.intent?.command_id === targetCommandId;
+
     try {
       const receipt = await lookupCommandReceiptApi(
         intent.command_id,
-        intent.command_type
+        intent.command_type,
+        controller.signal
       );
+      if (!isStillCurrent()) return;
       if (receipt.status === "not_found" || (!receipt.state && receipt.status !== "found")) {
         setOutbox({
           lifecycle: "not_found_retry_choice",
@@ -339,9 +370,11 @@ export function OutboxProvider({
         return;
       }
       if (receipt.state === "applied") {
+        if (!isStillCurrent()) return;
         try {
           await deletePendingOutboxApi();
         } catch {
+          if (!isStillCurrent()) return;
           setOutbox({
             lifecycle: "unknown",
             intent,
@@ -351,6 +384,7 @@ export function OutboxProvider({
           });
           return;
         }
+        if (!isStillCurrent()) return;
         setOutbox({
           lifecycle: "applied",
           intent,
@@ -361,7 +395,9 @@ export function OutboxProvider({
         await loadMeta();
         bumpRefresh();
       } else if (receipt.state === "denied") {
+        if (!isStillCurrent()) return;
         await deletePendingOutboxApi().catch(() => undefined);
+        if (!isStillCurrent()) return;
         setOutbox({
           lifecycle: "denied",
           intent,
@@ -381,8 +417,10 @@ export function OutboxProvider({
         });
       }
     } catch (err) {
+      if (!isStillCurrent()) return;
       if (err instanceof ApiError && err.status === 403) {
         await deletePendingOutboxApi().catch(() => undefined);
+        if (!isStillCurrent()) return;
         setOutbox({
           lifecycle: "idle",
           intent: null,
@@ -398,8 +436,12 @@ export function OutboxProvider({
         errorMessage:
           err instanceof Error ? err.message : "Could not reach daemon to verify receipt.",
       }));
+    } finally {
+      if (lookupAbortRef.current === controller) {
+        lookupAbortRef.current = null;
+      }
     }
-  }, [bumpRefresh, loadMeta]);
+  }, [bumpRefresh, invalidateLookups, loadMeta]);
 
   const retryNotFoundCommand = useCallback(async () => {
     const intent = outboxRef.current.intent;
@@ -408,17 +450,19 @@ export function OutboxProvider({
   }, [dispatchCommand]);
 
   const discardPendingCommand = useCallback(async () => {
+    invalidateLookups();
     await deletePendingOutboxApi().catch(() => undefined);
     setOutbox(IDLE_OUTBOX_STATE);
-  }, []);
+  }, [invalidateLookups]);
 
   const dismissFinalOutbox = useCallback(() => {
+    invalidateLookups();
     setOutbox((prev) =>
       prev.lifecycle === "applied" || prev.lifecycle === "denied" || prev.lifecycle === "idle"
         ? IDLE_OUTBOX_STATE
         : prev
     );
-  }, []);
+  }, [invalidateLookups]);
 
   // Automatically poll receipt status while a command is in "accepted" so controls
   // never deadlock if the daemon finishes asynchronously after an initial accepted ack.
@@ -429,6 +473,7 @@ export function OutboxProvider({
     let active = true;
     let attempt = 0;
     let timer: number | null = null;
+    const activeCommandId = outbox.intent.command_id;
 
     const scheduleNext = () => {
       if (!active) return;
@@ -437,7 +482,12 @@ export function OutboxProvider({
         if (!active) return;
         attempt += 1;
         void lookupUnknownCommand().finally(() => {
-          if (active && outboxRef.current.lifecycle === "accepted" && attempt < 60) {
+          if (
+            active &&
+            outboxRef.current.lifecycle === "accepted" &&
+            outboxRef.current.intent?.command_id === activeCommandId &&
+            attempt < 60
+          ) {
             scheduleNext();
           }
         });

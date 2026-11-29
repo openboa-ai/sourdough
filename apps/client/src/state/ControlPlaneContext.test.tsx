@@ -117,4 +117,177 @@ describe("ControlPlaneContext resident_health idle refresh", () => {
       { timeout: 3000 }
     );
   });
+
+  it("persists initial lastSeenSeq to host, paginates since-last-visit events, and dispatches exact daemon notifications", async () => {
+    window.localStorage.clear();
+    const putPrefsBodies: Array<Record<string, unknown>> = [];
+    const postedNotifications: Array<Record<string, unknown>> = [];
+    (window as unknown as Record<string, unknown>).webkit = {
+      messageHandlers: {
+        sdNotify: {
+          postMessage: (msg: Record<string, unknown>) => {
+            postedNotifications.push(msg);
+          },
+        },
+      },
+    };
+
+    // Part A: First visit with empty host prefs must persist initial baseline lastSeenSeq to host.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/v1/meta")) {
+        return new Response(JSON.stringify({ ...makeMeta(), event_seq: 12 }), { status: 200 });
+      }
+      if (url === "/api/local/preferences" && method === "GET") {
+        return new Response(JSON.stringify({ preferences: {} }), { status: 200 });
+      }
+      if (url === "/api/local/preferences" && method === "PUT") {
+        if (typeof init?.body === "string") {
+          putPrefsBodies.push(JSON.parse(init.body));
+        }
+        return new Response(JSON.stringify({ preferences: {} }), { status: 200 });
+      }
+      if (url.includes("/api/v1/events")) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    const first = render(
+      <PreferencesProvider>
+        <RouterProvider>
+          <ControlPlaneProvider idleMetaRefreshMs={60_000}>
+            <HealthProbe />
+          </ControlPlaneProvider>
+        </RouterProvider>
+      </PreferencesProvider>
+    );
+
+    await waitFor(() => {
+      expect(putPrefsBodies.some((p) => p.lastSeenSeq === 12)).toBe(true);
+    });
+    first.unmount();
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+
+    // Part B: Return visit with > 100 events paginates cleanly and live stream emits exact daemon event notifications.
+    let liveStreamSent = false;
+    function SummaryProbe() {
+      const { sinceLastVisit } = useControlPlane();
+      if (!sinceLastVisit) return <div>no-summary</div>;
+      return (
+        <div data-testid="summary">
+          {`${sinceLastVisit.fromSeq}-${sinceLastVisit.toSeq}:${sinceLastVisit.totalEvents}:a${sinceLastVisit.newApprovals}:f${sinceLastVisit.newFills}:r${sinceLastVisit.newRestrictions}:c${sinceLastVisit.ceoReplies}`}
+        </div>
+      );
+    }
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/v1/meta")) {
+        return new Response(JSON.stringify({ ...makeMeta(), event_seq: 115 }), { status: 200 });
+      }
+      if (url === "/api/local/preferences" && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            preferences: {
+              lastSeenSeq: 10,
+              notificationsEnabled: true,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/api/v1/events")) {
+        const parsedUrl = new URL(url, "http://127.0.0.1");
+        const afterSeq = Number(parsedUrl.searchParams.get("after_seq") ?? "0");
+        if (afterSeq === 10) {
+          // Batch 1: events 11..110 (100 events)
+          const lines: string[] = [];
+          for (let seq = 11; seq <= 110; seq += 1) {
+            const eventType =
+              seq === 20
+                ? "governance.decision_opened"
+                : seq === 50
+                  ? "company_paper.order_filled"
+                  : "work.completed";
+            lines.push(
+              JSON.stringify({
+                event_seq: seq,
+                event_type: eventType,
+                entity_id: `ent-${seq}`,
+                recorded_at_ns: 1_700_000_000_000_000_000,
+              })
+            );
+          }
+          return new Response(lines.join("\n") + "\n", {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          });
+        }
+        if (afterSeq === 110) {
+          // Batch 2: events 111..115 (5 events across page boundary!)
+          const lines = [
+            { event_seq: 111, event_type: "governance.restriction_applied", entity_id: "r-1" },
+            { event_seq: 112, event_type: "governance.system_restriction_applied", entity_id: "r-2" },
+            { event_seq: 113, event_type: "governance.restriction_cleared", entity_id: "r-1" },
+            { event_seq: 114, event_type: "ceo.message_replied", entity_id: "m-1" },
+            { event_seq: 115, event_type: "company_live.order_filled", entity_id: "f-2" },
+          ].map((e) => JSON.stringify({ ...e, recorded_at_ns: 1_700_000_000_000_000_000 }));
+          return new Response(lines.join("\n") + "\n", {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          });
+        }
+        if (afterSeq === 115 && !liveStreamSent) {
+          liveStreamSent = true;
+          const lines = [
+            { event_seq: 116, event_type: "governance.decision_opened", entity_id: "q-live" },
+            { event_seq: 117, event_type: "governance.system_restriction_applied", entity_id: "r-live" },
+          ].map((e) => JSON.stringify({ ...e, recorded_at_ns: 1_700_000_000_000_000_000 }));
+          return new Response(lines.join("\n") + "\n", {
+            status: 200,
+            headers: { "Content-Type": "application/x-ndjson" },
+          });
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(
+      <PreferencesProvider>
+        <RouterProvider>
+          <ControlPlaneProvider idleMetaRefreshMs={60_000}>
+            <SummaryProbe />
+          </ControlPlaneProvider>
+        </RouterProvider>
+      </PreferencesProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("summary").textContent).toBe("10-115:105:a1:f2:r2:c1");
+    });
+
+    await waitFor(() => {
+      expect(postedNotifications).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ category: "approval", route: "/approvals/q-live" }),
+          expect.objectContaining({ category: "restriction", route: "/controls" }),
+        ])
+      );
+    });
+
+    delete (window as unknown as Record<string, unknown>).webkit;
+  });
 });

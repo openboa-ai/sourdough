@@ -15,7 +15,7 @@ import {
   readLocalPreferencesApi,
   writeLocalPreferencesApi,
 } from "../api/client";
-import type { ControlPlaneMeta } from "../api/types";
+import type { AuditEventItem, ControlPlaneMeta } from "../api/types";
 import { resolveActiveDomainModules, resolveHomeMode } from "../domains/registry";
 import { isMessagesPathname, splitRoute } from "../lib/routes";
 import { usePreferences } from "./PreferencesContext";
@@ -55,6 +55,53 @@ function postNativeNotification(payload: NativeNotifyPayload): void {
   } catch {
     // Ignore when running outside native macOS WebKit host.
   }
+}
+
+function isApprovalOpenedEvent(eventType: string): boolean {
+  return eventType === "governance.decision_opened";
+}
+
+function isRestrictionAppliedEvent(eventType: string): boolean {
+  return (
+    eventType === "governance.restriction_applied" ||
+    eventType === "governance.system_restriction_applied"
+  );
+}
+
+function isOrderFilledEvent(eventType: string): boolean {
+  return eventType.endsWith(".order_filled");
+}
+
+const MAX_STARTUP_EVENT_PAGES = 50;
+
+async function fetchEventsRange(
+  afterSeq: number,
+  upToSeq: number,
+  signal?: AbortSignal
+): Promise<{ events: AuditEventItem[]; coveredSeq: number }> {
+  const collected: AuditEventItem[] = [];
+  let cursor = afterSeq;
+  for (let page = 0; page < MAX_STARTUP_EVENT_PAGES && cursor < upToSeq; page += 1) {
+    const batch = await fetchEventsNdjson(cursor, 0, signal);
+    if (signal?.aborted) {
+      return { events: collected, coveredSeq: cursor };
+    }
+    if (batch.length === 0) {
+      return { events: collected, coveredSeq: upToSeq };
+    }
+    let advanced = false;
+    for (const ev of batch) {
+      if (ev.event_seq <= cursor) continue;
+      if (ev.event_seq > upToSeq) {
+        return { events: collected, coveredSeq: upToSeq };
+      }
+      collected.push(ev);
+      cursor = ev.event_seq;
+      advanced = true;
+    }
+    if (!advanced) break;
+  }
+  return { events: collected, coveredSeq: cursor };
 }
 
 export interface ControlPlaneContextValue {
@@ -151,6 +198,8 @@ export function ControlPlaneProvider({
   const [recentEventTypes, setRecentEventTypes] = useState<string[]>([]);
   const [unreadCeoReply, setUnreadCeoReply] = useState(false);
   const [sinceLastVisit, setSinceLastVisit] = useState<SinceLastVisitSummary | null>(null);
+  const sinceLastVisitRef = useRef<SinceLastVisitSummary | null>(sinceLastVisit);
+  sinceLastVisitRef.current = sinceLastVisit;
 
   const incarnationRef = useRef<string | null>(null);
   const companyIdRef = useRef<string | null>(null);
@@ -202,11 +251,11 @@ export function ControlPlaneProvider({
   );
 
   const dismissSinceLastVisit = useCallback(() => {
-    const currentSeq = lastSeqRef.current;
+    const ackSeq = sinceLastVisitRef.current?.toSeq ?? lastSeqRef.current;
     const companyId = companyIdRef.current;
-    if (companyId && currentSeq > 0) {
-      markSeenSeq(companyId, principalIdRef.current, currentSeq);
-      setSinceLastVisitDismissedSeq(currentSeq);
+    if (companyId && ackSeq > 0) {
+      markSeenSeq(companyId, principalIdRef.current, ackSeq);
+      setSinceLastVisitDismissedSeq(ackSeq);
     }
     setSinceLastVisit(null);
   }, [markSeenSeq, setSinceLastVisitDismissedSeq]);
@@ -330,8 +379,8 @@ export function ControlPlaneProvider({
             );
             const savedMsgSeq = Math.max(hostLastMsg, localLastMsg);
             if (savedMsgSeq > 0 && savedMsgSeq < nextMeta.event_seq) {
-              void fetchEventsNdjson(savedMsgSeq, 0, signal)
-                .then((events) => {
+              void fetchEventsRange(savedMsgSeq, nextMeta.event_seq, signal)
+                .then(({ events }) => {
                   if (signal?.aborted) return;
                   if (events.some((e) => e.event_type === "ceo.message_replied")) {
                     const sp = splitRoute(routeRef.current);
@@ -364,20 +413,17 @@ export function ControlPlaneProvider({
               savedSeenSeq < nextMeta.event_seq &&
               effectiveDismissed < nextMeta.event_seq
             ) {
-              void fetchEventsNdjson(savedSeenSeq, 0, signal)
-                .then((events) => {
+              void fetchEventsRange(savedSeenSeq, nextMeta.event_seq, signal)
+                .then(({ events, coveredSeq }) => {
                   if (signal?.aborted || events.length === 0) return;
                   let newApprovals = 0;
                   let newFills = 0;
                   let newRestrictions = 0;
                   let ceoReplies = 0;
                   for (const ev of events) {
-                    if (ev.event_type === "decision_question.opened") newApprovals += 1;
-                    else if (ev.event_type.includes("fill")) newFills += 1;
-                    else if (
-                      ev.event_type.includes("restriction") ||
-                      ev.event_type === "company.paused"
-                    ) {
+                    if (isApprovalOpenedEvent(ev.event_type)) newApprovals += 1;
+                    else if (isOrderFilledEvent(ev.event_type)) newFills += 1;
+                    else if (isRestrictionAppliedEvent(ev.event_type)) {
                       newRestrictions += 1;
                     } else if (ev.event_type === "ceo.message_replied") {
                       ceoReplies += 1;
@@ -385,7 +431,7 @@ export function ControlPlaneProvider({
                   }
                   setSinceLastVisit({
                     fromSeq: savedSeenSeq,
-                    toSeq: nextMeta.event_seq,
+                    toSeq: coveredSeq,
                     totalEvents: events.length,
                     newApprovals,
                     newFills,
@@ -395,10 +441,7 @@ export function ControlPlaneProvider({
                 })
                 .catch(() => undefined);
             } else if (savedSeenSeq === 0 && nextMeta.event_seq > 0) {
-              writeStoredSeq(
-                lastSeenStorageKey(nextMeta.company_id, nextPrincipal),
-                nextMeta.event_seq
-              );
+              markSeenSeq(nextMeta.company_id, nextPrincipal, nextMeta.event_seq);
             }
           });
         }
@@ -417,7 +460,7 @@ export function ControlPlaneProvider({
         metaInFlightCountRef.current = Math.max(0, metaInFlightCountRef.current - 1);
       }
     },
-    [clearData, hydrateFromHost, markMessagesVisited, routeRef]
+    [clearData, hydrateFromHost, markMessagesVisited, markSeenSeq, routeRef]
   );
 
   // Redirect away from /bootstrap once bootstrap_locked clears.
@@ -566,17 +609,14 @@ export function ControlPlaneProvider({
             }
             if (notificationsEnabledRef.current) {
               for (const ev of events) {
-                if (ev.event_type === "decision_question.opened") {
+                if (isApprovalOpenedEvent(ev.event_type)) {
                   postNativeNotification({
                     title: "New Board Approval Required",
                     body: `Approval request ${ev.entity_id} is awaiting your decision.`,
                     category: "approval",
                     route: `/approvals/${encodeURIComponent(ev.entity_id)}`,
                   });
-                } else if (
-                  ev.event_type === "restriction.applied" ||
-                  ev.event_type === "company.paused"
-                ) {
+                } else if (isRestrictionAppliedEvent(ev.event_type)) {
                   postNativeNotification({
                     title: "Operational Restriction Applied",
                     body: `Restriction ${ev.entity_id} is now active.`,

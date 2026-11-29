@@ -212,7 +212,8 @@ export async function submitCommandApi(
 
 export async function lookupCommandReceiptApi(
   commandId: string,
-  operation: string
+  operation: string,
+  signal?: AbortSignal
 ): Promise<CommandReceiptResponse> {
   const res = await fetch(
     `/api/v1/commands/${encodeURIComponent(commandId)}?operation=${encodeURIComponent(operation)}`,
@@ -220,6 +221,7 @@ export async function lookupCommandReceiptApi(
       method: "GET",
       credentials: "same-origin",
       cache: "no-store",
+      signal,
     }
   );
   if (res.status === 404) {
