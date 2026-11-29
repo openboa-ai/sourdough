@@ -302,7 +302,7 @@ export function SystemControlBar() {
             shape="pill"
             className="sd-kill-trigger"
             aria-label="Emergency kill switch"
-            title="Emergency kill switch (halt & shut down)"
+            title="Emergency kill switch (halt & stop engine)"
             disabled={!canKill && !isKillPending}
           >
             <PowerGlyph />
@@ -312,13 +312,13 @@ export function SystemControlBar() {
         <Stack gap={12}>
           <Inline justify="between" align="center" gap={8}>
             <Heading level={4}>Emergency Kill Switch</Heading>
-            <Badge tone="danger">Halt &amp; Shut Down</Badge>
+            <Badge tone="danger">Halt &amp; Stop</Badge>
           </Inline>
 
           <Text variant="meta">
-            Persists a company-wide pause, interrupts active runs, stops the
-            resident daemon, and closes the desktop app. Restarting boots safely
-            in Paused state.
+            Persists a company-wide pause, interrupts active runs, and stops the
+            local engine daemon. This client stays open so you can verify halt
+            status or restart the engine safely in Paused state.
           </Text>
 
           <RecordFacts
@@ -368,13 +368,13 @@ export function SystemControlBar() {
               size="compact"
               shape="pill"
               pending={isKillPending}
-              pendingLabel="Shutting down…"
+              pendingLabel="Stopping engine…"
               disabled={!canKill || !killReason.trim()}
               onClick={() => {
                 void handleConfirmKill();
               }}
             >
-              Kill &amp; Shut Down
+              Kill &amp; Stop Engine
             </Button>
           </Inline>
         </Stack>

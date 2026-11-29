@@ -28,10 +28,23 @@ const ManagedChild = struct {
 var active_child_pid: std.atomic.Value(i32) = .init(0);
 var termination_signal: std.atomic.Value(u32) = .init(0);
 
-// Active managed child pointer so Cocoa's `applicationWillTerminate:` (invoked
-// right before `[NSApp terminate:]` exits the process) stops the child daemon
-// cleanly with SIGTERM before AppKit calls `exit(0)`.
-var active_managed_child: ?*ManagedChild = null;
+const ManagedContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: origin.CliOptions,
+    child: ?ManagedChild = null,
+
+    fn stopChild(self: *ManagedContext) void {
+        if (self.child) |*mc| {
+            mc.stopGracefully();
+            self.child = null;
+        }
+    }
+};
+
+// Active managed context so Cocoa's `applicationWillTerminate:` stops any running
+// child cleanly and `sdRestart` can reap an exited daemon and spawn a fresh one.
+var active_managed_ctx: ?*ManagedContext = null;
 
 fn handleStartupSignal(sig: std.posix.SIG) callconv(.c) void {
     termination_signal.store(@intFromEnum(sig), .release);
@@ -53,9 +66,59 @@ fn installStartupSignalHandlers() void {
 }
 
 fn onAppWillTerminate() callconv(.c) void {
-    if (active_managed_child) |mc| {
-        mc.stopGracefully();
+    termination_signal.store(1, .release);
+    if (active_managed_ctx) |ctx| {
+        ctx.stopChild();
     }
+}
+
+fn onAppRestartManaged(
+    out_origin: [*]u8,
+    origin_cap: usize,
+    out_url: [*]u8,
+    url_cap: usize,
+    out_port: *c_int,
+) callconv(.c) c_int {
+    if (termination_signal.load(.acquire) != 0) return -1;
+    const ctx = active_managed_ctx orelse return 0;
+    if (ctx.opts.url != null) return 0;
+
+    // Ensure any previous daemon has exited cleanly and released its writer lease.
+    ctx.stopChild();
+
+    const started = startManagedCompany(ctx.allocator, ctx.io, ctx.opts) catch |err| {
+        std.debug.print("Managed restart failed: {s}\n", .{@errorName(err)});
+        return -1;
+    };
+    defer ctx.allocator.free(started.url);
+
+    if (termination_signal.load(.acquire) != 0) {
+        var child_copy = started.child;
+        child_copy.stopGracefully();
+        return -1;
+    }
+
+    const parsed_origin = origin.parseLoopbackOrigin(started.url) catch |err| {
+        var child_copy = started.child;
+        child_copy.stopGracefully();
+        std.debug.print("Managed restart origin invalid: {s}\n", .{@errorName(err)});
+        return -1;
+    };
+
+    if (parsed_origin.origin.len + 1 > origin_cap or started.url.len + 1 > url_cap) {
+        var child_copy = started.child;
+        child_copy.stopGracefully();
+        return -1;
+    }
+
+    @memcpy(out_origin[0..parsed_origin.origin.len], parsed_origin.origin);
+    out_origin[parsed_origin.origin.len] = 0;
+    @memcpy(out_url[0..started.url.len], started.url);
+    out_url[started.url.len] = 0;
+    out_port.* = @as(c_int, @intCast(parsed_origin.port));
+
+    ctx.child = started.child;
+    return 1;
 }
 
 extern "c" fn sd_zig_run_webview(
@@ -67,6 +130,7 @@ extern "c" fn sd_zig_run_webview(
     width: f64,
     height: f64,
     on_terminate: ?*const fn () callconv(.c) void,
+    on_restart: ?*const fn ([*]u8, usize, [*]u8, usize, *c_int) callconv(.c) c_int,
 ) c_int;
 
 fn printUsage() void {
@@ -203,10 +267,14 @@ pub fn main(init: std.process.Init) !void {
     // Install POSIX SIGINT/SIGTERM handling BEFORE spawning any managed child.
     installStartupSignalHandlers();
 
-    var managed_child: ?ManagedChild = null;
+    var managed_ctx = ManagedContext{
+        .allocator = allocator,
+        .io = init.io,
+        .opts = opts,
+    };
     defer {
-        active_managed_child = null;
-        if (managed_child) |*mc| mc.stopGracefully();
+        active_managed_ctx = null;
+        managed_ctx.stopChild();
     }
 
     var owned_url: ?[]u8 = null;
@@ -216,8 +284,8 @@ pub fn main(init: std.process.Init) !void {
         u
     else blk: {
         const started = try startManagedCompany(allocator, init.io, opts);
-        managed_child = started.child;
-        active_managed_child = &managed_child.?;
+        managed_ctx.child = started.child;
+        active_managed_ctx = &managed_ctx;
         owned_url = started.url;
         break :blk started.url;
     };
@@ -236,6 +304,8 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(shots_spec_z);
 
     if (comptime builtin.os.tag == .macos) {
+        const restart_cb: ?*const fn ([*]u8, usize, [*]u8, usize, *c_int) callconv(.c) c_int =
+            if (opts.url == null) onAppRestartManaged else null;
         const rc = sd_zig_run_webview(
             base_origin_z.ptr,
             start_url_z.ptr,
@@ -245,6 +315,7 @@ pub fn main(init: std.process.Init) !void {
             opts.width,
             opts.height,
             onAppWillTerminate,
+            restart_cb,
         );
         if (rc != 0) return error.WebViewFailed;
     }

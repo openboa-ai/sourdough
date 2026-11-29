@@ -29,6 +29,8 @@
 @property (nonatomic, assign) BOOL observingTitle;
 @property (nonatomic, assign) BOOL notificationsConfigured;
 @property (nonatomic, assign) void (*onTerminateCallback)(void);
+@property (nonatomic, assign) int (*onRestartCallback)(char *, size_t, char *, size_t, int *);
+@property (nonatomic, assign) BOOL restarting;
 @property (nonatomic, strong) dispatch_source_t sigintSource;
 @property (nonatomic, strong) dispatch_source_t sigtermSource;
 
@@ -311,19 +313,44 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         [self postLocalNotificationTitle:title body:body route:route];
         return;
     }
-    if ([message.name isEqualToString:@"sdShutdown"]) {
+    if ([message.name isEqualToString:@"sdRestart"]) {
         if (!message.frameInfo.isMainFrame ||
             ![self isAllowedPinnedURL:message.frameInfo.request.URL]) {
             return;
         }
         if (self.captureDir.length > 0 && self.shots.count > 0) return;
-        dispatch_after(
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)),
-            dispatch_get_main_queue(),
-            ^{
-                [NSApp terminate:nil];
-            }
-        );
+        if (self.onRestartCallback == NULL || self.restarting) return;
+        self.restarting = YES;
+        int (*restartFn)(char *, size_t, char *, size_t, int *) = self.onRestartCallback;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            char originBuf[256];
+            char urlBuf[1024];
+            int newPort = 0;
+            memset(originBuf, 0, sizeof(originBuf));
+            memset(urlBuf, 0, sizeof(urlBuf));
+            int rc = restartFn(originBuf, sizeof(originBuf), urlBuf, sizeof(urlBuf), &newPort);
+            NSString *nextOrigin =
+                rc == 1 ? [NSString stringWithUTF8String:originBuf] : nil;
+            NSString *nextURL =
+                rc == 1 ? [NSString stringWithUTF8String:urlBuf] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.restarting = NO;
+                if (rc == 1 && nextOrigin.length > 0 && nextURL.length > 0 && newPort > 0) {
+                    self.baseOrigin = nextOrigin;
+                    self.startURL = nextURL;
+                    self.pinnedPort = newPort;
+                    NSURL *u = [NSURL URLWithString:nextURL];
+                    if (u != nil && [self isAllowedPinnedURL:u]) {
+                        [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+                        return;
+                    }
+                }
+                [self.webView
+                    evaluateJavaScript:
+                        @"try { if (typeof window.__sdRestartFailed === 'function') window.__sdRestartFailed('Failed to restart managed Sourdough daemon.'); } catch(_) {}"
+                     completionHandler:nil];
+            });
+        });
         return;
     }
 }
@@ -375,8 +402,9 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
 
-    NSString *bootJS =
+    NSString *bootJS = [NSString stringWithFormat:
         @"try { document.documentElement.dataset.desktopHost = 'macos'; } catch(_) {}"
+         "window.__sdManagedRestartSupported = %s;"
          "window.__sdErrors = [];"
          "window.addEventListener('error', function(e){"
          "  window.__sdErrors.push('error: ' + (e.message || e.error));"
@@ -392,7 +420,8 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
          "  window.__sdErrors.push('console.error: ' + s);"
          "  try { window.webkit.messageHandlers.sdLog.postMessage('console.error: ' + s); } catch(_){}"
          "  return _origErr.apply(console, arguments);"
-         "};";
+         "};",
+        self.onRestartCallback != NULL ? "true" : "false"];
 
     WKUserScript *script =
         [[WKUserScript alloc] initWithSource:bootJS
@@ -401,7 +430,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     [config.userContentController addUserScript:script];
     [config.userContentController addScriptMessageHandler:self name:@"sdLog"];
     [config.userContentController addScriptMessageHandler:self name:@"sdNotify"];
-    [config.userContentController addScriptMessageHandler:self name:@"sdShutdown"];
+    [config.userContentController addScriptMessageHandler:self name:@"sdRestart"];
 
     NSRect frame = NSMakeRect(80, 80, self.defaultWidth, self.defaultHeight);
     NSWindowStyleMask style =
@@ -726,7 +755,8 @@ int sd_zig_run_webview(
     const char *shots_spec,
     double width,
     double height,
-    void (*on_terminate)(void)
+    void (*on_terminate)(void),
+    int (*on_restart)(char *, size_t, char *, size_t, int *)
 ) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -742,6 +772,7 @@ int sd_zig_run_webview(
         delegate.defaultWidth = width;
         delegate.defaultHeight = height;
         delegate.onTerminateCallback = on_terminate;
+        delegate.onRestartCallback = on_restart;
 
         NSMutableArray<NSDictionary *> *parsed = [NSMutableArray array];
         if (shots_spec && shots_spec[0] != '\0') {

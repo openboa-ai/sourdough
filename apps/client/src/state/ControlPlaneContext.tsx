@@ -71,35 +71,6 @@ function postNativeNotification(payload: NativeNotifyPayload): void {
   }
 }
 
-function postNativeShutdown(payload: {
-  command_id?: string | null;
-  reason: string;
-}): boolean {
-  try {
-    const wk = (
-      window as unknown as {
-        webkit?: {
-          messageHandlers?: {
-            sdShutdown?: {
-              postMessage?: (msg: {
-                command_id?: string | null;
-                reason: string;
-              }) => void;
-            };
-          };
-        };
-      }
-    ).webkit;
-    if (typeof wk?.messageHandlers?.sdShutdown?.postMessage === "function") {
-      wk.messageHandlers.sdShutdown.postMessage(payload);
-      return true;
-    }
-  } catch {
-    // Ignore when running outside native macOS WebKit host.
-  }
-  return false;
-}
-
 function isApprovalOpenedEvent(eventType: string): boolean {
   return eventType === "governance.decision_opened";
 }
@@ -176,6 +147,7 @@ export interface ControlPlaneContextValue {
   lastError: string | null;
   shutdownInfo: SystemShutdownInfo | null;
   enterSystemShutdown: (info: SystemShutdownInfo) => void;
+  exitSystemShutdown: () => void;
   refreshSeq: number;
   lastEventSeq: number;
   recentEventTypes: string[];
@@ -263,7 +235,6 @@ export function ControlPlaneProvider({
   const [shutdownInfo, setShutdownInfo] = useState<SystemShutdownInfo | null>(null);
   const shutdownInfoRef = useRef<SystemShutdownInfo | null>(null);
   shutdownInfoRef.current = shutdownInfo;
-  const nativeShutdownPostedRef = useRef(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [lastEventSeq, setLastEventSeq] = useState(0);
   const [recentEventTypes, setRecentEventTypes] = useState<string[]>([]);
@@ -318,13 +289,13 @@ export function ControlPlaneProvider({
     setShutdownInfo(info);
     setLinkState("halted");
     setLastError(null);
-    if (!nativeShutdownPostedRef.current) {
-      nativeShutdownPostedRef.current = true;
-      postNativeShutdown({
-        command_id: info.commandId,
-        reason: info.reason,
-      });
-    }
+  }, []);
+
+  const exitSystemShutdown = useCallback(() => {
+    shutdownInfoRef.current = null;
+    setShutdownInfo(null);
+    setLinkState("connecting");
+    setLastError(null);
   }, []);
 
   const getLastSeenSeq = useCallback(
@@ -819,6 +790,7 @@ export function ControlPlaneProvider({
       lastError,
       shutdownInfo,
       enterSystemShutdown,
+      exitSystemShutdown,
       refreshSeq,
       lastEventSeq,
       recentEventTypes,
@@ -842,6 +814,7 @@ export function ControlPlaneProvider({
       lastError,
       shutdownInfo,
       enterSystemShutdown,
+      exitSystemShutdown,
       refreshSeq,
       lastEventSeq,
       recentEventTypes,

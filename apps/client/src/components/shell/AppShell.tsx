@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Button,
+  Inline,
   Notice,
   RecordFacts,
   Result,
@@ -32,9 +33,18 @@ import {
 export function AppShell({ children }: { children: ReactNode }) {
   const { navigate } = useRouter();
   const { hostLocked, setHostLocked, toasts, dismissToast } = usePreferences();
-  const { meta, linkState, lastError, shutdownInfo, forceRefresh } = useControlPlane();
+  const {
+    meta,
+    linkState,
+    lastError,
+    shutdownInfo,
+    exitSystemShutdown,
+    forceRefresh,
+  } = useControlPlane();
 
   const [commandOpen, setCommandOpen] = useState(false);
+  const [restartingEngine, setRestartingEngine] = useState(false);
+  const [restartError, setRestartError] = useState<string | null>(null);
   const gArmedUntilRef = useRef(0);
   const preCommandFocusRef = useRef<SavedFocusTarget | null>(null);
   const restoreFocusRef = useRef<SavedFocusTarget | null>(null);
@@ -66,13 +76,24 @@ export function AppShell({ children }: { children: ReactNode }) {
     setHostLocked(true);
   }, [setHostLocked]);
 
-  // Expose host-lock callback for native macOS screen lock / sleep bridge.
+  // Expose host-lock and restart-failure callbacks for native macOS bridge.
   useEffect(() => {
-    const win = window as unknown as { __sdLockScreen?: () => void };
+    const win = window as unknown as {
+      __sdLockScreen?: () => void;
+      __sdRestartFailed?: (msg?: string) => void;
+    };
+    const onRestartFailed = (msg?: string) => {
+      setRestartingEngine(false);
+      setRestartError(msg || "Unable to restart local Sourdough daemon.");
+    };
     win.__sdLockScreen = handleRequestLock;
+    win.__sdRestartFailed = onRestartFailed;
     return () => {
       if (win.__sdLockScreen === handleRequestLock) {
         delete win.__sdLockScreen;
+      }
+      if (win.__sdRestartFailed === onRestartFailed) {
+        delete win.__sdRestartFailed;
       }
     };
   }, [handleRequestLock]);
@@ -173,24 +194,58 @@ export function AppShell({ children }: { children: ReactNode }) {
     const companyTitle =
       meta?.company_name?.trim() ||
       (meta ? `Company ${meta.company_id.slice(0, 12)}` : "Sourdough");
+    const win = window as unknown as {
+      __sdManagedRestartSupported?: boolean;
+      webkit?: {
+        messageHandlers?: {
+          sdRestart?: { postMessage?: (msg: Record<string, never>) => void };
+        };
+      };
+    };
+    const canManagedRestart = Boolean(
+      win.__sdManagedRestartSupported &&
+        typeof win.webkit?.messageHandlers?.sdRestart?.postMessage === "function"
+    );
+
+    const handleRestartOrReconnect = () => {
+      setRestartError(null);
+      if (canManagedRestart) {
+        setRestartingEngine(true);
+        try {
+          win.webkit?.messageHandlers?.sdRestart?.postMessage?.({});
+        } catch {
+          setRestartingEngine(false);
+          setRestartError("Native desktop restart bridge is unavailable.");
+        }
+        return;
+      }
+      exitSystemShutdown();
+      void forceRefresh();
+    };
+
     return (
       <div className="sd-halted-screen" role="status" aria-live="polite">
         <div className="sd-halted-card">
           <Stack gap={16}>
-            <Result title="System Halted &amp; Shut Down">
+            <Result title="Engine Halted &amp; Stopped">
               Emergency kill switch applied. All active runs were interrupted,
               company operations are durably locked in Paused state, and the
-              local daemon has shut down safely.
+              local daemon has stopped cleanly. The Board Client remains open.
             </Result>
             <RecordFacts
               source="emergency_shutdown"
               asOf={
                 shutdownInfo?.recordedAtNs
                   ? new Date(Math.floor(shutdownInfo.recordedAtNs / 1_000_000)).toLocaleTimeString()
-                  : "Halted"
+                  : "Stopped"
               }
               facts={[
                 { id: "company", label: "Company", value: companyTitle },
+                {
+                  id: "engine-status",
+                  label: "Engine status",
+                  value: "Stopped cleanly (zero active runs)",
+                },
                 {
                   id: "restriction",
                   label: "Restriction ID",
@@ -211,15 +266,34 @@ export function AppShell({ children }: { children: ReactNode }) {
                 },
                 {
                   id: "next-restart",
-                  label: "Next restart",
+                  label: "Next start",
                   value: "Boots safely in Paused state",
                 },
               ]}
             />
-            <Text variant="meta">
-              Restart Sourdough Desktop or run-company when ready to inspect state
-              or resume operations.
-            </Text>
+            {restartError ? (
+              <Notice title="Restart failed" tone="danger">
+                {restartError}
+              </Notice>
+            ) : null}
+            <Inline justify="between" align="center" gap={12} wrap>
+              <Text variant="meta">
+                {canManagedRestart
+                  ? "Restarting brings the daemon back online in Paused state so you can inspect everything before resuming."
+                  : "Restart run-company locally, then reconnect to inspect state or resume operations."}
+              </Text>
+              <Button
+                emphasis={canManagedRestart ? "filled" : "soft"}
+                tone={canManagedRestart ? "brand" : "neutral"}
+                size="compact"
+                shape="pill"
+                pending={restartingEngine}
+                pendingLabel="Starting engine…"
+                onClick={handleRestartOrReconnect}
+              >
+                {canManagedRestart ? "Restart Engine (Paused)" : "Reconnect"}
+              </Button>
+            </Inline>
           </Stack>
         </div>
       </div>

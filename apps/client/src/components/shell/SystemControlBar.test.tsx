@@ -98,6 +98,8 @@ describe("SystemControlBar & Emergency Kill Switch", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     delete (window as unknown as { webkit?: unknown }).webkit;
+    delete (window as unknown as { __sdManagedRestartSupported?: unknown })
+      .__sdManagedRestartSupported;
   });
 
   it("renders Live pill and dispatches pause_company on Pause click", async () => {
@@ -306,12 +308,14 @@ describe("SystemControlBar & Emergency Kill Switch", () => {
     ).toBeDisabled();
   });
 
-  it("requires 1-step popover confirmation for Kill Switch, calls sdShutdown, and renders Halted screen", async () => {
+  it("requires 1-step popover confirmation for Kill Switch, keeps client open on Halted screen, and triggers sdRestart", async () => {
     const submitted: Array<Record<string, unknown>> = [];
-    const nativeShutdown = vi.fn();
+    const nativeRestart = vi.fn();
+    (window as unknown as { __sdManagedRestartSupported?: boolean }).__sdManagedRestartSupported =
+      true;
     (window as unknown as { webkit?: unknown }).webkit = {
       messageHandlers: {
-        sdShutdown: { postMessage: nativeShutdown },
+        sdRestart: { postMessage: nativeRestart },
       },
     };
 
@@ -402,7 +406,7 @@ describe("SystemControlBar & Emergency Kill Switch", () => {
       expect(killTrigger).toHaveAttribute("aria-expanded", "true")
     );
     const confirmBtn = screen.getByRole("button", {
-      name: "Kill & Shut Down",
+      name: "Kill & Stop Engine",
       hidden: true,
     });
     fireEvent.click(confirmBtn);
@@ -410,17 +414,19 @@ describe("SystemControlBar & Emergency Kill Switch", () => {
     await waitFor(() => expect(submitted.length).toBe(1));
     expect(submitted[0].command_type).toBe("emergency_shutdown");
     expect(submitted[0].contract_version).toBe("system-control-v1");
-    expect(nativeShutdown).toHaveBeenCalledTimes(1);
-    expect(nativeShutdown).toHaveBeenCalledWith(
-      expect.objectContaining({
-        reason: "Board emergency kill switch",
-      })
-    );
+    expect(nativeRestart).not.toHaveBeenCalled();
 
-    // Renders calm Halted recovery screen instead of stale reconnect errors.
+    // Client remains open on calm Halted screen instead of closing or erroring.
     expect(
-      await screen.findByText("System Halted & Shut Down")
+      await screen.findByText("Engine Halted & Stopped")
     ).toBeInTheDocument();
     expect(screen.getByText("Boots safely in Paused state")).toBeInTheDocument();
+
+    // Managed desktop restart button spawns a fresh daemon in Paused state.
+    const restartBtn = screen.getByRole("button", {
+      name: "Restart Engine (Paused)",
+    });
+    fireEvent.click(restartBtn);
+    expect(nativeRestart).toHaveBeenCalledTimes(1);
   });
 });
