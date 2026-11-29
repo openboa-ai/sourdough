@@ -135,21 +135,21 @@ extern "c" fn sd_zig_run_webview(
 
 fn printUsage() void {
     const usage =
-        \\Sourdough Desktop Shell (Zig + macOS Cocoa/WebKit)
+        \\Sourdough (Zig + macOS Cocoa/WebKit)
         \\
         \\Attach to an existing loopback ClientWebBridge:
-        \\  sourdough-desktop --url http://127.0.0.1:<port>/ [--width 1440] [--height 900]
+        \\  Sourdough --url http://127.0.0.1:<port>/ [--width 1440] [--height 900]
         \\
         \\Managed resident company mode (spawns `sourdough run-company` and stops it on exit):
-        \\  sourdough-desktop --store <company.sqlite> --company-id <id>
-        \\                    [--python <bin>] [--static-dir <dir>] [--socket-dir <dir>]
-        \\                    [--lease-dir <dir>] [--principal <id>] [--web-port 0]
-        \\                    [--tick-interval 1.0]
+        \\  Sourdough --store <company.sqlite> --company-id <id>
+        \\            [--python <bin>] [--static-dir <dir>] [--socket-dir <dir>]
+        \\            [--lease-dir <dir>] [--principal <id>] [--web-port 0]
+        \\            [--tick-interval 1.0]
         \\
         \\Deterministic QA snapshot capture mode:
-        \\  sourdough-desktop --url http://127.0.0.1:<port>/ \
-        \\                    --capture-dir <out-dir> \
-        \\                    --shots "01_paper.png|/trading/paper|light;02_dark.png|/trading/paper|dark|1180|860"
+        \\  Sourdough --url http://127.0.0.1:<port>/ \
+        \\            --capture-dir <out-dir> \
+        \\            --shots "01_paper.png|/trading/paper|light;02_dark.png|/trading/paper|dark|1180|860"
         \\
     ;
     std.debug.print("{s}", .{usage});
@@ -238,7 +238,7 @@ fn startManagedCompany(
 
 pub fn main(init: std.process.Init) !void {
     if (comptime builtin.os.tag != .macos) {
-        std.debug.print("sourdough-desktop requires macOS Cocoa/WebKit.\n", .{});
+        std.debug.print("Sourdough requires macOS Cocoa/WebKit.\n", .{});
         return error.UnsupportedPlatform;
     }
 

@@ -55,16 +55,28 @@ pub fn build(b: *std.Build) void {
     }
 
     const exe = b.addExecutable(.{
-        .name = "sourdough-desktop",
+        .name = "Sourdough",
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
+
+    if (target.result.os.tag == .macos) {
+        const app_bin = b.addInstallArtifact(exe, .{
+            .dest_dir = .{ .override = .{ .custom = "Sourdough.app/Contents/MacOS" } },
+        });
+        const app_plist = b.addInstallFile(
+            b.path("Info.plist"),
+            "Sourdough.app/Contents/Info.plist",
+        );
+        b.getInstallStep().dependOn(&app_bin.step);
+        b.getInstallStep().dependOn(&app_plist.step);
+    }
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| {
         run_cmd.addArgs(args);
     }
-    const run_step = b.step("run", "Build and launch sourdough-desktop");
+    const run_step = b.step("run", "Build and launch Sourdough");
     run_step.dependOn(&run_cmd.step);
 }

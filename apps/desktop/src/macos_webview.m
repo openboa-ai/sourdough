@@ -548,7 +548,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     self.window.titlebarAppearsTransparent = YES;
     self.window.titleVisibility = NSWindowTitleHidden;
     [self.window setMinSize:NSMakeSize(960, 640)];
-    [self.window setTitle:@"Sourdough Board"];
+    [self.window setTitle:@"Sourdough"];
 
     self.webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, self.defaultWidth, self.defaultHeight)
                                       configuration:config];
