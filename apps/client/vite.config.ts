@@ -21,12 +21,6 @@ export default defineConfig({
               test: /node_modules\/@ui-sdk\//,
               priority: 20,
             },
-            {
-              name: "yogurt-vendor",
-              test: /node_modules\/@openboa\/yogurt\//,
-              priority: 10,
-              maxSize: 350_000,
-            },
           ],
         },
       },

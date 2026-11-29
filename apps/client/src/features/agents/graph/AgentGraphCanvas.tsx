@@ -492,13 +492,16 @@ export function AgentGraphCanvas({
                   agent={normalizeAvatarVariant(node.avatar_variant)}
                   state={node.avatar_state}
                   animated={animateAvatars}
-                  size={34}
+                  size={32}
                   label={`${node.display_name} (${statusLabel})`}
                 />
                 <div className="sd-graph-card-titles">
-                  <Text variant="body" className="sd-graph-card-name">
-                    {node.display_name}
-                  </Text>
+                  <Inline justify="between" align="center" gap={6} wrap={false}>
+                    <Text variant="body" className="sd-graph-card-name">
+                      {node.display_name}
+                    </Text>
+                    <Status tone={statusToneFor(node.live_status)}>{statusLabel}</Status>
+                  </Inline>
                   <Badge
                     tone={node.is_ceo ? "brand" : "neutral"}
                     variant="soft"
@@ -508,7 +511,6 @@ export function AgentGraphCanvas({
                   </Badge>
                 </div>
               </div>
-              <Status tone={statusToneFor(node.live_status)}>{statusLabel}</Status>
             </div>
 
             <Text variant="help">{node.current_task}</Text>

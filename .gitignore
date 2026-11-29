@@ -23,3 +23,7 @@ __pycache__/
 /apps/client/dist/
 /apps/client/.vite/
 /apps/client/vendor/*.tgz
+
+# Native Zig desktop shell build outputs
+/apps/desktop/zig-out/
+/apps/desktop/.zig-cache/
