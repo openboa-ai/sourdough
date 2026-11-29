@@ -2,7 +2,6 @@
 
 import json
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from sqlite3 import Connection
@@ -20,7 +19,7 @@ from .evidence_review import (
     negative_criteria_digest,
     qualify_review_rule_gated,
 )
-from .storage.db import open_writer, write_tx
+from .storage.db import write_uow
 from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
 
@@ -271,12 +270,7 @@ def record_review_qualification(
     actor_id: str = "evaluator",
 ) -> ReviewQualificationReceipt:
     """Resolve published assets and sealed cases through trusted company services."""
-    writer.verify()
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    with write_uow(writer) as database:
         company_id = _identity(database)
         if company_id != writer.company_id:
             raise ReviewRuleRefused("Company identity mismatch")

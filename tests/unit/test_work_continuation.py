@@ -7,7 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sourdough.company import FoundingTerms, _connect, found
+from sourdough.company import FoundingTerms, found
+from sourdough.storage.db import open_writer
 from sourdough.duty_run import DutyRefused
 from sourdough.trading.duty import (
     claim_paper_first_duty as claim_first_duty,
@@ -103,16 +104,17 @@ class WorkContinuation(unittest.TestCase):
     def test_successor_rolls_back_if_original_settlement_fails(self):
         original = self.founder()
 
-        def connect_with_temp_abort(store, mode, **kwargs):
-            conn = _connect(store, mode, **kwargs)
-            if mode == "rw":
-                conn.execute(
-                    """CREATE TEMP TRIGGER refuse_settle BEFORE UPDATE ON duty
-                       WHEN NEW.state = 'settled' BEGIN SELECT RAISE(ABORT, 'injected'); END"""
-                )
+        def open_writer_with_temp_abort(store, **kwargs):
+            conn = open_writer(store, **kwargs)
+            conn.execute(
+                """CREATE TEMP TRIGGER refuse_settle BEFORE UPDATE ON duty
+                   WHEN NEW.state = 'settled' BEGIN SELECT RAISE(ABORT, 'injected'); END"""
+            )
             return conn
 
-        with patch("sourdough.work._connect", side_effect=connect_with_temp_abort):
+        with patch(
+            "sourdough.work.open_writer", side_effect=open_writer_with_temp_abort
+        ):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "injected"):
                 finish_first_duty(
                     self.store,

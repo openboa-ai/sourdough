@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from contextlib import closing
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +20,7 @@ from ..runtime.work_kernel import (
     register_responsibility,
     set_condition,
 )
-from ..storage.db import open_writer, write_tx
+from ..storage.db import write_uow
 from ..storage.schema import enable_domain_v1
 from ..supervisor import SupervisionRefused, supervise_worker
 from ..writer_lease import hold_company_writer
@@ -453,7 +452,7 @@ def _dispatch_trading_command(args: argparse.Namespace) -> int:
         with hold_company_writer(
             args.store, args.company_id, lease_directory=args.lease_dir
         ) as writer:
-            with closing(open_writer(args.store, lease=writer)) as db, write_tx(db):
+            with write_uow(writer) as db:
                 installed_now = enable_domain_v1(
                     db,
                     "trading",
@@ -587,7 +586,7 @@ def _dispatch_trading_command(args: argparse.Namespace) -> int:
         with hold_company_writer(
             args.store, args.company_id, lease_directory=args.lease_dir
         ) as writer:
-            with closing(open_writer(args.store, lease=writer)) as db, write_tx(db):
+            with write_uow(writer) as db:
                 enable_domain_v1(
                     db,
                     "trading",

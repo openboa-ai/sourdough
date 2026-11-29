@@ -16,7 +16,7 @@ from ..company import FoundingTerms, _identity, found
 from ..runtime.engine import CompanyRuntime
 from ..runtime.registry import DutyRegistry
 from ..runtime.work_kernel import create_work_item
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..trial_execution import (
     CompanyRuntimeOfflineAdapter,
     TrialWorkerInput,
@@ -342,10 +342,7 @@ def run_isolated_trial_slot(
         with hold_company_writer(
             run_store, target_cid, lease_directory=lease_dir
         ) as trial_w:
-            with (
-                closing(open_writer(run_store, lease=trial_w)) as db,
-                write_tx(db),
-            ):
+            with write_uow(trial_w) as db:
                 trial_item, _ = create_work_item(
                     db,
                     company_id=target_cid,

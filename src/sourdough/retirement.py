@@ -1,12 +1,11 @@
 """Permanently archive an Agent without changing admitted effects."""
 
 import json
-from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import Connection
 
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .duty_run import DutyRefused, employment_cutoff
 from .runtime.work_kernel import retire_agent_work
 from .writer_lease import WriterLease
@@ -68,8 +67,7 @@ def employment_revision(
     writer: WriterLease, manager_id: str, grant_id: str, agent_id: str
 ) -> str:
     writer.verify_for(writer.store, writer.company_id)
-    with closing(_connect(writer.store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(writer.store) as connection:
         _admit_manager(connection, writer.company_id, manager_id, grant_id)
         return _active_revision(connection, writer.company_id, agent_id)
 
@@ -78,8 +76,7 @@ def retire_agent(
     writer: WriterLease, manager_id: str, grant_id: str, request: Retirement
 ) -> Cutoff:
     writer.verify_for(writer.store, writer.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         company_id = writer.company_id
         _admit_manager(connection, company_id, manager_id, grant_id)
         prior = connection.execute(

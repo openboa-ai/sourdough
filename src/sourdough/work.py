@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from .company import SCHEMA_REVISION, _company_version, _connect
+from .company import SCHEMA_REVISION, _company_version
+from .storage.db import open_writer, scoped_reader, write_tx
 from .duty_run import (
     ASSESSMENT_REVIEW,
     DutyClaim,
@@ -174,8 +175,7 @@ def finish_first_duty(
 ) -> FollowUp:
     """Consume an internal result receipt; callers cannot mint one through Work."""
     _time(due_at)
-    with closing(_connect(store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with closing(open_writer(store)) as connection, write_tx(connection):
         _check_store(connection, claim.company_id)
         authority = resolve_first_run(connection, claim, purpose=first_purpose)
         scope, state = authority.current_scope, authority.duty_state
@@ -276,7 +276,7 @@ def owed_hired_follow_up_owner(
     *,
     eligible_additional_owner: ResultEligibility | None = None,
 ) -> str | None:
-    with closing(_connect(store, "ro")) as connection:
+    with scoped_reader(store) as connection:
         _check_store(connection, company_id)
         if not connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='hire_receipt' AND type='table'"
@@ -334,8 +334,7 @@ def _claim_follow_up(
     if not purposes:
         return None
     placeholders = ", ".join("?" for _ in purposes)
-    with closing(_connect(store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with closing(open_writer(store)) as connection, write_tx(connection):
         _check_store(connection, company_id)
         candidates = connection.execute(
             f"""SELECT d.id, f.id, g.id, w.grant_scope, w.purpose,
@@ -419,8 +418,7 @@ def follow_up_state(
 
 
 def reopen_follow_up(store: Path, claim: DutyClaim) -> FollowUpClaim:
-    with closing(_connect(store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(store) as connection:
         _check_store(connection, claim.company_id)
         authority = resolve_run(connection, claim)
         row = connection.execute(
@@ -444,8 +442,7 @@ def read_follow_up_result(
     _time(now)
     claim = follow_up.claim
     target_purpose = follow_up.purpose if purpose is None else purpose
-    with closing(_connect(store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with closing(open_writer(store)) as connection, write_tx(connection):
         state, _ = follow_up_state(connection, follow_up, target_purpose)
         if state != "running" or now < follow_up.result.available_at:
             raise DutyRefused("Review cannot read this result")
@@ -513,8 +510,7 @@ def settle_review(
         raise DutyRefused("New review successor does not have an eligible observation")
     if successor_result is not None and result.available_at > next_due:
         raise DutyRefused("New review successor does not have an eligible observation")
-    with closing(_connect(store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with closing(open_writer(store)) as connection, write_tx(connection):
         state, scope = follow_up_state(connection, follow_up, follow_up.purpose)
         terms = (
             claim.run_id,
@@ -567,8 +563,7 @@ def settle_review(
 def mark_review_incomplete(store: Path, follow_up: FollowUpClaim) -> None:
     from .runtime.work_kernel import sync_duty_terminal
 
-    with closing(_connect(store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with closing(open_writer(store)) as connection, write_tx(connection):
         state, _ = follow_up_state(connection, follow_up, follow_up.purpose)
         if state == "running":
             connection.execute(

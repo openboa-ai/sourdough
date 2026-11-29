@@ -14,7 +14,7 @@ from .nautilus_paper import QUOTE_MAX_AGE_NS, current_quote_times
 from .nautilus_runtime import observe_bound_valuation
 from .window import RegisteredWindow, read_window
 from .spot_cash import MAX_ATOMS
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
 from ..writer_lease import WriterLease
@@ -300,11 +300,7 @@ def _capture(
         admit(values)
     evidence = json.dumps(values, sort_keys=True, separators=(",", ":"))
     revision = _revision(request, evidence, nav)
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    with write_uow(writer) as database:
         if _identity(database) != writer.company_id:
             raise ValuationRefused("Valuation belongs to another company")
         require_domain(database, "trading")

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import closing
 from sqlite3 import Connection
 
-from .company import _connect, _identity
+from .company import _identity
+from .storage.db import write_uow
 from .duty_run import ASSESSMENT_REVIEW, DutyRefused
 from .runtime.domains import CommittedResultPredicate
 from .writer_lease import WriterLease
@@ -70,8 +70,7 @@ def requeue_uncommitted_work(
     hired_only: bool = False,
     committed_predicates: Sequence[CommittedResultPredicate] = (),
 ) -> tuple[str, ...]:
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         writer.verify()
         if _identity(connection) != writer.company_id:
             raise DutyRefused("Company identity mismatch during work recovery")

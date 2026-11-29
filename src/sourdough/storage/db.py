@@ -269,6 +269,22 @@ def wal_checkpoint(
     return int(row[0]), int(row[1]), int(row[2])
 
 
+def checkpoint_wal(
+    writer: WriterLeaseProtocol,
+    mode: Literal["PASSIVE", "TRUNCATE"] = "PASSIVE",
+    *,
+    tx_lock: Any = None,
+) -> tuple[int, int, int]:
+    """Run an explicit WAL checkpoint against a leased company store outside a write transaction."""
+    lock_cm = tx_lock if tx_lock is not None else nullcontext()
+    with lock_cm:
+        writer.verify()
+        with closing(
+            open_writer(writer.store, lease=writer, verify_on_open=False)
+        ) as db:
+            return wal_checkpoint(db, mode)
+
+
 def verify_no_wal_sidecars(store: Path) -> None:
     """Ensure neither -wal nor -shm sidecar files exist alongside a staged store."""
     for suffix in ("-wal", "-shm"):

@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping
-from contextlib import closing
 from pathlib import Path
 from time import time_ns
 from typing import Any
 
 from ..employment import ExecutionClaim
 from ..storage.company_identity import read_company_identity as _identity
-from ..storage.db import open_writer, write_tx
+from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
 from ..writer_lease import WriterLease
 from .lifecycle import distill_method_delta
@@ -393,14 +392,8 @@ def audit_episodes_for_dreaming(
         )
 
     if isinstance(writer_or_conn, WriterLease):
-        writer_or_conn.verify()
-        with (
-            closing(open_writer(writer_or_conn.store, lease=writer_or_conn)) as db,
-            write_tx(db),
-        ):
-            res = _run(db, writer_or_conn.store)
-            writer_or_conn.verify()
-            return res
+        with write_uow(writer_or_conn) as db:
+            return _run(db, writer_or_conn.store)
     if isinstance(writer_or_conn, sqlite3.Connection):
         return _run(writer_or_conn, None)
     raise MethodRefused("Expected WriterLease or sqlite3.Connection")

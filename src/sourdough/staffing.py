@@ -1,14 +1,13 @@
 """Record staffing judgment separately from the allocation and hire."""
 
 import json
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from sqlite3 import Connection
 from time import time
 from uuid import uuid4
 
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .company_assets import require_project_onboarding_authority
 from .runtime.work_kernel import sync_duty_terminal
 from .duty_run import (
@@ -93,8 +92,7 @@ def stage_staffing(
     writer: WriterLease, authority: StaffingAuthority, need: StaffingNeed
 ) -> str:
     writer.verify()
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         row = connection.execute(
             """SELECT g.agent_id, g.scope FROM standing_grant g JOIN agent a ON a.id = g.agent_id
                WHERE g.id = ? AND a.company_id = ? AND g.scope != 'revoked'""",
@@ -159,8 +157,7 @@ def claim_staffing(
     resume_interrupted: bool = False,
 ) -> DutyClaim | None:
     writer.verify()
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         if not connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE name = 'staffing_assignment'"
         ).fetchone():
@@ -239,8 +236,7 @@ def _assignment(connection: Connection, claim: ExecutionClaim) -> tuple[str, str
 
 def read_need(writer: WriterLease, claim: ExecutionClaim) -> dict:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         body, revision = _assignment(connection, claim)
         recovered = connection.execute(
             "SELECT choice_id,terms FROM staffing_choice WHERE duty_id=? AND run_id<>?",
@@ -306,8 +302,7 @@ def record_choice(
     writer: WriterLease, claim: ExecutionClaim, choice: StaffingChoice
 ) -> str:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         return _record_choice(connection, claim, choice)
 
 
@@ -430,8 +425,7 @@ def read_staffing_outcome(
     writer: WriterLease, claim: ExecutionClaim
 ) -> StaffingOutcome | None:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(writer.store) as connection:
         _staffing_run(connection, claim)
         row = connection.execute(
             """SELECT c.choice_id, c.terms, c.decided_at, h.agent_id, h.grant_id, h.allocated_turns
@@ -457,8 +451,7 @@ def admit_hire(
     writer: WriterLease, claim: ExecutionClaim, request: HireRequest
 ) -> HireReceipt:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         return _admit_hire(connection, claim, request)
 
 
@@ -553,8 +546,7 @@ def submit_staffing_decision(
             "An explicit hire request is required only for a hire decision"
         )
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         _staffing_run(connection, claim)[2].require_current(STAFFING_REVIEW)
         choice_id = _record_choice(connection, claim, choice)
         if commitment is None:

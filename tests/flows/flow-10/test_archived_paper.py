@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import _connect
+from sourdough.storage.db import open_reader, open_writer
 from sourdough.retirement import (
     Retirement,
     TERMINATION_SCOPE,
@@ -66,7 +66,7 @@ class ArchivedPaper(unittest.TestCase):
         company_id = company["company_id"]
         with hold_company_writer(store, company_id) as writer:
             agent_id = "trader-1"
-            with closing(_connect(store, "rw")) as connection, connection:
+            with closing(open_writer(store)) as connection, connection:
                 connection.execute(
                     "INSERT INTO agent VALUES ('manager',?,?)", (company_id, profile)
                 )
@@ -124,6 +124,6 @@ class ArchivedPaper(unittest.TestCase):
             _rows(store, "SELECT order_id,fill_id FROM trading_book_fill"),
             [(order.order_id, order.fill_id)],
         )
-        with closing(_connect(store, "ro")) as connection:
+        with closing(open_reader(store)) as connection:
             self.assertIsNotNone(employment_cutoff(connection, agent_id))
         self.assertEqual(_rows(store, "PRAGMA foreign_key_check"), [])

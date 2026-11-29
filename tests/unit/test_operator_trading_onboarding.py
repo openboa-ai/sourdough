@@ -590,7 +590,7 @@ class TestOperatorTradingOnboarding(unittest.TestCase):
         from sourdough.agent_runtime.registry import AgentAdapterRegistry
         from sourdough.runtime.engine import CompanyRuntime
         from sourdough.runtime.handlers import build_production_duty_registry
-        from sourdough.trading import commands as trading_commands
+        from sourdough.storage import kernel as storage_kernel
 
         with TemporaryDirectory(prefix="sd-pr193-fixes-") as tmp:
             root = Path(tmp)
@@ -620,7 +620,7 @@ class TestOperatorTradingOnboarding(unittest.TestCase):
                 )
                 with (
                     mock.patch.object(
-                        trading_commands,
+                        storage_kernel,
                         "admit_command_receipt",
                         side_effect=RuntimeError("simulated crash before commit"),
                     ),

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
 from hashlib import sha256
@@ -18,7 +17,7 @@ from ..general_ledger import (
     JournalRefused,
     post_journal_in_tx,
 )
-from ..storage.db import open_writer, write_tx
+from ..storage.db import write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
 from ..writer_lease import WriterLease
@@ -136,11 +135,7 @@ def deliver_paper_fee(
         )
     delivery_digest = _digest((asdict(verified), asdict(chart)))
 
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    with write_uow(writer) as database:
         if _identity(database) != writer.company_id:
             raise JournalRefused("Fee delivery belongs to another company")
         source = read_fill_accounting_source_in_tx(

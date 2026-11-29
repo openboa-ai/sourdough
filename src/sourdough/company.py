@@ -18,9 +18,8 @@ from .storage.db import (
     RETIRED_SCHEMA_REVISION,
     SCHEMA_VERSION,
     StorageRefused,
-    open_reader,
     open_writer,
-    read_tx,
+    scoped_reader,
     write_tx,
 )
 from .storage.kernel import append_audit_event
@@ -65,26 +64,13 @@ class OpenCompany:
     due_work_ids: tuple[str, ...]
 
 
-def _connect(store: Path, mode: str, *, initialize: bool = False) -> sqlite3.Connection:
-    try:
-        if mode == "ro":
-            return open_reader(store)
-        if mode == "rw":
-            return open_writer(store, create=False)
-        if mode == "rwc":
-            return open_writer(store, create=True, initialize=initialize)
-    except StorageRefused as error:
-        if "retired" in str(error).lower():
-            raise FoundingRefused("The original company store is retired") from error
-        raise
-    raise FoundingRefused(f"Unsupported SQLite open mode: {mode}")
-
-
 def found(store: Path, terms: FoundingTerms) -> FoundingReceipt:
     """Explicit setup may initialize a store. SQLite serializes setup and replay."""
     try:
-        connection = _connect(store, "rwc", initialize=True)
+        connection = open_writer(store, create=True, initialize=True)
     except StorageRefused as error:
+        if "retired" in str(error).lower():
+            raise FoundingRefused("The original company store is retired") from error
         raise FoundingRefused(str(error)) from error
     try:
         with closing(connection), write_tx(connection):
@@ -183,13 +169,12 @@ def founding_execution_profile(
 def reopen(store: Path, expected_company_id: str) -> OpenCompany:
     """Check compatibility and inventory due work in one read-only snapshot."""
     try:
-        connection = _connect(store, "ro")
+        with scoped_reader(store) as connection:
+            if _identity(connection) != expected_company_id:
+                raise FoundingRefused("Company identity mismatch")
+            rows = connection.execute(
+                "SELECT id FROM duty WHERE state = 'due' ORDER BY id"
+            ).fetchall()
+            return OpenCompany(expected_company_id, tuple(row[0] for row in rows))
     except (sqlite3.OperationalError, StorageRefused) as error:
         raise FoundingRefused(str(error)) from error
-    with closing(connection), read_tx(connection):
-        if _identity(connection) != expected_company_id:
-            raise FoundingRefused("Company identity mismatch")
-        rows = connection.execute(
-            "SELECT id FROM duty WHERE state = 'due' ORDER BY id"
-        ).fetchall()
-        return OpenCompany(expected_company_id, tuple(row[0] for row in rows))

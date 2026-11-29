@@ -12,7 +12,8 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from sourdough.agent_desk import desk_directory, save_draft
-from sourdough.company import FoundingTerms, _connect, found
+from sourdough.company import FoundingTerms, found
+from sourdough.storage.db import open_reader, open_writer
 from sourdough.company_assets import Selection, assign_project, publish_selection
 from sourdough.duty_run import DutyRefused, start_run
 from sourdough.employee_process import EmployeeProcess, _ToolEndpoint
@@ -42,7 +43,7 @@ class ScopedHarness(unittest.TestCase):
                 lease_directory=self.root / "leases",
             )
         )
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute(
                 "INSERT INTO private_desk VALUES (?,?) ON CONFLICT(agent_id) DO UPDATE SET manifest_revision = excluded.manifest_revision",
                 (self.claim.founder_id, "current-desk"),
@@ -181,12 +182,12 @@ class ScopedHarness(unittest.TestCase):
         run = ScopedRun(self.writer, self.claim, workflow, self.invoke)
         with self.assertRaisesRegex(DutyRefused, "scoped manifest"):
             run.call("record_note", {"record": "valid", "authority": "invented"})
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute("UPDATE private_desk SET manifest_revision='replaced'")
         with self.assertRaisesRegex(DutyRefused, "Desk changed"):
             run.call("record_note", {"record": "valid"})
         current = ScopedRun(self.writer, self.claim, workflow, self.invoke)
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute("UPDATE duty_run SET is_current=0")
         with self.assertRaisesRegex(DutyRefused, "no longer current"):
             current.call("record_note", {"record": "valid"})
@@ -209,7 +210,7 @@ class ScopedHarness(unittest.TestCase):
             save("comparison", "A conflicting overwrite.")
         with self.assertRaisesRegex(DutyRefused, "Invalid private draft"):
             save("../AGENTS.md", "Not an authorized rule.")
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute(
                 "INSERT INTO agent VALUES ('peer', ?, 'profile')",
                 (self.claim.company_id,),
@@ -260,7 +261,7 @@ class ScopedHarness(unittest.TestCase):
         self.assertNotIn(draft.content, prompt(outsider))
 
     def test_private_drafts_physically_isolated_outside_company_sqlite(self):
-        with closing(_connect(self.store, "ro")) as database:
+        with closing(open_reader(self.store)) as database:
             self.assertIsNone(
                 database.execute(
                     "SELECT name FROM sqlite_schema WHERE name = 'desk_draft'"
@@ -284,7 +285,7 @@ class ScopedHarness(unittest.TestCase):
         self.assertEqual((drafts_dir / "private-memo.md").read_text(), draft.content)
 
         # Publish excerpt and confirm audit_event stores metadata only (zero raw draft text)
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute(
                 "UPDATE standing_grant SET scope = 'manage-company' WHERE id = ?",
                 (self.claim.grant_id,),
@@ -296,7 +297,7 @@ class ScopedHarness(unittest.TestCase):
             (self.claim.founder_id,),
             publishers=(self.claim.founder_id,),
         )
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute(
                 "UPDATE standing_grant SET scope = 'paper' WHERE id = ?",
                 (self.claim.grant_id,),
@@ -317,7 +318,7 @@ class ScopedHarness(unittest.TestCase):
             ),
         )
         self.assertEqual(asset.content, "Public excerpt.")
-        with closing(_connect(self.store, "ro")) as database:
+        with closing(open_reader(self.store)) as database:
             audit_rows = database.execute(
                 "SELECT payload_json FROM audit_event WHERE event_type = 'company.asset_published'"
             ).fetchall()
@@ -380,7 +381,7 @@ class ScopedHarness(unittest.TestCase):
         self.assertNotIn("secret-private-note", session.trace_path.read_text())
 
         # Fencing the work_runs row blocks subsequent broker tool calls immediately
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute(
                 "UPDATE work_runs SET status = 'fenced' WHERE run_id = ?",
                 (self.claim.run_id,),
@@ -453,7 +454,7 @@ print(json.dumps({{"status": "isolated", "reply": reply}}))
         )
         script.chmod(0o700)
         employee = EmployeeProcess(script)
-        with closing(_connect(self.store, "rw")) as database, database:
+        with closing(open_writer(self.store)) as database, database:
             database.execute(
                 "UPDATE agent SET execution_profile = ? WHERE id = ?",
                 (employee.profile, self.claim.founder_id),

@@ -2,7 +2,6 @@
 
 import json
 from collections.abc import Callable, Mapping
-from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from sqlite3 import Connection
@@ -10,7 +9,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .agent_desk import ensure_private_desk
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .company_assets import enroll_project_participant
 from .duty_run import (
     DutyClaim,
@@ -76,8 +75,7 @@ def pending_onboarding(
     if purpose not in scopes:
         raise DutyRefused("Unsupported first duty purpose")
     writer.verify()
-    with closing(_connect(writer.store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(writer.store) as connection:
         tables = {
             name
             for (name,) in connection.execute(
@@ -185,86 +183,79 @@ def provision_hire(
     purpose_scopes: Mapping[str, str] | None = None,
 ) -> OnboardingStatus:
     scopes = _resolve_scopes(purpose_scopes)
-    writer.verify()
-    with closing(_connect(writer.store, "rw")) as connection:
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            profile, _, scope = _active_hire(connection, writer.company_id, agent_id)
-            if scopes.get(purpose) != scope:
-                raise DutyRefused("First duty purpose does not match the hire scope")
-            connection.execute(
-                """INSERT OR IGNORE INTO hire_onboarding (agent_id, purpose, state, attempts)
-                   VALUES (?, ?, 'provisioning', 0)""",
-                (agent_id, purpose),
+    with write_uow(writer) as connection:
+        profile, _, scope = _active_hire(connection, writer.company_id, agent_id)
+        if scopes.get(purpose) != scope:
+            raise DutyRefused("First duty purpose does not match the hire scope")
+        connection.execute(
+            """INSERT OR IGNORE INTO hire_onboarding (agent_id, purpose, state, attempts)
+               VALUES (?, ?, 'provisioning', 0)""",
+            (agent_id, purpose),
+        )
+        current = _status(connection, agent_id)
+        (original_purpose, attempts) = connection.execute(
+            "SELECT purpose, attempts FROM hire_onboarding WHERE agent_id = ?",
+            (agent_id,),
+        ).fetchone()
+        if purpose != original_purpose:
+            raise DutyRefused(
+                "First duty purpose conflicts with the admitted provision"
             )
-            current = _status(connection, agent_id)
-            (original_purpose, attempts) = connection.execute(
-                "SELECT purpose, attempts FROM hire_onboarding WHERE agent_id = ?",
-                (agent_id,),
-            ).fetchone()
-            if purpose != original_purpose:
-                raise DutyRefused(
-                    "First duty purpose conflicts with the admitted provision"
-                )
-            if current.first_duty_id or attempts >= MAX_PROVISIONING_ATTEMPTS:
-                return current
-            if current.retry_at is not None and current.retry_at > now:
-                return current
-        unavailable = None
-        if not ready(profile):
-            unavailable = "runtime_unavailable"
-        elif not probe_desk_scratch():
-            unavailable = "workspace_unavailable"
-        writer.verify()
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
-            if _active_hire(connection, writer.company_id, agent_id)[0] != profile:
-                raise DutyRefused(
-                    "Hire lost its configured profile during provisioning"
-                )
-            current = _status(connection, agent_id)
-            if (
-                current.first_duty_id is not None
-                or current.retry_at is not None
-                and current.retry_at > now
-            ):
-                return current
-            (attempts,) = connection.execute(
-                "SELECT attempts FROM hire_onboarding WHERE agent_id = ?", (agent_id,)
-            ).fetchone()
-            if attempts >= MAX_PROVISIONING_ATTEMPTS:
-                return current
-            if unavailable is None:
-                try:
-                    _join_designated_project(connection, writer.company_id, agent_id)
-                except DutyRefused:
-                    unavailable = "project_access_unavailable"
-            if unavailable is not None:
-                connection.execute(
-                    """UPDATE hire_onboarding SET state = 'blocked', attempts = ?,
-                           retry_at = ?, reason = ? WHERE agent_id = ?""",
-                    (
-                        attempts + 1,
-                        now + PROVISIONING_RETRY_SECONDS
-                        if attempts + 1 < MAX_PROVISIONING_ATTEMPTS
-                        else None,
-                        unavailable,
-                        agent_id,
-                    ),
-                )
-            else:
-                ensure_private_desk(connection, writer.company_id, agent_id, profile)
-                duty_id = uuid4().hex
-                connection.execute(
-                    "INSERT INTO duty VALUES (?, ?, 'due')", (duty_id, agent_id)
-                )
-                connection.execute(
-                    """UPDATE hire_onboarding
-                       SET state = 'ready', retry_at = NULL, reason = NULL, first_duty_id = ?
-                       WHERE agent_id = ?""",
-                    (duty_id, agent_id),
-                )
-            return _status(connection, agent_id)
+        if current.first_duty_id or attempts >= MAX_PROVISIONING_ATTEMPTS:
+            return current
+        if current.retry_at is not None and current.retry_at > now:
+            return current
+    unavailable = None
+    if not ready(profile):
+        unavailable = "runtime_unavailable"
+    elif not probe_desk_scratch():
+        unavailable = "workspace_unavailable"
+    with write_uow(writer) as connection:
+        if _active_hire(connection, writer.company_id, agent_id)[0] != profile:
+            raise DutyRefused("Hire lost its configured profile during provisioning")
+        current = _status(connection, agent_id)
+        if (
+            current.first_duty_id is not None
+            or current.retry_at is not None
+            and current.retry_at > now
+        ):
+            return current
+        (attempts,) = connection.execute(
+            "SELECT attempts FROM hire_onboarding WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if attempts >= MAX_PROVISIONING_ATTEMPTS:
+            return current
+        if unavailable is None:
+            try:
+                _join_designated_project(connection, writer.company_id, agent_id)
+            except DutyRefused:
+                unavailable = "project_access_unavailable"
+        if unavailable is not None:
+            connection.execute(
+                """UPDATE hire_onboarding SET state = 'blocked', attempts = ?,
+                       retry_at = ?, reason = ? WHERE agent_id = ?""",
+                (
+                    attempts + 1,
+                    now + PROVISIONING_RETRY_SECONDS
+                    if attempts + 1 < MAX_PROVISIONING_ATTEMPTS
+                    else None,
+                    unavailable,
+                    agent_id,
+                ),
+            )
+        else:
+            ensure_private_desk(connection, writer.company_id, agent_id, profile)
+            duty_id = uuid4().hex
+            connection.execute(
+                "INSERT INTO duty VALUES (?, ?, 'due')", (duty_id, agent_id)
+            )
+            connection.execute(
+                """UPDATE hire_onboarding
+                   SET state = 'ready', retry_at = NULL, reason = NULL, first_duty_id = ?
+                   WHERE agent_id = ?""",
+                (duty_id, agent_id),
+            )
+        return _status(connection, agent_id)
 
 
 def claim_hired_first(
@@ -278,8 +269,7 @@ def claim_hired_first(
 ) -> DutyClaim | None:
     scopes = _resolve_scopes(purpose_scopes)
     writer.verify()
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         if not connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE name = 'hire_onboarding' AND type = 'table'"
         ).fetchone():
@@ -363,8 +353,7 @@ def _desk(connection: Connection, claim: ExecutionClaim) -> dict:
 
 def read_first_duty(writer: WriterLease, claim: ExecutionClaim) -> dict:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         snapshot = _desk(connection, claim)
         connection.execute(
             "INSERT OR IGNORE INTO onboarding_read VALUES (?, ?)",
@@ -379,8 +368,7 @@ def accept_first_duty(
     if not isinstance(rationale, str) or not 0 < len(rationale.strip()) <= 2000:
         raise DutyRefused("First duty acceptance requires a reason")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as connection:
         snapshot = _desk(connection, claim)
         read = connection.execute(
             "SELECT revision FROM onboarding_read WHERE run_id = ?", (claim.run_id,)
@@ -414,8 +402,7 @@ def accept_first_duty(
 
 def first_duty_accepted(writer: WriterLease, claim: ExecutionClaim) -> bool:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(writer.store) as connection:
         _desk(connection, claim)
         return has_hired_acceptance(connection, claim)
 

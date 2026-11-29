@@ -154,9 +154,7 @@ class ProspectiveWindowTests(unittest.TestCase):
 
         with (
             ThreadPoolExecutor(max_workers=1) as pool,
-            patch(
-                "sourdough.trading.window.open_writer", side_effect=traced_open_writer
-            ),
+            patch("sourdough.storage.db.open_writer", side_effect=traced_open_writer),
             patch("sourdough.trading.window.time_ns", side_effect=clock),
         ):
             attempt = pool.submit(register)

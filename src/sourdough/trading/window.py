@@ -12,7 +12,7 @@ from ..company import _identity
 from ..errors import DomainRefused
 from ..duty_run import count_company_runs_in_tx
 from .execution import PaperAccount, read_current_binding
-from ..storage.db import open_reader, open_writer, read_tx, write_tx
+from ..storage.db import open_reader, read_tx, write_uow
 from ..storage.kernel import append_audit_event
 from ..storage.schema import is_domain_installed, require_domain
 from ..writer_lease import WriterLease
@@ -158,113 +158,101 @@ def read_window(
 
 
 def register_window(writer: WriterLease, plan: WindowPlan) -> RegisteredWindow:
-    writer.verify()
-    with closing(open_writer(writer.store, lease=writer)) as database:
-        with write_tx(database):
-            writer.verify()
-            if _identity(database) != writer.company_id:
-                raise WindowRefused("Window belongs to another company")
-            require_domain(database, "trading")
-            existing = _read(database, plan.window_id)
-            if existing is not None:
-                if existing.plan != plan:
-                    raise WindowRefused(
-                        "Window request conflicts with its original registration"
-                    )
-                return existing
-            binding = read_current_binding(database, writer.company_id)
-            if (
-                binding.revision != plan.binding_revision
-                or binding.account.environment != "paper"
-                or plan.max_exposure_minor > binding.exposure_limit_minor_units
-            ):
-                raise WindowRefused("Window does not fit the existing paper mandate")
-            if not 0 < time_ns() < plan.opens_ns:
-                raise WindowRefused("Register the window before it opens")
-            if database.execute(
-                """SELECT 1 FROM trading_operating_window WHERE revision IS NOT NULL
-                   AND json_extract(contract,'$.account.destination_id')=?
-                   AND json_extract(contract,'$.plan.opens_ns')<=?
-                   AND json_extract(contract,'$.plan.closes_ns')>=? LIMIT 1""",
-                (binding.account.destination_id, plan.closes_ns, plan.opens_ns),
-            ).fetchone():
-                raise WindowRefused(
-                    "The paper account already has an overlapping window"
-                )
-            plan_values = asdict(plan)
-            fields = {
-                "company_id": writer.company_id,
-                "plan": plan_values,
-                "account": asdict(binding.account),
-            }
-            if plan.agent_turn_limit is None:
-                del plan_values["agent_turn_limit"]
-            else:
-                fields["run_count_at_seal"] = count_company_runs_in_tx(
-                    database, writer.company_id
-                )
-            contract = json.dumps(fields, sort_keys=True, separators=(",", ":"))
-            database.execute(
-                """INSERT INTO trading_operating_window (window_id,contract) VALUES (?,?)
-                   ON CONFLICT(window_id) DO NOTHING""",
-                (plan.window_id, contract),
-            )
-            if database.execute(
-                "SELECT contract FROM trading_operating_window WHERE window_id=?",
-                (plan.window_id,),
-            ).fetchone() != (contract,):
+    with write_uow(writer) as database:
+        if _identity(database) != writer.company_id:
+            raise WindowRefused("Window belongs to another company")
+        require_domain(database, "trading")
+        existing = _read(database, plan.window_id)
+        if existing is not None:
+            if existing.plan != plan:
                 raise WindowRefused(
                     "Window request conflicts with its original registration"
                 )
-            writer.verify()
-
-        committed_ns = time_ns()
-        if not 0 < committed_ns < plan.opens_ns:
-            raise WindowRefused("Window opened before the registration committed")
-
-        with write_tx(database):
-            writer.verify()
-            existing = _read(database, plan.window_id)
-            if existing is not None:
-                return existing
-            if read_current_binding(database, writer.company_id) != binding:
-                raise WindowRefused(
-                    "Paper binding changed before the window was sealed"
-                )
-            if database.execute(
-                """SELECT 1 FROM trading_operating_window WHERE revision IS NOT NULL
-                   AND json_extract(contract,'$.account.destination_id')=?
-                   AND json_extract(contract,'$.plan.opens_ns')<=?
-                   AND json_extract(contract,'$.plan.closes_ns')>=? LIMIT 1""",
-                (binding.account.destination_id, plan.closes_ns, plan.opens_ns),
-            ).fetchone():
-                raise WindowRefused(
-                    "The paper account already has an overlapping window"
-                )
-            revision = _seal_revision(contract, committed_ns)
-            updated = database.execute(
-                """UPDATE trading_operating_window SET committed_ns=?,revision=?
-                   WHERE window_id=? AND contract=? AND revision IS NULL""",
-                (committed_ns, revision, plan.window_id, contract),
+            return existing
+        binding = read_current_binding(database, writer.company_id)
+        if (
+            binding.revision != plan.binding_revision
+            or binding.account.environment != "paper"
+            or plan.max_exposure_minor > binding.exposure_limit_minor_units
+        ):
+            raise WindowRefused("Window does not fit the existing paper mandate")
+        if not 0 < time_ns() < plan.opens_ns:
+            raise WindowRefused("Register the window before it opens")
+        if database.execute(
+            """SELECT 1 FROM trading_operating_window WHERE revision IS NOT NULL
+               AND json_extract(contract,'$.account.destination_id')=?
+               AND json_extract(contract,'$.plan.opens_ns')<=?
+               AND json_extract(contract,'$.plan.closes_ns')>=? LIMIT 1""",
+            (binding.account.destination_id, plan.closes_ns, plan.opens_ns),
+        ).fetchone():
+            raise WindowRefused("The paper account already has an overlapping window")
+        plan_values = asdict(plan)
+        fields = {
+            "company_id": writer.company_id,
+            "plan": plan_values,
+            "account": asdict(binding.account),
+        }
+        if plan.agent_turn_limit is None:
+            del plan_values["agent_turn_limit"]
+        else:
+            fields["run_count_at_seal"] = count_company_runs_in_tx(
+                database, writer.company_id
             )
-            if updated.rowcount != 1:
-                raise WindowRefused("Window registration state changed before sealing")
-            append_audit_event(
-                database,
-                company_id=writer.company_id,
-                domain="trading",
-                entity_type="trading_operating_window",
-                entity_id=plan.window_id,
-                event_type="trading.window_sealed",
-                actor_id="trading_window",
-                payload={
-                    "window_id": plan.window_id,
-                    "binding_revision": plan.binding_revision,
-                    "opens_ns": plan.opens_ns,
-                    "closes_ns": plan.closes_ns,
-                    "revision": revision,
-                },
-                recorded_at_ns=committed_ns,
+        contract = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+        database.execute(
+            """INSERT INTO trading_operating_window (window_id,contract) VALUES (?,?)
+               ON CONFLICT(window_id) DO NOTHING""",
+            (plan.window_id, contract),
+        )
+        if database.execute(
+            "SELECT contract FROM trading_operating_window WHERE window_id=?",
+            (plan.window_id,),
+        ).fetchone() != (contract,):
+            raise WindowRefused(
+                "Window request conflicts with its original registration"
             )
-            writer.verify()
+
+    committed_ns = time_ns()
+    if not 0 < committed_ns < plan.opens_ns:
+        raise WindowRefused("Window opened before the registration committed")
+
+    with write_uow(writer) as database:
+        existing = _read(database, plan.window_id)
+        if existing is not None:
+            return existing
+        if read_current_binding(database, writer.company_id) != binding:
+            raise WindowRefused("Paper binding changed before the window was sealed")
+        if database.execute(
+            """SELECT 1 FROM trading_operating_window WHERE revision IS NOT NULL
+               AND json_extract(contract,'$.account.destination_id')=?
+               AND json_extract(contract,'$.plan.opens_ns')<=?
+               AND json_extract(contract,'$.plan.closes_ns')>=? LIMIT 1""",
+            (binding.account.destination_id, plan.closes_ns, plan.opens_ns),
+        ).fetchone():
+            raise WindowRefused("The paper account already has an overlapping window")
+        revision = _seal_revision(contract, committed_ns)
+        updated = database.execute(
+            """UPDATE trading_operating_window SET committed_ns=?,revision=?
+               WHERE window_id=? AND contract=? AND revision IS NULL""",
+            (committed_ns, revision, plan.window_id, contract),
+        )
+        if updated.rowcount != 1:
+            raise WindowRefused("Window registration state changed before sealing")
+        append_audit_event(
+            database,
+            company_id=writer.company_id,
+            domain="trading",
+            entity_type="trading_operating_window",
+            entity_id=plan.window_id,
+            event_type="trading.window_sealed",
+            actor_id="trading_window",
+            payload={
+                "window_id": plan.window_id,
+                "binding_revision": plan.binding_revision,
+                "opens_ns": plan.opens_ns,
+                "closes_ns": plan.closes_ns,
+                "revision": revision,
+            },
+            recorded_at_ns=committed_ns,
+        )
     return _decode(contract, committed_ns, revision)

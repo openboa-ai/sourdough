@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from contextlib import closing
 
 from ...evidence_review import PASS_K_TRIALS, ReviewRuleRefused, TrialEvaluator
 from ...review_qualification_store import (
@@ -17,7 +16,7 @@ from ...review_qualification_store import (
     resolve_shared_review_rule,
 )
 from ...storage.company_identity import read_company_identity
-from ...storage.db import open_writer, write_tx
+from ...storage.db import write_uow
 from ...storage.kernel import append_audit_event
 from ..registry import DutyContext, DutyDescriptor, DutyOutcome, DutyRegistry
 
@@ -69,13 +68,7 @@ def register_change_qualification_duty(
 
         now_ns = context.now_ns
         actors = {context.work_item.owner_agent_id, context.run.agent_id}
-        with (
-            closing(
-                open_writer(context.writer.store, lease=context.writer)
-            ) as database,
-            write_tx(database),
-        ):
-            context.writer.verify()
+        with write_uow(context.writer) as database:
             if read_company_identity(database) != context.company_id:
                 raise ReviewRuleRefused("Company identity mismatch")
             candidate_asset = _resolve_published_asset(

@@ -4,7 +4,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from .company import _connect, _identity
+from .company import _identity
+from .storage.db import open_writer, scoped_reader, write_tx
 from .duty_run import (
     DutyClaim,
     DutyRefused,
@@ -16,8 +17,7 @@ from .onboarding import has_hired_acceptance
 
 
 def founding_duty_due(store: Path, company_id: str) -> bool:
-    with closing(_connect(store, "ro")) as connection:
-        connection.execute("BEGIN")
+    with scoped_reader(store) as connection:
         if _identity(connection) != company_id:
             raise DutyRefused("Company identity mismatch")
         return bool(
@@ -38,8 +38,7 @@ def claim_first_duty(
     scope: str,
     purpose: str,
 ) -> DutyClaim:
-    with closing(_connect(store, "rw")) as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
+    with closing(open_writer(store)) as connection, write_tx(connection):
         if _identity(connection) != company_id:
             raise DutyRefused("Company identity mismatch")
         row = connection.execute(

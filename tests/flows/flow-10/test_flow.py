@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time
 
-from sourdough.company import _connect
+from sourdough.storage.db import open_writer
 from sourdough.company_assets import assign_project
 from sourdough.runtime.work_kernel import sync_work_item
 from sourdough.writer_lease import hold_company_writer
@@ -204,7 +204,7 @@ print(json.dumps(result))
 def seed_assessment_reviews(store, company, profile, now):
     company_id, manager = company["company_id"], company["grant_id"]
     with hold_company_writer(store, company_id) as writer:
-        with closing(_connect(store, "rw")) as database, database:
+        with closing(open_writer(store)) as database, database:
             database.execute(
                 "INSERT INTO staffing_authority VALUES (?,?,'assessment',2,4,'manage-company')",
                 (manager, profile),
@@ -276,7 +276,7 @@ def seed_assessment_reviews(store, company, profile, now):
         assign_project(
             writer, manager, "analysis", ("author", "recipient"), publishers=("author",)
         )
-        with closing(_connect(store, "rw")) as database, database:
+        with closing(open_writer(store)) as database, database:
             for agent in ("author", "recipient"):
                 database.execute(
                     """INSERT INTO shared_publication

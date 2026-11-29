@@ -3,28 +3,21 @@
 from __future__ import annotations
 
 import json
-from contextlib import closing
 from sqlite3 import Connection
 from time import time_ns
 from typing import Any
 from uuid import uuid4
 
 from ..board_control import (
-    BOARD_CONTROL_ROLE,
     AuthorizeBoard,
     BoardCommandOutcome,
-    BoardControlConflict,
-    BoardControlForbidden,
     BoardControlRefused,
-    resolve_board_access,
+    run_board_command,
 )
 from ..company import _identity
-from ..storage.db import open_writer, write_tx
-from ..storage.kernel import (
-    CommandConflict,
-    admit_command_receipt,
-    append_audit_event,
-)
+from ..storage.command_gate import CommandAuditSpec, CommandCommit
+from ..storage.db import write_uow
+from ..storage.kernel import CommandReceipt, append_audit_event
 from ..storage.schema import enable_domain_v1, is_domain_installed
 from ..writer_lease import WriterLease
 from .domain import (
@@ -60,28 +53,25 @@ from .ledger import (
 )
 
 
-def _require_board_control(
-    db: Connection,
-    company_id: str,
-    *,
-    operation: str,
-    authorize: AuthorizeBoard | None,
-    principal_hint: str | None,
-) -> str:
-    access = resolve_board_access(
-        db,
-        company_id,
-        authorize_board=authorize,
-        operation=operation,
-        principal_hint=principal_hint,
+def _execution_tier_outcome_from_receipt(
+    receipt: CommandReceipt,
+) -> BoardCommandOutcome:
+    saved_result = json.loads(receipt.result_json) if receipt.result_json else {}
+    return BoardCommandOutcome(
+        command_id=receipt.command_id,
+        command_type=receipt.command_type,
+        state=receipt.state,
+        disposition="applied"
+        if receipt.state == "applied"
+        else "accepted"
+        if receipt.state == "accepted"
+        else "denied",
+        denial_code=receipt.denial_code,
+        effective_revision=int(receipt.applied_seq or 0),
+        recorded_at_ns=receipt.created_at_ns,
+        peer_pid=receipt.peer_pid,
+        result=saved_result,
     )
-    if access.bootstrap_locked or access.principal_id is None:
-        raise BoardControlForbidden("Board control authority is not bound")
-    if access.role != BOARD_CONTROL_ROLE:
-        raise BoardControlForbidden(
-            "board_control role is required for execution environment promotion/demotion"
-        )
-    return access.principal_id
 
 
 def open_agent_sandbox(
@@ -133,8 +123,7 @@ def open_agent_sandbox(
         else _require_safe_id(binding_id, "binding_id")
     )
 
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         enable_domain_v1(db, "trading", company_id=writer.company_id, actor_id=agent_id)
@@ -256,8 +245,7 @@ def reset_agent_sandbox(
     writer.verify()
     _require_safe_id(agent_id, "agent_id")
     _require_safe_id(new_account_id, "new_account_id")
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         if is_domain_installed(db, "trading"):
@@ -494,9 +482,7 @@ def register_company_paper_tier(
     binding_revision: str = "1",
 ) -> ExecutionBinding:
     """Register or idempotently verify an active Tier 2 company_paper book binding."""
-    writer.verify()
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         binding = register_company_paper_tier_in_tx(
             db,
             company_id=writer.company_id,
@@ -603,8 +589,7 @@ def record_venue_qualification_receipt(
         )
     _require_sha256(evidence_sha256, "evidence_sha256")
 
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         enable_domain_v1(
@@ -752,8 +737,7 @@ def register_live_candidate_binding(
         credential_handle_ref, environment=ENV_LIVE, required=True
     )
 
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
         if _identity(db) != writer.company_id:
             raise ExecutionTierRefused("Company identity mismatch")
         enable_domain_v1(
@@ -912,63 +896,7 @@ def promote_execution_environment(
         }
     )
 
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
-        if _identity(db) != writer.company_id:
-            raise BoardControlForbidden("Company identity mismatch")
-        actor_id = _require_board_control(
-            db,
-            writer.company_id,
-            operation=PROMOTE_EXECUTION_ENVIRONMENT,
-            authorize=authorize,
-            principal_hint=principal_hint,
-        )
-
-        existing_receipt = db.execute(
-            """SELECT company_id, command_id, actor_id, peer_pid, command_type,
-                      contract_version, payload_sha256, preconditions_json, state,
-                      denial_code, result_json, applied_seq, created_at_ns, finalized_at_ns
-               FROM command_receipt
-               WHERE company_id = ? AND command_id = ?""",
-            (writer.company_id, cmd_id),
-        ).fetchone()
-        if existing_receipt is not None:
-            try:
-                replayed_receipt, _ = admit_command_receipt(
-                    db,
-                    company_id=writer.company_id,
-                    command_id=cmd_id,
-                    actor_id=actor_id,
-                    peer_pid=peer_pid,
-                    command_type=PROMOTE_EXECUTION_ENVIRONMENT,
-                    contract_version=EXECUTION_TIER_COMMAND,
-                    payload_sha256=payload_sha,
-                    preconditions=preconditions,
-                    state=str(existing_receipt[8]),
-                )
-            except CommandConflict as error:
-                raise BoardControlConflict(str(error)) from error
-            saved_result = (
-                json.loads(replayed_receipt.result_json)
-                if replayed_receipt.result_json
-                else {}
-            )
-            return BoardCommandOutcome(
-                command_id=replayed_receipt.command_id,
-                command_type=replayed_receipt.command_type,
-                state=replayed_receipt.state,
-                disposition="applied"
-                if replayed_receipt.state == "applied"
-                else "accepted"
-                if replayed_receipt.state == "accepted"
-                else "denied",
-                denial_code=replayed_receipt.denial_code,
-                effective_revision=int(replayed_receipt.applied_seq or 0),
-                recorded_at_ns=replayed_receipt.created_at_ns,
-                peer_pid=replayed_receipt.peer_pid,
-                result=saved_result,
-            )
-
+    def _execute_promote(db: Connection, _actor_id: str, now: int) -> CommandCommit:
         if not is_domain_installed(db, "trading"):
             raise BoardControlRefused(
                 "Trading domain must be active with paper soak evidence before live promotion"
@@ -1001,52 +929,23 @@ def promote_execution_environment(
             target_binding=target,
             qualification_receipt_id=qual_id,
         )
-        now = time_ns()
         if charter != current_charter or exp_hash != actual_hash:
             denied_result = {
                 "target_binding_id": target_id,
                 "expected_charter_revision": current_charter,
                 "actual_payload_hash": actual_hash,
             }
-            seq = append_audit_event(
-                db,
-                company_id=writer.company_id,
-                domain="trading",
-                entity_type="execution_environment_binding",
-                entity_id=target_id,
-                event_type="execution_tier.promote_denied_conflict",
-                actor_id=actor_id,
-                command_id=cmd_id,
-                payload=denied_result,
-                recorded_at_ns=now,
-            )
-            admit_command_receipt(
-                db,
-                company_id=writer.company_id,
-                command_id=cmd_id,
-                actor_id=actor_id,
-                peer_pid=peer_pid,
-                command_type=PROMOTE_EXECUTION_ENVIRONMENT,
-                contract_version=EXECUTION_TIER_COMMAND,
-                payload_sha256=payload_sha,
-                preconditions=preconditions,
+            return CommandCommit(
                 state="denied",
                 denial_code="conflicting_revision",
                 result=denied_result,
-                applied_seq=seq,
-                now_ns=now,
-            )
-            writer.verify()
-            return BoardCommandOutcome(
-                command_id=cmd_id,
-                command_type=PROMOTE_EXECUTION_ENVIRONMENT,
-                state="denied",
-                disposition="denied",
-                denial_code="conflicting_revision",
-                effective_revision=seq,
-                recorded_at_ns=now,
-                peer_pid=peer_pid,
-                result=denied_result,
+                audit=CommandAuditSpec(
+                    domain="trading",
+                    entity_type="execution_environment_binding",
+                    entity_id=target_id,
+                    event_type="execution_tier.promote_denied_conflict",
+                    payload=denied_result,
+                ),
             )
 
         if not has_company_paper_soak_evidence(db, writer.company_id):
@@ -1140,63 +1039,53 @@ def promote_execution_environment(
             "company_paper_preserved": True,
             "agent_sandboxes_preserved": True,
         }
-        seq = append_audit_event(
-            db,
-            company_id=writer.company_id,
-            domain="trading",
-            entity_type="execution_environment_binding",
-            entity_id=target_id,
-            event_type="execution_tier.promoted_live",
-            actor_id=actor_id,
-            command_id=cmd_id,
-            payload=result_body,
-            recorded_at_ns=now,
-        )
-        admit_command_receipt(
-            db,
-            company_id=writer.company_id,
-            command_id=cmd_id,
-            actor_id=actor_id,
-            peer_pid=peer_pid,
-            command_type=PROMOTE_EXECUTION_ENVIRONMENT,
-            contract_version=EXECUTION_TIER_COMMAND,
-            payload_sha256=payload_sha,
-            preconditions=preconditions,
+
+        def _insert_promotion_record(conn: Connection, _rcpt: CommandReceipt) -> None:
+            conn.execute(
+                """INSERT INTO environment_promotion_record (
+                       promotion_id, company_id, command_id, action,
+                       from_binding_id, to_binding_id, qualification_receipt_id,
+                       payload_hash, reason, recorded_at_ns
+                   ) VALUES (?, ?, ?, 'promote_live', ?, ?, ?, ?, ?, ?)""",
+                (
+                    promotion_id,
+                    writer.company_id,
+                    cmd_id,
+                    from_binding_id,
+                    target_id,
+                    qual_id,
+                    actual_hash,
+                    clean_reason,
+                    now,
+                ),
+            )
+
+        return CommandCommit(
             state="applied",
             result=result_body,
-            applied_seq=seq,
-            now_ns=now,
-        )
-        db.execute(
-            """INSERT INTO environment_promotion_record (
-                   promotion_id, company_id, command_id, action,
-                   from_binding_id, to_binding_id, qualification_receipt_id,
-                   payload_hash, reason, recorded_at_ns
-               ) VALUES (?, ?, ?, 'promote_live', ?, ?, ?, ?, ?, ?)""",
-            (
-                promotion_id,
-                writer.company_id,
-                cmd_id,
-                from_binding_id,
-                target_id,
-                qual_id,
-                actual_hash,
-                clean_reason,
-                now,
+            audit=CommandAuditSpec(
+                domain="trading",
+                entity_type="execution_environment_binding",
+                entity_id=target_id,
+                event_type="execution_tier.promoted_live",
+                payload=result_body,
             ),
+            after_commit=_insert_promotion_record,
         )
-        writer.verify()
-        return BoardCommandOutcome(
-            command_id=cmd_id,
-            command_type=PROMOTE_EXECUTION_ENVIRONMENT,
-            state="applied",
-            disposition="applied",
-            denial_code=None,
-            effective_revision=seq,
-            recorded_at_ns=now,
-            peer_pid=peer_pid,
-            result=result_body,
-        )
+
+    return run_board_command(
+        writer,
+        command_id=cmd_id,
+        command_type=PROMOTE_EXECUTION_ENVIRONMENT,
+        contract_version=EXECUTION_TIER_COMMAND,
+        payload_sha256=payload_sha,
+        preconditions=preconditions,
+        authorize=authorize,
+        principal_hint=principal_hint,
+        peer_pid=peer_pid,
+        execute=_execute_promote,
+        on_receipt=_execution_tier_outcome_from_receipt,
+    )
 
 
 def demote_live_environment(
@@ -1236,109 +1125,31 @@ def demote_live_environment(
         }
     )
 
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
-        if _identity(db) != writer.company_id:
-            raise BoardControlForbidden("Company identity mismatch")
-        actor_id = _require_board_control(
-            db,
-            writer.company_id,
-            operation=DEMOTE_LIVE_ENVIRONMENT,
-            authorize=authorize,
-            principal_hint=principal_hint,
-        )
-
-        existing_receipt = db.execute(
-            """SELECT state, denial_code, result_json, applied_seq, created_at_ns, peer_pid
-               FROM command_receipt
-               WHERE company_id = ? AND command_id = ?""",
-            (writer.company_id, cmd_id),
-        ).fetchone()
-        if existing_receipt is not None:
-            try:
-                replayed, _ = admit_command_receipt(
-                    db,
-                    company_id=writer.company_id,
-                    command_id=cmd_id,
-                    actor_id=actor_id,
-                    peer_pid=peer_pid,
-                    command_type=DEMOTE_LIVE_ENVIRONMENT,
-                    contract_version=EXECUTION_TIER_COMMAND,
-                    payload_sha256=payload_sha,
-                    preconditions=preconditions,
-                    state=str(existing_receipt[0]),
-                )
-            except CommandConflict as error:
-                raise BoardControlConflict(str(error)) from error
-            return BoardCommandOutcome(
-                command_id=replayed.command_id,
-                command_type=replayed.command_type,
-                state=replayed.state,
-                disposition="applied"
-                if replayed.state == "applied"
-                else "accepted"
-                if replayed.state == "accepted"
-                else "denied",
-                denial_code=replayed.denial_code,
-                effective_revision=int(replayed.applied_seq or 0),
-                recorded_at_ns=replayed.created_at_ns,
-                peer_pid=replayed.peer_pid,
-                result=json.loads(replayed.result_json) if replayed.result_json else {},
-            )
-
+    def _require_trading_domain(
+        db: Connection, _actor_id: str, _ts: int
+    ) -> CommandCommit | None:
         if not is_domain_installed(db, "trading"):
             raise BoardControlRefused("Trading domain is not installed")
+        return None
 
-        current_charter = str(
-            db.execute(
-                "SELECT charter_revision FROM company WHERE id = ?",
-                (writer.company_id,),
-            ).fetchone()[0]
-        )
-        now = time_ns()
-        if charter != current_charter:
-            denied = {"expected_charter_revision": current_charter}
-            seq = append_audit_event(
-                db,
-                company_id=writer.company_id,
+    def _on_demote_charter_conflict(
+        _db: Connection, _actor_id: str, current_charter: str, _ts: int
+    ) -> CommandCommit:
+        denied = {"expected_charter_revision": current_charter}
+        return CommandCommit(
+            state="denied",
+            denial_code="conflicting_revision",
+            result=denied,
+            audit=CommandAuditSpec(
                 domain="trading",
                 entity_type="execution_environment_binding",
                 entity_id=target_id,
                 event_type="execution_tier.demote_denied_conflict",
-                actor_id=actor_id,
-                command_id=cmd_id,
                 payload=denied,
-                recorded_at_ns=now,
-            )
-            admit_command_receipt(
-                db,
-                company_id=writer.company_id,
-                command_id=cmd_id,
-                actor_id=actor_id,
-                peer_pid=peer_pid,
-                command_type=DEMOTE_LIVE_ENVIRONMENT,
-                contract_version=EXECUTION_TIER_COMMAND,
-                payload_sha256=payload_sha,
-                preconditions=preconditions,
-                state="denied",
-                denial_code="conflicting_revision",
-                result=denied,
-                applied_seq=seq,
-                now_ns=now,
-            )
-            writer.verify()
-            return BoardCommandOutcome(
-                command_id=cmd_id,
-                command_type=DEMOTE_LIVE_ENVIRONMENT,
-                state="denied",
-                disposition="denied",
-                denial_code="conflicting_revision",
-                effective_revision=seq,
-                recorded_at_ns=now,
-                peer_pid=peer_pid,
-                result=denied,
-            )
+            ),
+        )
 
+    def _execute_demote(db: Connection, _actor_id: str, now: int) -> CommandCommit:
         target_row = db.execute(
             f"{_SELECT_BINDING_COLS} WHERE company_id = ? AND binding_id = ?",
             (writer.company_id, target_id),
@@ -1374,60 +1185,53 @@ def demote_live_environment(
             "reconciliation_preserved": True,
             "company_paper_preserved": True,
         }
-        seq = append_audit_event(
-            db,
-            company_id=writer.company_id,
-            domain="trading",
-            entity_type="execution_environment_binding",
-            entity_id=target_id,
-            event_type="execution_tier.live_demoted",
-            actor_id=actor_id,
-            command_id=cmd_id,
-            payload=result_body,
-            recorded_at_ns=now,
-        )
-        admit_command_receipt(
-            db,
-            company_id=writer.company_id,
-            command_id=cmd_id,
-            actor_id=actor_id,
-            peer_pid=peer_pid,
-            command_type=DEMOTE_LIVE_ENVIRONMENT,
-            contract_version=EXECUTION_TIER_COMMAND,
-            payload_sha256=payload_sha,
-            preconditions=preconditions,
+
+        def _insert_demote_record(conn: Connection, _rcpt: CommandReceipt) -> None:
+            conn.execute(
+                """INSERT INTO environment_promotion_record (
+                       promotion_id, company_id, command_id, action,
+                       from_binding_id, to_binding_id, qualification_receipt_id,
+                       payload_hash, reason, recorded_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)""",
+                (
+                    promotion_id,
+                    writer.company_id,
+                    cmd_id,
+                    action,
+                    target_id,
+                    target_id,
+                    payload_sha,
+                    clean_reason,
+                    now,
+                ),
+            )
+
+        return CommandCommit(
             state="applied",
             result=result_body,
-            applied_seq=seq,
-            now_ns=now,
-        )
-        db.execute(
-            """INSERT INTO environment_promotion_record (
-                   promotion_id, company_id, command_id, action,
-                   from_binding_id, to_binding_id, qualification_receipt_id,
-                   payload_hash, reason, recorded_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)""",
-            (
-                promotion_id,
-                writer.company_id,
-                cmd_id,
-                action,
-                target_id,
-                target_id,
-                payload_sha,
-                clean_reason,
-                now,
+            audit=CommandAuditSpec(
+                domain="trading",
+                entity_type="execution_environment_binding",
+                entity_id=target_id,
+                event_type="execution_tier.live_demoted",
+                payload=result_body,
             ),
+            after_commit=_insert_demote_record,
         )
-        writer.verify()
-        return BoardCommandOutcome(
-            command_id=cmd_id,
-            command_type=DEMOTE_LIVE_ENVIRONMENT,
-            state="applied",
-            disposition="applied",
-            denial_code=None,
-            effective_revision=seq,
-            recorded_at_ns=now,
-            peer_pid=peer_pid,
-            result=result_body,
-        )
+
+    return run_board_command(
+        writer,
+        command_id=cmd_id,
+        command_type=DEMOTE_LIVE_ENVIRONMENT,
+        contract_version=EXECUTION_TIER_COMMAND,
+        payload_sha256=payload_sha,
+        preconditions=preconditions,
+        authorize=authorize,
+        principal_hint=principal_hint,
+        peer_pid=peer_pid,
+        expected_charter_revision=charter,
+        on_charter_conflict=_on_demote_charter_conflict,
+        pre_check=_require_trading_domain,
+        execute=_execute_demote,
+        on_receipt=_execution_tier_outcome_from_receipt,
+    )

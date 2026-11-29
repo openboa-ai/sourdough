@@ -1,13 +1,12 @@
 """Transfer a company-only duty without rebinding its historical owner."""
 
-from contextlib import closing
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from sqlite3 import Connection
 from uuid import uuid4
 
 from .agent_desk import require_desk
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .company_assets import SharedAsset, shared_asset_for
 from .duty_run import (
     ASSESSMENT_REVIEW,
@@ -81,8 +80,7 @@ def offer_handoff(
     eff_purpose = (
         claim.purpose if isinstance(claim, WorkRunClaim) else ASSESSMENT_REVIEW
     )
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         require_desk(database, _with_clock(claim, now), eff_purpose)
         if not has_active_grant(
             database,
@@ -221,8 +219,7 @@ def discover_handoffs(
     if type(now) is not int or now < 0:
         raise DutyRefused("Invalid handoff discovery time")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         _authorized_recipient(database, _with_clock(claim, now), purpose)
         names = (
             "offer_id",
@@ -270,8 +267,7 @@ def accept_handoff(
     if type(now) is not int or now < 0:
         raise DutyRefused("Handoff is outside the recipient's work allocation")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         _authorized_recipient(database, _with_clock(claim, now), purpose)
         prior = database.execute(
             """SELECT state, state_version, successor_work_item_id, accepted_run_id,
@@ -470,8 +466,7 @@ def decline_handoff(
     if not isinstance(reason, str) or len(reason) > 500:
         raise DutyRefused("Invalid handoff decline reason")
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         _authorized_recipient(database, _with_clock(claim, now), purpose)
         prior = database.execute(
             """SELECT state, state_version, expires_at
@@ -524,8 +519,7 @@ def withdraw_handoff(
     eff_purpose = (
         claim.purpose if isinstance(claim, WorkRunClaim) else ASSESSMENT_REVIEW
     )
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         require_desk(database, _with_clock(claim, now), eff_purpose)
         prior = database.execute(
             """SELECT state, state_version
@@ -568,8 +562,7 @@ def expire_handoffs(writer: WriterLease, *, now: int) -> tuple[str, ...]:
         raise DutyRefused("Invalid handoff expiry time")
     writer.verify()
     expired_ids: list[str] = []
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         rows = database.execute(
             """SELECT offer_id, state_version
                FROM work_handoff

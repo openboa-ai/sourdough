@@ -30,7 +30,7 @@ from sourdough.board_control import (
     bind_board_principal,
     execute_cut_checkpoint_command,
 )
-from sourdough.company import FoundingTerms, _connect, found
+from sourdough.company import FoundingTerms, found
 from sourdough.company_assets import (
     Selection,
     assign_project,
@@ -275,7 +275,7 @@ class AgentDeskAndCheckpointV2Tests(unittest.TestCase):
                 outcome={"disposition": "completed"},
                 now_ns=20_000,
             )
-        with closing(_connect(self.store, "ro")) as db:
+        with closing(open_reader(self.store)) as db:
             with self.assertRaises(RunFenced):
                 resolve_run(db, claim)
 
@@ -284,7 +284,7 @@ class AgentDeskAndCheckpointV2Tests(unittest.TestCase):
             self.founder_id, self.founding.grant_id, "manage-company"
         )
         # Insert a foreign company and shared_project directly in SQLite to verify isolation
-        with closing(_connect(self.store, "rw")) as db:
+        with closing(open_writer(self.store)) as db:
             db.execute("PRAGMA foreign_keys = OFF")
             with db:
                 db.execute(
@@ -305,7 +305,7 @@ class AgentDeskAndCheckpointV2Tests(unittest.TestCase):
         self.assertEqual(receipts, ())
 
     def test_clone_desk_snapshot_excludes_scratch_logs_and_revoked_agents(self):
-        with closing(_connect(self.store, "rw")) as db, db:
+        with closing(open_writer(self.store)) as db, db:
             db.execute(
                 "INSERT INTO agent VALUES ('active-2', ?, 'profile-v1')",
                 (self.company_id,),

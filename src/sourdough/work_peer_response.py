@@ -1,7 +1,6 @@
 """Record a blocking company Work request over the canonical Work kernel."""
 
 import json
-from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from sqlite3 import Connection
@@ -9,7 +8,7 @@ from uuid import uuid4
 
 from .abandoned_work import has_uncommitted_work
 from .agent_desk import ensure_private_desk, require_desk
-from .company import _connect
+from .storage.db import scoped_reader, write_uow
 from .company_assets import (
     require_project_onboarding_authority,
     shared_asset_for,
@@ -202,8 +201,7 @@ def _project_route(
 
 def assigned_peer(writer: WriterLease, claim: DutyClaim) -> dict | None:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, _ASSESSMENT)
         try:
             route = _project_route(database, claim.company_id, claim.duty_id)
@@ -216,8 +214,7 @@ def peer_wait_for_run(
     writer: WriterLease, claim: DutyClaim | WorkRunClaim
 ) -> PeerWait | None:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         if isinstance(claim, WorkRunClaim):
             run_row = database.execute(
                 """SELECT status, fencing_token, work_item_id, agent_id
@@ -265,8 +262,7 @@ def request_peer_response(
     evidence_json = json.dumps(sorted(refs), sort_keys=True, separators=(",", ":"))
     deadline_ns = question.expires_at * _NS_PER_SECOND
     now_ns = now * _NS_PER_SECOND
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         prior_row = database.execute(
             """SELECT response_work_item_id, requester_run_id, recipient_agent_id,
                       question, expected_decision, evidence_refs_json, deadline_ns
@@ -485,8 +481,7 @@ def claim_peer_response(
     if not _timestamp(now):
         raise DutyRefused("Invalid response time")
     now_ns = now * _NS_PER_SECOND
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         rows = database.execute(
             f"""SELECT {_PREFIXED_PEER_REQUEST_COLUMNS},
                        response.state,
@@ -655,8 +650,7 @@ def read_peer_question(
     if not _timestamp(now):
         raise DutyRefused("Peer question is not open for this run")
     now_ns = now * _NS_PER_SECOND
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         eff_claim = (
             replace(claim, _clock=now_ns)
             if isinstance(claim, WorkRunClaim) and claim.current_now_ns() is None
@@ -717,8 +711,7 @@ def answer_peer_question(
         or not _timestamp(now)
     ):
         raise DutyRefused("Invalid peer outcome")
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         if isinstance(claim, WorkRunClaim):
             existing_peer = _fetch_peer_by_response(
                 database, claim.company_id, claim.duty_id
@@ -848,8 +841,7 @@ def claim_resumed_peer_work(
     if not _timestamp(now):
         raise DutyRefused("Invalid resume time")
     now_ns = now * _NS_PER_SECOND
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         expired = database.execute(
             """SELECT request_id, response_work_item_id
                FROM work_peer_requests
@@ -1030,8 +1022,7 @@ def claim_resumed_peer_work(
 
 def has_waiting_peer_work(writer: WriterLease) -> bool:
     writer.verify()
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         legacy_waiting = (
             database.execute(
                 """SELECT 1 FROM work_peer_requests p
@@ -1062,8 +1053,7 @@ def has_waiting_peer_work(writer: WriterLease) -> bool:
 
 def recover_unanswered_peer_runs(writer: WriterLease) -> None:
     writer.verify()
-    with closing(_connect(writer.store, "rw")) as database, database:
-        database.execute("BEGIN IMMEDIATE")
+    with write_uow(writer) as database:
         recovered = database.execute(
             """SELECT p.response_work_item_id, p.state
                FROM work_peer_requests p
@@ -1115,7 +1105,7 @@ def peer_turn_has_disposition(
 ) -> bool:
     writer.verify_for(writer.store, claim.company_id)
     now_ns = now * _NS_PER_SECOND
-    with closing(_connect(writer.store, "ro")) as database:
+    with scoped_reader(writer.store) as database:
         if isinstance(claim, WorkRunClaim):
             run_row = database.execute(
                 """SELECT status, fencing_token, work_item_id, agent_id
@@ -1158,8 +1148,7 @@ def read_peer_outcome(
     writer: WriterLease, claim: DutyClaim | WorkRunClaim
 ) -> dict | None:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(
             database,
             claim,

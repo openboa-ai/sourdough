@@ -9,7 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Connection
 
-from .company import _connect
+from .storage.db import scoped_reader
 from .desk_layout import (
     EMPTY_DESK_DIGEST as EMPTY_DESK_DIGEST,
     LEGACY_DESK_LIMITS as LEGACY_DESK_LIMITS,
@@ -84,8 +84,7 @@ def resolve_desk(
     limits: DeskLimits = LEGACY_DESK_LIMITS,
 ) -> tuple[str, tuple[Draft, ...]]:
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         revision = require_desk(database, claim, purpose)
     drafts: tuple[Draft, ...] = ()
     if include_drafts:
@@ -127,8 +126,7 @@ def save_draft(
         raise DutyRefused("Invalid private draft name or content")
     assert_writable_desk_relative_path(name)
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         desk = require_desk(database, claim, purpose)
     root = writer.store.resolve(strict=False).parent
     drafts_dir = _drafts_directory(writer.store, claim.founder_id)
@@ -195,8 +193,7 @@ def delete_draft(
         raise DutyRefused("Invalid private draft name")
     assert_writable_desk_relative_path(name)
     writer.verify_for(writer.store, claim.company_id)
-    with closing(_connect(writer.store, "ro")) as database:
-        database.execute("BEGIN")
+    with scoped_reader(writer.store) as database:
         require_desk(database, claim, purpose)
     root = writer.store.resolve(strict=False).parent
     drafts_dir = _drafts_directory(writer.store, claim.founder_id)

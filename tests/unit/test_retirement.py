@@ -5,7 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from sourdough.agent_desk import resolve_desk, save_draft
-from sourdough.company import FoundingTerms, _connect, found
+from sourdough.company import FoundingTerms, found
+from sourdough.storage.db import open_writer
 from sourdough.company_assets import (
     Selection,
     assign_project,
@@ -31,7 +32,7 @@ class RetirementFence(unittest.TestCase):
         )
         company_id = company.company_id
         with hold_company_writer(store, company_id) as writer:
-            with closing(_connect(store, "rw")) as connection, connection:
+            with closing(open_writer(store)) as connection, connection:
                 for agent, scope in (
                     ("manager", TERMINATION_SCOPE),
                     ("author", "assessment"),
@@ -145,7 +146,7 @@ class RetirementFence(unittest.TestCase):
                 asset,
             )
 
-        with closing(_connect(store, "rw")) as observed, observed:
+        with closing(open_writer(store)) as observed, observed:
             self.assertEqual(
                 observed.execute(
                     "SELECT cutoff,agent_id,previous_scope FROM agent_archive"
@@ -203,7 +204,7 @@ class RetirementFence(unittest.TestCase):
         )
         company_id = company.company_id
         with hold_company_writer(store, company_id, lease_directory=leases) as writer:
-            with closing(_connect(store, "rw")) as connection, connection:
+            with closing(open_writer(store)) as connection, connection:
                 for agent, scope in (
                     ("manager", TERMINATION_SCOPE),
                     ("quant-1", "trading"),

@@ -1,7 +1,7 @@
 """Unified CompanyRuntime dispatching registered duties on one SQLite store."""
 
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 import threading
@@ -13,7 +13,7 @@ from ..duty_run import has_turn_capacity
 from ..episode_index import upsert_episode_entry
 from ..errors import DomainRefused, FatalSystemError, TransientTransportError
 from ..memory import update_episode_outcome
-from ..storage.db import open_writer, wal_checkpoint, write_tx
+from ..storage.db import checkpoint_wal, write_uow
 from ..writer_lease import WriterLease, hold_company_writer
 from .domains import IndependentProcessGuard
 from .registry import (
@@ -148,12 +148,7 @@ class CompanyRuntime:
         event_key: str | None = None,
         triggering_actor_id: str | None = None,
     ) -> tuple[WorkEventBatch, tuple[str, ...], tuple[str, ...], tuple[WorkItem, ...]]:
-        lock_ctx = tx_lock if tx_lock is not None else nullcontext()
-        with (
-            lock_ctx,
-            closing(open_writer(self._store, lease=writer)) as conn,
-            write_tx(conn),
-        ):
+        with write_uow(writer, tx_lock=tx_lock) as conn:
             cursor_batch = drain_work_event_cursor(
                 conn, self._company_id, now_ns=now_ns
             )
@@ -219,11 +214,7 @@ class CompanyRuntime:
                 triggering_actor_id=triggering_actor_id,
             )
         else:
-            with (
-                lock_ctx,
-                closing(open_writer(self._store, lease=writer)) as conn,
-                write_tx(conn),
-            ):
+            with write_uow(writer, tx_lock=tx_lock) as conn:
                 fenced = reclaim_expired_runs(conn, self._company_id, now_ns=sweep_now)
             cursor_batch = WorkEventBatch(last_event_seq=0)
             woken = ()
@@ -270,11 +261,7 @@ class CompanyRuntime:
                         self._classify_failure(error, item, fail_now)
                     )
                     reconciled_fail_ep = None
-                    with (
-                        lock_ctx,
-                        closing(open_writer(self._store, lease=writer)) as conn,
-                        write_tx(conn),
-                    ):
+                    with write_uow(writer, tx_lock=tx_lock) as conn:
                         fail_work_run(
                             conn,
                             run.run_id,
@@ -303,11 +290,7 @@ class CompanyRuntime:
             writer.verify()
             commit_now = read_clock()
             reconciled_ep = None
-            with (
-                lock_ctx,
-                closing(open_writer(self._store, lease=writer)) as conn,
-                write_tx(conn),
-            ):
+            with write_uow(writer, tx_lock=tx_lock) as conn:
                 if outcome.disposition == "waiting":
                     # Handlers such as open_peer_request() may already have
                     # transitioned this fenced run into durable waiting state.
@@ -366,8 +349,11 @@ class CompanyRuntime:
             if on_commit is not None:
                 on_commit()
 
-        with lock_ctx, closing(open_writer(self._store, lease=writer)) as conn:
-            wal_checkpoint(conn, "TRUNCATE" if truncate_wal_on_exit else "PASSIVE")
+        checkpoint_wal(
+            writer,
+            "TRUNCATE" if truncate_wal_on_exit else "PASSIVE",
+            tx_lock=tx_lock,
+        )
 
         return RuntimeStepSummary(
             fenced_runs=fenced,
@@ -400,8 +386,7 @@ class CompanyRuntime:
         ) as writer:
             self._sweep_work_state(writer, now_ns=timestamp)
             result = execute(writer)
-            with closing(open_writer(self._store, lease=writer)) as conn:
-                wal_checkpoint(conn, "TRUNCATE" if truncate_wal_on_exit else "PASSIVE")
+            checkpoint_wal(writer, "TRUNCATE" if truncate_wal_on_exit else "PASSIVE")
             return result
 
     def _claim_next(
@@ -412,7 +397,7 @@ class CompanyRuntime:
         *,
         target_work_item_id: str | None = None,
     ) -> tuple[WorkItem, Any, DutyDescriptor] | None:
-        with closing(open_writer(self._store, lease=writer)) as conn, write_tx(conn):
+        with write_uow(writer) as conn:
             target_filter = (
                 " AND work_item_id = ?" if target_work_item_id is not None else ""
             )

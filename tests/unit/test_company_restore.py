@@ -6,7 +6,8 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.company import FoundingRefused, FoundingTerms, _connect, found, reopen
+from sourdough.company import FoundingRefused, FoundingTerms, found, reopen
+from sourdough.storage.db import StorageRefused, open_writer
 from sourdough.company_checkpoint import CheckpointRefused, checkpoint_company
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.trading.accounts import open_company_paper_book
@@ -73,8 +74,8 @@ company_restore.restore_core_checkpoint(Path(sys.argv[1]), sys.argv[2], Path(sys
         with self.assertRaisesRegex(FoundingRefused, "retired"):
             with hold_company_writer(self.source, company_id):
                 self.fail("Original writer was approved after retirement")
-        with self.assertRaisesRegex(FoundingRefused, "retired"):
-            _connect(self.source, "rw")
+        with self.assertRaisesRegex(StorageRefused, "retired"):
+            open_writer(self.source)
         with self.assertRaisesRegex(CheckpointRefused, "different restore request"):
             self.restore(self.target.with_name("other.sqlite"))
 

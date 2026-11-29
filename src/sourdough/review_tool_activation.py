@@ -8,7 +8,6 @@ from dataclasses import asdict, astuple, dataclass
 from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Connection
-from time import time_ns
 
 from .company import _identity
 from .evidence_review import (
@@ -24,12 +23,13 @@ from .review_qualification_store import (
     read_review_qualification_record,
     reopen_published_review_rule,
 )
-from .storage.db import open_reader, open_writer, read_tx, write_tx
-from .storage.kernel import (
-    CommandConflict,
-    admit_command_receipt,
-    append_audit_event,
+from .storage.command_gate import (
+    CommandAuditSpec,
+    CommandCommit,
+    run_idempotent_command,
 )
+from .storage.db import open_reader, read_tx
+from .storage.kernel import CommandReceipt
 from .writer_lease import WriterLease
 
 
@@ -290,67 +290,59 @@ def apply_review_activation(
     resolve: PublishedRuleResolver,
     cases: tuple[ReviewCase, ...],
 ) -> ReviewActivationReceipt:
-    writer.verify()
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    payload_digest = _payload_sha256(
+        {
+            "operation": command.operation,
+            "candidate_id": command.candidate_id,
+            "qualification_id": command.qualification_id,
+            "expected_revision": command.expected_revision,
+            "parent_asset_id": command.parent_asset_id,
+        }
+    )
+    preconditions = {
+        "expected_revision": command.expected_revision,
+        "qualification_id": command.qualification_id,
+    }
+    authority_box: list[ReviewToolAuthority] = []
+
+    def _authorize_cmd(database: Connection) -> str:
         company_id = _identity(database)
         if company_id != writer.company_id:
             raise ReviewRuleRefused("Company identity mismatch")
-        authority = _authorize(
+        auth = _authorize(
             database,
             authorize,
             company_id,
             command.operation,
             command.candidate_id,
         )
-        payload_digest = _payload_sha256(
-            {
-                "operation": command.operation,
-                "candidate_id": command.candidate_id,
-                "qualification_id": command.qualification_id,
-                "expected_revision": command.expected_revision,
-                "parent_asset_id": command.parent_asset_id,
-            }
-        )
-        preconditions = {
-            "expected_revision": command.expected_revision,
-            "qualification_id": command.qualification_id,
-        }
-        if prior_row := _history_row(
-            database, company_id, request_id=command.request_id
-        ):
-            prior = prior_row.receipt
-            if (
-                astuple(prior)[:4] != astuple(command)[:4]
-                or prior.revision != command.expected_revision + 1
-                or prior.principal_id != authority.principal_id
-            ):
-                raise ReviewRuleRefused("Activation request identity already in use")
-            try:
-                cmd_receipt, _ = admit_command_receipt(
-                    database,
-                    company_id=company_id,
-                    command_id=command.request_id,
-                    actor_id=authority.principal_id,
-                    peer_pid=None,
-                    command_type=f"review_tool.{command.operation}",
-                    contract_version=ACTIVATION_CONTRACT_VERSION,
-                    payload_sha256=payload_digest,
-                    preconditions=preconditions,
-                    state="applied",
-                    result=asdict(prior),
-                )
-            except CommandConflict as error:
-                raise ReviewRuleRefused(
-                    "Activation request identity already in use"
-                ) from error
-            if cmd_receipt.state != "applied":
-                raise ReviewRuleRefused("Activation request identity already in use")
-            return prior
+        authority_box.clear()
+        authority_box.append(auth)
+        return auth.principal_id
 
+    def _on_replay(
+        database: Connection, cmd_receipt: CommandReceipt
+    ) -> ReviewActivationReceipt:
+        authority = authority_box[0]
+        if cmd_receipt.state != "applied":
+            raise ReviewRuleRefused("Activation request identity already in use")
+        prior_row = _history_row(
+            database, writer.company_id, request_id=command.request_id
+        )
+        if prior_row is None:
+            raise ReviewRuleRefused("Activation request identity already in use")
+        prior = prior_row.receipt
+        if (
+            astuple(prior)[:4] != astuple(command)[:4]
+            or prior.revision != command.expected_revision + 1
+            or prior.principal_id != authority.principal_id
+        ):
+            raise ReviewRuleRefused("Activation request identity already in use")
+        return prior
+
+    def _execute(database: Connection, _actor_id: str, now_ns: int) -> CommandCommit:
+        company_id = writer.company_id
+        authority = authority_box[0]
         current_row = _history_row(database, company_id)
         current = None if current_row is None else current_row.receipt
         if command.expected_revision != (current.revision if current else 0):
@@ -448,70 +440,66 @@ def apply_review_activation(
             command.expected_revision + 1,
             *astuple(authority),
         )
-        now_ns = time_ns()
-        event_seq = append_audit_event(
-            database,
-            company_id=company_id,
-            domain="ops",
-            entity_type="review_tool_activation",
-            entity_id=command.candidate_id,
-            event_type=_AUDIT_EVENT_BY_OP[command.operation],
-            actor_id=authority.principal_id,
-            command_id=command.request_id,
-            payload={
-                "operation": command.operation,
-                "candidate_id": command.candidate_id,
-                "qualification_id": command.qualification_id,
-                "parent_asset_id": effective_parent,
-                "revision": receipt.revision,
-                "grant_id": authority.grant_id,
-                "owner_id": authority.owner_id,
-            },
-            recorded_at_ns=now_ns,
-        )
-        try:
-            _cmd_receipt, replayed = admit_command_receipt(
-                database,
-                company_id=company_id,
-                command_id=command.request_id,
-                actor_id=authority.principal_id,
-                peer_pid=None,
-                command_type=f"review_tool.{command.operation}",
-                contract_version=ACTIVATION_CONTRACT_VERSION,
-                payload_sha256=payload_digest,
-                preconditions=preconditions,
-                state="applied",
-                result=asdict(receipt),
-                applied_seq=event_seq,
-                now_ns=now_ns,
+
+        def _insert_activation(conn: Connection, _cmd: CommandReceipt) -> None:
+            conn.execute(
+                """INSERT INTO review_tool_activation (
+                       company_id, request_id, operation, candidate_id, qualification_id,
+                       parent_asset_id, revision, principal_id, grant_id, owner_id,
+                       quarantined, quarantine_reason, recorded_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)""",
+                (
+                    company_id,
+                    receipt.request_id,
+                    receipt.operation,
+                    receipt.candidate_id,
+                    receipt.qualification_id,
+                    effective_parent,
+                    receipt.revision,
+                    receipt.principal_id,
+                    receipt.grant_id,
+                    receipt.owner_id,
+                    now_ns,
+                ),
             )
-        except CommandConflict as error:
-            raise ReviewRuleRefused(
-                "Activation request identity already in use"
-            ) from error
-        if replayed:
-            raise ReviewRuleRefused("Activation request identity already in use")
-        database.execute(
-            """INSERT INTO review_tool_activation (
-                   company_id, request_id, operation, candidate_id, qualification_id,
-                   parent_asset_id, revision, principal_id, grant_id, owner_id,
-                   quarantined, quarantine_reason, recorded_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?)""",
-            (
-                company_id,
-                receipt.request_id,
-                receipt.operation,
-                receipt.candidate_id,
-                receipt.qualification_id,
-                effective_parent,
-                receipt.revision,
-                receipt.principal_id,
-                receipt.grant_id,
-                receipt.owner_id,
-                now_ns,
+
+        return CommandCommit(
+            state="applied",
+            result=asdict(receipt),
+            audit=CommandAuditSpec(
+                domain="ops",
+                entity_type="review_tool_activation",
+                entity_id=command.candidate_id,
+                event_type=_AUDIT_EVENT_BY_OP[command.operation],
+                payload={
+                    "operation": command.operation,
+                    "candidate_id": command.candidate_id,
+                    "qualification_id": command.qualification_id,
+                    "parent_asset_id": effective_parent,
+                    "revision": receipt.revision,
+                    "grant_id": authority.grant_id,
+                    "owner_id": authority.owner_id,
+                },
             ),
+            after_commit=_insert_activation,
+            value=receipt,
         )
-        return receipt
+
+    return run_idempotent_command(
+        writer,
+        command_id=command.request_id,
+        command_type=f"review_tool.{command.operation}",
+        contract_version=ACTIVATION_CONTRACT_VERSION,
+        payload_sha256=payload_digest,
+        preconditions=preconditions,
+        authorize=_authorize_cmd,
+        execute=_execute,
+        on_replay=_on_replay,
+        on_conflict=lambda _e: ReviewRuleRefused(
+            "Activation request identity already in use"
+        ),
+        reject_replay_on_commit=True,
+    )
 
 
 def quarantine_review_tool_lineage(
@@ -528,57 +516,47 @@ def quarantine_review_tool_lineage(
         _identity_value(value) for value in (request_id, faulted_asset_id, reason)
     ):
         raise ReviewRuleRefused("Invalid review tool quarantine request")
-    writer.verify()
-    with (
-        closing(open_writer(writer.store, lease=writer)) as database,
-        write_tx(database),
-    ):
-        writer.verify()
+    payload_digest = _payload_sha256(
+        {
+            "operation": "quarantine",
+            "faulted_asset_id": faulted_asset_id,
+            "reason": reason,
+        }
+    )
+    preconditions = {"faulted_asset_id": faulted_asset_id}
+    authority_box: list[ReviewToolAuthority] = []
+
+    def _authorize_cmd(database: Connection) -> str:
         company_id = _identity(database)
         if company_id != writer.company_id:
             raise ReviewRuleRefused("Company identity mismatch")
-        authority = _authorize(
+        auth = _authorize(
             database, authorize, company_id, "quarantine", faulted_asset_id
         )
-        payload_digest = _payload_sha256(
-            {
-                "operation": "quarantine",
-                "faulted_asset_id": faulted_asset_id,
-                "reason": reason,
-            }
-        )
-        preconditions = {"faulted_asset_id": faulted_asset_id}
-        existing_cmd = database.execute(
-            """SELECT actor_id, command_type, contract_version, payload_sha256,
-                      preconditions_json, state, result_json
-               FROM command_receipt
-               WHERE company_id = ? AND command_id = ?""",
-            (company_id, request_id),
-        ).fetchone()
-        if existing_cmd is not None:
-            if (
-                existing_cmd[0] != authority.principal_id
-                or existing_cmd[1] != "review_tool.quarantine"
-                or existing_cmd[2] != ACTIVATION_CONTRACT_VERSION
-                or existing_cmd[3] != payload_digest
-                or existing_cmd[4]
-                != json.dumps(preconditions, sort_keys=True, separators=(",", ":"))
-                or existing_cmd[5] != "applied"
-                or existing_cmd[6] is None
-            ):
-                raise ReviewRuleRefused("Quarantine request identity already in use")
-            stored = json.loads(existing_cmd[6])
-            return QuarantineReceipt(
-                request_id=stored["request_id"],
-                faulted_asset_id=stored["faulted_asset_id"],
-                quarantined_assets=tuple(stored["quarantined_assets"]),
-                restored_candidate_id=stored["restored_candidate_id"],
-                restored_revision=stored["restored_revision"],
-                principal_id=stored["principal_id"],
-                grant_id=stored["grant_id"],
-                owner_id=stored["owner_id"],
-            )
+        authority_box.clear()
+        authority_box.append(auth)
+        return auth.principal_id
 
+    def _on_replay(
+        _database: Connection, cmd_receipt: CommandReceipt
+    ) -> QuarantineReceipt:
+        if cmd_receipt.state != "applied" or cmd_receipt.result_json is None:
+            raise ReviewRuleRefused("Quarantine request identity already in use")
+        stored = json.loads(cmd_receipt.result_json)
+        return QuarantineReceipt(
+            request_id=stored["request_id"],
+            faulted_asset_id=stored["faulted_asset_id"],
+            quarantined_assets=tuple(stored["quarantined_assets"]),
+            restored_candidate_id=stored["restored_candidate_id"],
+            restored_revision=stored["restored_revision"],
+            principal_id=stored["principal_id"],
+            grant_id=stored["grant_id"],
+            owner_id=stored["owner_id"],
+        )
+
+    def _execute(database: Connection, _actor_id: str, now_ns: int) -> CommandCommit:
+        company_id = writer.company_id
+        authority = authority_box[0]
         if not _asset_was_activated(database, company_id, faulted_asset_id):
             raise ReviewRuleRefused(
                 "Faulted review tool asset is not in activation history"
@@ -642,7 +620,6 @@ def quarantine_review_tool_lineage(
                 fallback_row = candidate
                 break
 
-        now_ns = time_ns()
         if fallback_row is not None:
             restored_candidate_id = fallback_row.receipt.candidate_id
             restored_revision = current_row.receipt.revision + 1
@@ -657,24 +634,6 @@ def quarantine_review_tool_lineage(
             grant_id=authority.grant_id,
             owner_id=authority.owner_id,
         )
-        event_seq = append_audit_event(
-            database,
-            company_id=company_id,
-            domain="ops",
-            entity_type="review_tool_activation",
-            entity_id=faulted_asset_id,
-            event_type="ops.review_lineage_quarantined",
-            actor_id=authority.principal_id,
-            command_id=request_id,
-            payload={
-                "faulted_asset_id": faulted_asset_id,
-                "reason": reason,
-                "quarantined_assets": list(quarantined_assets),
-                "restored_candidate_id": restored_candidate_id,
-                "restored_revision": restored_revision,
-            },
-            recorded_at_ns=now_ns,
-        )
         result_dict = {
             "request_id": receipt.request_id,
             "faulted_asset_id": receipt.faulted_asset_id,
@@ -685,50 +644,65 @@ def quarantine_review_tool_lineage(
             "grant_id": receipt.grant_id,
             "owner_id": receipt.owner_id,
         }
-        try:
-            _cmd_receipt, replayed = admit_command_receipt(
-                database,
-                company_id=company_id,
-                command_id=request_id,
-                actor_id=authority.principal_id,
-                peer_pid=None,
-                command_type="review_tool.quarantine",
-                contract_version=ACTIVATION_CONTRACT_VERSION,
-                payload_sha256=payload_digest,
-                preconditions=preconditions,
-                state="applied",
-                result=result_dict,
-                applied_seq=event_seq,
-                now_ns=now_ns,
-            )
-        except CommandConflict as error:
-            raise ReviewRuleRefused(
-                "Quarantine request identity already in use"
-            ) from error
-        if replayed:
-            raise ReviewRuleRefused("Quarantine request identity already in use")
-        if fallback_row is not None and restored_revision is not None:
-            database.execute(
-                """INSERT INTO review_tool_activation (
-                       company_id, request_id, operation, candidate_id, qualification_id,
-                       parent_asset_id, revision, principal_id, grant_id, owner_id,
-                       quarantined, quarantine_reason, recorded_at_ns
-                   ) VALUES (?, ?, 'quarantine', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
-                (
-                    company_id,
-                    request_id,
-                    fallback_row.receipt.candidate_id,
-                    fallback_row.receipt.qualification_id,
-                    fallback_row.parent_asset_id,
-                    restored_revision,
-                    authority.principal_id,
-                    authority.grant_id,
-                    authority.owner_id,
-                    reason,
-                    now_ns,
-                ),
-            )
-        return receipt
+
+        def _insert_fallback(conn: Connection, _cmd: CommandReceipt) -> None:
+            if fallback_row is not None and restored_revision is not None:
+                conn.execute(
+                    """INSERT INTO review_tool_activation (
+                           company_id, request_id, operation, candidate_id, qualification_id,
+                           parent_asset_id, revision, principal_id, grant_id, owner_id,
+                           quarantined, quarantine_reason, recorded_at_ns
+                       ) VALUES (?, ?, 'quarantine', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                    (
+                        company_id,
+                        request_id,
+                        fallback_row.receipt.candidate_id,
+                        fallback_row.receipt.qualification_id,
+                        fallback_row.parent_asset_id,
+                        restored_revision,
+                        authority.principal_id,
+                        authority.grant_id,
+                        authority.owner_id,
+                        reason,
+                        now_ns,
+                    ),
+                )
+
+        return CommandCommit(
+            state="applied",
+            result=result_dict,
+            audit=CommandAuditSpec(
+                domain="ops",
+                entity_type="review_tool_activation",
+                entity_id=faulted_asset_id,
+                event_type="ops.review_lineage_quarantined",
+                payload={
+                    "faulted_asset_id": faulted_asset_id,
+                    "reason": reason,
+                    "quarantined_assets": list(quarantined_assets),
+                    "restored_candidate_id": restored_candidate_id,
+                    "restored_revision": restored_revision,
+                },
+            ),
+            after_commit=_insert_fallback,
+            value=receipt,
+        )
+
+    return run_idempotent_command(
+        writer,
+        command_id=request_id,
+        command_type="review_tool.quarantine",
+        contract_version=ACTIVATION_CONTRACT_VERSION,
+        payload_sha256=payload_digest,
+        preconditions=preconditions,
+        authorize=_authorize_cmd,
+        execute=_execute,
+        on_replay=_on_replay,
+        on_conflict=lambda _e: ReviewRuleRefused(
+            "Quarantine request identity already in use"
+        ),
+        reject_replay_on_commit=True,
+    )
 
 
 @dataclass(frozen=True)
