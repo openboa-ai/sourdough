@@ -1,10 +1,11 @@
 """Unified CompanyRuntime dispatching registered duties on one SQLite store."""
 
+import json
+import threading
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-import threading
 from time import time_ns
 from typing import Any, TypeVar
 from uuid import uuid4
@@ -441,10 +442,17 @@ class CompanyRuntime:
                 if item.work_item_id in blocked:
                     continue
                 if (
-                    item.duty_kind == "company.founding"
-                    and item.duty_kind not in self._registry.registered_kinds()
-                ):
+                    item.duty_kind in ("company.founding", "staffing_review")
+                    or item.source_kind == "onboarding"
+                ) and item.duty_kind not in self._registry.registered_kinds():
                     continue
+                if item.duty_kind == "staffing_review":
+                    try:
+                        avail_s = json.loads(item.payload_json).get("available_at")
+                    except (ValueError, AttributeError):
+                        avail_s = None
+                    if type(avail_s) is int and avail_s * 1_000_000_000 > now_ns:
+                        continue
                 if item.duty_kind == "work.peer_response":
                     if cancel_closed_peer_response_item(
                         conn, self._company_id, item.work_item_id, now_ns=now_ns

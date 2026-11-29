@@ -14,23 +14,38 @@ from sourdough.runtime.work_kernel import (
     reclaim_expired_runs,
 )
 from sourdough.storage.checkpoint import compute_logical_watermark
-from sourdough.storage.db import open_reader, read_tx, write_uow
+from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx, write_uow
 from sourdough.writer_lease import hold_company_writer
 
 
 def _claim_founding_work(
-    store: Path, company_id: str, work_item_id: str, *, now_ns: int = 10_000
+    store: Path,
+    company_id: str,
+    work_item_id: str,
+    *,
+    now_ns: int = 10_000,
+    with_lease: bool = True,
 ):
-    with hold_company_writer(store, company_id) as writer:
-        with write_uow(writer) as db:
-            return claim_work_run(
-                db,
-                company_id=company_id,
-                work_item_id=work_item_id,
-                lease_owner="checkpoint-test",
-                lease_ttl_ns=60_000,
-                now_ns=now_ns,
-            )
+    if with_lease:
+        with hold_company_writer(store, company_id) as writer:
+            with write_uow(writer) as db:
+                return claim_work_run(
+                    db,
+                    company_id=company_id,
+                    work_item_id=work_item_id,
+                    lease_owner="checkpoint-test",
+                    lease_ttl_ns=60_000,
+                    now_ns=now_ns,
+                )
+    with closing(open_writer(store)) as db, write_tx(db):
+        return claim_work_run(
+            db,
+            company_id=company_id,
+            work_item_id=work_item_id,
+            lease_owner="checkpoint-test",
+            lease_ttl_ns=60_000,
+            now_ns=now_ns,
+        )
 
 
 class CompanyCheckpoint(unittest.TestCase):
@@ -158,7 +173,10 @@ class CompanyCheckpoint(unittest.TestCase):
             original.execute("BEGIN")
             original.execute("SELECT id FROM company").fetchone()
             run = _claim_founding_work(
-                self.store, self.company.company_id, self.company.due_work_id
+                self.store,
+                self.company.company_id,
+                self.company.due_work_id,
+                with_lease=False,
             )
             source_wal = self.store.with_name(self.store.name + "-wal")
             journal_bytes = source_wal.read_bytes()

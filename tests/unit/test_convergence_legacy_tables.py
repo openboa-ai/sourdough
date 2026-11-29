@@ -14,15 +14,26 @@ from tempfile import TemporaryDirectory
 
 from sourdough import cli, duty_run
 from sourdough.agent_desk import desks_root, save_draft
+from sourdough.agent_runtime import build_default_adapter_registry
 from sourdough.company import FoundingTerms, found, reopen
+from sourdough.company_assets import assign_project, enroll_project_participant
 from sourdough.duty_run import DutyRefused, WorkRunClaim
 from sourdough.runtime import domains, work_kernel
-from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.runtime.engine import CompanyRuntime, build_default_registry
+from sourdough.runtime.handlers import build_production_duty_registry
+from sourdough.runtime.registry import DutyContext, DutyOutcome
+from sourdough.runtime.work_kernel import (
+    claim_work_run,
+    create_work_item,
+    list_project_peer_responders,
+    revoke_responsibility,
+)
 from sourdough.sandbox import (
     DeskCommandLimits,
     create_agent_session,
     run_desk_command_sandboxed,
 )
+from sourdough.staffing import StaffingAuthority, StaffingNeed, stage_staffing
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.storage.ownership import DOMAIN_TABLE_OWNERS
 from sourdough.writer_lease import hold_company_writer
@@ -357,6 +368,123 @@ class TestConvergenceLegacyTables(unittest.TestCase):
                     self.assertIn("DENIED", result["stdout"])
                     self.assertNotIn("LEAK", result["stdout"])
                     self.assertEqual(os.stat(desks_root(store)).st_mode & 0o777, 0o700)
+
+    def test_staged_staffing_does_not_block_production_runtime_dispatch(self) -> None:
+        """Staged staffing_review items skip cleanly in production runtime and honor available_at."""
+        with TemporaryDirectory() as tmp:
+            store = Path(tmp) / "company.sqlite"
+            receipt = found(
+                store,
+                FoundingTerms("staff-disp", "charter-v1", "manage-company", "p1"),
+            )
+            with hold_company_writer(store, receipt.company_id) as writer:
+                stage_staffing(
+                    writer,
+                    StaffingAuthority(
+                        manager_grant_id=receipt.grant_id,
+                        execution_profile="p1",
+                        allowed_scope="assessment",
+                        slots=1,
+                        turns=3,
+                    ),
+                    StaffingNeed(
+                        duty_id="future-staffing",
+                        summary="Hire later",
+                        backlog=2,
+                        available_capacity=0,
+                        assigned_capacity=1,
+                        available_at=2_000_000_000,
+                    ),
+                )
+                prod_registry = build_production_duty_registry(
+                    adapter_registry=build_default_adapter_registry(),
+                    profile_bindings={},
+                    domain_plugins=(),
+                )
+                runtime = CompanyRuntime(store, receipt.company_id, prod_registry)
+                summary = runtime.step_with_writer(
+                    writer, max_dispatches=4, now_ns=1_000_000_000 * 1_000_000_000
+                )
+                self.assertEqual(summary.executed_runs, ())
+
+                # Even when a custom staffing_review handler is registered, future available_at is deferred
+                ran: list[str] = []
+
+                def handle_staffing(ctx: DutyContext) -> DutyOutcome:
+                    ran.append(ctx.work_item.work_item_id)
+                    return DutyOutcome(disposition="completed", result={"ok": True})
+
+                custom_rt = CompanyRuntime(
+                    store,
+                    receipt.company_id,
+                    build_default_registry({"staffing_review": handle_staffing}),
+                )
+                custom_rt.step_with_writer(
+                    writer, max_dispatches=4, now_ns=1_000_000_000 * 1_000_000_000
+                )
+                self.assertEqual(ran, [])
+                custom_rt.step_with_writer(
+                    writer, max_dispatches=4, now_ns=2_000_000_001 * 1_000_000_000
+                )
+                self.assertEqual(ran, ["future-staffing"])
+
+    def test_revoked_solo_project_responder_is_not_restored_on_onboarding(self) -> None:
+        """Explicit revoke_responsibility clears dormant responder_enabled before first-hire enroll."""
+        with TemporaryDirectory() as tmp:
+            store = Path(tmp) / "company.sqlite"
+            receipt = found(
+                store,
+                FoundingTerms("solo-rev", "charter-v1", "manage-company", "p1"),
+            )
+            with hold_company_writer(store, receipt.company_id) as writer:
+                assign_project(
+                    writer,
+                    receipt.grant_id,
+                    "solo-proj",
+                    (receipt.founder_id,),
+                    publishers=(),
+                )
+                with closing(open_writer(store, lease=writer)) as db, write_tx(db):
+                    row = db.execute(
+                        """SELECT responsibility_id FROM work_responsibilities
+                           WHERE company_id = ? AND duty_kind = 'work.peer_response'""",
+                        (receipt.company_id,),
+                    ).fetchone()
+                    self.assertIsNotNone(row)
+                    resp_id = str(row[0])
+                    self.assertEqual(
+                        list_project_peer_responders(
+                            db, company_id=receipt.company_id, project_id="solo-proj"
+                        ),
+                        (receipt.founder_id,),
+                    )
+                    revoke_responsibility(db, receipt.company_id, resp_id)
+                    self.assertEqual(
+                        list_project_peer_responders(
+                            db, company_id=receipt.company_id, project_id="solo-proj"
+                        ),
+                        (),
+                    )
+                    db.execute(
+                        "INSERT INTO agent VALUES ('hire-1', ?, 'p1')",
+                        (receipt.company_id,),
+                    )
+                    db.execute(
+                        "INSERT INTO standing_grant VALUES ('grant-h1', 'hire-1', 'assessment')"
+                    )
+                    enroll_project_participant(
+                        db,
+                        receipt.company_id,
+                        receipt.grant_id,
+                        "solo-proj",
+                        "hire-1",
+                    )
+                    status = db.execute(
+                        """SELECT status FROM work_responsibilities
+                           WHERE company_id = ? AND responsibility_id = ?""",
+                        (receipt.company_id, resp_id),
+                    ).fetchone()
+                    self.assertEqual(status, ("revoked",))
 
 
 if __name__ == "__main__":

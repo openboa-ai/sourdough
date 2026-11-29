@@ -81,14 +81,27 @@ def revoke_responsibility(
     now_ns: int | None = None,
 ) -> None:
     timestamp = time_ns() if now_ns is None else now_ns
-    changed = connection.execute(
-        """UPDATE work_responsibilities
-           SET status = 'revoked', updated_at_ns = ?
+    row = connection.execute(
+        """SELECT readable_scope_json FROM work_responsibilities
            WHERE company_id = ? AND responsibility_id = ?""",
-        (timestamp, company_id, responsibility_id),
-    )
-    if changed.rowcount != 1:
+        (company_id, responsibility_id),
+    ).fetchone()
+    if row is None:
         raise WorkKernelRefused("Responsibility not found")
+    scope_json = str(row[0])
+    try:
+        parsed = json.loads(scope_json)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("responder_enabled") is True:
+        parsed.pop("responder_enabled", None)
+        scope_json = _canonical_json(parsed)
+    connection.execute(
+        """UPDATE work_responsibilities
+           SET status = 'revoked', readable_scope_json = ?, updated_at_ns = ?
+           WHERE company_id = ? AND responsibility_id = ?""",
+        (scope_json, timestamp, company_id, responsibility_id),
+    )
     connection.execute(
         """UPDATE work_conditions
            SET status = 'cancelled', updated_at_ns = ?
