@@ -9,6 +9,7 @@ import {
   SegmentedControl,
   Stack,
   Surface,
+  Switch,
   Text,
   type Appearance,
   type Material,
@@ -30,6 +31,8 @@ export function SettingsView() {
     setAppearance,
     material,
     setMaterial,
+    notificationsEnabled,
+    setNotificationsEnabled,
     setHostLocked,
     pushToast,
   } = usePreferences();
@@ -39,19 +42,20 @@ export function SettingsView() {
   const activeIds = new Set(activeModules.map((m) => m.id));
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader
         title="Settings"
-        detail="Board Client appearance, installed business modules, RBAC session identity, and privacy lock"
+        detail="Host-persisted client preferences, Tier-0 alerts, installed business modules, and privacy lock"
       />
 
       <div className="sd-split-equal">
         <Card
-          title="Appearance & Surface"
-          description="Local client preferences persisted in this browser"
+          title="Appearance, Surface & Alerts"
+          description="Persisted by the local host bridge across desktop restarts"
           variant="raised"
+          density="compact"
         >
-          <Stack gap={16}>
+          <Stack gap={12}>
             <Stack gap={6}>
               <Text variant="meta">Appearance</Text>
               <SegmentedControl
@@ -85,13 +89,27 @@ export function SettingsView() {
                 ]}
               />
             </Stack>
+
+            <Switch
+              label="Tier-0 Desktop Alerts (Approvals, Restrictions, Daemon Errors)"
+              checked={notificationsEnabled}
+              onCheckedChange={(checked) => {
+                setNotificationsEnabled(checked);
+                pushToast(
+                  checked
+                    ? "Enabled Tier-0 desktop alerts."
+                    : "Muted Tier-0 desktop alerts."
+                );
+              }}
+            />
           </Stack>
         </Card>
 
         <Card
           title="Host Session & Privacy"
-          description="Local single-writer UDS daemon binding and privacy shield"
+          description="Local single-writer UDS daemon binding and privacy shield (⇧⌘L)"
           variant="raised"
+          density="compact"
           headerAction={
             <Button
               emphasis="soft"
@@ -109,6 +127,9 @@ export function SettingsView() {
                 source="GET /v1/meta"
                 asOf={`seq #${lastEventSeq}`}
                 facts={[
+                  ...(meta.company_name?.trim()
+                    ? [{ id: "name", label: "Company Name", value: meta.company_name.trim() }]
+                    : []),
                   { id: "co", label: "Company ID", value: meta.company_id },
                   { id: "charter", label: "Charter Revision", value: meta.charter_revision },
                   {
@@ -140,6 +161,7 @@ export function SettingsView() {
         title="Installed Business Modules"
         description="Industry-specific workload modules mounted dynamically above the core Company OS"
         variant="raised"
+        density="compact"
       >
         <List label="Registered business modules" divided>
           {REGISTERED_DOMAIN_MODULES.map((mod) => {

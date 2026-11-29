@@ -27,6 +27,7 @@ export interface ResidentHealth {
 export interface ControlPlaneMeta {
   control_plane_version: string;
   company_id: string;
+  company_name?: string | null;
   charter_revision: string;
   founder_id: string | null;
   store_key: string;
@@ -41,6 +42,15 @@ export interface ControlPlaneMeta {
   supported_projections: string[];
   supported_commands: Record<string, string[]>;
   resident_health?: ResidentHealth | null;
+}
+
+export interface LocalPreferences {
+  appearance?: "auto" | "light" | "dark";
+  material?: "neutral" | "paper" | "mist";
+  lastSeenSeq?: number;
+  lastMessagesSeq?: number;
+  sinceLastVisitDismissedSeq?: number;
+  notificationsEnabled?: boolean;
 }
 
 export interface AuditEventItem {

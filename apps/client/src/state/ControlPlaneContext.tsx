@@ -8,13 +8,54 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ApiError, fetchEventsNdjson, fetchMeta } from "../api/client";
+import {
+  ApiError,
+  fetchEventsNdjson,
+  fetchMeta,
+  readLocalPreferencesApi,
+  writeLocalPreferencesApi,
+} from "../api/client";
 import type { ControlPlaneMeta } from "../api/types";
 import { resolveActiveDomainModules, resolveHomeMode } from "../domains/registry";
 import { isMessagesPathname, splitRoute } from "../lib/routes";
+import { usePreferences } from "./PreferencesContext";
 import { useRouter } from "./RouterContext";
 
 export type LinkState = "connecting" | "live" | "stale" | "unauthorized" | "error";
+
+export interface SinceLastVisitSummary {
+  fromSeq: number;
+  toSeq: number;
+  totalEvents: number;
+  newApprovals: number;
+  newFills: number;
+  newRestrictions: number;
+  ceoReplies: number;
+}
+
+interface NativeNotifyPayload {
+  title: string;
+  body: string;
+  category: "approval" | "restriction" | "daemon_error";
+  route: string;
+}
+
+function postNativeNotification(payload: NativeNotifyPayload): void {
+  try {
+    const wk = (
+      window as unknown as {
+        webkit?: {
+          messageHandlers?: {
+            sdNotify?: { postMessage?: (msg: NativeNotifyPayload) => void };
+          };
+        };
+      }
+    ).webkit;
+    wk?.messageHandlers?.sdNotify?.postMessage?.(payload);
+  } catch {
+    // Ignore when running outside native macOS WebKit host.
+  }
+}
 
 export interface ControlPlaneContextValue {
   meta: ControlPlaneMeta | null;
@@ -25,6 +66,8 @@ export interface ControlPlaneContextValue {
   lastEventSeq: number;
   recentEventTypes: string[];
   unreadCeoReply: boolean;
+  sinceLastVisit: SinceLastVisitSummary | null;
+  dismissSinceLastVisit: () => void;
   getLastSeenSeq: (companyId: string, principalId?: string | null) => number;
   markSeenSeq: (
     companyId: string,
@@ -92,6 +135,13 @@ export function ControlPlaneProvider({
     clearPendingAskContextDirect,
   } = useRouter();
 
+  const {
+    hydrateFromHost,
+    notificationsEnabled,
+    sinceLastVisitDismissedSeq,
+    setSinceLastVisitDismissedSeq,
+  } = usePreferences();
+
   const [meta, setMeta] = useState<ControlPlaneMeta | null>(null);
   const [metaReady, setMetaReady] = useState(false);
   const [linkState, setLinkState] = useState<LinkState>("connecting");
@@ -100,6 +150,7 @@ export function ControlPlaneProvider({
   const [lastEventSeq, setLastEventSeq] = useState(0);
   const [recentEventTypes, setRecentEventTypes] = useState<string[]>([]);
   const [unreadCeoReply, setUnreadCeoReply] = useState(false);
+  const [sinceLastVisit, setSinceLastVisit] = useState<SinceLastVisitSummary | null>(null);
 
   const incarnationRef = useRef<string | null>(null);
   const companyIdRef = useRef<string | null>(null);
@@ -110,6 +161,11 @@ export function ControlPlaneProvider({
   linkStateRef.current = linkState;
   const metaReadyRef = useRef(metaReady);
   metaReadyRef.current = metaReady;
+  const notificationsEnabledRef = useRef(notificationsEnabled);
+  notificationsEnabledRef.current = notificationsEnabled;
+  const dismissedSeqRef = useRef(sinceLastVisitDismissedSeq);
+  dismissedSeqRef.current = sinceLastVisitDismissedSeq;
+  const lastNotifiedDaemonErrorRef = useRef<string | null>(null);
   const startupMsgCheckedRef = useRef<string | null>(null);
   const prevBootstrapLockedRef = useRef<boolean | undefined>(undefined);
   const clearListenersRef = useRef<Set<() => void>>(new Set());
@@ -137,16 +193,30 @@ export function ControlPlaneProvider({
 
   const markSeenSeq = useCallback(
     (companyId: string, principalId: string | null | undefined, seq: number): void => {
-      if (!companyId) return;
-      writeStoredSeq(lastSeenStorageKey(companyId, principalId), seq);
+      if (!companyId || !Number.isFinite(seq) || seq < 0) return;
+      const safe = Math.floor(seq);
+      writeStoredSeq(lastSeenStorageKey(companyId, principalId), safe);
+      void writeLocalPreferencesApi({ lastSeenSeq: safe });
     },
     []
   );
 
+  const dismissSinceLastVisit = useCallback(() => {
+    const currentSeq = lastSeqRef.current;
+    const companyId = companyIdRef.current;
+    if (companyId && currentSeq > 0) {
+      markSeenSeq(companyId, principalIdRef.current, currentSeq);
+      setSinceLastVisitDismissedSeq(currentSeq);
+    }
+    setSinceLastVisit(null);
+  }, [markSeenSeq, setSinceLastVisitDismissedSeq]);
+
   const markMessagesVisited = useCallback((seq: number): void => {
     const companyId = companyIdRef.current;
     if (companyId && Number.isFinite(seq) && seq >= 0) {
-      writeStoredSeq(lastMessagesStorageKey(companyId, principalIdRef.current), seq);
+      const safe = Math.floor(seq);
+      writeStoredSeq(lastMessagesStorageKey(companyId, principalIdRef.current), safe);
+      void writeLocalPreferencesApi({ lastMessagesSeq: safe });
     }
     setUnreadCeoReply(false);
   }, []);
@@ -172,6 +242,8 @@ export function ControlPlaneProvider({
       setLastError(reason);
       setRecentEventTypes([]);
       setUnreadCeoReply(false);
+      setSinceLastVisit(null);
+      lastNotifiedDaemonErrorRef.current = null;
       startupMsgCheckedRef.current = null;
       lastMetaLoadedAtRef.current = 0;
       clearPendingAskContextDirect();
@@ -226,30 +298,109 @@ export function ControlPlaneProvider({
         setLastError(null);
         setMetaReady(true);
 
+        const nextDaemonErr = nextMeta.resident_health?.last_error?.trim() || null;
+        if (
+          nextDaemonErr &&
+          nextDaemonErr !== lastNotifiedDaemonErrorRef.current &&
+          notificationsEnabledRef.current
+        ) {
+          lastNotifiedDaemonErrorRef.current = nextDaemonErr;
+          postNativeNotification({
+            title: "Sourdough Daemon Error",
+            body: nextDaemonErr.slice(0, 160),
+            category: "daemon_error",
+            route: "/daemon",
+          });
+        } else if (!nextDaemonErr) {
+          lastNotifiedDaemonErrorRef.current = null;
+        }
+
         const scopeKey = `${nextMeta.company_id}:${nextPrincipal ?? "unbound"}`;
         if (startupMsgCheckedRef.current !== scopeKey) {
           startupMsgCheckedRef.current = scopeKey;
-          const savedMsgSeq = readStoredSeq(
-            lastMessagesStorageKey(nextMeta.company_id, nextPrincipal)
-          );
-          if (savedMsgSeq > 0 && savedMsgSeq < nextMeta.event_seq) {
-            void fetchEventsNdjson(savedMsgSeq, 0, signal)
-              .then((events) => {
-                if (signal?.aborted) return;
-                if (events.some((e) => e.event_type === "ceo.message_replied")) {
-                  const sp = splitRoute(routeRef.current);
-                  const ch = new URLSearchParams(
-                    sp.search.startsWith("?") ? sp.search.slice(1) : sp.search
-                  ).get("channel");
-                  if (isMessagesPathname(sp.pathname) && (!ch || ch === "ceo-direct")) {
-                    markMessagesVisited(nextMeta.event_seq);
-                  } else {
-                    setUnreadCeoReply(true);
+          void readLocalPreferencesApi(signal).then((hostPrefs) => {
+            if (signal?.aborted) return;
+            if (hostPrefs) {
+              hydrateFromHost(hostPrefs);
+            }
+            const hostLastMsg =
+              typeof hostPrefs?.lastMessagesSeq === "number" ? hostPrefs.lastMessagesSeq : 0;
+            const localLastMsg = readStoredSeq(
+              lastMessagesStorageKey(nextMeta.company_id, nextPrincipal)
+            );
+            const savedMsgSeq = Math.max(hostLastMsg, localLastMsg);
+            if (savedMsgSeq > 0 && savedMsgSeq < nextMeta.event_seq) {
+              void fetchEventsNdjson(savedMsgSeq, 0, signal)
+                .then((events) => {
+                  if (signal?.aborted) return;
+                  if (events.some((e) => e.event_type === "ceo.message_replied")) {
+                    const sp = splitRoute(routeRef.current);
+                    const ch = new URLSearchParams(
+                      sp.search.startsWith("?") ? sp.search.slice(1) : sp.search
+                    ).get("channel");
+                    if (isMessagesPathname(sp.pathname) && (!ch || ch === "ceo-direct")) {
+                      markMessagesVisited(nextMeta.event_seq);
+                    } else {
+                      setUnreadCeoReply(true);
+                    }
                   }
-                }
-              })
-              .catch(() => undefined);
-          }
+                })
+                .catch(() => undefined);
+            }
+
+            const hostLastSeen =
+              typeof hostPrefs?.lastSeenSeq === "number" ? hostPrefs.lastSeenSeq : 0;
+            const localLastSeen = readStoredSeq(
+              lastSeenStorageKey(nextMeta.company_id, nextPrincipal)
+            );
+            const savedSeenSeq = Math.max(hostLastSeen, localLastSeen);
+            const hostDismissed =
+              typeof hostPrefs?.sinceLastVisitDismissedSeq === "number"
+                ? hostPrefs.sinceLastVisitDismissedSeq
+                : 0;
+            const effectiveDismissed = Math.max(hostDismissed, dismissedSeqRef.current);
+            if (
+              savedSeenSeq > 0 &&
+              savedSeenSeq < nextMeta.event_seq &&
+              effectiveDismissed < nextMeta.event_seq
+            ) {
+              void fetchEventsNdjson(savedSeenSeq, 0, signal)
+                .then((events) => {
+                  if (signal?.aborted || events.length === 0) return;
+                  let newApprovals = 0;
+                  let newFills = 0;
+                  let newRestrictions = 0;
+                  let ceoReplies = 0;
+                  for (const ev of events) {
+                    if (ev.event_type === "decision_question.opened") newApprovals += 1;
+                    else if (ev.event_type.includes("fill")) newFills += 1;
+                    else if (
+                      ev.event_type.includes("restriction") ||
+                      ev.event_type === "company.paused"
+                    ) {
+                      newRestrictions += 1;
+                    } else if (ev.event_type === "ceo.message_replied") {
+                      ceoReplies += 1;
+                    }
+                  }
+                  setSinceLastVisit({
+                    fromSeq: savedSeenSeq,
+                    toSeq: nextMeta.event_seq,
+                    totalEvents: events.length,
+                    newApprovals,
+                    newFills,
+                    newRestrictions,
+                    ceoReplies,
+                  });
+                })
+                .catch(() => undefined);
+            } else if (savedSeenSeq === 0 && nextMeta.event_seq > 0) {
+              writeStoredSeq(
+                lastSeenStorageKey(nextMeta.company_id, nextPrincipal),
+                nextMeta.event_seq
+              );
+            }
+          });
         }
 
         return nextMeta;
@@ -266,7 +417,7 @@ export function ControlPlaneProvider({
         metaInFlightCountRef.current = Math.max(0, metaInFlightCountRef.current - 1);
       }
     },
-    [clearData, markMessagesVisited, routeRef]
+    [clearData, hydrateFromHost, markMessagesVisited, routeRef]
   );
 
   // Redirect away from /bootstrap once bootstrap_locked clears.
@@ -413,6 +564,28 @@ export function ControlPlaneProvider({
                 setUnreadCeoReply(true);
               }
             }
+            if (notificationsEnabledRef.current) {
+              for (const ev of events) {
+                if (ev.event_type === "decision_question.opened") {
+                  postNativeNotification({
+                    title: "New Board Approval Required",
+                    body: `Approval request ${ev.entity_id} is awaiting your decision.`,
+                    category: "approval",
+                    route: `/approvals/${encodeURIComponent(ev.entity_id)}`,
+                  });
+                } else if (
+                  ev.event_type === "restriction.applied" ||
+                  ev.event_type === "company.paused"
+                ) {
+                  postNativeNotification({
+                    title: "Operational Restriction Applied",
+                    body: `Restriction ${ev.entity_id} is now active.`,
+                    category: "restriction",
+                    route: "/controls",
+                  });
+                }
+              }
+            }
             if (coalesceTimer !== null) {
               window.clearTimeout(coalesceTimer);
             }
@@ -475,6 +648,8 @@ export function ControlPlaneProvider({
       lastEventSeq,
       recentEventTypes,
       unreadCeoReply,
+      sinceLastVisit,
+      dismissSinceLastVisit,
       getLastSeenSeq,
       markSeenSeq,
       markMessagesVisited,
@@ -494,6 +669,8 @@ export function ControlPlaneProvider({
       lastEventSeq,
       recentEventTypes,
       unreadCeoReply,
+      sinceLastVisit,
+      dismissSinceLastVisit,
       getLastSeenSeq,
       markSeenSeq,
       markMessagesVisited,

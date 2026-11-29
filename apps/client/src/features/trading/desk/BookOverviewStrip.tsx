@@ -5,6 +5,7 @@ import {
   Card,
   DataTable,
   Inline,
+  Link,
   Notice,
   PageHeader,
   Stack,
@@ -18,7 +19,12 @@ import type {
   TradingDeskBookSummary,
   TradingDeskProjection,
 } from "../../../api/types";
-import { formatMinorCurrency, formatSignedPct, newCommandId } from "../../../lib/format";
+import {
+  formatMinorCurrency,
+  formatPlural,
+  formatSignedPct,
+  newCommandId,
+} from "../../../lib/format";
 import {
   useControlPlane,
   useOutbox,
@@ -56,9 +62,9 @@ function MiniSparkline({ points, label }: { points: ReturnPoint[]; label: string
   const max = Math.max(0, ...valid.map((v) => v.val));
   const span = Math.max(max - min, 0.2);
   const w = 180;
-  const h = 32;
+  const h = 24;
   const xAt = (idx: number) => 4 + (idx / Math.max(1, points.length - 1)) * (w - 8);
-  const yAt = (v: number) => 4 + ((max - v) / span) * (h - 8);
+  const yAt = (v: number) => 3 + ((max - v) / span) * (h - 6);
   const zeroY = yAt(0);
 
   const segments: string[] = [];
@@ -91,8 +97,8 @@ function roleBadgeProps(role: string): {
   tone: "brand" | "success" | "warning" | "neutral";
   label: string;
 } {
-  if (role === "nominated") return { tone: "brand", label: "Recommended for Live" };
-  if (role === "shadow") return { tone: "success", label: "Shadow Benchmark" };
+  if (role === "nominated") return { tone: "brand", label: "Recommended" };
+  if (role === "shadow") return { tone: "success", label: "Shadow" };
   if (role === "retired") return { tone: "neutral", label: "Retired" };
   return { tone: "neutral", label: "Active" };
 }
@@ -155,8 +161,11 @@ export function BookOverviewStrip({
   const pnlKpi = data.kpis.trading_pnl;
   const opexKpi = data.kpis.agent_llm_opex;
   const netKpi = data.kpis.company_net_pnl;
+  const hasCloseIssueBlock =
+    Boolean(netKpi.blocked_by_close_issues) || data.open_close_issues.length > 0;
+  const netBlocked = hasCloseIssueBlock || netKpi.status === "unavailable";
 
-  // Company Paper Books interactive switcher table (Paper Trading mode)
+  // Compact table fallback only when > 4 concurrent paper books exist.
   const bookCols: DataColumn[] = [
     { id: "book", label: "Paper Book & Strategy", kind: "identity" },
     { id: "role", label: "Status", kind: "role" },
@@ -170,13 +179,12 @@ export function BookOverviewStrip({
   const bookRows: DataRow[] = data.books.map((book: TradingDeskBookSummary) => {
     const isSelected = selectedBook?.binding_id === book.binding_id;
     const roleMeta = roleBadgeProps(book.role);
-    const bookReturnPct: number | null | undefined = book.return_pct;
     const returnTone =
-      bookReturnPct === null || bookReturnPct === undefined || !Number.isFinite(bookReturnPct)
+      !Number.isFinite(book.return_pct)
         ? "sd-tone-muted"
-        : bookReturnPct > 0
+        : book.return_pct > 0
           ? "sd-tone-pos"
-          : bookReturnPct < 0
+          : book.return_pct < 0
             ? "sd-tone-neg"
             : "sd-tone-muted";
 
@@ -189,7 +197,7 @@ export function BookOverviewStrip({
               <Text variant="body">{book.book_name}</Text>
               {isSelected ? (
                 <Badge tone="brand" variant="soft" dot={false}>
-                  Inspecting
+                  Active
                 </Badge>
               ) : null}
             </Inline>
@@ -205,14 +213,14 @@ export function BookOverviewStrip({
           </Badge>
         ),
         nav: (
-          <Stack gap={2}>
+          <Inline gap={6} align="center" justify="end">
             <Text className="sd-tabular">
               {formatMinorCurrency(book.nav_minor_units, book.currency)}
             </Text>
             <Text variant="meta" className={`sd-tabular ${returnTone}`}>
-              {formatSignedPct(bookReturnPct)}
+              {formatSignedPct(book.return_pct)}
             </Text>
-          </Stack>
+          </Inline>
         ),
         pnl: (
           <Text
@@ -236,7 +244,7 @@ export function BookOverviewStrip({
         soak: (
           <Inline gap={6} align="center" justify="end">
             <Text variant="meta" className="sd-tabular">
-              {book.fill_count} fills
+              {formatPlural(book.fill_count, "fill")}
             </Text>
             <Badge
               tone={book.soak_ready ? "success" : "warning"}
@@ -247,15 +255,18 @@ export function BookOverviewStrip({
             </Badge>
           </Inline>
         ),
-        action: (
+        action: isSelected ? (
+          <Text variant="meta" className="sd-tone-brand">
+            Inspecting
+          </Text>
+        ) : (
           <Button
-            emphasis={isSelected ? "filled" : "soft"}
-            tone={isSelected ? "brand" : "neutral"}
+            emphasis="quiet"
             size="compact"
             shape="pill"
             onClick={() => onSelectBook(book.binding_id)}
           >
-            {isSelected ? "Selected" : "Inspect"}
+            Inspect
           </Button>
         ),
       },
@@ -293,22 +304,18 @@ export function BookOverviewStrip({
                 {isReconciling ? "Syncing…" : "Sync Quotes"}
               </Button>
             ) : null}
-            <Button
-              emphasis="soft"
-              size="compact"
-              shape="pill"
-              onClick={() => navigate(isLive ? "/trading/paper" : "/trading/live")}
-            >
-              {isLive ? "Paper Trading" : "Live Trading"}
-            </Button>
-            <Button
-              emphasis="quiet"
-              size="compact"
-              shape="pill"
-              onClick={() => navigate("/trading/strategies")}
-            >
-              Strategies
-            </Button>
+            {!isLive && supportsOpenPaperBook ? (
+              <Button
+                emphasis={newBookOpen ? "quiet" : "soft"}
+                tone={newBookOpen ? "neutral" : "brand"}
+                size="compact"
+                shape="pill"
+                disabled={!canOpenPaperBook}
+                onClick={onToggleNewBook}
+              >
+                {newBookOpen ? "Close New Book" : "New Paper Book"}
+              </Button>
+            ) : null}
           </Inline>
         }
       />
@@ -316,53 +323,97 @@ export function BookOverviewStrip({
       {approvalsSlot}
       {newBookSlot}
 
+      {/* Compact Paper Book Switcher — 1-row selectable strip for 1..4 books */}
       {!isLive ? (
-        <Card
-          title="Company Paper Books"
-          description="Select any concurrent paper book to inspect its live equity curve, reconciliation bridge, positions, and execution tape"
-          variant="raised"
-          className="sd-ledger-card"
-          headerAction={
-            <Inline gap={6} align="center" wrap>
-              <Badge tone="neutral" variant="soft" dot={false}>
-                {data.books.length} {data.books.length === 1 ? "book" : "books"}
-              </Badge>
-              <Badge tone="success" variant="soft" dot={false}>
-                {data.governance.soak_ready_books_count} soak ready
-              </Badge>
-              {supportsOpenPaperBook ? (
-                <Button
-                  emphasis={newBookOpen ? "quiet" : "soft"}
-                  size="compact"
-                  shape="pill"
-                  disabled={!canOpenPaperBook}
-                  onClick={onToggleNewBook}
+        data.books.length === 0 ? (
+          <Notice title="No active company paper books" tone="neutral">
+            Open a paper book above to start concurrent simulated trading.
+          </Notice>
+        ) : data.books.length <= 4 ? (
+          <div
+            className="sd-book-strip"
+            role="tablist"
+            aria-label="Company paper books"
+          >
+            {data.books.map((book) => {
+              const isSelected = selectedBook?.binding_id === book.binding_id;
+              const roleMeta = roleBadgeProps(book.role);
+              const returnTone =
+                book.return_pct > 0
+                  ? "sd-tone-pos"
+                  : book.return_pct < 0
+                    ? "sd-tone-neg"
+                    : "sd-tone-muted";
+              return (
+                <button
+                  key={book.binding_id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className="sd-book-pill"
+                  data-selected={isSelected ? "true" : "false"}
+                  onClick={() => onSelectBook(book.binding_id)}
                 >
-                  {newBookOpen ? "Close New Book" : "New Paper Book"}
-                </Button>
-              ) : null}
-            </Inline>
-          }
-        >
-          {data.books.length > 0 ? (
+                  <div className="sd-book-pill-top">
+                    <Inline gap={6} align="center" wrap={false}>
+                      <Text variant="body" className="sd-book-pill-name">
+                        {book.book_name}
+                      </Text>
+                      <Badge
+                        tone={book.soak_ready ? "success" : roleMeta.tone}
+                        variant="soft"
+                        dot={false}
+                      >
+                        {book.soak_ready ? "Soak Ready" : roleMeta.label}
+                      </Badge>
+                    </Inline>
+                    <Text className={`sd-tabular ${returnTone}`}>
+                      {formatSignedPct(book.return_pct)}
+                    </Text>
+                  </div>
+                  <div className="sd-book-pill-meta">
+                    <Text variant="meta" className="sd-tabular">
+                      NAV {formatMinorCurrency(book.nav_minor_units, book.currency)}
+                    </Text>
+                    <Text variant="meta" className="sd-tabular">
+                      Exp {formatMinorCurrency(book.gross_exposure_minor_units, book.currency)} /{" "}
+                      {formatMinorCurrency(book.exposure_limit_minor_units, book.currency)} ·{" "}
+                      {formatPlural(book.fill_count, "fill")}
+                    </Text>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <Card
+            title="Company Paper Books"
+            variant="raised"
+            density="compact"
+            className="sd-ledger-card"
+            headerAction={
+              <Inline gap={6} align="center" wrap>
+                <Badge tone="neutral" variant="soft" dot={false}>
+                  {formatPlural(data.books.length, "book")}
+                </Badge>
+                <Badge tone="success" variant="soft" dot={false}>
+                  {data.governance.soak_ready_books_count} soak ready
+                </Badge>
+              </Inline>
+            }
+          >
             <DataTable
               caption="Concurrent company paper books"
               columns={bookCols}
               rows={bookRows}
             />
-          ) : (
-            <Notice title="No active company paper books" tone="neutral">
-              Open a paper book above or run{" "}
-              <span className="sd-mono">sourdough open-paper-book</span> to start
-              concurrent simulated trading.
-            </Notice>
-          )}
-        </Card>
+          </Card>
+        )
       ) : null}
 
       {activeLiveSlot}
 
-      {/* 4 Flagship KPI Cards — 100% Symmetric across Live Trading & Paper Trading */}
+      {/* 4 Flagship KPI Cards — Compact High-Density & Fail-Closed Net P&L */}
       <div className="sd-kpi-grid">
         <Card variant="raised" density="compact" className="sd-kpi-card">
           <Inline justify="between" align="center">
@@ -425,7 +476,7 @@ export function BookOverviewStrip({
           >
             {pnlKpi.value_minor !== null
               ? formatMinorCurrency(pnlKpi.value_minor, currency, { signed: true })
-              : "Gated"}
+              : "Standby"}
           </Text>
           <div className="sd-kpi-mid">
             <Text variant="meta" className="sd-tabular sd-tone-muted">
@@ -451,65 +502,101 @@ export function BookOverviewStrip({
               GL
             </Badge>
           </Inline>
-          <Text className="sd-kpi-value sd-tabular">
-            {opexKpi.status === "ok"
-              ? formatMinorCurrency(opexKpi.value_minor, currency)
-              : opexKpi.value_minor === null
-                ? "Unavailable"
-                : "$0.00"}
+          <Text
+            className={`sd-kpi-value sd-tabular ${
+              opexKpi.status !== "ok" || opexKpi.value_minor === null
+                ? "sd-tone-muted"
+                : ""
+            }`}
+          >
+            {opexKpi.status === "ok" && opexKpi.value_minor !== null
+              ? formatMinorCurrency(opexKpi.value_minor, opexKpi.currency || currency)
+              : "Unavailable"}
           </Text>
           <div className="sd-kpi-mid">
             <Text variant="meta" className="sd-tone-muted">
-              Shared company operating expense
+              {opexKpi.status === "ok"
+                ? "Posted company operating expense"
+                : "No opex journals posted yet"}
             </Text>
           </div>
           <Inline justify="between" align="center">
             <Text variant="meta">{opexKpi.source}</Text>
-            <Text variant="meta">{data.close_count} closes</Text>
+            <Text variant="meta">{formatPlural(data.close_count, "close")}</Text>
           </Inline>
         </Card>
 
         <Card variant="raised" density="compact" className="sd-kpi-card">
           <Inline justify="between" align="center">
-            <Text variant="meta">{isLive ? "Live Net P&L" : "Paper Net P&L"}</Text>
-            <Badge
-              tone={
-                netKpi.value_minor === null
-                  ? "neutral"
-                  : netKpi.value_minor >= 0
-                    ? "success"
-                    : "danger"
-              }
-              variant="soft"
-              dot={false}
-            >
-              {netKpi.value_minor === null ? "Standby" : "Reconciled"}
-            </Badge>
+            <Text variant="meta">
+              {isLive ? "Live Company Net P&L" : "Paper Company Net P&L"}
+            </Text>
+            {hasCloseIssueBlock ? (
+              <Badge tone="warning" variant="soft" dot={false}>
+                Close Issue
+              </Badge>
+            ) : (
+              <Badge
+                tone={
+                  netKpi.value_minor === null
+                    ? "neutral"
+                    : netKpi.value_minor >= 0
+                      ? "success"
+                      : "danger"
+                }
+                variant="soft"
+                dot={false}
+              >
+                {netKpi.value_minor === null ? "Standby" : "Reconciled"}
+              </Badge>
+            )}
           </Inline>
           <Text
             className={`sd-kpi-value sd-tabular ${
-              netKpi.value_minor === null
+              netBlocked || netKpi.value_minor === null
                 ? "sd-tone-muted"
                 : netKpi.value_minor >= 0
                   ? "sd-tone-pos"
                   : "sd-tone-neg"
             }`}
           >
-            {netKpi.value_minor !== null
-              ? formatMinorCurrency(netKpi.value_minor, currency, { signed: true })
-              : "Standby"}
+            {hasCloseIssueBlock
+              ? "Unavailable"
+              : netKpi.value_minor !== null
+                ? formatMinorCurrency(netKpi.value_minor, currency, { signed: true })
+                : netKpi.status === "unavailable"
+                  ? "Unavailable"
+                  : "Standby"}
           </Text>
           <div className="sd-kpi-mid">
-            <Text variant="meta" className="sd-tone-muted">
-              {selectedBook
-                ? `Cash ${formatMinorCurrency(selectedBook.cash_minor_units, currency)}`
-                : "No capital deployed"}
-            </Text>
+            {hasCloseIssueBlock ? (
+              <Link
+                href="/finance"
+                emphasis="quiet"
+                size="compact"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate("/finance");
+                }}
+              >
+                {formatPlural(
+                  netKpi.open_close_issues_count ?? data.open_close_issues.length,
+                  "open close issue"
+                )}{" "}
+                → Finance
+              </Link>
+            ) : (
+              <Text variant="meta" className="sd-tone-muted">
+                {selectedBook
+                  ? `Cash ${formatMinorCurrency(selectedBook.cash_minor_units, currency)}`
+                  : "No capital deployed"}
+              </Text>
+            )}
           </div>
           <Inline justify="between" align="center">
             <Text variant="meta">{netKpi.source}</Text>
             <Text variant="meta" className="sd-tabular">
-              {selectedBook ? `${selectedBook.fill_count} fills` : "0 fills"}
+              {selectedBook ? formatPlural(selectedBook.fill_count, "fill") : "0 fills"}
             </Text>
           </Inline>
         </Card>

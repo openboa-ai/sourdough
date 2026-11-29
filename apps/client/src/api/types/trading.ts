@@ -15,6 +15,8 @@ export interface PnlBridgeStep {
   label: string;
   amount_minor: number | null;
   status: "ok" | "unavailable";
+  group?: "trading" | "company";
+  kind?: "detail" | "subtotal" | "total";
 }
 
 export interface OrderFillItem {
@@ -415,6 +417,8 @@ export interface TradingDeskProjection {
       currency: string;
       status: string;
       source: string;
+      blocked_by_close_issues?: boolean;
+      open_close_issues_count?: number;
     };
   };
   cumulative_return_series: ReturnPoint[];

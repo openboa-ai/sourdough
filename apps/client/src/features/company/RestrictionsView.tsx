@@ -32,7 +32,7 @@ import {
   usePendingApprovals,
 } from "../../components/ContextualApprovalCard";
 import { ControlledInlineConfirm } from "../../components/ControlledInlineConfirm";
-import { formatRelativeNs, newCommandId } from "../../lib/format";
+import { formatPlural, formatRelativeNs, newCommandId } from "../../lib/format";
 import { useControlPlane, useOutbox } from "../../state/store";
 
 function isControlApproval(q: ApprovalQuestionItem): boolean {
@@ -187,7 +187,7 @@ export function RestrictionsView() {
   }));
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader
         title="Controls"
         detail="Operational stops, risk gates, and cause-scoped restrictions tracked independently"
@@ -198,7 +198,7 @@ export function RestrictionsView() {
               tone="danger"
               size="compact"
               shape="pill"
-              disabled={!canWrite && !isPausePending}
+              disabled={(!canWrite || !canPauseCompany) && !isPausePending}
               onClick={() => setAddPauseOpen((v) => !v)}
             >
               Add Operational Stop
@@ -223,7 +223,7 @@ export function RestrictionsView() {
               : "Adds a distinct operational restriction cause without disturbing existing stops.",
             confirmLabel: "Apply Operational Stop",
             destructive: true,
-            available: canWrite || isPausePending,
+            available: (canWrite || isPausePending) && canPauseCompany,
             requireReason: true,
             defaultReason: "Board operational hold pending review",
             whatChanges: [
@@ -533,7 +533,7 @@ export function RestrictionsView() {
                                   tone="brand"
                                   size="compact"
                                   shape="pill"
-                                  disabled={!canWrite && !isThisClearPending}
+                                  disabled={(!canWrite || !canResumeCompany) && !isThisClearPending}
                                   onClick={() =>
                                     setClearingCause(
                                       clearingCause?.restriction_id === cause.restriction_id
@@ -568,7 +568,9 @@ export function RestrictionsView() {
                                     confirmLabel: `Clear ${cause.restriction_id}`,
                                     destructive: false,
                                     available:
-                                      (canWrite || isThisClearPending) && cause.operator_releasable,
+                                      (canWrite || isThisClearPending) &&
+                                      canResumeCompany &&
+                                      cause.operator_releasable,
                                     requireReason: true,
                                     defaultReason: `Board cleared ${cause.restriction_id} after verification`,
                                     whatChanges: [
@@ -580,7 +582,7 @@ export function RestrictionsView() {
                                     whatStaysUntouched: [
                                       {
                                         label: "Other active stops",
-                                        value: `${Math.max(data.active_causes.length - 1, 0)} competing cause(s) untouched`,
+                                        value: `${formatPlural(Math.max(data.active_causes.length - 1, 0), "competing cause")} untouched`,
                                       },
                                     ],
                                     technicalDetails: [

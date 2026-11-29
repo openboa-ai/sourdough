@@ -22,6 +22,7 @@ import { PortfolioChart } from "../../../components/PortfolioChart";
 import {
   formatMinorCurrency,
   formatNsClock,
+  formatPlural,
   formatRelativeNs,
   normalizeToNs,
 } from "../../../lib/format";
@@ -44,14 +45,9 @@ function formatTs(ns: number | null | undefined): string {
 }
 
 function formatWholeCurrency(major: number, currency: string): string {
-  const safeCurrency = /^[A-Z]{3}$/.test(currency) ? currency : "USD";
-  const isWhole = Math.abs(major - Math.round(major)) < 0.005;
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: safeCurrency,
-    minimumFractionDigits: isWhole ? 0 : 2,
-    maximumFractionDigits: isWhole ? 0 : 2,
-  }).format(major);
+  const minor = Math.round(major * 100);
+  const formatted = formatMinorCurrency(minor, currency);
+  return formatted.endsWith(".00") ? formatted.slice(0, -3) : formatted;
 }
 
 export interface PositionsOrdersTabsProps {
@@ -123,31 +119,47 @@ export function PositionsOrdersTabs({
       ? Math.round((exposureUsedMajor / exposureLimitMajor) * 100)
       : 0;
 
-  // Two-Layer P&L Reconciliation Facts
-  const reconciliationFacts: Fact[] = data.pnl_reconciliation_bridge.map((step) => ({
-    id: step.step,
-    label: step.label,
-    value: (
-      <Text
-        variant="body"
-        className={`sd-tabular ${
-          step.status === "unavailable" || step.amount_minor === null
-            ? "sd-tone-muted"
-            : step.amount_minor > 0
-              ? "sd-tone-pos"
-              : step.amount_minor < 0
-                ? "sd-tone-neg"
-                : ""
-        }`}
-      >
-        {step.status === "unavailable"
-          ? "Unavailable"
-          : formatMinorCurrency(step.amount_minor, currency, {
-              signed: step.step !== "agent_llm_opex" && step.step !== "trading_fees",
-            })}
-      </Text>
-    ),
-  }));
+  // Two-Layer P&L Reconciliation Facts — cleanly grouped (Trading Book vs Company Net)
+  const tradingBridgeSteps = data.pnl_reconciliation_bridge.filter(
+    (step) => step.group !== "company"
+  );
+  const companyBridgeSteps = data.pnl_reconciliation_bridge.filter(
+    (step) => step.group === "company"
+  );
+  const renderBridgeFact = (step: TradingDeskProjection["pnl_reconciliation_bridge"][number]): Fact => {
+    const isDetail = step.kind === "detail";
+    const isTotal = step.kind === "total" || step.kind === "subtotal";
+    return {
+      id: step.step,
+      label: isDetail ? `↳ ${step.label}` : step.label,
+      value: (
+        <Text
+          variant={isDetail ? "meta" : "body"}
+          className={`sd-tabular ${isTotal ? "sd-bridge-total" : ""} ${
+            step.status === "unavailable" || step.amount_minor === null
+              ? "sd-tone-muted"
+              : step.amount_minor > 0
+                ? "sd-tone-pos"
+                : step.amount_minor < 0
+                  ? "sd-tone-neg"
+                  : ""
+          }`}
+        >
+          {step.status === "unavailable" || step.amount_minor === null
+            ? "Unavailable"
+            : formatMinorCurrency(step.amount_minor, currency, {
+                signed: step.step !== "agent_llm_opex" && step.step !== "trading_fees",
+              })}
+        </Text>
+      ),
+    };
+  };
+  const tradingBridgeFacts: Fact[] = tradingBridgeSteps.map(renderBridgeFact);
+  const companyBridgeFacts: Fact[] = companyBridgeSteps.map(renderBridgeFact);
+  const reconciliationFacts: Fact[] =
+    companyBridgeFacts.length > 0
+      ? [...tradingBridgeFacts, ...companyBridgeFacts]
+      : data.pnl_reconciliation_bridge.map(renderBridgeFact);
 
   // Open Positions Table (Identical in Live & Paper)
   const positionCols: DataColumn[] = [
@@ -366,7 +378,7 @@ export function PositionsOrdersTabs({
           }
         />
 
-        <Stack gap={16}>
+        <Stack gap={12}>
           <Card
             title="Two-Layer P&L Reconciliation"
             description={
@@ -375,9 +387,17 @@ export function PositionsOrdersTabs({
                 : "Simulated paper book vs Company operating costs"
             }
             variant="raised"
+            density="compact"
+            headerAction={
+              data.open_close_issues.length > 0 ? (
+                <Badge tone="warning" variant="soft" dot={false}>
+                  Close Issue
+                </Badge>
+              ) : undefined
+            }
           >
             {reconciliationFacts.length > 0 ? (
-              <Stack gap={12}>
+              <Stack gap={8}>
                 <RecordFacts
                   source={
                     selectedBook
@@ -388,8 +408,22 @@ export function PositionsOrdersTabs({
                   facts={reconciliationFacts}
                 />
                 {data.open_close_issues.length > 0 ? (
-                  <Notice title="Open accounting close issue" tone="warning">
-                    Company Net P&amp;L reflects open close discrepancies until settled.
+                  <Notice
+                    title="Company Net P&L unavailable"
+                    tone="warning"
+                    action={
+                      <Button
+                        emphasis="quiet"
+                        size="compact"
+                        shape="pill"
+                        onClick={() => navigate("/finance")}
+                      >
+                        Open Finance
+                      </Button>
+                    }
+                  >
+                    {formatPlural(data.open_close_issues.length, "open accounting close issue")}{" "}
+                    must be reconciled before Company Net P&amp;L is reported.
                   </Notice>
                 ) : null}
               </Stack>
@@ -451,7 +485,7 @@ export function PositionsOrdersTabs({
             ) : (
               <Text variant="help">
                 {isLive
-                  ? `${data.governance.live_candidates.length} candidate venue(s) registered. Exposure cap enforces hard notional limits once activated.`
+                  ? `${formatPlural(data.governance.live_candidates.length, "candidate venue")} registered. Exposure cap enforces hard notional limits once activated.`
                   : "No active exposure limit bound."}
               </Text>
             )}
@@ -470,6 +504,7 @@ export function PositionsOrdersTabs({
               : "No paper book selected"
         }
         variant="raised"
+        density="compact"
         className="sd-ledger-card"
         headerAction={
           <Badge tone="neutral" variant="soft" dot={false}>
@@ -503,6 +538,7 @@ export function PositionsOrdersTabs({
               : "Simulated fills reconcile here as paper orders execute"
         }
         variant="raised"
+        density="compact"
         className="sd-ledger-card"
         headerAction={
           <Inline gap={8} align="center" wrap>

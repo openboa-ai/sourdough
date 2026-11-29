@@ -244,4 +244,84 @@ describe("state/OutboxContext command state machine", () => {
     });
     expect(result.current.outbox.controlsLocked).toBe(true);
   });
+
+  it("polls accepted commands automatically until terminal applied state unlocks controls", async () => {
+    let lookupCalls = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.startsWith("/api/v1/meta")) {
+        return new Response(JSON.stringify(MOCK_META), { status: 200 });
+      }
+      if (url.startsWith("/api/v1/events")) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      if (url === "/api/local/pending" && method === "GET") {
+        return new Response(JSON.stringify({ pending: null }), { status: 200 });
+      }
+      if (url === "/api/local/pending" && (method === "PUT" || method === "DELETE")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url === "/api/v1/commands" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            company_id: "co-outbox-1",
+            command_id: "cmd-outbox-1",
+            command_type: "post_ceo_message",
+            state: "accepted",
+            disposition: "accepted",
+          }),
+          { status: 202 }
+        );
+      }
+      if (url.startsWith("/api/v1/commands/cmd-outbox-1") && method === "GET") {
+        lookupCalls += 1;
+        return new Response(
+          JSON.stringify({
+            company_id: "co-outbox-1",
+            command_id: "cmd-outbox-1",
+            command_type: "post_ceo_message",
+            state: lookupCalls >= 2 ? "applied" : "accepted",
+            disposition: lookupCalls >= 2 ? "applied" : "accepted",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    function fastPollWrapper({ children }: { children: ReactNode }) {
+      return (
+        <PreferencesProvider>
+          <RouterProvider>
+            <ControlPlaneProvider onClearCache={clearProjectionCache}>
+              <OutboxProvider acceptedPollDelayMs={15}>{children}</OutboxProvider>
+            </ControlPlaneProvider>
+          </RouterProvider>
+        </PreferencesProvider>
+      );
+    }
+
+    const { result } = renderHook(() => useOutbox(), { wrapper: fastPollWrapper });
+    await waitFor(() => expect(result.current.canWrite).toBe(true));
+
+    await act(async () => {
+      const outcome = await result.current.dispatchCommand(SAMPLE_INTENT);
+      expect(outcome).toBe("accepted");
+    });
+
+    await waitFor(
+      () => {
+        expect(result.current.outbox.lifecycle).toBe("applied");
+      },
+      { timeout: 2000 }
+    );
+    expect(lookupCalls).toBeGreaterThanOrEqual(2);
+    expect(result.current.controlsLocked).toBe(false);
+  });
 });

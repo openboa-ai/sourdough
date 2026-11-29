@@ -10,6 +10,20 @@ export interface AgentSandboxActivitySummary {
   gross_exposure_minor_units: number;
 }
 
+export type AgentWaitingOn =
+  | {
+      kind: "peer";
+      agent_id: string;
+      agent_name: string;
+      request_id: string;
+      question: string;
+    }
+  | {
+      kind: "board";
+      question_id: string;
+      title: string;
+    };
+
 export interface AgentNodeItem {
   agent_id: string;
   display_name: string;
@@ -18,6 +32,7 @@ export interface AgentNodeItem {
   avatar_variant: AgentVariant;
   avatar_state: GazeState;
   live_status: string;
+  waiting_on?: AgentWaitingOn | null;
   archived: boolean;
   current_task: string;
   active_run: {

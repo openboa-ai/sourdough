@@ -16,6 +16,7 @@ import {
   pillDisplayText,
   placeEdgePills,
   rectsIntersect,
+  segmentIntersectsRect,
   summarizeAgentStatuses,
   tierFromWidth,
   type Rect,
@@ -488,6 +489,37 @@ describe("agents/graph/layout", () => {
       expect(formatRelativeTimestamp(null)).toBe("Unavailable");
       expect(formatRelativeTimestamp(undefined)).toBe("Unavailable");
       expect(formatRelativeTimestamp(0)).toBe("Unavailable");
+    });
+
+    it("detects leader segment intersections with cards and supports blocked/archived filters", () => {
+      const card = { left: 100, top: 100, right: 200, bottom: 200 };
+      expect(segmentIntersectsRect(50, 150, 250, 150, card)).toBe(true);
+      expect(segmentIntersectsRect(50, 50, 250, 50, card)).toBe(false);
+      expect(segmentIntersectsRect(150, 150, 160, 160, card)).toBe(true);
+      expect(segmentIntersectsRect(210, 50, 250, 250, card)).toBe(false);
+
+      const blocked = makeNode({
+        agent_id: "blk",
+        live_status: "blocked",
+      });
+      const archived = makeNode({
+        agent_id: "arc",
+        archived: true,
+        live_status: "ready",
+      });
+      expect(Array.from(filterMatchingAgentIds([blocked, archived], "", "blocked"))).toEqual([
+        "blk",
+      ]);
+      expect(Array.from(filterMatchingAgentIds([blocked, archived], "", "archived"))).toEqual([
+        "arc",
+      ]);
+      expect(summarizeAgentStatuses([blocked, archived])).toEqual({
+        workingCount: 0,
+        waitingCount: 0,
+        readyCount: 0,
+        blockedCount: 1,
+        archivedCount: 1,
+      });
     });
   });
 });

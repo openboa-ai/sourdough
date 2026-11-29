@@ -16,7 +16,7 @@ import {
 } from "@openboa/yogurt";
 import { normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentNodeItem } from "../../../api/types";
-import { formatMinorCurrency } from "../../../lib/format";
+import { formatLiveStatusLabel, formatMinorCurrency } from "../../../lib/format";
 import { statusToneFor, type StatusFilter } from "./layout";
 
 export interface AgentListTableProps {
@@ -91,7 +91,9 @@ export function AgentListTable({
               />
             ),
             status: (
-              <Status tone={statusToneFor(node.live_status)}>{node.live_status}</Status>
+              <Status tone={statusToneFor(node.live_status)}>
+                {formatLiveStatusLabel(node.live_status, node.waiting_on, node.archived)}
+              </Status>
             ),
             task: (
               <Stack gap={4}>
@@ -143,7 +145,7 @@ export function AgentListTable({
   );
 
   return (
-    <Card title="All Company Agents" variant="raised" className="sd-ledger-card">
+    <Card title="All Company Agents" variant="raised" density="compact" className="sd-ledger-card">
       {filteredNodes.length === 0 ? (
         <EmptyResult query={query || statusFilter} onClear={onClearFilter} />
       ) : (

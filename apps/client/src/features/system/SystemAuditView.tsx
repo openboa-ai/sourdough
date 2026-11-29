@@ -9,7 +9,6 @@ import {
   FilterBar,
   Inline,
   List,
-  Navbar,
   PageHeader,
   RecordFacts,
   Result,
@@ -22,9 +21,12 @@ import {
 } from "@openboa/yogurt";
 import type { SystemAuditProjection } from "../../api/types";
 import { useProjection } from "../../api/useProjection";
-import { SpaBreadcrumb } from "../../components/SpaBreadcrumb";
-import { formatDeadlineNs, formatNsClock, formatNsWithClock } from "../../lib/format";
-import { useControlPlane, useRouter } from "../../state/store";
+import {
+  formatDeadlineNs,
+  formatFutureNsWithClock,
+  formatNsClock,
+} from "../../lib/format";
+import { useControlPlane } from "../../state/store";
 import { DaemonDiagnosticsPanel } from "./DaemonDiagnosticsPanel";
 
 const AUDIT_DOMAINS = [
@@ -48,7 +50,6 @@ export function SystemAuditView({
   embedded?: boolean;
   mode?: "audit" | "daemon";
 } = {}) {
-  const { navigate, registerEscapeBack } = useRouter();
   const { meta } = useControlPlane();
   const effectiveDaemon = mode === "daemon";
   const { data, loading, error, refetch } =
@@ -67,11 +68,6 @@ export function SystemAuditView({
       setSelectedDomain("all");
     }
   }, [tradingActive, selectedDomain]);
-
-  useEffect(() => {
-    if (!effectiveDaemon || embedded) return;
-    return registerEscapeBack("/audit", "system-daemon-entry");
-  }, [effectiveDaemon, embedded, registerEscapeBack]);
 
   const filteredEvents = useMemo(() => {
     const events = data?.events ?? [];
@@ -158,7 +154,9 @@ export function SystemAuditView({
     },
   }));
 
-  const bindById = new Map(data.board_bindings.map((b) => [b.principal_id, b]));
+  const bindingRowId = (b: { principal_id: string; binding_revision: number }) =>
+    `${b.principal_id}:${b.binding_revision}`;
+  const bindById = new Map(data.board_bindings.map((b) => [bindingRowId(b), b]));
   const bindCols: DataColumn[] = [
     {
       id: "principal",
@@ -193,7 +191,7 @@ export function SystemAuditView({
     },
   ];
   const bindRows: DataRow[] = data.board_bindings.map((b) => ({
-    id: b.principal_id,
+    id: bindingRowId(b),
     cells: {
       principal: <Text className="sd-mono">{b.principal_id}</Text>,
       role: (
@@ -264,7 +262,7 @@ export function SystemAuditView({
       source: <Text className="sd-mono">{c.source_identity ?? "None"}</Text>,
       due: (
         <Text className="sd-tabular">
-          {c.due_at_ns === null ? "Not scheduled" : formatNsWithClock(c.due_at_ns)}
+          {c.due_at_ns === null ? "Not scheduled" : formatFutureNsWithClock(c.due_at_ns)}
         </Text>
       ),
       status: (
@@ -338,22 +336,24 @@ export function SystemAuditView({
     </Card>
   );
 
+  const armedConditionsCount = data.conditions.filter((c) => c.status === "armed").length;
   const conditionsCard = (
     <Card
-      title={`Armed Work Conditions (${data.conditions.length})`}
+      title={`Work Conditions (${armedConditionsCount} armed / ${data.conditions.length} total)`}
       variant="raised"
+      density="compact"
       className="sd-ledger-card"
     >
       {condRows.length === 0 ? (
-        <Text variant="help">No armed work conditions registered.</Text>
+        <Text variant="help">No work conditions registered.</Text>
       ) : (
-        <DataTable caption="Armed work conditions" columns={condCols} rows={condRows} />
+        <DataTable caption="Work conditions" columns={condCols} rows={condRows} />
       )}
     </Card>
   );
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       {embedded ? (
         effectiveDaemon ? (
           <>
@@ -371,20 +371,8 @@ export function SystemAuditView({
         ) : null
       ) : effectiveDaemon ? (
         <>
-          <Navbar
-            variant="back"
-            label="Back to Audit"
-            onBack={() => navigate("/audit", { focusReturnId: "system-daemon-entry" })}
-          />
-          <SpaBreadcrumb
-            focusReturnId="system-daemon-entry"
-            items={[
-              { id: "audit", label: "Audit", href: "/audit" },
-              { id: "daemon", label: "Daemon Diagnostics", href: "/audit?tab=daemon" },
-            ]}
-          />
           <PageHeader
-            title="Daemon Diagnostics"
+            title="Daemon"
             detail="Single-writer UDS runtime identity, Always-On scheduler health, Board authority bindings, and active fencing leases"
           />
           <DaemonDiagnosticsPanel
@@ -399,78 +387,59 @@ export function SystemAuditView({
           {conditionsCard}
         </>
       ) : (
-        <>
-          <PageHeader
-            title="Audit"
-            detail="Append-only redacted audit stream, armed work conditions, active fencing leases, and Board authority bindings"
-            action={
-              <Inline gap={8} align="center">
-                <Button
-                  emphasis="soft"
-                  size="compact"
-                  shape="pill"
-                  data-focus-id="system-daemon-entry"
-                  onClick={() =>
-                    navigate("/audit?tab=daemon", { focusReturnId: "system-daemon-entry" })
-                  }
-                >
-                  Daemon Diagnostics
-                </Button>
-              </Inline>
-            }
-          />
-          <div className="sd-split-equal">
-            {runtimeCard}
-            {fencesCard}
-          </div>
-          {bindingsCard}
-          {conditionsCard}
-        </>
+        <PageHeader
+          title="Audit Log"
+          detail="Append-only redacted audit stream and registered wake conditions"
+        />
       )}
 
-      {!embedded || !effectiveDaemon ? (
-        <Card
-          title="Append-Only Redacted Audit Events"
-          variant="raised"
-          className="sd-ledger-card"
-        >
-          <Stack gap={12}>
-            <Inline gap={6} wrap>
-              {visibleAuditDomains.map((domain) => (
-                <Button
-                  key={domain}
-                  size="compact"
-                  shape="pill"
-                  emphasis={selectedDomain === domain ? "filled" : "soft"}
-                  onClick={() => setSelectedDomain(domain)}
-                >
-                  {domain === "all" ? "All" : domain}
-                </Button>
-              ))}
-            </Inline>
-            <FilterBar
-              label="Filter audit log"
-              hiddenLabel
-              placeholder="Filter by domain, event type, or entity..."
-              size="compact"
-              query={auditQuery}
-              onQueryChange={setAuditQuery}
-            />
-            {data.events.length === 0 ? (
-              <Text variant="help">No audit events recorded yet.</Text>
-            ) : evRows.length === 0 ? (
-              <EmptyResult
-                query={auditQuery || selectedDomain}
-                onClear={() => {
-                  setAuditQuery("");
-                  setSelectedDomain("all");
-                }}
+      {!effectiveDaemon ? (
+        <>
+          <Card
+            title="Append-Only Redacted Audit Events"
+            variant="raised"
+            density="compact"
+            className="sd-ledger-card"
+          >
+            <Stack gap={8}>
+              <Inline gap={6} wrap>
+                {visibleAuditDomains.map((domain) => (
+                  <Button
+                    key={domain}
+                    size="compact"
+                    shape="pill"
+                    emphasis={selectedDomain === domain ? "filled" : "soft"}
+                    onClick={() => setSelectedDomain(domain)}
+                  >
+                    {domain === "all" ? "All" : domain}
+                  </Button>
+                ))}
+              </Inline>
+              <FilterBar
+                label="Filter audit log"
+                hiddenLabel
+                placeholder="Filter by domain, event type, or entity..."
+                size="compact"
+                query={auditQuery}
+                onQueryChange={setAuditQuery}
               />
-            ) : (
-              <DataTable caption="Audit events" columns={evCols} rows={evRows} />
-            )}
-          </Stack>
-        </Card>
+              {data.events.length === 0 ? (
+                <Text variant="help">No audit events recorded yet.</Text>
+              ) : evRows.length === 0 ? (
+                <EmptyResult
+                  query={auditQuery || selectedDomain}
+                  onClear={() => {
+                    setAuditQuery("");
+                    setSelectedDomain("all");
+                  }}
+                />
+              ) : (
+                <DataTable caption="Audit events" columns={evCols} rows={evRows} />
+              )}
+            </Stack>
+          </Card>
+          {!embedded ? conditionsCard : null}
+        </>
       ) : null}
     </Stack>
   );

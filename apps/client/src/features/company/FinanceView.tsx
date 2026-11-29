@@ -28,8 +28,10 @@ import {
 import type { FinanceProjection } from "../../api/types";
 import { useProjection } from "../../api/useProjection";
 import {
+  formatHumanAccountLabel,
   formatMinorCurrency,
   formatNsWithClock,
+  formatPlural,
   formatRelativeNs,
 } from "../../lib/format";
 import {
@@ -40,17 +42,42 @@ import {
 } from "../../views/tableUtils";
 
 function formatIssueLine(issue: Record<string, unknown>, idx: number): string {
-  const code = typeof issue.code === "string" ? issue.code : null;
-  const reference = typeof issue.reference === "string" ? issue.reference : null;
-  const owner = typeof issue.owner === "string" ? issue.owner : null;
-  const detail =
-    typeof issue.reason === "string"
-      ? issue.reason
-      : typeof issue.detail === "string"
-        ? issue.detail
+  const reasonLabel =
+    typeof issue.reason_label === "string" && issue.reason_label.trim()
+      ? issue.reason_label.trim()
+      : typeof issue.reason === "string" && issue.reason.trim()
+        ? issue.reason.trim()
+        : typeof issue.detail === "string" && issue.detail.trim()
+          ? issue.detail.trim()
+          : typeof issue.code === "string"
+            ? issue.code.replace(/_/g, " ")
+            : null;
+  const referenceLabel =
+    typeof issue.reference_label === "string" && issue.reference_label.trim()
+      ? issue.reference_label.trim()
+      : typeof issue.reference === "string" && issue.reference.trim()
+        ? issue.reference.trim()
         : null;
-  const parts = [code, reference, owner, detail].filter(Boolean);
+  const ownerLabel =
+    typeof issue.owner_name === "string" && issue.owner_name.trim()
+      ? issue.owner_name.trim()
+      : typeof issue.owner === "string" && issue.owner.trim()
+        ? issue.owner.trim()
+        : null;
+  const periodLabel =
+    typeof issue.period === "string" && issue.period.trim() ? issue.period.trim() : null;
+  const parts = [reasonLabel, referenceLabel, ownerLabel ? `Owner: ${ownerLabel}` : null, periodLabel].filter(Boolean);
   return parts.length > 0 ? parts.join(" · ") : `Issue #${idx + 1}: ${JSON.stringify(issue)}`;
+}
+
+function formatCloseStatusLabel(status: string, issueCount: number): string {
+  if (issueCount > 0 || status === "issues_open" || status === "open_issues") {
+    return "Open Issues";
+  }
+  if (status === "closed" || status === "reconciled" || status === "clean") {
+    return "Closed";
+  }
+  return status.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 function formatStatementPayloadFacts(
@@ -213,10 +240,18 @@ export function FinanceView() {
   const balRows: DataRow[] = data.account_balances.map((b) => {
     const currency = b.currency ?? "USD";
     const unitsPerWhole = b.units_per_whole ?? 100;
+    const humanLabel = formatHumanAccountLabel(b.account);
     return {
       id: balanceRowId(b),
       cells: {
-        acct: b.account,
+        acct: (
+          <Stack gap={2}>
+            <Text variant="body">{humanLabel}</Text>
+            <Text variant="meta" className="sd-mono">
+              {b.account}
+            </Text>
+          </Stack>
+        ),
         currency: (
           <Badge tone="neutral" variant="outline" dot={false}>
             {currency}
@@ -265,22 +300,20 @@ export function FinanceView() {
           : "Double-entry general ledger and period accounting closes";
 
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader title="Finance" detail={financeDetail} />
 
       {data.open_close_issues.length > 0 ? (
         <Notice title="Accounting close contains open issues" tone="warning" urgent>
           <Stack gap={6}>
             <Text variant="body">
-              {data.open_close_issues.length} unresolved cost or valuation item(s). Company Net
-              P&amp;L stays explicitly Unavailable until closed cleanly.
+              {formatPlural(data.open_close_issues.length, "unresolved cost or valuation item")}.
+              Company Net P&amp;L stays explicitly Unavailable until closed cleanly.
             </Text>
             <List label="Open close issues" divided>
               {data.open_close_issues.map((issue, idx) => (
                 <li key={idx} className="yg-list-item sd-list-row-padded">
-                  <Text variant="meta" className="sd-mono">
-                    {formatIssueLine(issue, idx)}
-                  </Text>
+                  <Text variant="body">{formatIssueLine(issue, idx)}</Text>
                 </li>
               ))}
             </List>
@@ -292,6 +325,7 @@ export function FinanceView() {
         <Card
           title="General Ledger Account Balances"
           variant="raised"
+          density="compact"
           className="sd-ledger-card"
         >
           {balRows.length === 0 ? (
@@ -376,11 +410,11 @@ export function FinanceView() {
                           <Text className="sd-tabular">{c.period ?? "Unspecified"}</Text>
                         </td>
                         <td data-kind="text" data-align="start">
-                          {c.scope}
+                          {c.scope_label ?? c.scope}
                         </td>
                         <td data-kind="role" data-align="start">
                           <Badge tone={c.issues.length > 0 ? "warning" : "success"} dot={false}>
-                            {c.status}
+                            {formatCloseStatusLabel(c.status, c.issues.length)}
                           </Badge>
                         </td>
                         <td data-kind="text" data-align="start">

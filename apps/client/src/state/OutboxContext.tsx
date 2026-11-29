@@ -54,7 +54,13 @@ export interface OutboxContextValue {
 
 const OutboxContext = createContext<OutboxContextValue | null>(null);
 
-export function OutboxProvider({ children }: { children: ReactNode }) {
+export function OutboxProvider({
+  children,
+  acceptedPollDelayMs = 1500,
+}: {
+  children: ReactNode;
+  acceptedPollDelayMs?: number;
+}) {
   const { hostLocked } = usePreferences();
   const { subscribePathChange } = useRouter();
   const {
@@ -413,6 +419,39 @@ export function OutboxProvider({ children }: { children: ReactNode }) {
         : prev
     );
   }, []);
+
+  // Automatically poll receipt status while a command is in "accepted" so controls
+  // never deadlock if the daemon finishes asynchronously after an initial accepted ack.
+  useEffect(() => {
+    if (outbox.lifecycle !== "accepted" || !outbox.intent || linkState !== "live") {
+      return;
+    }
+    let active = true;
+    let attempt = 0;
+    let timer: number | null = null;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      const delay = attempt < 4 ? acceptedPollDelayMs : Math.min(acceptedPollDelayMs * 2, 5000);
+      timer = window.setTimeout(() => {
+        if (!active) return;
+        attempt += 1;
+        void lookupUnknownCommand().finally(() => {
+          if (active && outboxRef.current.lifecycle === "accepted" && attempt < 60) {
+            scheduleNext();
+          }
+        });
+      }, delay);
+    };
+
+    scheduleNext();
+    return () => {
+      active = false;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
+    };
+  }, [outbox.lifecycle, outbox.intent?.command_id, linkState, acceptedPollDelayMs, lookupUnknownCommand]);
 
   const recoveryComplete = sessionKey !== null && recoveredSessionKey === sessionKey;
 

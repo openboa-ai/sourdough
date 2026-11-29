@@ -1,7 +1,7 @@
 import type { AgentEdgeItem, AgentNodeItem } from "../../../api/types";
 import { formatRelativeNs, normalizeToNs } from "../../../lib/format";
 
-export type StatusFilter = "all" | "working" | "waiting" | "ready";
+export type StatusFilter = "all" | "working" | "waiting" | "ready" | "blocked" | "archived";
 export type LayoutTier = "desktop" | "tablet" | "mobile";
 
 export interface Rect {
@@ -98,7 +98,7 @@ export function statusToneFor(
   status: string
 ): "success" | "warning" | "danger" | "neutral" | "brand" {
   if (status === "working") return "brand";
-  if (status === "ready") return "success";
+  if (status === "ready" || status === "idle") return "success";
   if (status === "waiting") return "warning";
   if (status === "blocked") return "danger";
   return "neutral";
@@ -159,11 +159,15 @@ export function filterMatchingAgentIds(
   const q = query.trim().toLowerCase();
   const matched = new Set<string>();
   for (const node of nodes) {
+    const isArchived = node.archived || node.live_status === "archived";
     const statusOk =
       statusFilter === "all" ||
-      (statusFilter === "ready"
-        ? node.live_status === "ready" || node.live_status === "idle"
-        : node.live_status === statusFilter);
+      (statusFilter === "archived"
+        ? isArchived
+        : !isArchived &&
+          (statusFilter === "ready"
+            ? node.live_status === "ready" || node.live_status === "idle"
+            : node.live_status === statusFilter));
     const queryOk =
       !q ||
       `${node.display_name} ${node.role_label} ${node.current_task} ${node.grant_scope}`
@@ -265,11 +269,14 @@ export function summarizeAgentStatuses(nodes: AgentNodeItem[]): AgentStatusSumma
   let blockedCount = 0;
   let archivedCount = 0;
   for (const n of nodes) {
+    if (n.archived || n.live_status === "archived") {
+      archivedCount += 1;
+      continue;
+    }
     if (n.live_status === "working") workingCount += 1;
     else if (n.live_status === "waiting") waitingCount += 1;
     else if (n.live_status === "ready" || n.live_status === "idle") readyCount += 1;
     else if (n.live_status === "blocked") blockedCount += 1;
-    if (n.archived || n.live_status === "archived") archivedCount += 1;
   }
   return { workingCount, waitingCount, readyCount, blockedCount, archivedCount };
 }
@@ -381,6 +388,41 @@ export function rectsIntersect(
   bBottom: number
 ): boolean {
   return !(aRight <= bLeft || bRight <= aLeft || aBottom <= bTop || bBottom <= aTop);
+}
+
+/** Liang-Barsky segment vs axis-aligned rectangle intersection test. */
+export function segmentIntersectsRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  rect: BoxBounds
+): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const checks: Array<[number, number]> = [
+    [-dx, x1 - rect.left],
+    [dx, rect.right - x1],
+    [-dy, y1 - rect.top],
+    [dy, rect.bottom - y1],
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return false;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return false;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return false;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return t0 <= t1;
 }
 
 export function evalQuadBezier(
@@ -689,6 +731,27 @@ export function placeEdgePills(
     return true;
   };
 
+  const MAX_PILL_DISPLACEMENT = 132;
+
+  const leaderCrossesCard = (x1: number, y1: number, x2: number, y2: number): boolean => {
+    for (const card of cardList) {
+      const inner: BoxBounds = {
+        left: card.left + 2,
+        top: card.top + 2,
+        right: card.right - 2,
+        bottom: card.bottom - 2,
+      };
+      if (
+        inner.left < inner.right &&
+        inner.top < inner.bottom &&
+        segmentIntersectsRect(x1, y1, x2, y2, inner)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const tSteps = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74];
   const nOffsets = [0, 22, -22, 40, -40, 58, -58];
 
@@ -730,7 +793,11 @@ export function placeEdgePills(
       for (const offset of nOffsets) {
         const cx = Math.max(minCx, Math.min(maxCx, pt.x + nx * offset));
         const cy = Math.max(minCy, Math.min(maxCy, pt.y + ny * offset));
-        if (isFree(cx, cy, w, h)) {
+        if (
+          isFree(cx, cy, w, h) &&
+          Math.hypot(cx - curve.midX, cy - curve.midY) <= MAX_PILL_DISPLACEMENT &&
+          !leaderCrossesCard(curve.midX, curve.midY, cx, cy)
+        ) {
           chosen = { cx, cy };
           break;
         }
@@ -739,15 +806,15 @@ export function placeEdgePills(
     }
 
     if (!chosen) {
-      let bestDist = Infinity;
+      let bestDist = MAX_PILL_DISPLACEMENT;
       for (let cy = minCy; cy <= maxCy; cy += 16) {
         for (let cx = minCx; cx <= maxCx; cx += 16) {
-          if (!isFree(cx, cy, w, h)) continue;
           const dist = Math.hypot(cx - curve.midX, cy - curve.midY);
-          if (dist < bestDist) {
-            bestDist = dist;
-            chosen = { cx, cy };
-          }
+          if (dist > bestDist) continue;
+          if (!isFree(cx, cy, w, h)) continue;
+          if (leaderCrossesCard(curve.midX, curve.midY, cx, cy)) continue;
+          bestDist = dist;
+          chosen = { cx, cy };
         }
       }
     }

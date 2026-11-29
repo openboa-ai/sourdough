@@ -25,7 +25,7 @@ import {
 } from "../../state/store";
 
 export function AppSidebar() {
-  const { routePathname: path, navigate } = useRouter();
+  const { routePathname: path, routeSearchParams, navigate } = useRouter();
   const { meta, linkState, lastEventSeq, unreadCeoReply } = useControlPlane();
   const { projection: approvalsProjection, pendingCount } = useApprovalsCache();
 
@@ -111,18 +111,8 @@ export function AppSidebar() {
                 key={item.id}
                 label={item.label}
                 icon={<Icon name={item.icon} />}
-                active={
-                  homeMode === "multi_overview" && item.path === "/"
-                    ? path === "/trading/live"
-                    : item.matches(path)
-                }
-                onSelect={() =>
-                  navigate(
-                    homeMode === "multi_overview" && item.path === "/"
-                      ? "/trading/live"
-                      : item.path
-                  )
-                }
+                active={item.matches(path, routeSearchParams)}
+                onSelect={() => navigate(item.path)}
               />
             ))}
           </SidebarGroup>
@@ -190,10 +180,22 @@ export function AppSidebar() {
             onSelect={() => navigate("/backups")}
           />
           <SidebarItem
-            label="Audit"
+            label="Audit Log"
             icon={<Icon name="folder" />}
             active={path === "/audit"}
             onSelect={() => navigate("/audit")}
+          />
+          <SidebarItem
+            label="Learning & Evals"
+            icon={<Icon name="puzzle" />}
+            active={path === "/evals"}
+            onSelect={() => navigate("/evals")}
+          />
+          <SidebarItem
+            label="Daemon"
+            icon={<Icon name="clock" />}
+            active={path === "/daemon"}
+            onSelect={() => navigate("/daemon")}
           />
           <SidebarItem
             label="Settings"
@@ -232,7 +234,7 @@ export function AppSidebar() {
             shape="pill"
             data-focus-id="sidebar-diagnostics-trigger"
             aria-label="Open daemon diagnostics"
-            onClick={() => navigate("/audit?tab=daemon")}
+            onClick={() => navigate("/daemon")}
           >
             <Status tone={statusTone}>{statusLabel}</Status>
           </Button>

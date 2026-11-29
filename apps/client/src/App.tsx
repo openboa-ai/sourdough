@@ -1,6 +1,8 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { Badge, Button, Card, Inline, PageHeader, Result, Skeleton, Stack, Text } from "@openboa/yogurt";
 import { Yogurt } from "@openboa/yogurt/yogurt";
+import type { TradingDeskProjection } from "./api/types";
+import { useProjection } from "./api/useProjection";
 import { AppShell } from "./components/AppShell";
 import {
   resolveActiveDomainModules,
@@ -15,30 +17,102 @@ import {
   usePreferences,
   useRouter,
 } from "./state/store";
-import { AgentDetailView } from "./views/AgentDetailView";
-import { AgentsActivityView } from "./views/AgentsActivityView";
-import { ApprovalsView } from "./views/ApprovalsView";
-import {
-  FinanceView,
-  OrgReportsView,
-  RestrictionsView,
-} from "./views/CompanyViews";
-import { MessagesView } from "./views/MessagesView";
-import { SettingsView } from "./views/SettingsView";
-import {
-  AuditHubView,
-  BootstrapView,
-  SystemSafetyView,
-} from "./views/SystemViews";
-import { OrderTraceView } from "./views/trading/OrderTraceView";
-import { StrategiesView } from "./views/trading/StrategiesView";
-import { TradingDeskView } from "./views/trading/TradingDeskView";
+
+const AgentDetailView = lazy(() =>
+  import("./views/AgentDetailView").then((m) => ({ default: m.AgentDetailView }))
+);
+const AgentsActivityView = lazy(() =>
+  import("./views/AgentsActivityView").then((m) => ({ default: m.AgentsActivityView }))
+);
+const ApprovalsView = lazy(() =>
+  import("./views/ApprovalsView").then((m) => ({ default: m.ApprovalsView }))
+);
+const FinanceView = lazy(() =>
+  import("./features/company/FinanceView").then((m) => ({ default: m.FinanceView }))
+);
+const OrgReportsView = lazy(() =>
+  import("./features/company/OrgReportsView").then((m) => ({ default: m.OrgReportsView }))
+);
+const RestrictionsView = lazy(() =>
+  import("./features/company/RestrictionsView").then((m) => ({ default: m.RestrictionsView }))
+);
+const MessagesView = lazy(() =>
+  import("./views/MessagesView").then((m) => ({ default: m.MessagesView }))
+);
+const SettingsView = lazy(() =>
+  import("./views/SettingsView").then((m) => ({ default: m.SettingsView }))
+);
+const BootstrapView = lazy(() =>
+  import("./features/system/BootstrapView").then((m) => ({ default: m.BootstrapView }))
+);
+const SystemSafetyView = lazy(() =>
+  import("./features/system/SystemSafetyView").then((m) => ({ default: m.SystemSafetyView }))
+);
+const SystemAuditView = lazy(() =>
+  import("./features/system/SystemAuditView").then((m) => ({ default: m.SystemAuditView }))
+);
+const SystemEvalsView = lazy(() =>
+  import("./features/system/SystemEvalsView").then((m) => ({ default: m.SystemEvalsView }))
+);
+const OrderTraceView = lazy(() =>
+  import("./views/trading/OrderTraceView").then((m) => ({ default: m.OrderTraceView }))
+);
+const StrategiesView = lazy(() =>
+  import("./views/trading/StrategiesView").then((m) => ({ default: m.StrategiesView }))
+);
+const TradingDeskView = lazy(() =>
+  import("./views/trading/TradingDeskView").then((m) => ({ default: m.TradingDeskView }))
+);
+
+function resolvePageTitle(path: string, search: URLSearchParams): string {
+  if (path === "/trading/live") return "Live Trading";
+  if (path === "/trading/paper") return "Paper Trading";
+  if (path === "/trading/strategies") return "Strategies";
+  if (path.startsWith("/orders/")) return "Order Trace";
+  if (path === "/approvals" || path.startsWith("/approvals/")) return "Approvals";
+  if (path === "/agents") return "Agents";
+  if (path.startsWith("/agents/")) return "Agent Desk";
+  if (path === "/messages") return "Messages";
+  if (path === "/finance") return "Finance";
+  if (path === "/reports") return "Reports";
+  if (path === "/controls") return "Controls";
+  if (path === "/backups") return "Backups";
+  if (path === "/evals") return "Learning & Evals";
+  if (path === "/daemon") return "Daemon";
+  if (path === "/audit") {
+    const tab = search.get("tab");
+    if (tab === "evals") return "Learning & Evals";
+    if (tab === "daemon") return "Daemon";
+    return "Audit Log";
+  }
+  if (path === "/settings") return "Settings";
+  if (path === "/bootstrap") return "Bootstrap";
+  return "Sourdough";
+}
+
+function SmartDeskLanding() {
+  const { navigate } = useRouter();
+  const { data, loading, error } = useProjection<TradingDeskProjection>(
+    "trading-desk?environment=live"
+  );
+
+  useEffect(() => {
+    if (loading) return;
+    if (data && data.governance.company_live !== null) {
+      navigate("/trading/live", { replace: true });
+    } else if (data || error) {
+      navigate("/trading/paper", { replace: true });
+    }
+  }, [data, error, loading, navigate]);
+
+  return <Skeleton label="Opening active trading desk" lines={5} />;
+}
 
 function CompanyOverviewView({ modules }: { modules: DomainModuleDefinition[] }) {
   const { navigate } = useRouter();
   const { meta } = useControlPlane();
   return (
-    <Stack gap={16}>
+    <Stack gap={12}>
       <PageHeader
         title="Overview"
         detail={`${modules.length} active business modules mounted on Company OS`}
@@ -64,9 +138,7 @@ function CompanyOverviewView({ modules }: { modules: DomainModuleDefinition[] })
                   emphasis="soft"
                   size="compact"
                   shape="pill"
-                  onClick={() =>
-                    navigate(item.path === "/" ? "/trading/live" : item.path)
-                  }
+                  onClick={() => navigate(item.path)}
                 >
                   {item.label}
                 </Button>
@@ -77,7 +149,7 @@ function CompanyOverviewView({ modules }: { modules: DomainModuleDefinition[] })
       </div>
       {meta ? (
         <Text variant="meta">
-          Company {meta.company_id} · Charter {meta.charter_revision}
+          {meta.company_name?.trim() || meta.company_id} · Charter {meta.charter_revision}
         </Text>
       ) : null}
     </Stack>
@@ -92,6 +164,13 @@ function RouteSwitch() {
   const homeMode = resolveHomeMode(activeModules);
   const tradingActive = activeModules.some((m) => m.id === "trading");
 
+  // Keep native desktop NSWindow.title and browser tab title synchronized.
+  useEffect(() => {
+    const screen = resolvePageTitle(path, routeSearchParams);
+    const co = meta?.company_name?.trim() || "Sourdough";
+    document.title = screen === co ? co : `${screen} — ${co}`;
+  }, [path, routeSearchParams, meta?.company_name]);
+
   useEffect(() => {
     if (
       meta &&
@@ -102,6 +181,17 @@ function RouteSwitch() {
       navigate("/agents", { replace: true });
     }
   }, [meta, homeMode, path, navigate]);
+
+  // Preserve deep-link compatibility for legacy /audit?tab=evals and /audit?tab=daemon URLs.
+  useEffect(() => {
+    if (path !== "/audit") return;
+    const rawTab = routeSearchParams.get("tab");
+    if (rawTab === "evals") {
+      navigate("/evals", { replace: true });
+    } else if (rawTab === "daemon") {
+      navigate("/daemon", { replace: true });
+    }
+  }, [path, routeSearchParams, navigate]);
 
   if (meta?.board_access.bootstrap_locked || (!meta && path === "/bootstrap")) {
     return <BootstrapView />;
@@ -116,7 +206,7 @@ function RouteSwitch() {
     if (homeMode === "core_only") {
       return <AgentsActivityView />;
     }
-    return <TradingDeskView mode="live" />;
+    return <SmartDeskLanding />;
   }
   if (tradingActive && path === "/trading/live") {
     return <TradingDeskView mode="live" />;
@@ -158,9 +248,15 @@ function RouteSwitch() {
   }
   if (path === "/audit") {
     const rawTab = routeSearchParams.get("tab");
-    const initialTab =
-      rawTab === "evals" || rawTab === "daemon" || rawTab === "log" ? rawTab : "log";
-    return <AuditHubView initialTab={initialTab} />;
+    if (rawTab === "evals") return <SystemEvalsView />;
+    if (rawTab === "daemon") return <SystemAuditView mode="daemon" />;
+    return <SystemAuditView mode="audit" />;
+  }
+  if (path === "/evals") {
+    return <SystemEvalsView />;
+  }
+  if (path === "/daemon") {
+    return <SystemAuditView mode="daemon" />;
   }
   if (path === "/settings") {
     return <SettingsView />;
@@ -188,7 +284,9 @@ function YogurtStage() {
   return (
     <Yogurt appearance={appearance} material={material} className="sd-stage">
       <AppShell>
-        <RouteSwitch />
+        <Suspense fallback={<Skeleton label="Loading screen" lines={5} />}>
+          <RouteSwitch />
+        </Suspense>
       </AppShell>
     </Yogurt>
   );

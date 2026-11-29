@@ -136,7 +136,7 @@
     z-index: 4;
     display: flex;
     flex-direction: column;
-    gap: 72px;
+    gap: 64px;
     min-inline-size: 0;
   }
 
@@ -144,23 +144,23 @@
     display: flex;
     justify-content: center;
     align-items: stretch;
-    gap: 72px;
+    gap: 96px;
     min-inline-size: 0;
   }
 
   .sd-graph-row[data-cluster-cols="2"] {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 268px));
+    grid-template-columns: repeat(2, minmax(0, 292px));
     justify-content: center;
-    column-gap: 72px;
+    column-gap: 88px;
     align-items: stretch;
   }
 
   .sd-graph-row[data-cluster-cols="3"] {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 268px));
+    grid-template-columns: repeat(3, minmax(0, 292px));
     justify-content: center;
-    column-gap: 72px;
+    column-gap: 88px;
     align-items: stretch;
   }
 
@@ -174,8 +174,8 @@
     inset: auto;
     transform: none;
     inline-size: 100%;
-    max-inline-size: 268px;
-    flex: 0 1 268px;
+    max-inline-size: 292px;
+    flex: 0 1 292px;
     min-inline-size: 0;
     z-index: 5;
     display: flex;
@@ -184,7 +184,7 @@
 
   .sd-graph-node-wrap[data-dense="true"] {
     inline-size: 100%;
-    max-inline-size: 268px;
+    max-inline-size: 292px;
   }
 
   .sd-graph-node-card {

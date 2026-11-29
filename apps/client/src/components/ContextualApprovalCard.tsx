@@ -1,6 +1,11 @@
 import { useMemo, useState } from "react";
-import { Badge, Button, Card, Inline, Stack, Text } from "@openboa/yogurt";
-import { formatDeadlineNs, newCommandId } from "../lib/format";
+import { Badge, Button, Card, Inline, RecordFacts, Stack, Surface, Text } from "@openboa/yogurt";
+import {
+  extractApprovalImpactRows,
+  formatDeadlineNs,
+  isHighImpactApproval,
+  newCommandId,
+} from "../lib/format";
 import type { ApprovalQuestionItem } from "../api/types";
 import { ControlledInlineConfirm } from "./ControlledInlineConfirm";
 import {
@@ -42,10 +47,17 @@ export function ContextualApprovalCard({
   const declineChoice = question.options.includes("decline") ? "decline" : null;
   const confirmVerb = question.impact.confirm_verb ?? "Confirm Approval";
 
-  const whatChanges = question.impact.what_changes ?? [
-    { label: "Decision", value: question.title },
-    { label: "Kind", value: question.kind },
-  ];
+  const impactRows = extractApprovalImpactRows(
+    question.impact as unknown as Record<string, unknown>
+  );
+  const highImpact = isHighImpactApproval(question);
+  const whatChanges =
+    impactRows.length > 0
+      ? impactRows
+      : [
+          { label: "Decision", value: question.title },
+          { label: "Kind", value: question.kind },
+        ];
   const whatStaysUntouched = question.impact.what_stays_untouched ?? [
     { label: "Audit Trail", value: "Decision receipt sealed in command_receipt" },
     { label: "Other Systems", value: "Unrelated domains remain unaffected" },
@@ -70,7 +82,20 @@ export function ContextualApprovalCard({
         </Inline>
       }
     >
-      <Stack gap={12}>
+      <Stack gap={8}>
+        {impactRows.length > 0 ? (
+          <Surface variant="surface" density="compact">
+            <RecordFacts
+              source="Proposed Impact"
+              asOf={`rev ${question.revision}`}
+              facts={impactRows.map((row, idx) => ({
+                id: `${question.question_id}-ctx-${idx}`,
+                label: row.label,
+                value: <Text className="sd-tabular">{row.value}</Text>,
+              }))}
+            />
+          </Surface>
+        ) : null}
         <Inline justify="between" align="center" gap={8} wrap>
           <Inline gap={8} align="center" wrap>
             <Button
@@ -133,10 +158,14 @@ export function ContextualApprovalCard({
               destructive: expandedChoice === "decline" || Boolean(question.impact.destructive),
               available: canWrite,
               requireReason: true,
-              defaultReason:
-                expandedChoice === "decline"
+              defaultReason: highImpact
+                ? ""
+                : expandedChoice === "decline"
                   ? `Board declined: ${question.title}`
                   : `Board approved: ${question.title}`,
+              reasonPlaceholder: highImpact
+                ? "Enter explicit Board rationale before confirming..."
+                : undefined,
               whatChanges,
               whatStaysUntouched,
               technicalDetails: [

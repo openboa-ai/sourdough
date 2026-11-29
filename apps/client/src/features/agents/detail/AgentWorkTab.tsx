@@ -27,6 +27,7 @@ import type {
 import { ControlledInlineConfirm } from "../../../components/ControlledInlineConfirm";
 import {
   formatDeadlineNs,
+  formatFutureNsWithClock,
   formatMinorCurrency,
   formatNsWithClock,
   newCommandId,
@@ -291,7 +292,7 @@ export function AgentWorkTab({
                       nextRun:
                         c.due_at_ns === null
                           ? "Not scheduled"
-                          : formatNsWithClock(c.due_at_ns, "Not scheduled"),
+                          : formatFutureNsWithClock(c.due_at_ns, "Not scheduled"),
                     }}
                   />
                 </li>
