@@ -21,7 +21,21 @@ import { isMessagesPathname, splitRoute } from "../lib/routes";
 import { usePreferences } from "./PreferencesContext";
 import { useRouter } from "./RouterContext";
 
-export type LinkState = "connecting" | "live" | "stale" | "unauthorized" | "error";
+export type LinkState =
+  | "connecting"
+  | "live"
+  | "stale"
+  | "unauthorized"
+  | "error"
+  | "halted";
+
+export interface SystemShutdownInfo {
+  commandId: string | null;
+  restrictionId: string | null;
+  interruptedCount: number;
+  reason: string;
+  recordedAtNs: number | null;
+}
 
 export interface SinceLastVisitSummary {
   fromSeq: number;
@@ -55,6 +69,35 @@ function postNativeNotification(payload: NativeNotifyPayload): void {
   } catch {
     // Ignore when running outside native macOS WebKit host.
   }
+}
+
+function postNativeShutdown(payload: {
+  command_id?: string | null;
+  reason: string;
+}): boolean {
+  try {
+    const wk = (
+      window as unknown as {
+        webkit?: {
+          messageHandlers?: {
+            sdShutdown?: {
+              postMessage?: (msg: {
+                command_id?: string | null;
+                reason: string;
+              }) => void;
+            };
+          };
+        };
+      }
+    ).webkit;
+    if (typeof wk?.messageHandlers?.sdShutdown?.postMessage === "function") {
+      wk.messageHandlers.sdShutdown.postMessage(payload);
+      return true;
+    }
+  } catch {
+    // Ignore when running outside native macOS WebKit host.
+  }
+  return false;
 }
 
 function isApprovalOpenedEvent(eventType: string): boolean {
@@ -131,6 +174,8 @@ export interface ControlPlaneContextValue {
   metaReady: boolean;
   linkState: LinkState;
   lastError: string | null;
+  shutdownInfo: SystemShutdownInfo | null;
+  enterSystemShutdown: (info: SystemShutdownInfo) => void;
   refreshSeq: number;
   lastEventSeq: number;
   recentEventTypes: string[];
@@ -215,6 +260,10 @@ export function ControlPlaneProvider({
   const [metaReady, setMetaReady] = useState(false);
   const [linkState, setLinkState] = useState<LinkState>("connecting");
   const [lastError, setLastError] = useState<string | null>(null);
+  const [shutdownInfo, setShutdownInfo] = useState<SystemShutdownInfo | null>(null);
+  const shutdownInfoRef = useRef<SystemShutdownInfo | null>(null);
+  shutdownInfoRef.current = shutdownInfo;
+  const nativeShutdownPostedRef = useRef(false);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [lastEventSeq, setLastEventSeq] = useState(0);
   const [recentEventTypes, setRecentEventTypes] = useState<string[]>([]);
@@ -255,6 +304,27 @@ export function ControlPlaneProvider({
 
   const bumpRefresh = useCallback(() => {
     setRefreshSeq((n) => n + 1);
+  }, []);
+
+  const enterSystemShutdown = useCallback((info: SystemShutdownInfo) => {
+    if (
+      shutdownInfoRef.current !== null &&
+      !info.commandId &&
+      shutdownInfoRef.current.commandId
+    ) {
+      return;
+    }
+    shutdownInfoRef.current = info;
+    setShutdownInfo(info);
+    setLinkState("halted");
+    setLastError(null);
+    if (!nativeShutdownPostedRef.current) {
+      nativeShutdownPostedRef.current = true;
+      postNativeShutdown({
+        command_id: info.commandId,
+        reason: info.reason,
+      });
+    }
   }, []);
 
   const getLastSeenSeq = useCallback(
@@ -361,10 +431,11 @@ export function ControlPlaneProvider({
 
   const loadMeta = useCallback(
     async (signal?: AbortSignal, opts?: { retryTransientNetwork?: boolean }) => {
+      if (shutdownInfoRef.current !== null) return null;
       metaInFlightCountRef.current += 1;
       try {
         const nextMeta = await fetchMeta(signal, opts);
-        if (signal?.aborted) return null;
+        if (signal?.aborted || shutdownInfoRef.current !== null) return null;
         const nextPrincipal = nextMeta.board_access.principal_id;
         if (
           (companyIdRef.current !== null &&
@@ -565,7 +636,7 @@ export function ControlPlaneProvider({
 
   // Coalesced NDJSON /api/v1/events long-poll stream (waits for initial meta load).
   useEffect(() => {
-    if (!metaReady) return;
+    if (!metaReady || shutdownInfo !== null) return;
     let active = true;
     const controller = new AbortController();
     let coalesceTimer: number | null = null;
@@ -640,6 +711,20 @@ export function ControlPlaneProvider({
             lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
             setLastEventSeq(lastSeqRef.current);
             setRecentEventTypes(events.map((e) => e.event_type));
+            const shutdownEvent = events.find(
+              (e) => e.event_type === "governance.emergency_shutdown_initiated"
+            );
+            if (shutdownEvent) {
+              enterSystemShutdown({
+                commandId: null,
+                restrictionId: null,
+                interruptedCount: 0,
+                reason: "Emergency kill switch initiated",
+                recordedAtNs: shutdownEvent.recorded_at_ns,
+              });
+              shutdown();
+              break;
+            }
             const ceoReplies = events.filter(
               (e) => e.event_type === "ceo.message_replied"
             );
@@ -688,7 +773,7 @@ export function ControlPlaneProvider({
             if (!active) break;
           }
         } catch (err) {
-          if (!active || controller.signal.aborted) break;
+          if (!active || controller.signal.aborted || shutdownInfoRef.current !== null) break;
           if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
             clearData(err.message, "unauthorized");
             break;
@@ -709,7 +794,16 @@ export function ControlPlaneProvider({
       document.removeEventListener("visibilitychange", onVisibilityChange);
       shutdown();
     };
-  }, [clearData, idleMetaRefreshMs, loadMeta, markMessagesVisited, metaReady, routeRef]);
+  }, [
+    clearData,
+    enterSystemShutdown,
+    idleMetaRefreshMs,
+    loadMeta,
+    markMessagesVisited,
+    metaReady,
+    routeRef,
+    shutdownInfo,
+  ]);
 
   const forceRefresh = useCallback(async (): Promise<boolean> => {
     const loaded = await loadMeta();
@@ -723,6 +817,8 @@ export function ControlPlaneProvider({
       metaReady,
       linkState,
       lastError,
+      shutdownInfo,
+      enterSystemShutdown,
       refreshSeq,
       lastEventSeq,
       recentEventTypes,
@@ -744,6 +840,8 @@ export function ControlPlaneProvider({
       metaReady,
       linkState,
       lastError,
+      shutdownInfo,
+      enterSystemShutdown,
       refreshSeq,
       lastEventSeq,
       recentEventTypes,

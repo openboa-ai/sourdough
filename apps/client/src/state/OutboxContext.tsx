@@ -67,6 +67,7 @@ export function OutboxProvider({
     meta,
     metaReady,
     linkState,
+    enterSystemShutdown,
     loadMeta,
     bumpRefresh,
     clearData,
@@ -254,6 +255,32 @@ export function OutboxProvider({
         try {
           const receipt = await submitCommandApi(intent);
           if (receipt.state === "applied") {
+            if (intent.command_type === "emergency_shutdown") {
+              await deletePendingOutboxApi().catch(() => undefined);
+              setOutbox(IDLE_OUTBOX_STATE);
+              const res = receipt.result ?? {};
+              enterSystemShutdown({
+                commandId: receipt.command_id,
+                restrictionId:
+                  typeof res.restriction_id === "string"
+                    ? res.restriction_id
+                    : typeof intent.preconditions.restriction_id === "string"
+                      ? intent.preconditions.restriction_id
+                      : null,
+                interruptedCount:
+                  typeof res.interrupted_count === "number"
+                    ? res.interrupted_count
+                    : 0,
+                reason:
+                  typeof res.reason === "string"
+                    ? res.reason
+                    : typeof intent.payload.reason === "string"
+                      ? intent.payload.reason
+                      : "Board emergency kill switch",
+                recordedAtNs: receipt.recorded_at_ns ?? null,
+              });
+              return "applied";
+            }
             try {
               await deletePendingOutboxApi();
             } catch {
@@ -334,7 +361,7 @@ export function OutboxProvider({
         submittingRef.current = false;
       }
     },
-    [bumpRefresh, clearData, invalidateLookups, loadMeta]
+    [bumpRefresh, clearData, enterSystemShutdown, invalidateLookups, loadMeta]
   );
 
   const lookupUnknownCommand = useCallback(async () => {

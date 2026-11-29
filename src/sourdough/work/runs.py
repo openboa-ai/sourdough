@@ -767,6 +767,84 @@ def interrupt_work_run(
     return True, current_token
 
 
+def interrupt_all_active_work_runs(
+    connection: sqlite3.Connection,
+    *,
+    company_id: str,
+    actor_id: str,
+    reason: str,
+    command_id: str | None = None,
+    now_ns: int | None = None,
+) -> tuple[str, ...]:
+    """Atomically cancel every queued, running, or waiting work_run for a company.
+
+    Intended for emergency shutdown paths inside an active write_tx. Clears active
+    leases and wait keys, cancels linked non-terminal work_items, appends a
+    ``work.run_interrupted`` audit event for each interrupted run, and returns the
+    deterministic tuple of interrupted ``run_id`` values.
+    """
+    _require_nonempty(company_id, "company_id")
+    _require_nonempty(actor_id, "actor_id")
+    timestamp = time_ns() if now_ns is None else now_ns
+    rows = connection.execute(
+        """SELECT run_id, work_item_id, fencing_token
+           FROM work_runs
+           WHERE company_id = ? AND status IN ('queued', 'running', 'waiting')
+           ORDER BY created_at_ns ASC, run_id ASC""",
+        (company_id,),
+    ).fetchall()
+    interrupted: list[str] = []
+    outcome = json.dumps(
+        {"interrupted": True, "emergency_shutdown": True}, sort_keys=True
+    )
+    for run_id_raw, work_item_id_raw, token_raw in rows:
+        run_id = str(run_id_raw)
+        work_item_id = str(work_item_id_raw)
+        token = int(token_raw)
+        changed = connection.execute(
+            """UPDATE work_runs
+               SET status = 'cancelled',
+                   lease_owner = NULL,
+                   lease_expires_at_ns = NULL,
+                   wait_until_ns = NULL,
+                   wait_event_key = NULL,
+                   outcome_json = ?,
+                   updated_at_ns = ?
+               WHERE company_id = ? AND run_id = ?
+                 AND status IN ('queued', 'running', 'waiting')
+                 AND fencing_token = ?""",
+            (outcome, timestamp, company_id, run_id, token),
+        )
+        if changed.rowcount != 1:
+            continue
+        connection.execute(
+            """UPDATE work_items
+               SET state = 'cancelled', updated_at_ns = ?
+               WHERE company_id = ? AND work_item_id = ?
+                 AND state IN ('due', 'scheduled', 'running', 'waiting', 'blocked')""",
+            (timestamp, company_id, work_item_id),
+        )
+        append_audit_event(
+            connection,
+            company_id=company_id,
+            domain="work",
+            entity_type="work_run",
+            entity_id=run_id,
+            event_type="work.run_interrupted",
+            actor_id=actor_id,
+            run_id=run_id,
+            command_id=command_id,
+            payload={
+                "work_item_id": work_item_id,
+                "fencing_token": token,
+                "reason": reason,
+            },
+            recorded_at_ns=timestamp,
+        )
+        interrupted.append(run_id)
+    return tuple(interrupted)
+
+
 def retire_agent_work(
     connection: sqlite3.Connection,
     *,

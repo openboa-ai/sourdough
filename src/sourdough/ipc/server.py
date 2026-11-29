@@ -25,6 +25,7 @@ from ..company.governance import (
     CHECKPOINT_COMMAND,
     CUT_CHECKPOINT,
     DECISION_COMMAND,
+    EMERGENCY_SHUTDOWN,
     INTERRUPT_RUN,
     PAUSE_COMPANY,
     RBAC_COMMAND,
@@ -33,6 +34,7 @@ from ..company.governance import (
     RESUME_COMPANY,
     SEND_CEO_MESSAGE,
     SUBMIT_DECISION_ANSWER,
+    SYSTEM_CONTROL_COMMAND,
     WORK_COMMAND,
     AuthorizeBoard,
     BoardControlConflict,
@@ -41,6 +43,7 @@ from ..company.governance import (
     apply_company_restriction,
     clear_company_restriction,
     execute_cut_checkpoint_command,
+    execute_emergency_shutdown,
     execute_work_control_command,
     post_ceo_message,
     read_scoped_command_receipt,
@@ -60,7 +63,11 @@ from ..runtime.domains import (
 )
 from ..storage.db import StorageRefused, open_reader, read_tx
 from ..storage.kernel import max_event_seq
-from ..storage.restrictions import count_active_restrictions
+from ..storage.restrictions import (
+    company_wide_scopes,
+    list_restrictions,
+    normalize_scope_ref,
+)
 from ..storage.schema import installed_domains
 from .projections.work_timeline import read_local_board_timeline_with_seq
 from ..storage.lease import WriterLease, WriterRefused, hold_company_writer
@@ -112,6 +119,7 @@ _RESTRICTION_PRECONDITION_KEYS = frozenset(
     {"charter_revision", "restriction_id", "expected_restriction_revision"}
 )
 _CHECKPOINT_PRECONDITION_KEYS = frozenset({"charter_revision"})
+_SYSTEM_SHUTDOWN_PRECONDITION_KEYS = frozenset({"charter_revision", "restriction_id"})
 _RBAC_BOOTSTRAP_KEYS = frozenset({"bootstrap_state"})
 
 
@@ -187,6 +195,8 @@ class CompanyDaemon:
         bootstrap_challenge: str | None = None,
         request_timeout: float = 10.0,
         on_commit: Callable[[], None] | None = None,
+        on_shutdown_requested: Callable[[], None] | None = None,
+        shutdown_delay_seconds: float = 0.25,
         domain_plugins: Sequence[DomainPlugin] | None = None,
         health_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
@@ -211,6 +221,8 @@ class CompanyDaemon:
         self._service_incarnation_id = secrets.token_hex(12)
         self._request_timeout = validate_timeout_seconds(request_timeout)
         self._on_commit = on_commit
+        self._on_shutdown_requested = on_shutdown_requested
+        self._shutdown_delay_seconds = max(0.0, float(shutdown_delay_seconds))
         self._health_provider = health_provider
         self._domain_plugins = (
             load_domain_plugins() if domain_plugins is None else tuple(domain_plugins)
@@ -554,6 +566,7 @@ class CompanyDaemon:
             INTERRUPT_RUN: [WORK_COMMAND],
             CANCEL_WORK: [WORK_COMMAND],
             CUT_CHECKPOINT: [CHECKPOINT_COMMAND],
+            EMERGENCY_SHUTDOWN: [SYSTEM_CONTROL_COMMAND],
             REGISTER_OWNER: [RBAC_COMMAND],
         }
         for cmd in self._plugin_commands.values():
@@ -850,7 +863,22 @@ class CompanyDaemon:
                     (self._company_id,),
                 ).fetchone()[0]
             )
-            active_restrictions = count_active_restrictions(db, self._company_id)
+            active_rows = list_restrictions(db, self._company_id, active_only=True)
+            active_restrictions = len(active_rows)
+            company_scopes = company_wide_scopes(self._company_id)
+            company_pauses = [
+                rec
+                for rec in active_rows
+                if normalize_scope_ref(rec.scope_ref) in company_scopes
+            ]
+            active_runs_count = int(
+                db.execute(
+                    """SELECT COUNT(*) FROM work_runs
+                       WHERE company_id = ?
+                         AND status IN ('queued', 'running', 'waiting')""",
+                    (self._company_id,),
+                ).fetchone()[0]
+            )
         dev, ino = writer.store_key
         board_access: dict[str, Any] = {
             "bootstrap_locked": access.bootstrap_locked,
@@ -860,6 +888,26 @@ class CompanyDaemon:
         }
         if access.bootstrap_locked:
             board_access["bootstrap_challenge"] = self._bootstrap_challenge
+        operational_status: dict[str, Any] = {
+            "state": (
+                "paused"
+                if company_pauses
+                else ("restricted" if active_restrictions > 0 else "running")
+            ),
+            "company_paused": bool(company_pauses),
+            "active_company_pauses": [
+                {
+                    "restriction_id": rec.restriction_id,
+                    "cause_category": rec.cause_category,
+                    "scope_ref": rec.scope_ref,
+                    "restriction_revision": rec.restriction_revision,
+                    "operator_releasable": rec.operator_releasable,
+                    "reason": rec.reason,
+                }
+                for rec in company_pauses
+            ],
+            "active_runs_count": active_runs_count,
+        }
         body = {
             "control_plane_version": CONTROL_PLANE_VERSION,
             "company_id": self._company_id,
@@ -875,6 +923,7 @@ class CompanyDaemon:
             "board_access": board_access,
             "pending_approvals_count": pending_approvals,
             "active_restrictions_count": active_restrictions,
+            "operational_status": operational_status,
             "supported_projections": self._supported_projections(domain_set),
             "supported_commands": self._supported_commands(domain_set),
         }
@@ -1138,6 +1187,12 @@ class CompanyDaemon:
         principal_hint = self._principal_hint(request)
 
         # Board Client governance & operations commands
+        fresh_shutdown = False
+
+        def _mark_fresh_shutdown() -> None:
+            nonlocal fresh_shutdown
+            fresh_shutdown = True
+
         with self._write_lock:
             writer.verify()
             if (
@@ -1340,6 +1395,29 @@ class CompanyDaemon:
                     principal_hint=principal_hint,
                     peer_pid=peer.pid,
                 )
+            elif (
+                contract_version == SYSTEM_CONTROL_COMMAND
+                and command_type == EMERGENCY_SHUTDOWN
+            ):
+                if set(preconditions.keys()) != _SYSTEM_SHUTDOWN_PRECONDITION_KEYS:
+                    self._safe_error(
+                        conn,
+                        400,
+                        "Command preconditions contain unsupported or missing fields",
+                        deadline=deadline,
+                    )
+                    return
+                outcome = execute_emergency_shutdown(
+                    writer,
+                    command_id=idem_key,
+                    charter_revision=preconditions.get("charter_revision"),
+                    restriction_id=preconditions.get("restriction_id"),
+                    reason=payload.get("reason"),
+                    authorize=self._authorize_board,
+                    principal_hint=principal_hint,
+                    peer_pid=peer.pid,
+                    on_fresh_apply=_mark_fresh_shutdown,
+                )
             elif contract_version == RBAC_COMMAND and command_type == REGISTER_OWNER:
                 if (
                     set(preconditions.keys()) != _RBAC_BOOTSTRAP_KEYS
@@ -1371,6 +1449,16 @@ class CompanyDaemon:
                 return
 
         self.notify_commit()
+        should_shutdown = (
+            command_type == EMERGENCY_SHUTDOWN
+            and fresh_shutdown
+            and outcome.state == "applied"
+        )
+        result_payload = dict(outcome.result)
+        if command_type == EMERGENCY_SHUTDOWN and outcome.state == "applied":
+            result_payload["shutdown_scheduled"] = (
+                should_shutdown and self._on_shutdown_requested is not None
+            )
         persisted_pid = self._persisted_peer_pid(outcome.command_id, peer.pid)
         response_payload = {
             "status": "found",
@@ -1383,8 +1471,13 @@ class CompanyDaemon:
             "effective_revision": outcome.effective_revision,
             "recorded_at_ns": outcome.recorded_at_ns,
             "peer_pid": persisted_pid,
-            "result": outcome.result,
+            "result": result_payload,
         }
         write_http_response(
             conn, 200, body=_json_bytes(response_payload), deadline=deadline
         )
+        if should_shutdown and self._on_shutdown_requested is not None:
+            callback = self._on_shutdown_requested
+            timer = threading.Timer(self._shutdown_delay_seconds, callback)
+            timer.daemon = True
+            timer.start()

@@ -17,6 +17,7 @@ import {
   useRouter,
 } from "../../state/store";
 import { CommandPalette } from "./CommandPalette";
+import { SystemControlBar } from "./SystemControlBar";
 
 export interface AppTopbarProps {
   commandOpen: boolean;
@@ -77,6 +78,9 @@ export function AppTopbar({
             </Button>
           </span>
         ) : null}
+
+        <SystemControlBar />
+
         <Button
           emphasis="soft"
           size="compact"

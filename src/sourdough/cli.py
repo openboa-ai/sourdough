@@ -7,6 +7,7 @@ import signal
 import sqlite3
 import stat
 import sys
+import threading
 from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
@@ -314,11 +315,10 @@ def main() -> int:
         elif args.command == "serve-company-daemon":
             _validate_ready_fd(args.ready_fd)
 
-            stop_requested = False
+            stop_event = threading.Event()
 
             def _request_stop(_signum, _frame):
-                nonlocal stop_requested
-                stop_requested = True
+                stop_event.set()
 
             previous_sigint = signal.signal(signal.SIGINT, _request_stop)
             previous_sigterm = signal.signal(signal.SIGTERM, _request_stop)
@@ -333,6 +333,7 @@ def main() -> int:
                     expected_store_key=args.store_key,
                     engine_directory=args.engine_dir,
                     evaluator_store=args.evaluator_store,
+                    on_shutdown_requested=stop_event.set,
                     domain_plugins=plugins,
                 ) as daemon:
                     announcement = json.dumps(asdict(daemon.info), sort_keys=True)
@@ -342,8 +343,8 @@ def main() -> int:
                             ready.flush()
                     else:
                         print(announcement, flush=True)
-                    while not stop_requested:
-                        sleep(0.25)
+                    while not stop_event.is_set():
+                        stop_event.wait(timeout=0.25)
             finally:
                 signal.signal(signal.SIGINT, previous_sigint)
                 signal.signal(signal.SIGTERM, previous_sigterm)
@@ -379,11 +380,10 @@ def main() -> int:
                 domain_plugins=plugins,
             )
 
-            stop_requested = False
+            stop_event = threading.Event()
 
             def _request_resident_stop(_signum, _frame):
-                nonlocal stop_requested
-                stop_requested = True
+                stop_event.set()
 
             previous_sigint = signal.signal(signal.SIGINT, _request_resident_stop)
             previous_sigterm = signal.signal(signal.SIGTERM, _request_resident_stop)
@@ -404,6 +404,7 @@ def main() -> int:
                             evaluator_store=args.evaluator_store,
                             tick_interval_seconds=args.tick_interval,
                             domain_plugins=plugins,
+                            on_shutdown_requested=stop_event.set,
                         )
                     )
                     payload = asdict(service.info)
@@ -423,15 +424,17 @@ def main() -> int:
                     else:
                         print(announcement, flush=True)
                     if args.once:
-                        if not stop_requested:
+                        if not stop_event.is_set():
                             single_tick_timeout = max(960.0, args.tick_interval + 960.0)
                             tick_health = service.wait_for(
-                                lambda h: stop_requested
-                                or h.ticks_completed >= 1
-                                or not h.running,
+                                lambda h: (
+                                    stop_event.is_set()
+                                    or h.ticks_completed >= 1
+                                    or not h.running
+                                ),
                                 timeout_seconds=single_tick_timeout,
                             )
-                            if not stop_requested and (
+                            if not stop_event.is_set() and (
                                 tick_health.last_error is not None
                                 or tick_health.ticks_completed < 1
                             ):
@@ -441,8 +444,8 @@ def main() -> int:
                                 )
                                 exit_code = 1
                     else:
-                        while not stop_requested:
-                            sleep(0.25)
+                        while not stop_event.is_set():
+                            stop_event.wait(timeout=0.25)
             finally:
                 signal.signal(signal.SIGINT, previous_sigint)
                 signal.signal(signal.SIGTERM, previous_sigterm)

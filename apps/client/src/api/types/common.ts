@@ -24,6 +24,22 @@ export interface ResidentHealth {
   recovered_runs_count: number;
 }
 
+export interface ActiveCompanyPause {
+  restriction_id: string;
+  cause_category: string;
+  scope_ref: string;
+  restriction_revision: number;
+  operator_releasable: boolean;
+  reason: string;
+}
+
+export interface OperationalStatus {
+  state: "running" | "paused" | "restricted";
+  company_paused: boolean;
+  active_company_pauses: ActiveCompanyPause[];
+  active_runs_count: number;
+}
+
 export interface ControlPlaneMeta {
   control_plane_version: string;
   company_id: string;
@@ -39,6 +55,7 @@ export interface ControlPlaneMeta {
   board_access: BoardAccess;
   pending_approvals_count: number;
   active_restrictions_count: number;
+  operational_status?: OperationalStatus | null;
   supported_projections: string[];
   supported_commands: Record<string, string[]>;
   resident_health?: ResidentHealth | null;

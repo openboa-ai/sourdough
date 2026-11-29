@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   Button,
   Notice,
+  RecordFacts,
   Result,
   SidebarLayout,
+  Stack,
+  Text,
   ToastStack,
 } from "@openboa/yogurt";
 import {
@@ -29,7 +32,7 @@ import {
 export function AppShell({ children }: { children: ReactNode }) {
   const { navigate } = useRouter();
   const { hostLocked, setHostLocked, toasts, dismissToast } = usePreferences();
-  const { meta, linkState, lastError, forceRefresh } = useControlPlane();
+  const { meta, linkState, lastError, shutdownInfo, forceRefresh } = useControlPlane();
 
   const [commandOpen, setCommandOpen] = useState(false);
   const gArmedUntilRef = useRef(0);
@@ -165,6 +168,63 @@ export function AppShell({ children }: { children: ReactNode }) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [commandOpen, handleRequestLock, hostLocked, navigate, tradingActive, homeMode]);
+
+  if (linkState === "halted") {
+    const companyTitle =
+      meta?.company_name?.trim() ||
+      (meta ? `Company ${meta.company_id.slice(0, 12)}` : "Sourdough");
+    return (
+      <div className="sd-halted-screen" role="status" aria-live="polite">
+        <div className="sd-halted-card">
+          <Stack gap={16}>
+            <Result title="System Halted &amp; Shut Down">
+              Emergency kill switch applied. All active runs were interrupted,
+              company operations are durably locked in Paused state, and the
+              local daemon has shut down safely.
+            </Result>
+            <RecordFacts
+              source="emergency_shutdown"
+              asOf={
+                shutdownInfo?.recordedAtNs
+                  ? new Date(Math.floor(shutdownInfo.recordedAtNs / 1_000_000)).toLocaleTimeString()
+                  : "Halted"
+              }
+              facts={[
+                { id: "company", label: "Company", value: companyTitle },
+                {
+                  id: "restriction",
+                  label: "Restriction ID",
+                  value: shutdownInfo?.restrictionId || "company:all (emergency_shutdown)",
+                },
+                ...(shutdownInfo?.commandId
+                  ? [{ id: "command", label: "Command ID", value: shutdownInfo.commandId }]
+                  : []),
+                {
+                  id: "interrupted",
+                  label: "Interrupted runs",
+                  value: String(shutdownInfo?.interruptedCount ?? 0),
+                },
+                {
+                  id: "reason",
+                  label: "Reason",
+                  value: shutdownInfo?.reason || "Board emergency kill switch",
+                },
+                {
+                  id: "next-restart",
+                  label: "Next restart",
+                  value: "Boots safely in Paused state",
+                },
+              ]}
+            />
+            <Text variant="meta">
+              Restart Sourdough Desktop or run-company when ready to inspect state
+              or resume operations.
+            </Text>
+          </Stack>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>

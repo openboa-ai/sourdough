@@ -85,6 +85,143 @@
     text-decoration: underline;
   }
 
+  /* ── Top-Bar System Controls & Emergency Kill Switch ── */
+  .sd-sysctrl {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--boa-space-6);
+  }
+
+  .sd-sysctrl-pill {
+    display: inline-flex;
+    align-items: center;
+    block-size: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--yg-border-subtle);
+    background: var(--yg-surface);
+    overflow: hidden;
+  }
+
+  .sd-sysctrl-pill[data-state="paused"],
+  .sd-sysctrl-pill[data-state="restricted"] {
+    border-color: var(--yg-warning-border);
+    background: var(--yg-warning-soft);
+  }
+
+  .sd-sysctrl-pill[data-state="offline"] {
+    border-color: var(--yg-danger-border);
+    background: var(--yg-danger-soft);
+  }
+
+  .sd-sysctrl-status {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--boa-space-6);
+    block-size: 100%;
+    padding-inline: var(--boa-space-10) var(--boa-space-8);
+    border: 0;
+    background: transparent;
+    color: var(--yg-text);
+    font: var(--yg-font-ui);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .sd-sysctrl-status:hover {
+    background: var(--yg-hover);
+  }
+
+  .sd-sysctrl-status:focus-visible,
+  .sd-sysctrl-toggle:focus-visible {
+    outline: 2px solid var(--yg-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .sd-sysctrl-dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+    background: var(--yg-success);
+  }
+
+  .sd-sysctrl-dot[data-state="paused"],
+  .sd-sysctrl-dot[data-state="restricted"] {
+    background: var(--yg-warning);
+  }
+
+  .sd-sysctrl-dot[data-state="offline"] {
+    background: var(--yg-danger);
+  }
+
+  .sd-sysctrl-label {
+    line-height: 1;
+  }
+
+  .sd-sysctrl-divider {
+    inline-size: 1px;
+    block-size: 14px;
+    background: var(--yg-border-subtle);
+    flex-shrink: 0;
+  }
+
+  .sd-sysctrl-pill[data-state="paused"] .sd-sysctrl-divider,
+  .sd-sysctrl-pill[data-state="restricted"] .sd-sysctrl-divider {
+    background: var(--yg-warning-border);
+  }
+
+  .sd-sysctrl-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    block-size: 100%;
+    inline-size: 28px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--yg-text);
+    cursor: pointer;
+  }
+
+  .sd-sysctrl-toggle:hover:not(:disabled) {
+    background: var(--yg-hover);
+  }
+
+  .sd-sysctrl-toggle:disabled {
+    color: var(--yg-text-disabled);
+    cursor: not-allowed;
+  }
+
+  .sd-kill-trigger {
+    inline-size: 28px;
+    min-inline-size: 28px;
+    padding-inline: 0;
+  }
+
+  .sd-kill-popover {
+    inline-size: min(360px, calc(100vw - 24px));
+    padding: var(--boa-space-16);
+  }
+
+  .sd-halted-screen {
+    min-block-size: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--boa-space-20);
+    background: var(--yg-surface);
+  }
+
+  .sd-halted-card {
+    inline-size: min(520px, 100%);
+    padding: var(--boa-space-20);
+    border-radius: 16px;
+    border: 1px solid var(--yg-border-subtle);
+    background: var(--yg-canvas);
+  }
+
   .sd-command-kbd {
     padding-inline: var(--boa-space-6);
   }
