@@ -15,12 +15,13 @@ from typing import Any
 from .duty_run import DutyRefused
 from .harness import ScopedRun, run_in_desk_sandbox
 from .writer_lease import WriterRefused
+from .errors import DomainRefused
 
 MAX_TOOL_REQUEST_BYTES = 64 * 1024
 LOCAL_MACOS_SANDBOX = "local-macos"
 
 
-class EmployeeProcessRefused(Exception):
+class EmployeeProcessRefused(DomainRefused):
     """Employee process binding or exchange failed."""
 
 

@@ -17,9 +17,9 @@ from sourdough.evidence_review import (
 from sourdough.review_qualification_store import (
     CHANGE_QUALIFY_DUTY_KIND,
     read_review_qualification_record,
-    register_change_qualification_duty,
     resolve_shared_review_rule,
 )
+from sourdough.runtime.duties.change_review import register_change_qualification_duty
 from sourdough.review_tool_activation import (
     ReviewActivation,
     ReviewToolAuthority,

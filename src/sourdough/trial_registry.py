@@ -21,6 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from .storage.db import ManagedConnection, connect_sqlite
+from .errors import DomainRefused
 
 _FORMAT = "offline-trial-registry-v1"
 _REQUIRED_TABLES = frozenset(
@@ -35,7 +36,7 @@ _REQUIRED_TABLES = frozenset(
 )
 
 
-class TrialRefused(Exception):
+class TrialRefused(DomainRefused):
     """The suite, its boundary or the proposed launch is not eligible."""
 
 

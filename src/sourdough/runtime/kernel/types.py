@@ -9,7 +9,8 @@ from hashlib import sha256
 from time import time_ns as _stdlib_time_ns
 from typing import Any
 
-from ...duty_run import employment_cutoff
+from ...employment import employment_cutoff
+from ...errors import DomainRefused, FatalSystemError
 
 
 def _current_time_ns() -> int:
@@ -110,11 +111,11 @@ _PEER_REQUEST_COLUMNS = """request_id, company_id, requester_work_item_id, reque
     hop_count, chain_depth, root_work_item_id, delegation_path_json"""
 
 
-class WorkKernelRefused(Exception):
+class WorkKernelRefused(DomainRefused):
     """The Work kernel transition violated authority, ownership, or state invariants."""
 
 
-class RunFenced(WorkKernelRefused):
+class RunFenced(FatalSystemError, WorkKernelRefused):
     """A stale or expired execution run attempted to commit after being fenced."""
 
 

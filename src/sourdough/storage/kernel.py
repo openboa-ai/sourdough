@@ -6,18 +6,19 @@ from dataclasses import dataclass
 from time import time_ns
 from typing import Any
 
-from .db import StorageRefused
+from ..errors import AuthorizationRefused, ConflictRefused
+from .conn import StorageRefused
 
 
-class CommandConflict(StorageRefused):
+class CommandConflict(StorageRefused, ConflictRefused):
     """A command_id was reused with conflicting payload terms."""
 
 
-class CommandUnauthorized(StorageRefused):
+class CommandUnauthorized(StorageRefused, AuthorizationRefused):
     """A caller attempted to inspect another principal's or operation's receipt."""
 
 
-class ExternalActionConflict(StorageRefused):
+class ExternalActionConflict(StorageRefused, ConflictRefused):
     """An external action idempotency key was reused with conflicting terms."""
 
 

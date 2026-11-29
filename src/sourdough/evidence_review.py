@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
+from .errors import DomainRefused
 
 
 REVIEW_FORMAT = "evidence-review-v1"
@@ -13,7 +14,7 @@ PASS_K_TRIALS = 3
 MAX_REVIEW_CASES = 32
 
 
-class ReviewRuleRefused(ValueError):
+class ReviewRuleRefused(DomainRefused, ValueError):
     """The artifact or independent check is not supported."""
 
 

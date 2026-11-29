@@ -8,7 +8,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import uuid4
 
-from ...duty_run import employment_cutoff
+from ...employment import employment_cutoff
 from ...storage.kernel import append_audit_event
 from .items import create_work_item
 from .peer_auth import _is_authorized_for_shared_publication

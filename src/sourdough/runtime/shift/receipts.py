@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from ...agent_runtime.protocol import ToolSpec
-from ...duty_run import DutyRefused
-from ...harness import (
+from ...employment import DutyRefused
+from ...sandbox import (
     DEFAULT_OFFLOAD_THRESHOLD_BYTES,
     AgentSession,
     offload_large_output,
@@ -20,13 +20,13 @@ from ...harness import (
 from ...storage.db import write_uow
 from ...storage.kernel import append_audit_event
 from ...writer_lease import WriterLease
-from ..desk_tools import (
+from ..domains import ToolContribution
+from ..registry import RuntimeRefused
+from .offload_reader import (
     _DEFAULT_OFFLOAD_READ_BYTES,
     _MAX_OFFLOAD_READ_BYTES,
     read_offloaded_log_slice,
 )
-from ..domains import ToolContribution
-from ..registry import RuntimeRefused
 from .policy import (
     _SAFE_DESK_RECEIPT_FIELDS,
     classify_tool_flow,

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from ..agent_runtime.protocol import (
+from ..desk_skills import (
     skill_slug as _skill_slug,
     summarize_when_to_use as _summarize_when_to_use,
 )
@@ -20,6 +20,7 @@ from ..duty_run import (
     employment_cutoff,
     resolve_run,
 )
+from ..errors import DomainRefused
 
 METHOD_CONTRACT_VERSION = "method-learning-v1"
 EVALUATOR_REVISION = "method-evaluator-v1"
@@ -86,7 +87,7 @@ _DELTA_COLUMNS = """company_id, method_id, revision_sha256, delta_kind, item_kin
     redaction_report_json, status, created_at_ns"""
 
 
-class MethodRefused(ValueError):
+class MethodRefused(DomainRefused, ValueError):
     """Method learning, redaction, qualification, or activation operation was refused."""
 
 

@@ -6,14 +6,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from .desk_layout import ensure_private_desk
+from .storage.company_identity import (
+    FoundingRefused as FoundingRefused,
+    read_company_identity as _identity,
+    read_company_version as _company_version,
+    read_retired_store as _retired_store,  # noqa: F401
+    require_writable_company as _require_writable_store,  # noqa: F401
+)
 from .storage.db import (
     RETIRED_SCHEMA_REVISION,
     SCHEMA_VERSION,
     StorageRefused,
-    StoreRetirement,
     open_reader,
     open_writer,
-    read_retirement,
     read_tx,
     write_tx,
 )
@@ -23,10 +29,6 @@ from .storage.schema import apply_core_v1, has_user_schema_objects
 
 SCHEMA_REVISION = SCHEMA_VERSION
 _RETIRED_SCHEMA_REVISION = RETIRED_SCHEMA_REVISION
-
-
-class FoundingRefused(Exception):
-    """The founding or reopen command could not be admitted."""
 
 
 @dataclass(frozen=True)
@@ -63,18 +65,6 @@ class OpenCompany:
     due_work_ids: tuple[str, ...]
 
 
-def _retired_store(connection: sqlite3.Connection) -> StoreRetirement | None:
-    try:
-        return read_retirement(connection)
-    except StorageRefused as error:
-        raise FoundingRefused(str(error)) from error
-
-
-def _require_writable_store(connection: sqlite3.Connection) -> None:
-    if _retired_store(connection) is not None:
-        raise FoundingRefused("The original company store is retired")
-
-
 def _connect(store: Path, mode: str, *, initialize: bool = False) -> sqlite3.Connection:
     try:
         if mode == "ro":
@@ -88,28 +78,6 @@ def _connect(store: Path, mode: str, *, initialize: bool = False) -> sqlite3.Con
             raise FoundingRefused("The original company store is retired") from error
         raise
     raise FoundingRefused(f"Unsupported SQLite open mode: {mode}")
-
-
-def _company_version(connection: sqlite3.Connection) -> tuple[str, int]:
-    row = connection.execute(
-        "SELECT id, schema_revision FROM company WHERE singleton = 1"
-    ).fetchone()
-    if row is None:
-        raise FoundingRefused("Unsupported company store schema")
-    company_id = str(row[0])
-    schema = int(row[1])
-    if schema == _RETIRED_SCHEMA_REVISION:
-        retirement = _retired_store(connection)
-        if retirement is None:
-            raise FoundingRefused("Company store retirement receipt is missing")
-        schema = retirement.original_schema
-    if schema != SCHEMA_REVISION:
-        raise FoundingRefused("Unsupported company store schema")
-    return company_id, schema
-
-
-def _identity(connection: sqlite3.Connection) -> str:
-    return _company_version(connection)[0]
 
 
 def found(store: Path, terms: FoundingTerms) -> FoundingReceipt:
@@ -134,8 +102,6 @@ def found(store: Path, terms: FoundingTerms) -> FoundingReceipt:
                 "INSERT INTO agent VALUES (?, ?, ?)",
                 (receipt.founder_id, receipt.company_id, terms.execution_profile),
             )
-            from .agent_desk import ensure_private_desk
-
             ensure_private_desk(
                 connection,
                 receipt.company_id,

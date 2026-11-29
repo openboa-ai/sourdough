@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..company import _identity
+from ..storage.company_identity import read_company_identity as _identity
 from .models import (
     _DELTA_COLUMNS,
     _SHA256_RE,

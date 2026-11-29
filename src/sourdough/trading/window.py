@@ -9,6 +9,7 @@ from sqlite3 import Connection
 from time import time_ns
 
 from ..company import _identity
+from ..errors import DomainRefused
 from ..duty_run import count_company_runs_in_tx
 from .execution import PaperAccount, read_current_binding
 from ..storage.db import open_reader, open_writer, read_tx, write_tx
@@ -17,7 +18,7 @@ from ..storage.schema import is_domain_installed, require_domain
 from ..writer_lease import WriterLease
 
 
-class WindowRefused(Exception):
+class WindowRefused(DomainRefused):
     """The proposed window cannot represent one prospective operating trial."""
 
 

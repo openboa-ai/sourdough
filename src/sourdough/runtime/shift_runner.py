@@ -18,9 +18,9 @@ from ..agent_runtime.protocol import (
     ToolHandler,
     ToolSpec,
 )
-from ..harness import create_agent_session
+from ..learning.projections import default_active_methods_provider
 from ..memory import AgentEpisode
-from ..method_learning import default_active_methods_provider
+from ..sandbox import create_agent_session
 from ..storage.db import scoped_reader
 from .domains import ProfileBindingLookup, ToolContribution, ToolQueryContext
 from .registry import DutyContext

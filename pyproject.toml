@@ -13,6 +13,9 @@ sourdough = "sourdough.cli:main"
 [project.entry-points."sourdough.domains"]
 trading = "sourdough.trading.plugin:TradingDomainPlugin"
 
+[project.entry-points."sourdough.schema_packs"]
+trading = "sourdough.trading.schema:load_trading_v1_schema_pack"
+
 [tool.setuptools.package-data]
 sourdough = [
     "nautilus-macos-arm64.lock",

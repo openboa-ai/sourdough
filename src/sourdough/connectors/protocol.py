@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 import re
 from typing import Any, Literal, Protocol
 
+from ..errors import (
+    AuthorizationRefused,
+    DomainRefused,
+    LimitExceededRefused,
+    TransientTransportError,
+)
 from ..secret_vault import MaskedSecret, MaskedSecretBundle
 
 ConnectorEnvironment = Literal["paper", "external_test", "live", "internal"]
@@ -20,11 +26,11 @@ VALID_OPERATION_MODES: frozenset[str] = frozenset({"read", "write", "effectful"}
 VALID_RESPONSE_STATUSES: frozenset[str] = frozenset({"observed", "rejected", "unknown"})
 
 
-class ConnectorRefused(Exception):
+class ConnectorRefused(DomainRefused):
     """Connector registration, authorization, policy check, or dispatch was refused."""
 
 
-class ConnectorUnauthorized(ConnectorRefused):
+class ConnectorUnauthorized(ConnectorRefused, AuthorizationRefused):
     """Actor lacks an active grant, operation scope, admission, or taint clearance."""
 
 
@@ -32,15 +38,15 @@ class ConnectorEnvironmentMismatch(ConnectorRefused):
     """Connector environment, destination host, or credential scope mismatched."""
 
 
-class ConnectorRateLimited(ConnectorRefused):
+class ConnectorRateLimited(ConnectorRefused, LimitExceededRefused):
     """Connector invocation exceeded its sliding-window rate limit."""
 
 
-class ConnectorBudgetExceeded(ConnectorRefused):
+class ConnectorBudgetExceeded(ConnectorRefused, LimitExceededRefused):
     """Connector invocation exceeded the binding or grant cost ceiling."""
 
 
-class ConnectorIndeterminate(Exception):
+class ConnectorIndeterminate(TransientTransportError):
     """Connector transport reached an unknown/indeterminate outcome requiring reconciliation."""
 
 

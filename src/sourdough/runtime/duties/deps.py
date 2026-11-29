@@ -11,6 +11,7 @@ from typing import Any
 from ...agent_runtime.protocol import AgentProfileBinding, ToolHandler
 from ...duty_run import WorkRunClaim
 from ...storage.db import scoped_reader
+from ...storage.restrictions import list_restrictions
 from ...writer_lease import WriterLease
 from ..domains import DecisionActionRegistry, DomainPlugin, ProfileBindingLookup
 from ..proactive_tools import build_core_proactive_tool_contribution
@@ -130,14 +131,12 @@ def read_company_status(store: Path, company_id: str) -> dict[str, Any]:
             ).fetchone()[0]
         )
         restrictions = [
-            {"restriction_id": str(r[0]), "scope_ref": str(r[1]), "reason": str(r[2])}
-            for r in db.execute(
-                """SELECT restriction_id, scope_ref, reason
-                   FROM restriction_cause
-                   WHERE company_id = ? AND active = 1
-                   ORDER BY restriction_id""",
-                (company_id,),
-            ).fetchall()
+            {
+                "restriction_id": rec.restriction_id,
+                "scope_ref": rec.scope_ref,
+                "reason": rec.reason,
+            }
+            for rec in list_restrictions(db, company_id, active_only=True)
         ]
         due_work = int(
             db.execute(

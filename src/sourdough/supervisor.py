@@ -13,7 +13,10 @@ from time import monotonic, sleep, time_ns
 from .writer_lease import WriterLease
 
 
-class SupervisionRefused(Exception):
+from .errors import DomainRefused
+
+
+class SupervisionRefused(DomainRefused):
     """The configured local worker cannot be supervised safely."""
 
 

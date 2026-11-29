@@ -630,9 +630,8 @@ def _dispatch_trading_command(args: argparse.Namespace) -> int:
                     for (old_cid,) in prior_timers:
                         cancel_condition(
                             db,
-                            company_id=args.company_id,
-                            condition_id=str(old_cid),
-                            actor_id="operator_cli",
+                            str(old_cid),
+                            owner_agent_id=args.agent_id,
                             now_ns=now,
                         )
                     delay_ns = delay_sec * 1_000_000_000

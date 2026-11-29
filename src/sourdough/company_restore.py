@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 from sqlite3 import Connection
 
-from .runtime.domains import RestoreDomainGuard
+from .contracts import RestoreDomainGuard
 from .storage.checkpoint import (
     CheckpointRefused,
     CoreRestoreReceipt,

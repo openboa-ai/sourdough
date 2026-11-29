@@ -100,7 +100,7 @@ DOMAIN_TABLE_OWNERS: dict[str, frozenset[str]] = {
     "hire_onboarding": frozenset({"onboarding.py"}),
     "onboarding_read": frozenset({"onboarding.py"}),
     "onboarding_acceptance": frozenset({"onboarding.py"}),
-    "private_desk": frozenset({"onboarding.py", "agent_desk.py"}),
+    "private_desk": frozenset({"onboarding.py", "agent_desk.py", "desk_layout.py"}),
     # Collaboration, custody, handoff & retirement tables
     "shared_project": frozenset({"company_assets.py"}),
     "shared_publication": frozenset({"company_assets.py"}),

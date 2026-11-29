@@ -6,11 +6,12 @@ from pathlib import Path
 from typing import Literal, Protocol, get_args
 
 from ..company import _connect, _identity
+from ..errors import DomainRefused
 from ..storage.schema import is_domain_installed
 from .domain import ENV_PAPER, TIER_COMPANY_PAPER
 
 
-class BindingRefused(Exception):
+class BindingRefused(DomainRefused):
     """The execution binding could not be resolved."""
 
 
@@ -96,7 +97,7 @@ TerminalOutcome = Literal["cancelled", "rejected", "denied", "expired"]
 TERMINAL_OUTCOMES = get_args(TerminalOutcome)
 
 
-class VenueRefused(Exception):
+class VenueRefused(DomainRefused):
     """The paper destination cannot accept the command."""
 
 

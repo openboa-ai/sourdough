@@ -21,8 +21,8 @@ from sourdough.review_qualification_store import (
     read_review_qualification,
     read_review_qualification_record,
     record_review_qualification,
-    register_change_qualification_duty,
 )
+from sourdough.runtime.duties.change_review import register_change_qualification_duty
 from sourdough.runtime.engine import CompanyRuntime
 from sourdough.runtime.registry import DutyRegistry
 from sourdough.runtime.work_kernel import create_work_item

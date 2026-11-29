@@ -13,8 +13,8 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from ..company import _identity
-from ..duty_run import ExecutionClaim, employment_cutoff
+from ..employment import ExecutionClaim, employment_cutoff
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_writer, write_tx
 from ..storage.kernel import (
     CommandConflict,

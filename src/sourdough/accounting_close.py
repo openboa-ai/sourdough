@@ -16,7 +16,10 @@ from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
 
 
-class CloseRefused(Exception):
+from .errors import DomainRefused
+
+
+class CloseRefused(DomainRefused):
     """The close does not identify a valid period or evidence revision."""
 
 

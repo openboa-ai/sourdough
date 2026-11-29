@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from ...duty_run import employment_cutoff, has_turn_capacity
+from ...desk_layout import cleanup_run_scratch
+from ...employment import employment_cutoff, has_turn_capacity
 from ...storage.kernel import append_audit_event
 from .conditions import _arm_next_condition, validate_next_condition_dict
 from .items import sync_duty_terminal
@@ -505,8 +506,6 @@ def reclaim_expired_runs(
         )
         if store_path is not None:
             try:
-                from ...agent_desk import cleanup_run_scratch
-
                 cleanup_run_scratch(store_path, str(agent_id), str(run_id))
             except Exception:
                 pass

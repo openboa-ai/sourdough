@@ -18,8 +18,9 @@ from ..board_control import (
     _require_text,
     make_board_authorizer,
 )
-from ..company import _identity
-from ..storage.db import open_writer, write_tx
+from ..errors import AuthorizationRefused, ConflictRefused
+from ..storage.company_identity import read_company_identity as _identity
+from ..storage.db import open_writer, scoped_reader, write_tx, write_uow
 from ..storage.kernel import CommandConflict, admit_command_receipt, append_audit_event
 from ..storage.schema import is_domain_installed
 from ..writer_lease import WriterLease
@@ -141,6 +142,10 @@ def execute_strategy_command(
             raise BoardControlRefused("Unsupported strategy command")
     except StrategyComparisonRefused as error:
         msg = str(error)
+        if isinstance(error, AuthorizationRefused):
+            raise BoardControlForbidden(msg) from error
+        if isinstance(error, ConflictRefused):
+            raise BoardControlConflict(msg) from error
         low = msg.lower()
         if (
             "authority" in low
@@ -192,6 +197,126 @@ def _authorize_board_trading_command(
     return actor_id.strip()
 
 
+def _outcome_disposition(state: str) -> str:
+    if state == "applied":
+        return "applied"
+    if state == "accepted":
+        return "accepted"
+    return "denied"
+
+
+def _check_replay_in_tx(
+    db: Connection,
+    *,
+    company_id: str,
+    command_id: str,
+    actor_id: str,
+    peer_pid: int | None,
+    command_type: str,
+    payload_sha: str,
+    preconditions: dict[str, Any],
+) -> BoardCommandOutcome | None:
+    existing = db.execute(
+        """SELECT company_id, command_id, actor_id, peer_pid, command_type,
+                  contract_version, payload_sha256, preconditions_json, state,
+                  denial_code, result_json, applied_seq, created_at_ns, finalized_at_ns
+           FROM command_receipt
+           WHERE company_id = ? AND command_id = ?""",
+        (company_id, command_id),
+    ).fetchone()
+    if existing is None:
+        return None
+    try:
+        replayed, _ = admit_command_receipt(
+            db,
+            company_id=company_id,
+            command_id=command_id,
+            actor_id=actor_id,
+            peer_pid=peer_pid,
+            command_type=command_type,
+            contract_version=EXECUTION_TIER_COMMAND,
+            payload_sha256=payload_sha,
+            preconditions=preconditions,
+            state=str(existing[8]),
+        )
+    except CommandConflict as error:
+        raise BoardControlConflict(str(error)) from error
+    saved_result = json.loads(replayed.result_json) if replayed.result_json else {}
+    return BoardCommandOutcome(
+        command_id=replayed.command_id,
+        command_type=replayed.command_type,
+        state=replayed.state,
+        disposition=_outcome_disposition(replayed.state),
+        denial_code=replayed.denial_code,
+        effective_revision=int(replayed.applied_seq or 0),
+        recorded_at_ns=replayed.created_at_ns,
+        peer_pid=replayed.peer_pid,
+        result=saved_result,
+    )
+
+
+def _record_charter_conflict_denial_in_tx(
+    db: Connection,
+    *,
+    company_id: str,
+    command_id: str,
+    command_type: str,
+    actor_id: str,
+    peer_pid: int | None,
+    payload_sha: str,
+    preconditions: dict[str, Any],
+    current_charter: str,
+    provided_charter: str,
+) -> BoardCommandOutcome:
+    now = time_ns()
+    denied_result = {
+        "expected_charter_revision": current_charter,
+        "provided_charter_revision": provided_charter,
+    }
+    seq = append_audit_event(
+        db,
+        company_id=company_id,
+        domain="trading",
+        entity_type="company",
+        entity_id=company_id,
+        event_type=f"trading.{command_type}_denied_conflict",
+        actor_id=actor_id,
+        command_id=command_id,
+        payload=denied_result,
+        recorded_at_ns=now,
+    )
+    try:
+        admit_command_receipt(
+            db,
+            company_id=company_id,
+            command_id=command_id,
+            actor_id=actor_id,
+            peer_pid=peer_pid,
+            command_type=command_type,
+            contract_version=EXECUTION_TIER_COMMAND,
+            payload_sha256=payload_sha,
+            preconditions=preconditions,
+            state="denied",
+            denial_code="conflicting_revision",
+            result=denied_result,
+            applied_seq=seq,
+            now_ns=now,
+        )
+    except CommandConflict as error:
+        raise BoardControlConflict(str(error)) from error
+    return BoardCommandOutcome(
+        command_id=command_id,
+        command_type=command_type,
+        state="denied",
+        disposition="denied",
+        denial_code="conflicting_revision",
+        effective_revision=seq,
+        recorded_at_ns=now,
+        peer_pid=peer_pid,
+        result=denied_result,
+    )
+
+
 def _check_existing_receipt_and_charter(
     writer: WriterLease,
     *,
@@ -205,8 +330,8 @@ def _check_existing_receipt_and_charter(
     peer_pid: int | None,
 ) -> tuple[str, BoardCommandOutcome | None]:
     """Verify RBAC, idempotent receipt replay/conflict, and charter_revision precondition."""
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    writer.verify()
+    with scoped_reader(writer.store) as db:
         if _identity(db) != writer.company_id:
             raise BoardControlForbidden("Company identity mismatch")
         actor_id = _authorize_board_trading_command(
@@ -216,99 +341,68 @@ def _check_existing_receipt_and_charter(
             authorize=authorize,
             principal_hint=principal_hint,
         )
-        existing = db.execute(
-            """SELECT company_id, command_id, actor_id, peer_pid, command_type,
-                      contract_version, payload_sha256, preconditions_json, state,
-                      denial_code, result_json, applied_seq, created_at_ns, finalized_at_ns
-               FROM command_receipt
-               WHERE company_id = ? AND command_id = ?""",
-            (writer.company_id, command_id),
-        ).fetchone()
-        if existing is not None:
-            try:
-                replayed, _ = admit_command_receipt(
-                    db,
-                    company_id=writer.company_id,
-                    command_id=command_id,
-                    actor_id=actor_id,
-                    peer_pid=peer_pid,
-                    command_type=command_type,
-                    contract_version=EXECUTION_TIER_COMMAND,
-                    payload_sha256=payload_sha,
-                    preconditions=preconditions,
-                    state=str(existing[8]),
-                )
-            except CommandConflict as error:
-                raise BoardControlConflict(str(error)) from error
-            saved_result = (
-                json.loads(replayed.result_json) if replayed.result_json else {}
-            )
-            return actor_id, BoardCommandOutcome(
-                command_id=replayed.command_id,
-                command_type=replayed.command_type,
-                state=replayed.state,
-                disposition="applied" if replayed.state == "applied" else "denied",
-                denial_code=replayed.denial_code,
-                effective_revision=int(replayed.applied_seq or 0),
-                recorded_at_ns=replayed.created_at_ns,
-                peer_pid=replayed.peer_pid,
-                result=saved_result,
-            )
-
+        replayed = _check_replay_in_tx(
+            db,
+            company_id=writer.company_id,
+            command_id=command_id,
+            actor_id=actor_id,
+            peer_pid=peer_pid,
+            command_type=command_type,
+            payload_sha=payload_sha,
+            preconditions=preconditions,
+        )
+        if replayed is not None:
+            return actor_id, replayed
         if not is_domain_installed(db, "trading"):
             raise BoardControlRefused("Trading domain is not installed on this store")
-
         row = db.execute(
             "SELECT charter_revision FROM company WHERE id = ?", (writer.company_id,)
         ).fetchone()
         current_charter = str(row[0]) if row else ""
-        if charter_revision != current_charter:
-            now = time_ns()
-            denied_result = {
-                "expected_charter_revision": current_charter,
-                "provided_charter_revision": charter_revision,
-            }
-            seq = append_audit_event(
+        charter_mismatch = charter_revision != current_charter
+
+    if charter_mismatch:
+        with write_uow(writer) as db:
+            if _identity(db) != writer.company_id:
+                raise BoardControlForbidden("Company identity mismatch")
+            actor_id = _authorize_board_trading_command(
                 db,
-                company_id=writer.company_id,
-                domain="trading",
-                entity_type="company",
-                entity_id=writer.company_id,
-                event_type=f"trading.{command_type}_denied_conflict",
-                actor_id=actor_id,
-                command_id=command_id,
-                payload=denied_result,
-                recorded_at_ns=now,
+                writer.company_id,
+                operation=command_type,
+                authorize=authorize,
+                principal_hint=principal_hint,
             )
-            admit_command_receipt(
+            replayed = _check_replay_in_tx(
                 db,
                 company_id=writer.company_id,
                 command_id=command_id,
                 actor_id=actor_id,
                 peer_pid=peer_pid,
                 command_type=command_type,
-                contract_version=EXECUTION_TIER_COMMAND,
-                payload_sha256=payload_sha,
+                payload_sha=payload_sha,
                 preconditions=preconditions,
-                state="denied",
-                denial_code="conflicting_revision",
-                result=denied_result,
-                applied_seq=seq,
-                now_ns=now,
             )
-            writer.verify()
-            return actor_id, BoardCommandOutcome(
-                command_id=command_id,
-                command_type=command_type,
-                state="denied",
-                disposition="denied",
-                denial_code="conflicting_revision",
-                effective_revision=seq,
-                recorded_at_ns=now,
-                peer_pid=peer_pid,
-                result=denied_result,
-            )
-        return actor_id, None
+            if replayed is not None:
+                return actor_id, replayed
+            row = db.execute(
+                "SELECT charter_revision FROM company WHERE id = ?",
+                (writer.company_id,),
+            ).fetchone()
+            current_charter = str(row[0]) if row else ""
+            if charter_revision != current_charter:
+                return actor_id, _record_charter_conflict_denial_in_tx(
+                    db,
+                    company_id=writer.company_id,
+                    command_id=command_id,
+                    command_type=command_type,
+                    actor_id=actor_id,
+                    peer_pid=peer_pid,
+                    payload_sha=payload_sha,
+                    preconditions=preconditions,
+                    current_charter=current_charter,
+                    provided_charter=charter_revision,
+                )
+    return actor_id, None
 
 
 def _finalize_applied_board_command(
@@ -324,10 +418,52 @@ def _finalize_applied_board_command(
     entity_id: str,
     event_type: str,
     result: dict[str, Any],
+    authorize: AuthorizeBoard | None = None,
+    principal_hint: str | None = None,
+    charter_revision: str | None = None,
 ) -> BoardCommandOutcome:
     now = time_ns()
-    with closing(open_writer(writer.store, lease=writer)) as db, write_tx(db):
-        writer.verify()
+    with write_uow(writer) as db:
+        if _identity(db) != writer.company_id:
+            raise BoardControlForbidden("Company identity mismatch")
+        verified_actor = _authorize_board_trading_command(
+            db,
+            writer.company_id,
+            operation=command_type,
+            authorize=authorize,
+            principal_hint=principal_hint,
+        )
+        replayed = _check_replay_in_tx(
+            db,
+            company_id=writer.company_id,
+            command_id=command_id,
+            actor_id=verified_actor,
+            peer_pid=peer_pid,
+            command_type=command_type,
+            payload_sha=payload_sha,
+            preconditions=preconditions,
+        )
+        if replayed is not None:
+            return replayed
+        if charter_revision is not None:
+            row = db.execute(
+                "SELECT charter_revision FROM company WHERE id = ?",
+                (writer.company_id,),
+            ).fetchone()
+            current_charter = str(row[0]) if row else ""
+            if charter_revision != current_charter:
+                return _record_charter_conflict_denial_in_tx(
+                    db,
+                    company_id=writer.company_id,
+                    command_id=command_id,
+                    command_type=command_type,
+                    actor_id=verified_actor,
+                    peer_pid=peer_pid,
+                    payload_sha=payload_sha,
+                    preconditions=preconditions,
+                    current_charter=current_charter,
+                    provided_charter=charter_revision,
+                )
         seq = append_audit_event(
             db,
             company_id=writer.company_id,
@@ -335,28 +471,30 @@ def _finalize_applied_board_command(
             entity_type=entity_type,
             entity_id=entity_id,
             event_type=event_type,
-            actor_id=actor_id,
+            actor_id=verified_actor,
             command_id=command_id,
             payload=result,
             recorded_at_ns=now,
         )
-        admit_command_receipt(
-            db,
-            company_id=writer.company_id,
-            command_id=command_id,
-            actor_id=actor_id,
-            peer_pid=peer_pid,
-            command_type=command_type,
-            contract_version=EXECUTION_TIER_COMMAND,
-            payload_sha256=payload_sha,
-            preconditions=preconditions,
-            state="applied",
-            denial_code=None,
-            result=result,
-            applied_seq=seq,
-            now_ns=now,
-        )
-        writer.verify()
+        try:
+            admit_command_receipt(
+                db,
+                company_id=writer.company_id,
+                command_id=command_id,
+                actor_id=verified_actor,
+                peer_pid=peer_pid,
+                command_type=command_type,
+                contract_version=EXECUTION_TIER_COMMAND,
+                payload_sha256=payload_sha,
+                preconditions=preconditions,
+                state="applied",
+                denial_code=None,
+                result=result,
+                applied_seq=seq,
+                now_ns=now,
+            )
+        except CommandConflict as error:
+            raise BoardControlConflict(str(error)) from error
     return BoardCommandOutcome(
         command_id=command_id,
         command_type=command_type,
@@ -513,9 +651,7 @@ def execute_execution_tier_command(
                         command_id=replayed.command_id,
                         command_type=replayed.command_type,
                         state=replayed.state,
-                        disposition="applied"
-                        if replayed.state == "applied"
-                        else "denied",
+                        disposition=_outcome_disposition(replayed.state),
                         denial_code=replayed.denial_code,
                         effective_revision=int(replayed.applied_seq or 0),
                         recorded_at_ns=replayed.created_at_ns,
@@ -702,6 +838,9 @@ def execute_execution_tier_command(
                 entity_id=writer.company_id,
                 event_type="trading.reconciled_by_board",
                 result=result,
+                authorize=authorize,
+                principal_hint=principal_hint,
+                charter_revision=charter,
             )
     except ExecutionTierRefused as error:
         raise BoardControlRefused(str(error)) from error

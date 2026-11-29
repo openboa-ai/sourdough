@@ -10,9 +10,9 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from ..errors import FatalSystemError, TransientTransportError
 from .protocol import (
     AgentRuntimeRefused,
-    AgentTransportInterrupted,
     OuterToolBroker,
 )
 
@@ -22,23 +22,7 @@ DEFAULT_CLIENT_SOCKET_TIMEOUT_SECONDS = 5.0
 
 def fatal_broker_exceptions() -> tuple[type[BaseException], ...]:
     """Return exception classes that must abort a shift when raised inside a tool handler."""
-    from ..company import FoundingRefused
-    from ..runtime.registry import RuntimeRefused
-    from ..runtime.work_kernel import RunFenced
-    from ..storage.checkpoint import CheckpointRefused
-    from ..storage.db import StorageRefused
-    from ..writer_lease import WriterRefused
-
-    return (
-        AgentRuntimeRefused,
-        AgentTransportInterrupted,
-        RunFenced,
-        StorageRefused,
-        FoundingRefused,
-        WriterRefused,
-        CheckpointRefused,
-        RuntimeRefused,
-    )
+    return (FatalSystemError, TransientTransportError)
 
 
 class UdsToolBrokerServer:

@@ -21,12 +21,14 @@ from time import time_ns
 from typing import Any
 from uuid import uuid4
 
-from .company import _identity
-from .runtime.domains import (
+from .desk_layout import desks_root
+from .storage.company_identity import read_company_identity as _identity
+from .contracts import (
     RestrictionClearContext,
     RestrictionClearHook,
     RestrictionGuard,
 )
+from .errors import AuthorizationRefused, ConflictRefused, DomainRefused
 from .runtime.work_kernel import (
     WorkKernelRefused,
     cancel_work_item,
@@ -120,15 +122,15 @@ ALLOWED_AVATAR_VARIANTS = frozenset(
 _ALLOWED_AVATAR_VARIANTS = ALLOWED_AVATAR_VARIANTS
 
 
-class BoardControlRefused(Exception):
+class BoardControlRefused(DomainRefused):
     """A Board Client governance or control request was invalid or refused."""
 
 
-class BoardControlForbidden(BoardControlRefused):
+class BoardControlForbidden(BoardControlRefused, AuthorizationRefused):
     """The caller lacks required board_control authority or targeted a disallowed entity."""
 
 
-class BoardControlConflict(BoardControlRefused):
+class BoardControlConflict(BoardControlRefused, ConflictRefused):
     """A command_id was reused with conflicting payload or preconditions."""
 
 
@@ -447,10 +449,18 @@ def _run_idempotent_board_command(
             charter_mismatch = _charter_mismatched(db)
         if charter_mismatch:
             with write_uow(writer) as db:
-                return _admit(db, principal, conflict_exec)
+                principal = _authorize(db)
+                replayed = _check_replay(db, principal)
+                if replayed is not None:
+                    return replayed
+                if _charter_mismatched(db):
+                    return _admit(db, principal, conflict_exec)
         prepare_outside_tx()
         with write_uow(writer) as db:
             principal = _authorize(db)
+            replayed = _check_replay(db, principal)
+            if replayed is not None:
+                return replayed
             execution = (
                 conflict_exec
                 if _charter_mismatched(db)
@@ -1790,8 +1800,6 @@ def execute_cut_checkpoint_command(
         ):
             raise BoardControlRefused("Refusing to write checkpoint through symlink")
         try:
-            from .agent_desk import desks_root
-
             desks = desks_root(writer.store)
             manifest = checkpoint_store(
                 writer.store,
@@ -2038,14 +2046,14 @@ def _outcome_from_receipt(receipt: CommandReceipt) -> BoardCommandOutcome:
                 parsed = loaded
         except json.JSONDecodeError:
             parsed = {}
-    disposition = str(
-        parsed.get(
-            "disposition",
-            "applied"
-            if receipt.state == "applied"
-            else (receipt.denial_code or "denied"),
-        )
+    default_disposition = (
+        "applied"
+        if receipt.state == "applied"
+        else "accepted"
+        if receipt.state == "accepted"
+        else (receipt.denial_code or "denied")
     )
+    disposition = str(parsed.get("disposition", default_disposition))
     raw_rev = parsed.get("effective_revision")
     effective_rev = (
         raw_rev if type(raw_rev) is int and raw_rev >= 0 else (receipt.applied_seq or 0)

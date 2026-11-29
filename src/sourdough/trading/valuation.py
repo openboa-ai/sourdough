@@ -8,6 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ..company import _identity
+from ..errors import DomainRefused
 from .domain import ENV_PAPER, TIER_COMPANY_PAPER
 from .nautilus_paper import QUOTE_MAX_AGE_NS, current_quote_times
 from .nautilus_runtime import observe_bound_valuation
@@ -23,7 +24,7 @@ BEST_BID_POLICY = "spot-best-bid-v1"
 _SCHEDULED_PREFIX = "window-cut-v1:"
 
 
-class ValuationRefused(Exception):
+class ValuationRefused(DomainRefused):
     """The requested cut is not supported by the original evidence."""
 
 

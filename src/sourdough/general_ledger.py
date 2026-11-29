@@ -7,13 +7,16 @@ from dataclasses import dataclass
 from datetime import date
 from uuid import uuid4
 
-from .company import _identity
+from .storage.company_identity import read_company_identity as _identity
 from .storage.db import open_writer, write_tx
 from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
 
 
-class JournalRefused(Exception):
+from .errors import DomainRefused
+
+
+class JournalRefused(DomainRefused):
     """The accounting source, balance, or correction violates the posting contract."""
 
 

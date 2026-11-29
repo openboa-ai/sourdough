@@ -12,9 +12,9 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from ..agent_desk import desk_directory
-from ..company import _identity
-from ..duty_run import ExecutionClaim, employment_cutoff
+from ..desk_layout import desk_directory
+from ..employment import ExecutionClaim, employment_cutoff
+from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_writer, write_tx
 from ..storage.kernel import append_audit_event
 from ..writer_lease import WriterLease

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from ...agent_desk import cleanup_run_scratch
+from ...desk_layout import cleanup_run_scratch
 from ...agent_runtime.cost_accounting import (
     TurnCostSettlement,
     compute_usage_cost_minor_units,
@@ -21,11 +21,14 @@ from ...agent_runtime.protocol import (
     OuterToolBroker,
     ShiftResult,
 )
-from ...duty_run import DutyRefused
+from ...employment import DutyRefused
 from ...episode_index import upsert_episode_entry
-from ...harness import AgentSession
+from ...learning.projections import (
+    build_causal_method_trace,
+    sync_desk_harness_projections,
+)
 from ...memory import AgentEpisode, record_episode, update_episode_outcome
-from ...method_learning import build_causal_method_trace, sync_desk_harness_projections
+from ...sandbox import AgentSession
 from ...storage.db import scoped_reader, write_uow
 from ...storage.kernel import append_audit_event
 from ..registry import DutyContext

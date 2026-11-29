@@ -11,6 +11,7 @@ from importlib.resources import as_file, files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ..errors import DomainRefused
 from ..writer_lease import WriterLease
 
 
@@ -35,7 +36,7 @@ print(json.dumps({
 """
 
 
-class EngineRefused(Exception):
+class EngineRefused(DomainRefused):
     """Trading runtime setup is blocked or its installation cannot be verified."""
 
 

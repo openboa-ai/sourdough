@@ -15,13 +15,14 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from time import time_ns
+from ..errors import DomainRefused
 
 
 SOURCE = "binance-public-spot-trades-v1"
 _NANOS_PER_MILLISECOND = 1_000_000
 
 
-class MarketRefused(Exception):
+class MarketRefused(DomainRefused):
     """The market source or its evidence did not match the registered scope."""
 
 
