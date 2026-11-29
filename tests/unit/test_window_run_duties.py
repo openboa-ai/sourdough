@@ -688,6 +688,137 @@ class WindowRunDutiesTests(unittest.TestCase):
                     },
                 )
 
+            # Code P2: Partial fill + terminal cancellation preserves requested quantity (20) on replay
+            from sourdough.trading.execution import VenueCancellation
+
+            partial_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-partial-1"
+            )
+            partial_order_id = f"cpbo-{partial_opaque.removeprefix('ordact:')}"
+            delayed_fills[partial_order_id] = (
+                VenueExecution(
+                    order_id=partial_order_id,
+                    account_id=self.account.account_id,
+                    instrument_rules_digest=self.account.instrument_rules_digest,
+                    quantity=20,
+                    limit_minor_units=50_000_000,
+                    fill_id="naut-fill-partial-1",
+                    fill_price_minor_units=49_400_000,
+                    fee_minor_units=200,
+                    filled_quantity=12,
+                ),
+            )
+            orig_read_cancel = stub_venue.read_cancellation
+
+            def _partial_cancel(account_id: str, order_id: str, *, account_sync=False):
+                if order_id == partial_order_id:
+                    return VenueCancellation(
+                        order_id=order_id,
+                        account_id=account_id,
+                        instrument_rules_digest=self.account.instrument_rules_digest,
+                        event_id="cancel-ev-1",
+                        filled_quantity=12,
+                        outcome="cancelled",
+                    )
+                return orig_read_cancel(account_id, order_id, account_sync=account_sync)
+
+            stub_venue.read_cancellation = _partial_cancel  # type: ignore[method-assign]
+            partial_res = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-partial-1",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 20,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertFalse(partial_res["replayed"])
+            self.assertEqual(partial_res["status"], "filled")
+            self.assertEqual(partial_res["quantity"], 20)
+            self.assertEqual(partial_res["filled_quantity"], 12)
+            # Identical replay MUST match stored requested quantity (20) cleanly
+            partial_replay = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-partial-1",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 20,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertTrue(partial_replay["replayed"])
+            self.assertEqual(partial_replay["quantity"], 20)
+            self.assertEqual(partial_replay["filled_quantity"], 12)
+
+            # Security P2: TimeoutError leaves durable open intent that blocks a second action_id until reconciled
+            timeout_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-timeout-1"
+            )
+            timeout_order_id = f"cpbo-{timeout_opaque.removeprefix('ordact:')}"
+            delayed_fills[timeout_order_id] = ()
+            orig_submit = stub_venue.submit
+
+            def _timeout_submit(order_id: str, account_id: str, intent) -> None:
+                if order_id == timeout_order_id:
+                    raise TimeoutError("venue timed out")
+                orig_submit(order_id, account_id, intent)
+
+            stub_venue.submit = _timeout_submit  # type: ignore[method-assign]
+            with self.assertRaisesRegex(
+                ExecutionTierRefused, "remains open pending reconciliation"
+            ):
+                wired.invoke(
+                    "submit_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "action_id": "act-timeout-1",
+                        "instrument_id": "BTC-USDT",
+                        "side": "buy",
+                        "quantity": 10,
+                        "limit_minor_units": 50_000_000,
+                    },
+                )
+            # Attempting a new action_id MUST fail closed while timeout order is unresolved
+            with self.assertRaisesRegex(
+                ExecutionTierRefused, "has an unresolved order"
+            ):
+                wired.invoke(
+                    "submit_company_paper_order",
+                    {
+                        "binding_id": self.binding.binding_id,
+                        "action_id": "act-bypass-attempt",
+                        "instrument_id": "BTC-USDT",
+                        "side": "buy",
+                        "quantity": 10,
+                        "limit_minor_units": 50_000_000,
+                    },
+                )
+            # Once the timed-out order settles on the venue, reconciliation closes it cleanly
+            delayed_fills[timeout_order_id] = (
+                VenueExecution(
+                    order_id=timeout_order_id,
+                    account_id=self.account.account_id,
+                    instrument_rules_digest=self.account.instrument_rules_digest,
+                    quantity=10,
+                    limit_minor_units=50_000_000,
+                    fill_id="naut-fill-timeout-recovered",
+                    fill_price_minor_units=49_300_000,
+                    fee_minor_units=100,
+                    filled_quantity=10,
+                ),
+            )
+            rec_timeout = reconcile_trading_books(
+                writer,
+                quote_provider=cents_quotes,
+                managed_paper_venue=stub_venue,  # type: ignore[arg-type]
+            )
+            self.assertEqual(rec_timeout["managed_paper_settled"], 1)
+            self.assertEqual(rec_timeout["managed_paper_unresolved"], 0)
+
     def test_window_worker_preserves_advancing_live_clock_inside_duty_execution(self):
         from sourdough.runtime.engine import CompanyRuntime
 

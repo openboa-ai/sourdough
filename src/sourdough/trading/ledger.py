@@ -477,8 +477,6 @@ def _execute_book_order_in_tx(
     fill_mode: str,
     valuation_label: str | None = None,
     now_ns: int | None = None,
-    venue_fill_price_minor_units: int | None = None,
-    venue_fee_minor_units: int | None = None,
 ) -> _BookOrderExecution:
     """Execute or replay a deterministic simulated order inside an open write transaction."""
     existing = db.execute(
@@ -521,46 +519,26 @@ def _execute_book_order_in_tx(
             replayed=True,
         )
 
-    if venue_fill_price_minor_units is not None:
-        _require_positive_int(
-            venue_fill_price_minor_units, "venue_fill_price_minor_units"
+    if req.side == "buy":
+        slipped_price = (
+            req.market_price_minor_units
+            + (req.market_price_minor_units * binding.slippage_bps + 9_999) // 10_000
         )
-        if venue_fee_minor_units is not None and (
-            type(venue_fee_minor_units) is not int or venue_fee_minor_units < 0
-        ):
-            raise ExecutionTierRefused(
-                "venue_fee_minor_units must be a non-negative integer"
-            )
-        effective_fill_price = venue_fill_price_minor_units
-        effective_fee = 0 if venue_fee_minor_units is None else venue_fee_minor_units
-        should_fill = fill_mode == "immediate"
+        crosses_limit = slipped_price <= req.limit_minor_units
     else:
-        if req.side == "buy":
-            slipped_price = (
-                req.market_price_minor_units
-                + (req.market_price_minor_units * binding.slippage_bps + 9_999)
-                // 10_000
-            )
-            crosses_limit = slipped_price <= req.limit_minor_units
-        else:
-            slipped_price = max(
-                1,
-                req.market_price_minor_units
-                - (req.market_price_minor_units * binding.slippage_bps) // 10_000,
-            )
-            crosses_limit = slipped_price >= req.limit_minor_units
-        effective_fill_price = slipped_price
-        effective_fee = (
-            req.quantity * slipped_price * binding.fee_bps + 5_000
-        ) // 10_000
-        should_fill = fill_mode == "immediate" and crosses_limit
+        slipped_price = max(
+            1,
+            req.market_price_minor_units
+            - (req.market_price_minor_units * binding.slippage_bps) // 10_000,
+        )
+        crosses_limit = slipped_price >= req.limit_minor_units
 
     metrics_before = _compute_unified_book_metrics_in_tx(db, binding)
     now = time_ns() if now_ns is None else now_ns
     order_id = f"{spec.order_id_prefix}-{uuid4().hex[:16]}"
 
-    if should_fill:
-        fee = effective_fee
+    if fill_mode == "immediate" and crosses_limit:
+        fee = (req.quantity * slipped_price * binding.fee_bps + 5_000) // 10_000
         fill_id: str | None = f"{spec.fill_id_prefix}-{uuid4().hex[:16]}"
         assert fill_id is not None
         realized_net = _record_filled_book_order_in_tx(
@@ -569,7 +547,7 @@ def _execute_book_order_in_tx(
             req,
             order_id=order_id,
             fill_id=fill_id,
-            fill_price_minor_units=effective_fill_price,
+            fill_price_minor_units=slipped_price,
             fee_minor_units=fee,
             recorded_at_ns=now,
             exposure_limit_error=spec.exposure_limit_error,
@@ -579,7 +557,7 @@ def _execute_book_order_in_tx(
             valuation_label=valuation_label,
             metrics_before=metrics_before,
         )
-        status, filled_qty, fill_price = "filled", req.quantity, effective_fill_price
+        status, filled_qty, fill_price = "filled", req.quantity, slipped_price
     else:
         if (
             req.side == "buy"
@@ -1047,8 +1025,6 @@ def submit_company_paper_book_order(
     mandate_revision: str | None = None,
     external_order_id: str | None = None,
     external_fill_id: str | None = None,
-    venue_fill_price_minor_units: int | None = None,
-    venue_fee_minor_units: int | None = None,
     tx_lock: object | None = None,
 ) -> dict[str, Any]:
     """Submit a realistic simulated order strictly inside one Company Paper Book."""
@@ -1107,8 +1083,6 @@ def submit_company_paper_book_order(
             fill_mode=fill_mode,
             valuation_label=valuation_label,
             now_ns=now_ns,
-            venue_fill_price_minor_units=venue_fill_price_minor_units,
-            venue_fee_minor_units=venue_fee_minor_units,
         )
         return execution.to_paper_dict()
 
@@ -1271,9 +1245,13 @@ def reconcile_managed_paper_orders(
             fills = managed_paper_venue.read_fills(
                 binding.account_id, str(external_order_id), account_sync=True
             )
+            total_qty_seen = sum(
+                f.filled_quantity if f.filled_quantity is not None else f.quantity
+                for f in fills
+            )
             cancel = (
                 None
-                if fills
+                if fills and total_qty_seen >= int(quantity)
                 else managed_paper_venue.read_cancellation(
                     binding.account_id, str(external_order_id), account_sync=True
                 )
@@ -1282,11 +1260,8 @@ def reconcile_managed_paper_orders(
             unresolved += 1
             continue
 
-        if fills:
-            total_qty = sum(
-                f.filled_quantity if f.filled_quantity is not None else f.quantity
-                for f in fills
-            )
+        if fills and (total_qty_seen >= int(quantity) or cancel is not None):
+            total_qty = total_qty_seen
             if total_qty <= 0:
                 unresolved += 1
                 continue
