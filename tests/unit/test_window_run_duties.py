@@ -836,6 +836,61 @@ class WindowRunDutiesTests(unittest.TestCase):
                 )
             self.assertEqual(len(submitted), submissions_before_exp)
 
+            # Code P2: Multi-fill order with non-divisible notional preserves exact cash debit (0 atom rounding drift)
+            from sourdough.trading.ledger import read_trading_book_state_from_db
+
+            with closing(open_writer(self.store, lease=writer)) as conn:
+                cash_before_multi = read_trading_book_state_from_db(
+                    conn, self.company, self.binding.binding_id
+                )["cash_minor_units"]
+            multi_opaque = opaque_trading_action_id(
+                self.company, self.binding.binding_id, "act-multi-fill"
+            )
+            multi_order_id = f"cpbo-{multi_opaque.removeprefix('ordact:')}"
+            delayed_fills[multi_order_id] = (
+                VenueExecution(
+                    order_id=multi_order_id,
+                    account_id=self.account.account_id,
+                    instrument_rules_digest=self.account.instrument_rules_digest,
+                    quantity=3,
+                    limit_minor_units=50_000_000,
+                    fill_id="naut-multi-1",
+                    fill_price_minor_units=49_000_000,
+                    fee_minor_units=10,
+                    filled_quantity=1,
+                ),
+                VenueExecution(
+                    order_id=multi_order_id,
+                    account_id=self.account.account_id,
+                    instrument_rules_digest=self.account.instrument_rules_digest,
+                    quantity=3,
+                    limit_minor_units=50_000_000,
+                    fill_id="naut-multi-2",
+                    fill_price_minor_units=49_000_010,
+                    fee_minor_units=20,
+                    filled_quantity=2,
+                ),
+            )
+            multi_res = wired.invoke(
+                "submit_company_paper_order",
+                {
+                    "binding_id": self.binding.binding_id,
+                    "action_id": "act-multi-fill",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 3,
+                    "limit_minor_units": 50_000_000,
+                },
+            )
+            self.assertEqual(multi_res["status"], "filled")
+            self.assertEqual(multi_res["filled_quantity"], 3)
+            with closing(open_writer(self.store, lease=writer)) as conn:
+                cash_after_multi = read_trading_book_state_from_db(
+                    conn, self.company, self.binding.binding_id
+                )["cash_minor_units"]
+            exact_debit = 1 * 49_000_000 + 2 * 49_000_010 + 10 + 20
+            self.assertEqual(cash_before_multi - cash_after_multi, exact_debit)
+
     def test_window_worker_preserves_advancing_live_clock_inside_duty_execution(self):
         from sourdough.runtime.engine import CompanyRuntime
 

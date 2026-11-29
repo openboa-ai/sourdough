@@ -497,12 +497,13 @@ def _execute_book_order_in_tx(
             int(existing[4]),
         ) != (req.instrument_id, req.side, req.quantity, req.limit_minor_units):
             raise ExecutionTierRefused(spec.conflict_error)
-        fill_row = db.execute(
+        fill_rows = db.execute(
             """SELECT fill_id, realized_pnl_minor_units
                FROM trading_book_fill
-               WHERE order_id = ? AND environment = ?""",
+               WHERE order_id = ? AND environment = ?
+               ORDER BY filled_at_ns ASC, fill_id ASC""",
             (str(existing[0]), binding.environment),
-        ).fetchone()
+        ).fetchall()
         return _BookOrderExecution(
             order_id=str(existing[0]),
             binding_id=binding.binding_id,
@@ -516,8 +517,8 @@ def _execute_book_order_in_tx(
             filled_quantity=int(existing[7]),
             fill_price_minor_units=None if existing[8] is None else int(existing[8]),
             fee_minor_units=int(existing[9]),
-            fill_id=None if fill_row is None else str(fill_row[0]),
-            realized_pnl_minor_units=0 if fill_row is None else int(fill_row[1]),
+            fill_id=None if not fill_rows else str(fill_rows[-1][0]),
+            realized_pnl_minor_units=sum(int(r[1]) for r in fill_rows),
             replayed=True,
         )
 
@@ -1263,18 +1264,24 @@ def reconcile_managed_paper_orders(
             continue
 
         if fills and (total_qty_seen >= int(quantity) or cancel is not None):
-            total_qty = total_qty_seen
+            fill_entries = [
+                (
+                    f.filled_quantity if f.filled_quantity is not None else f.quantity,
+                    int(f.fill_price_minor_units or limit_minor_units),
+                    int(f.fee_minor_units),
+                    f.fill_id,
+                )
+                for f in fills
+                if (f.filled_quantity if f.filled_quantity is not None else f.quantity)
+                > 0
+            ]
+            total_qty = sum(entry[0] for entry in fill_entries)
             if total_qty <= 0:
                 unresolved += 1
                 continue
-            total_notional = sum(
-                (f.filled_quantity if f.filled_quantity is not None else f.quantity)
-                * int(f.fill_price_minor_units or limit_minor_units)
-                for f in fills
-            )
-            fill_price = total_notional // total_qty
-            total_fee = sum(int(f.fee_minor_units) for f in fills)
-            ext_fill_id = fills[-1].fill_id
+            total_notional = sum(qty * px for qty, px, _fee, _fid in fill_entries)
+            avg_fill_price = (total_notional + total_qty // 2) // total_qty
+            total_fee = sum(fee for _qty, _px, fee, _fid in fill_entries)
             with write_uow(writer, tx_lock=tx_lock) as db:
                 current = db.execute(
                     """SELECT status FROM trading_book_order
@@ -1283,22 +1290,74 @@ def reconcile_managed_paper_orders(
                 ).fetchone()
                 if current is None or str(current[0]) != "open":
                     continue
-                metrics_before = _compute_unified_book_metrics_in_tx(db, binding)
-                realized_net = _apply_fill_to_position_in_tx(
-                    db,
-                    binding,
-                    company_id=writer.company_id,
-                    instrument_id=str(instrument_id),
-                    side=str(side),
-                    quantity=total_qty,
-                    fill_price_minor_units=fill_price,
-                    fee_minor_units=total_fee,
-                    recorded_at_ns=now,
-                    exposure_limit_error=_COMPANY_PAPER_ORDER_SPEC.exposure_limit_error,
-                    cash_limit_error=_COMPANY_PAPER_ORDER_SPEC.cash_limit_error,
-                    metrics_before=metrics_before,
-                    enforce_limits=False,
-                )
+                last_fill_price = avg_fill_price
+                for f_qty, f_px, f_fee, ext_fill_id in fill_entries:
+                    realized_net = _apply_fill_to_position_in_tx(
+                        db,
+                        binding,
+                        company_id=writer.company_id,
+                        instrument_id=str(instrument_id),
+                        side=str(side),
+                        quantity=f_qty,
+                        fill_price_minor_units=f_px,
+                        fee_minor_units=f_fee,
+                        recorded_at_ns=now,
+                        exposure_limit_error=_COMPANY_PAPER_ORDER_SPEC.exposure_limit_error,
+                        cash_limit_error=_COMPANY_PAPER_ORDER_SPEC.cash_limit_error,
+                        enforce_limits=False,
+                    )
+                    fill_id = (
+                        f"{_COMPANY_PAPER_ORDER_SPEC.fill_id_prefix}-{uuid4().hex[:16]}"
+                    )
+                    db.execute(
+                        """INSERT INTO trading_book_fill (
+                               fill_id, order_id, binding_id, environment, company_id,
+                               actor_id, external_fill_id, instrument_id, side, quantity,
+                               price_minor_units, fee_minor_units, realized_pnl_minor_units,
+                               filled_at_ns
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            fill_id,
+                            str(order_id),
+                            binding.binding_id,
+                            binding.environment,
+                            writer.company_id,
+                            str(actor_id),
+                            ext_fill_id,
+                            str(instrument_id),
+                            str(side),
+                            f_qty,
+                            f_px,
+                            f_fee,
+                            realized_net,
+                            now,
+                        ),
+                    )
+                    append_audit_event(
+                        db,
+                        company_id=writer.company_id,
+                        domain="trading",
+                        entity_type="trading_book_fill",
+                        entity_id=fill_id,
+                        event_type=_COMPANY_PAPER_ORDER_SPEC.filled_event_type,
+                        actor_id=str(actor_id),
+                        payload={
+                            "order_id": str(order_id),
+                            "fill_id": fill_id,
+                            "binding_id": binding.binding_id,
+                            "environment": binding.environment,
+                            "instrument_id": str(instrument_id),
+                            "side": str(side),
+                            "quantity": f_qty,
+                            "price_minor_units": f_px,
+                            "fee_minor_units": f_fee,
+                            "external_order_id": str(external_order_id),
+                            "external_fill_id": ext_fill_id,
+                            "reconciled": True,
+                        },
+                        recorded_at_ns=now,
+                    )
+                    last_fill_price = f_px
                 db.execute(
                     """UPDATE trading_book_order
                        SET status = 'filled',
@@ -1309,70 +1368,19 @@ def reconcile_managed_paper_orders(
                        WHERE company_id = ? AND order_id = ? AND status = 'open'""",
                     (
                         total_qty,
-                        fill_price,
+                        avg_fill_price,
                         total_fee,
                         now,
                         writer.company_id,
                         str(order_id),
-                    ),
-                )
-                fill_id = (
-                    f"{_COMPANY_PAPER_ORDER_SPEC.fill_id_prefix}-{uuid4().hex[:16]}"
-                )
-                db.execute(
-                    """INSERT INTO trading_book_fill (
-                           fill_id, order_id, binding_id, environment, company_id,
-                           actor_id, external_fill_id, instrument_id, side, quantity,
-                           price_minor_units, fee_minor_units, realized_pnl_minor_units,
-                           filled_at_ns
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        fill_id,
-                        str(order_id),
-                        binding.binding_id,
-                        binding.environment,
-                        writer.company_id,
-                        str(actor_id),
-                        ext_fill_id,
-                        str(instrument_id),
-                        str(side),
-                        total_qty,
-                        fill_price,
-                        total_fee,
-                        realized_net,
-                        now,
                     ),
                 )
                 _insert_book_valuation_in_tx(
                     db,
                     binding,
                     label=f"{str(side).upper()} {instrument_id}",
-                    mark_prices={str(instrument_id): fill_price},
+                    mark_prices={str(instrument_id): last_fill_price},
                     source="paper_fill",
-                    recorded_at_ns=now,
-                )
-                append_audit_event(
-                    db,
-                    company_id=writer.company_id,
-                    domain="trading",
-                    entity_type="trading_book_fill",
-                    entity_id=fill_id,
-                    event_type=_COMPANY_PAPER_ORDER_SPEC.filled_event_type,
-                    actor_id=str(actor_id),
-                    payload={
-                        "order_id": str(order_id),
-                        "fill_id": fill_id,
-                        "binding_id": binding.binding_id,
-                        "environment": binding.environment,
-                        "instrument_id": str(instrument_id),
-                        "side": str(side),
-                        "quantity": total_qty,
-                        "price_minor_units": fill_price,
-                        "fee_minor_units": total_fee,
-                        "external_order_id": str(external_order_id),
-                        "external_fill_id": ext_fill_id,
-                        "reconciled": True,
-                    },
                     recorded_at_ns=now,
                 )
             settled_orders += 1
