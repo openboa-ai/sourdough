@@ -1109,3 +1109,93 @@ class WindowRunDutiesTests(unittest.TestCase):
             self.assertRaisesRegex(JournalRefused, "outside calendar range"),
         ):
             deliver_managed_paper_fee(writer, self.venue, "paper", "fill-1", chart)
+
+    def test_paper_window_context_omits_live_resolvers_and_preserves_opt_in(self):
+        import os
+        from types import SimpleNamespace
+
+        from sourdough.trading.plugin import TradingDomainPlugin
+
+        # 1. Default plugin cloned via with_quote_provider must NOT turn on live resolution
+        with patch.dict(os.environ, {"SOURDOUGH_TRADING_LIVE_ENV": ""}, clear=False):
+            default_plugin = TradingDomainPlugin()
+            self.assertFalse(default_plugin._auto_resolve_live_venues)
+            self.assertIsNone(
+                default_plugin._effective_live_venue_resolver(self.store, self.company)
+            )
+            quoted = default_plugin.with_quote_provider(None)
+            self.assertFalse(quoted._auto_resolve_live_venues)
+            self.assertIsNone(
+                quoted._effective_live_venue_resolver(self.store, self.company)
+            )
+
+        # 2. Paper-window context MUST disable live resolution even if host env or parent enabled it
+        with patch.dict(
+            os.environ, {"SOURDOUGH_TRADING_LIVE_ENV": "live"}, clear=False
+        ):
+            live_parent = TradingDomainPlugin(
+                live_venue_resolver=lambda _binding_id: object(),  # type: ignore[arg-type]
+                auto_resolve_live_venues=True,
+            )
+            window_plugin = live_parent.with_window_context(
+                managed_paper_venue=self.venue
+            )
+            self.assertTrue(window_plugin._paper_only)
+            self.assertFalse(window_plugin._auto_resolve_live_venues)
+            self.assertIsNone(
+                window_plugin._effective_live_venue_resolver(self.store, self.company)
+            )
+            self.assertIsNone(
+                window_plugin._effective_live_venue_resolver(
+                    self.store, self.company, for_recovery=True
+                )
+            )
+
+            # 3. quant.paper_decision in a paper-window context MUST omit submit_company_live_order
+            captured: dict[str, object] = {}
+
+            class _CaptureShiftRunner:
+                def run(self, _ctx, **kwargs):
+                    captured.update(kwargs)
+                    return SimpleNamespace(
+                        shift_result=SimpleNamespace(
+                            provider="stub",
+                            model="stub",
+                            tool_calls_executed=0,
+                            output_text="ok",
+                        ),
+                        settlement=SimpleNamespace(
+                            cost_minor_units=0,
+                            journal_entry_id=None,
+                        ),
+                    )
+
+            services = SimpleNamespace(
+                shift_runner=_CaptureShiftRunner(),
+                read_company_status=lambda _store, _cid: {},
+            )
+            descriptors = {
+                d.duty_kind: d
+                for d in window_plugin.contribute_duties(services)  # type: ignore[arg-type]
+            }
+            with hold_company_writer(
+                self.store, self.company, lease_directory=self.leases
+            ) as writer:
+                fake_ctx = SimpleNamespace(
+                    writer=writer,
+                    company_id=self.company,
+                    work_item=SimpleNamespace(
+                        owner_agent_id="agent-1",
+                        payload_json="{}",
+                    ),
+                    run=SimpleNamespace(run_id="run-sec-1"),
+                    tx_lock=None,
+                    now_ns=1_000_000_000,
+                )
+                descriptors["quant.paper_decision"].execute(fake_ctx)  # type: ignore[arg-type]
+            tool_names = {s.name for s in captured["base_tools"]}  # type: ignore[attr-defined]
+            handler_names = set(captured["base_handlers"].keys())  # type: ignore[attr-defined]
+            self.assertNotIn("submit_company_live_order", tool_names)
+            self.assertNotIn("submit_company_live_order", handler_names)
+            self.assertIn("submit_company_paper_order", tool_names)
+            self.assertIn("submit_company_paper_order", handler_names)
