@@ -8,6 +8,7 @@ from ._shared import (
     _close_issues_summary as close_issues_summary,
     _json_loads_safe as json_loads_safe,
     _sum_gl_accounts as sum_gl_accounts,
+    _sum_gl_accounts_by_currency as sum_gl_accounts_by_currency,
     projection_etag,
 )
 
@@ -18,4 +19,5 @@ __all__ = [
     "json_loads_safe",
     "projection_etag",
     "sum_gl_accounts",
+    "sum_gl_accounts_by_currency",
 ]

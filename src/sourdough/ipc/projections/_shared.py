@@ -239,8 +239,66 @@ def _sum_gl_accounts(db: sqlite3.Connection) -> dict[str, int]:
     return {str(r[0]): int(r[1]) for r in rows}
 
 
+def _sum_gl_accounts_by_currency(db: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = db.execute(
+        """SELECT jl.account, je.currency, COALESCE(je.units_per_whole, 100), SUM(jl.amount_minor)
+           FROM journal_line jl
+           JOIN journal_entry je ON je.id = jl.entry_id
+           GROUP BY jl.account, je.currency, COALESCE(je.units_per_whole, 100)
+           ORDER BY jl.account ASC, je.currency ASC, COALESCE(je.units_per_whole, 100) ASC"""
+    ).fetchall()
+    return [
+        {
+            "account": str(r[0]),
+            "currency": str(r[1]),
+            "units_per_whole": int(r[2]),
+            "balance_minor": int(r[3]),
+        }
+        for r in rows
+    ]
+
+
+_CLOSE_REASON_LABELS: dict[str, str] = {
+    "missing-cost-receipt": "Missing cost receipt",
+    "cash-mismatch": "Cash balance mismatch",
+    "chart-mismatch": "Chart mapping mismatch",
+    "unit-mismatch": "Currency unit mismatch",
+    "unmatched-cost": "Unmatched cost",
+    "undeclared-cost": "Undeclared cost",
+}
+
+
+def _humanize_close_reason(reason: str) -> str:
+    clean = reason.strip()
+    if not clean:
+        return "Close issue"
+    mapped = _CLOSE_REASON_LABELS.get(clean)
+    if mapped is not None:
+        return mapped
+    return clean.replace("-", " ").replace("_", " ").capitalize()
+
+
+def _format_close_reference(reference: Any) -> tuple[list[str], str]:
+    if isinstance(reference, list):
+        parts = [
+            str(item) for item in reference if item is not None and str(item).strip()
+        ]
+        return parts, " · ".join(parts)
+    if isinstance(reference, tuple):
+        parts = [
+            str(item) for item in reference if item is not None and str(item).strip()
+        ]
+        return parts, " · ".join(parts)
+    if reference is None:
+        return [], ""
+    text = str(reference).strip()
+    return ([text] if text else []), text
+
+
 def _close_issues_summary(
     db: sqlite3.Connection,
+    *,
+    directory: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     rows = db.execute(
         """SELECT request_id, scope, supersedes, request, receipt, assessed_ns
@@ -248,33 +306,326 @@ def _close_issues_summary(
            ORDER BY rowid DESC"""
     ).fetchall()
     closes: list[dict[str, Any]] = []
-    open_issues: list[dict[str, Any]] = []
     for r in rows:
         req = _json_loads_safe(str(r[3]), {})
         rec = _json_loads_safe(str(r[4]), {})
-        issues = rec.get("issues", []) if isinstance(rec, dict) else []
-        if not isinstance(issues, list):
-            issues = []
-        status = (
-            str(rec.get("status", "unknown")) if isinstance(rec, dict) else "unknown"
+        raw_issues = rec.get("issues", []) if isinstance(rec, dict) else []
+        if not isinstance(raw_issues, list):
+            raw_issues = []
+
+        normalized_issues: list[dict[str, Any]] = []
+        for raw_issue in raw_issues:
+            if isinstance(raw_issue, dict):
+                reason = str(
+                    raw_issue.get("reason") or raw_issue.get("detail") or "issue"
+                )
+                owner = str(raw_issue.get("owner") or "")
+                owner_name = (
+                    directory.get(owner, {}).get("display_name", owner)
+                    if directory and owner
+                    else owner
+                )
+                ref_parts, ref_label = _format_close_reference(
+                    raw_issue.get("reference")
+                )
+                normalized = dict(raw_issue)
+                normalized["reason"] = reason
+                normalized["reason_label"] = _humanize_close_reason(reason)
+                normalized["owner"] = owner
+                normalized["owner_name"] = owner_name
+                normalized["reference"] = ref_parts
+                normalized["reference_label"] = ref_label
+                normalized_issues.append(normalized)
+            else:
+                text = str(raw_issue)
+                normalized_issues.append(
+                    {
+                        "reason": text,
+                        "reason_label": _humanize_close_reason(text),
+                        "detail": text,
+                        "owner": "",
+                        "owner_name": "",
+                        "reference": [],
+                        "reference_label": "",
+                    }
+                )
+
+        explicit_status = (
+            str(rec.get("status")).strip()
+            if isinstance(rec, dict)
+            and isinstance(rec.get("status"), str)
+            and str(rec.get("status")).strip()
+            else None
         )
+        status = explicit_status or (
+            "closed" if not normalized_issues else "open_issues"
+        )
+
+        from_date = (
+            str(req["from_date"])
+            if isinstance(req, dict) and req.get("from_date")
+            else None
+        )
+        through_date = (
+            str(req["through_date"])
+            if isinstance(req, dict) and req.get("through_date")
+            else None
+        )
+        cash_account = (
+            str(req["cash_account"])
+            if isinstance(req, dict) and req.get("cash_account")
+            else None
+        )
+        currency = (
+            str(req["currency"])
+            if isinstance(req, dict) and req.get("currency")
+            else None
+        )
+        units_per_whole = (
+            int(req["units_per_whole"])
+            if isinstance(req, dict) and isinstance(req.get("units_per_whole"), int)
+            else 100
+        )
+        explicit_period = (
+            str(req["period"]).strip()
+            if isinstance(req, dict)
+            and isinstance(req.get("period"), str)
+            and str(req.get("period")).strip()
+            else None
+        )
+        if explicit_period:
+            period: str | None = explicit_period
+        elif from_date and through_date:
+            period = (
+                from_date
+                if from_date == through_date
+                else f"{from_date} to {through_date}"
+            )
+        else:
+            period = from_date or through_date
+
+        raw_scope = str(r[1])
+        if cash_account and currency:
+            scope_label = f"{cash_account} · {currency}"
+        else:
+            parsed_scope = _json_loads_safe(raw_scope, None)
+            if isinstance(parsed_scope, list) and len(parsed_scope) >= 4:
+                scope_label = f"{parsed_scope[2]} · {parsed_scope[3]}"
+                if period is None and parsed_scope[0] and parsed_scope[1]:
+                    period = (
+                        str(parsed_scope[0])
+                        if parsed_scope[0] == parsed_scope[1]
+                        else f"{parsed_scope[0]} to {parsed_scope[1]}"
+                    )
+            else:
+                scope_label = raw_scope
+
         entry = {
             "request_id": str(r[0]),
-            "scope": str(r[1]),
+            "scope": raw_scope,
+            "scope_label": scope_label,
             "supersedes": None if r[2] is None else str(r[2]),
             "status": status,
             "assessed_ns": None if r[5] is None else int(r[5]),
-            "issues": issues,
-            "period": req.get("period") if isinstance(req, dict) else None,
+            "issues": normalized_issues,
+            "period": period,
+            "from_date": from_date,
+            "through_date": through_date,
+            "cash_account": cash_account,
+            "currency": currency,
+            "units_per_whole": units_per_whole,
+            "book_cash_minor": (
+                int(rec["book_cash_minor"])
+                if isinstance(rec, dict) and isinstance(rec.get("book_cash_minor"), int)
+                else None
+            ),
+            "cash_difference_minor": (
+                int(rec["cash_difference_minor"])
+                if isinstance(rec, dict)
+                and isinstance(rec.get("cash_difference_minor"), int)
+                else None
+            ),
         }
         closes.append(entry)
-    if closes:
-        for issue in closes[0]["issues"]:
-            if isinstance(issue, dict):
-                open_issues.append(issue)
-            else:
-                open_issues.append({"detail": str(issue)})
+
+    superseded_ids = {c["supersedes"] for c in closes if c["supersedes"]}
+    open_issues: list[dict[str, Any]] = []
+    for close in closes:
+        if close["request_id"] in superseded_ids:
+            continue
+        for issue in close["issues"]:
+            open_issues.append(
+                issue
+                | {
+                    "close_request_id": close["request_id"],
+                    "period": close["period"],
+                    "scope_label": close["scope_label"],
+                }
+            )
     return closes, open_issues
+
+
+def _resolve_agent_live_states(
+    db: sqlite3.Connection,
+    company_id: str,
+    directory: dict[str, dict[str, Any]],
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    """Compute representative run, latest work item, and unified live status per agent."""
+    active_runs: dict[str, dict[str, Any]] = {}
+    run_wait_keys: dict[str, str | None] = {}
+    for r in db.execute(
+        """SELECT run_id, agent_id, work_item_id, duty_kind, status,
+                  fencing_token, budget_ceiling_minor, updated_at_ns, wait_event_key
+           FROM work_runs
+           WHERE company_id = ?
+           ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'waiting' THEN 1 ELSE 2 END,
+                    updated_at_ns DESC, rowid DESC""",
+        (company_id,),
+    ).fetchall():
+        aid = str(r[1])
+        if aid not in active_runs:
+            active_runs[aid] = {
+                "run_id": str(r[0]),
+                "work_item_id": str(r[2]),
+                "duty_kind": str(r[3]),
+                "status": str(r[4]),
+                "fencing_token": int(r[5]),
+                "budget_ceiling_minor": int(r[6]),
+                "updated_at_ns": int(r[7]),
+            }
+            raw_wait_key = r[8]
+            run_wait_keys[aid] = (
+                str(raw_wait_key).strip()
+                if isinstance(raw_wait_key, str) and raw_wait_key.strip()
+                else None
+            )
+
+    latest_items: dict[str, dict[str, Any]] = {}
+    for r in db.execute(
+        """SELECT work_item_id, owner_agent_id, duty_kind, state, payload_json, updated_at_ns
+           FROM work_items
+           WHERE company_id = ? AND duty_kind != 'company.founding'
+           ORDER BY updated_at_ns DESC, rowid DESC""",
+        (company_id,),
+    ).fetchall():
+        aid = str(r[1])
+        if aid not in latest_items:
+            p = _json_loads_safe(str(r[4]), {})
+            summary = (
+                str(p.get("summary") or p.get("title") or r[2])
+                if isinstance(p, dict)
+                else str(r[2])
+            )
+            latest_items[aid] = {
+                "work_item_id": str(r[0]),
+                "duty_kind": str(r[2]),
+                "state": str(r[3]),
+                "summary": summary,
+                "updated_at_ns": int(r[5]),
+            }
+
+    open_peer_by_id: dict[str, tuple[str, str, dict[str, Any]]] = {}
+    for r in db.execute(
+        """SELECT request_id, requester_agent_id, recipient_agent_id,
+                  requester_work_item_id, question
+           FROM work_peer_requests
+           WHERE company_id = ? AND state = 'open'""",
+        (company_id,),
+    ).fetchall():
+        req_id = str(r[0])
+        req_aid = str(r[1])
+        recip_aid = str(r[2])
+        req_work_item_id = str(r[3])
+        open_peer_by_id[req_id] = (
+            req_aid,
+            req_work_item_id,
+            {
+                "kind": "peer",
+                "agent_id": recip_aid,
+                "agent_name": directory.get(recip_aid, {}).get(
+                    "display_name", recip_aid
+                ),
+                "request_id": req_id,
+                "question": str(r[4]),
+            },
+        )
+
+    open_board_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    for r in db.execute(
+        """SELECT question_id, created_by_agent_id, title
+           FROM decision_question
+           WHERE company_id = ? AND state = 'open'""",
+        (company_id,),
+    ).fetchall():
+        q_id = str(r[0])
+        open_board_by_id[q_id] = (
+            str(r[1]),
+            {
+                "kind": "board",
+                "question_id": q_id,
+                "title": str(r[2]),
+            },
+        )
+
+    live_states: dict[str, dict[str, Any]] = {}
+    for aid, info in directory.items():
+        run = active_runs.get(aid)
+        item = latest_items.get(aid)
+        waiting_on: dict[str, Any] | None = None
+        if info["archived"]:
+            live_status = "archived"
+            avatar_state = "done"
+        elif info["onboarding_state"] == "blocked":
+            live_status = "blocked"
+            avatar_state = "blocked"
+        elif run and run["status"] == "running":
+            live_status = "working"
+            avatar_state = "working"
+        elif run and run["status"] == "waiting":
+            live_status = "waiting"
+            avatar_state = "waiting"
+            wait_key = run_wait_keys.get(aid)
+            if wait_key:
+                if wait_key.startswith("peer_response:"):
+                    req_id = wait_key.removeprefix("peer_response:")
+                    peer_entry = open_peer_by_id.get(req_id)
+                    if (
+                        peer_entry is not None
+                        and peer_entry[0] == aid
+                        and peer_entry[1] == run["work_item_id"]
+                    ):
+                        waiting_on = peer_entry[2]
+                else:
+                    candidate_qid = wait_key
+                    for prefix in (
+                        "decision_question:",
+                        "board_decision:",
+                        "decision:",
+                        "approval:",
+                    ):
+                        if wait_key.startswith(prefix):
+                            candidate_qid = wait_key.removeprefix(prefix)
+                            break
+                    board_entry = open_board_by_id.get(candidate_qid)
+                    if board_entry is not None:
+                        waiting_on = board_entry[1]
+        elif item and item["state"] in ("due", "scheduled"):
+            live_status = "ready"
+            avatar_state = "ready"
+        else:
+            live_status = "idle"
+            avatar_state = "ready"
+        live_states[aid] = {
+            "live_status": live_status,
+            "avatar_state": avatar_state,
+            "active_run": run,
+            "waiting_on": waiting_on,
+        }
+    return active_runs, latest_items, live_states
 
 
 def projection_etag(payload: dict[str, Any], event_seq: int) -> str:

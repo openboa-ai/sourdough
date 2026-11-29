@@ -29,7 +29,8 @@ CREATE TABLE founding_receipt (
     company_id TEXT NOT NULL UNIQUE REFERENCES company(id),
     founder_id TEXT NOT NULL UNIQUE REFERENCES agent(id),
     grant_id TEXT NOT NULL UNIQUE REFERENCES standing_grant(id),
-    due_work_id TEXT NOT NULL UNIQUE REFERENCES work_items(work_item_id)
+    due_work_id TEXT NOT NULL UNIQUE REFERENCES work_items(work_item_id),
+    company_name TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE work_runs (

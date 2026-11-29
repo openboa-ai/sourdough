@@ -38,7 +38,7 @@ npm run check:yogurt
 npm run build
 ```
 
-Run the unified company service with the local Board Client web bridge, or connect `client-web` to a standalone `CompanyDaemon` Unix socket, or upgrade a pre-cleanup store with `migrate-store`:
+Run the unified company service with the local Board Client web bridge, or connect `client-web` to a standalone `CompanyDaemon` Unix socket:
 
 ```sh
 # Unified service + loopback web bridge:
@@ -47,7 +47,4 @@ sourdough run-company <store> --company-id <company-id> --web-port 0
 # Standalone daemon + web bridge:
 sourdough serve-company-daemon <store> --company-id <company-id> --socket <daemon-socket-path>
 sourdough client-web --socket <daemon-socket-path>
-
-# Upgrade a pre-cleanup v1 store to the canonical core + trading schema:
-sourdough migrate-store <store>
 ```

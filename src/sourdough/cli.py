@@ -131,6 +131,11 @@ def main() -> int:
         required=True,
         help="Immutable execution profile reference",
     )
+    setup.add_argument(
+        "--company-name",
+        default="",
+        help="Optional human-readable company display name",
+    )
     opening = commands.add_parser(
         "reopen", help="Load an expected company and its due work"
     )
@@ -273,6 +278,7 @@ def main() -> int:
                     args.charter_revision,
                     args.founder_scope,
                     args.execution_profile,
+                    company_name=args.company_name,
                 ),
             )
         elif args.command == "reopen":

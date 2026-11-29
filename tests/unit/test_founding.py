@@ -119,10 +119,13 @@ class Founding(unittest.TestCase):
         # Discard the first reply. A separate process must reconstruct the original receipt.
         self.assertEqual(self.command("found", **self.terms).returncode, 0)
         original = self.inventory()
-        [[setup, company, founder, grant, duty]] = original["founding_receipt"]
+        [[setup, company, founder, grant, duty, founded_name]] = original[
+            "founding_receipt"
+        ]
         self.assertEqual(setup, "board-setup")
+        self.assertEqual(founded_name, "")
         self.assertEqual(
-            original["company"], [(1, company, SCHEMA_REVISION, "charter-v1")]
+            original["company"], [(1, company, SCHEMA_REVISION, "charter-v1", "")]
         )
         self.assertEqual(original["agent"], [(founder, company, "profile-v1")])
         self.assertEqual(

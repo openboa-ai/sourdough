@@ -1875,7 +1875,9 @@ def read_trading_book_state_from_db(
                   source, recorded_at_ns
            FROM trading_book_valuation
            WHERE binding_id = ? AND environment = ?
-           ORDER BY recorded_at_ns ASC, valuation_id ASC""",
+           ORDER BY CASE WHEN source IN ('book_open', 'book_init') THEN 0 ELSE 1 END,
+                    recorded_at_ns ASC,
+                    rowid ASC""",
         (binding.binding_id, binding.environment),
     ).fetchall()
     series = []

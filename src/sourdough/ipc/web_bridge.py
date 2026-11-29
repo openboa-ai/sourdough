@@ -30,6 +30,46 @@ from .client import ControlPlaneClient
 from .protocol import MAX_BODY_BYTES, IpcRefused
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_MAX_PREFERENCES_BYTES = 4096
+_STATIC_ASSET_EXTENSIONS = frozenset(
+    {
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".css",
+        ".map",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".ico",
+        ".avif",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".otf",
+        ".eot",
+        ".json",
+        ".webmanifest",
+        ".txt",
+        ".xml",
+        ".wasm",
+    }
+)
+_ALLOWED_APPEARANCES = frozenset({"auto", "light", "dark"})
+_ALLOWED_MATERIALS = frozenset({"neutral", "paper", "mist"})
+_ALLOWED_PREFERENCE_KEYS = frozenset(
+    {
+        "appearance",
+        "material",
+        "lastSeenSeq",
+        "lastMessagesSeq",
+        "notificationsEnabled",
+        "sinceLastVisitDismissedSeq",
+    }
+)
 
 
 def _csp_header(style_nonce: str | None = None) -> str:
@@ -63,6 +103,99 @@ class WebBridgeInfo:
 def default_pending_dir() -> Path:
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     return home / "Library/Caches/Sourdough/board-pending"
+
+
+def default_preferences_dir() -> Path:
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    return home / "Library/Application Support/Sourdough/preferences"
+
+
+def _validate_preferences_patch(patch: Any) -> dict[str, Any]:
+    if not isinstance(patch, dict):
+        raise ValueError("Preferences payload must be a JSON object")
+    unknown = set(patch) - _ALLOWED_PREFERENCE_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported preference key(s): {', '.join(sorted(unknown))}")
+    cleaned: dict[str, Any] = {}
+    for key, val in patch.items():
+        if key == "appearance":
+            if not isinstance(val, str) or val not in _ALLOWED_APPEARANCES:
+                raise ValueError("appearance must be 'auto', 'light', or 'dark'")
+            cleaned[key] = val
+        elif key == "material":
+            if not isinstance(val, str) or val not in _ALLOWED_MATERIALS:
+                raise ValueError("material must be 'neutral', 'paper', or 'mist'")
+            cleaned[key] = val
+        elif key in ("lastSeenSeq", "lastMessagesSeq", "sinceLastVisitDismissedSeq"):
+            if type(val) is not int or val < 0 or val > 2**63 - 1:
+                raise ValueError(f"{key} must be a non-negative integer")
+            cleaned[key] = val
+        elif key == "notificationsEnabled":
+            if type(val) is not bool:
+                raise ValueError("notificationsEnabled must be a boolean")
+            cleaned[key] = val
+    return cleaned
+
+
+_PREFERENCES_LOCK = threading.RLock()
+
+
+def _read_local_preferences_unlocked(
+    base_dir: Path,
+    *,
+    company_id: str,
+    principal_id: str,
+) -> dict[str, Any]:
+    try:
+        raw = read_pending_intent(
+            base_dir, company_id=company_id, principal_id=principal_id
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise IpcRefused("local preferences file is corrupted") from error
+    if raw is None:
+        return {}
+    return {k: v for k, v in raw.items() if k in _ALLOWED_PREFERENCE_KEYS}
+
+
+def read_local_preferences(
+    base_dir: Path,
+    *,
+    company_id: str,
+    principal_id: str,
+) -> dict[str, Any]:
+    """Read (company_id, principal_id) local UI preferences safely via dir_fd + O_NOFOLLOW."""
+    with _PREFERENCES_LOCK:
+        return _read_local_preferences_unlocked(
+            base_dir, company_id=company_id, principal_id=principal_id
+        )
+
+
+def write_local_preferences(
+    base_dir: Path,
+    *,
+    company_id: str,
+    principal_id: str,
+    preferences: dict[str, Any],
+) -> dict[str, Any]:
+    """Atomically write validated (company_id, principal_id) local UI preferences."""
+    validated = _validate_preferences_patch(preferences)
+    with _PREFERENCES_LOCK:
+        existing = _read_local_preferences_unlocked(
+            base_dir, company_id=company_id, principal_id=principal_id
+        )
+        merged = existing | validated
+        encoded = json.dumps(merged, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+        if len(encoded) > _MAX_PREFERENCES_BYTES:
+            raise IpcRefused("Preferences payload exceeds maximum allowed size")
+        write_pending_intent(
+            base_dir,
+            company_id=company_id,
+            principal_id=principal_id,
+            intent=merged,
+        )
+        return merged
 
 
 def default_static_dir() -> Path:
@@ -261,6 +394,7 @@ class ClientWebBridge:
         port: int = 0,
         static_dir: Path | None = None,
         pending_dir: Path | None = None,
+        preferences_dir: Path | None = None,
         principal: str | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
@@ -273,6 +407,14 @@ class ClientWebBridge:
         self._requested_port = port
         self._static_dir = (static_dir or default_static_dir()).resolve(strict=False)
         self._pending_dir = (pending_dir or default_pending_dir()).absolute()
+        self._preferences_dir = (
+            preferences_dir
+            or (
+                pending_dir.parent / "preferences"
+                if pending_dir is not None
+                else default_preferences_dir()
+            )
+        ).absolute()
         self._principal = principal
         self._timeout_seconds = timeout_seconds
         self._client = ControlPlaneClient(
@@ -579,6 +721,58 @@ class ClientWebBridge:
 
                 self._send_json(405, {"error": "Method not allowed"})
 
+            def _handle_preferences(self, method: str) -> None:
+                try:
+                    company_id, principal_id = self._resolve_scope()
+                except IpcRefused as error:
+                    self._send_json(503, {"error": str(error)})
+                    return
+
+                if method == "GET":
+                    try:
+                        prefs = read_local_preferences(
+                            bridge._preferences_dir,
+                            company_id=company_id,
+                            principal_id=principal_id,
+                        )
+                    except IpcRefused as error:
+                        self._send_json(500, {"error": str(error)})
+                        return
+                    self._send_json(200, {"preferences": prefs})
+                    return
+
+                if method == "PUT":
+                    body = self._read_body()
+                    if body is None:
+                        return
+                    if len(body) > _MAX_PREFERENCES_BYTES:
+                        self._send_json(413, {"error": "Preferences payload too large"})
+                        return
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(
+                            400, {"error": "Expected JSON preferences object"}
+                        )
+                        return
+                    try:
+                        updated = write_local_preferences(
+                            bridge._preferences_dir,
+                            company_id=company_id,
+                            principal_id=principal_id,
+                            preferences=parsed,
+                        )
+                    except ValueError as error:
+                        self._send_json(400, {"error": str(error)})
+                        return
+                    except IpcRefused as error:
+                        self._send_json(500, {"error": str(error)})
+                        return
+                    self._send_json(200, {"stored": True, "preferences": updated})
+                    return
+
+                self._send_json(405, {"error": "Method not allowed"})
+
             def _valid_ascii_wire_text(self, value: str) -> bool:
                 try:
                     value.encode("ascii")
@@ -710,7 +904,12 @@ class ClientWebBridge:
 
                 candidate = self._safe_static_file(static_root, rel or "index.html")
                 if candidate is None:
-                    if "." in Path(rel).name:
+                    rel_path = Path(rel)
+                    is_static_asset_request = (
+                        rel.startswith("assets/")
+                        or rel_path.suffix.lower() in _STATIC_ASSET_EXTENSIONS
+                    )
+                    if is_static_asset_request:
                         self._send_json(404, {"error": "Asset not found"})
                         return
                     candidate = self._safe_static_file(static_root, "index.html")
@@ -799,6 +998,9 @@ class ClientWebBridge:
                             return
                     if parsed.path == "/api/local/pending":
                         self._handle_pending(method)
+                        return
+                    if parsed.path == "/api/local/preferences":
+                        self._handle_preferences(method)
                         return
                     if method not in ("GET", "POST"):
                         self._send_json(405, {"error": "Method not allowed"})
