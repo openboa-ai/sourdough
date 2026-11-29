@@ -15,6 +15,7 @@ from ._shared import (
     _agent_directory,
     _json_loads_safe,
     _open_projection_snapshot,
+    _resolve_agent_live_states,
 )
 
 
@@ -37,6 +38,7 @@ def read_messages_projection(
             ).fetchone()[0]
         )
         directory = _agent_directory(db, company_id)
+        _, _, live_states = _resolve_agent_live_states(db, company_id, directory)
         access = resolve_board_access(
             db,
             company_id,
@@ -45,6 +47,7 @@ def read_messages_projection(
         )
         ceo_agent = next((a for a in directory.values() if a["is_ceo"]), None)
         ceo_id = ceo_agent["agent_id"] if ceo_agent else ""
+        ceo_live = live_states.get(ceo_id, {}) if ceo_id else {}
 
         ceo_msgs = [
             {
@@ -162,6 +165,9 @@ def read_messages_projection(
                     "ceo_avatar_variant": (
                         ceo_agent["avatar_variant"] if ceo_agent else "wide-oval-top"
                     ),
+                    "ceo_live_status": ceo_live.get("live_status", "idle"),
+                    "ceo_avatar_state": ceo_live.get("avatar_state", "ready"),
+                    "ceo_waiting_on": ceo_live.get("waiting_on"),
                     "writable": access.role == "board_control",
                     "advisory_notice": "Advisory message to CEO · Does not directly modify authority, mutate mandates, or retire employees.",
                     "messages": ceo_msgs,

@@ -825,12 +825,13 @@ class CompanyDaemon:
             domains = sorted(installed_domains(db))
             domain_set = frozenset(domains)
             seq = max_event_seq(db, self._company_id)
-            charter_rev = str(
-                db.execute(
-                    "SELECT charter_revision FROM company WHERE id = ?",
-                    (self._company_id,),
-                ).fetchone()[0]
-            )
+            company_row = db.execute(
+                "SELECT charter_revision, display_name FROM company WHERE id = ?",
+                (self._company_id,),
+            ).fetchone()
+            charter_rev = str(company_row[0])
+            raw_company_name = str(company_row[1]).strip() if company_row[1] else ""
+            company_name = raw_company_name or None
             founder_row = db.execute(
                 "SELECT founder_id FROM founding_receipt WHERE company_id = ?",
                 (self._company_id,),
@@ -862,6 +863,7 @@ class CompanyDaemon:
         body = {
             "control_plane_version": CONTROL_PLANE_VERSION,
             "company_id": self._company_id,
+            "company_name": company_name,
             "charter_revision": charter_rev,
             "founder_id": founder_id,
             "store_key": f"{dev}:{ino}",

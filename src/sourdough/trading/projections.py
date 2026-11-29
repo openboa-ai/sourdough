@@ -22,7 +22,7 @@ from ..ipc.projections.sdk import (
     agent_directory as _agent_directory,
     close_issues_summary as _close_issues_summary,
     json_loads_safe as _json_loads_safe,
-    sum_gl_accounts as _sum_gl_accounts,
+    sum_gl_accounts_by_currency as _sum_gl_accounts_by_currency,
 )
 from ..storage.company_identity import read_company_identity as _identity
 from ..storage.db import open_reader, read_tx
@@ -47,6 +47,26 @@ def _is_sandbox_authorized(info: dict[str, Any]) -> bool:
         return False
     scope = str(info.get("grant_scope") or "").strip().lower()
     return scope in ("paper", "trading", "live")
+
+
+def _is_opex_account(account: str) -> bool:
+    low = account.lower()
+    return (
+        any(k in low for k in ("llm", "opex", "compute", "expense", "operating"))
+        and "trading" not in low
+        and "fee" not in low
+        and "funding" not in low
+    )
+
+
+def _format_minor_amount(
+    minor: int, currency: str, *, units_per_whole: int = 100
+) -> str:
+    sign = "-" if minor < 0 else ""
+    whole = abs(minor) / units_per_whole
+    if currency == "USD":
+        return f"{sign}${whole:,.2f}"
+    return f"{sign}{whole:,.2f} {currency}"
 
 
 def read_trading_desk_projection(
@@ -78,26 +98,8 @@ def read_trading_desk_projection(
         ).fetchone()
         charter_revision = str(charter_row[0]) if charter_row else ""
         directory = _agent_directory(db, company_id)
-        gl_balances = _sum_gl_accounts(db)
-        closes, open_close_issues = _close_issues_summary(db)
-
-        llm_opex_minor = sum(
-            abs(val)
-            for acct, val in gl_balances.items()
-            if any(
-                k in acct.lower()
-                for k in ("llm", "opex", "compute", "expense", "operating")
-            )
-            and "trading" not in acct.lower()
-            and "fee" not in acct.lower()
-        )
-        has_opex_data = any(
-            any(
-                k in acct.lower()
-                for k in ("llm", "opex", "compute", "expense", "operating")
-            )
-            for acct in gl_balances
-        )
+        gl_balances_by_currency = _sum_gl_accounts_by_currency(db)
+        closes, open_close_issues = _close_issues_summary(db, directory=directory)
 
         tiers = read_execution_tiers_snapshot(db, company_id)
         env_restrictions = (
@@ -138,8 +140,17 @@ def read_trading_desk_projection(
             )
 
         currency = selected_book["currency"] if selected_book else "USD"
+        opex_rows = [
+            row
+            for row in gl_balances_by_currency
+            if row["currency"] == currency
+            and int(row["units_per_whole"]) == 100
+            and _is_opex_account(str(row["account"]))
+        ]
+        has_opex_data = len(opex_rows) > 0
+        llm_opex_minor = sum(int(row["balance_minor"]) for row in opex_rows)
         close_has_issues = len(open_close_issues) > 0
-        opex_available = has_opex_data and not close_has_issues
+        open_close_count = len(open_close_issues)
 
         cumulative_return_series: list[dict[str, Any]] = []
         open_positions: list[dict[str, Any]] = []
@@ -176,8 +187,15 @@ def read_trading_desk_projection(
                     }
                 )
 
-            if opex_available:
-                company_net: int | None = trading_pnl - llm_opex_minor
+            if close_has_issues:
+                company_net: int | None = None
+                net_status = "unavailable"
+                net_source = (
+                    f"Blocked by {open_close_count} open close "
+                    f"issue{'s' if open_close_count != 1 else ''}"
+                )
+            elif has_opex_data:
+                company_net = trading_pnl - llm_opex_minor
                 net_status = "ok"
                 net_source = (
                     "Live BOR minus Opex"
@@ -192,6 +210,18 @@ def read_trading_desk_projection(
                     if environment == ENV_LIVE
                     else "Paper BOR (no opex posted)"
                 )
+
+            opex_value_minor: int | None = -llm_opex_minor if has_opex_data else None
+            opex_status = "ok" if has_opex_data else "unavailable"
+            opex_source = (
+                "General ledger (close has open issues)"
+                if (has_opex_data and close_has_issues)
+                else (
+                    "General ledger"
+                    if has_opex_data
+                    else "No operating expenses posted"
+                )
+            )
 
             kpis = {
                 "portfolio_value": {
@@ -219,59 +249,85 @@ def read_trading_desk_projection(
                     ),
                 },
                 "agent_llm_opex": {
-                    "value_minor": -llm_opex_minor if has_opex_data else 0,
+                    "value_minor": opex_value_minor,
                     "currency": currency,
-                    "status": "ok" if has_opex_data else "unavailable",
-                    "source": "General ledger",
+                    "status": opex_status,
+                    "source": opex_source,
                 },
                 "company_net_pnl": {
                     "value_minor": company_net,
                     "currency": currency,
                     "status": net_status,
                     "source": net_source,
+                    "blocked_by_close_issues": close_has_issues,
+                    "open_close_issues_count": open_close_count,
                 },
             }
             pnl_bridge = [
                 {
                     "step": "gross_trading_pnl",
+                    "group": "trading",
+                    "kind": "line",
                     "label": "Gross Trading P&L",
                     "amount_minor": gross_trading_pnl,
                     "status": "ok",
                 },
                 {
                     "step": "trading_fees",
+                    "group": "trading",
+                    "kind": "line",
                     "label": "Venue Fees & Slippage",
                     "amount_minor": -total_fees,
                     "status": "ok",
                 },
                 {
+                    "step": "trading_book_pnl",
+                    "group": "trading",
+                    "kind": "subtotal",
+                    "label": "Trading Book P&L",
+                    "amount_minor": trading_pnl,
+                    "status": "ok",
+                },
+                {
                     "step": "realized_pnl",
+                    "group": "trading",
+                    "kind": "detail",
                     "label": "Net Realized P&L",
                     "amount_minor": realized_pnl,
                     "status": "ok",
                 },
                 {
                     "step": "unrealized_pnl",
+                    "group": "trading",
+                    "kind": "detail",
                     "label": "Open Unrealized P&L",
                     "amount_minor": unrealized_pnl,
                     "status": "ok",
                 },
                 {
                     "step": "agent_llm_opex",
+                    "group": "company",
+                    "kind": "line",
                     "label": "Agent LLM & Compute Opex",
-                    "amount_minor": -llm_opex_minor if has_opex_data else 0,
-                    "status": "ok" if has_opex_data else "unavailable",
+                    "amount_minor": opex_value_minor,
+                    "status": opex_status,
                 },
                 {
                     "step": "company_net_pnl",
+                    "group": "company",
+                    "kind": "total",
                     "label": (
-                        "Live Net P&L" if environment == ENV_LIVE else "Paper Net P&L"
+                        "Company Net P&L (Live)"
+                        if environment == ENV_LIVE
+                        else "Company Net P&L (Paper)"
                     ),
                     "amount_minor": company_net,
                     "status": net_status,
                 },
             ]
         else:
+            opex_value_minor = -llm_opex_minor if has_opex_data else None
+            opex_status = "ok" if has_opex_data else "unavailable"
             kpis = {
                 "portfolio_value": {
                     "value_minor": None,
@@ -294,16 +350,22 @@ def read_trading_desk_projection(
                     "source": "Awaiting Board activation",
                 },
                 "agent_llm_opex": {
-                    "value_minor": -llm_opex_minor if has_opex_data else 0,
+                    "value_minor": opex_value_minor,
                     "currency": currency,
-                    "status": "ok" if has_opex_data else "unavailable",
-                    "source": "General ledger",
+                    "status": opex_status,
+                    "source": (
+                        "General ledger"
+                        if has_opex_data
+                        else "No operating expenses posted"
+                    ),
                 },
                 "company_net_pnl": {
                     "value_minor": None,
                     "currency": currency,
                     "status": "standby",
                     "source": "Awaiting activation",
+                    "blocked_by_close_issues": close_has_issues,
+                    "open_close_issues_count": open_close_count,
                 },
             }
 
@@ -668,15 +730,19 @@ def read_order_trace_projection(
                 "stage": "Order",
                 "id": order_id,
                 "detail": (
-                    f"{side.upper()} {ordered_qty} @ limit {limit_minor} "
+                    f"{side.upper()} {ordered_qty} @ limit "
+                    f"{_format_minor_amount(limit_minor, currency)} "
                     f"({instrument_id}) · {environment}"
                 ),
                 "status": "complete",
             },
             {
                 "stage": "Fills & Fees",
-                "id": f"{len(fills)} fills",
-                "detail": f"Filled {filled_qty} / {ordered_qty} · Fees {total_fee_minor}",
+                "id": f"{len(fills)} fill{'s' if len(fills) != 1 else ''}",
+                "detail": (
+                    f"Filled {filled_qty} / {ordered_qty} · Fees "
+                    f"{_format_minor_amount(total_fee_minor, currency)}"
+                ),
                 "status": (
                     "complete"
                     if fills
@@ -1027,20 +1093,32 @@ def enrich_trading_core_projection(
         payload["funding_settlements"] = [
             {
                 "settlement_id": str(r[0]),
-                "instrument_id": str(r[1]),
-                "interval_end_ns": int(r[2]),
-                "signed_position_lots": int(r[3]),
-                "funding_cashflow_atoms": None if r[4] is None else int(r[4]),
-                "status": str(r[5]),
-                "unavailable_reason": None if r[6] is None else str(r[6]),
+                "destination_id": str(r[1]),
+                "account_id": str(r[2]),
+                "instrument_id": str(r[3]),
+                "interval_end_ns": int(r[4]),
+                "signed_position_lots": int(r[5]),
+                "funding_cashflow_atoms": None if r[6] is None else int(r[6]),
+                "status": str(r[7]),
+                "unavailable_reason": None if r[8] is None else str(r[8]),
+                "journal_id": None if r[9] is None else str(r[9]),
+                "currency": str(r[10] or r[12] or "USD"),
+                "units_per_whole": int(r[11]) if r[11] is not None else 100,
             }
             for r in db.execute(
-                """SELECT settlement_id, instrument_id, interval_end_ns,
-                          signed_position_lots, funding_cashflow_atoms,
-                          status, unavailable_reason
-                   FROM trading_funding_settlement
-                   WHERE company_id = ?
-                   ORDER BY interval_end_ns DESC LIMIT 30""",
+                """SELECT tfs.settlement_id, tfs.destination_id, tfs.account_id,
+                          tfs.instrument_id, tfs.interval_end_ns,
+                          tfs.signed_position_lots, tfs.funding_cashflow_atoms,
+                          tfs.status, tfs.unavailable_reason, tfs.journal_id,
+                          je.currency, je.units_per_whole,
+                          (SELECT eb.currency FROM execution_environment_binding eb
+                           WHERE eb.company_id = tfs.company_id
+                             AND eb.account_id = tfs.account_id
+                           ORDER BY eb.created_at_ns DESC LIMIT 1)
+                   FROM trading_funding_settlement tfs
+                   LEFT JOIN journal_entry je ON je.id = tfs.journal_id
+                   WHERE tfs.company_id = ?
+                   ORDER BY tfs.interval_end_ns DESC LIMIT 30""",
                 (company_id,),
             ).fetchall()
         ]

@@ -4,7 +4,8 @@ CREATE TABLE company (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     id TEXT NOT NULL UNIQUE,
     schema_revision INTEGER NOT NULL CHECK (schema_revision IN (1, -1)),
-    charter_revision TEXT NOT NULL
+    charter_revision TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT ''
 ) STRICT;
 
 CREATE TABLE agent (

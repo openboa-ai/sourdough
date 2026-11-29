@@ -480,6 +480,7 @@ def register_company_paper_tier(
     book_name: str | None = None,
     strategy_release_id: str | None = None,
     binding_revision: str = "1",
+    now_ns: int | None = None,
 ) -> ExecutionBinding:
     """Register or idempotently verify an active Tier 2 company_paper book binding."""
     with write_uow(writer) as db:
@@ -500,6 +501,7 @@ def register_company_paper_tier(
             book_name=book_name,
             strategy_release_id=strategy_release_id,
             binding_revision=binding_revision,
+            now_ns=now_ns,
         )
         writer.verify()
         return binding
@@ -522,6 +524,7 @@ def open_company_paper_book(
     quote_source: str = "live_read_only",
     binding_id: str | None = None,
     binding_revision: str = "1",
+    now_ns: int | None = None,
 ) -> ExecutionBinding:
     """Open an isolated concurrent Company Paper Book with its own simulated ledger."""
     exp_limit = (
@@ -545,6 +548,7 @@ def open_company_paper_book(
         book_name=book_name,
         strategy_release_id=strategy_release_id,
         binding_revision=binding_revision,
+        now_ns=now_ns,
     )
 
 

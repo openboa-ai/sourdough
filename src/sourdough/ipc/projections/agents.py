@@ -34,6 +34,7 @@ from ._shared import (
     _count_private_drafts_for_projection,
     _json_loads_safe,
     _open_projection_snapshot,
+    _resolve_agent_live_states,
 )
 
 
@@ -51,51 +52,9 @@ def read_agents_graph_projection(
         event_seq = max_event_seq(db, company_id)
         directory = _agent_directory(db, company_id)
 
-        # Active work_runs and work_items per agent
-        active_runs: dict[str, dict[str, Any]] = {}
-        for r in db.execute(
-            """SELECT run_id, agent_id, work_item_id, duty_kind, status,
-                      fencing_token, budget_ceiling_minor, updated_at_ns
-               FROM work_runs
-               WHERE company_id = ?
-               ORDER BY updated_at_ns DESC""",
-            (company_id,),
-        ).fetchall():
-            aid = str(r[1])
-            if aid not in active_runs or str(r[4]) == "running":
-                active_runs[aid] = {
-                    "run_id": str(r[0]),
-                    "work_item_id": str(r[2]),
-                    "duty_kind": str(r[3]),
-                    "status": str(r[4]),
-                    "fencing_token": int(r[5]),
-                    "budget_ceiling_minor": int(r[6]),
-                    "updated_at_ns": int(r[7]),
-                }
-
-        latest_items: dict[str, dict[str, Any]] = {}
-        for r in db.execute(
-            """SELECT work_item_id, owner_agent_id, duty_kind, state, payload_json, updated_at_ns
-               FROM work_items
-               WHERE company_id = ? AND duty_kind != 'company.founding'
-               ORDER BY updated_at_ns DESC""",
-            (company_id,),
-        ).fetchall():
-            aid = str(r[1])
-            if aid not in latest_items:
-                p = _json_loads_safe(str(r[4]), {})
-                summary = (
-                    str(p.get("summary") or p.get("title") or r[2])
-                    if isinstance(p, dict)
-                    else str(r[2])
-                )
-                latest_items[aid] = {
-                    "work_item_id": str(r[0]),
-                    "duty_kind": str(r[2]),
-                    "state": str(r[3]),
-                    "summary": summary,
-                    "updated_at_ns": int(r[5]),
-                }
+        active_runs, latest_items, live_states = _resolve_agent_live_states(
+            db, company_id, directory
+        )
 
         pub_counts = {
             str(r[0]): int(r[1])
@@ -110,24 +69,10 @@ def read_agents_graph_projection(
         for aid, info in directory.items():
             run = active_runs.get(aid)
             item = latest_items.get(aid)
-            if info["archived"]:
-                live_status = "archived"
-                avatar_state = "done"
-            elif info["onboarding_state"] == "blocked":
-                live_status = "blocked"
-                avatar_state = "blocked"
-            elif run and run["status"] == "running":
-                live_status = "working"
-                avatar_state = "working"
-            elif run and run["status"] == "waiting":
-                live_status = "waiting"
-                avatar_state = "waiting"
-            elif item and item["state"] in ("due", "scheduled"):
-                live_status = "ready"
-                avatar_state = "ready"
-            else:
-                live_status = "idle"
-                avatar_state = "ready"
+            state_info = live_states[aid]
+            live_status = state_info["live_status"]
+            avatar_state = state_info["avatar_state"]
+            waiting_on = state_info["waiting_on"]
 
             current_task = (
                 item["summary"]
@@ -147,6 +92,7 @@ def read_agents_graph_projection(
                     "avatar_variant": info["avatar_variant"],
                     "avatar_state": avatar_state,
                     "live_status": live_status,
+                    "waiting_on": waiting_on,
                     "archived": info["archived"],
                     "current_task": current_task,
                     "active_run": run,
@@ -201,10 +147,22 @@ def read_agents_graph_projection(
             )
 
         for r in db.execute(
-            """SELECT offer_id, sender_id, recipient_id, expected_result, accepted_run_id, state
-               FROM work_handoff
-               WHERE company_id = ?
-               ORDER BY rowid DESC LIMIT 12""",
+            """SELECT h.offer_id, h.sender_id, h.recipient_id, h.expected_result,
+                      h.accepted_run_id, h.state,
+                      COALESCE(
+                          (SELECT MAX(ae.recorded_at_ns)
+                           FROM audit_event ae
+                           WHERE ae.company_id = h.company_id
+                             AND ae.entity_type = 'work_handoff'
+                             AND ae.entity_id = h.offer_id),
+                          (SELECT wr.updated_at_ns
+                           FROM work_runs wr
+                           WHERE wr.run_id = COALESCE(h.accepted_run_id, h.sender_run_id)),
+                          0
+                      ) AS updated_at_ns
+               FROM work_handoff h
+               WHERE h.company_id = ?
+               ORDER BY h.rowid DESC LIMIT 12""",
             (company_id,),
         ).fetchall():
             src, dst = str(r[1]), str(r[2])
@@ -235,7 +193,7 @@ def read_agents_graph_projection(
                     "latest_sender_name": sender_name,
                     "message_count": 1,
                     "channel_id": "ceo-direct",
-                    "updated_at_ns": as_of_ns,
+                    "updated_at_ns": int(r[6]),
                 }
             )
 
@@ -247,7 +205,15 @@ def read_agents_graph_projection(
                       (SELECT pm.body FROM project_message pm
                        WHERE pm.project_id = sp.project_id ORDER BY pm.rowid DESC LIMIT 1),
                       (SELECT COUNT(*) FROM project_message pm
-                       WHERE pm.project_id = sp.project_id)
+                       WHERE pm.project_id = sp.project_id),
+                      COALESCE(
+                          (SELECT wr.updated_at_ns
+                           FROM project_message pm
+                           JOIN work_runs wr ON wr.run_id = pm.run_id
+                           WHERE pm.project_id = sp.project_id
+                           ORDER BY pm.rowid DESC LIMIT 1),
+                          0
+                      )
                FROM shared_project sp
                WHERE sp.company_id = ?""",
             (company_id,),
@@ -257,6 +223,7 @@ def read_agents_graph_projection(
             last_sender = str(r[2]) if r[2] else None
             last_body = str(r[3]) if r[3] else ""
             msg_count = int(r[4])
+            channel_updated_ns = int(r[5])
             if not isinstance(members, list) or len(members) < 2 or msg_count == 0:
                 continue
             src = last_sender if last_sender in members else str(members[0])
@@ -291,7 +258,7 @@ def read_agents_graph_projection(
                         "latest_sender_name": sender_name,
                         "message_count": msg_count,
                         "channel_id": project_id,
-                        "updated_at_ns": as_of_ns,
+                        "updated_at_ns": channel_updated_ns,
                     }
                 )
 
@@ -720,8 +687,13 @@ def read_agent_detail_projection(
         if not info["is_ceo"]:
             prohibitions.append("Cannot retire employees or exceed delegated budget")
 
-        active_run = next(
-            (r for r in work_activity if r["status"] in ("running", "waiting")), None
+        _, _, live_states = _resolve_agent_live_states(db, company_id, directory)
+        agent_live = live_states[agent_id]
+        rep_run = agent_live["active_run"]
+        active_run = (
+            rep_run
+            if rep_run is not None and rep_run["status"] in ("running", "waiting")
+            else None
         )
 
         payload = {
@@ -729,7 +701,13 @@ def read_agent_detail_projection(
             "company_id": company_id,
             "as_of_ns": as_of_ns,
             "event_seq": event_seq,
-            "profile": info | {"active_run": active_run},
+            "profile": info
+            | {
+                "active_run": active_run,
+                "live_status": agent_live["live_status"],
+                "avatar_state": agent_live["avatar_state"],
+                "waiting_on": agent_live["waiting_on"],
+            },
             "sandbox_authorized": False,
             "agent_sandbox": None,
             "desk_workspace": {

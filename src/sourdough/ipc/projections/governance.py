@@ -23,7 +23,7 @@ from ._shared import (
     _count_private_drafts_for_projection,
     _json_loads_safe,
     _open_projection_snapshot,
-    _sum_gl_accounts,
+    _sum_gl_accounts_by_currency,
 )
 
 
@@ -119,8 +119,9 @@ def read_finance_projection(
             raise FoundingRefused("Company identity mismatch")
         as_of_ns = time_ns()
         event_seq = max_event_seq(db, company_id)
-        gl_balances = _sum_gl_accounts(db)
-        closes, open_issues = _close_issues_summary(db)
+        directory = _agent_directory(db, company_id)
+        gl_balances = _sum_gl_accounts_by_currency(db)
+        closes, open_issues = _close_issues_summary(db, directory=directory)
 
         journals = [
             {
@@ -129,6 +130,7 @@ def read_finance_projection(
                 "source_event": str(r[2]),
                 "effective_date": str(r[3]),
                 "currency": str(r[4]),
+                "units_per_whole": int(r[5]) if r[5] is not None else 100,
                 "lines": [
                     {
                         "ordinal": int(line[0]),
@@ -143,7 +145,7 @@ def read_finance_projection(
                 ],
             }
             for r in db.execute(
-                """SELECT id, source, source_event, effective_date, currency
+                """SELECT id, source, source_event, effective_date, currency, units_per_whole
                    FROM journal_entry ORDER BY rowid DESC LIMIT 40"""
             ).fetchall()
         ]
@@ -154,10 +156,7 @@ def read_finance_projection(
             "as_of_ns": as_of_ns,
             "event_seq": event_seq,
             "trading_enabled": False,
-            "account_balances": [
-                {"account": k, "balance_minor": v}
-                for k, v in sorted(gl_balances.items())
-            ],
+            "account_balances": gl_balances,
             "journals": journals,
             "accounting_closes": closes,
             "open_close_issues": open_issues,

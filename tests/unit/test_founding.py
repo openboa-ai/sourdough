@@ -122,7 +122,7 @@ class Founding(unittest.TestCase):
         [[setup, company, founder, grant, duty]] = original["founding_receipt"]
         self.assertEqual(setup, "board-setup")
         self.assertEqual(
-            original["company"], [(1, company, SCHEMA_REVISION, "charter-v1")]
+            original["company"], [(1, company, SCHEMA_REVISION, "charter-v1", "")]
         )
         self.assertEqual(original["agent"], [(founder, company, "profile-v1")])
         self.assertEqual(
