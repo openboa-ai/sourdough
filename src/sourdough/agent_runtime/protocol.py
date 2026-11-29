@@ -79,17 +79,20 @@ ExecutionPlane = Literal["llm", "code", "decision_model"]
 VALID_EXECUTION_PLANES: frozenset[str] = frozenset({"llm", "code", "decision_model"})
 
 PROVIDER_CODEX_CLI = "codex_cli"
+PROVIDER_GEMINI_CLI = "gemini_cli"
 PROVIDER_OPENAI = "openai"
 PROVIDER_ANTHROPIC = "anthropic"
 PROVIDER_GEMINI = "gemini"
 PROVIDER_CODE_PLANE = "code_plane"
 PROVIDER_DECISION_MODEL = "decision_model"
+LOCAL_CLI_PROVIDERS = frozenset({PROVIDER_CODEX_CLI, PROVIDER_GEMINI_CLI})
 REMOTE_CREDENTIAL_PROVIDERS = frozenset(
     {PROVIDER_OPENAI, PROVIDER_ANTHROPIC, PROVIDER_GEMINI}
 )
 VALID_PROVIDERS = frozenset(
     {
         PROVIDER_CODEX_CLI,
+        PROVIDER_GEMINI_CLI,
         PROVIDER_OPENAI,
         PROVIDER_ANTHROPIC,
         PROVIDER_GEMINI,

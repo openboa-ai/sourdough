@@ -186,6 +186,24 @@ def is_private_desk_read(name: str, spec: ToolSpec | None = None) -> bool:
     return classify_tool_flow(name, spec) == "private_desk_read"
 
 
+def is_non_private_skill_read_output(name: str, out: Any) -> bool:
+    """Return True when skill_list_active or skill_read exposes zero agent- or project-private skills."""
+    if not isinstance(out, Mapping):
+        return False
+    if name == "skill_list_active":
+        skills = out.get("skills")
+        if not isinstance(skills, list):
+            return False
+        return all(
+            isinstance(item, Mapping)
+            and str(item.get("audience_scope") or "") == "company"
+            for item in skills
+        )
+    if name == "skill_read":
+        return str(out.get("audience_scope") or "") == "company"
+    return False
+
+
 def is_private_desk_tool(name: str, spec: ToolSpec | None = None) -> bool:
     return classify_tool_flow(name, spec) in ("private_desk_read", "private_desk_write")
 

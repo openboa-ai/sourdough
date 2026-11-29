@@ -202,6 +202,62 @@ def read_macos_keychain_secret(service: str, account: str) -> str:
     return proc.stdout.strip()
 
 
+def write_macos_keychain_secret(service: str, account: str, value: str) -> None:
+    """Store or update a generic password in macOS Keychain via `/usr/bin/security -i` stdin (no secret in argv)."""
+    _assert_safe_secret_value(value, f"keychain:{service}/{account}")
+    safe_service = service.strip()
+    safe_account = account.strip()
+    if not safe_service or not safe_account:
+        raise CredentialRefused("Keychain service and account must be nonempty")
+    if any(
+        ch in safe_service + safe_account for ch in ('"', "'", "\r", "\n", "\x00", " ")
+    ):
+        raise CredentialRefused("Keychain service/account contains invalid characters")
+    hex_secret = value.encode("utf-8").hex()
+    script = f'add-generic-password -U -s "{safe_service}" -a "{safe_account}" -X {hex_secret}\n'
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=script,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CredentialRefused("macOS Keychain write unavailable") from error
+    if proc.returncode != 0:
+        raise CredentialRefused(
+            f"macOS Keychain write failed for service '{safe_service}'"
+        )
+
+
+def delete_macos_keychain_secret(service: str, account: str) -> bool:
+    """Delete a generic password item from macOS Keychain via `/usr/bin/security`."""
+    safe_service = service.strip()
+    safe_account = account.strip()
+    if not safe_service or not safe_account:
+        raise CredentialRefused("Keychain service and account must be nonempty")
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/security",
+                "delete-generic-password",
+                "-s",
+                safe_service,
+                "-a",
+                safe_account,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CredentialRefused("macOS Keychain delete unavailable") from error
+    return proc.returncode == 0
+
+
 def _normalize_env_var(target: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", target).upper()
 
@@ -278,6 +334,31 @@ class HostSecretVault:
             )
         return MaskedSecretBundle(values=resolved, handle_ref=handle_ref)
 
+    def has_secret(self, handle_ref: str) -> bool:
+        try:
+            self.resolve_secret(handle_ref)
+            return True
+        except CredentialRefused:
+            return False
+
+    def put_secret(self, handle_ref: str, value: str) -> None:
+        parsed = parse_secret_handle(handle_ref)
+        if parsed.scheme != "keychain" or "/" not in parsed.target:
+            raise CredentialRefused(
+                "Writing secrets requires an opaque 'keychain:<service>/<account>' handle"
+            )
+        service, account = parsed.target.split("/", 1)
+        write_macos_keychain_secret(service, account, value)
+
+    def delete_secret(self, handle_ref: str) -> bool:
+        parsed = parse_secret_handle(handle_ref)
+        if parsed.scheme != "keychain" or "/" not in parsed.target:
+            raise CredentialRefused(
+                "Deleting secrets requires an opaque 'keychain:<service>/<account>' handle"
+            )
+        service, account = parsed.target.split("/", 1)
+        return delete_macos_keychain_secret(service, account)
+
 
 class InMemorySecretVault:
     """In-memory SecretVault strictly for isolated unit and loopback tests."""
@@ -338,6 +419,19 @@ class InMemorySecretVault:
             resolved[field_name] = val
         return MaskedSecretBundle(values=resolved, handle_ref=handle_ref)
 
+    def has_secret(self, handle_ref: str) -> bool:
+        entry = self._secrets.get(handle_ref)
+        return isinstance(entry, str) and bool(entry.strip())
+
+    def put_secret(self, handle_ref: str, value: str) -> None:
+        parse_secret_handle(handle_ref)
+        _assert_safe_secret_value(value, handle_ref)
+        self._secrets[handle_ref] = value
+
+    def delete_secret(self, handle_ref: str) -> bool:
+        parse_secret_handle(handle_ref)
+        return self._secrets.pop(handle_ref, None) is not None
+
 
 def redact_secret_values(text: str, secrets: Sequence[str]) -> str:
     """Scrub raw, URL-encoded, and base64-encoded secret values from text."""
@@ -390,8 +484,10 @@ __all__ = [
     "ParsedSecretHandle",
     "SecretVault",
     "assert_handle_environment_isolation",
+    "delete_macos_keychain_secret",
     "parse_secret_handle",
     "read_macos_keychain_secret",
     "redact_secret_structure",
     "redact_secret_values",
+    "write_macos_keychain_secret",
 ]

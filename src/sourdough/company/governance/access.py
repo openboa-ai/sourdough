@@ -47,6 +47,10 @@ RBAC_COMMAND = "rbac-command-v1"
 
 REGISTER_OWNER = "register_owner"
 
+RUNTIME_BINDING_COMMAND = "runtime-binding-command-v1"
+
+UPDATE_AGENT_RUNTIME_BINDING = "update_agent_runtime_binding"
+
 BIND_BOARD_PRINCIPAL = "bind_board_principal"
 
 BOARD_VIEWER_ROLE = "board_viewer"
@@ -502,4 +506,53 @@ def _outcome_from_receipt(receipt: CommandReceipt) -> BoardCommandOutcome:
             for k, v in parsed.items()
             if k not in ("principal", "reason", "actor_id")
         },
+    )
+
+
+def _upsert_agent_runtime_binding_in_tx(
+    db: Connection,
+    *,
+    company_id: str,
+    agent_id: str,
+    provider: str,
+    model: str,
+    revision: str,
+    sandbox_backend: str,
+    credential_handle_ref: str | None,
+    profile_id: str,
+    timestamp: int,
+) -> None:
+    """Persist an Agent's runtime binding inside an active governance write_uow."""
+    prior = db.execute(
+        """SELECT created_at_ns FROM agent_runtime_binding
+           WHERE company_id = ? AND agent_id = ?""",
+        (company_id, agent_id),
+    ).fetchone()
+    created_at = int(prior[0]) if prior is not None else timestamp
+    db.execute(
+        """INSERT INTO agent_runtime_binding (
+               agent_id, company_id, provider, model, revision,
+               sandbox_backend, credential_handle_ref, profile_id,
+               created_at_ns, updated_at_ns
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(agent_id) DO UPDATE SET
+               provider = excluded.provider,
+               model = excluded.model,
+               revision = excluded.revision,
+               sandbox_backend = excluded.sandbox_backend,
+               credential_handle_ref = excluded.credential_handle_ref,
+               profile_id = excluded.profile_id,
+               updated_at_ns = excluded.updated_at_ns""",
+        (
+            agent_id,
+            company_id,
+            provider,
+            model,
+            revision,
+            sandbox_backend,
+            credential_handle_ref,
+            profile_id,
+            created_at,
+            timestamp,
+        ),
     )

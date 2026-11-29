@@ -117,6 +117,9 @@ class GeminiGenerateContentAdapter:
                 round_usage = TokenUsage(
                     input_tokens=int(usage_obj.get("promptTokenCount") or 0),
                     output_tokens=int(usage_obj.get("candidatesTokenCount") or 0),
+                    cached_input_tokens=int(
+                        usage_obj.get("cachedContentTokenCount") or 0
+                    ),
                 )
                 total_usage = total_usage + round_usage
                 broker.record_usage(round_usage)
@@ -126,6 +129,7 @@ class GeminiGenerateContentAdapter:
                         recorded_at_ns=time_ns(),
                         payload={
                             "input_tokens": round_usage.input_tokens,
+                            "cached_input_tokens": round_usage.cached_input_tokens,
                             "output_tokens": round_usage.output_tokens,
                         },
                     )

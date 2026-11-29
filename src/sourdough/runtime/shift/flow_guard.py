@@ -14,6 +14,7 @@ from ...work.claims import DutyRefused
 from ...storage.db import scoped_reader
 from .policy import (
     is_external_write_sink,
+    is_non_private_skill_read_output,
     is_peer_input,
     is_peer_outbound,
     is_private_desk_read,
@@ -675,7 +676,11 @@ class ShiftFlowGuard:
         """Update taint/audience state after tool execution and filter tainted discovery outputs."""
         spec = self._specs_by_name.get(name)
         public_offload = self._is_public_offload_read(name, args)
-        if is_private_desk_read(name, spec) and not public_offload:
+        if (
+            is_private_desk_read(name, spec)
+            and not public_offload
+            and not is_non_private_skill_read_output(name, out)
+        ):
             self.read_private_desk = True
         if is_peer_input(name, spec):
             self.read_peer_input = True

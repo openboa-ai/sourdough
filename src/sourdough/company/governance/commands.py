@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
+import re
 import stat
 from collections.abc import Callable
 from hashlib import sha256
@@ -11,6 +13,7 @@ from pathlib import Path
 from sqlite3 import Connection
 from typing import Any
 
+from ...security.vault import CredentialRefused, parse_secret_handle
 from ...storage.command_gate import (
     CommandAuditSpec,
     CommandCommit,
@@ -25,10 +28,13 @@ from ...storage.kernel import (
     read_command_receipt,
 )
 from ...storage.lease import WriterLease
+from ..staffing import update_agent_execution_profile_in_tx
 from .access import (
     BOARD_CONTROL_ROLE,
     RBAC_COMMAND,
     REGISTER_OWNER,
+    RUNTIME_BINDING_COMMAND,
+    UPDATE_AGENT_RUNTIME_BINDING,
     AuthorizeBoard,
     BoardCommandOutcome,
     BoardControlConflict,
@@ -41,9 +47,21 @@ from .access import (
     _fetch_command_receipt,
     _outcome_from_receipt,
     _require_board_control,
+    _upsert_agent_runtime_binding_in_tx,
     require_text,
     resolve_board_access,
 )
+
+_SAFE_RUNTIME_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_LOCAL_CLI_PROVIDERS = frozenset({"codex_cli", "gemini_cli"})
+_REMOTE_API_PROVIDERS = frozenset({"openai", "gemini", "anthropic"})
+_DEFAULT_SANDBOX_BY_PROVIDER: dict[str, str] = {
+    "codex_cli": "codex-confinement",
+    "gemini_cli": "gemini-isolated-home",
+    "openai": "https-broker",
+    "gemini": "https-broker",
+    "anthropic": "https-broker",
+}
 
 
 def _execution_to_commit(execution: _CommandExecution) -> CommandCommit:
@@ -463,3 +481,165 @@ def read_local_command_receipt_status(
                 "Company store changed while inspecting command receipt"
             )
     return response
+
+
+def _compute_runtime_profile_id(
+    *,
+    provider: str,
+    model: str,
+    revision: str,
+    sandbox_backend: str,
+    credential_handle_ref: str | None,
+) -> str:
+    payload = json.dumps(
+        {
+            "provider": provider,
+            "model": model,
+            "revision": revision,
+            "sandbox_backend": sandbox_backend,
+            "credential_handle_ref": credential_handle_ref,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = sha256(payload).hexdigest()[:12]
+    return f"adapter-v1:{provider}:{model}:{digest}"
+
+
+def execute_update_agent_runtime_binding(
+    writer: WriterLease,
+    *,
+    command_id: str,
+    charter_revision: str,
+    agent_id: str,
+    provider: str,
+    model: str,
+    revision: str = "2026-11",
+    sandbox_backend: str | None = None,
+    credential_handle_ref: str | None = None,
+    authorize: AuthorizeBoard | None = None,
+    principal_hint: str | None = None,
+    peer_pid: int | None = None,
+    now_ns: int | None = None,
+) -> BoardCommandOutcome:
+    """Atomically rebind an Agent's runtime provider/model/credential handle and execution_profile."""
+    safe_cmd = require_text(command_id, "command_id", max_len=128)
+    safe_charter = require_text(charter_revision, "charter_revision", max_len=128)
+    safe_agent = require_text(agent_id, "agent_id", max_len=128)
+    safe_provider = require_text(provider, "provider", max_len=64)
+    if safe_provider not in _DEFAULT_SANDBOX_BY_PROVIDER:
+        raise BoardControlRefused(f"Unsupported runtime provider '{safe_provider}'")
+    safe_model = require_text(model, "model", max_len=128)
+    safe_revision = require_text(revision, "revision", max_len=64)
+    default_sandbox = _DEFAULT_SANDBOX_BY_PROVIDER[safe_provider]
+    safe_sandbox = (
+        require_text(sandbox_backend, "sandbox_backend", max_len=64)
+        if sandbox_backend is not None and str(sandbox_backend).strip()
+        else default_sandbox
+    )
+    for val, label in (
+        (safe_model, "model"),
+        (safe_revision, "revision"),
+        (safe_sandbox, "sandbox_backend"),
+    ):
+        if _SAFE_RUNTIME_SEGMENT_RE.fullmatch(val) is None:
+            raise BoardControlRefused(f"Invalid {label} in runtime binding")
+
+    safe_handle: str | None = None
+    if credential_handle_ref is not None and str(credential_handle_ref).strip():
+        safe_handle = require_text(
+            str(credential_handle_ref), "credential_handle_ref", max_len=160
+        )
+        try:
+            parse_secret_handle(safe_handle)
+        except CredentialRefused as error:
+            raise BoardControlRefused(str(error)) from error
+    if safe_provider in _LOCAL_CLI_PROVIDERS and safe_handle is not None:
+        raise BoardControlRefused(
+            f"Local CLI provider '{safe_provider}' must not bind a remote credential_handle_ref"
+        )
+    if safe_provider in _REMOTE_API_PROVIDERS and safe_handle is None:
+        raise BoardControlRefused(
+            f"Remote API provider '{safe_provider}' requires an opaque credential_handle_ref"
+        )
+
+    new_profile_id = _compute_runtime_profile_id(
+        provider=safe_provider,
+        model=safe_model,
+        revision=safe_revision,
+        sandbox_backend=safe_sandbox,
+        credential_handle_ref=safe_handle,
+    )
+
+    def _execute(db: Connection, _principal: str, timestamp: int) -> _CommandExecution:
+        exists = db.execute(
+            "SELECT 1 FROM agent WHERE id = ? AND company_id = ?",
+            (safe_agent, writer.company_id),
+        ).fetchone()
+        if exists is None:
+            raise BoardControlRefused("Agent does not belong to this company")
+        updated = update_agent_execution_profile_in_tx(
+            db,
+            company_id=writer.company_id,
+            agent_id=safe_agent,
+            execution_profile=new_profile_id,
+        )
+        if not updated:
+            raise BoardControlRefused("Agent execution profile could not be updated")
+        _upsert_agent_runtime_binding_in_tx(
+            db,
+            company_id=writer.company_id,
+            agent_id=safe_agent,
+            provider=safe_provider,
+            model=safe_model,
+            revision=safe_revision,
+            sandbox_backend=safe_sandbox,
+            credential_handle_ref=safe_handle,
+            profile_id=new_profile_id,
+            timestamp=timestamp,
+        )
+        result_payload = {
+            "agent_id": safe_agent,
+            "provider": safe_provider,
+            "model": safe_model,
+            "revision": safe_revision,
+            "sandbox_backend": safe_sandbox,
+            "credential_handle_ref": safe_handle,
+            "profile_id": new_profile_id,
+        }
+        return _CommandExecution(
+            state="applied",
+            effective_revision=None,
+            extra_result=result_payload,
+            audit=_AuditSpec(
+                domain="governance",
+                entity_type="agent",
+                entity_id=safe_agent,
+                event_type="governance.agent_runtime_binding_updated",
+                payload=result_payload,
+            ),
+        )
+
+    return _run_idempotent_board_command(
+        writer,
+        command_id=safe_cmd,
+        command_type=UPDATE_AGENT_RUNTIME_BINDING,
+        contract_version=RUNTIME_BINDING_COMMAND,
+        preconditions={
+            "charter_revision": safe_charter,
+            "agent_id": safe_agent,
+        },
+        payload={
+            "provider": safe_provider,
+            "model": safe_model,
+            "revision": safe_revision,
+            "sandbox_backend": safe_sandbox,
+            "credential_handle_ref": safe_handle,
+        },
+        authorize=authorize,
+        principal_hint=principal_hint,
+        peer_pid=peer_pid,
+        now_ns=now_ns,
+        expected_charter_revision=safe_charter,
+        execute=_execute,
+    )

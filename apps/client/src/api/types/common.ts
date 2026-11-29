@@ -119,3 +119,44 @@ export interface CommandReceiptResponse {
   peer_pid?: number;
   result?: Record<string, unknown>;
 }
+
+export interface HostRuntimeLoginChallenge {
+  verification_url: string | null;
+  user_code: string | null;
+  started_at_ns: number;
+  status_text: string | null;
+}
+
+export interface HostRuntimeProviderItem {
+  provider: string;
+  label: string;
+  kind: "local_cli" | "remote_api";
+  default_model: string;
+  suggested_models: string[];
+  sandbox_backend: string;
+  install_hint: string;
+  updated_at_ns: number | null;
+  isolated_home: string | null;
+  installed: boolean;
+  executable_path: string | null;
+  executable_override: string | null;
+  detected_version: string | null;
+  auth_state:
+    | "signed_in"
+    | "signed_out"
+    | "login_pending"
+    | "not_installed"
+    | "configured"
+    | "unconfigured";
+  auth_detail: string;
+  login_challenge: HostRuntimeLoginChallenge | null;
+  credential_handle_ref: string | null;
+  key_hint: string | null;
+  ready: boolean;
+}
+
+export interface HostRuntimeProvidersSnapshot {
+  isolation_policy: string;
+  runtime_root: string;
+  providers: HostRuntimeProviderItem[];
+}

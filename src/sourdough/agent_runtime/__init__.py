@@ -10,6 +10,7 @@ from .broker_bridge import (
 from .codex_cli import CodexCliAdapter
 from .cost_accounting import (
     DEFAULT_MODEL_PRICING,
+    DEFAULT_MODEL_TIER_PRICING,
     ZERO_COST_PRICING,
     ModelPricing,
     TurnCostSettlement,
@@ -18,14 +19,29 @@ from .cost_accounting import (
     settle_shift_cost_to_ledger,
 )
 from .gemini_api import GeminiGenerateContentAdapter
+from .gemini_cli import GeminiCliAdapter
+from .host_config import (
+    CONFIGURABLE_PROVIDERS,
+    KEYCHAIN_HANDLES,
+    PROVIDER_METADATA,
+    DetectedCliBinary,
+    HostRuntimeManager,
+    default_isolated_codex_home,
+    default_isolated_gemini_home,
+    default_runtime_config_dir,
+    discover_codex_executable,
+    discover_gemini_executable,
+)
 from .openai_api import OpenAiResponsesAdapter
 from .protocol import (
     EXTERNAL_ISOLATION_FLOW_CLASSES,
+    LOCAL_CLI_PROVIDERS,
     PROVIDER_ANTHROPIC,
     PROVIDER_CODE_PLANE,
     PROVIDER_CODEX_CLI,
     PROVIDER_DECISION_MODEL,
     PROVIDER_GEMINI,
+    PROVIDER_GEMINI_CLI,
     PROVIDER_OPENAI,
     REMOTE_CREDENTIAL_PROVIDERS,
     VALID_EXECUTION_PLANES,
@@ -56,14 +72,21 @@ from .protocol import (
 from .registry import AgentAdapterRegistry, build_default_adapter_registry
 
 __all__ = [
+    "CONFIGURABLE_PROVIDERS",
     "DEFAULT_CLIENT_SOCKET_TIMEOUT_SECONDS",
     "DEFAULT_MAX_BROKER_REQUEST_BYTES",
+    "DEFAULT_MODEL_PRICING",
+    "DEFAULT_MODEL_TIER_PRICING",
     "EXTERNAL_ISOLATION_FLOW_CLASSES",
+    "KEYCHAIN_HANDLES",
+    "LOCAL_CLI_PROVIDERS",
     "PROVIDER_ANTHROPIC",
     "PROVIDER_CODE_PLANE",
     "PROVIDER_CODEX_CLI",
     "PROVIDER_DECISION_MODEL",
     "PROVIDER_GEMINI",
+    "PROVIDER_GEMINI_CLI",
+    "PROVIDER_METADATA",
     "PROVIDER_OPENAI",
     "REMOTE_CREDENTIAL_PROVIDERS",
     "VALID_EXECUTION_PLANES",
@@ -81,10 +104,12 @@ __all__ = [
     "AnthropicMessagesAdapter",
     "CodexCliAdapter",
     "ContextPack",
-    "DEFAULT_MODEL_PRICING",
+    "DetectedCliBinary",
     "EnvSecretResolver",
     "ExecutionPlane",
+    "GeminiCliAdapter",
     "GeminiGenerateContentAdapter",
+    "HostRuntimeManager",
     "InMemorySecretResolver",
     "MaskedSecret",
     "ModelPricing",
@@ -101,6 +126,11 @@ __all__ = [
     "ZERO_COST_PRICING",
     "build_default_adapter_registry",
     "compute_usage_cost_minor_units",
+    "default_isolated_codex_home",
+    "default_isolated_gemini_home",
+    "default_runtime_config_dir",
+    "discover_codex_executable",
+    "discover_gemini_executable",
     "fatal_broker_exceptions",
     "hydrate_shift_context",
     "resolve_model_pricing",

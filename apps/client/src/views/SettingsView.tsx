@@ -18,6 +18,7 @@ import {
   REGISTERED_DOMAIN_MODULES,
   resolveActiveDomainModules,
 } from "../domains/registry";
+import { RuntimeProvidersSection } from "../features/system/RuntimeProvidersSection";
 import {
   useControlPlane,
   usePreferences,
@@ -45,8 +46,10 @@ export function SettingsView() {
     <Stack gap={12}>
       <PageHeader
         title="Settings"
-        detail="Host-persisted client preferences, Tier-0 alerts, installed business modules, and privacy lock"
+        detail="Isolated CLI runtimes, host Keychain API providers, agent model bindings, preferences, and privacy lock"
       />
+
+      <RuntimeProvidersSection />
 
       <div className="sd-split-equal">
         <Card

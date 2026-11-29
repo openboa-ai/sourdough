@@ -18,6 +18,8 @@ from .access import (
     CUT_CHECKPOINT,
     RBAC_COMMAND,
     REGISTER_OWNER,
+    RUNTIME_BINDING_COMMAND,
+    UPDATE_AGENT_RUNTIME_BINDING,
     BIND_BOARD_PRINCIPAL,
     BOARD_VIEWER_ROLE,
     BOARD_CONTROL_ROLE,
@@ -41,6 +43,7 @@ from .commands import (
     register_owner_command,
     read_scoped_command_receipt,
     read_local_command_receipt_status,
+    execute_update_agent_runtime_binding,
 )
 
 from .messaging import (
@@ -86,8 +89,10 @@ __all__ = [
     "REGISTER_OWNER",
     "RESTRICTION_COMMAND",
     "RESUME_COMPANY",
+    "RUNTIME_BINDING_COMMAND",
     "SEND_CEO_MESSAGE",
     "SUBMIT_DECISION_ANSWER",
+    "UPDATE_AGENT_RUNTIME_BINDING",
     "VALID_APPLICATION_STATUSES",
     "VALID_DELIVERY_STATUSES",
     "WORK_COMMAND",
@@ -95,6 +100,7 @@ __all__ = [
     "bind_board_principal",
     "clear_company_restriction",
     "execute_cut_checkpoint_command",
+    "execute_update_agent_runtime_binding",
     "execute_work_control_command",
     "make_board_authorizer",
     "mark_ceo_message_delivered",

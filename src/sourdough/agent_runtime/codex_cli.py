@@ -18,6 +18,12 @@ from .broker_bridge import (
     UdsToolBrokerServer as _UdsToolBrokerServer,
     fatal_broker_exceptions as _fatal_broker_exceptions,
 )
+from .host_config import (
+    default_isolated_codex_home,
+    default_runtime_config_dir,
+    discover_codex_executable,
+    ensure_private_runtime_dir,
+)
 from .protocol import (
     PROVIDER_CODEX_CLI,
     AdapterEvent,
@@ -66,15 +72,16 @@ def _resolve_cli_path() -> str:
 
 
 def _resolve_codex_home(explicit: Path | None) -> Path:
+    """Strictly resolve Sourdough's isolated Codex home (never falls back to host ~/.codex)."""
     if explicit is not None:
-        return explicit
+        return ensure_private_runtime_dir(explicit)
+    sd_home = os.environ.get("SOURDOUGH_CODEX_HOME", "").strip()
+    if sd_home:
+        return ensure_private_runtime_dir(Path(sd_home))
     env_home = os.environ.get("CODEX_HOME", "").strip()
     if env_home:
-        return Path(env_home)
-    app_support = Path.home() / "Library/Application Support/Sourdough/Codex"
-    if (app_support / "auth.json").is_file():
-        return app_support
-    return Path.home() / ".codex"
+        return ensure_private_runtime_dir(Path(env_home))
+    return ensure_private_runtime_dir(default_isolated_codex_home())
 
 
 class CodexCliAdapter:
@@ -223,7 +230,12 @@ class CodexCliAdapter:
                     elif env_codex:
                         codex_bin = env_codex
                     else:
-                        found_bin = shutil.which("codex", path=env["PATH"])
+                        detected = discover_codex_executable(
+                            config_dir=default_runtime_config_dir()
+                        )
+                        found_bin = detected.path or shutil.which(
+                            "codex", path=env["PATH"]
+                        )
                         codex_bin = found_bin or "/opt/homebrew/bin/codex"
                     prefix_cmd = [codex_bin]
                 else:

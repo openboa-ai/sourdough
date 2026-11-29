@@ -2,6 +2,7 @@ import type {
   AuditEventItem,
   CommandReceiptResponse,
   ControlPlaneMeta,
+  HostRuntimeProvidersSnapshot,
   LocalCommandIntent,
   LocalPreferences,
 } from "./types";
@@ -329,6 +330,82 @@ export async function writeLocalPreferencesApi(
   } catch {
     return null;
   }
+}
+
+export async function fetchHostRuntimeProvidersApi(
+  signal?: AbortSignal
+): Promise<HostRuntimeProvidersSnapshot> {
+  const res = await fetch("/api/host-runtime/providers", {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  return (await parseJsonOrThrow(res)) as HostRuntimeProvidersSnapshot;
+}
+
+export async function updateHostRuntimeProviderApi(
+  provider: string,
+  payload: {
+    default_model?: string;
+    executable_path?: string;
+    clear_executable_override?: boolean;
+    api_key?: string;
+  }
+): Promise<HostRuntimeProvidersSnapshot> {
+  const res = await fetch(
+    `/api/host-runtime/providers/${encodeURIComponent(provider)}`,
+    {
+      method: "PUT",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  return (await parseJsonOrThrow(res)) as HostRuntimeProvidersSnapshot;
+}
+
+export async function deleteHostRuntimeSecretApi(
+  provider: string
+): Promise<HostRuntimeProvidersSnapshot> {
+  const res = await fetch(
+    `/api/host-runtime/providers/${encodeURIComponent(provider)}/secret`,
+    {
+      method: "DELETE",
+      credentials: "same-origin",
+      cache: "no-store",
+    }
+  );
+  return (await parseJsonOrThrow(res)) as HostRuntimeProvidersSnapshot;
+}
+
+export async function startHostCliLoginApi(
+  provider: string
+): Promise<HostRuntimeProvidersSnapshot> {
+  const res = await fetch(
+    `/api/host-runtime/providers/${encodeURIComponent(provider)}/login`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+    }
+  );
+  return (await parseJsonOrThrow(res)) as HostRuntimeProvidersSnapshot;
+}
+
+export async function logoutHostCliApi(
+  provider: string
+): Promise<HostRuntimeProvidersSnapshot> {
+  const res = await fetch(
+    `/api/host-runtime/providers/${encodeURIComponent(provider)}/logout`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+    }
+  );
+  return (await parseJsonOrThrow(res)) as HostRuntimeProvidersSnapshot;
 }
 
 export {

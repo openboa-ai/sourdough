@@ -136,15 +136,17 @@ class AnthropicMessagesAdapter:
 
             usage_obj = response.get("usage")
             if isinstance(usage_obj, dict):
+                cache_read = int(usage_obj.get("cache_read_input_tokens") or 0)
                 input_count = (
                     int(usage_obj.get("input_tokens") or 0)
                     + int(usage_obj.get("cache_creation_input_tokens") or 0)
-                    + int(usage_obj.get("cache_read_input_tokens") or 0)
+                    + cache_read
                 )
                 output_count = int(usage_obj.get("output_tokens") or 0)
                 round_usage = TokenUsage(
                     input_tokens=input_count,
                     output_tokens=output_count,
+                    cached_input_tokens=cache_read,
                 )
                 total_usage = total_usage + round_usage
                 broker.record_usage(round_usage)
@@ -154,6 +156,7 @@ class AnthropicMessagesAdapter:
                         recorded_at_ns=time_ns(),
                         payload={
                             "input_tokens": round_usage.input_tokens,
+                            "cached_input_tokens": round_usage.cached_input_tokens,
                             "output_tokens": round_usage.output_tokens,
                         },
                     )

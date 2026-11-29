@@ -555,7 +555,9 @@ class RuntimeShiftRunnerTests(unittest.TestCase):
         )
         result = adapter.run_shift(self.ant_profile, req1, broker)
         self.assertEqual(result.output_text, "Recovered cleanly after tool refusal.")
-        self.assertEqual(broker.accrued_usage, TokenUsage(1050, 140))
+        self.assertEqual(
+            broker.accrued_usage, TokenUsage(1050, 140, cached_input_tokens=50)
+        )
 
         first_req = self.mock.anthropic_payloads[0]
         self.assertIsInstance(first_req["system"], list)
@@ -1059,13 +1061,19 @@ class RuntimeShiftRunnerTests(unittest.TestCase):
             root = Path(tmp)
             store = root / "c.sqlite"
             leases = root / "l"
+            flagship_profile = AgentProfileBinding(
+                provider=PROVIDER_OPENAI,
+                model="gpt-6.2-sol",
+                revision="2026-11",
+                credential_handle_ref="envref:KEY_OPENAI",
+            )
             founding = found(
                 store,
                 FoundingTerms(
                     "bgt-net-co",
                     "charter-v1",
                     "manage",
-                    self.ceo_profile.profile_id(),
+                    flagship_profile.profile_id(),
                 ),
             )
             with closing(open_writer(store)) as db, write_tx(db):
@@ -1087,7 +1095,7 @@ class RuntimeShiftRunnerTests(unittest.TestCase):
             )
             low_registry = build_production_duty_registry(
                 adapter_registry=adapter_registry,
-                profile_bindings={founding.founder_id: self.ceo_profile},
+                profile_bindings={founding.founder_id: flagship_profile},
                 default_budget_ceiling_minor=5,
             )
             runtime = CompanyRuntime(
@@ -1139,7 +1147,7 @@ class RuntimeShiftRunnerTests(unittest.TestCase):
 
                 ceo_unlock_profile = AgentProfileBinding(
                     provider=PROVIDER_OPENAI,
-                    model="gpt-5-mini",
+                    model="gpt-6.2-sol",
                     revision="2026-11",
                     credential_handle_ref="envref:KEY_OPENAI",
                     sandbox_backend="local-macos",

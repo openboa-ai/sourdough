@@ -31,8 +31,10 @@ from ..company.governance import (
     REGISTER_OWNER,
     RESTRICTION_COMMAND,
     RESUME_COMPANY,
+    RUNTIME_BINDING_COMMAND,
     SEND_CEO_MESSAGE,
     SUBMIT_DECISION_ANSWER,
+    UPDATE_AGENT_RUNTIME_BINDING,
     WORK_COMMAND,
     AuthorizeBoard,
     BoardControlConflict,
@@ -41,6 +43,7 @@ from ..company.governance import (
     apply_company_restriction,
     clear_company_restriction,
     execute_cut_checkpoint_command,
+    execute_update_agent_runtime_binding,
     execute_work_control_command,
     post_ceo_message,
     read_scoped_command_receipt,
@@ -554,6 +557,7 @@ class CompanyDaemon:
             INTERRUPT_RUN: [WORK_COMMAND],
             CANCEL_WORK: [WORK_COMMAND],
             CUT_CHECKPOINT: [CHECKPOINT_COMMAND],
+            UPDATE_AGENT_RUNTIME_BINDING: [RUNTIME_BINDING_COMMAND],
             REGISTER_OWNER: [RBAC_COMMAND],
         }
         for cmd in self._plugin_commands.values():
@@ -1336,6 +1340,32 @@ class CompanyDaemon:
                     command_id=idem_key,
                     charter_revision=preconditions.get("charter_revision"),
                     reason=payload.get("reason"),
+                    authorize=self._authorize_board,
+                    principal_hint=principal_hint,
+                    peer_pid=peer.pid,
+                )
+            elif (
+                contract_version == RUNTIME_BINDING_COMMAND
+                and command_type == UPDATE_AGENT_RUNTIME_BINDING
+            ):
+                if set(preconditions.keys()) != {"charter_revision", "agent_id"}:
+                    self._safe_error(
+                        conn,
+                        400,
+                        "Command preconditions contain unsupported or missing fields",
+                        deadline=deadline,
+                    )
+                    return
+                outcome = execute_update_agent_runtime_binding(
+                    writer,
+                    command_id=idem_key,
+                    charter_revision=preconditions.get("charter_revision"),
+                    agent_id=preconditions.get("agent_id"),
+                    provider=payload.get("provider"),
+                    model=payload.get("model"),
+                    revision=payload.get("revision") or "2026-11",
+                    sandbox_backend=payload.get("sandbox_backend"),
+                    credential_handle_ref=payload.get("credential_handle_ref"),
                     authorize=self._authorize_board,
                     principal_hint=principal_hint,
                     peer_pid=peer.pid,

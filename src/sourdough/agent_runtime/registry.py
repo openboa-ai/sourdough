@@ -7,6 +7,7 @@ from pathlib import Path
 from .anthropic_api import AnthropicMessagesAdapter
 from .codex_cli import CodexCliAdapter
 from .gemini_api import GeminiGenerateContentAdapter
+from .gemini_cli import GeminiCliAdapter
 from .openai_api import OpenAiResponsesAdapter
 from .protocol import (
     VALID_EXECUTION_PLANES,
@@ -100,8 +101,9 @@ def build_default_adapter_registry(
     codex_use_macos_sandbox: bool = False,
     codex_extra_read_paths: tuple[Path, ...] = (),
     codex_extra_read_files: tuple[Path, ...] = (),
+    gemini_cli_executable: tuple[str, ...] = ("gemini",),
 ) -> AgentAdapterRegistry:
-    """Construct the canonical multi-provider registry for codex_cli, openai, anthropic, and gemini."""
+    """Construct the canonical multi-provider registry for codex_cli, gemini_cli, openai, anthropic, and gemini."""
     resolver = secret_resolver or EnvSecretResolver()
     registry = AgentAdapterRegistry()
     registry.register(
@@ -111,6 +113,11 @@ def build_default_adapter_registry(
             extra_read_paths=codex_extra_read_paths,
             extra_read_files=codex_extra_read_files,
             secret_resolver=resolver,
+        )
+    )
+    registry.register(
+        GeminiCliAdapter(
+            executable=gemini_cli_executable,
         )
     )
     registry.register(

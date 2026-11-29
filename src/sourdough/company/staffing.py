@@ -608,3 +608,22 @@ def submit_staffing_decision(
             commitment.turns,
         )
         return choice_id, _admit_hire(connection, claim, request)
+
+
+def update_agent_execution_profile_in_tx(
+    connection: Connection,
+    *,
+    company_id: str,
+    agent_id: str,
+    execution_profile: str,
+) -> bool:
+    """Update an existing company Agent's execution_profile inside an active write_uow."""
+    if not _label(execution_profile, 128):
+        raise DutyRefused("Invalid execution_profile")
+    cursor = connection.execute(
+        """UPDATE agent
+           SET execution_profile = ?
+           WHERE company_id = ? AND id = ?""",
+        (execution_profile.strip(), company_id, agent_id),
+    )
+    return cursor.rowcount > 0

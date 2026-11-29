@@ -120,9 +120,16 @@ class OpenAiResponsesAdapter:
 
             usage_obj = response.get("usage")
             if isinstance(usage_obj, dict):
+                in_details = usage_obj.get("input_tokens_details")
+                cached_count = (
+                    int(in_details.get("cached_tokens") or 0)
+                    if isinstance(in_details, dict)
+                    else int(usage_obj.get("cached_input_tokens") or 0)
+                )
                 round_usage = TokenUsage(
                     input_tokens=int(usage_obj.get("input_tokens") or 0),
                     output_tokens=int(usage_obj.get("output_tokens") or 0),
+                    cached_input_tokens=cached_count,
                 )
                 total_usage = total_usage + round_usage
                 broker.record_usage(round_usage)
@@ -132,6 +139,7 @@ class OpenAiResponsesAdapter:
                         recorded_at_ns=time_ns(),
                         payload={
                             "input_tokens": round_usage.input_tokens,
+                            "cached_input_tokens": round_usage.cached_input_tokens,
                             "output_tokens": round_usage.output_tokens,
                         },
                     )

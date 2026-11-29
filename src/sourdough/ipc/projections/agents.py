@@ -64,6 +64,14 @@ def read_agents_graph_projection(
                 (company_id,),
             ).fetchall()
         }
+        runtime_bindings = {
+            str(r[0]): {"provider": str(r[1]), "model": str(r[2])}
+            for r in db.execute(
+                """SELECT agent_id, provider, model
+                   FROM agent_runtime_binding WHERE company_id = ?""",
+                (company_id,),
+            ).fetchall()
+        }
 
         nodes: list[dict[str, Any]] = []
         for aid, info in directory.items():
@@ -100,6 +108,7 @@ def read_agents_graph_projection(
                     "private_draft_count": 0,
                     "published_count": pub_counts.get(aid, 0),
                     "grant_scope": info["grant_scope"],
+                    "runtime_binding": runtime_bindings.get(aid),
                     "sandbox_authorized": False,
                     "sandbox_activity": None,
                 }

@@ -26,6 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
+from ..agent_runtime.host_config import HostRuntimeManager
 from .client import ControlPlaneClient
 from .protocol import MAX_BODY_BYTES, IpcRefused
 
@@ -395,6 +396,7 @@ class ClientWebBridge:
         static_dir: Path | None = None,
         pending_dir: Path | None = None,
         preferences_dir: Path | None = None,
+        runtime_manager: HostRuntimeManager | None = None,
         principal: str | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
@@ -415,6 +417,9 @@ class ClientWebBridge:
                 else default_preferences_dir()
             )
         ).absolute()
+        self._runtime_manager = (
+            runtime_manager if runtime_manager is not None else HostRuntimeManager()
+        )
         self._principal = principal
         self._timeout_seconds = timeout_seconds
         self._client = ControlPlaneClient(
@@ -773,6 +778,135 @@ class ClientWebBridge:
 
                 self._send_json(405, {"error": "Method not allowed"})
 
+            def _require_board_control(self) -> bool:
+                try:
+                    meta = bridge._client.meta(principal=bridge._principal)
+                except IpcRefused as error:
+                    self._send_json(503, {"error": str(error)})
+                    return False
+                access = meta.get("board_access") or {}
+                if access.get("bootstrap_locked") is True:
+                    self._send_json(
+                        403,
+                        {
+                            "error": "Company bootstrap is locked; claim owner before editing host runtimes"
+                        },
+                    )
+                    return False
+                if access.get("role") != "board_control":
+                    self._send_json(
+                        403,
+                        {
+                            "error": "Host runtime mutations require board_control authority"
+                        },
+                    )
+                    return False
+                return True
+
+            def _handle_host_runtime(self, method: str, path: str) -> None:
+                # Routes:
+                #   GET    /api/host-runtime/providers
+                #   PUT    /api/host-runtime/providers/<provider>
+                #   DELETE /api/host-runtime/providers/<provider>/secret
+                #   POST   /api/host-runtime/providers/<provider>/login
+                #   POST   /api/host-runtime/providers/<provider>/logout
+                rel = path.removeprefix("/api/host-runtime/providers")
+                if rel == "" or rel == "/":
+                    if method != "GET":
+                        self._send_json(405, {"error": "Method not allowed"})
+                        return
+                    try:
+                        snap = bridge._runtime_manager.get_providers_snapshot()
+                    except Exception as error:
+                        self._send_json(500, {"error": str(error)})
+                        return
+                    self._send_json(200, snap)
+                    return
+
+                parts = [p for p in rel.split("/") if p]
+                if not parts or len(parts) > 2:
+                    self._send_json(404, {"error": "Unknown host-runtime endpoint"})
+                    return
+                provider = parts[0]
+                action = parts[1] if len(parts) == 2 else None
+
+                if not self._require_board_control():
+                    return
+
+                if action is None:
+                    if method != "PUT":
+                        self._send_json(405, {"error": "Method not allowed"})
+                        return
+                    body = self._read_body()
+                    if body is None:
+                        return
+                    if len(body) > 16_384:
+                        self._send_json(
+                            413, {"error": "Provider config payload too large"}
+                        )
+                        return
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"error": "Expected JSON object"})
+                        return
+                    if not isinstance(parsed, dict):
+                        self._send_json(400, {"error": "Expected JSON object"})
+                        return
+                    try:
+                        snap = bridge._runtime_manager.update_provider(
+                            provider,
+                            default_model=parsed.get("default_model"),
+                            executable_path=parsed.get("executable_path"),
+                            clear_executable_override=bool(
+                                parsed.get("clear_executable_override", False)
+                            ),
+                            api_key=parsed.get("api_key"),
+                        )
+                    except ValueError as error:
+                        self._send_json(400, {"error": str(error)})
+                        return
+                    self._send_json(200, snap)
+                    return
+
+                if action == "secret":
+                    if method != "DELETE":
+                        self._send_json(405, {"error": "Method not allowed"})
+                        return
+                    try:
+                        snap = bridge._runtime_manager.delete_provider_secret(provider)
+                    except ValueError as error:
+                        self._send_json(400, {"error": str(error)})
+                        return
+                    self._send_json(200, snap)
+                    return
+
+                if action == "login":
+                    if method != "POST":
+                        self._send_json(405, {"error": "Method not allowed"})
+                        return
+                    try:
+                        snap = bridge._runtime_manager.start_cli_login(provider)
+                    except ValueError as error:
+                        self._send_json(400, {"error": str(error)})
+                        return
+                    self._send_json(200, snap)
+                    return
+
+                if action == "logout":
+                    if method != "POST":
+                        self._send_json(405, {"error": "Method not allowed"})
+                        return
+                    try:
+                        snap = bridge._runtime_manager.logout_cli(provider)
+                    except ValueError as error:
+                        self._send_json(400, {"error": str(error)})
+                        return
+                    self._send_json(200, snap)
+                    return
+
+                self._send_json(404, {"error": "Unknown host-runtime action"})
+
             def _valid_ascii_wire_text(self, value: str) -> bool:
                 try:
                     value.encode("ascii")
@@ -1002,6 +1136,12 @@ class ClientWebBridge:
                     if parsed.path == "/api/local/preferences":
                         self._handle_preferences(method)
                         return
+                    if (
+                        parsed.path == "/api/host-runtime/providers"
+                        or parsed.path.startswith("/api/host-runtime/providers/")
+                    ):
+                        self._handle_host_runtime(method, parsed.path)
+                        return
                     if method not in ("GET", "POST"):
                         self._send_json(405, {"error": "Method not allowed"})
                         return
@@ -1044,6 +1184,7 @@ class ClientWebBridge:
         return self.info
 
     def stop(self) -> None:
+        self._runtime_manager.close()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

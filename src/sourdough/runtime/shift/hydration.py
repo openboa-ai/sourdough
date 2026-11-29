@@ -42,6 +42,7 @@ from .policy import (
     _PRIVATE_DESK_ALL_TOOLS,
     classify_tool_flow,
     is_external_write_sink,
+    is_non_private_skill_read_output,
     is_peer_input,
     is_peer_outbound,
     is_private_desk_tool,
@@ -231,12 +232,45 @@ def hydrate_shift_session(
             for name in prior_tool_names
             if classify_tool_flow(name, base_spec_by_name.get(name)) == "peer_input"
         }
-        prior_private_tool_names = {
-            name
-            for name in prior_tool_names
-            if classify_tool_flow(name, base_spec_by_name.get(name))
-            == "private_desk_read"
-        }
+        prior_private_tool_names: set[str] = set()
+        for (
+            _pr_run_id,
+            _pr_call_id,
+            pr_tname,
+            _pr_arg_digest,
+            pr_status,
+            _pr_res_digest,
+            pr_res_json,
+            _pr_offload,
+            _pr_rec_ns,
+        ) in prior_receipt_rows:
+            tname_s = str(pr_tname)
+            if (
+                classify_tool_flow(tname_s, base_spec_by_name.get(tname_s))
+                != "private_desk_read"
+            ):
+                continue
+            if (
+                tname_s in ("skill_list_active", "skill_read")
+                and str(pr_status) == "ok"
+            ):
+                try:
+                    parsed_skill_out = (
+                        json.loads(str(pr_res_json)) if pr_res_json else None
+                    )
+                except json.JSONDecodeError:
+                    parsed_skill_out = None
+                if is_non_private_skill_read_output(tname_s, parsed_skill_out):
+                    continue
+            prior_private_tool_names.add(tname_s)
+        # Preserve fail-closed coverage for any older prior tool beyond the 32-row window.
+        seen_in_window = {str(r[2]) for r in prior_receipt_rows}
+        for name in prior_tool_names - seen_in_window:
+            if (
+                classify_tool_flow(name, base_spec_by_name.get(name))
+                == "private_desk_read"
+            ):
+                prior_private_tool_names.add(name)
         prior_had_peer_input = bool(prior_peer_tool_names) or (
             "peer_input" in prior_persisted_flows
         )

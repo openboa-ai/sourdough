@@ -48,6 +48,7 @@ export interface AgentNodeItem {
   private_draft_count: number;
   published_count: number;
   grant_scope: string;
+  runtime_binding?: { provider: string; model: string } | null;
   sandbox_authorized?: boolean;
   sandbox_activity?: AgentSandboxActivitySummary | null;
 }
