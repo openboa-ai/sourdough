@@ -6,7 +6,6 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sourdough.abandoned_work import requeue_uncommitted_work
 from sourdough.agent_runtime import (
     InMemorySecretResolver,
     build_default_adapter_registry,
@@ -14,8 +13,6 @@ from sourdough.agent_runtime import (
 from sourdough.company import FoundingTerms, found
 from sourdough.storage.checkpoint import checkpoint_company
 from sourdough.company_restore import CheckpointRefused, restore_core_checkpoint
-from sourdough.employee_process import EmployeeProcessRefused
-from sourdough.first_duty import claim_first_duty
 from sourdough.runtime.domains import DomainPluginRegistry, load_domain_plugins
 from sourdough.runtime.handlers import (
     DUTY_BOARD_APPLY_DECISION,
@@ -27,13 +24,11 @@ from sourdough.runtime.handlers import (
     DUTY_WORK_PEER_RESPONSE,
     build_production_duty_registry,
 )
+from sourdough.runtime.work_kernel import claim_work_run, create_work_item
 from sourdough.storage.db import open_writer, write_tx
 from sourdough.storage.schema import enable_domain_v1
 from sourdough.trading.accounts import open_company_paper_book
-from sourdough.trading.policy import (
-    PAPER_EXECUTION,
-    has_trading_committed_result,
-)
+from sourdough.trading.policy import has_trading_committed_result
 from sourdough.trading.ledger import submit_company_paper_book_order
 from sourdough.work_projection import read_local_board_timeline_with_seq
 from sourdough.writer_lease import hold_company_writer
@@ -91,15 +86,11 @@ _FORBIDDEN_TRADING_ROOTS = frozenset(
 )
 
 _CORE_SINGLE_MODULES = (
-    "abandoned_work.py",
     "accounting_close.py",
     "agent_desk.py",
-    "assessment_run.py",
     "board_control.py",
     "cli.py",
-    "collaboration.py",
     "company.py",
-    "company_assessment.py",
     "company_assets.py",
     "company_restore.py",
     "contracts.py",
@@ -108,15 +99,11 @@ _CORE_SINGLE_MODULES = (
     "desk_layout.py",
     "desk_skills.py",
     "duty_run.py",
-    "employee_process.py",
     "employment.py",
     "episode_index.py",
     "errors.py",
     "evidence_review.py",
-    "first_duty.py",
     "general_ledger.py",
-    "harness.py",
-    "hiring_run.py",
     "memory.py",
     "onboarding.py",
     "retirement.py",
@@ -128,9 +115,7 @@ _CORE_SINGLE_MODULES = (
     "supervisor.py",
     "trial_execution.py",
     "trial_registry.py",
-    "work.py",
     "work_handoff.py",
-    "work_peer_response.py",
     "work_projection.py",
     "writer_lease.py",
 )
@@ -261,24 +246,32 @@ class CoreDomainIsolationTests(unittest.TestCase):
                     domain_guards={},
                 )
 
-    def test_abandoned_work_ignores_trading_tables_unless_predicate_provided(self):
-        with TemporaryDirectory(prefix="sd-core-abandoned-") as tmp:
+    def test_trading_committed_result_predicate_inspects_canonical_work_runs(self):
+        with TemporaryDirectory(prefix="sd-core-committed-") as tmp:
             store = Path(tmp) / "company.sqlite"
             receipt = found(
                 store,
-                FoundingTerms("abandoned-co", "charter-v1", "paper", "profile-v1"),
+                FoundingTerms("committed-co", "charter-v1", "paper", "profile-v1"),
             )
             with closing(open_writer(store)) as conn, write_tx(conn):
                 enable_domain_v1(
                     conn, "trading", company_id=receipt.company_id, actor_id="test"
                 )
-            claim = claim_first_duty(
-                store,
-                receipt.company_id,
-                "profile-v1",
-                scope="paper",
-                purpose=PAPER_EXECUTION,
-            )
+                item, _ = create_work_item(
+                    conn,
+                    company_id=receipt.company_id,
+                    owner_agent_id=receipt.founder_id,
+                    duty_kind="quant.paper_decision",
+                    source_kind="test",
+                    source_id="committed-1",
+                )
+                run = claim_work_run(
+                    conn,
+                    company_id=receipt.company_id,
+                    work_item_id=item.work_item_id,
+                    lease_owner="worker-1",
+                    lease_ttl_ns=60_000_000_000,
+                )
             with hold_company_writer(store, receipt.company_id) as writer:
                 binding = open_company_paper_book(
                     writer,
@@ -289,37 +282,32 @@ class CoreDomainIsolationTests(unittest.TestCase):
                     starting_minor_units=10_000,
                     exposure_limit_minor_units=5_000,
                 )
+                with closing(open_writer(store)) as conn:
+                    tables = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_schema WHERE type = 'table'"
+                        ).fetchall()
+                    }
+                    self.assertFalse(
+                        has_trading_committed_result(conn, tables, item.work_item_id)
+                    )
                 submit_company_paper_book_order(
                     writer,
                     binding_id=binding.binding_id,
-                    actor_id=claim.founder_id,
-                    action_id="act-abandoned-1",
+                    actor_id=receipt.founder_id,
+                    action_id="act-committed-1",
                     instrument_id="BTC-USDT",
                     side="buy",
                     quantity=1,
                     limit_minor_units=100,
                     market_price_minor_units=100,
-                    run_id=claim.run_id,
+                    run_id=run.run_id,
                 )
-                # With trading predicate registered, committed domain result prevents requeue.
-                self.assertEqual(
-                    requeue_uncommitted_work(
-                        writer,
-                        committed_predicates=(has_trading_committed_result,),
-                    ),
-                    (),
-                )
-                # Without domain predicates, Core does not inspect trading tables and requeues cleanly.
-                self.assertEqual(
-                    requeue_uncommitted_work(writer, committed_predicates=()),
-                    (claim.run_id,),
-                )
-
-    def test_employee_process_refused_is_core_without_first_trade_dependency(self):
-        self.assertEqual(
-            EmployeeProcessRefused.__module__, "sourdough.employee_process"
-        )
-        self.assertFalse((_SRC_ROOT / "first_trade.py").exists())
+                with closing(open_writer(store)) as conn:
+                    self.assertTrue(
+                        has_trading_committed_result(conn, tables, item.work_item_id)
+                    )
 
     def test_load_domain_plugins_discovers_trading_plugin(self):
         plugins = load_domain_plugins()
@@ -329,13 +317,13 @@ class CoreDomainIsolationTests(unittest.TestCase):
         self.assertIsNotNone(registry.get("trading"))
         self.assertIsNone(registry.get("core"))
 
-    def test_standalone_employee_process_import_has_no_circular_import(self):
+    def test_standalone_sandbox_and_runtime_imports_have_no_circular_import(self):
         import subprocess
         import sys
 
         for stmt in (
-            "import sourdough.employee_process, sourdough.harness, sourdough.agent_runtime, sourdough.runtime",
-            "import sourdough.agent_runtime, sourdough.harness, sourdough.employee_process",
+            "import sourdough.sandbox, sourdough.agent_runtime, sourdough.runtime",
+            "import sourdough.agent_runtime, sourdough.sandbox, sourdough.runtime",
         ):
             with self.subTest(stmt=stmt):
                 proc = subprocess.run(

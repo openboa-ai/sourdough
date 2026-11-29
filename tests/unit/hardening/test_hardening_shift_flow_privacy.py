@@ -2492,7 +2492,7 @@ class TestHardeningShiftFlowPrivacy(HardeningTestCase):
 
         # Also verify Seatbelt profile denies .desk reads in CodexCliAdapter shim mode
         # and isolates collaborative shifts completely from the desks root.
-        from sourdough.harness import build_desk_sandbox_profile
+        from sourdough.sandbox import build_desk_sandbox_profile
 
         sbpl_non_collab = build_desk_sandbox_profile(
             self.store,

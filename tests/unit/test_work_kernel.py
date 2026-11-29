@@ -951,12 +951,20 @@ class WorkKernel(unittest.TestCase):
                 (self.receipt.grant_id,),
             )
             conn.execute(
-                "INSERT INTO duty VALUES ('staff-duty', ?, 'settled')",
-                (self.founder_id,),
+                """INSERT INTO work_items (
+                       work_item_id, company_id, owner_agent_id, duty_kind, state,
+                       source_kind, source_id, payload_json, created_at_ns, updated_at_ns
+                   ) VALUES ('staff-duty', ?, ?, 'staffing_review', 'settled',
+                             'staffing', 'staff-duty', '{}', 1, 1)""",
+                (self.company_id, self.founder_id),
             )
             conn.execute(
-                "INSERT INTO duty_run VALUES ('staff-run', 'staff-duty', ?, 'manage', 'staffing', 0)",
-                (self.receipt.grant_id,),
+                """INSERT INTO work_runs (
+                       run_id, company_id, work_item_id, agent_id, duty_kind,
+                       status, fencing_token, created_at_ns, updated_at_ns
+                   ) VALUES ('staff-run', ?, 'staff-duty', ?, 'staffing_review',
+                             'completed', 1, 1, 1)""",
+                (self.company_id, self.founder_id),
             )
             conn.execute(
                 "INSERT INTO staffing_assignment VALUES ('staff-duty', ?, '{}', 'rev', 1)",

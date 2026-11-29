@@ -45,18 +45,17 @@ from sourdough.runtime.collab_tools import build_core_collab_tool_contribution
 from sourdough.runtime.handlers import sync_board_triggers
 from sourdough.runtime.work_kernel import (
     RunFenced,
+    WorkKernelRefused,
+    claim_work_run,
     complete_work_run,
     evaluate_conditions,
     open_peer_request,
+    record_peer_request_read,
+    resolve_peer_request,
     set_condition,
 )
 from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx
 from sourdough.work_handoff import HandoffOffer, accept_handoff, offer_handoff
-from sourdough.work_peer_response import (
-    answer_peer_question,
-    claim_peer_response,
-    read_peer_question,
-)
 from sourdough.writer_lease import hold_company_writer
 
 from ._fixtures import (
@@ -282,7 +281,7 @@ class TestHardeningCollabPeerHandoff(HardeningTestCase):
                     purpose="assessment_review",
                     now_ns=1_000,
                 )
-                open_peer_request(
+                req, _ = open_peer_request(
                     db,
                     company_id=self.company_id,
                     requester_work_item_id=item.work_item_id,
@@ -298,30 +297,74 @@ class TestHardeningCollabPeerHandoff(HardeningTestCase):
                     project_id="proj-p203",
                     now_ns=2_000,
                 )
-            cb = claim_peer_response(w, self.profile.profile_id(), now=5)
-            assert cb is not None
-            read_peer_question(w, cb, now=6)
-            res = answer_peer_question(w, cb, "answered", "Looks good", now=7)
-            self.assertEqual(res["outcome"], "answered")
+                resp_run = claim_work_run(
+                    db,
+                    company_id=self.company_id,
+                    work_item_id=req.response_work_item_id,
+                    lease_owner="peer-worker",
+                    lease_ttl_ns=60_000_000_000,
+                    now_ns=5_000_000_000,
+                )
+                record_peer_request_read(
+                    db,
+                    company_id=self.company_id,
+                    request_id=req.request_id,
+                    actor_id=resp_id,
+                    response_run_id=resp_run.run_id,
+                    response_fencing_token=resp_run.fencing_token,
+                    now_ns=6_000_000_000,
+                )
+                resolved, woken = resolve_peer_request(
+                    db,
+                    company_id=self.company_id,
+                    request_id=req.request_id,
+                    actor_id=resp_id,
+                    resolution_state="answered",
+                    response_payload={"answer": "Looks good"},
+                    response_run_id=resp_run.run_id,
+                    response_fencing_token=resp_run.fencing_token,
+                    strict_replay=True,
+                    now_ns=7_000_000_000,
+                )
+                self.assertEqual(resolved.state, "answered")
+                self.assertTrue(woken)
 
-            with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
                 db.execute(
                     "UPDATE work_runs SET status = 'cancelled' WHERE run_id = ?",
-                    (cb.run_id,),
+                    (resp_run.run_id,),
                 )
-            with self.assertRaises(DutyRefused):
-                answer_peer_question(w, cb, "answered", "Looks good", now=8)
-            with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
+                with self.assertRaises(WorkKernelRefused):
+                    resolve_peer_request(
+                        db,
+                        company_id=self.company_id,
+                        request_id=req.request_id,
+                        actor_id=resp_id,
+                        resolution_state="answered",
+                        response_payload={"answer": "Looks good"},
+                        response_run_id=resp_run.run_id,
+                        response_fencing_token=resp_run.fencing_token,
+                        strict_replay=True,
+                        now_ns=8_000_000_000,
+                    )
                 db.execute(
                     "UPDATE work_runs SET status = 'completed' WHERE run_id = ?",
-                    (cb.run_id,),
+                    (resp_run.run_id,),
                 )
-            self.assertEqual(
-                answer_peer_question(w, cb, "answered", "Looks good", now=8)["outcome"],
-                "answered",
-            )
+                resolved2, woken2 = resolve_peer_request(
+                    db,
+                    company_id=self.company_id,
+                    request_id=req.request_id,
+                    actor_id=resp_id,
+                    resolution_state="answered",
+                    response_payload={"answer": "Looks good"},
+                    response_run_id=resp_run.run_id,
+                    response_fencing_token=resp_run.fencing_token,
+                    strict_replay=True,
+                    now_ns=8_000_000_000,
+                )
+                self.assertEqual(resolved2.state, "answered")
+                self.assertFalse(woken2)
 
-            with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
                 db.execute(
                     "UPDATE standing_grant SET scope = ? WHERE id = ?",
                     (TERMINATION_SCOPE, self.grant_id),
@@ -338,8 +381,20 @@ class TestHardeningCollabPeerHandoff(HardeningTestCase):
                     reason="offboard",
                 ),
             )
-            with self.assertRaises(DutyRefused):
-                answer_peer_question(w, cb, "answered", "Looks good", now=9)
+            with closing(open_writer(self.store, lease=w)) as db, write_tx(db):
+                with self.assertRaises(WorkKernelRefused):
+                    resolve_peer_request(
+                        db,
+                        company_id=self.company_id,
+                        request_id=req.request_id,
+                        actor_id=resp_id,
+                        resolution_state="answered",
+                        response_payload={"answer": "Looks good"},
+                        response_run_id=resp_run.run_id,
+                        response_fencing_token=resp_run.fencing_token,
+                        strict_replay=True,
+                        now_ns=9_000_000_000,
+                    )
 
     def test_p2_04_read_inbox_scoped_project_pagination_and_cursor_validation(
         self,

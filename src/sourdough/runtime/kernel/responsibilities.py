@@ -81,14 +81,27 @@ def revoke_responsibility(
     now_ns: int | None = None,
 ) -> None:
     timestamp = time_ns() if now_ns is None else now_ns
-    changed = connection.execute(
-        """UPDATE work_responsibilities
-           SET status = 'revoked', updated_at_ns = ?
+    row = connection.execute(
+        """SELECT readable_scope_json FROM work_responsibilities
            WHERE company_id = ? AND responsibility_id = ?""",
-        (timestamp, company_id, responsibility_id),
-    )
-    if changed.rowcount != 1:
+        (company_id, responsibility_id),
+    ).fetchone()
+    if row is None:
         raise WorkKernelRefused("Responsibility not found")
+    scope_json = str(row[0])
+    try:
+        parsed = json.loads(scope_json)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("responder_enabled") is True:
+        parsed.pop("responder_enabled", None)
+        scope_json = _canonical_json(parsed)
+    connection.execute(
+        """UPDATE work_responsibilities
+           SET status = 'revoked', readable_scope_json = ?, updated_at_ns = ?
+           WHERE company_id = ? AND responsibility_id = ?""",
+        (scope_json, timestamp, company_id, responsibility_id),
+    )
     connection.execute(
         """UPDATE work_conditions
            SET status = 'cancelled', updated_at_ns = ?
@@ -121,18 +134,23 @@ def upsert_project_peer_responsibility(
     owner_agent_id: str,
     project_id: str,
     allowed_requesters: list[str],
+    responder_enabled: bool | None = None,
     now_ns: int | None = None,
 ) -> str:
     """Maintain a standing work.peer_response responsibility scoped to a shared project."""
     timestamp = time_ns() if now_ns is None else now_ns
-    scope_json = _canonical_json(
-        {
-            "project_id": project_id,
-            "allowed_requesters": sorted(set(allowed_requesters)),
-            "evidence_prefixes": ["shared_publication:"],
-        }
+    enabled = (
+        bool(allowed_requesters) if responder_enabled is None else responder_enabled
     )
-    status = "active" if allowed_requesters else "revoked"
+    scope_dict: dict[str, Any] = {
+        "project_id": project_id,
+        "allowed_requesters": sorted(set(allowed_requesters)),
+        "evidence_prefixes": ["shared_publication:"],
+    }
+    if enabled and not allowed_requesters:
+        scope_dict["responder_enabled"] = True
+    scope_json = _canonical_json(scope_dict)
+    status = "active" if (enabled and allowed_requesters) else "revoked"
     existing_id: str | None = None
     for cand_id, cand_scope in connection.execute(
         """SELECT responsibility_id, readable_scope_json
@@ -187,28 +205,33 @@ def list_project_peer_responders(
     company_id: str,
     project_id: str,
 ) -> tuple[str, ...]:
-    """Return active work.peer_response owner_agent_ids configured for a project."""
+    """Return configured work.peer_response owner_agent_ids for a project."""
     rows = connection.execute(
-        """SELECT owner_agent_id, responsibility_id, readable_scope_json
+        """SELECT owner_agent_id, responsibility_id, readable_scope_json, status
            FROM work_responsibilities
-           WHERE company_id = ? AND duty_kind = 'work.peer_response' AND status = 'active'
+           WHERE company_id = ? AND duty_kind = 'work.peer_response'
            ORDER BY owner_agent_id""",
         (company_id,),
     ).fetchall()
-    return tuple(
-        sorted(
-            {
-                str(owner_id)
-                for owner_id, resp_id, scope_json in rows
-                if _project_peer_responsibility_matches(
-                    str(resp_id),
-                    str(scope_json),
-                    company_id=company_id,
-                    project_id=project_id,
-                )
-            }
-        )
-    )
+    responders: set[str] = set()
+    for owner_id, resp_id, scope_json, status in rows:
+        if not _project_peer_responsibility_matches(
+            str(resp_id),
+            str(scope_json),
+            company_id=company_id,
+            project_id=project_id,
+        ):
+            continue
+        if str(status) == "active":
+            responders.add(str(owner_id))
+            continue
+        try:
+            parsed = json.loads(str(scope_json))
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("responder_enabled") is True:
+            responders.add(str(owner_id))
+    return tuple(sorted(responders))
 
 
 def has_project_peer_policy(
@@ -256,12 +279,13 @@ def sync_project_peer_responsibilities(
             owner_agent_id=responder_id,
             project_id=project_id,
             allowed_requesters=[m for m in member_list if m != responder_id],
+            responder_enabled=True,
             now_ns=timestamp,
         )
     existing_rows = connection.execute(
         """SELECT owner_agent_id, responsibility_id, readable_scope_json
            FROM work_responsibilities
-           WHERE company_id = ? AND duty_kind = 'work.peer_response' AND status != 'revoked'""",
+           WHERE company_id = ? AND duty_kind = 'work.peer_response'""",
         (company_id,),
     ).fetchall()
     for owner_id, resp_id, scope_json in existing_rows:
@@ -280,6 +304,7 @@ def sync_project_peer_responsibilities(
                 owner_agent_id=str(owner_id),
                 project_id=project_id,
                 allowed_requesters=[],
+                responder_enabled=False,
                 now_ns=timestamp,
             )
     if (
@@ -295,6 +320,7 @@ def sync_project_peer_responsibilities(
             owner_agent_id=empty_policy_owner_id,
             project_id=project_id,
             allowed_requesters=[],
+            responder_enabled=False,
             now_ns=timestamp,
         )
 

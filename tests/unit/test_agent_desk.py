@@ -41,13 +41,10 @@ from sourdough.company_assets import (
 from sourdough.storage.checkpoint import checkpoint_company, inspect_company_checkpoint
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.duty_run import DutyRefused, WorkRunClaim, resolve_run
-from sourdough.harness import (
+from sourdough.sandbox import (
     DeskCommandLimits,
-    ScopedRun,
-    ScopedWorkflow,
     create_agent_session,
     run_desk_command_sandboxed,
-    tool,
 )
 from sourdough.runtime.work_kernel import (
     RunFenced,
@@ -230,19 +227,10 @@ class AgentDeskAndCheckpointV2Tests(unittest.TestCase):
             large_content[:1500],
         )
 
-        # ScopedRun with WorkRunClaim
-        scoped = ScopedRun(
-            self.writer,
-            claim,
-            ScopedWorkflow(
-                claim.purpose,
-                "Inspect draft.",
-                (tool("ping", "Ping tool.", {}),),
-                "ping",
-            ),
-            lambda name, _args: {"ok": True, "tool": name},
-        )
-        self.assertEqual(scoped.call("ping", {}), {"ok": True, "tool": "ping"})
+        # AgentSession with WorkRunClaim keeps trace strictly outside the Agent Desk
+        session = create_agent_session(self.writer, claim, claim.purpose)
+        with self.assertRaises(ValueError):
+            session.trace_path.relative_to(session.desk_path)
 
         # Delete draft enforces revision & updates digest
         with self.assertRaisesRegex(DutyRefused, "revision changed"):

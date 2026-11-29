@@ -1,4 +1,4 @@
-"""Typed Core Company OS <-> Domain Module extension contracts (9 seams)."""
+"""Typed Core Company OS <-> Domain Module extension contracts."""
 
 from __future__ import annotations
 
@@ -181,56 +181,6 @@ CommittedResultPredicate = Callable[[sqlite3.Connection, set[str], str], bool]
 
 
 # ---------------------------------------------------------------------------
-# Seam 6: WorkDomainPolicy
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class WorkDomainPolicy:
-    domain_name: str
-    purpose_scopes: Mapping[str, str] = field(default_factory=dict)
-    follow_up_purposes: frozenset[str] = frozenset()
-    review_purposes: frozenset[str] = frozenset()
-    allowed_transitions: frozenset[tuple[str, str]] = frozenset()
-    result_replacement_purposes: frozenset[str] = frozenset()
-
-
-@dataclass(frozen=True)
-class MergedWorkPolicy:
-    purpose_scopes: Mapping[str, str]
-    follow_up_purposes: frozenset[str]
-    review_purposes: frozenset[str]
-    allowed_transitions: frozenset[tuple[str, str]]
-    result_replacement_purposes: frozenset[str]
-
-
-def merge_work_policies(*policies: WorkDomainPolicy) -> MergedWorkPolicy:
-    scopes: dict[str, str] = {}
-    follow_ups: set[str] = set()
-    reviews: set[str] = set()
-    transitions: set[tuple[str, str]] = set()
-    replacements: set[str] = set()
-    for policy in policies:
-        for purpose, scope in policy.purpose_scopes.items():
-            if purpose in scopes and scopes[purpose] != scope:
-                raise RuntimeRefused(
-                    f"Conflicting scope mapping for duty purpose '{purpose}'"
-                )
-            scopes[purpose] = scope
-        follow_ups.update(policy.follow_up_purposes)
-        reviews.update(policy.review_purposes)
-        transitions.update(policy.allowed_transitions)
-        replacements.update(policy.result_replacement_purposes)
-    return MergedWorkPolicy(
-        purpose_scopes=scopes,
-        follow_up_purposes=frozenset(follow_ups),
-        review_purposes=frozenset(reviews),
-        allowed_transitions=frozenset(transitions),
-        result_replacement_purposes=frozenset(replacements),
-    )
-
-
-# ---------------------------------------------------------------------------
 # Seam 7: IndependentProcessGuard & Command Contributions
 # ---------------------------------------------------------------------------
 
@@ -295,8 +245,6 @@ class DomainPlugin(Protocol):
     @property
     def domain_name(self) -> str: ...
 
-    def work_policy(self) -> WorkDomainPolicy | None: ...
-
     def contribute_duties(
         self, services: DutyRuntimeServices
     ) -> tuple[DutyDescriptor, ...]: ...
@@ -353,9 +301,6 @@ class BaseDomainPlugin:
     """Default no-op implementations for optional DomainPlugin hooks."""
 
     domain_name: str = ""
-
-    def work_policy(self) -> WorkDomainPolicy | None:
-        return None
 
     def contribute_duties(
         self, services: DutyRuntimeServices

@@ -76,7 +76,7 @@ def read_agents_graph_projection(
         for r in db.execute(
             """SELECT work_item_id, owner_agent_id, duty_kind, state, payload_json, updated_at_ns
                FROM work_items
-               WHERE company_id = ?
+               WHERE company_id = ? AND duty_kind != 'company.founding'
                ORDER BY updated_at_ns DESC""",
             (company_id,),
         ).fetchall():
@@ -438,6 +438,7 @@ def read_agent_detail_projection(
                           payload_json, attempt_count, next_retry_at_ns, updated_at_ns
                    FROM work_items
                    WHERE company_id = ? AND owner_agent_id = ?
+                     AND duty_kind != 'company.founding'
                    ORDER BY updated_at_ns DESC LIMIT 30""",
                 (company_id, agent_id),
             ).fetchall()

@@ -16,16 +16,14 @@ from sourdough.accounting_close import CloseRequest, ExpectedCost, close_period
 from sourdough.cli import main
 from sourdough.company import FoundingTerms, found
 from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
+from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.storage.db import open_writer, write_tx
 from sourdough.trading.accounts import register_company_paper_tier
-from functools import partial
-
-from sourdough.first_duty import claim_first_duty as _claim_first_duty
 from sourdough.trading.engine import VERSION
 from sourdough.trading.execution import PaperIntent
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
 from sourdough.trading.nautilus_runtime import VALUATION_SOURCE_REVISION
-from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.trading.valuation import (
     BEST_BID_POLICY,
     ValuationRefused,
@@ -35,10 +33,6 @@ from sourdough.trading.window import WindowPlan
 from sourdough.trading.window_costs import CostInventory
 from sourdough.writer_lease import hold_company_writer
 
-claim_first_duty = partial(
-    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
-)
-
 
 class ConnectedFlow(unittest.TestCase):
     def test_end_to_end(self):
@@ -47,9 +41,9 @@ class ConnectedFlow(unittest.TestCase):
         runtime = engine / f"nautilus-{VERSION}"
         runtime.mkdir(parents=True)
         venue = NautilusPaperVenue(runtime / "sandbox.sqlite")
-        company_id = found(
-            store, FoundingTerms("test", "charter", "paper", "profile")
-        ).company_id
+        founded = found(store, FoundingTerms("test", "charter", "paper", "profile"))
+        company_id = founded.company_id
+        founder_id = founded.founder_id
         terms = SpotInstrumentTerms(
             "BTCUSDT", "BTC", "USDT", "0.01", "0.00001", "0.00001", "5"
         )
@@ -157,7 +151,28 @@ class ConnectedFlow(unittest.TestCase):
 
         ask, quantity, fee = 60_000_000, 20, 4
         sample(0, opens + 10, ask - 10)
-        claim_first_duty(store, company_id, "profile")
+        with (
+            hold_company_writer(store, company_id) as writer,
+            closing(open_writer(store, lease=writer)) as db,
+            write_tx(db),
+        ):
+            item, _ = create_work_item(
+                db,
+                company_id=company_id,
+                owner_agent_id=founder_id,
+                duty_kind="quant.paper_decision",
+                source_kind="window",
+                source_id=window_id,
+                now_ns=opens + 11,
+            )
+            claim_work_run(
+                db,
+                company_id=company_id,
+                work_item_id=item.work_item_id,
+                lease_owner="flow-08",
+                lease_ttl_ns=60_000_000_000,
+                now_ns=opens + 12,
+            )
         fill_time = opens + 13
         with (
             patch("sourdough.trading.nautilus_paper.time_ns", return_value=fill_time),

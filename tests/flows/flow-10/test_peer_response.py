@@ -1,3 +1,5 @@
+"""Flow 10: Dependent peer-response yield, answer, and resume without a second start."""
+
 import json
 import sqlite3
 import subprocess
@@ -6,9 +8,33 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import time
+from time import time, time_ns
 
 from sourdough.company_assets import assign_project
+from sourdough.onboarding import (
+    accept_first_duty,
+    claim_hired_first,
+    provision_hire,
+    read_first_duty,
+)
+from sourdough.runtime.engine import CompanyRuntime, build_default_registry
+from sourdough.runtime.registry import DutyContext, DutyOutcome
+from sourdough.runtime.work_kernel import (
+    mark_peer_request_resumed,
+    open_peer_request,
+    read_peer_request_outcome,
+    record_peer_request_read,
+    record_work_decision,
+    resolve_peer_request,
+)
+from sourdough.staffing import (
+    HireCommitment,
+    StaffingChoice,
+    claim_staffing,
+    read_need,
+    submit_staffing_decision,
+)
+from sourdough.storage.db import open_writer, write_tx
 from sourdough.writer_lease import hold_company_writer
 
 
@@ -29,81 +55,14 @@ def rows(store, sql, parameters=()):
         return db.execute(sql, parameters).fetchall()
 
 
-EMPLOYEE = r"""
-import json, socket, sys
-
-request = json.load(sys.stdin)
-operation = request["operation"]
-
-def call(name, **arguments):
-    with socket.socket(socket.AF_UNIX) as client:
-        client.connect(request["read_endpoint"])
-        client.sendall(json.dumps({"name": name, "arguments": arguments}).encode() + b"\n")
-        with client.makefile() as stream:
-            result = json.load(stream)
-    assert "error" not in result, result
-    return result
-
-if operation == "identify":
-    result = {"provider": "fixture", "model": "dependent-work", "revision": "1"}
-elif operation == "ready":
-    result = {"ready": True}
-elif operation == "staffing_duty":
-    need = call("read_staffing_need")
-    terms = dict(evidence_revision=need["revision"], action="hire",
-                 rationale="No available reviewer.", alternatives=["reassign", "defer"],
-                 next_check_seconds=300,
-                 hire=dict(request_id="hire-reviewer", role="reviewer", turns=2))
-    result = call("submit_staffing_decision", **terms)
-    assert call("submit_staffing_decision", **terms) == result
-    assert result["hire"]["allocated_turns"] == 2
-elif operation == "assessment_duty":
-    tools = {item["name"] for item in request["harness"]["tools"]}
-    duty = call("read_first_duty")
-    call("accept_first_duty", revision=duty["revision"], rationale="Review the count.")
-    records = call("read_assessment_inputs")
-    if "read_peer_outcome" not in tools:
-        peer = call("read_assigned_peer")
-        assert peer["project_id"] == "records"
-        result = call("request_peer_response", request_key="timing", recipient_id=peer["recipient_id"],
-                      question="Reconcile now or await the next batch?", expected_response="Choose the timing.",
-                      expires_at=peer["company_time"] + 60, asset_id="", asset_revision="")
-    else:
-        reply = call("read_peer_outcome")
-        assert reply["outcome"] == "answered"
-        result = call("publish_assessment", source_revision=records["revision"], record_id="count",
-                      disposition="investigate", rationale=reply["answer"], next_check_seconds=600)
-else:
-    assert operation == "assessment_review", operation
-    assert {item["name"] for item in request["harness"]["tools"]} == {
-        "read_peer_question", "answer_peer_question"
-    }
-    assert request["harness"]["drafts"] == []
-    question = call("read_peer_question")
-    assert question["question"] == "Reconcile now or await the next batch?"
-    result = call("answer_peer_question", outcome="answered", answer="Check after the next batch.")
-print(json.dumps(result))
-"""
-
-
 class PeerResponse(unittest.TestCase):
     def test_company_runs_response_and_resumes_original_duty_without_a_second_start(
         self,
     ):
         with TemporaryDirectory() as scratch:
             root = Path(scratch)
-            employee, store, envelope, source = (
-                root / name
-                for name in (
-                    "employee",
-                    "company.sqlite",
-                    "staffing.json",
-                    "source.json",
-                )
-            )
-            employee.write_text(f"#!{sys.executable}\n" + EMPLOYEE)
-            employee.chmod(0o700)
-            profile = cli("employee-profile", employee)["execution_profile"]
+            store, envelope = root / "company.sqlite", root / "staffing.json"
+            profile = "fixture/dependent-work@1"
             company = cli(
                 "found",
                 store,
@@ -116,14 +75,17 @@ class PeerResponse(unittest.TestCase):
                 "--execution-profile",
                 profile,
             )
-            identity = ("--company-id", company["company_id"])
-            with hold_company_writer(store, company["company_id"]) as writer:
+            company_id = company["company_id"]
+            founder_id = company["founder_id"]
+            identity = ("--company-id", company_id)
+            with hold_company_writer(store, company_id) as writer:
                 assign_project(
                     writer,
                     company["grant_id"],
                     "records",
-                    (company["founder_id"],),
+                    (founder_id,),
                     publishers=(),
+                    peer_responders=(founder_id,),
                 )
             now = int(time())
             envelope.write_text(
@@ -134,7 +96,7 @@ class PeerResponse(unittest.TestCase):
                             "execution_profile": profile,
                             "allowed_scope": "assessment",
                             "slots": 1,
-                            "turns": 2,
+                            "turns": 3,
                         },
                         "need": {
                             "duty_id": "check-records",
@@ -146,50 +108,144 @@ class PeerResponse(unittest.TestCase):
                             "project_id": "records",
                         },
                     }
-                )
-            )
-            source.write_text(
-                json.dumps(
-                    [
-                        {
-                            "record_id": "count",
-                            "subject": "Documents",
-                            "recorded": 8,
-                            "observed": 6,
-                            "available_at": now,
-                        },
-                    ]
-                )
+                ),
+                encoding="utf-8",
             )
             cli("stage-staffing", store, envelope, *identity)
-            cli("stage-assessment-source", store, source, *identity)
-            activation = subprocess.run(
-                [
-                    sys.executable,
-                    "-IB",
-                    "-m",
-                    "sourdough.cli",
-                    "supervise-assessment",
-                    str(store),
-                    *identity,
-                    "--employee",
-                    str(employee),
-                    "--turn-budget",
-                    "4",
-                    "--idle-seconds",
-                    "0",
-                    "--max-restarts",
-                    "0",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=25,
+
+            with hold_company_writer(store, company_id) as writer:
+                staffing_claim = claim_staffing(writer, profile, now=now)
+                self.assertIsNotNone(staffing_claim)
+                need = read_need(writer, staffing_claim)
+                choice = StaffingChoice(
+                    evidence_revision=need["revision"],
+                    action="hire",
+                    rationale="No available reviewer.",
+                    alternatives=("reassign", "defer"),
+                    next_check_seconds=300,
+                )
+                commitment = HireCommitment(
+                    request_id="hire-reviewer", role="reviewer", turns=3
+                )
+                first_submit = submit_staffing_decision(
+                    writer, staffing_claim, choice, commitment
+                )
+                replay_submit = submit_staffing_decision(
+                    writer, staffing_claim, choice, commitment
+                )
+                self.assertEqual(replay_submit, first_submit)
+                _, hire_receipt = first_submit
+                assert hire_receipt is not None
+                self.assertEqual(hire_receipt.allocated_turns, 3)
+                requester = hire_receipt.agent_id
+
+                provision_hire(
+                    writer, requester, "assessment", lambda _p: True, now=now
+                )
+                first_claim = claim_hired_first(writer, requester, profile)
+                self.assertIsNotNone(first_claim)
+                first_desk = read_first_duty(writer, first_claim)
+                accept_first_duty(
+                    writer,
+                    first_claim,
+                    first_desk["revision"],
+                    "Review the count.",
+                )
+
+                # Requester yields first duty to waiting on a blocking peer request to founder
+                ts0 = time_ns()
+                with closing(open_writer(store, lease=writer)) as db, write_tx(db):
+                    open_peer_request(
+                        db,
+                        company_id=company_id,
+                        requester_work_item_id=first_claim.duty_id,
+                        requester_run_id=first_claim.run_id,
+                        fencing_token=first_claim.fencing_token,
+                        recipient_agent_id=founder_id,
+                        question="Reconcile now or await the next batch?",
+                        expected_decision="Choose the timing.",
+                        evidence_refs=[],
+                        deadline_ns=ts0 + 60_000_000_000,
+                        request_id="peer-req-timing",
+                        request_key="timing",
+                        project_id="records",
+                        now_ns=ts0,
+                    )
+
+            def handle_peer(ctx: DutyContext) -> DutyOutcome:
+                ts = time_ns()
+                with closing(open_writer(store, lease=ctx.writer)) as db, write_tx(db):
+                    req = record_peer_request_read(
+                        db,
+                        company_id=ctx.company_id,
+                        request_id="peer-req-timing",
+                        actor_id=founder_id,
+                        response_run_id=ctx.run.run_id,
+                        response_fencing_token=ctx.run.fencing_token,
+                        now_ns=ts,
+                    )
+                    self.assertEqual(
+                        req.question, "Reconcile now or await the next batch?"
+                    )
+                    resolve_peer_request(
+                        db,
+                        company_id=ctx.company_id,
+                        request_id="peer-req-timing",
+                        actor_id=founder_id,
+                        resolution_state="answered",
+                        response_payload={"answer": "Check after the next batch."},
+                        response_run_id=ctx.run.run_id,
+                        response_fencing_token=ctx.run.fencing_token,
+                        now_ns=ts + 1,
+                    )
+                return DutyOutcome(disposition="completed", result={"answered": True})
+
+            def handle_resumed_assessment(ctx: DutyContext) -> DutyOutcome:
+                ts = time_ns()
+                with closing(open_writer(store, lease=ctx.writer)) as db, write_tx(db):
+                    mark_peer_request_resumed(
+                        db,
+                        company_id=ctx.company_id,
+                        request_id="peer-req-timing",
+                        resumed_run_id=ctx.run.run_id,
+                    )
+                    reply = read_peer_request_outcome(
+                        db,
+                        company_id=ctx.company_id,
+                        requester_work_item_id=ctx.work_item.work_item_id,
+                        actor_id=requester,
+                    )
+                    self.assertIsNotNone(reply)
+                    self.assertEqual(reply["outcome"], "answered")
+                    record_work_decision(
+                        db,
+                        company_id=ctx.company_id,
+                        work_item_id=ctx.work_item.work_item_id,
+                        run_id=ctx.run.run_id,
+                        fencing_token=ctx.run.fencing_token,
+                        agent_id=requester,
+                        action_kind="investigate",
+                        rationale=str(reply["answer"]),
+                        evidence=(),
+                        now_ns=ts,
+                    )
+                return DutyOutcome(disposition="completed", result={"resumed": True})
+
+            runtime = CompanyRuntime(
+                store,
+                company_id,
+                build_default_registry(
+                    {
+                        "work.peer_response": handle_peer,
+                        "work.assessment": handle_resumed_assessment,
+                    }
+                ),
             )
-            self.assertEqual(activation.returncode, 0, activation.stderr)
-            _, supervision = map(json.loads, activation.stdout.splitlines())
-            self.assertTrue(supervision["completed"])
-            self.assertEqual(len(supervision["attempts"]), 1)
-            [(requester,)] = rows(store, "SELECT agent_id FROM hire_receipt")
+            summary = runtime.step(max_dispatches=4, now_ns=time_ns())
+            self.assertEqual(len(summary.executed_runs), 2)
+
+            [(stored_requester,)] = rows(store, "SELECT agent_id FROM hire_receipt")
+            self.assertEqual(stored_requester, requester)
             [
                 (
                     first_duty,
@@ -201,28 +257,28 @@ class PeerResponse(unittest.TestCase):
                 )
             ] = rows(
                 store,
-                """SELECT requester_work_item_id,requester_run_id,response_work_item_id,
-                          answered_run_id,resumed_run_id,state
+                """SELECT requester_work_item_id, requester_run_id, response_work_item_id,
+                          answered_run_id, resumed_run_id, state
                    FROM work_peer_requests""",
             )
             self.assertEqual(outcome, "answered")
             self.assertEqual(
                 rows(
                     store,
-                    """SELECT d.agent_id,d.id,r.run_id,r.purpose FROM duty_run r
-                       JOIN duty d ON d.id=r.duty_id ORDER BY r.rowid""",
+                    """SELECT agent_id, work_item_id, run_id, duty_kind
+                       FROM work_runs ORDER BY rowid""",
                 )[1:],
                 [
-                    (requester, first_duty, original_run, "assessment"),
-                    (company["founder_id"], response_duty, answer_run, "peer_response"),
-                    (requester, first_duty, resumed_run, "assessment"),
+                    (requester, first_duty, original_run, "work.assessment"),
+                    (founder_id, response_duty, answer_run, "work.peer_response"),
+                    (requester, first_duty, resumed_run, "work.assessment"),
                 ],
             )
             self.assertNotEqual(original_run, resumed_run)
             self.assertEqual(
                 rows(
                     store,
-                    "SELECT duty_id,run_id,json_extract(contents,'$.rationale') FROM assessment_publication",
+                    "SELECT work_item_id, run_id, rationale FROM work_decision",
                 ),
                 [(first_duty, resumed_run, "Check after the next batch.")],
             )

@@ -1,7 +1,7 @@
 """Core employment, turn-capacity, and execution-claim primitives (L2).
 
-Extracted from ``duty_run.py`` so ``runtime/kernel/*`` and ``legacy_duty.py`` depend strictly
-downward without circular imports.
+Extracted from ``duty_run.py`` so ``runtime/kernel/*`` depends strictly downward
+without circular imports.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ class DutyRefused(DomainRefused):
 
 @runtime_checkable
 class ExecutionClaim(Protocol):
-    """Common structural claim contract shared by WorkRunClaim and legacy DutyClaim."""
+    """Structural claim contract for fenced Work Kernel runs."""
 
     @property
     def company_id(self) -> str: ...
@@ -66,6 +66,7 @@ class WorkRunClaim:
     grant_id: str
     grant_scope: str
     purpose: str
+    execution_profile: str | None = None
     _clock: int | Callable[[], int] | None = field(
         default=None, repr=False, compare=False
     )
@@ -113,16 +114,7 @@ def has_turn_capacity(connection: sqlite3.Connection, agent_id: str) -> bool:
         return False
     row = connection.execute(
         """SELECT h.allocated_turns > (
-               SELECT count(*) FROM (
-                   SELECT spent.run_id
-                   FROM duty owned
-                   JOIN duty_run spent ON spent.duty_id = owned.id
-                   WHERE owned.agent_id = h.agent_id
-                   UNION
-                   SELECT wr.run_id
-                   FROM work_runs wr
-                   WHERE wr.agent_id = h.agent_id
-               )
+               SELECT count(*) FROM work_runs wr WHERE wr.agent_id = h.agent_id
            ) FROM hire_receipt h WHERE h.agent_id=?""",
         (agent_id,),
     ).fetchone()
@@ -144,18 +136,8 @@ def count_company_runs_in_tx(connection: sqlite3.Connection, company_id: str) ->
         raise DutyRefused("Company identity mismatch")
     return int(
         connection.execute(
-            """SELECT count(*) FROM (
-                   SELECT r.run_id
-                   FROM duty_run r
-                   JOIN duty d ON d.id = r.duty_id
-                   JOIN agent a ON a.id = d.agent_id
-                   WHERE a.company_id = ?
-                   UNION
-                   SELECT wr.run_id
-                   FROM work_runs wr
-                   WHERE wr.company_id = ?
-               )""",
-            (company_id, company_id),
+            "SELECT count(*) FROM work_runs WHERE company_id = ?",
+            (company_id,),
         ).fetchone()[0]
     )
 

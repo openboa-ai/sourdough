@@ -27,7 +27,7 @@ from sourdough.company import FoundingTerms, found
 from sourdough.company_assets import Selection, assign_project, publish_selection
 from sourdough.conversations import Post, append_message
 from sourdough.duty_run import DutyRefused, WorkRunClaim
-from sourdough.harness import create_agent_session
+from sourdough.sandbox import create_agent_session
 from sourdough.runtime.registry import DutyContext
 from sourdough.runtime.shift import (
     ProvenanceIndex,

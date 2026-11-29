@@ -88,14 +88,6 @@ class ConnectedFlow(unittest.TestCase):
                     "INSERT INTO private_desk (agent_id, manifest_revision) VALUES (?, ?)",
                     (quant_id, "desk-rev-1"),
                 )
-                db.execute(
-                    """INSERT INTO duty (id, agent_id, state) VALUES (?, ?, 'running')""",
-                    ("duty-quant-1", quant_id),
-                )
-                db.execute(
-                    """INSERT INTO duty_run (run_id, duty_id, grant_id, grant_scope, purpose, is_current)
-                       VALUES ('drun-1', 'duty-quant-1', 'grant-quant-01', 'paper-research', 'paper_execution', 1)"""
-                )
 
                 # Canonical Trading binding + valuations + partially-filled cancelled order + open position
                 db.execute(

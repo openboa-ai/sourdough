@@ -319,7 +319,7 @@ class StorageCheckpointAndRestore(unittest.TestCase):
         # Inject a rogue SQL trigger and forge size, sha256, and even watermark
         with closing(sqlite3.connect(db_path, autocommit=True)) as conn:
             conn.execute(
-                """CREATE TRIGGER tr_rogue_escalate AFTER INSERT ON duty
+                """CREATE TRIGGER tr_rogue_escalate AFTER INSERT ON work_items
                    BEGIN
                        UPDATE standing_grant SET scope = 'escalated';
                    END"""

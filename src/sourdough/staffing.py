@@ -9,21 +9,26 @@ from uuid import uuid4
 
 from .storage.db import scoped_reader, write_uow
 from .company_assets import require_project_onboarding_authority
-from .runtime.work_kernel import sync_duty_terminal
+from .runtime.work_kernel import (
+    WorkKernelRefused,
+    claim_work_run,
+    create_work_item,
+    sync_duty_terminal,
+)
 from .duty_run import (
-    DutyClaim,
     DutyRefused,
     ExecutionClaim,
     RunAuthority,
+    WorkRunClaim,
     has_turn_capacity,
     resolve_run,
-    start_run,
 )
 from .writer_lease import WriterLease
 
 
 STAFFING_REVIEW = "staffing_review"
 CHOICES = frozenset(("hire", "reassign", "defer"))
+_STAFFING_LEASE_TTL_NS = 3_600 * 10**9
 
 
 def _canonical(value: dict) -> str:
@@ -140,9 +145,24 @@ def stage_staffing(
             if prior != assignment:
                 raise DutyRefused("Staffing need conflicts with the sealed assignment")
         else:
-            connection.execute(
-                "INSERT INTO duty VALUES (?, ?, 'due')", (need.duty_id, manager_id)
-            )
+            try:
+                create_work_item(
+                    connection,
+                    company_id=writer.company_id,
+                    owner_agent_id=manager_id,
+                    duty_kind=STAFFING_REVIEW,
+                    source_kind="staffing",
+                    source_id=need.duty_id,
+                    work_item_id=need.duty_id,
+                    payload={
+                        "manager_grant_id": authority.manager_grant_id,
+                        "available_at": need.available_at,
+                    },
+                    state="scheduled" if need.available_at > int(time()) else "due",
+                    actor_id=manager_id,
+                )
+            except WorkKernelRefused as error:
+                raise DutyRefused(str(error)) from error
             connection.execute(
                 "INSERT INTO staffing_assignment VALUES (?, ?, ?, ?, ?)", assignment
             )
@@ -155,7 +175,7 @@ def claim_staffing(
     *,
     now: int,
     resume_interrupted: bool = False,
-) -> DutyClaim | None:
+) -> WorkRunClaim | None:
     writer.verify()
     with write_uow(writer) as connection:
         if not connection.execute(
@@ -163,19 +183,19 @@ def claim_staffing(
         ).fetchone():
             return None
         candidates = connection.execute(
-            """SELECT d.agent_id, g.id, d.id, a.execution_profile, g.scope, d.state
+            """SELECT wi.owner_agent_id, g.id, wi.work_item_id, a.execution_profile, g.scope, wi.state
                FROM staffing_assignment s
-               JOIN duty d ON d.id = s.duty_id
-               JOIN agent a ON a.id = d.agent_id
+               JOIN work_items wi ON wi.work_item_id = s.duty_id
+               JOIN agent a ON a.id = wi.owner_agent_id
                JOIN standing_grant g ON g.id = s.manager_grant_id AND g.agent_id = a.id
                JOIN staffing_authority delegation ON delegation.grant_id = g.id
                     AND delegation.manager_scope = g.scope
                WHERE a.company_id = ? AND a.execution_profile = ? AND s.available_at <= ?
-                 AND (d.state='due' OR (? AND d.state='running' AND NOT EXISTS (
+                 AND (wi.state IN ('due', 'scheduled') OR (? AND wi.state='running' AND NOT EXISTS (
                      SELECT 1 FROM staffing_choice c JOIN hire_receipt h ON h.choice_id=c.choice_id
-                     WHERE c.duty_id=d.id
+                     WHERE c.duty_id=wi.work_item_id
                  )))
-               ORDER BY d.state='running' DESC, s.available_at, d.id""",
+               ORDER BY wi.state='running' DESC, s.available_at, wi.work_item_id""",
             (writer.company_id, execution_profile, now, resume_interrupted),
         )
         row = next(
@@ -188,28 +208,39 @@ def claim_staffing(
         )
         if row is None:
             return None
-        if row[5] == "running":
-            connection.execute(
-                "UPDATE duty_run SET is_current=0 WHERE duty_id=? AND is_current=1",
-                (row[2],),
-            )
-            connection.execute("UPDATE duty SET state='due' WHERE id=?", (row[2],))
+        manager_id, grant_id, item_id, profile, grant_scope, item_state = row
+        if item_state in ("running", "scheduled"):
             sync_duty_terminal(
-                connection, row[2], item_state="due", run_status="fenced"
+                connection, item_id, item_state="due", run_status="fenced"
             )
-        return start_run(
-            connection,
-            writer.company_id,
-            *row[:4],
+        try:
+            run = claim_work_run(
+                connection,
+                company_id=writer.company_id,
+                work_item_id=item_id,
+                lease_owner=f"staffing:{manager_id}",
+                lease_ttl_ns=_STAFFING_LEASE_TTL_NS,
+                required_scope=grant_scope,
+            )
+        except WorkKernelRefused as error:
+            raise DutyRefused(str(error)) from error
+        return WorkRunClaim(
+            company_id=writer.company_id,
+            founder_id=manager_id,
+            duty_id=item_id,
+            run_id=run.run_id,
+            fencing_token=run.fencing_token,
+            grant_id=grant_id,
+            grant_scope=grant_scope,
             purpose=STAFFING_REVIEW,
-            grant_scope=row[4],
+            execution_profile=profile,
         )
 
 
 def _staffing_run(
     connection: Connection, claim: ExecutionClaim
 ) -> tuple[str, str, RunAuthority]:
-    grant = resolve_run(connection, claim)
+    grant = resolve_run(connection, claim, allow_inactive=True)
     row = connection.execute(
         """SELECT s.evidence, s.evidence_revision, a.manager_scope
            FROM staffing_assignment s JOIN staffing_authority a ON a.grant_id = s.manager_grant_id
@@ -346,8 +377,18 @@ def _schedule_staffing_review(
 ) -> None:
     successor = uuid4().hex
     carried = _canonical(json.loads(evidence) | {"duty_id": successor})
-    connection.execute(
-        "INSERT INTO duty VALUES (?, ?, 'due')", (successor, claim.founder_id)
+    create_work_item(
+        connection,
+        company_id=claim.company_id,
+        owner_agent_id=claim.founder_id,
+        duty_kind=STAFFING_REVIEW,
+        source_kind="staffing_follow_up",
+        source_id=claim.duty_id,
+        parent_work_item_id=claim.duty_id,
+        work_item_id=successor,
+        payload={"manager_grant_id": claim.grant_id, "available_at": due_at},
+        state="scheduled",
+        actor_id=claim.founder_id,
     )
     connection.execute(
         "INSERT INTO staffing_assignment VALUES (?, ?, ?, ?, ?)",
@@ -361,9 +402,6 @@ def _schedule_staffing_review(
     )
     connection.execute(
         "INSERT INTO staffing_follow_up VALUES (?, ?)", (claim.duty_id, successor)
-    )
-    connection.execute(
-        "UPDATE duty SET state = 'settled' WHERE id = ?", (claim.duty_id,)
     )
     sync_duty_terminal(
         connection, claim.duty_id, item_state="settled", run_status="completed"
@@ -430,9 +468,11 @@ def read_staffing_outcome(
         row = connection.execute(
             """SELECT c.choice_id, c.terms, c.decided_at, h.agent_id, h.grant_id, h.allocated_turns
                FROM staffing_choice c
-               JOIN duty_run original ON original.run_id=c.run_id AND original.grant_id=?
-               LEFT JOIN hire_receipt h ON h.choice_id=c.choice_id
-               WHERE c.duty_id=?""",
+               JOIN work_runs original ON original.run_id = c.run_id
+               JOIN staffing_assignment sa ON sa.duty_id = c.duty_id AND sa.manager_grant_id = ?
+               JOIN standing_grant mg ON mg.id = sa.manager_grant_id AND mg.agent_id = original.agent_id
+               LEFT JOIN hire_receipt h ON h.choice_id = c.choice_id
+               WHERE c.duty_id = ?""",
             (claim.grant_id, claim.duty_id),
         ).fetchone()
     if row is None:
@@ -461,8 +501,10 @@ def _admit_hire(
     _staffing_run(connection, claim)
     choice = connection.execute(
         """SELECT c.terms FROM staffing_choice c
-           JOIN duty_run original ON original.run_id=c.run_id AND original.grant_id=?
-           WHERE c.choice_id=? AND c.duty_id=?""",
+           JOIN work_runs original ON original.run_id = c.run_id
+           JOIN staffing_assignment sa ON sa.duty_id = c.duty_id AND sa.manager_grant_id = ?
+           JOIN standing_grant mg ON mg.id = sa.manager_grant_id AND mg.agent_id = original.agent_id
+           WHERE c.choice_id = ? AND c.duty_id = ?""",
         (claim.grant_id, request.choice_id, claim.duty_id),
     ).fetchone()
     if choice is None or json.loads(choice[0])["action"] != "hire":
@@ -515,9 +557,6 @@ def _admit_hire(
             int(time()),
         ),
     )
-    connection.execute(
-        "UPDATE duty SET state = 'settled' WHERE id = ?", (claim.duty_id,)
-    )
     sync_duty_terminal(
         connection, claim.duty_id, item_state="settled", run_status="completed"
     )
@@ -547,7 +586,12 @@ def submit_staffing_decision(
         )
     writer.verify_for(writer.store, claim.company_id)
     with write_uow(writer) as connection:
-        _staffing_run(connection, claim)[2].require_current(STAFFING_REVIEW)
+        authority = _staffing_run(connection, claim)[2]
+        if (
+            authority.purpose != STAFFING_REVIEW
+            or authority.issued_scope != authority.current_scope
+        ):
+            raise DutyRefused("Duty claim or grant is no longer current")
         choice_id = _record_choice(connection, claim, choice)
         if commitment is None:
             return choice_id, None

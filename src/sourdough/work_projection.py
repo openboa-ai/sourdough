@@ -22,8 +22,8 @@ from .storage.kernel import max_event_seq
 WORK_TIMELINE_REVISION = "work-timeline-v1"
 
 
-def _rows(connection: Connection, sql: str) -> list[dict]:
-    cursor = connection.execute(sql)
+def _rows(connection: Connection, sql: str, params: tuple[Any, ...] = ()) -> list[dict]:
+    cursor = connection.execute(sql, params)
     labels = [column[0] for column in cursor.description]
     return [dict(zip(labels, row, strict=True)) for row in cursor]
 
@@ -52,16 +52,27 @@ def read_local_board_timeline_with_seq(
         duties = _rows(
             connection,
             """
-            SELECT d.id AS duty_id, d.agent_id AS owner_id, d.state,
-                   wake.due_at AS due_at,
+            SELECT wi.work_item_id AS duty_id,
+                   wi.owner_agent_id AS owner_id,
+                   wi.state,
+                   (
+                       SELECT MIN(wc.due_at_ns) / 1000000000
+                       FROM work_conditions wc
+                       WHERE wc.work_item_id = wi.work_item_id
+                         AND wc.status = 'armed'
+                         AND wc.due_at_ns IS NOT NULL
+                   ) AS due_at,
                    active.run_id AS run_id
-            FROM duty d
-            LEFT JOIN work_follow_up wake ON wake.duty_id = d.id
-            LEFT JOIN duty_run active ON active.duty_id = d.id AND active.is_current = 1
-            ORDER BY d.rowid
+            FROM work_items wi
+            LEFT JOIN work_runs active
+                   ON active.work_item_id = wi.work_item_id
+                  AND active.status = 'running'
+            WHERE wi.company_id = ?
+            ORDER BY wi.rowid
         """,
+            (company_id,),
         )
-        decisions = _decisions(connection)
+        decisions = _decisions(connection, company_id)
         domains: dict[str, Any] = {}
         for plugin in domain_plugins:
             contrib = plugin.contribute_work_timeline(connection, company_id)
@@ -114,14 +125,22 @@ def read_local_board_timeline(
     return timeline
 
 
-def _decisions(connection: Connection) -> dict:
+def _decisions(connection: Connection, company_id: str) -> dict:
     decisions = {}
     for row in _rows(
         connection,
         """
-        SELECT duty_id,call_id AS decision_id,result_revision,action,rationale,decided_at
-        FROM work_review_decision
+        SELECT work_item_id AS duty_id,
+               action_id AS decision_id,
+               evidence_digest AS result_revision,
+               action_kind AS action,
+               rationale,
+               decision_at_ns / 1000000000 AS decided_at
+        FROM work_decision
+        WHERE company_id = ?
+        ORDER BY decision_at_ns ASC, rowid ASC
     """,
+        (company_id,),
     ):
         decisions[row["duty_id"]] = row
     return decisions

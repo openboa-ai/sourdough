@@ -125,15 +125,6 @@ def retire_agent(
             ),
         ).fetchone()
         connection.execute(
-            """UPDATE duty_run SET is_current=0 WHERE is_current=1
-               AND duty_id IN (SELECT id FROM duty WHERE agent_id=?)""",
-            (request.agent_id,),
-        )
-        connection.execute(
-            "UPDATE duty SET state='archived' WHERE agent_id=? AND state IN ('due','scheduled','running')",
-            (request.agent_id,),
-        )
-        connection.execute(
             "UPDATE standing_grant SET scope='revoked' WHERE agent_id=?",
             (request.agent_id,),
         )

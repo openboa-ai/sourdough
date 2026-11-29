@@ -16,28 +16,23 @@ from sourdough.agent_runtime import (
     AgentProfileBinding,
     build_default_adapter_registry,
 )
-from sourdough.assessment_run import run_assessment_company
 from sourdough.board_control import (
     bind_board_principal,
     read_local_command_receipt_status,
 )
 from sourdough.company import FoundingTerms, found, reopen
-from sourdough.company_assessment import SourceRecord, seal_assessment_source
 from sourdough.storage.checkpoint import (
     checkpoint_company,
     inspect_company_checkpoint,
 )
-from sourdough.duty_run import DutyRefused, count_company_runs
-from sourdough.employee_process import EmployeeProcess, EmployeeProcessRefused
+from sourdough.duty_run import DutyRefused
 from sourdough.errors import SourdoughError
-from sourdough.hiring_run import run_hiring
 from sourdough.ipc import ClientWebBridge, CompanyDaemon, ControlPlaneClient, IpcRefused
 from sourdough.runtime import (
     ResidentCompanyService,
     build_production_duty_registry,
     build_store_profile_lookup,
     load_domain_plugins,
-    merge_work_policies,
 )
 from sourdough.runtime.registry import RuntimeRefused
 from sourdough.staffing import StaffingAuthority, StaffingNeed, stage_staffing
@@ -56,13 +51,6 @@ def _store_key(value: str) -> tuple[int, int]:
     return device, inode
 
 
-def _agent_receipt(fields):
-    receipt = dict(fields)
-    if "founder_id" in receipt and "run_id" in receipt:
-        receipt["agent_id"] = receipt.pop("founder_id")
-    return receipt
-
-
 def _validate_ready_fd(ready_fd: int | None) -> None:
     if ready_fd is None:
         return
@@ -78,38 +66,6 @@ def _validate_ready_fd(ready_fd: int | None) -> None:
 
 def _emit_event(event: dict) -> None:
     print(json.dumps(event), file=sys.stderr, flush=True)
-
-
-def _start_supervisor(args, *, emit=_emit_event):
-    if args.command != "supervise-assessment":
-        raise DutyRefused(f"Unsupported supervision command: {args.command}")
-    command = [
-        sys.executable,
-        "-I",
-        "-m",
-        "sourdough.cli",
-        "_assessment-worker",
-        str(args.store),
-        "--company-id",
-        args.company_id,
-        "--employee",
-        str(args.employee),
-        "--turn-budget",
-        str(args.turn_budget),
-        "--idle-seconds",
-        str(args.idle_seconds),
-        "--budget-from",
-        str(count_company_runs(args.store, args.company_id)),
-    ]
-    return supervise_worker(
-        command,
-        args.store,
-        args.company_id,
-        max_restarts=args.max_restarts,
-        startup_seconds=args.startup_seconds,
-        max_seconds=args.max_seconds,
-        emit=emit,
-    )
 
 
 def _start_company_supervisor(args, *, emit=_emit_event):
@@ -297,37 +253,10 @@ def main() -> int:
     bridge_events.add_argument("--after-seq", type=int, default=0)
     bridge_events.add_argument("--limit", type=int, default=100)
     bridge_events.add_argument("--wait-ms", type=int, default=0)
-    profile = commands.add_parser("employee-profile")
-    profile.add_argument("executable", type=Path)
-    profile.add_argument("--sandbox", help="User-selected sandbox backend")
     staffing = commands.add_parser("stage-staffing")
     staffing.add_argument("store", type=Path)
     staffing.add_argument("envelope", type=Path)
     staffing.add_argument("--company-id", required=True)
-    source = commands.add_parser("stage-assessment-source")
-    source.add_argument("store", type=Path)
-    source.add_argument("records", type=Path)
-    source.add_argument("--company-id", required=True)
-    for command in ("supervise-assessment", "_assessment-worker"):
-        managed = commands.add_parser(command)
-        managed.add_argument("store", type=Path)
-        managed.add_argument("--company-id", required=True)
-        managed.add_argument("--employee", type=Path, required=True)
-        managed.add_argument("--turn-budget", type=int, default=3)
-        managed.add_argument("--idle-seconds", type=int, default=140)
-        if command.startswith("supervise-"):
-            managed.add_argument("--max-restarts", type=int, default=1)
-            managed.add_argument("--startup-seconds", type=int, default=35)
-            managed.add_argument("--max-seconds", type=int, default=360)
-        else:
-            managed.add_argument("--ready-fd", type=int, required=True)
-            managed.add_argument("--store-key", type=_store_key, required=True)
-            managed.add_argument("--budget-from", type=int, required=True)
-    hiring = commands.add_parser("operate-hiring")
-    hiring.add_argument("store", type=Path)
-    hiring.add_argument("--company-id", required=True)
-    hiring.add_argument("--employee", type=Path, required=True)
-    hiring.add_argument("--first-purpose", required=True)
     for plugin in plugins:
         plugin.register_cli_subcommands(commands)
     args = parser.parse_args()
@@ -605,21 +534,6 @@ def main() -> int:
                     print(json.dumps(event, sort_keys=True))
                 return 0
             raise IpcRefused("Unsupported client-bridge operation")
-        elif args.command == "employee-profile":
-            employee = EmployeeProcess(args.executable)
-            if args.sandbox != employee.sandbox_backend:
-                raise EmployeeProcessRefused(
-                    "Select the sandbox backend declared by this employee adapter"
-                )
-            selection = {"execution_profile": employee.profile}
-            if employee.sandbox_backend is not None:
-                selection["sandbox_backend"] = employee.sandbox_backend
-            print(json.dumps(selection))
-            return 0
-        elif args.command == "supervise-assessment":
-            result = _start_supervisor(args)
-            print(json.dumps(asdict(result)))
-            return 0 if result.completed else 1
         elif args.command == "supervise-company":
             result = _start_company_supervisor(args)
             print(json.dumps(asdict(result)))
@@ -639,44 +553,6 @@ def main() -> int:
                 revision = stage_staffing(writer, authority, need)
             print(json.dumps({"evidence_revision": revision}))
             return 0
-        elif args.command == "stage-assessment-source":
-            with args.records.open("rb") as source:
-                content = source.read(64_001)
-            if len(content) > 64_000:
-                raise DutyRefused("Assessment source exceeds its size limit")
-            try:
-                records = tuple(SourceRecord(**item) for item in json.loads(content))
-            except (ValueError, TypeError, KeyError) as error:
-                raise DutyRefused("Invalid company assessment source") from error
-            with hold_company_writer(args.store, args.company_id) as writer:
-                revision = seal_assessment_source(writer, records)
-            print(json.dumps({"source_revision": revision}))
-            return 0
-        elif args.command == "_assessment-worker":
-            result = run_assessment_company(
-                args.store,
-                args.company_id,
-                lambda: EmployeeProcess(args.employee),
-                turn_budget=args.turn_budget,
-                idle_seconds=args.idle_seconds,
-                budget_from=args.budget_from,
-                store_key=args.store_key,
-                on_ready=lambda lease: announce_ready(args.ready_fd, lease),
-            )
-        elif args.command == "operate-hiring":
-            policies = [
-                policy
-                for plugin in plugins
-                if (policy := plugin.work_policy()) is not None
-            ]
-            merged_policy = merge_work_policies(*policies)
-            result = run_hiring(
-                args.store,
-                args.company_id,
-                EmployeeProcess(args.employee),
-                first_purpose=args.first_purpose,
-                purpose_scopes=merged_policy.purpose_scopes,
-            )
         else:
             for plugin in plugins:
                 handled = plugin.handle_cli_command(args)
@@ -690,12 +566,7 @@ def main() -> int:
     ) as error:
         print(f"Company command refused: {error}", file=sys.stderr)
         return 1
-    fields = (
-        _agent_receipt
-        if args.command in ("operate-hiring", "_assessment-worker")
-        else dict
-    )
-    print(json.dumps(asdict(result, dict_factory=fields)))
+    print(json.dumps(asdict(result)))
     return 0
 
 

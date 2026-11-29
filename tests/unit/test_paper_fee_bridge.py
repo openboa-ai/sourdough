@@ -11,11 +11,9 @@ from unittest.mock import patch
 
 from sourdough.company import FoundingTerms, found
 from sourdough.general_ledger import JournalRefused
-from sourdough.storage.db import open_writer, write_tx
+from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.storage.db import open_writer, write_tx, write_uow
 from sourdough.trading.accounts import register_company_paper_tier
-from functools import partial
-
-from sourdough.first_duty import claim_first_duty as _claim_first_duty
 from sourdough.trading.execution import PaperIntent, VenueRefused
 from sourdough.trading.fee_bridge import (
     FeeChart,
@@ -26,30 +24,41 @@ from sourdough.trading.fee_bridge import (
 from sourdough.trading.ledger import submit_company_paper_book_order
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
-from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.writer_lease import hold_company_writer
-
-claim_first_duty = partial(
-    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
-)
 
 
 class PaperFeeBridge(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.store = self.root / "company.sqlite"
-        self.company = found(
+        self.founding = found(
             self.store, FoundingTerms("fees", "charter", "paper", "employee")
-        ).company_id
+        )
+        self.company = self.founding.company_id
         self.chart = FeeChart(
             "chart", "paper-quote-fee-v1", "USD", 100, "fees", "paper-cash"
         )
 
     def admitted_fill(self, fee_bps):
-        claim = claim_first_duty(self.store, self.company, "employee")
         with hold_company_writer(
             self.store, self.company, lease_directory=self.root / "leases"
         ) as writer:
+            with write_uow(writer) as db:
+                item, _ = create_work_item(
+                    db,
+                    company_id=self.company,
+                    owner_agent_id=self.founding.founder_id,
+                    duty_kind="quant.paper_decision",
+                    source_kind="unit",
+                    source_id=f"fee-bridge-{time_ns()}",
+                )
+                run = claim_work_run(
+                    db,
+                    company_id=self.company,
+                    work_item_id=item.work_item_id,
+                    lease_owner="fee-bridge-test",
+                    lease_ttl_ns=60_000_000_000,
+                )
             binding = register_company_paper_tier(
                 writer,
                 account_id="paper",
@@ -65,7 +74,7 @@ class PaperFeeBridge(unittest.TestCase):
             order = submit_company_paper_book_order(
                 writer,
                 binding_id=binding.binding_id,
-                actor_id=claim.founder_id,
+                actor_id=self.founding.founder_id,
                 action_id="original",
                 instrument_id="instrument",
                 side="buy",
@@ -73,7 +82,7 @@ class PaperFeeBridge(unittest.TestCase):
                 limit_minor_units=110,
                 market_price_minor_units=100,
                 fill_mode="immediate",
-                run_id=claim.run_id,
+                run_id=run.run_id,
             )
         rows = self.rows(
             self.store,

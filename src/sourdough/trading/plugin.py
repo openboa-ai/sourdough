@@ -27,7 +27,6 @@ from ..runtime.domains import (
     RestrictionGuard,
     ToolContribution,
     ToolQueryContext,
-    WorkDomainPolicy,
     WorkTimelineContribution,
 )
 from ..runtime.registry import DutyContext, DutyDescriptor, DutyOutcome, RuntimeRefused
@@ -66,7 +65,7 @@ from .company_tools import (
 )
 from .domain import ENV_EXTERNAL_TEST, ENV_LIVE, ENV_PAPER, ExecutionTierRefused
 from .execution import PaperExecution
-from .policy import TRADING_WORK_POLICY, has_trading_committed_result
+from .policy import has_trading_committed_result
 from .external_venue import ExternalVenueAdapter
 from .migration import execute_paper_to_live_migration, read_execution_tiers_snapshot
 from .projections import (
@@ -347,11 +346,11 @@ def _trading_decisions(
     for row in _rows(
         connection,
         """
-        SELECT dr.duty_id, o.decision_id, o.mandate_revision AS result_revision,
+        SELECT wr.work_item_id AS duty_id, o.decision_id, o.mandate_revision AS result_revision,
                o.side AS action, o.instrument_id || ' ' || o.status AS rationale,
                o.created_at_ns AS decided_at
         FROM trading_book_order o
-        JOIN duty_run dr ON dr.run_id = o.run_id
+        JOIN work_runs wr ON wr.run_id = o.run_id
         WHERE o.decision_id IS NOT NULL
         ORDER BY o.created_at_ns ASC
     """,
@@ -611,9 +610,6 @@ class TradingDomainPlugin(BaseDomainPlugin):
                 allow_recovery_statuses=for_recovery,
             )
         return None
-
-    def work_policy(self) -> WorkDomainPolicy:
-        return TRADING_WORK_POLICY
 
     def contribute_tools(self, ctx: ToolQueryContext) -> ToolContribution:
         if (

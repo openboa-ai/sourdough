@@ -8,19 +8,44 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from sourdough.abandoned_work import requeue_uncommitted_work
 from sourdough.company import FoundingTerms, found
+from sourdough.runtime.work_kernel import (
+    claim_work_run,
+    reclaim_expired_runs,
+)
 from sourdough.storage.checkpoint import compute_logical_watermark
-from sourdough.storage.db import open_reader, read_tx
-from functools import partial
-
-from sourdough.first_duty import claim_first_duty as _claim_first_duty
-from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
+from sourdough.storage.db import open_reader, open_writer, read_tx, write_tx, write_uow
 from sourdough.writer_lease import hold_company_writer
 
-claim_first_duty = partial(
-    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
-)
+
+def _claim_founding_work(
+    store: Path,
+    company_id: str,
+    work_item_id: str,
+    *,
+    now_ns: int = 10_000,
+    with_lease: bool = True,
+):
+    if with_lease:
+        with hold_company_writer(store, company_id) as writer:
+            with write_uow(writer) as db:
+                return claim_work_run(
+                    db,
+                    company_id=company_id,
+                    work_item_id=work_item_id,
+                    lease_owner="checkpoint-test",
+                    lease_ttl_ns=60_000,
+                    now_ns=now_ns,
+                )
+    with closing(open_writer(store)) as db, write_tx(db):
+        return claim_work_run(
+            db,
+            company_id=company_id,
+            work_item_id=work_item_id,
+            lease_owner="checkpoint-test",
+            lease_ttl_ns=60_000,
+            now_ns=now_ns,
+        )
 
 
 class CompanyCheckpoint(unittest.TestCase):
@@ -50,7 +75,9 @@ class CompanyCheckpoint(unittest.TestCase):
         )
 
     def test_capture_refuses_an_active_writer_then_verifies_original_duty(self):
-        claim = claim_first_duty(self.store, self.company.company_id, "profile")
+        run = _claim_founding_work(
+            self.store, self.company.company_id, self.company.due_work_id
+        )
         with hold_company_writer(self.store, self.company.company_id):
             active = self.invoke("checkpoint-company", self.store, self.archive)
         self.assertEqual(active.returncode, 1)
@@ -83,7 +110,11 @@ class CompanyCheckpoint(unittest.TestCase):
         snapshot = self.archive.read_bytes()
 
         with hold_company_writer(self.store, self.company.company_id) as writer:
-            self.assertEqual(requeue_uncommitted_work(writer), (claim.run_id,))
+            with write_uow(writer) as db:
+                self.assertEqual(
+                    reclaim_expired_runs(db, self.company.company_id, now_ns=100_000),
+                    (run.run_id,),
+                )
         self.assertEqual(self.archive.read_bytes(), snapshot)
         verified = self.invoke("inspect-company-checkpoint", self.archive)
         self.assertEqual(verified.returncode, 0, verified.stderr)
@@ -99,13 +130,14 @@ class CompanyCheckpoint(unittest.TestCase):
             )
             self.assertEqual(
                 independent.execute(
-                    "SELECT is_current FROM duty_run WHERE run_id=?", (claim.run_id,)
+                    "SELECT status FROM work_runs WHERE run_id=?", (run.run_id,)
                 ).fetchone(),
-                (1,),
+                ("running",),
             )
             self.assertEqual(
                 independent.execute(
-                    "SELECT state FROM duty WHERE id=?", (claim.duty_id,)
+                    "SELECT state FROM work_items WHERE work_item_id=?",
+                    (run.work_item_id,),
                 ).fetchone(),
                 ("running",),
             )
@@ -140,7 +172,12 @@ class CompanyCheckpoint(unittest.TestCase):
             )
             original.execute("BEGIN")
             original.execute("SELECT id FROM company").fetchone()
-            claim = claim_first_duty(self.store, self.company.company_id, "profile")
+            run = _claim_founding_work(
+                self.store,
+                self.company.company_id,
+                self.company.due_work_id,
+                with_lease=False,
+            )
             source_wal = self.store.with_name(self.store.name + "-wal")
             journal_bytes = source_wal.read_bytes()
             self.assertGreater(len(journal_bytes), 0)
@@ -157,6 +194,6 @@ class CompanyCheckpoint(unittest.TestCase):
                 independent.execute("PRAGMA journal_mode").fetchone(), ("delete",)
             )
             self.assertEqual(
-                independent.execute("SELECT run_id FROM duty_run").fetchall(),
-                [(claim.run_id,)],
+                independent.execute("SELECT run_id FROM work_runs").fetchall(),
+                [(run.run_id,)],
             )

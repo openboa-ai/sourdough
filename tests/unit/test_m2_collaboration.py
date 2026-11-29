@@ -33,6 +33,11 @@ from sourdough.runtime.work_kernel import (
     complete_work_run,
     create_work_item,
     list_project_peer_responders,
+    mark_peer_request_resumed,
+    open_peer_request,
+    read_peer_request_outcome,
+    reclaim_expired_runs,
+    record_peer_request_read,
     resolve_peer_request,
     wake_waiting_runs,
 )
@@ -46,21 +51,6 @@ from sourdough.work_handoff import (
     expire_handoffs,
     offer_handoff,
     withdraw_handoff,
-)
-from sourdough.work_peer_response import (
-    MAX_PEER_CHAIN_DEPTH as WPR_MAX_DEPTH,
-    PAIR_WINDOW_NS as WPR_PAIR_WINDOW_NS,
-    PAIRWISE_RATE_LIMIT_COUNT as WPR_RATE_LIMIT,
-    PeerQuestion,
-    answer_peer_question,
-    claim_peer_response,
-    claim_resumed_peer_work,
-    has_waiting_peer_work,
-    peer_turn_has_disposition,
-    read_peer_outcome,
-    read_peer_question,
-    recover_unanswered_peer_runs,
-    request_peer_response,
 )
 from sourdough.writer_lease import hold_company_writer
 
@@ -462,9 +452,6 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
         self.assertEqual(MAX_PEER_CHAIN_DEPTH, 4)
         self.assertEqual(PAIRWISE_RATE_LIMIT_COUNT, 6)
         self.assertEqual(PAIR_WINDOW_NS, 3600 * 1_000_000_000)
-        self.assertEqual(WPR_MAX_DEPTH, MAX_PEER_CHAIN_DEPTH)
-        self.assertEqual(WPR_RATE_LIMIT, PAIRWISE_RATE_LIMIT_COUNT)
-        self.assertEqual(WPR_PAIR_WINDOW_NS, PAIR_WINDOW_NS)
 
         # Verify _authorize_peer_route when recipient is responder on 2 projects and project_id is None
         with TemporaryDirectory(prefix="sd-m2-multiroute-") as tmp:
@@ -491,13 +478,23 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                 )
             ca = h.open_claim(a, ag, as_, now_ns=1_000_000_000_000)
             with h.writer() as w:
-                wait = request_peer_response(
-                    w,
-                    ca,
-                    PeerQuestion("q-p2", b, "Can B answer from p-2?", "yes/no", 2000),
-                    now=1000,
-                )
-                self.assertTrue(wait.response_duty)
+                with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                    req, _ = open_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca.duty_id,
+                        requester_run_id=ca.run_id,
+                        fencing_token=ca.fencing_token,
+                        recipient_agent_id=b,
+                        question="Can B answer from p-2?",
+                        expected_decision="yes/no",
+                        evidence_refs=[],
+                        deadline_ns=2_000_000_000_000,
+                        request_id="req-q-p2",
+                        request_key="q-p2",
+                        now_ns=1_000_000_000_000,
+                    )
+                self.assertTrue(req.response_work_item_id)
 
     def test_pairwise_rate_limit_window_and_reset(self) -> None:
         with TemporaryDirectory(prefix="sd-m2-rate-") as tmp:
@@ -516,49 +513,118 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                 )
             now = 5_000_000
             for i in range(PAIRWISE_RATE_LIMIT_COUNT):
-                ca = h.open_claim(a, ag, as_, now_ns=(now + i * 10) * 1_000_000_000)
+                t_ns = (now + i * 10) * 1_000_000_000
+                ca = h.open_claim(a, ag, as_, now_ns=t_ns)
                 with h.writer() as w:
-                    request_peer_response(
-                        w,
-                        ca,
-                        PeerQuestion(f"k-{i}", b, f"Q{i}", "ok", now + 5000),
-                        now=now + i * 10,
-                    )
-                    cb = claim_peer_response(w, "profile-v1", now=now + i * 10 + 1)
-                    self.assertIsNotNone(cb)
-                    read_peer_question(w, cb, now=now + i * 10 + 2)
-                    answer_peer_question(w, cb, "answered", "ok", now=now + i * 10 + 3)
+                    with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                        req, _ = open_peer_request(
+                            db,
+                            company_id=h.company_id,
+                            requester_work_item_id=ca.duty_id,
+                            requester_run_id=ca.run_id,
+                            fencing_token=ca.fencing_token,
+                            recipient_agent_id=b,
+                            question=f"Q{i}",
+                            expected_decision="ok",
+                            evidence_refs=[],
+                            deadline_ns=(now + 5000) * 1_000_000_000,
+                            request_id=f"req-k-{i}",
+                            request_key=f"k-{i}",
+                            now_ns=t_ns,
+                        )
+                        cb = claim_work_run(
+                            db,
+                            company_id=h.company_id,
+                            work_item_id=req.response_work_item_id,
+                            lease_owner="unit",
+                            lease_ttl_ns=60_000_000_000,
+                            now_ns=t_ns + 1_000_000_000,
+                        )
+                        record_peer_request_read(
+                            db,
+                            company_id=h.company_id,
+                            request_id=req.request_id,
+                            actor_id=b,
+                            response_run_id=cb.run_id,
+                            response_fencing_token=cb.fencing_token,
+                            now_ns=t_ns + 2_000_000_000,
+                        )
+                        resolve_peer_request(
+                            db,
+                            company_id=h.company_id,
+                            request_id=req.request_id,
+                            actor_id=b,
+                            resolution_state="answered",
+                            response_payload={"answer": "ok"},
+                            response_run_id=cb.run_id,
+                            response_fencing_token=cb.fencing_token,
+                            now_ns=t_ns + 3_000_000_000,
+                        )
+                        complete_work_run(
+                            db,
+                            cb.run_id,
+                            cb.fencing_token,
+                            outcome={"disposition": "answered"},
+                            now_ns=t_ns + 3_500_000_000,
+                        )
             ca_over = h.open_claim(a, ag, as_, now_ns=(now + 200) * 1_000_000_000)
             with h.writer() as w:
-                with self.assertRaises(DutyRefused):
-                    request_peer_response(
-                        w,
-                        ca_over,
-                        PeerQuestion("k-over", b, "Over cap", "ok", now + 5000),
-                        now=now + 200,
+                with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                    with self.assertRaises(WorkKernelRefused):
+                        open_peer_request(
+                            db,
+                            company_id=h.company_id,
+                            requester_work_item_id=ca_over.duty_id,
+                            requester_run_id=ca_over.run_id,
+                            fencing_token=ca_over.fencing_token,
+                            recipient_agent_id=b,
+                            question="Over cap",
+                            expected_decision="ok",
+                            evidence_refs=[],
+                            deadline_ns=(now + 5000) * 1_000_000_000,
+                            request_id="req-k-over",
+                            request_key="k-over",
+                            now_ns=(now + 200) * 1_000_000_000,
+                        )
+                    # Different pair (A -> C) succeeds
+                    req_c, _ = open_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca_over.duty_id,
+                        requester_run_id=ca_over.run_id,
+                        fencing_token=ca_over.fencing_token,
+                        recipient_agent_id=c,
+                        question="C ok",
+                        expected_decision="ok",
+                        evidence_refs=[],
+                        deadline_ns=(now + 5000) * 1_000_000_000,
+                        request_id="req-k-c",
+                        request_key="k-c",
+                        now_ns=(now + 201) * 1_000_000_000,
                     )
-                # Different pair (A -> C) succeeds
-                wait_c = request_peer_response(
-                    w,
-                    ca_over,
-                    PeerQuestion("k-c", c, "C ok", "ok", now + 5000),
-                    now=now + 201,
-                )
-                self.assertTrue(wait_c.response_duty)
+                    self.assertTrue(req_c.response_work_item_id)
 
             # After sliding window elapses, A -> B is permitted again
             after_window = now + (PAIR_WINDOW_NS // 1_000_000_000) + 500
             ca_after = h.open_claim(a, ag, as_, now_ns=after_window * 1_000_000_000)
             with h.writer() as w:
-                wait_after = request_peer_response(
-                    w,
-                    ca_after,
-                    PeerQuestion(
-                        "k-after", b, "Window cleared", "ok", after_window + 500
-                    ),
-                    now=after_window,
-                )
-                self.assertTrue(wait_after.response_duty)
+                with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                    req_after, _ = open_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca_after.duty_id,
+                        requester_run_id=ca_after.run_id,
+                        fencing_token=ca_after.fencing_token,
+                        recipient_agent_id=b,
+                        question="Window cleared",
+                        expected_decision="ok",
+                        evidence_refs=[],
+                        deadline_ns=(after_window + 500) * 1_000_000_000,
+                        request_id="req-k-after",
+                        request_key="k-after",
+                        now_ns=after_window * 1_000_000_000,
+                    )
+                    self.assertTrue(req_after.response_work_item_id)
 
     def test_stale_thread_cas_late_answer_and_recovery(self) -> None:
         with TemporaryDirectory(prefix="sd-m2-cas-peer-") as tmp:
@@ -575,33 +641,61 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                     peer_responders=(b,),
                 )
             now = 10_000
-            ca = h.open_claim(a, ag, as_, now_ns=now * 1_000_000_000)
+            now_ns = now * 1_000_000_000
+            ca = h.open_claim(a, ag, as_, now_ns=now_ns)
             with h.writer() as w:
-                wait = request_peer_response(
-                    w,
-                    ca,
-                    PeerQuestion("k-cas", b, "Need check", "ok", now + 30),
-                    now=now,
-                )
-                cb = claim_peer_response(w, "profile-v1", now=now + 2)
-                self.assertIsNotNone(cb)
-                self.assertTrue(has_waiting_peer_work(w))
-                self.assertFalse(peer_turn_has_disposition(w, cb, now=now + 3))
-                # Answer before read fails
-                with self.assertRaises(DutyRefused):
-                    answer_peer_question(w, cb, "answered", "No read", now=now + 3)
-                read_peer_question(w, cb, now=now + 4)
-                # Direct kernel resolve_peer_request at deadline_ns fails CAS & returns False
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
-                    req_id = db.execute(
-                        "SELECT request_id FROM work_peer_requests WHERE response_work_item_id = ?",
-                        (wait.response_duty,),
-                    ).fetchone()[0]
+                    req, _ = open_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca.duty_id,
+                        requester_run_id=ca.run_id,
+                        fencing_token=ca.fencing_token,
+                        recipient_agent_id=b,
+                        question="Need check",
+                        expected_decision="ok",
+                        evidence_refs=[],
+                        deadline_ns=(now + 30) * 1_000_000_000,
+                        request_id="req-k-cas",
+                        request_key="k-cas",
+                        now_ns=now_ns,
+                    )
+                    cb = claim_work_run(
+                        db,
+                        company_id=h.company_id,
+                        work_item_id=req.response_work_item_id,
+                        lease_owner="unit",
+                        lease_ttl_ns=6_000_000_000,
+                        now_ns=(now + 2) * 1_000_000_000,
+                    )
+                    # Answer before read fails
                     with self.assertRaises(WorkKernelRefused):
                         resolve_peer_request(
                             db,
                             company_id=h.company_id,
-                            request_id=req_id,
+                            request_id=req.request_id,
+                            actor_id=b,
+                            resolution_state="answered",
+                            response_payload={"answer": "No read"},
+                            response_run_id=cb.run_id,
+                            response_fencing_token=cb.fencing_token,
+                            now_ns=(now + 3) * 1_000_000_000,
+                        )
+                    record_peer_request_read(
+                        db,
+                        company_id=h.company_id,
+                        request_id=req.request_id,
+                        actor_id=b,
+                        response_run_id=cb.run_id,
+                        response_fencing_token=cb.fencing_token,
+                        now_ns=(now + 4) * 1_000_000_000,
+                    )
+                    # Direct kernel resolve_peer_request at deadline_ns fails CAS
+                    with self.assertRaises(WorkKernelRefused):
+                        resolve_peer_request(
+                            db,
+                            company_id=h.company_id,
+                            request_id=req.request_id,
                             actor_id=b,
                             resolution_state="answered",
                             response_payload={"answer": "Too late"},
@@ -609,18 +703,63 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                             response_fencing_token=cb.fencing_token,
                             now_ns=(now + 30) * 1_000_000_000,
                         )
-                recover_unanswered_peer_runs(w)
-                # After recovery, unanswered open item can be claimed again
-                cb2 = claim_peer_response(w, "profile-v1", now=now + 10)
-                self.assertIsNotNone(cb2)
-                read_peer_question(w, cb2, now=now + 11)
-                answer_peer_question(w, cb2, "answered", "Recovered ok", now=now + 12)
-                self.assertTrue(peer_turn_has_disposition(w, cb2, now=now + 13))
-                resumed = claim_resumed_peer_work(w, "profile-v1", now=now + 14)
-                self.assertIsNotNone(resumed)
-                out = read_peer_outcome(w, resumed)
-                self.assertEqual(out["outcome"], "answered")
-                self.assertEqual(out["answer"], "Recovered ok")
+                    # Reclaim expired responder lease so unanswered open item can be claimed again
+                    reclaimed = reclaim_expired_runs(
+                        db, h.company_id, now_ns=(now + 10) * 1_000_000_000
+                    )
+                    self.assertEqual(reclaimed, (cb.run_id,))
+                    cb2 = claim_work_run(
+                        db,
+                        company_id=h.company_id,
+                        work_item_id=req.response_work_item_id,
+                        lease_owner="unit-2",
+                        lease_ttl_ns=60_000_000_000,
+                        now_ns=(now + 10) * 1_000_000_000,
+                    )
+                    record_peer_request_read(
+                        db,
+                        company_id=h.company_id,
+                        request_id=req.request_id,
+                        actor_id=b,
+                        response_run_id=cb2.run_id,
+                        response_fencing_token=cb2.fencing_token,
+                        now_ns=(now + 11) * 1_000_000_000,
+                    )
+                    resolve_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        request_id=req.request_id,
+                        actor_id=b,
+                        resolution_state="answered",
+                        response_payload={"answer": "Recovered ok"},
+                        response_run_id=cb2.run_id,
+                        response_fencing_token=cb2.fencing_token,
+                        now_ns=(now + 12) * 1_000_000_000,
+                    )
+                    resumed = claim_work_run(
+                        db,
+                        company_id=h.company_id,
+                        work_item_id=ca.duty_id,
+                        lease_owner="unit-resume",
+                        lease_ttl_ns=60_000_000_000,
+                        now_ns=(now + 14) * 1_000_000_000,
+                    )
+                    mark_peer_request_resumed(
+                        db,
+                        company_id=h.company_id,
+                        request_id=req.request_id,
+                        resumed_run_id=resumed.run_id,
+                    )
+                    out = read_peer_request_outcome(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca.duty_id,
+                        actor_id=a,
+                    )
+                    self.assertIsNotNone(out)
+                    assert out is not None
+                    self.assertEqual(out["outcome"], "answered")
+                    self.assertEqual(out["answer"], "Recovered ok")
 
     def test_wake_waiting_runs_expiry_cancels_and_fences_running_response_item(
         self,
@@ -639,28 +778,44 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                     peer_responders=(b,),
                 )
             now = 20_000
-            ca = h.open_claim(a, ag, as_, now_ns=now * 1_000_000_000)
+            now_ns = now * 1_000_000_000
+            ca = h.open_claim(a, ag, as_, now_ns=now_ns)
             with h.writer() as w:
-                wait = request_peer_response(
-                    w,
-                    ca,
-                    PeerQuestion("k-exp-run", b, "Need check", "ok", now + 30),
-                    now=now,
-                )
-                cb = claim_peer_response(w, "profile-v1", now=now + 5)
-                self.assertIsNotNone(cb)
                 with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                    req, _ = open_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca.duty_id,
+                        requester_run_id=ca.run_id,
+                        fencing_token=ca.fencing_token,
+                        recipient_agent_id=b,
+                        question="Need check",
+                        expected_decision="ok",
+                        evidence_refs=[],
+                        deadline_ns=(now + 30) * 1_000_000_000,
+                        request_id="req-k-exp-run",
+                        request_key="k-exp-run",
+                        now_ns=now_ns,
+                    )
+                    cb = claim_work_run(
+                        db,
+                        company_id=h.company_id,
+                        work_item_id=req.response_work_item_id,
+                        lease_owner="unit",
+                        lease_ttl_ns=60_000_000_000,
+                        now_ns=(now + 5) * 1_000_000_000,
+                    )
                     woken = wake_waiting_runs(
                         db, h.company_id, now_ns=(now + 35) * 1_000_000_000
                     )
                     self.assertEqual(woken, (ca.duty_id,))
                     req_state = db.execute(
                         "SELECT state FROM work_peer_requests WHERE response_work_item_id = ?",
-                        (wait.response_duty,),
+                        (req.response_work_item_id,),
                     ).fetchone()[0]
                     resp_item_state = db.execute(
                         "SELECT state FROM work_items WHERE work_item_id = ?",
-                        (wait.response_duty,),
+                        (req.response_work_item_id,),
                     ).fetchone()[0]
                     resp_run_status = db.execute(
                         "SELECT status FROM work_runs WHERE run_id = ?",
@@ -690,7 +845,7 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                 self.assertEqual(b_other_run.status, "running")
             _ = (bg, bs)
 
-    def test_nanosecond_expires_at_rejected_with_duty_refused(self) -> None:
+    def test_overflow_deadline_ns_rejected_with_kernel_refused(self) -> None:
         with TemporaryDirectory(prefix="sd-m2-nano-sec-") as tmp:
             h = _M2CollabHarness(tmp)
             a, ag, as_ = h.hire("alpha")
@@ -705,15 +860,24 @@ class M2PeerResponseCircuitBreakerTests(unittest.TestCase):
                     peer_responders=(b,),
                 )
             ca = h.open_claim(a, ag, as_, now_ns=1_000 * 1_000_000_000)
-            too_large_sec = ((2**63 - 1) // 1_000_000_000) + 1
             with h.writer() as w:
-                with self.assertRaises(DutyRefused):
-                    request_peer_response(
-                        w,
-                        ca,
-                        PeerQuestion("k-nano", b, "Need check", "ok", too_large_sec),
-                        now=1_000,
-                    )
+                with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                    with self.assertRaises(WorkKernelRefused):
+                        open_peer_request(
+                            db,
+                            company_id=h.company_id,
+                            requester_work_item_id=ca.duty_id,
+                            requester_run_id=ca.run_id,
+                            fencing_token=ca.fencing_token,
+                            recipient_agent_id=b,
+                            question="Need check",
+                            expected_decision="ok",
+                            evidence_refs=[],
+                            deadline_ns=2**63,
+                            request_id="req-k-nano",
+                            request_key="k-nano",
+                            now_ns=1_000 * 1_000_000_000,
+                        )
 
 
 class M2HandoffCasTests(unittest.TestCase):
@@ -966,12 +1130,22 @@ class M2HandoffCasTests(unittest.TestCase):
                     ),
                     now=now + 1,
                 )
-                wait = request_peer_response(
-                    w,
-                    ca,
-                    PeerQuestion("ho-peer-1", c, "Check detail?", "ok", now + 500),
-                    now=now + 2,
-                )
+                with closing(open_writer(h.store, lease=w)) as db, write_tx(db):
+                    req, _ = open_peer_request(
+                        db,
+                        company_id=h.company_id,
+                        requester_work_item_id=ca.duty_id,
+                        requester_run_id=ca.run_id,
+                        fencing_token=ca.fencing_token,
+                        recipient_agent_id=c,
+                        question="Check detail?",
+                        expected_decision="ok",
+                        evidence_refs=[],
+                        deadline_ns=(now + 500) * 1_000_000_000,
+                        request_id="req-ho-peer-1",
+                        request_key="ho-peer-1",
+                        now_ns=(now + 2) * 1_000_000_000,
+                    )
                 succ_id = accept_handoff(
                     w, cb, cb.purpose, offer_id, now=now + 3, expected_state_version=1
                 )
@@ -988,11 +1162,11 @@ class M2HandoffCasTests(unittest.TestCase):
                     ).fetchone()
                     peer_state = db.execute(
                         "SELECT state FROM work_peer_requests WHERE response_work_item_id = ?",
-                        (wait.response_duty,),
+                        (req.response_work_item_id,),
                     ).fetchone()[0]
                     resp_state = db.execute(
                         "SELECT state FROM work_items WHERE work_item_id = ?",
-                        (wait.response_duty,),
+                        (req.response_work_item_id,),
                     ).fetchone()[0]
                     woken = wake_waiting_runs(
                         db, h.company_id, now_ns=(now + 600) * 1_000_000_000

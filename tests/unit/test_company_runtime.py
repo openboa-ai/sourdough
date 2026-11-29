@@ -134,7 +134,7 @@ class UnifiedCompanyRuntime(unittest.TestCase):
 
         with closing(open_reader(self.store)) as reader, read_tx(reader):
             states = reader.execute(
-                "SELECT state FROM work_items WHERE company_id = ?",
+                "SELECT state FROM work_items WHERE company_id = ? AND duty_kind != 'company.founding'",
                 (self.company_id,),
             ).fetchall()
             self.assertEqual(states, [("settled",), ("settled",)])
@@ -322,12 +322,20 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                 (self.receipt.grant_id,),
             )
             conn.execute(
-                "INSERT INTO duty VALUES ('staffing-duty-1', ?, 'running')",
-                (self.receipt.founder_id,),
+                """INSERT INTO work_items (
+                       work_item_id, company_id, owner_agent_id, duty_kind, state,
+                       source_kind, source_id, payload_json, created_at_ns, updated_at_ns
+                   ) VALUES ('staffing-duty-1', ?, ?, 'staffing_review', 'settled',
+                             'staffing', 'staffing-duty-1', '{}', 10, 10)""",
+                (self.company_id, self.receipt.founder_id),
             )
             conn.execute(
-                "INSERT INTO duty_run VALUES ('staffing-run-1', 'staffing-duty-1', ?, 'manage', 'staffing', 1)",
-                (self.receipt.grant_id,),
+                """INSERT INTO work_runs (
+                       run_id, company_id, work_item_id, agent_id, duty_kind,
+                       status, fencing_token, created_at_ns, updated_at_ns
+                   ) VALUES ('staffing-run-1', ?, 'staffing-duty-1', ?, 'staffing_review',
+                             'completed', 1, 10, 10)""",
+                (self.company_id, self.receipt.founder_id),
             )
             conn.execute(
                 "INSERT INTO staffing_assignment VALUES ('staffing-duty-1', ?, '{}', 'rev-1', 10)",
@@ -448,19 +456,9 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                         now_ns=2_500,
                     )
 
-    def test_cross_path_active_agent_exclusion_and_expired_peer_response_skip(self):
-        from sourdough.duty_run import DutyRefused
+    def test_single_active_agent_exclusion_and_expired_peer_response_skip(self):
         from sourdough.runtime.work_kernel import WorkKernelRefused
-        from functools import partial
 
-        from sourdough.first_duty import claim_first_duty as _claim_first_duty
-        from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
-
-        claim_first_duty = partial(
-            _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
-        )
-
-        # Upgrade founding grant to paper scope so claim_first_duty is otherwise eligible
         with closing(open_writer(self.store)) as conn, write_tx(conn):
             conn.execute(
                 "UPDATE standing_grant SET scope = 'paper' WHERE agent_id = ?",
@@ -475,6 +473,15 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                 source_id="a1",
                 now_ns=1_000,
             )
+            second_item, _ = create_work_item(
+                conn,
+                company_id=self.company_id,
+                owner_agent_id=self.founder_id,
+                duty_kind="work.other",
+                source_kind="manual",
+                source_id="a2",
+                now_ns=1_001,
+            )
             active_run = claim_work_run(
                 conn,
                 company_id=self.company_id,
@@ -483,14 +490,19 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                 lease_ttl_ns=60_000,
                 now_ns=1_100,
             )
+            # Claiming a second work item while another run is active for the same Agent MUST fail
+            with self.assertRaisesRegex(WorkKernelRefused, "active running execution"):
+                claim_work_run(
+                    conn,
+                    company_id=self.company_id,
+                    work_item_id=second_item.work_item_id,
+                    lease_owner="kernel-worker-2",
+                    lease_ttl_ns=60_000,
+                    now_ns=1_150,
+                )
 
-        # Legacy claim_first_duty MUST refuse while kernel run is active for the same Agent
-        with self.assertRaisesRegex(DutyRefused, "active running execution"):
-            claim_first_duty(self.store, self.company_id, "profile-v1")
-
-        # Yield kernel run to peer wait, then claim legacy duty -> kernel must now exclude founder
-        peer_id = "peer-expired"
-        with closing(open_writer(self.store)) as conn, write_tx(conn):
+            # Yield kernel run to peer wait, then claim second_item -> kernel must exclude founder from resuming
+            peer_id = "peer-expired"
             conn.execute(
                 "INSERT INTO agent VALUES (?, ?, ?)",
                 (peer_id, self.company_id, "profile-peer"),
@@ -525,7 +537,14 @@ class UnifiedCompanyRuntime(unittest.TestCase):
                 request_id="req-expired-step",
                 now_ns=1_200,
             )
-        claim_first_duty(self.store, self.company_id, "profile-v1")
+            claim_work_run(
+                conn,
+                company_id=self.company_id,
+                work_item_id=second_item.work_item_id,
+                lease_owner="kernel-worker-2",
+                lease_ttl_ns=60_000,
+                now_ns=1_300,
+            )
 
         peer_ran = False
         founder_ran = False
@@ -553,7 +572,7 @@ class UnifiedCompanyRuntime(unittest.TestCase):
         )
         # Step past peer deadline:
         # 1) Peer request expires & cancels response item -> peer_handler MUST NOT run
-        # 2) Founder still has active legacy duty -> founder_handler MUST NOT run either
+        # 2) Founder still has active second_item run -> founder_handler MUST NOT run either
         s_exp = runtime.step(max_dispatches=4, now_ns=10_000)
         self.assertFalse(peer_ran)
         self.assertFalse(founder_ran)

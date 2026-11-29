@@ -12,18 +12,25 @@ from .agent_desk import ensure_private_desk
 from .storage.db import scoped_reader, write_uow
 from .company_assets import enroll_project_participant
 from .duty_run import (
-    DutyClaim,
+    STAFFING_REVIEW,
     DutyRefused,
     ExecutionClaim,
+    WorkRunClaim,
     has_turn_capacity,
     resolve_run,
-    start_run,
+)
+from .runtime.work_kernel import (
+    WorkKernelRefused,
+    claim_work_run,
+    create_work_item,
+    sync_duty_terminal,
 )
 from .writer_lease import WriterLease
 
 
 MAX_PROVISIONING_ATTEMPTS = 3
 PROVISIONING_RETRY_SECONDS = 60
+_ONBOARDING_LEASE_TTL_NS = 3_600 * 10**9
 _CORE_SCOPE: dict[str, str] = {"assessment": "assessment"}
 ResumeWork = Callable[[Connection, str], bool]
 
@@ -70,7 +77,7 @@ def pending_onboarding(
     *,
     resume_work: ResumeWork | None = None,
     purpose_scopes: Mapping[str, str] | None = None,
-) -> DutyClaim | None:
+) -> WorkRunClaim | None:
     scopes = _resolve_scopes(purpose_scopes)
     if purpose not in scopes:
         raise DutyRefused("Unsupported first duty purpose")
@@ -103,16 +110,19 @@ def pending_onboarding(
             ))"""
             arguments.extend((purpose, resume_work is not None))
         candidates = connection.execute(
-            f"""SELECT a.id, {first_duty_fields}, manager.id, r.grant_id, r.duty_id, r.run_id,
-                       manager.execution_profile
+            f"""SELECT a.id, {first_duty_fields}, manager.id, sa.manager_grant_id,
+                       r.work_item_id, r.run_id, r.fencing_token,
+                       delegation.manager_scope, manager.execution_profile
                 FROM hire_receipt h
                 JOIN agent a ON a.id=h.agent_id
                 JOIN standing_grant g ON g.id=h.grant_id AND g.agent_id=a.id
                 JOIN staffing_choice choice ON choice.choice_id=h.choice_id
+                JOIN staffing_assignment sa ON sa.duty_id=choice.duty_id
+                JOIN staffing_authority delegation ON delegation.grant_id=sa.manager_grant_id
                 {admission_join}
-                JOIN duty_run r ON r.run_id={manager_run}
-                JOIN duty d ON d.id=r.duty_id
-                JOIN agent manager ON manager.id=d.agent_id AND manager.company_id=a.company_id
+                JOIN work_runs r ON r.run_id={manager_run}
+                JOIN work_items wi ON wi.work_item_id=r.work_item_id
+                JOIN agent manager ON manager.id=wi.owner_agent_id AND manager.company_id=a.company_id
                 {join}
                 WHERE a.company_id=? AND a.execution_profile=? AND g.scope=?
                   AND a.execution_profile=json_extract(h.terms,'$.execution_profile')
@@ -123,8 +133,29 @@ def pending_onboarding(
         )
         return next(
             (
-                DutyClaim(writer.company_id, *identity)
-                for agent_id, state, first_duty_id, *identity in candidates
+                WorkRunClaim(
+                    company_id=writer.company_id,
+                    founder_id=manager_id,
+                    duty_id=work_item_id,
+                    run_id=run_id,
+                    fencing_token=int(fencing_token),
+                    grant_id=manager_grant_id,
+                    grant_scope=manager_scope,
+                    purpose=STAFFING_REVIEW,
+                    execution_profile=manager_profile,
+                )
+                for (
+                    agent_id,
+                    state,
+                    first_duty_id,
+                    manager_id,
+                    manager_grant_id,
+                    work_item_id,
+                    run_id,
+                    fencing_token,
+                    manager_scope,
+                    manager_profile,
+                ) in candidates
                 if has_turn_capacity(connection, agent_id)
                 and (
                     state != "accepted"
@@ -246,8 +277,17 @@ def provision_hire(
         else:
             ensure_private_desk(connection, writer.company_id, agent_id, profile)
             duty_id = uuid4().hex
-            connection.execute(
-                "INSERT INTO duty VALUES (?, ?, 'due')", (duty_id, agent_id)
+            create_work_item(
+                connection,
+                company_id=writer.company_id,
+                owner_agent_id=agent_id,
+                duty_kind=f"work.{purpose}",
+                source_kind="onboarding",
+                source_id=agent_id,
+                work_item_id=duty_id,
+                payload={"purpose": purpose},
+                state="due",
+                actor_id=agent_id,
             )
             connection.execute(
                 """UPDATE hire_onboarding
@@ -266,7 +306,7 @@ def claim_hired_first(
     resume: bool = False,
     resume_work: ResumeWork | None = None,
     purpose_scopes: Mapping[str, str] | None = None,
-) -> DutyClaim | None:
+) -> WorkRunClaim | None:
     scopes = _resolve_scopes(purpose_scopes)
     writer.verify()
     with write_uow(writer) as connection:
@@ -276,9 +316,9 @@ def claim_hired_first(
             return None
         profile, grant_id, scope = _active_hire(connection, writer.company_id, agent_id)
         row = connection.execute(
-            """SELECT d.id, o.purpose, d.state, o.state
+            """SELECT wi.work_item_id, o.purpose, wi.state, o.state
                FROM hire_onboarding o
-               JOIN duty d ON d.id = o.first_duty_id AND d.agent_id = o.agent_id
+               JOIN work_items wi ON wi.work_item_id = o.first_duty_id AND wi.owner_agent_id = o.agent_id
                JOIN private_desk desk ON desk.agent_id = o.agent_id
                WHERE o.agent_id = ? AND (o.state = 'ready' OR (? AND o.state = 'accepted'))""",
             (agent_id, resume and resume_work is not None),
@@ -297,32 +337,37 @@ def claim_hired_first(
         ):
             return None
         if state == "running" and resume:
-            from .runtime.work_kernel import sync_duty_terminal
-
-            connection.execute(
-                "UPDATE duty_run SET is_current = 0 WHERE duty_id = ? AND is_current = 1",
-                (duty_id,),
-            )
-            connection.execute("UPDATE duty SET state = 'due' WHERE id = ?", (duty_id,))
             sync_duty_terminal(
                 connection, duty_id, item_state="due", run_status="fenced"
             )
         elif state != "due":
             return None
-        return start_run(
-            connection,
-            writer.company_id,
-            agent_id,
-            grant_id,
-            duty_id,
-            profile,
-            purpose=purpose,
+        try:
+            run = claim_work_run(
+                connection,
+                company_id=writer.company_id,
+                work_item_id=duty_id,
+                lease_owner=f"onboarding:{agent_id}",
+                lease_ttl_ns=_ONBOARDING_LEASE_TTL_NS,
+                required_scope=scope,
+            )
+        except WorkKernelRefused as error:
+            raise DutyRefused(str(error)) from error
+        return WorkRunClaim(
+            company_id=writer.company_id,
+            founder_id=agent_id,
+            duty_id=duty_id,
+            run_id=run.run_id,
+            fencing_token=run.fencing_token,
+            grant_id=grant_id,
             grant_scope=scope,
+            purpose=purpose,
+            execution_profile=profile,
         )
 
 
 def _desk(connection: Connection, claim: ExecutionClaim) -> dict:
-    authority = resolve_run(connection, claim)
+    authority = resolve_run(connection, claim, allow_inactive=True)
     row = connection.execute(
         """SELECT o.purpose, desk.manifest_revision, c.charter_revision,
                   json_extract(assignment.evidence, '$.summary')
@@ -425,13 +470,15 @@ def has_hired_acceptance(connection: Connection, claim: ExecutionClaim) -> bool:
     return is_hired_first_duty(connection, claim) and (
         connection.execute(
             """SELECT 1 FROM onboarding_acceptance accepted
-               JOIN duty_run original ON original.run_id=accepted.run_id
-               JOIN duty_run claimed ON claimed.duty_id=accepted.duty_id
-                 AND claimed.grant_id=original.grant_id
-                 AND claimed.grant_scope=original.grant_scope
-                 AND claimed.purpose=original.purpose
-               WHERE accepted.duty_id=? AND claimed.run_id=? AND claimed.grant_id=?""",
-            (claim.duty_id, claim.run_id, claim.grant_id),
+               JOIN work_runs original ON original.run_id = accepted.run_id
+               JOIN work_runs claimed ON claimed.work_item_id = accepted.duty_id
+                 AND claimed.agent_id = original.agent_id
+                 AND claimed.duty_kind = original.duty_kind
+               JOIN hire_receipt h ON h.agent_id = claimed.agent_id AND h.grant_id = ?
+               JOIN standing_grant g ON g.id = h.grant_id AND g.agent_id = claimed.agent_id
+                 AND g.scope = json_extract(h.terms, '$.scope')
+               WHERE accepted.duty_id = ? AND claimed.run_id = ?""",
+            (claim.grant_id, claim.duty_id, claim.run_id),
         ).fetchone()
         is not None
     )

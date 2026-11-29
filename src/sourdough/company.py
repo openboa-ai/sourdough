@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .desk_layout import ensure_private_desk
+from .runtime.kernel.items import seed_founding_work_item
 from .storage.company_identity import (
     FoundingRefused as FoundingRefused,
     read_company_identity as _identity,
@@ -98,9 +99,11 @@ def found(store: Path, terms: FoundingTerms) -> FoundingReceipt:
                 "INSERT INTO standing_grant VALUES (?, ?, ?)",
                 (receipt.grant_id, receipt.founder_id, terms.founder_scope),
             )
-            connection.execute(
-                "INSERT INTO duty VALUES (?, ?, 'due')",
-                (receipt.due_work_id, receipt.founder_id),
+            seed_founding_work_item(
+                connection,
+                company_id=receipt.company_id,
+                owner_agent_id=receipt.founder_id,
+                work_item_id=receipt.due_work_id,
             )
             connection.execute(
                 "INSERT INTO founding_receipt VALUES (?, ?, ?, ?, ?)",
@@ -173,7 +176,10 @@ def reopen(store: Path, expected_company_id: str) -> OpenCompany:
             if _identity(connection) != expected_company_id:
                 raise FoundingRefused("Company identity mismatch")
             rows = connection.execute(
-                "SELECT id FROM duty WHERE state = 'due' ORDER BY id"
+                """SELECT work_item_id FROM work_items
+                   WHERE company_id = ? AND state = 'due'
+                   ORDER BY work_item_id""",
+                (expected_company_id,),
             ).fetchall()
             return OpenCompany(expected_company_id, tuple(row[0] for row in rows))
     except (sqlite3.OperationalError, StorageRefused) as error:

@@ -14,7 +14,6 @@ from .runtime.work_kernel import (
     has_project_peer_policy,
     list_project_peer_responders,
     sync_project_peer_responsibilities,
-    sync_work_item,
 )
 from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
@@ -316,9 +315,13 @@ def seal_project_review(
         if not _current_project_manager(database, writer.company_id, manager_grant):
             raise DutyRefused("Project review requires current company management")
         duty = database.execute(
-            """SELECT d.agent_id,d.state FROM duty d JOIN work_follow_up w ON w.duty_id=d.id
-               JOIN agent a ON a.id=d.agent_id WHERE d.id=? AND w.purpose=? AND a.company_id=?""",
-            (duty_id, ASSESSMENT_REVIEW, writer.company_id),
+            """SELECT wi.owner_agent_id, wi.state
+               FROM work_items wi
+               JOIN agent a ON a.id = wi.owner_agent_id
+               WHERE wi.work_item_id = ? AND wi.company_id = ?
+                 AND wi.duty_kind IN (?, 'work.assessment_review')
+                 AND a.company_id = ?""",
+            (duty_id, writer.company_id, ASSESSMENT_REVIEW, writer.company_id),
         ).fetchone()
         _, members, _ = project_membership(database, project_id)
         if (
@@ -335,18 +338,8 @@ def seal_project_review(
         ).fetchone()
         if prior == terms:
             return
-        if prior is not None or duty[1] != "scheduled":
+        if prior is not None or duty[1] not in ("due", "scheduled"):
             raise DutyRefused("Project review already has a brief or has been claimed")
-        sync_work_item(
-            database,
-            company_id=writer.company_id,
-            work_item_id=duty_id,
-            owner_agent_id=duty[0],
-            duty_kind="work.assessment_review",
-            state="scheduled",
-            source_kind="duty",
-            source_id=duty_id,
-        )
         database.execute(
             """INSERT INTO project_review_brief
                (work_item_id,company_id,agent_id,project_id,manager_grant,deliverable)

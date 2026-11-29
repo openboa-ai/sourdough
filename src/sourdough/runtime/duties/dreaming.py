@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from time import time
 from typing import Any
 
 from ...duty_run import work_run_claim_from_context
@@ -14,15 +15,23 @@ from .deps import DUTY_WORK_DREAMING, CoreDutyDeps
 
 
 def dreaming_precondition(conn: Any, item: WorkItem) -> tuple[bool, str]:
+    now_s = int(time())
     blocking = conn.execute(
         """SELECT 1 FROM work_items
            WHERE company_id = ? AND work_item_id != ? AND state = 'due'
+             AND duty_kind != 'company.founding'
+             AND NOT (
+                 duty_kind = 'staffing_review'
+                 AND json_valid(payload_json)
+                 AND typeof(json_extract(payload_json, '$.available_at')) = 'integer'
+                 AND json_extract(payload_json, '$.available_at') > ?
+             )
              AND (
                  duty_kind NOT IN ('work.dreaming', 'work.discovery_review')
                  OR (owner_agent_id = ? AND duty_kind != 'work.dreaming')
              )
            LIMIT 1""",
-        (item.company_id, item.work_item_id, item.owner_agent_id),
+        (item.company_id, item.work_item_id, now_s, item.owner_agent_id),
     ).fetchone()
     if blocking is not None:
         return False, "mandatory_work_pending"

@@ -12,10 +12,14 @@ from time import time_ns
 from _helpers import (
     CoreCompanyHarness,
     LoopbackMultiProviderServer,
+    PeerQuestion,
+    answer_peer_question,
     anthropic_text_response,
     assert_core_only_store,
     assert_no_canary_leak,
     assert_strict_tables_only,
+    claim_peer_response,
+    claim_resumed_peer_work,
     cli_json,
     count_rows,
     default_secret_resolver,
@@ -25,7 +29,10 @@ from _helpers import (
     openai_text_response,
     openai_tool_call_response,
     query_ro,
+    read_peer_outcome,
+    read_peer_question,
     read_watermark,
+    request_peer_response,
     run_shift_for_claim,
     sha256_hex,
     write_codex_shim,
@@ -93,15 +100,6 @@ from sourdough.work_handoff import (
     accepted_handoff,
     discover_handoffs,
     offer_handoff,
-)
-from sourdough.work_peer_response import (
-    PeerQuestion,
-    answer_peer_question,
-    claim_peer_response,
-    claim_resumed_peer_work,
-    read_peer_outcome,
-    read_peer_question,
-    request_peer_response,
 )
 
 
@@ -286,10 +284,10 @@ class TestS1F1PrivateDeskReopenTier1(unittest.TestCase):
                 "sourdough.runtime.desk_tools", "build_core_desk_tool_contribution"
             )
             create_agent_session = lazy_attr(
-                "sourdough.harness", "create_agent_session"
+                "sourdough.sandbox", "create_agent_session"
             )
             offload_large_output = lazy_attr(
-                "sourdough.harness", "offload_large_output"
+                "sourdough.sandbox", "offload_large_output"
             )
             with h.writer() as w:
                 contrib = build_desk_contrib(
@@ -411,10 +409,10 @@ class TestS1F1PrivateDeskReopenTier1(unittest.TestCase):
                 agent.agent_id, agent.grant_id, "desk:exec"
             )
             create_agent_session = lazy_attr(
-                "sourdough.harness", "create_agent_session"
+                "sourdough.sandbox", "create_agent_session"
             )
             run_desk_command_sandboxed = lazy_attr(
-                "sourdough.harness", "run_desk_command_sandboxed"
+                "sourdough.sandbox", "run_desk_command_sandboxed"
             )
             with h.writer() as w:
                 session = create_agent_session(w, claim, claim.purpose)
@@ -1041,7 +1039,7 @@ class TestS2F1ConversationsInboxTier1(unittest.TestCase):
     def test_s2_f1_t1_01_append_and_ordered_read_work_run_claim_and_duty_claim(
         self,
     ) -> None:
-        """S2-F1-T1-01: Ordered message append/read via WorkRunClaim & DutyClaim without work creation."""
+        """S2-F1-T1-01: Ordered message append/read via canonical WorkRunClaim without work creation."""
         with CoreCompanyHarness() as h:
             h.found_company()
             a = h.hire_agent("a")
@@ -1053,8 +1051,8 @@ class TestS2F1ConversationsInboxTier1(unittest.TestCase):
                 publishers=[a.agent_id],
             )
             _, _, ca = h.open_work_run_claim(a.agent_id, a.grant_id, a.grant_scope)
-            cb = h.open_legacy_duty_claim(
-                b, purpose="assessment", project_id="proj-conv"
+            _, _, cb = h.open_work_run_claim(
+                b.agent_id, b.grant_id, b.grant_scope, purpose="assessment"
             )
             _, _, cc = h.open_work_run_claim(c.agent_id, c.grant_id, c.grant_scope)
             items_before = count_rows(h.store, "work_items")

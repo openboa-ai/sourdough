@@ -19,7 +19,6 @@ from .runtime.work_kernel import (
     create_work_item,
     has_active_grant,
     sync_duty_terminal,
-    sync_work_item,
 )
 from .storage.kernel import append_audit_event
 from .writer_lease import WriterLease
@@ -183,18 +182,6 @@ def accepted_handoff(
     return dict(zip(("offer_id", "sender_id", "expected_result"), row, strict=True))
 
 
-_READY_OFFERS = """FROM work_handoff o
-    JOIN work_review_decision review ON review.duty_id=o.original_work_item_id AND review.run_id=o.sender_run_id
-    JOIN work_follow_up w ON w.previous_duty_id=review.duty_id AND w.grant_scope='assessment'
-    JOIN duty d ON d.id=w.duty_id AND d.agent_id=o.sender_id AND d.state='scheduled'
-    JOIN standing_grant grant ON grant.id=w.grant_id AND grant.agent_id=d.agent_id AND grant.scope=w.grant_scope
-    JOIN shared_publication a ON a.asset_id=o.asset_id
-    JOIN shared_project p ON p.project_id=a.project_id
-    WHERE o.company_id=? AND o.recipient_id=? AND o.state='offered'
-      AND o.expires_at>? AND o.successor_work_item_id IS NULL AND w.purpose=?
-      AND EXISTS (SELECT 1 FROM json_each(p.members) WHERE value=o.recipient_id)
-      AND EXISTS (SELECT 1 FROM json_each(a.audience) WHERE value=o.recipient_id)"""
-
 _READY_CANONICAL_OFFERS = """FROM work_handoff o
     JOIN work_items oi ON oi.work_item_id=o.original_work_item_id AND oi.company_id=o.company_id
     JOIN work_runs sr ON sr.run_id=o.sender_run_id AND sr.company_id=o.company_id
@@ -202,7 +189,6 @@ _READY_CANONICAL_OFFERS = """FROM work_handoff o
     JOIN shared_project p ON p.project_id=a.project_id AND p.company_id=o.company_id
     WHERE o.company_id=? AND o.recipient_id=? AND o.state='offered'
       AND o.expires_at>? AND o.successor_work_item_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM duty_run dr WHERE dr.run_id=o.sender_run_id)
       AND oi.state NOT IN ('cancelled')
       AND sr.status!='fenced'
       AND EXISTS (SELECT 1 FROM json_each(p.members) WHERE value=o.recipient_id)
@@ -229,12 +215,6 @@ def discover_handoffs(
             "due_at",
             "expires_at",
         )
-        legacy_rows = database.execute(
-            """SELECT o.offer_id,o.sender_id,o.asset_id,o.expected_result,w.due_at,o.expires_at """
-            + _READY_OFFERS
-            + " ORDER BY w.due_at,o.offer_id LIMIT 32",
-            (claim.company_id, claim.founder_id, now, ASSESSMENT_REVIEW),
-        ).fetchall()
         canonical_rows = database.execute(
             """SELECT o.offer_id,o.sender_id,o.asset_id,o.expected_result,
                       oi.created_at_ns / 1000000000,o.expires_at """
@@ -242,11 +222,11 @@ def discover_handoffs(
             + " ORDER BY o.expires_at,o.offer_id LIMIT 32",
             (claim.company_id, claim.founder_id, now),
         ).fetchall()
-        combined = sorted(
-            (*legacy_rows, *canonical_rows),
+        ordered = sorted(
+            canonical_rows,
             key=lambda row: (int(row[4]), str(row[0])),
         )[:32]
-        return [dict(zip(names, row, strict=True)) for row in combined]
+        return [dict(zip(names, row, strict=True)) for row in ordered]
 
 
 def accept_handoff(
@@ -309,109 +289,39 @@ def accept_handoff(
         if not has_turn_capacity(database, claim.founder_id):
             raise DutyRefused("Handoff is outside the recipient's work allocation")
 
-        is_legacy = (
-            database.execute(
-                "SELECT 1 FROM duty_run WHERE run_id=?", (sender_run_id,)
-            ).fetchone()
-            is not None
-        )
         now_ns = now * _NS_PER_SECOND
-        if is_legacy:
-            if (
-                database.execute(
-                    """SELECT 1 FROM work_review_decision
-                       WHERE duty_id=? AND run_id=?""",
-                    (orig_item_id, sender_run_id),
-                ).fetchone()
-                is None
-            ):
-                raise DutyRefused("Handoff offer is unavailable")
-            current = database.execute(
-                "SELECT d.id,w.due_at,o.asset_id "
-                + _READY_OFFERS
-                + " AND o.offer_id=?",
-                (claim.company_id, claim.founder_id, now, ASSESSMENT_REVIEW, offer_id),
-            ).fetchone()
-            if current is None:
-                raise DutyRefused("Handoff offer is not actionable")
-            original, due_at, current_asset_id = current
-            asset = shared_asset_for(database, claim.founder_id, current_asset_id)
-            successor = uuid4().hex
-            database.execute(
-                "INSERT INTO duty VALUES (?,?,'scheduled')",
-                (successor, claim.founder_id),
-            )
-            sync_work_item(
-                database,
-                company_id=claim.company_id,
-                work_item_id=successor,
-                owner_agent_id=claim.founder_id,
-                duty_kind="work.assessment_review",
-                state="scheduled",
-                source_kind="handoff",
-                source_id=offer_id,
-                now_ns=now_ns,
-            )
-            database.execute(
-                """INSERT INTO work_follow_up VALUES (?,?,?,?,?,'shared_asset',?,?,?,?)""",
-                (
-                    original,
-                    successor,
-                    claim.grant_id,
-                    "assessment",
-                    max(due_at, now),
-                    current_asset_id,
-                    shared_revision(asset),
-                    now,
-                    ASSESSMENT_REVIEW,
-                ),
-            )
-            database.execute(
-                "UPDATE duty SET state='handed_off' WHERE id=?", (original,)
-            )
-            database.execute(
-                "UPDATE duty_run SET is_current=0 WHERE duty_id=?", (original,)
-            )
-            sync_duty_terminal(
-                database,
-                original,
-                item_state="cancelled",
-                run_status="fenced",
-                now_ns=now_ns,
-            )
-        else:
-            ready = database.execute(
-                "SELECT o.asset_id " + _READY_CANONICAL_OFFERS + " AND o.offer_id=?",
-                (claim.company_id, claim.founder_id, now, offer_id),
-            ).fetchone()
-            if ready is None:
-                raise DutyRefused("Handoff offer is not actionable")
-            shared_asset_for(database, claim.founder_id, str(asset_id))
-            succ_item, _ = create_work_item(
-                database,
-                company_id=claim.company_id,
-                owner_agent_id=claim.founder_id,
-                duty_kind="work.assessment_review",
-                source_kind="handoff",
-                source_id=offer_id,
-                parent_work_item_id=str(orig_item_id),
-                payload={
-                    "offer_id": offer_id,
-                    "asset_id": str(asset_id),
-                    "sender_run_id": str(sender_run_id),
-                },
-                state="due",
-                actor_id=claim.founder_id,
-                now_ns=now_ns,
-            )
-            successor = succ_item.work_item_id
-            sync_duty_terminal(
-                database,
-                str(orig_item_id),
-                item_state="cancelled",
-                run_status="fenced",
-                now_ns=now_ns,
-            )
+        ready = database.execute(
+            "SELECT o.asset_id " + _READY_CANONICAL_OFFERS + " AND o.offer_id=?",
+            (claim.company_id, claim.founder_id, now, offer_id),
+        ).fetchone()
+        if ready is None:
+            raise DutyRefused("Handoff offer is not actionable")
+        shared_asset_for(database, claim.founder_id, str(asset_id))
+        succ_item, _ = create_work_item(
+            database,
+            company_id=claim.company_id,
+            owner_agent_id=claim.founder_id,
+            duty_kind="work.assessment_review",
+            source_kind="handoff",
+            source_id=offer_id,
+            parent_work_item_id=str(orig_item_id),
+            payload={
+                "offer_id": offer_id,
+                "asset_id": str(asset_id),
+                "sender_run_id": str(sender_run_id),
+            },
+            state="due",
+            actor_id=claim.founder_id,
+            now_ns=now_ns,
+        )
+        successor = succ_item.work_item_id
+        sync_duty_terminal(
+            database,
+            str(orig_item_id),
+            item_state="cancelled",
+            run_status="fenced",
+            now_ns=now_ns,
+        )
 
         changed = database.execute(
             """UPDATE work_handoff

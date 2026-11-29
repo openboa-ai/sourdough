@@ -16,17 +16,15 @@ from sourdough.accounting_close import CloseRequest, ExpectedCost, close_period
 from sourdough.company import FoundingTerms, found
 from sourdough.duty_run import count_company_runs
 from sourdough.general_ledger import JournalEntry, JournalLine, post_journal
+from sourdough.runtime.work_kernel import claim_work_run, create_work_item
+from sourdough.storage.db import write_uow
 from sourdough.supervisor import SupervisionResult
 from sourdough.trading.accounts import register_company_paper_tier
-from functools import partial
-
-from sourdough.first_duty import claim_first_duty as _claim_first_duty
 from sourdough.trading.engine import VERSION
 from sourdough.trading.execution import PaperIntent, VenueRefused
 from sourdough.trading.market_worker import SpotInstrumentTerms
 from sourdough.trading.nautilus_paper import NautilusPaperVenue, SandboxPlan
 from sourdough.trading.nautilus_runtime import VALUATION_SOURCE_REVISION
-from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.trading.statement_store import (
     StatementRequest,
     read_retained_statement,
@@ -51,9 +49,31 @@ from sourdough.trading.window_sampler import WindowSampler, register_managed_win
 from sourdough.trading.window_statement import read_paper_statement
 from sourdough.writer_lease import hold_company_writer
 
-claim_first_duty = partial(
-    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
-)
+
+def _record_paper_run(store: Path, company_id: str) -> None:
+    with hold_company_writer(store, company_id) as writer:
+        with write_uow(writer) as db:
+            founder_id = str(
+                db.execute(
+                    "SELECT founder_id FROM founding_receipt WHERE company_id = ?",
+                    (company_id,),
+                ).fetchone()[0]
+            )
+            item, _ = create_work_item(
+                db,
+                company_id=company_id,
+                owner_agent_id=founder_id,
+                duty_kind="quant.paper_decision",
+                source_kind="unit",
+                source_id=f"paper-run-{time_ns()}",
+            )
+            claim_work_run(
+                db,
+                company_id=company_id,
+                work_item_id=item.work_item_id,
+                lease_owner="valuation-test",
+                lease_ttl_ns=60_000_000_000,
+            )
 
 
 class PaperValuationTests(unittest.TestCase):
@@ -133,7 +153,7 @@ class PaperValuationTests(unittest.TestCase):
         venue.publish_quote("venue", ask, stamp, stamp, bid_atoms_per_lot=ask - 100)
         before = self.capture(opening)
         self.assertEqual(before.trading_nav_atoms, initial)
-        claim_first_duty(store, company_id, "profile")
+        _record_paper_run(store, company_id)
         intent = PaperIntent("order", terms.revision, 20, ask)
         with ThreadPoolExecutor(max_workers=1) as pool:
             submission = pool.submit(venue.submit, "ord-capture-1", "paper", intent)
@@ -449,7 +469,7 @@ class PaperValuationTests(unittest.TestCase):
         ):
             window = register_managed_window(writer, self.engine, plan)
         self.assertEqual(window.run_count_at_seal, 0)
-        claim_first_duty(self.store, self.company_id, "profile")
+        _record_paper_run(self.store, self.company_id)
         self.assertEqual(count_company_runs(self.store, self.company_id), 1)
         with hold_company_writer(self.store, self.company_id) as writer:
             self.assertEqual(register_managed_window(writer, self.engine, plan), window)
@@ -665,7 +685,7 @@ class PaperValuationTests(unittest.TestCase):
         self.assertIsNone(
             read_retained_statement(self.store, self.company_id, "original-report")
         )
-        claim_first_duty(self.store, self.company_id, "profile")
+        _record_paper_run(self.store, self.company_id)
         with (
             patch("sourdough.trading.nautilus_paper.time_ns", return_value=opens + 13),
             ThreadPoolExecutor(max_workers=1) as pool,

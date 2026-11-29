@@ -8,8 +8,6 @@ from .policy import (
     FIRST_DUTY_SCOPE,
     PAPER_EXECUTION,
     POSITION_REVIEW,
-    TRADING_WORK_POLICY,
-    allow_trading_review_transition,
     has_trading_committed_result,
 )
 
@@ -54,9 +52,7 @@ __all__ = [
     "FIRST_DUTY_SCOPE",
     "PAPER_EXECUTION",
     "POSITION_REVIEW",
-    "TRADING_WORK_POLICY",
     "TradingDomainPlugin",
-    "allow_trading_review_transition",
     "create_domain_plugin",
     "has_trading_committed_result",
 ]

@@ -24,6 +24,14 @@ CREATE TABLE work_items (
 CREATE INDEX idx_work_items_company_state
     ON work_items(company_id, state, created_at_ns);
 
+CREATE TABLE founding_receipt (
+    setup_identity TEXT PRIMARY KEY NOT NULL,
+    company_id TEXT NOT NULL UNIQUE REFERENCES company(id),
+    founder_id TEXT NOT NULL UNIQUE REFERENCES agent(id),
+    grant_id TEXT NOT NULL UNIQUE REFERENCES standing_grant(id),
+    due_work_id TEXT NOT NULL UNIQUE REFERENCES work_items(work_item_id)
+) STRICT;
+
 CREATE TABLE work_runs (
     run_id TEXT PRIMARY KEY,
     company_id TEXT NOT NULL REFERENCES company(id),

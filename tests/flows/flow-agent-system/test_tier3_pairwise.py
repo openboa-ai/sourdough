@@ -10,8 +10,12 @@ from contextlib import closing
 from _helpers import (
     CoreCompanyHarness,
     LoopbackMultiProviderServer,
+    PeerQuestion,
+    answer_peer_question,
     assert_core_only_store,
     assert_no_canary_leak,
+    claim_peer_response,
+    claim_resumed_peer_work,
     count_rows,
     default_secret_resolver,
     lazy_attr,
@@ -19,7 +23,10 @@ from _helpers import (
     openai_text_response,
     openai_tool_call_response,
     query_ro,
+    read_peer_outcome,
+    read_peer_question,
     read_watermark,
+    request_peer_response,
     run_shift_for_claim,
     sha256_hex,
     write_codex_shim,
@@ -75,15 +82,6 @@ from sourdough.work_handoff import (
     HandoffOffer,
     accept_handoff,
     offer_handoff,
-)
-from sourdough.work_peer_response import (
-    PeerQuestion,
-    answer_peer_question,
-    claim_peer_response,
-    claim_resumed_peer_work,
-    read_peer_outcome,
-    read_peer_question,
-    request_peer_response,
 )
 
 

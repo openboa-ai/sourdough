@@ -189,16 +189,22 @@ class CanonicalV1Schema(unittest.TestCase):
         with closing(open_writer(self.store)) as writer, write_tx(writer):
             with self.assertRaises(sqlite3.IntegrityError):
                 writer.execute(
-                    "UPDATE duty SET state = 'bogus' WHERE id = ?",
+                    "UPDATE work_items SET state = 'bogus' WHERE work_item_id = ?",
                     (receipt.due_work_id,),
                 )
             with self.assertRaises(sqlite3.IntegrityError):
                 writer.execute(
-                    """INSERT INTO work_follow_up (
-                           duty_id, previous_duty_id, due_at, result_kind,
-                           result_id, result_revision, available_at
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    ("fu-1", receipt.due_work_id, 10, "r", "id", "rev", 1),
+                    """INSERT INTO work_runs (
+                           run_id, company_id, work_item_id, agent_id, duty_kind,
+                           status, fencing_token, created_at_ns, updated_at_ns
+                       ) VALUES (?, ?, ?, ?, ?, 'bogus', 1, 1, 1)""",
+                    (
+                        "run-bad-1",
+                        receipt.company_id,
+                        receipt.due_work_id,
+                        receipt.founder_id,
+                        "company.founding",
+                    ),
                 )
             writer.execute(
                 """INSERT INTO decision_question (

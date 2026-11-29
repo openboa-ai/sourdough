@@ -7,19 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from sourdough.company import FoundingRefused, FoundingTerms, found, reopen
-from sourdough.storage.db import StorageRefused, open_writer
+from sourdough.runtime.work_kernel import claim_work_run
+from sourdough.storage.db import StorageRefused, open_writer, write_uow
 from sourdough.storage.checkpoint import CheckpointRefused, checkpoint_company
 from sourdough.company_restore import restore_core_checkpoint
 from sourdough.trading.accounts import open_company_paper_book
-from functools import partial
-
-from sourdough.first_duty import claim_first_duty as _claim_first_duty
-from sourdough.trading.policy import FIRST_DUTY_SCOPE, PAPER_EXECUTION
 from sourdough.writer_lease import WriterRefused, hold_company_writer
-
-claim_first_duty = partial(
-    _claim_first_duty, scope=FIRST_DUTY_SCOPE, purpose=PAPER_EXECUTION
-)
 
 
 class CoreCompanyRestore(unittest.TestCase):
@@ -102,10 +95,17 @@ company_restore.restore_core_checkpoint(Path(sys.argv[1]), sys.argv[2], Path(sys
                 ).fetchall(),
                 [(self.company.grant_id, self.company.founder_id)],
             )
-        with hold_company_writer(self.target, company_id):
-            claim = claim_first_duty(self.target, company_id, "profile")
+        with hold_company_writer(self.target, company_id) as writer:
+            with write_uow(writer) as db:
+                run = claim_work_run(
+                    db,
+                    company_id=company_id,
+                    work_item_id=self.company.due_work_id,
+                    lease_owner="restore-test",
+                    lease_ttl_ns=60_000_000_000,
+                )
         self.assertEqual(
-            (claim.duty_id, claim.founder_id),
+            (run.work_item_id, run.agent_id),
             (self.company.due_work_id, self.company.founder_id),
         )
         with self.assertRaisesRegex(CheckpointRefused, "digest does not match"):
@@ -117,7 +117,15 @@ company_restore.restore_core_checkpoint(Path(sys.argv[1]), sys.argv[2], Path(sys
     def test_changed_original_and_paper_scope_are_not_retired(self):
         company_id = self.company.company_id
         checkpoint_company(self.source, company_id, self.archive)
-        claim_first_duty(self.source, company_id, "profile")
+        with hold_company_writer(self.source, company_id) as writer:
+            with write_uow(writer) as db:
+                claim_work_run(
+                    db,
+                    company_id=company_id,
+                    work_item_id=self.company.due_work_id,
+                    lease_owner="restore-test",
+                    lease_ttl_ns=60_000_000_000,
+                )
         with self.assertRaisesRegex(CheckpointRefused, "checkpoint cut"):
             self.restore()
         self.assertFalse(self.target.exists())
