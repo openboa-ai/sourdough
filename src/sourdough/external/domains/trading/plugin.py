@@ -65,10 +65,17 @@ class TradingDomain:
         store_path: Path | None = None,
         quote_provider: MarketQuoteProvider | None = None,
         connector_plugin: str = "trading_venue",
+        fee_reserve_bps: int = 10,
     ) -> None:
         self._store_path = store_path.absolute() if store_path is not None else None
         self._quote_provider = quote_provider or default_static_quotes()
         self._connector_plugin = connector_plugin
+        self._fee_reserve_bps = max(0, int(fee_reserve_bps))
+
+    def _reserve_fee_minor(self, notional_minor: int) -> int:
+        if self._fee_reserve_bps <= 0 or notional_minor <= 0:
+            return 0
+        return max(1, (notional_minor * self._fee_reserve_bps) // 10_000)
 
     def schema_pack(self) -> Sequence[str]:
         return TRADING_SCHEMA_PACK
@@ -98,6 +105,7 @@ class TradingDomain:
                 },
                 handler=self._handle_quote_read,
                 resolve_resource=self._resolve_quote_resource,
+                observe=self._observe_quote,
             ),
             DomainActionSpec(
                 action="trading.book.open",
@@ -154,6 +162,7 @@ class TradingDomain:
                 prepare=self._prepare_order_submit,
                 settle=self._settle_order_submit,
                 resolve_resource=self._resolve_required_book_resource,
+                observe=self._observe_order_quote,
             ),
             DomainActionSpec(
                 action="trading.order.cancel",
@@ -268,6 +277,45 @@ class TradingDomain:
         return f"trading:order:{order_id}"
 
     # ------------------------------------------------------------------
+    # LOCK-FREE OBSERVATION HOOKS (Run outside Gateway write_tx / _db_lock)
+    # ------------------------------------------------------------------
+
+    def _observe_quote(
+        self,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        _ = actor
+        inst = normalize_instrument_id(str(args["instrument_id"]))
+        quote = self._quote_provider.latest_quote(inst)
+        if quote is None:
+            raise DomainRefused(f"No live quote available for {inst}")
+        return {
+            "_observed_quote": {
+                "instrument_id": quote.instrument_id,
+                "price_minor_units": int(quote.price_minor_units),
+                "observed_at_ns": int(quote.observed_at_ns),
+                "source": str(quote.source),
+            }
+        }
+
+    def _observe_order_quote(
+        self,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        _ = actor
+        if args.get("limit_price_minor") is not None:
+            return {}
+        inst = normalize_instrument_id(str(args["instrument_id"]))
+        quote = self._quote_provider.latest_quote(inst)
+        if quote is None or int(quote.price_minor_units) <= 0:
+            raise DomainRefused(
+                f"Cannot admit market order for {inst}: no live quote or limit_price_minor available"
+            )
+        return {"_observed_quote_price_minor": int(quote.price_minor_units)}
+
+    # ------------------------------------------------------------------
     # LOCAL DOMAIN HANDLERS
     # ------------------------------------------------------------------
 
@@ -278,6 +326,9 @@ class TradingDomain:
         args: Mapping[str, Any],
     ) -> DomainSettlement:
         _ = (ctx, actor)
+        observed = args.get("_observed_quote")
+        if isinstance(observed, Mapping):
+            return DomainSettlement(output=dict(observed))
         inst = normalize_instrument_id(str(args["instrument_id"]))
         quote = self._quote_provider.latest_quote(inst)
         if quote is None:
@@ -528,18 +579,23 @@ class TradingDomain:
         if limit_price is not None and int(limit_price) <= 0:
             raise DomainRefused("limit_price_minor must be positive")
 
-        # Transactional book risk admission & headroom reservation BEFORE Boundary A dispatch.
+        # Transactional book risk admission & fee-inclusive headroom reservation BEFORE Boundary A.
+        # Remote quote lookup occurs strictly outside write_tx via _observe_order_quote.
         if limit_price is not None:
             est_price = int(limit_price)
-        else:
-            live_quote = self._quote_provider.latest_quote(instrument_id)
-            if live_quote is None or int(live_quote.price_minor_units) <= 0:
+        elif args.get("_observed_quote_price_minor") is not None:
+            est_price = int(args["_observed_quote_price_minor"])
+            if est_price <= 0:
                 raise DomainRefused(
-                    f"Cannot admit market order for {instrument_id}: no live quote or limit_price_minor available"
+                    f"Cannot admit market order for {instrument_id}: invalid observed quote price"
                 )
-            est_price = int(live_quote.price_minor_units)
+        else:
+            raise DomainRefused(
+                f"Cannot admit market order for {instrument_id}: no observed quote or limit_price_minor available"
+            )
 
         order_notional = est_price * quantity
+        order_fee_reserve = self._reserve_fee_minor(order_notional)
         book_cash = int(book["cash_minor"])
         if book_cash < 0:
             raise DomainRefused(
@@ -566,32 +622,36 @@ class TradingDomain:
                 WHERE company_id = ? AND book_id = ? AND status = 'prepared'""",
             (ctx.company_id, book_id),
         )
-        pending_buy_notional = 0
+        pending_buy_reserved = 0
         pending_sell_qty_by_inst: dict[str, int] = {}
-        pending_short_notional = 0
+        pending_short_reserved = 0
         for pord in pending_orders:
             p_inst = str(pord["instrument_id"])
             p_qty = int(pord["quantity"])
-            if pord["limit_price_minor"] is not None:
-                p_price = int(pord["limit_price_minor"])
-            else:
-                pq = self._quote_provider.latest_quote(p_inst)
-                p_price = int(pq.price_minor_units) if pq is not None else est_price
+            p_price = (
+                int(pord["limit_price_minor"])
+                if pord["limit_price_minor"] is not None
+                else est_price
+            )
+            p_notional = p_qty * p_price
+            p_fee_reserve = self._reserve_fee_minor(p_notional)
             if str(pord["side"]).lower() == "buy":
-                pending_buy_notional += p_qty * p_price
+                pending_buy_reserved += p_notional + p_fee_reserve
             else:
                 prev_long = max(0, pos_by_inst.get(p_inst, (0, 0))[0])
                 already_reserved = pending_sell_qty_by_inst.get(p_inst, 0)
                 avail_long = max(0, prev_long - already_reserved)
                 excess_short = max(0, p_qty - avail_long)
                 pending_sell_qty_by_inst[p_inst] = already_reserved + p_qty
-                pending_short_notional += excess_short * p_price
+                if excess_short > 0:
+                    pending_short_reserved += excess_short * p_price + p_fee_reserve
 
-        available_cash = book_cash - pending_buy_notional
+        available_cash = book_cash - pending_buy_reserved
         if side == "buy":
-            if order_notional > available_cash:
+            required_cash = order_notional + order_fee_reserve
+            if required_cash > available_cash:
                 raise DomainRefused(
-                    f"Order notional ({order_notional}) exceeds available book cash headroom ({available_cash})"
+                    f"Order notional + fee reserve ({required_cash}) exceeds available book cash headroom ({available_cash})"
                 )
         else:
             prev_long = max(0, pos_by_inst.get(instrument_id, (0, 0))[0])
@@ -602,19 +662,22 @@ class TradingDomain:
             if new_short_qty > 0:
                 short_headroom = (
                     book_cash
-                    - pending_buy_notional
+                    - pending_buy_reserved
                     - short_exposure
-                    - pending_short_notional
+                    - pending_short_reserved
                 )
-                required_margin = new_short_qty * est_price
+                required_margin = new_short_qty * est_price + order_fee_reserve
                 if required_margin > short_headroom:
                     raise DomainRefused(
-                        f"Short exposure ({required_margin}) exceeds available book margin headroom ({short_headroom})"
+                        f"Short exposure + fee reserve ({required_margin}) exceeds available book margin headroom ({short_headroom})"
                     )
 
         order_id = f"ord-{uuid4().hex[:12]}"
         idemp = str(args.get("idempotency_key") or f"order:{order_id}").strip()
         now = time_ns()
+        # Persist est_price into trading_order.limit_price_minor for deterministic pending-order
+        # headroom reservations without future network lookups, while preserving market-order
+        # limit_price_minor=None in connector_payload.
         ctx.execute(
             """INSERT INTO trading_order (
                    order_id, company_id, book_id, instrument_id, side, quantity,
@@ -628,7 +691,7 @@ class TradingDomain:
                 instrument_id,
                 side,
                 quantity,
-                int(limit_price) if limit_price is not None else None,
+                est_price,
                 idemp,
                 actor.principal_id,
                 now,

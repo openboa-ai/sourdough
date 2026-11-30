@@ -2233,11 +2233,25 @@ class CompanyGateway:
                     )
                     data = {"timer": tmr}
                 elif action == "timer.list":
+                    req_owner = args.get("owner_id")
+                    if req_owner:
+                        list_owner: str | None = str(req_owner)
+                    elif actor.kind == "agent" and not access.evaluate_grant(
+                        self._conn,
+                        company_id,
+                        actor.principal_id,
+                        "timer.list",
+                        "timer:*",
+                        now_ns=now_ns,
+                    ):
+                        list_owner = actor.principal_id
+                    else:
+                        list_owner = None
                     data = {
                         "timers": timers.list_timers(
                             self._conn,
                             company_id,
-                            owner_id=args.get("owner_id"),
+                            owner_id=list_owner,
                             status=args.get("status"),
                             timer_kind=args.get("timer_kind"),
                         )
@@ -2271,11 +2285,25 @@ class CompanyGateway:
                     )
                     data = {"subscription": sub}
                 elif action == "subscription.list":
+                    req_agent = args.get("agent_id")
+                    if req_agent:
+                        list_agent: str | None = str(req_agent)
+                    elif actor.kind == "agent" and not access.evaluate_grant(
+                        self._conn,
+                        company_id,
+                        actor.principal_id,
+                        "subscription.list",
+                        "subscription:*",
+                        now_ns=now_ns,
+                    ):
+                        list_agent = actor.principal_id
+                    else:
+                        list_agent = None
                     data = {
                         "subscriptions": events.list_subscriptions(
                             self._conn,
                             company_id,
-                            agent_id=args.get("agent_id"),
+                            agent_id=list_agent,
                         )
                     }
                 elif action in (
@@ -2434,6 +2462,12 @@ class CompanyGateway:
         company_id = actor.company_id
         effective_key = idempotency_key or f"call:{call_id}"
         try:
+            # Perform any external read-only observation strictly OUTSIDE _db_lock / write_tx.
+            handler_args = dict(args)
+            if spec.observe is not None:
+                observed = spec.observe(actor, args)
+                if observed:
+                    handler_args.update(observed)
             with self._write_tx():
                 gate_now = time_ns()
                 gate_denied = self._revalidate_execution_gate_locked(
@@ -2475,7 +2509,7 @@ class CompanyGateway:
                     if actor.kind == "agent" and actor.run_id
                     else None
                 )
-                settlement = spec.handler(dctx, actor, args)
+                settlement = spec.handler(dctx, actor, handler_args)
                 if settlement.journal_intents:
                     ledger.post_balanced_journal(
                         self._conn,
@@ -2647,6 +2681,13 @@ class CompanyGateway:
             )
 
         try:
+            # Fetch any external observations (e.g. market quotes) strictly OUTSIDE _db_lock / write_tx
+            # so slow network lookups never block concurrent Board Pause or emergency-shutdown commands.
+            observed_extra: dict[str, Any] = {}
+            if spec.observe is not None:
+                obs = spec.observe(actor, args)
+                if obs:
+                    observed_extra = dict(obs)
             with self._write_tx():
                 gate_now = time_ns()
                 gate_denied = self._revalidate_execution_gate_locked(
@@ -2694,6 +2735,8 @@ class CompanyGateway:
                     self._conn, company_id=company_id, domain_name=domain_name
                 )
                 prepare_args = dict(args)
+                if observed_extra:
+                    prepare_args.update(observed_extra)
                 if candidate_idemp and not prepare_args.get("idempotency_key"):
                     prepare_args["idempotency_key"] = candidate_idemp
                 prepared = spec.prepare(dctx, actor, prepare_args)

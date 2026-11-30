@@ -3344,6 +3344,256 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertNotIn(secret_val, " ".join(cmd_argv))
         self.assertIn(secret_val.encode("utf-8").hex(), stdin_data)
 
+    def test_slow_quote_lookup_does_not_block_board_pause_and_fee_reserve_prevents_negative_cash(
+        self,
+    ) -> None:
+        """Market-order quote observation runs outside Gateway locks so Board Pause stays instant, and fee reserves prevent negative cash."""
+        from sourdough.external.domains.trading.quotes import MarketQuote
+
+        quote_entered = threading.Event()
+        allow_quote = threading.Event()
+
+        class _BlockingQuoteProvider:
+            def latest_quote(self, instrument_id: str) -> MarketQuote:
+                quote_entered.set()
+                allow_quote.wait(timeout=5.0)
+                return MarketQuote(
+                    instrument_id=instrument_id,
+                    price_minor_units=100,
+                    observed_at_ns=time_ns(),
+                    source="blocking-test",
+                )
+
+        self.gw.register_connector(
+            SandboxVenueConnector(fee_bps=10),
+            company_id=self.company_id,
+            environment="sandbox",
+        )
+        self.gw.register_domain(
+            TradingDomain(
+                store_path=self.store,
+                quote_provider=_BlockingQuoteProvider(),
+                fee_reserve_bps=10,
+            ),
+            company_id=self.company_id,
+        )
+
+        # Fee reserve prevents a 100-cash book from buying 1 @ 100 and ending at cash_minor=-1.
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-fee100", "name": "Tight 100", "initial_cash_minor": 100},
+            call_id="c-fee-open-100",
+        )
+        refused_tight = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-fee100",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-fee-buy-100",
+        )
+        self.assertFalse(refused_tight.ok)
+        self.assertEqual(refused_tight.code, "invalid_args")
+
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-fee101", "name": "Funded 101", "initial_cash_minor": 101},
+            call_id="c-fee-open-101",
+        )
+        ok_funded = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-fee101",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-fee-buy-101",
+        )
+        self.assertTrue(ok_funded.ok, ok_funded)
+        cash_after = self.conn.execute(
+            "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-fee101'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(cash_after["cash_minor"]), 0)
+
+        # Blocking remote quote on a market order MUST NOT block concurrent Board pause.activate!
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-qblk", "name": "Quote Block", "initial_cash_minor": 10_000},
+            call_id="c-qblk-open",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b-qblk",
+                enforce_attenuation=False,
+            )
+        _item, founder_actor = self._claim_founder_actor()
+        order_out: list[object] = []
+
+        def _submit_market() -> None:
+            order_out.append(
+                self.gw.call(
+                    founder_actor,
+                    "trading.order.submit",
+                    {
+                        "book_id": "b-qblk",
+                        "instrument_id": "BTC-USDT",
+                        "side": "buy",
+                        "quantity": 1,
+                    },
+                    call_id="c-qblk-mkt",
+                )
+            )
+
+        t = threading.Thread(target=_submit_market, daemon=True)
+        t.start()
+        self.assertTrue(quote_entered.wait(timeout=3.0))
+
+        # Board pause completes immediately while quote lookup is still blocked!
+        pause_resp = self.gw.call(
+            self.board,
+            "pause.activate",
+            {"reason": "urgent_during_quote", "cause_category": "board_pause"},
+            call_id="c-pause-during-quote",
+        )
+        self.assertTrue(pause_resp.ok, pause_resp)
+        allow_quote.set()
+        t.join(timeout=5.0)
+        self.assertEqual(len(order_out), 1)
+        self.assertFalse(order_out[0].ok)  # type: ignore[attr-defined]
+        self.assertIn(order_out[0].code, ("paused", "run_fenced"))  # type: ignore[attr-defined]
+
+    def test_scoped_timer_list_and_subscription_list_do_not_leak_other_owners(
+        self,
+    ) -> None:
+        """Agents with owner-scoped timer.list/subscription.list see only their own rows when filter is omitted."""
+        _f_item, founder_actor = self._claim_founder_actor()
+        self.gw.call(
+            founder_actor,
+            "timer.create",
+            {
+                "label": "founder-secret-reminder",
+                "timer_kind": "follow_up",
+                "delay_seconds": 600,
+                "note": "confidential-founder-note",
+            },
+            call_id="c-f-secret-tmr",
+        )
+
+        with write_tx(self.conn):
+            role = access.create_role(
+                self.conn,
+                self.company_id,
+                name="scoped_lister",
+                action_patterns=["timer.manage.self", "subscription.manage.self"],
+                created_by=self.board_id,
+            )
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Scoped Lister",
+                title="Analyst",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=(role["name"],),
+                principal_id="agent-scoped-list",
+            )
+            emp_id = hired["principal"]["principal_id"]
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=emp_id,
+                granted_by=self.board_id,
+                action_pattern="timer.list",
+                resource_pattern=f"timer:{emp_id}",
+                enforce_attenuation=False,
+            )
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=emp_id,
+                granted_by=self.board_id,
+                action_pattern="subscription.list",
+                resource_pattern=f"subscription:{emp_id}",
+                enforce_attenuation=False,
+            )
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(emp_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=emp_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=emp_id
+            )
+            assert claimed is not None
+            emp_item, _ = claimed
+
+        emp_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=emp_id,
+            kind="agent",
+            run_id=emp_item.run_id,
+            fencing_token=emp_item.fencing_token,
+        )
+        self.gw.call(
+            emp_actor,
+            "timer.create",
+            {
+                "label": "own-reminder",
+                "timer_kind": "follow_up",
+                "delay_seconds": 300,
+            },
+            call_id="c-emp-own-tmr",
+        )
+        self.gw.call(
+            emp_actor,
+            "subscription.upsert",
+            {"label": "own-sub", "topic_pattern": "domain:installed"},
+            call_id="c-emp-own-sub",
+        )
+
+        # Omitting owner_id/agent_id MUST return ONLY emp_id's own timers & subscriptions!
+        t_list = self.gw.call(emp_actor, "timer.list", {}, call_id="c-emp-tlist")
+        self.assertTrue(t_list.ok, t_list)
+        t_owners = {t["owner_id"] for t in t_list.data["timers"]}  # type: ignore[index]
+        self.assertEqual(t_owners, {emp_id})
+
+        s_list = self.gw.call(emp_actor, "subscription.list", {}, call_id="c-emp-slist")
+        self.assertTrue(s_list.ok, s_list)
+        s_agents = {s["agent_id"] for s in s_list.data["subscriptions"]}  # type: ignore[index]
+        self.assertEqual(s_agents, {emp_id})
+
 
 if __name__ == "__main__":
     unittest.main()

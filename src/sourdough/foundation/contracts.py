@@ -278,6 +278,16 @@ class DomainResourceResolver(Protocol):
     ) -> str: ...
 
 
+class DomainObserveHandler(Protocol):
+    """Read-only observation hook invoked strictly outside SQLite write transactions and Gateway locks."""
+
+    def __call__(
+        self,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> Mapping[str, Any]: ...
+
+
 @dataclass(frozen=True)
 class DomainActionSpec:
     """Declarative Domain action specification (local or two-phase prepare/settle)."""
@@ -293,6 +303,7 @@ class DomainActionSpec:
     prepare: DomainPrepareHandler | None = None
     settle: DomainSettleHandler | None = None
     resolve_resource: DomainResourceResolver | None = None
+    observe: DomainObserveHandler | None = None
 
 
 @dataclass(frozen=True)
