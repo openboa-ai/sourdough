@@ -133,7 +133,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
     : null;
 
   const inboxItems = activeData.inbox ?? activeData.tabs.inbox_items ?? [];
-  const routines = activeData.routines ?? activeData.tabs.routines ?? [];
+  const timers = activeData.timers ?? activeData.tabs.timers ?? [];
   const subscriptions = activeData.subscriptions ?? activeData.tabs.subscriptions ?? [];
   const approvalHistory = activeData.tabs.approvals ?? [];
 
@@ -260,12 +260,12 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
         items={[
           {
             id: "work",
-            label: `Inbox & Schedules (${inboxItems.length + routines.length + subscriptions.length})`,
+            label: `Inbox & Timers (${inboxItems.length + timers.length + subscriptions.length})`,
             panel: (
               <AgentWorkTab
                 agentId={profile.agent_id}
                 inboxItems={inboxItems}
-                routines={routines}
+                timers={timers}
                 subscriptions={subscriptions}
               />
             ),

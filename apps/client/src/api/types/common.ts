@@ -14,7 +14,9 @@ export interface ResidentHealth {
   running: boolean;
   ticks_completed: number;
   runs_executed: number;
-  triggers_enqueued: number;
+  timers_fired?: number;
+  events_routed?: number;
+  triggers_enqueued?: number;
   last_tick_at_ns: number | null;
   last_error: string | null;
   sleep_state: "awake" | "sleeping" | string;

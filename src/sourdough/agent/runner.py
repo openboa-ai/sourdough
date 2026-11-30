@@ -27,22 +27,52 @@ def build_shift_user_prompt(
     item: InboxItem,
     capabilities: CapabilityCatalog,
 ) -> str:
-    """Format a deterministic, concise shift prompt from the InboxItem and capabilities."""
+    """Format a deterministic, concise shift prompt from the InboxItem (including any batched events) and capabilities."""
     authorized_names = [cap.action for cap in capabilities.authorized]
     requestable = list(capabilities.requestable_actions)
-    payload_json = json.dumps(dict(item.payload), sort_keys=True, ensure_ascii=False)
-    lines = [
-        f"Inbox Event: `{item.topic}` (priority tier {item.priority_tier})",
-        f"- Item ID: `{item.item_id}`",
-        f"- Event ID: `{item.event_id}`",
-        f"- Run ID: `{item.run_id}`",
-        f"- Resource: `{item.resource_ref or 'company'}`",
-        f"- Correlation ID: `{item.correlation_id}`",
-        f"- Payload: {payload_json}",
-        "",
-        "Authorized Gateway Actions: "
-        + (", ".join(f"`{name}`" for name in authorized_names) or "(none)"),
-    ]
+    bundled = item.bundled_events
+    if len(bundled) > 1:
+        lines = [
+            f"Inbox Batch: {len(bundled)} queued events claimed in one shift "
+            f"(primary `{item.topic}`, priority tier {item.priority_tier})",
+            f"- Primary Item ID: `{item.item_id}`",
+            f"- Run ID: `{item.run_id}`",
+            "",
+            "### Bundled Events (handle all relevant items in this single shift)",
+        ]
+        for idx, ev in enumerate(bundled, start=1):
+            ev_payload = json.dumps(
+                dict(ev.get("payload") or {}), sort_keys=True, ensure_ascii=False
+            )
+            lines.append(
+                f"{idx}. `{ev.get('topic')}` (priority {ev.get('priority_tier')}, "
+                f"item `{ev.get('item_id')}`, event `{ev.get('event_id')}`, "
+                f"resource `{ev.get('resource_ref') or 'company'}`, "
+                f"correlation `{ev.get('correlation_id')}`) — {ev_payload}"
+            )
+        lines.extend(
+            [
+                "",
+                "Authorized Gateway Actions: "
+                + (", ".join(f"`{name}`" for name in authorized_names) or "(none)"),
+            ]
+        )
+    else:
+        payload_json = json.dumps(
+            dict(item.payload), sort_keys=True, ensure_ascii=False
+        )
+        lines = [
+            f"Inbox Event: `{item.topic}` (priority tier {item.priority_tier})",
+            f"- Item ID: `{item.item_id}`",
+            f"- Event ID: `{item.event_id}`",
+            f"- Run ID: `{item.run_id}`",
+            f"- Resource: `{item.resource_ref or 'company'}`",
+            f"- Correlation ID: `{item.correlation_id}`",
+            f"- Payload: {payload_json}",
+            "",
+            "Authorized Gateway Actions: "
+            + (", ".join(f"`{name}`" for name in authorized_names) or "(none)"),
+        ]
     if requestable:
         lines.append(
             "Requestable Actions (use `approval.create` with `approval_kind='permission'`): "
@@ -53,7 +83,8 @@ def build_shift_user_prompt(
             "",
             "Follow your AGENTS.md and skills/<name>/SKILL.md procedures. "
             "Read current live state before mutating, keep work strictly inside authorized "
-            "Gateway actions, and conclude concisely.",
+            "Gateway actions, and conclude concisely (stay quiet with no message if no update "
+            "or escalation is warranted).",
         ]
     )
     return "\n".join(lines)

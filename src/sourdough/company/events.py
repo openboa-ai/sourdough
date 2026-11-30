@@ -297,7 +297,7 @@ def _event_priority(
     actor_id: str | None,
     is_directly_addressed: bool,
 ) -> int:
-    """0 = Board directive, 1 = directly addressed (DM / @mention / personal routine / approval), 2 = broadcast."""
+    """0 = Board directive, 1 = directly addressed (DM / @mention / personal timer / approval), 2 = broadcast."""
     if actor_id:
         actor = find_principal(conn, company_id, actor_id)
         if actor is not None and actor["kind"] == "board":
@@ -309,7 +309,7 @@ class EventBus:
     """Independent Fan-out Event router: 1 consumer offset per agent -> 1 Inbox per agent.
 
     Every active agent automatically receives any Event whose target_ids includes agent_id
-    (DM, channel @mention, personal Routine, Approval) plus any Event matching one of its
+    (DM, channel @mention, personal Timer, Approval) plus any Event matching one of its
     enabled broadcast Subscription filters.
     """
 

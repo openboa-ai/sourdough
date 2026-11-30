@@ -71,7 +71,7 @@ export function AgentsActivityView() {
   const nodes = data?.nodes ?? [];
   const edges = data?.edges ?? [];
   const inboxItems = data?.inbox ?? [];
-  const routines = data?.routines ?? [];
+  const timers = data?.timers ?? [];
   const subscriptions = data?.subscriptions ?? [];
   const isCompanyPaused = data?.company_control?.operational_status === "paused";
 
@@ -155,7 +155,7 @@ export function AgentsActivityView() {
         state: (
           <Badge
             tone={
-              q.state === "running"
+              q.state === "running" || q.state === "batched"
                 ? "brand"
                 : q.state === "waiting"
                   ? "warning"
@@ -182,7 +182,7 @@ export function AgentsActivityView() {
       <Stack gap={16}>
         <PageHeader
           title="Agents & Activity"
-          detail="Loading live team roster, agent inboxes, routines, and subscriptions..."
+          detail="Loading live team roster, agent inboxes, timers, and subscriptions..."
         />
         <Skeleton label="Loading agents" lines={5} />
       </Stack>
@@ -208,7 +208,7 @@ export function AgentsActivityView() {
     <Stack gap={12}>
       <PageHeader
         title="Agents"
-        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${inboxItems.length} Inbox item(s) · ${routines.length} Routine(s) · ${subscriptions.length} Subscription(s) · Read-only visibility`}
+        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${inboxItems.length} Inbox item(s) · ${timers.length} Timer(s) · ${subscriptions.length} Subscription(s) · Read-only visibility`}
         action={
           <div className="sd-intrinsic">
             <SegmentedControl
@@ -275,7 +275,7 @@ export function AgentsActivityView() {
       <div className="sd-split-equal">
         <Card
           title={`Agent Inboxes (${inboxItems.length})`}
-          description="Read-only single Actor Mailbox across all active Agents (running, queued, waiting)"
+          description="Read-only single Actor Mailbox across all active Agents (running, batched, queued, waiting)"
           variant="raised"
           density="compact"
           className="sd-ledger-card"
@@ -288,32 +288,35 @@ export function AgentsActivityView() {
         </Card>
 
         <Card
-          title={`Routines (${routines.length}) & Subscriptions (${subscriptions.length})`}
-          description="Read-only Cron Routines and stateless Event Bus broadcast filters"
+          title={`Timers (${timers.length}) & Subscriptions (${subscriptions.length})`}
+          description="Read-only follow-up/schedule Timers and stateless Event Bus broadcast filters"
           variant="raised"
           density="compact"
         >
-          {routines.length === 0 && subscriptions.length === 0 ? (
-            <Text variant="help">No active Routines or Subscriptions registered.</Text>
+          {timers.length === 0 && subscriptions.length === 0 ? (
+            <Text variant="help">No active Timers or Subscriptions registered.</Text>
           ) : (
-            <List label="Company routines and subscriptions" divided>
-              {routines.map((r) => {
-                const owner = nodeById.get(r.owner_id);
-                const ownerLabel = owner ? owner.display_name : r.owner_id;
-                const intervalSec = Math.round(r.interval_ns / 1_000_000_000);
+            <List label="Company timers and subscriptions" divided>
+              {timers.map((t) => {
+                const owner = nodeById.get(t.owner_id);
+                const ownerLabel = owner ? owner.display_name : t.owner_id;
+                const isSchedule = t.timer_kind === "schedule" && typeof t.interval_ns === "number";
+                const cadenceDetail = isSchedule
+                  ? `every ${Math.round((t.interval_ns ?? 0) / 1_000_000_000)}s`
+                  : "one-shot follow-up";
                 return (
-                  <li key={r.routine_id} className="yg-list-item">
+                  <li key={t.timer_id} className="yg-list-item">
                     <RoutineRow
                       routine={{
-                        id: r.routine_id,
-                        title: `Routine · ${r.label}`,
-                        cadence: `${ownerLabel} · every ${intervalSec}s · Fires: ${r.fire_count}`,
+                        id: t.timer_id,
+                        title: `${t.timer_kind === "follow_up" ? "Follow-up" : "Schedule"} · ${t.label}`,
+                        cadence: `${ownerLabel} · ${cadenceDetail} · Fires: ${t.fire_count}`,
                         state: isCompanyPaused
                           ? "paused"
-                          : r.enabled === 1
+                          : t.status === "active"
                             ? "scheduled"
                             : "paused",
-                        nextRun: formatFutureNsWithClock(r.next_fire_at_ns, "Pending"),
+                        nextRun: formatFutureNsWithClock(t.due_at_ns, "Pending"),
                       }}
                     />
                   </li>

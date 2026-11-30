@@ -31,6 +31,7 @@ from .ledger import settle_provider_cost
 DEFAULT_LEASE_DURATION_NS = 120 * 1_000_000_000
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BASE_BACKOFF_NS = 5 * 1_000_000_000
+DEFAULT_MAX_BATCH_SIZE = 10
 
 
 def enqueue_inbox_item(
@@ -111,9 +112,15 @@ def claim_next_inbox_item(
     *,
     agent_id: str | None = None,
     lease_duration_ns: int = DEFAULT_LEASE_DURATION_NS,
+    max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
     now_ns: int | None = None,
 ) -> tuple[InboxItem, dict[str, Any]] | None:
-    """Atomically claim the highest-priority due Inbox item for an idle active agent."""
+    """Atomically claim the highest-priority due Inbox item and batch any sibling due items for that agent.
+
+    Enforces strictly 1 active worker per agent via idx_inbox_one_running: the highest-priority
+    item transitions to 'running', while up to (max_batch_size - 1) sibling due items for the
+    same agent transition to 'batched' under the same (run_id, fencing_token) lease.
+    """
     if is_paused(conn, company_id, "company:all"):
         return None
     ts = now_ns if now_ns is not None else time_ns()
@@ -182,11 +189,61 @@ def claim_next_inbox_item(
     if cur.rowcount != 1:
         return None
 
+    batch_limit = max(1, int(max_batch_size))
+    sibling_dicts: list[dict[str, Any]] = []
+    if batch_limit > 1:
+        siblings = conn.execute(
+            """SELECT * FROM inbox
+                WHERE company_id = ?
+                  AND agent_id = ?
+                  AND state = 'queued'
+                  AND next_attempt_at_ns <= ?
+                ORDER BY priority_tier ASC, next_attempt_at_ns ASC, created_at_ns ASC
+                LIMIT ?""",
+            (company_id, target_agent, ts, batch_limit - 1),
+        ).fetchall()
+        for sib in siblings:
+            sib_id = str(sib["item_id"])
+            upd = conn.execute(
+                """UPDATE inbox
+                      SET state = 'batched',
+                          run_id = ?,
+                          fencing_token = ?,
+                          lease_expires_at_ns = ?,
+                          attempt_count = attempt_count + 1,
+                          private_desk_tainted = 0,
+                          updated_at_ns = ?
+                    WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
+                (run_id, fencing_token, lease_until, ts, company_id, sib_id),
+            )
+            if upd.rowcount == 1:
+                sib_row = conn.execute(
+                    "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",
+                    (company_id, sib_id),
+                ).fetchone()
+                if sib_row is not None:
+                    sibling_dicts.append(_row_to_dict(sib_row))
+
     updated = conn.execute(
         "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",
         (company_id, item_id),
     ).fetchone()
     row_dict = _row_to_dict(updated)
+
+    bundled: list[dict[str, Any]] = []
+    for entry in (row_dict, *sibling_dicts):
+        bundled.append(
+            {
+                "item_id": str(entry["item_id"]),
+                "event_id": str(entry["event_id"]),
+                "topic": str(entry["topic"]),
+                "priority_tier": int(entry["priority_tier"]),
+                "resource_ref": str(entry["resource_ref"]),
+                "correlation_id": str(entry["correlation_id"]),
+                "payload": entry["payload"],
+            }
+        )
+
     item = InboxItem(
         item_id=str(row_dict["item_id"]),
         company_id=company_id,
@@ -201,6 +258,7 @@ def claim_next_inbox_item(
         loop_depth=int(row_dict["loop_depth"]),
         run_id=run_id,
         fencing_token=fencing_token,
+        bundled_events=tuple(bundled),
     )
     return item, row_dict
 
@@ -220,13 +278,21 @@ def verify_active_run(
     ts = now_ns if now_ns is not None else time_ns()
     row = conn.execute(
         """SELECT * FROM inbox
-            WHERE company_id = ? AND agent_id = ? AND run_id = ?""",
+            WHERE company_id = ? AND agent_id = ? AND run_id = ? AND state = 'running'""",
         (company_id, principal_id, run_id),
     ).fetchone()
     if row is None:
+        any_row = conn.execute(
+            """SELECT state FROM inbox
+                WHERE company_id = ? AND agent_id = ? AND run_id = ?
+                LIMIT 1""",
+            (company_id, principal_id, run_id),
+        ).fetchone()
+        if any_row is not None:
+            raise RunFenced(
+                f"Run {run_id} is no longer running (state={any_row['state']})"
+            )
         raise RunFenced(f"Unknown run_id for {principal_id}: {run_id}")
-    if row["state"] != "running":
-        raise RunFenced(f"Run {run_id} is no longer running (state={row['state']})")
     if int(row["fencing_token"] or 0) != int(fencing_token):
         raise RunFenced(
             f"Stale fencing_token for run {run_id}: expected {row['fencing_token']}, got {fencing_token}"
@@ -260,7 +326,9 @@ def is_run_private_desk_tainted(
     if not run_id:
         return False
     row = conn.execute(
-        "SELECT private_desk_tainted FROM inbox WHERE company_id = ? AND run_id = ?",
+        """SELECT private_desk_tainted
+             FROM inbox
+            WHERE company_id = ? AND run_id = ? AND state = 'running'""",
         (company_id, run_id),
     ).fetchone()
     return bool(row is not None and int(row["private_desk_tainted"]) == 1)
@@ -277,7 +345,7 @@ def complete_inbox_item(
     base_backoff_ns: int = DEFAULT_BASE_BACKOFF_NS,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Transition a claimed Inbox item according to RunOutcome."""
+    """Transition a claimed Inbox item (and any co-batched sibling items under run_id) according to RunOutcome."""
     ts = now_ns if now_ns is not None else time_ns()
     row = conn.execute(
         "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",
@@ -288,45 +356,55 @@ def complete_inbox_item(
     if row["state"] != "running" or row["run_id"] != run_id:
         return _row_to_dict(row)
 
-    attempts = int(row["attempt_count"])
-    if outcome.status == "completed":
-        new_state = "done"
-        next_attempt = ts
-        last_err = None
-    elif outcome.status == "waiting":
-        new_state = "waiting"
-        next_attempt = ts
-        last_err = None
-    elif outcome.status == "interrupted":
-        new_state = "queued"
-        next_attempt = ts
-        last_err = outcome.error_code or "interrupted"
-    elif outcome.status == "transient_error":
-        if attempts >= max_attempts:
-            new_state = "dead_letter"
-            next_attempt = ts
-        else:
-            backoff = int(base_backoff_ns) * (2 ** max(0, attempts - 1))
-            new_state = "queued"
-            next_attempt = ts + backoff
-        last_err = outcome.error_code or "transient_error"
-    else:
-        new_state = "failed"
-        next_attempt = ts
-        last_err = outcome.error_code or "fatal_error"
+    run_rows = conn.execute(
+        """SELECT item_id, attempt_count
+             FROM inbox
+            WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
+        (company_id, run_id),
+    ).fetchall()
 
-    conn.execute(
-        """UPDATE inbox
-              SET state = ?,
-                  run_id = NULL,
-                  fencing_token = NULL,
-                  lease_expires_at_ns = NULL,
-                  next_attempt_at_ns = ?,
-                  last_error = ?,
-                  updated_at_ns = ?
-            WHERE company_id = ? AND item_id = ? AND run_id = ?""",
-        (new_state, next_attempt, last_err, ts, company_id, item_id, run_id),
-    )
+    for r in run_rows:
+        rid_item = str(r["item_id"])
+        attempts = int(r["attempt_count"])
+        if outcome.status == "completed":
+            new_state = "done"
+            next_attempt = ts
+            last_err = None
+        elif outcome.status == "waiting":
+            new_state = "waiting"
+            next_attempt = ts
+            last_err = None
+        elif outcome.status == "interrupted":
+            new_state = "queued"
+            next_attempt = ts
+            last_err = outcome.error_code or "interrupted"
+        elif outcome.status == "transient_error":
+            if attempts >= max_attempts:
+                new_state = "dead_letter"
+                next_attempt = ts
+            else:
+                backoff = int(base_backoff_ns) * (2 ** max(0, attempts - 1))
+                new_state = "queued"
+                next_attempt = ts + backoff
+            last_err = outcome.error_code or "transient_error"
+        else:
+            new_state = "failed"
+            next_attempt = ts
+            last_err = outcome.error_code or "fatal_error"
+
+        conn.execute(
+            """UPDATE inbox
+                  SET state = ?,
+                      run_id = NULL,
+                      fencing_token = NULL,
+                      lease_expires_at_ns = NULL,
+                      next_attempt_at_ns = ?,
+                      last_error = ?,
+                      updated_at_ns = ?
+                WHERE company_id = ? AND item_id = ? AND run_id = ?""",
+            (new_state, next_attempt, last_err, ts, company_id, rid_item, run_id),
+        )
+
     updated = conn.execute(
         "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",
         (company_id, item_id),
@@ -342,40 +420,49 @@ def reclaim_expired_runs(
     base_backoff_ns: int = DEFAULT_BASE_BACKOFF_NS,
     now_ns: int | None = None,
 ) -> int:
-    """Requeue or dead-letter any running Inbox item whose lease has expired."""
+    """Requeue or dead-letter any running Inbox item (and its co-batched siblings) whose lease has expired."""
     ts = now_ns if now_ns is not None else time_ns()
-    expired = conn.execute(
-        """SELECT item_id, attempt_count
+    expired_runs = conn.execute(
+        """SELECT DISTINCT run_id
              FROM inbox
             WHERE company_id = ?
               AND state = 'running'
+              AND run_id IS NOT NULL
               AND lease_expires_at_ns IS NOT NULL
               AND lease_expires_at_ns <= ?""",
         (company_id, ts),
     ).fetchall()
     reclaimed = 0
-    for row in expired:
-        item_id = str(row["item_id"])
-        attempts = int(row["attempt_count"])
-        if attempts >= max_attempts:
-            new_state = "dead_letter"
-            next_attempt = ts
-        else:
-            new_state = "queued"
-            next_attempt = ts + int(base_backoff_ns) * (2 ** max(0, attempts - 1))
-        conn.execute(
-            """UPDATE inbox
-                  SET state = ?,
-                      run_id = NULL,
-                      fencing_token = NULL,
-                      lease_expires_at_ns = NULL,
-                      next_attempt_at_ns = ?,
-                      last_error = 'lease_expired',
-                      updated_at_ns = ?
-                WHERE company_id = ? AND item_id = ? AND state = 'running'""",
-            (new_state, next_attempt, ts, company_id, item_id),
-        )
-        reclaimed += 1
+    for r_row in expired_runs:
+        rid = str(r_row["run_id"])
+        members = conn.execute(
+            """SELECT item_id, attempt_count
+                 FROM inbox
+                WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
+            (company_id, rid),
+        ).fetchall()
+        for row in members:
+            item_id = str(row["item_id"])
+            attempts = int(row["attempt_count"])
+            if attempts >= max_attempts:
+                new_state = "dead_letter"
+                next_attempt = ts
+            else:
+                new_state = "queued"
+                next_attempt = ts + int(base_backoff_ns) * (2 ** max(0, attempts - 1))
+            conn.execute(
+                """UPDATE inbox
+                      SET state = ?,
+                          run_id = NULL,
+                          fencing_token = NULL,
+                          lease_expires_at_ns = NULL,
+                          next_attempt_at_ns = ?,
+                          last_error = 'lease_expired',
+                          updated_at_ns = ?
+                    WHERE company_id = ? AND item_id = ? AND state IN ('running', 'batched')""",
+                (new_state, next_attempt, ts, company_id, item_id),
+            )
+            reclaimed += 1
     return reclaimed
 
 
@@ -387,7 +474,7 @@ def interrupt_running_items(
     agent_id: str | None = None,
     now_ns: int | None = None,
 ) -> list[str]:
-    """Fence active runs on Pause/Retirement and return interrupted run_ids."""
+    """Fence active runs (primary + co-batched rows) on Pause/Retirement and return interrupted run_ids."""
     ts = now_ns if now_ns is not None else time_ns()
     clauses = ["company_id = ?", "state = 'running'"]
     params: list[Any] = [company_id]
@@ -408,25 +495,45 @@ def interrupt_running_items(
         rid = row["run_id"]
         if rid:
             interrupted_runs.append(str(rid))
-        conn.execute(
-            """UPDATE inbox
-                  SET state = ?,
-                      run_id = NULL,
-                      fencing_token = NULL,
-                      lease_expires_at_ns = NULL,
-                      next_attempt_at_ns = ?,
-                      last_error = ?,
-                      updated_at_ns = ?
-                WHERE company_id = ? AND item_id = ? AND state = 'running'""",
-            (
-                target_state,
-                ts,
-                f"interrupted:{cause_category}",
-                ts,
-                company_id,
-                row["item_id"],
-            ),
-        )
+            conn.execute(
+                """UPDATE inbox
+                      SET state = ?,
+                          run_id = NULL,
+                          fencing_token = NULL,
+                          lease_expires_at_ns = NULL,
+                          next_attempt_at_ns = ?,
+                          last_error = ?,
+                          updated_at_ns = ?
+                    WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
+                (
+                    target_state,
+                    ts,
+                    f"interrupted:{cause_category}",
+                    ts,
+                    company_id,
+                    str(rid),
+                ),
+            )
+        else:
+            conn.execute(
+                """UPDATE inbox
+                      SET state = ?,
+                          run_id = NULL,
+                          fencing_token = NULL,
+                          lease_expires_at_ns = NULL,
+                          next_attempt_at_ns = ?,
+                          last_error = ?,
+                          updated_at_ns = ?
+                    WHERE company_id = ? AND item_id = ? AND state = 'running'""",
+                (
+                    target_state,
+                    ts,
+                    f"interrupted:{cause_category}",
+                    ts,
+                    company_id,
+                    row["item_id"],
+                ),
+            )
     return interrupted_runs
 
 

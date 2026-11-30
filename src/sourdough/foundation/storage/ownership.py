@@ -17,7 +17,7 @@ CORE_TABLE_OWNERS: Mapping[str, frozenset[str]] = {
     "gateway_call": frozenset({"company/gateway.py"}),
     "inbox": frozenset({"company/inbox.py"}),
     "event": frozenset({"company/events.py"}),
-    "routine": frozenset({"company/routines.py"}),
+    "timer": frozenset({"company/timers.py"}),
     "subscription": frozenset({"company/events.py"}),
     "channel": frozenset({"company/interactions.py"}),
     "message": frozenset({"company/interactions.py"}),

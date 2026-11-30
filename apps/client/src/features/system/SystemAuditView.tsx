@@ -209,16 +209,19 @@ export function SystemAuditView({
     },
   }));
 
-  const routines = data.routines ?? [];
+  const timers = data.timers ?? [];
   const subscriptions = data.subscriptions ?? [];
   const schedItems = [
-    ...routines.map((r) => ({
-      id: r.routine_id,
-      owner: r.owner_id,
-      kind: "routine",
-      source: `${r.label} (${Math.round(r.interval_ns / 1_000_000_000)}s)`,
-      due_at_ns: r.next_fire_at_ns,
-      status: r.enabled === 1 ? "enabled" : "disabled",
+    ...timers.map((t) => ({
+      id: t.timer_id,
+      owner: t.owner_id,
+      kind: `timer:${t.timer_kind}`,
+      source:
+        t.timer_kind === "schedule" && typeof t.interval_ns === "number"
+          ? `${t.label} (${Math.round(t.interval_ns / 1_000_000_000)}s)`
+          : `${t.label} (one-shot)`,
+      due_at_ns: t.status === "active" ? t.due_at_ns : null,
+      status: t.status,
     })),
     ...subscriptions.map((s) => ({
       id: s.subscription_id,
@@ -226,7 +229,7 @@ export function SystemAuditView({
       kind: "subscription",
       source: `${s.topic_pattern}${s.resource_filter ? ` (${s.resource_filter})` : ""}`,
       due_at_ns: null as number | null,
-      status: s.enabled === 1 ? "enabled" : "disabled",
+      status: s.enabled === 1 ? "active" : "disabled",
     })),
   ];
   const condById = new Map(schedItems.map((c) => [c.id, c]));
@@ -286,7 +289,7 @@ export function SystemAuditView({
         </Text>
       ),
       status: (
-        <Badge tone={c.status === "enabled" ? "brand" : "neutral"} dot={false}>
+        <Badge tone={c.status === "active" ? "brand" : "neutral"} dot={false}>
           {c.status}
         </Badge>
       ),
@@ -356,18 +359,18 @@ export function SystemAuditView({
     </Card>
   );
 
-  const enabledCount = schedItems.filter((c) => c.status === "enabled").length;
+  const activeCount = schedItems.filter((c) => c.status === "active").length;
   const conditionsCard = (
     <Card
-      title={`Routines & Subscriptions (${enabledCount} enabled / ${schedItems.length} total)`}
+      title={`Timers & Subscriptions (${activeCount} active / ${schedItems.length} total)`}
       variant="raised"
       density="compact"
       className="sd-ledger-card"
     >
       {condRows.length === 0 ? (
-        <Text variant="help">No Routines or Subscriptions registered.</Text>
+        <Text variant="help">No Timers or Subscriptions registered.</Text>
       ) : (
-        <DataTable caption="Routines and subscriptions" columns={condCols} rows={condRows} />
+        <DataTable caption="Timers and subscriptions" columns={condCols} rows={condRows} />
       )}
     </Card>
   );

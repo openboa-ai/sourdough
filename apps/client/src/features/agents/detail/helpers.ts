@@ -10,16 +10,23 @@ export function detailStatusTone(
 }
 
 export function workEventKindForRun(status: string): "task" | "routine" | "review" {
-  if (status === "completed") return "task";
-  if (status === "running" || status === "queued" || status === "waiting") return "routine";
+  if (status === "completed" || status === "done") return "task";
+  if (
+    status === "running" ||
+    status === "batched" ||
+    status === "queued" ||
+    status === "waiting"
+  ) {
+    return "routine";
+  }
   return "review";
 }
 
 export function workEventStateForRun(
   status: string
 ): "running" | "ready" | "waiting" | "failed" | "done" {
-  if (status === "running") return "running";
-  if (status === "completed") return "done";
+  if (status === "running" || status === "batched") return "running";
+  if (status === "completed" || status === "done") return "done";
   if (status === "waiting" || status === "queued") return "waiting";
   if (status === "failed" || status === "cancelled" || status === "fenced") return "failed";
   return "done";
@@ -57,10 +64,11 @@ export function handoffStateTone(
 export function workItemStateTone(
   state: string
 ): "brand" | "warning" | "success" | "danger" | "neutral" {
-  if (state === "running") return "brand";
-  if (state === "due" || state === "scheduled" || state === "waiting") return "warning";
-  if (state === "settled") return "success";
-  if (state === "blocked" || state === "cancelled") return "danger";
+  if (state === "running" || state === "batched") return "brand";
+  if (state === "due" || state === "scheduled" || state === "queued" || state === "waiting")
+    return "warning";
+  if (state === "settled" || state === "done") return "success";
+  if (state === "blocked" || state === "cancelled" || state === "failed") return "danger";
   return "neutral";
 }
 

@@ -20,7 +20,7 @@ CORE_TABLES: frozenset[str] = frozenset(
         "gateway_call",
         "inbox",
         "event",
-        "routine",
+        "timer",
         "subscription",
         "channel",
         "message",
@@ -38,7 +38,7 @@ def load_core_schema_sql() -> str:
 
 
 def initialize_core_schema(conn: sqlite3.Connection) -> None:
-    """Install all 15 canonical STRICT Core OS tables into a fresh SQLite database."""
+    """Install all 16 canonical STRICT Core OS tables into a fresh SQLite database."""
     existing = {
         str(row[0])
         for row in conn.execute(

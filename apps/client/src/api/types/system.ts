@@ -1,4 +1,4 @@
-import type { RoutineItem, SubscriptionItem } from "./agents";
+import type { SubscriptionItem, TimerItem } from "./agents";
 import type { AuditEventItem, RestrictionItem } from "./common";
 
 export interface SystemSafetyProjection {
@@ -167,7 +167,7 @@ export interface SystemAuditProjection {
   as_of_ns: number;
   event_seq: number;
   events: AuditEventItem[];
-  routines?: RoutineItem[];
+  timers?: TimerItem[];
   subscriptions?: SubscriptionItem[];
   active_fences: Array<{
     run_id: string;

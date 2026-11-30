@@ -21,7 +21,7 @@ from sourdough.company import (
     access,
     events,
     inbox,
-    routines,
+    timers,
     workplace,
 )
 from sourdough.errors import AuthorizationRefused, DomainRefused
@@ -82,7 +82,7 @@ class TestGatewayAndAccess(unittest.TestCase):
     def _claim_founder_actor(self) -> tuple[InboxItem, CallerPrincipal]:
         ts = time_ns()
         with write_tx(self.conn):
-            routines.RoutineScheduler().tick(self.conn, self.company_id, now_ns=ts)
+            timers.TimerScheduler().tick(self.conn, self.company_id, now_ns=ts)
             events.EventBus().route(
                 self.conn,
                 self.company_id,
@@ -295,13 +295,11 @@ class TestGatewayAndAccess(unittest.TestCase):
                 store_dir=self.root,
                 role_names=(restricted_role["name"],),
                 principal_id="agent-clerk",
-                routine_interval_seconds=60,
+                timer_interval_seconds=60,
                 now_ns=self.t0,
             )
             clerk_id = hired["principal"]["principal_id"]
-            routines.RoutineScheduler().tick(
-                self.conn, self.company_id, now_ns=self.t0 + 1
-            )
+            timers.TimerScheduler().tick(self.conn, self.company_id, now_ns=self.t0 + 1)
             events.EventBus().route(
                 self.conn,
                 self.company_id,

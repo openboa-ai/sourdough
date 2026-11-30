@@ -107,25 +107,37 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
       item_id: "inb-1",
       agent_id: "agent-quant",
       event_id: "ev-1",
-      topic: "routine:due",
+      topic: "timer:due",
       priority_tier: 1,
       state: "queued",
-      resource_ref: "routine:rtn-1",
+      resource_ref: "timer:tmr-1",
       attempt_count: 1,
       next_attempt_at_ns: 1_700_000_500_000_000_000,
       created_at_ns: 1_700_000_040_000_000_000,
       updated_at_ns: 1_700_000_050_000_000_000,
     },
   ],
-  routines: [
+  timers: [
     {
-      routine_id: "rtn-1",
+      timer_id: "tmr-1",
       owner_id: "agent-quant",
+      timer_kind: "schedule",
       label: "operating",
-      enabled: 1,
+      status: "active",
+      due_at_ns: 1_700_000_500_000_000_000,
       interval_ns: 900_000_000_000,
-      next_fire_at_ns: 1_700_000_500_000_000_000,
       fire_count: 3,
+    },
+    {
+      timer_id: "tmr-2",
+      owner_id: "agent-quant",
+      timer_kind: "follow_up",
+      label: "check-fill",
+      status: "active",
+      due_at_ns: 1_700_000_200_000_000_000,
+      interval_ns: null,
+      payload: { note: "Verify execution receipt" },
+      fire_count: 0,
     },
   ],
   subscriptions: [
@@ -166,7 +178,7 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
   },
   tabs: {
     inbox_items: [],
-    routines: [],
+    timers: [],
     subscriptions: [],
     approvals: [],
     work_decisions: [
@@ -193,7 +205,7 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
         episode_id: "ep-1",
         work_item_id: "wi-retry-1",
         run_id: "run-1",
-        duty_kind: "routine:due",
+        duty_kind: "timer:due",
         outcome_status: "completed",
         active_snapshot_id: "snap_abcdef1234567890",
         summary_text: CANARY_EPISODE_NARRATIVE,
@@ -217,7 +229,7 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
     clearProjectionCache();
   });
 
-  it("renders Always-On runtime binding, Inbox, Routines, Subscriptions, and skills while blocking all private canaries from DOM", () => {
+  it("renders Always-On runtime binding, Inbox, Timers, Subscriptions, and skills while blocking all private canaries from DOM", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(
       () => new Promise(() => undefined)
     );
@@ -232,7 +244,7 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
         <AgentWorkTab
           agentId={SAMPLE_DETAIL.profile.agent_id}
           inboxItems={SAMPLE_DETAIL.inbox ?? []}
-          routines={SAMPLE_DETAIL.routines ?? []}
+          timers={SAMPLE_DETAIL.timers ?? []}
           subscriptions={SAMPLE_DETAIL.subscriptions ?? []}
         />
       </Providers>
@@ -240,13 +252,15 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
 
     const domText = container.textContent ?? "";
 
-    // Positive read-only Inbox, Routine, Subscription & privacy boundary assertions
+    // Positive read-only Inbox, Timer, Subscription & privacy boundary assertions
     expect(domText).toContain("openai · gpt-6-luna (seatbelt)");
     expect(domText).toContain("snap_abcdef1234567890");
     expect(domText).toContain("one_agent · redacted");
     expect(domText).toContain("shared-risk-checklist");
     expect(domText).toContain("Agent Inbox");
-    expect(domText).toContain("Routines");
+    expect(domText).toContain("Timers");
+    expect(domText).toContain("Follow-up · check-fill");
+    expect(domText).toContain("Schedule · operating");
     expect(domText).toContain("Subscriptions");
     expect(domText).toContain("trading:order_filled");
     expect(screen.getByText(/1 active \(2 window wakes\)/)).toBeInTheDocument();

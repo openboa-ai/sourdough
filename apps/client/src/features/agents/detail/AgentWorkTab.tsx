@@ -16,8 +16,8 @@ import {
 } from "@openboa/yogurt";
 import type {
   InboxItemSummary,
-  RoutineItem,
   SubscriptionItem,
+  TimerItem,
 } from "../../../api/types";
 import {
   formatFutureNsWithClock,
@@ -32,14 +32,14 @@ import {
 export interface AgentWorkTabProps {
   agentId: string;
   inboxItems: InboxItemSummary[];
-  routines: RoutineItem[];
+  timers: TimerItem[];
   subscriptions: SubscriptionItem[];
 }
 
 export function AgentWorkTab({
   agentId,
   inboxItems,
-  routines,
+  timers,
   subscriptions,
 }: AgentWorkTabProps) {
   void agentId;
@@ -101,25 +101,32 @@ export function AgentWorkTab({
 
       <div className="sd-split-equal">
         <Card
-          title={`Routines (${routines.length})`}
-          description="Read-only Cron schedules emitting routine:due Events"
+          title={`Timers (${timers.length})`}
+          description="Read-only follow-up and recurring schedule Timers emitting timer:due Events"
           variant="raised"
         >
-          {routines.length === 0 ? (
-            <Text variant="help">No Routines configured for this Agent.</Text>
+          {timers.length === 0 ? (
+            <Text variant="help">No Timers configured for this Agent.</Text>
           ) : (
-            <List label="Agent routines" divided>
-              {routines.map((r) => {
-                const intervalSec = Math.round(r.interval_ns / 1_000_000_000);
+            <List label="Agent timers" divided>
+              {timers.map((t) => {
+                const isSchedule =
+                  t.timer_kind === "schedule" && typeof t.interval_ns === "number";
+                const cadenceText = isSchedule
+                  ? `every ${Math.round((t.interval_ns ?? 0) / 1_000_000_000)}s`
+                  : "one-shot follow-up";
                 return (
-                  <li key={r.routine_id} className="yg-list-item">
+                  <li key={t.timer_id} className="yg-list-item">
                     <RoutineRow
                       routine={{
-                        id: r.routine_id,
-                        title: r.label,
-                        cadence: `${r.routine_id} · every ${intervalSec}s · Fires: ${r.fire_count}`,
-                        state: r.enabled === 1 ? "scheduled" : "paused",
-                        nextRun: formatFutureNsWithClock(r.next_fire_at_ns, "Pending"),
+                        id: t.timer_id,
+                        title: `${t.timer_kind === "follow_up" ? "Follow-up" : "Schedule"} · ${t.label}`,
+                        cadence: `${t.timer_id} · ${cadenceText} · ${t.status} · Fires: ${t.fire_count}`,
+                        state: t.status === "active" ? "scheduled" : "paused",
+                        nextRun:
+                          t.status === "active"
+                            ? formatFutureNsWithClock(t.due_at_ns, "Pending")
+                            : t.status,
                       }}
                     />
                   </li>

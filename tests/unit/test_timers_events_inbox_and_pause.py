@@ -1,4 +1,4 @@
-"""Tests for Routine (Cron), Event Bus (Fan-out + single offset), Actor Inbox, and Pause."""
+"""Tests for Timers (follow_up & schedule), Event Bus (Fan-out + single offset), Batched Actor Inbox, and Pause."""
 
 from __future__ import annotations
 
@@ -7,16 +7,21 @@ import unittest
 from pathlib import Path
 from time import time_ns
 
+from sourdough.agent.runner import build_shift_user_prompt
 from sourdough.company import (
     CompanyGateway,
     InMemoryCompanyVault,
     access,
     events,
     inbox,
-    routines,
+    timers,
     workplace,
 )
-from sourdough.foundation.contracts import CallerPrincipal, RunOutcome
+from sourdough.foundation.contracts import (
+    CallerPrincipal,
+    CapabilityCatalog,
+    RunOutcome,
+)
 from sourdough.foundation.storage import (
     configure_writer_connection,
     connect_sqlite,
@@ -25,7 +30,7 @@ from sourdough.foundation.storage import (
 )
 
 
-class TestRoutinesEventsInboxAndPause(unittest.TestCase):
+class TestTimersEventsInboxAndPause(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -53,7 +58,7 @@ class TestRoutinesEventsInboxAndPause(unittest.TestCase):
         self.board_id = founded["board"]["principal_id"]
         self.founder_id = founded["founder"]["principal_id"]
         self.board = CallerPrincipal(self.company_id, self.board_id, "board")
-        self.scheduler = routines.RoutineScheduler()
+        self.scheduler = timers.TimerScheduler()
         self.bus = events.EventBus()
 
     def tearDown(self) -> None:
@@ -206,25 +211,89 @@ class TestRoutinesEventsInboxAndPause(unittest.TestCase):
             ev["seq"],
         )
 
-    def test_cron_routine_pause_coalesce_single_catchup(self) -> None:
+    def test_follow_up_oneshot_timer_fires_once_with_note_and_transitions_done(
+        self,
+    ) -> None:
+        with write_tx(self.conn):
+            # Cancel default schedule timer so we isolate the follow_up timer cleanly.
+            for t in timers.list_timers(self.conn, self.company_id):
+                timers.cancel_timer(
+                    self.conn, self.company_id, t["timer_id"], now_ns=self.t0
+                )
+            fu = timers.create_timer(
+                self.conn,
+                self.company_id,
+                owner_id=self.founder_id,
+                timer_kind="follow_up",
+                label="recheck_deployment",
+                due_at_ns=self.t0 + 120 * 10**9,
+                payload={"note": "Check whether settlement batch cleared"},
+                created_by=self.founder_id,
+                now_ns=self.t0,
+            )
+            self.assertEqual(fu["status"], "active")
+            self.assertIsNone(fu["interval_ns"])
+
+            # Before deadline -> fires 0.
+            self.assertEqual(
+                self.scheduler.tick(
+                    self.conn, self.company_id, now_ns=self.t0 + 60 * 10**9
+                ),
+                0,
+            )
+
+            # At/past deadline -> fires once and marks status='done'!
+            fired = self.scheduler.tick(
+                self.conn, self.company_id, now_ns=self.t0 + 120 * 10**9
+            )
+            routed = self.bus.route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 120 * 10**9,
+            )
+        self.assertEqual(fired, 1)
+        self.assertEqual(routed, 1)
+
+        updated = timers.get_timer(self.conn, self.company_id, fu["timer_id"])
+        self.assertEqual(updated["status"], "done")
+        self.assertEqual(updated["fire_count"], 1)
+
+        queued = inbox.list_inbox(self.conn, self.company_id, states=("queued",))
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0]["topic"], "timer:due")
+        self.assertEqual(queued[0]["resource_ref"], f"timer:{fu['timer_id']}")
+        ev_payload = queued[0]["payload"]["event_payload"]
+        self.assertEqual(ev_payload["timer_kind"], "follow_up")
+        self.assertEqual(ev_payload["note"], "Check whether settlement batch cleared")
+
+        # Future ticks NEVER fire the completed one-shot timer again.
+        with write_tx(self.conn):
+            self.assertEqual(
+                self.scheduler.tick(
+                    self.conn, self.company_id, now_ns=self.t0 + 600 * 10**9
+                ),
+                0,
+            )
+
+    def test_schedule_timer_pause_coalesce_single_catchup(self) -> None:
         interval = 60 * 10**9
         with write_tx(self.conn):
-            # Disable default operating routine so we isolate this custom routine cleanly.
-            for r in routines.list_routines(self.conn, self.company_id):
-                routines.disable_routine(
-                    self.conn, self.company_id, r["routine_id"], now_ns=self.t0
+            for t in timers.list_timers(self.conn, self.company_id):
+                timers.cancel_timer(
+                    self.conn, self.company_id, t["timer_id"], now_ns=self.t0
                 )
-            rtn = routines.upsert_routine(
+            sched = timers.upsert_schedule_timer(
                 self.conn,
                 self.company_id,
                 owner_id=self.founder_id,
                 label="periodic_check",
                 interval_ns=interval,
                 created_by=self.founder_id,
-                next_fire_at_ns=self.t0 + interval,
+                due_at_ns=self.t0 + interval,
                 now_ns=self.t0,
             )
-            # Simulate 10 intervals of downtime -> emits AT MOST 1 catch-up routine:due Event!
+            # Simulate 10 intervals of downtime -> emits AT MOST 1 catch-up timer:due Event!
             fired = self.scheduler.tick(
                 self.conn,
                 self.company_id,
@@ -240,15 +309,258 @@ class TestRoutinesEventsInboxAndPause(unittest.TestCase):
         self.assertEqual(routed, 1)
         queued = inbox.list_inbox(self.conn, self.company_id, states=("queued",))
         self.assertEqual(len(queued), 1)
-        self.assertEqual(queued[0]["topic"], "routine:due")
-        self.assertEqual(queued[0]["resource_ref"], f"routine:{rtn['routine_id']}")
+        self.assertEqual(queued[0]["topic"], "timer:due")
+        self.assertEqual(queued[0]["resource_ref"], f"timer:{sched['timer_id']}")
+        self.assertEqual(
+            queued[0]["payload"]["event_payload"]["timer_kind"], "schedule"
+        )
 
-        # Next tick at same timestamp fires 0 (next_fire_at_ns jumped cleanly ahead to t0 + 11*interval).
+        # Next tick at same timestamp fires 0 (due_at_ns jumped cleanly ahead to t0 + 11*interval).
         with write_tx(self.conn):
             fired_again = self.scheduler.tick(
                 self.conn, self.company_id, now_ns=self.t0 + 10 * interval + 1
             )
         self.assertEqual(fired_again, 0)
+
+    def test_timer_cancel_self_allowed_and_cross_agent_denied(self) -> None:
+        """Stage 3 verifies actual DB owner_id so timer.manage.self cannot cancel another agent's timer."""
+        now = time_ns()
+        with write_tx(self.conn):
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.founder_id,
+                display_name="Bob",
+                title="Analyst",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                principal_id="agent-bob",
+                timer_interval_seconds=60,
+                now_ns=now,
+            )
+            bob_id = hired["principal"]["principal_id"]
+            founder_timer = timers.create_timer(
+                self.conn,
+                self.company_id,
+                owner_id=self.founder_id,
+                timer_kind="follow_up",
+                label="founder_private_reminder",
+                due_at_ns=now + 300 * 10**9,
+                created_by=self.founder_id,
+                now_ns=now,
+            )
+            self.scheduler.tick(self.conn, self.company_id, now_ns=now + 1)
+            self.bus.route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=now + 1,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=bob_id, now_ns=now + 1
+            )
+        assert claimed is not None
+        bob_item, _ = claimed
+        bob = CallerPrincipal(
+            self.company_id,
+            bob_id,
+            "agent",
+            run_id=bob_item.run_id,
+            fencing_token=bob_item.fencing_token,
+        )
+
+        # Bob creates his own follow_up timer via Gateway -> allowed via timer.manage.self.
+        created = self.gw.call(
+            bob,
+            "timer.create",
+            {
+                "timer_kind": "follow_up",
+                "label": "bob_self_check",
+                "delay_seconds": 180,
+                "note": "Check back later",
+            },
+            call_id="c-bob-tmr-create",
+        )
+        self.assertTrue(created.ok, created)
+        bob_timer_id = created.data["timer"]["timer_id"]  # type: ignore[index]
+
+        # Bob tries to cancel Founder's timer -> Stage 3 checks DB owner_id -> policy_denied!
+        denied = self.gw.call(
+            bob,
+            "timer.cancel",
+            {"timer_id": founder_timer["timer_id"]},
+            call_id="c-bob-cancel-founder",
+        )
+        self.assertFalse(denied.ok)
+        self.assertEqual(denied.code, "policy_denied")
+
+        # Bob cancels his own timer -> allowed!
+        ok_cancel = self.gw.call(
+            bob,
+            "timer.cancel",
+            {"timer_id": bob_timer_id},
+            call_id="c-bob-cancel-self",
+        )
+        self.assertTrue(ok_cancel.ok, ok_cancel)
+        self.assertEqual(
+            timers.get_timer(self.conn, self.company_id, bob_timer_id)["status"],
+            "cancelled",
+        )
+
+    def test_inbox_batching_claims_multiple_events_in_one_shift_and_completes_atomically(
+        self,
+    ) -> None:
+        """Multiple queued events for one agent claim into a single shift (1 running + N-1 batched) and settle atomically."""
+        with write_tx(self.conn):
+            # Publish 3 rapid Board messages + 1 domain:installed event for Founder before claiming.
+            for idx in range(1, 4):
+                events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="message:posted",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref="channel:board",
+                    payload={"body": f"Burst directive #{idx}"},
+                    occurred_at_ns=self.t0 + idx,
+                )
+            events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="domain:installed",
+                producer_domain="core",
+                actor_id=self.company_id,
+                resource_ref="domain:trading",
+                payload={"domain_name": "trading"},
+                occurred_at_ns=self.t0 + 4,
+            )
+            routed = self.bus.route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 10,
+            )
+            self.assertEqual(routed, 4)
+
+            claimed = inbox.claim_next_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                now_ns=self.t0 + 20,
+                max_batch_size=10,
+            )
+            self.assertIsNotNone(claimed)
+            item, _ = claimed
+
+            # Verify 1 'running' + 3 'batched' under the exact same run_id & fencing_token!
+            self.assertEqual(len(item.bundled_events), 4)
+            self.assertEqual(
+                item.priority_tier, 0
+            )  # Highest priority Board event leads
+            rows = inbox.list_inbox(
+                self.conn, self.company_id, agent_id=self.founder_id
+            )
+            states = sorted(r["state"] for r in rows)
+            self.assertEqual(states, ["batched", "batched", "batched", "running"])
+            self.assertEqual({r["run_id"] for r in rows}, {item.run_id})
+            self.assertEqual({r["fencing_token"] for r in rows}, {item.fencing_token})
+
+            # Verify Runner prompt includes all 4 bundled events cleanly.
+            prompt = build_shift_user_prompt(item, CapabilityCatalog((), ()))
+            self.assertIn("Inbox Batch: 4 queued events", prompt)
+            self.assertIn("Burst directive #1", prompt)
+            self.assertIn("Burst directive #3", prompt)
+            self.assertIn("domain:installed", prompt)
+
+            # Completing the single shift marks BOTH 'running' and all 'batched' siblings 'done' atomically!
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=item.item_id,
+                run_id=item.run_id,
+                outcome=RunOutcome("completed", 300, 0, 80, 1),
+                now_ns=self.t0 + 30,
+            )
+
+        rows_after = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=self.founder_id
+        )
+        self.assertEqual([r["state"] for r in rows_after], ["done"] * 4)
+
+    def test_inbox_batching_pause_interrupt_and_lease_reclaim_restore_batched_siblings(
+        self,
+    ) -> None:
+        """Both Pause interruption and lease expiry reclamation restore 'running' AND all 'batched' siblings together."""
+        with write_tx(self.conn):
+            for idx in range(1, 4):
+                events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="message:posted",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref="channel:board",
+                    payload={"body": f"Msg {idx}"},
+                    occurred_at_ns=self.t0 + idx,
+                )
+            self.bus.route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 10,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                now_ns=self.t0 + 20,
+                lease_duration_ns=5 * 10**9,
+            )
+            assert claimed is not None
+            item, _ = claimed
+            self.assertEqual(len(item.bundled_events), 3)
+
+            # 1. Lease expiry reclaims ALL 3 items ('running' + 2 'batched') back to 'queued'.
+            reclaimed = inbox.reclaim_expired_runs(
+                self.conn, self.company_id, now_ns=self.t0 + 30 * 10**9
+            )
+            self.assertEqual(reclaimed, 3)
+            after_reclaim = inbox.list_inbox(
+                self.conn, self.company_id, agent_id=self.founder_id
+            )
+            self.assertEqual([r["state"] for r in after_reclaim], ["queued"] * 3)
+
+            # 2. Re-claim all 3 into one batched run, then interrupt via board_pause -> all 3 back to 'queued'.
+            claimed2 = inbox.claim_next_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                now_ns=self.t0 + 35 * 10**9,
+            )
+            assert claimed2 is not None
+            self.assertEqual(len(claimed2[0].bundled_events), 3)
+
+        r_pause = self.gw.call(
+            self.board,
+            "pause.activate",
+            {
+                "pause_id": "P-BATCH",
+                "cause_category": "board_pause",
+                "reason": "batch pause test",
+            },
+            call_id="c-p-batch",
+        )
+        self.assertTrue(r_pause.ok)
+        after_pause = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=self.founder_id
+        )
+        self.assertEqual([r["state"] for r in after_pause], ["queued"] * 3)
+        self.assertEqual([r["run_id"] for r in after_pause], [None, None, None])
 
     def test_waiting_yield_releases_running_lock_and_poison_pill_dead_letter(
         self,

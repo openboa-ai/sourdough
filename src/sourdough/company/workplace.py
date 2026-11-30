@@ -1,9 +1,9 @@
 """Company founding and Joiner/Mover/Leaver (JML) staffing orchestration.
 
-Zero 'onboarding' special path: founding seeds Company Charter, baseline channels, Founder's
-initial Routine (due immediately), and broadcast Subscriptions. Newly hired employees get
-their direct channel, baseline Grants, optional Routine, and start their Event offset at
-latest_event_seq (zero historical replay flood).
+Zero special onboarding path: founding seeds Company Charter, baseline channels, Founder's
+initial operating schedule Timer (due immediately), and broadcast Subscriptions. Newly hired
+employees get their direct channel, baseline Grants, optional Timer, and start their Event
+offset at latest_event_seq (zero historical replay flood).
 """
 
 from __future__ import annotations
@@ -38,15 +38,15 @@ from .interactions import (
     transfer_artifacts_on_retirement,
 )
 from .ledger import post_balanced_journal
-from .routines import disable_agent_routines, upsert_routine
+from .timers import cancel_agent_timers, upsert_schedule_timer
 
-DEFAULT_ROUTINE_INTERVAL_SECONDS = 900
+DEFAULT_TIMER_INTERVAL_SECONDS = 900
 DEFAULT_COMPANY_MANDATE = (
     "Operate as an autonomous company that creates durable value using allocated capital, "
     "authorized Grants, and installed Domain capabilities without waiting for manual Board prompts. "
     "Formulate plans, organize and delegate to specialist staff via Messages when warranted, "
-    "maintain a disciplined recurring Routine, and escalate via Approvals only for decisions "
-    "that exceed delegated authority, budget, or risk boundaries."
+    "maintain disciplined schedule and follow-up Timers, stay quiet when no Board update is needed, "
+    "and escalate via Approvals only for decisions that exceed delegated authority, budget, or risk boundaries."
 )
 
 BOARD_ROLE_ACTIONS: tuple[str, ...] = ("*",)
@@ -71,10 +71,10 @@ FOUNDER_ROLE_ACTIONS: tuple[str, ...] = (
     "approval.create",
     "approval.decide",
     "approval.list",
-    "routine.manage.self",
-    "routine.upsert",
-    "routine.disable",
-    "routine.list",
+    "timer.manage.self",
+    "timer.create",
+    "timer.cancel",
+    "timer.list",
     "subscription.manage.self",
     "subscription.upsert",
     "subscription.disable",
@@ -97,8 +97,8 @@ EMPLOYEE_ROLE_ACTIONS: tuple[str, ...] = (
     "artifact.transfer",
     "approval.create",
     "approval.list",
-    "routine.manage.self",
-    "routine.list",
+    "timer.manage.self",
+    "timer.list",
     "subscription.manage.self",
     "subscription.list",
     "desk.draft.read",
@@ -123,17 +123,17 @@ def found_company(
     service_id: str = "service-system",
     initial_capital_minor: int = 0,
     company_mandate: str | None = None,
-    routine_interval_seconds: int = DEFAULT_ROUTINE_INTERVAL_SECONDS,
+    timer_interval_seconds: int = DEFAULT_TIMER_INTERVAL_SECONDS,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Found a company: Charter, principals, roles/grants, channels, initial Routine & Subscriptions."""
+    """Found a company: Charter, principals, roles/grants, channels, initial Schedule Timer & Subscriptions."""
     ts = now_ns if now_ns is not None else time_ns()
     cid = (company_id or uuid4().hex).strip()
     clean_name = (company_name or "").strip()
     if not clean_name:
         raise DomainRefused("company_name must be non-empty")
-    if type(routine_interval_seconds) is not int or routine_interval_seconds <= 0:
-        raise DomainRefused("routine_interval_seconds must be a positive integer")
+    if type(timer_interval_seconds) is not int or timer_interval_seconds <= 0:
+        raise DomainRefused("timer_interval_seconds must be a positive integer")
     resolved_mandate = (company_mandate or "").strip() or DEFAULT_COMPANY_MANDATE
 
     company_principal = create_principal(
@@ -323,14 +323,15 @@ def found_company(
         created_by=board_id,
         now_ns=ts,
     )
-    # Initial Cron Routine due immediately -> emits Event(routine:due) on first tick!
-    initial_routine = upsert_routine(
+    # Initial recurring Schedule Timer due immediately -> emits Event(timer:due) on first tick!
+    initial_timer = upsert_schedule_timer(
         conn,
         cid,
         owner_id=founder_id,
         label="operating",
-        interval_ns=routine_interval_seconds * 1_000_000_000,
-        next_fire_at_ns=ts,
+        interval_ns=timer_interval_seconds * 1_000_000_000,
+        due_at_ns=ts,
+        note="Standing company operating cadence: review Charter, live projections, and active priorities.",
         created_by=board_id,
         now_ns=ts,
     )
@@ -340,7 +341,7 @@ def found_company(
         "board": board_principal,
         "service": service_principal,
         "founder": founder_principal,
-        "routine": initial_routine,
+        "timer": initial_timer,
     }
 
 
@@ -357,10 +358,10 @@ def hire_employee(
     manager_id: str | None = None,
     principal_id: str | None = None,
     extra_direct_grants: Sequence[tuple[str, str]] = (),
-    routine_interval_seconds: int | None = None,
+    timer_interval_seconds: int | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Joiner flow: create agent principal at latest event offset, attenuated Grants, DM channel, optional Routine."""
+    """Joiner flow: create agent principal at latest event offset, attenuated Grants, DM channel, optional Timer."""
     ts = now_ns if now_ns is not None else time_ns()
     pid = (principal_id or f"agent-{uuid4().hex[:10]}").strip()
     desk_path = str((store_dir.absolute() / "desks" / pid).absolute())
@@ -424,17 +425,17 @@ def hire_employee(
         now_ns=ts,
     )
 
-    seeded_routine = None
-    if routine_interval_seconds is not None:
-        if type(routine_interval_seconds) is not int or routine_interval_seconds <= 0:
-            raise DomainRefused("routine_interval_seconds must be a positive integer")
-        seeded_routine = upsert_routine(
+    seeded_timer = None
+    if timer_interval_seconds is not None:
+        if type(timer_interval_seconds) is not int or timer_interval_seconds <= 0:
+            raise DomainRefused("timer_interval_seconds must be a positive integer")
+        seeded_timer = upsert_schedule_timer(
             conn,
             company_id,
             owner_id=pid,
             label="operating",
-            interval_ns=routine_interval_seconds * 1_000_000_000,
-            next_fire_at_ns=ts,
+            interval_ns=timer_interval_seconds * 1_000_000_000,
+            due_at_ns=ts,
             created_by=hired_by,
             now_ns=ts,
         )
@@ -443,7 +444,7 @@ def hire_employee(
         "principal": agent,
         "grants": grants,
         "dm_channel": dm_channel,
-        "routine": seeded_routine,
+        "timer": seeded_timer,
     }
 
 
@@ -525,7 +526,7 @@ def retire_employee(
     custodian_fallback_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Leaver flow: retire principal, revoke grants, disable routines/subscriptions, cancel/interrupt inbox, preserve artifacts."""
+    """Leaver flow: retire principal, revoke grants, cancel timers/disable subscriptions, cancel/interrupt inbox, preserve artifacts."""
     ts = now_ns if now_ns is not None else time_ns()
     target = get_principal(conn, company_id, principal_id)
     if target["kind"] != "agent":
@@ -540,9 +541,7 @@ def retire_employee(
     revoked_grants = revoke_all_principal_grants(
         conn, company_id, principal_id, now_ns=ts
     )
-    disabled_routines = disable_agent_routines(
-        conn, company_id, principal_id, now_ns=ts
-    )
+    cancelled_timers = cancel_agent_timers(conn, company_id, principal_id, now_ns=ts)
     disabled_subscriptions = disable_agent_subscriptions(
         conn, company_id, principal_id, now_ns=ts
     )
@@ -567,7 +566,7 @@ def retire_employee(
         "principal": retired,
         "retired_by": retired_by,
         "revoked_grants": revoked_grants,
-        "disabled_routines": disabled_routines,
+        "cancelled_timers": cancelled_timers,
         "disabled_subscriptions": disabled_subscriptions,
         "cancelled_queued": cancelled_queued,
         "interrupted_runs": interrupted_runs,
@@ -610,7 +609,7 @@ def build_desk_projection_spec(
 __all__ = [
     "BOARD_ROLE_ACTIONS",
     "DEFAULT_COMPANY_MANDATE",
-    "DEFAULT_ROUTINE_INTERVAL_SECONDS",
+    "DEFAULT_TIMER_INTERVAL_SECONDS",
     "EMPLOYEE_ROLE_ACTIONS",
     "FOUNDER_ROLE_ACTIONS",
     "build_desk_projection_spec",

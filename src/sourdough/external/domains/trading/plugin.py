@@ -3,7 +3,7 @@
 Invariants:
 - 0% RBAC / Grant checks (Company Gateway enforces all permissions)
 - 0% LLM shift loops (Agent Zone owns Runner)
-- 0% schedulers / timers (Company RoutineScheduler & EventBus own schedules and routing)
+- 0% schedulers / timers (Company TimerScheduler & EventBus own timers and routing)
 - 0% CompanyVault / raw secrets (Company Gateway injects MaskedSecret into Connector)
 - Writes strictly to trading_* tables via DomainContext.
 """

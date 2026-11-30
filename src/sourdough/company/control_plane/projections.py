@@ -14,7 +14,7 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from .. import access, events, inbox, interactions, ledger, routines
+from .. import access, events, inbox, interactions, ledger, timers
 from ..gateway import CompanyGateway
 from .protocol import CONTROL_PLANE_VERSION
 
@@ -183,7 +183,7 @@ def build_agents_graph_projection(
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
     agents = access.list_principals(conn, company_id, kind="agent")
     all_inbox = inbox.list_inbox(conn, company_id, limit=300)
-    all_routines = routines.list_routines(conn, company_id)
+    all_timers = timers.list_timers(conn, company_id)
     all_subscriptions = events.list_subscriptions(conn, company_id)
     all_artifacts = interactions.list_artifacts(conn, company_id)
     roles = access.list_roles(conn, company_id)
@@ -192,9 +192,9 @@ def build_agents_graph_projection(
     for item in all_inbox:
         inbox_by_agent[str(item["agent_id"])].append(item)
 
-    routines_by_owner: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rtn in all_routines:
-        routines_by_owner[str(rtn["owner_id"])].append(rtn)
+    timers_by_owner: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tmr in all_timers:
+        timers_by_owner[str(tmr["owner_id"])].append(tmr)
 
     subs_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for sub in all_subscriptions:
@@ -211,8 +211,8 @@ def build_agents_graph_projection(
         running = next((q for q in agent_inbox if q["state"] == "running"), None)
         waiting = next((q for q in agent_inbox if q["state"] == "waiting"), None)
         queued_items = [q for q in agent_inbox if q["state"] == "queued"]
-        agent_routines = [
-            r for r in routines_by_owner.get(aid, []) if int(r["enabled"]) == 1
+        agent_timers = [
+            t for t in timers_by_owner.get(aid, []) if str(t["status"]) == "active"
         ]
         agent_subs = [s for s in subs_by_agent.get(aid, []) if int(s["enabled"]) == 1]
         agent_roles = _roles_for_agent(conn, company_id, aid)
@@ -225,9 +225,13 @@ def build_agents_graph_projection(
         current_task = ""
         active_run = None
         if running is not None:
-            current_task = (
-                f"{running['topic']} ({running['resource_ref'] or 'company'})"
+            batched_count = sum(
+                1
+                for q in agent_inbox
+                if q["state"] == "batched" and q.get("run_id") == running.get("run_id")
             )
+            batch_suffix = f" (+{batched_count} batched)" if batched_count > 0 else ""
+            current_task = f"{running['topic']} ({running['resource_ref'] or 'company'}){batch_suffix}"
             active_run = {
                 "run_id": str(running["run_id"] or ""),
                 "item_id": str(running["item_id"]),
@@ -244,8 +248,8 @@ def build_agents_graph_projection(
             current_task = "Paused (company:all)"
         else:
             parts: list[str] = []
-            if agent_routines:
-                parts.append(f"{len(agent_routines)} routine(s)")
+            if agent_timers:
+                parts.append(f"{len(agent_timers)} timer(s)")
             if agent_subs:
                 parts.append(f"{len(agent_subs)} subscription(s)")
             current_task = ", ".join(parts) if parts else "Ready"
@@ -269,10 +273,10 @@ def build_agents_graph_projection(
                 "runtime_binding": agent.get("runtime_binding"),
                 "last_event_seq": int(agent.get("last_event_seq") or 0),
                 "queued_count": len(queued_items),
-                "routines_count": len(agent_routines),
+                "timers_count": len(agent_timers),
                 "subscriptions_count": len(agent_subs),
                 "inbox_items": queued_items[:10],
-                "routines": agent_routines,
+                "timers": agent_timers,
                 "subscriptions": agent_subs,
                 "monthly_budget_minor": 0,
                 "private_draft_count": 0,
@@ -301,9 +305,11 @@ def build_agents_graph_projection(
             for r in roles
         ],
         "inbox": [
-            q for q in all_inbox if q["state"] in ("running", "queued", "waiting")
+            q
+            for q in all_inbox
+            if q["state"] in ("running", "batched", "queued", "waiting")
         ],
-        "routines": [r for r in all_routines if int(r["enabled"]) == 1],
+        "timers": [t for t in all_timers if str(t["status"]) == "active"],
         "subscriptions": [s for s in all_subscriptions if int(s["enabled"]) == 1],
         "nodes": nodes,
         "edges": [],
@@ -321,7 +327,7 @@ def build_agent_detail_projection(
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
     agent_inbox = inbox.list_inbox(conn, company_id, agent_id=agent_id, limit=100)
-    agent_routines = routines.list_routines(conn, company_id, owner_id=agent_id)
+    agent_timers = timers.list_timers(conn, company_id, owner_id=agent_id)
     agent_subs = events.list_subscriptions(conn, company_id, agent_id=agent_id)
     grants = access.list_active_grants(conn, company_id, agent_id, now_ns=now)
     role_names = sorted({str(g["role_name"]) for g in grants if g.get("role_name")})
@@ -424,7 +430,7 @@ def build_agent_detail_projection(
             for g in grants
         ],
         "inbox": agent_inbox,
-        "routines": agent_routines,
+        "timers": agent_timers,
         "subscriptions": agent_subs,
         "desk_workspace": {
             "execution_profile": str(binding.get("profile_id") or "default"),
@@ -468,7 +474,7 @@ def build_agent_detail_projection(
                 }
                 for q in agent_inbox
             ],
-            "routines": agent_routines,
+            "timers": agent_timers,
             "subscriptions": agent_subs,
             "interactions_and_talks": [
                 {
@@ -854,7 +860,7 @@ def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[st
             LIMIT 200""",
         (company_id,),
     ).fetchall()
-    all_routines = routines.list_routines(conn, company_id)
+    all_timers = timers.list_timers(conn, company_id)
     all_subs = events.list_subscriptions(conn, company_id)
     running = inbox.list_inbox(conn, company_id, states=("running",))
     boards = access.list_principals(conn, company_id, kind="board")
@@ -877,7 +883,7 @@ def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[st
             for e in reversed(ev_rows)
         ],
         "gateway_calls": [dict(r) for r in gw_rows],
-        "routines": all_routines,
+        "timers": all_timers,
         "subscriptions": all_subs,
         "active_fences": [
             {

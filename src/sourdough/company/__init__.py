@@ -1,4 +1,4 @@
-"""Zone 2: Company OS (Identity, Gateway+Vault, Routine, EventBus, Inbox, Interactions, Ledger, Control Plane)."""
+"""Zone 2: Company OS (Identity, Gateway+Vault, Timer, EventBus, Inbox, Interactions, Ledger, Control Plane)."""
 
 from . import (
     access,
@@ -6,7 +6,7 @@ from . import (
     inbox,
     interactions,
     ledger,
-    routines,
+    timers,
     workplace,
 )
 from .control_plane import (
@@ -35,6 +35,6 @@ __all__ = [
     "inbox",
     "interactions",
     "ledger",
-    "routines",
+    "timers",
     "workplace",
 ]

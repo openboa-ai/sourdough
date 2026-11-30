@@ -42,14 +42,16 @@ export interface InboxItemSummary {
   updated_at_ns: number;
 }
 
-export interface RoutineItem {
-  routine_id: string;
+export interface TimerItem {
+  timer_id: string;
   company_id?: string;
   owner_id: string;
+  timer_kind: "follow_up" | "schedule" | string;
   label: string;
-  enabled: number;
-  interval_ns: number;
-  next_fire_at_ns: number;
+  status: "active" | "done" | "cancelled" | string;
+  due_at_ns: number;
+  interval_ns?: number | null;
+  payload?: Record<string, unknown>;
   fire_count: number;
   created_by?: string;
   created_at_ns?: number;
@@ -153,7 +155,7 @@ export interface AgentsGraphProjection {
   company_control?: CompanyControlSummary;
   roles_summary?: Array<{ role_id: string; name: string; action_count: number }>;
   inbox?: InboxItemSummary[];
-  routines?: RoutineItem[];
+  timers?: TimerItem[];
   subscriptions?: SubscriptionItem[];
   nodes: AgentNodeItem[];
   edges: AgentEdgeItem[];
@@ -251,7 +253,7 @@ export interface AgentDetailProjection {
   event_seq: number;
   company_control?: CompanyControlSummary;
   inbox?: InboxItemSummary[];
-  routines?: RoutineItem[];
+  timers?: TimerItem[];
   subscriptions?: SubscriptionItem[];
   active_grants?: Array<{
     grant_id: string;
@@ -294,7 +296,7 @@ export interface AgentDetailProjection {
   };
   tabs: {
     inbox_items?: InboxItemSummary[];
-    routines?: RoutineItem[];
+    timers?: TimerItem[];
     subscriptions?: SubscriptionItem[];
     approvals?: AgentApprovalItem[];
     work_decisions?: AgentWorkDecisionItem[];

@@ -1,5 +1,5 @@
 -- Canonical Sourdough Core OS schema (16 normalized STRICT SQLite tables).
--- Routine (Cron) -> Event Bus (Append-Only Log + Stateless Filters) -> Inbox (Single Actor Mailbox per Agent).
+-- Timer (Follow-up & Schedule) -> Event Bus (Append-Only Log + Stateless Filters) -> Inbox (Single Actor Mailbox with Batching).
 
 -- ============================================================================
 -- 1. IDENTITY & POLICY (Part 1: principal, role)
@@ -181,7 +181,7 @@ CREATE INDEX idx_gateway_call_outbox
     WHERE effect_state IN ('prepared', 'dispatch_started', 'outcome_unknown');
 
 -- ============================================================================
--- 4. ROUTINE (Cron) & EVENT BUS (Append-Only Log + Stateless Subscription Filters)
+-- 4. TIMER (Follow-up & Schedule) & EVENT BUS (Append-Only Log + Stateless Filters)
 -- ============================================================================
 
 CREATE TABLE event (
@@ -208,25 +208,36 @@ CREATE UNIQUE INDEX idx_event_source_dedupe
 CREATE INDEX idx_event_topic_seq
     ON event(company_id, topic, seq);
 
--- Cron-style schedule producer: emits Event(topic='routine:due') when due.
--- Missed intervals during Pause automatically coalesce to 1 catch-up event.
-CREATE TABLE routine (
-    routine_id      TEXT PRIMARY KEY,
-    company_id      TEXT NOT NULL REFERENCES principal(principal_id),
-    owner_id        TEXT NOT NULL REFERENCES principal(principal_id),
-    label           TEXT NOT NULL,
-    enabled         INTEGER NOT NULL CHECK (enabled IN (0, 1)) DEFAULT 1,
-    interval_ns     INTEGER NOT NULL CHECK (interval_ns > 0),
-    next_fire_at_ns INTEGER NOT NULL,
-    fire_count      INTEGER NOT NULL DEFAULT 0,
-    created_by      TEXT NOT NULL REFERENCES principal(principal_id),
-    created_at_ns   INTEGER NOT NULL,
-    updated_at_ns   INTEGER NOT NULL,
-    UNIQUE (company_id, owner_id, label)
+-- Durable timer store separate from Inbox (Inbox holds only immediately actionable events).
+-- Supports one-shot follow_ups (status -> 'done' on fire) and recurring schedules
+-- (due_at_ns advanced to next occurrence with automatic Pause/downtime catch-up coalescing).
+CREATE TABLE timer (
+    timer_id      TEXT PRIMARY KEY,
+    company_id    TEXT NOT NULL REFERENCES principal(principal_id),
+    owner_id      TEXT NOT NULL REFERENCES principal(principal_id),
+    timer_kind    TEXT NOT NULL CHECK (timer_kind IN ('follow_up', 'schedule')),
+    label         TEXT NOT NULL,
+    status        TEXT NOT NULL CHECK (status IN ('active', 'done', 'cancelled')) DEFAULT 'active',
+    due_at_ns     INTEGER NOT NULL,
+    interval_ns   INTEGER,
+    payload_json  TEXT NOT NULL DEFAULT '{}',
+    fire_count    INTEGER NOT NULL DEFAULT 0,
+    created_by    TEXT NOT NULL REFERENCES principal(principal_id),
+    created_at_ns INTEGER NOT NULL,
+    updated_at_ns INTEGER NOT NULL,
+    CHECK (
+        (timer_kind = 'follow_up' AND interval_ns IS NULL)
+        OR (timer_kind = 'schedule' AND interval_ns IS NOT NULL AND interval_ns > 0)
+    )
 ) STRICT;
 
-CREATE INDEX idx_routine_due
-    ON routine(company_id, enabled, next_fire_at_ns);
+CREATE UNIQUE INDEX idx_timer_active_schedule_label
+    ON timer(company_id, owner_id, label)
+    WHERE status = 'active' AND timer_kind = 'schedule';
+CREATE INDEX idx_timer_due
+    ON timer(company_id, status, due_at_ns);
+CREATE INDEX idx_timer_owner
+    ON timer(company_id, owner_id, status);
 
 -- Stateless broadcast subscription filters per agent.
 -- Consumer offset lives 1-per-agent on principal.last_event_seq; direct target_ids
@@ -251,6 +262,7 @@ CREATE INDEX idx_subscription_agent
 -- ============================================================================
 -- 3. AGENT INBOX (Single Actor Mailbox per Agent; Desk is FS, Runner is stateless)
 -- Every inbox item references a committed Event row; at most one item per (agent, event).
+-- Multiple due items for the same agent batch under one run_id (1 'running' + sibling 'batched').
 -- ============================================================================
 
 CREATE TABLE inbox (
@@ -260,7 +272,7 @@ CREATE TABLE inbox (
     event_id             TEXT NOT NULL,
     topic                TEXT NOT NULL,
     priority_tier        INTEGER NOT NULL CHECK (priority_tier BETWEEN 0 AND 4),
-    state                TEXT NOT NULL CHECK (state IN ('queued', 'running', 'waiting', 'done', 'failed', 'cancelled', 'dead_letter')) DEFAULT 'queued',
+    state                TEXT NOT NULL CHECK (state IN ('queued', 'running', 'batched', 'waiting', 'done', 'failed', 'cancelled', 'dead_letter')) DEFAULT 'queued',
     resource_ref         TEXT NOT NULL DEFAULT '',
     payload_json         TEXT NOT NULL DEFAULT '{}',
     correlation_id       TEXT NOT NULL,

@@ -335,6 +335,7 @@ class InboxItem:
     loop_depth: int
     run_id: str
     fencing_token: int
+    bundled_events: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)

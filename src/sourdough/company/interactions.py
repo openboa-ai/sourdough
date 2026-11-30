@@ -717,6 +717,7 @@ def decide_approval(
             "status": new_status,
             "requester_id": requester_id,
             "decided_by": decider_id,
+            "request_payload": apr["payload"],
             "resolution": res_data,
         },
         occurred_at_ns=ts,

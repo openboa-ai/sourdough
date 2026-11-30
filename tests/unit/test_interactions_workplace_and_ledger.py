@@ -16,7 +16,7 @@ from sourdough.company import (
     inbox,
     interactions,
     ledger,
-    routines,
+    timers,
     workplace,
 )
 from sourdough.errors import AuthorizationRefused, ConflictRefused, DomainRefused
@@ -202,13 +202,17 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 bob_grants_before,
             )
 
-            # board_approval refuses non-board deciders & enforces revision CAS.
+            # board_approval refuses non-board deciders, enforces revision CAS, and echoes request_payload on decision.
             bapr = interactions.create_approval(
                 self.conn,
                 self.company_id,
                 approval_kind="board_approval",
                 requester_id=self.founder_id,
-                payload={"summary": "Approve budget"},
+                payload={
+                    "summary": "Approve budget",
+                    "deferred_action": "trading.book.open",
+                    "deferred_args": {"book_id": "b-new"},
+                },
             )
             with self.assertRaises(AuthorizationRefused):
                 interactions.decide_approval(
@@ -237,6 +241,23 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 decision="approve",
             )
             self.assertEqual(ok_board["status"], "approved")
+            decided_events = [
+                e
+                for e in events.list_events_after(
+                    self.conn, self.company_id, after_seq=0
+                )
+                if e["topic"] == "approval:decided"
+                and e["resource_ref"] == f"approval:{bapr['approval_id']}"
+            ]
+            self.assertEqual(len(decided_events), 1)
+            self.assertEqual(
+                decided_events[0]["payload"]["request_payload"]["deferred_action"],
+                "trading.book.open",
+            )
+            self.assertEqual(
+                decided_events[0]["payload"]["request_payload"]["deferred_args"],
+                {"book_id": "b-new"},
+            )
 
     def test_mover_and_leaver_jml_custody_preservation(self) -> None:
         with write_tx(self.conn):
@@ -257,7 +278,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
             self.assertEqual(moved["revoked_role_grants"], 1)
             self.assertEqual(moved["active_roles"], ["senior_researcher"])
 
-            routines.upsert_routine(
+            timers.upsert_schedule_timer(
                 self.conn,
                 self.company_id,
                 owner_id=self.alice_id,
@@ -292,11 +313,11 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 access.list_active_grants(self.conn, self.company_id, self.alice_id), []
             )
             self.assertEqual(
-                routines.list_routines(
+                timers.list_timers(
                     self.conn,
                     self.company_id,
                     owner_id=self.alice_id,
-                    enabled_only=True,
+                    active_only=True,
                 ),
                 [],
             )
@@ -375,23 +396,24 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                     ),
                 )
 
-    def test_autonomous_company_charter_routine_and_domain_installed_event(
+    def test_autonomous_company_charter_timer_and_domain_installed_event(
         self,
     ) -> None:
-        """Founding seeds Company Charter, Founder's immediate Routine, broadcast Subscriptions, and zero-flood hiring."""
+        """Founding seeds Company Charter, Founder's immediate schedule Timer, broadcast Subscriptions, and zero-flood hiring."""
         charter = interactions.read_company_charter(
             self.conn, self.company_id, artifact_dir=self.root / "artifacts"
         )
         self.assertIn("autonomous company", charter)
 
-        founder_routines = routines.list_routines(
+        founder_timers = timers.list_timers(
             self.conn, self.company_id, owner_id="agent-founder"
         )
-        self.assertEqual(len(founder_routines), 1)
-        self.assertEqual(founder_routines[0]["label"], "operating")
+        self.assertEqual(len(founder_timers), 1)
+        self.assertEqual(founder_timers[0]["timer_kind"], "schedule")
+        self.assertEqual(founder_timers[0]["label"], "operating")
         self.assertEqual(
-            founder_routines[0]["interval_ns"],
-            workplace.DEFAULT_ROUTINE_INTERVAL_SECONDS * 1_000_000_000,
+            founder_timers[0]["interval_ns"],
+            workplace.DEFAULT_TIMER_INTERVAL_SECONDS * 1_000_000_000,
         )
 
         subs = {
@@ -454,7 +476,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
             )
         )
 
-        # Hired employee starts at latest_event_seq (zero historical replay!) and supports optional Routine.
+        # Hired employee starts at latest_event_seq (zero historical replay!) and supports optional schedule Timer.
         latest_seq = events.latest_event_seq(self.conn, self.company_id)
         with write_tx(self.conn):
             hired = workplace.hire_employee(
@@ -469,17 +491,18 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                     "adapter": "scripted",
                 },
                 store_dir=self.root,
-                routine_interval_seconds=300,
+                timer_interval_seconds=300,
                 now_ns=now + 7_000_000_000,
             )
         self.assertEqual(hired["principal"]["last_event_seq"], latest_seq)
-        emp_routines = routines.list_routines(
+        emp_timers = timers.list_timers(
             self.conn,
             self.company_id,
             owner_id=hired["principal"]["principal_id"],
         )
-        self.assertEqual(len(emp_routines), 1)
-        self.assertEqual(emp_routines[0]["interval_ns"], 300 * 1_000_000_000)
+        self.assertEqual(len(emp_timers), 1)
+        self.assertEqual(emp_timers[0]["timer_kind"], "schedule")
+        self.assertEqual(emp_timers[0]["interval_ns"], 300 * 1_000_000_000)
 
 
 if __name__ == "__main__":

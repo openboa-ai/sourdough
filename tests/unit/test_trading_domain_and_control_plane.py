@@ -23,7 +23,7 @@ from sourdough.company import (
     access,
     events,
     inbox,
-    routines,
+    timers,
 )
 from sourdough.foundation.contracts import CallerPrincipal
 from sourdough.foundation.storage import write_tx
@@ -88,7 +88,7 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                 assert graph is not None
                 self.assertFalse(graph["company_control"]["per_agent_controls_allowed"])
                 self.assertEqual(len(graph["nodes"]), 1)
-                self.assertGreaterEqual(len(graph["routines"]), 1)
+                self.assertGreaterEqual(len(graph["timers"]), 1)
                 self.assertGreaterEqual(len(graph["subscriptions"]), 2)
 
                 # Conditional GET with ETag returns 304.
@@ -194,7 +194,7 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
             try:
                 now = max(t0, time_ns()) + 1
                 with write_tx(service.conn):
-                    routines.RoutineScheduler().tick(service.conn, cid, now_ns=now)
+                    timers.TimerScheduler().tick(service.conn, cid, now_ns=now)
                     events.EventBus().route(
                         service.conn,
                         cid,

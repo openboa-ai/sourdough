@@ -30,7 +30,7 @@ from .company import (
     default_socket_path,
     events,
     inbox,
-    routines,
+    timers,
     workplace,
 )
 from .errors import DomainRefused
@@ -65,7 +65,7 @@ class ResidentRuntimeInfo:
 
 
 class ResidentCompanyService:
-    """Single-writer resident Company OS service owning DB lease, Gateway, RoutineScheduler, EventBus, Inbox Dispatcher, and Control Plane."""
+    """Single-writer resident Company OS service owning DB lease, Gateway, TimerScheduler, EventBus, Inbox Dispatcher, and Control Plane."""
 
     def __init__(
         self,
@@ -110,7 +110,7 @@ class ResidentCompanyService:
         self._gateway: CompanyGateway | None = None
         self._llm_proxy: CompanyLLMProxy | None = None
         self._runner: AgentRunner | None = None
-        self._scheduler = routines.RoutineScheduler()
+        self._scheduler = timers.TimerScheduler()
         self._event_bus = events.EventBus()
         self._dispatcher: inbox.CompanyDispatcher | None = None
         self._daemon: CompanyDaemon | None = None
@@ -122,7 +122,7 @@ class ResidentCompanyService:
 
         self._ticks_completed = 0
         self._runs_executed = 0
-        self._routines_fired = 0
+        self._timers_fired = 0
         self._events_routed = 0
         self._recovered_runs_count = 0
         self._last_tick_at_ns: int | None = None
@@ -178,7 +178,7 @@ class ResidentCompanyService:
             "running": not self._stop.is_set() and self._conn is not None,
             "ticks_completed": self._ticks_completed,
             "runs_executed": self._runs_executed,
-            "routines_fired": self._routines_fired,
+            "timers_fired": self._timers_fired,
             "events_routed": self._events_routed,
             "last_tick_at_ns": self._last_tick_at_ns,
             "last_error": self._last_error,
@@ -374,9 +374,9 @@ class ResidentCompanyService:
         )
 
     def tick_once(self, *, now_ns: int | None = None) -> dict[str, int]:
-        """Execute one deterministic resident tick: reconcile outbox, fire Routines, route Events, run up to one shift."""
+        """Execute one deterministic resident tick: reconcile outbox, fire Timers, route Events, run up to one shift."""
         ts = now_ns if now_ns is not None else time_ns()
-        routines_fired = 0
+        timers_fired = 0
         enqueued = 0
         executed = 0
         reconciled = 0
@@ -389,12 +389,12 @@ class ResidentCompanyService:
                         self.conn, self._company_id, now_ns=ts
                     )
                     self._recovered_runs_count += reclaimed
-                    routines_fired = self._scheduler.tick(
+                    timers_fired = self._scheduler.tick(
                         self.conn,
                         self._company_id,
                         now_ns=ts,
                     )
-                    self._routines_fired += routines_fired
+                    self._timers_fired += timers_fired
                     enqueued = self._event_bus.route(
                         self.conn,
                         self._company_id,
@@ -406,7 +406,7 @@ class ResidentCompanyService:
                 self._last_error = str(exc)
                 self._last_tick_at_ns = ts
                 return {
-                    "routines_fired": 0,
+                    "timers_fired": 0,
                     "enqueued": 0,
                     "executed": 0,
                     "reconciled": reconciled,
@@ -426,7 +426,7 @@ class ResidentCompanyService:
         self._last_good_tick_at_ns = ts
         self._last_error = None
         return {
-            "routines_fired": routines_fired,
+            "timers_fired": timers_fired,
             "enqueued": enqueued,
             "executed": executed,
             "reconciled": reconciled,
@@ -490,7 +490,7 @@ def found_company_store(
     company_id: str | None = None,
     initial_capital_minor: int = 0,
     company_mandate: str | None = None,
-    routine_interval_seconds: int = workplace.DEFAULT_ROUTINE_INTERVAL_SECONDS,
+    timer_interval_seconds: int = workplace.DEFAULT_TIMER_INTERVAL_SECONDS,
     enable_trading_domain: bool = False,
     grant_founder_trading: bool = False,
     lease_dir: Path | None = None,
@@ -518,7 +518,7 @@ def found_company_store(
                     company_id=company_id,
                     initial_capital_minor=initial_capital_minor,
                     company_mandate=company_mandate,
-                    routine_interval_seconds=routine_interval_seconds,
+                    timer_interval_seconds=timer_interval_seconds,
                     now_ns=now_ns,
                 )
             cid = str(founded["company"]["principal_id"])

@@ -136,7 +136,7 @@ def render_agents_markdown(
             "2. Every internal and external action flows strictly through `CompanyGateway`.",
             "3. Never attempt to access company databases, raw secrets, or external endpoints directly.",
             "4. If an action returns `policy_denied` with `requestable: true`, submit a formal `permission` approval via `approval.create`.",
-            "5. Every wake arrives in your single `Inbox` as an `Event` (`routine:due`, direct/mentioned `message:posted`, `approval:*`, or subscribed broadcast): treat it as a level-triggered hint and read authoritative live state before acting.",
+            "5. Every wake arrives in your single `Inbox` as one or more batched `Event`s (`timer:due` from a `follow_up` or `schedule` Timer, direct/mentioned `message:posted`, `approval:*`, or subscribed broadcast): treat every Event as a level-triggered hint, read authoritative live state before acting, and default to staying quiet when no Board or teammate message is genuinely needed.",
             "",
             "## Available Skills (`skills/<name>/SKILL.md`)",
         ]

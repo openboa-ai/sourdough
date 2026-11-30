@@ -17,9 +17,9 @@ When you need an action you do not hold, or a decision exceeding your delegated 
 1. Never invent workarounds or bypass Gateway boundaries.
 2. Call `approval.create` with:
    - `approval_kind: "permission"` (for missing action/role grants) or `"board_approval"` (for Board-level governance decisions)
-   - For `"permission"`: `action_pattern` (or `role_id`), narrowest `resource_pattern`, optional `ttl_seconds`, and clear `justification`
-   - For `"board_approval"`: clear `title` and `summary`
-3. When an authorized manager or the Board resolves the approval via `approval.decide`, `Event(topic="approval:decided")` is addressed directly to your `Inbox` (and any approved JIT Grant is issued atomically in the same transaction).
+   - For `"permission"`: `action_pattern` (or `role_id`), narrowest `resource_pattern`, optional `ttl_seconds`, clear `justification`, and optional `deferred_action` + `deferred_args` capturing the exact action you intend to run once approved
+   - For `"board_approval"`: clear `title`, `summary`, and optional `deferred_action` + `deferred_args`
+3. When an authorized manager or the Board resolves the approval via `approval.decide`, `Event(topic="approval:decided")` is addressed directly to your `Inbox`—echoing your original `request_payload` (including any `deferred_action`/`deferred_args`) alongside the resolution—and any approved JIT Grant is issued atomically in the same transaction so you can resume without losing context.
 
 ## Approving Requests & Delegating Roles
 If you hold `role.create`, `grant.issue`, or `approval.decide`:

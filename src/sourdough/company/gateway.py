@@ -47,7 +47,7 @@ from ..foundation.contracts import (
 )
 from ..foundation.storage.db import write_tx
 from ..foundation.storage.schema import install_domain_schema_pack
-from . import access, events, inbox, interactions, ledger, routines, workplace
+from . import access, events, inbox, interactions, ledger, timers, workplace
 from .vault import CompanyVault
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -208,7 +208,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
     "principal.hire": _CoreActionDef(
         CapabilitySpec(
             action="principal.hire",
-            description="Hire a new Agent employee with attenuated role/grant assignment, DM channel, and optional Routine.",
+            description="Hire a new Agent employee with attenuated role/grant assignment, DM channel, and optional schedule Timer.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
@@ -218,7 +218,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
                     "role_names": {"type": "array", "items": {"type": "string"}},
                     "runtime_binding": {"type": "object"},
                     "manager_id": {"type": "string"},
-                    "routine_interval_seconds": {"type": "integer"},
+                    "timer_interval_seconds": {"type": "integer"},
                 },
                 "required": ["display_name", "title", "runtime_binding"],
             },
@@ -533,45 +533,56 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
             },
         )
     ),
-    "routine.upsert": _CoreActionDef(
+    "timer.create": _CoreActionDef(
         CapabilitySpec(
-            action="routine.upsert",
-            description="Create or update a Cron-style recurring Routine that emits routine:due Events.",
+            action="timer.create",
+            description="Create a one-shot follow_up Timer (delay_seconds/due_at_ns) or upsert a recurring schedule Timer (interval_ns/interval_seconds) emitting timer:due Events.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "routine_id": {"type": "string"},
+                    "timer_id": {"type": "string"},
                     "owner_id": {"type": "string"},
+                    "timer_kind": {
+                        "type": "string",
+                        "enum": ["follow_up", "schedule"],
+                    },
                     "label": {"type": "string"},
+                    "delay_seconds": {"type": "integer"},
+                    "due_at_ns": {"type": "integer"},
+                    "interval_seconds": {"type": "integer"},
                     "interval_ns": {"type": "integer"},
-                    "next_fire_at_ns": {"type": "integer"},
-                    "enabled": {"type": "boolean"},
+                    "note": {"type": "string"},
+                    "payload": {"type": "object"},
                 },
-                "required": ["label", "interval_ns"],
+                "required": ["label"],
             },
         )
     ),
-    "routine.disable": _CoreActionDef(
+    "timer.cancel": _CoreActionDef(
         CapabilitySpec(
-            action="routine.disable",
-            description="Disable a recurring Routine.",
+            action="timer.cancel",
+            description="Cancel an active follow_up or schedule Timer.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
-                "properties": {"routine_id": {"type": "string"}},
-                "required": ["routine_id"],
+                "properties": {"timer_id": {"type": "string"}},
+                "required": ["timer_id"],
             },
         )
     ),
-    "routine.list": _CoreActionDef(
+    "timer.list": _CoreActionDef(
         CapabilitySpec(
-            action="routine.list",
-            description="List recurring Routines.",
+            action="timer.list",
+            description="List follow_up and schedule Timers.",
             hints=ActionHints(read_only=True, idempotent=True),
             input_schema={
                 "type": "object",
-                "properties": {"owner_id": {"type": "string"}},
+                "properties": {
+                    "owner_id": {"type": "string"},
+                    "status": {"type": "string"},
+                    "timer_kind": {"type": "string"},
+                },
             },
         )
     ),
@@ -1154,16 +1165,23 @@ class CompanyGateway:
             # Stage 3: Default-deny single-Grant RBAC evaluation.
             rbac_action = self._effective_rbac_action(clean_action, actor, arg_map)
             if (
-                clean_action in ("routine.upsert", "routine.disable")
+                clean_action in ("timer.create", "timer.cancel")
                 and actor.kind == "agent"
             ):
                 owner = str(arg_map.get("owner_id") or actor.principal_id)
+                if clean_action == "timer.cancel" and arg_map.get("timer_id"):
+                    trow = self._conn.execute(
+                        "SELECT owner_id FROM timer WHERE company_id = ? AND timer_id = ?",
+                        (company_id, str(arg_map["timer_id"])),
+                    ).fetchone()
+                    if trow is not None:
+                        owner = str(trow["owner_id"])
                 if owner != actor.principal_id and not access.evaluate_grant(
                     self._conn,
                     company_id,
                     actor.principal_id,
                     clean_action,
-                    f"routine:{owner}",
+                    f"timer:{owner}",
                     now_ns=now,
                 ):
                     resp = GatewayResponse(
@@ -1171,16 +1189,16 @@ class CompanyGateway:
                         call_id=clean_call_id,
                         code="policy_denied",
                         missing_action=clean_action,
-                        resource_ref=f"routine:{owner}",
+                        resource_ref=f"timer:{owner}",
                         requestable=True,
-                        error_message="Agents may only manage their own Routines without delegated authority",
+                        error_message="Agents may only manage their own Timers without delegated authority",
                     )
                     self._record_audit(
                         company_id=company_id,
                         call_id=clean_call_id,
                         actor=actor,
                         action=clean_action,
-                        resource_ref=f"routine:{owner}",
+                        resource_ref=f"timer:{owner}",
                         decision="deny",
                         effect_state="none",
                         idempotency_key=None,
@@ -1470,9 +1488,9 @@ class CompanyGateway:
                         role_names=args.get("role_names") or ("employee",),
                         manager_id=args.get("manager_id"),
                         principal_id=args.get("principal_id"),
-                        routine_interval_seconds=(
-                            int(args["routine_interval_seconds"])
-                            if args.get("routine_interval_seconds") is not None
+                        timer_interval_seconds=(
+                            int(args["timer_interval_seconds"])
+                            if args.get("timer_interval_seconds") is not None
                             else None
                         ),
                         now_ns=now_ns,
@@ -1707,6 +1725,8 @@ class CompanyGateway:
                         "ttl_seconds",
                         "justification",
                         "summary",
+                        "deferred_action",
+                        "deferred_args",
                     ):
                         if key in args and key not in payload:
                             payload[key] = args[key]
@@ -1743,35 +1763,59 @@ class CompanyGateway:
                             approval_kind=args.get("approval_kind"),
                         )
                     }
-                elif action == "routine.upsert":
+                elif action == "timer.create":
                     owner_id = str(args.get("owner_id") or actor.principal_id)
-                    rtn = routines.upsert_routine(
+                    raw_iv_ns = args.get("interval_ns")
+                    raw_iv_sec = args.get("interval_seconds")
+                    resolved_iv: int | None = None
+                    if raw_iv_ns is not None:
+                        resolved_iv = int(raw_iv_ns)
+                    elif raw_iv_sec is not None:
+                        resolved_iv = int(raw_iv_sec) * 1_000_000_000
+                    inferred_kind = str(
+                        args.get("timer_kind")
+                        or ("schedule" if resolved_iv is not None else "follow_up")
+                    )
+                    tmr = timers.create_timer(
                         self._conn,
                         company_id,
                         owner_id=owner_id,
+                        timer_kind=inferred_kind,
                         label=str(args["label"]),
-                        interval_ns=int(args["interval_ns"]),
                         created_by=actor.principal_id,
-                        routine_id=args.get("routine_id"),
-                        next_fire_at_ns=args.get("next_fire_at_ns"),
-                        enabled=bool(args.get("enabled", True)),
+                        due_at_ns=(
+                            int(args["due_at_ns"])
+                            if args.get("due_at_ns") is not None
+                            else None
+                        ),
+                        delay_seconds=(
+                            int(args["delay_seconds"])
+                            if args.get("delay_seconds") is not None
+                            else None
+                        ),
+                        interval_ns=resolved_iv,
+                        payload=args.get("payload"),
+                        note=args.get("note"),
+                        timer_id=args.get("timer_id"),
                         now_ns=now_ns,
                     )
-                    data = {"routine": rtn}
-                elif action == "routine.disable":
-                    rtn = routines.disable_routine(
+                    data = {"timer": tmr}
+                elif action == "timer.cancel":
+                    tmr = timers.cancel_timer(
                         self._conn,
                         company_id,
-                        str(args["routine_id"]),
+                        str(args["timer_id"]),
                         now_ns=now_ns,
                     )
-                    data = {"routine": rtn}
-                elif action == "routine.list":
+                    data = {"timer": tmr}
+                elif action == "timer.list":
                     data = {
-                        "routines": routines.list_routines(
+                        "timers": timers.list_timers(
                             self._conn,
                             company_id,
                             owner_id=args.get("owner_id"),
+                            status=args.get("status"),
+                            timer_kind=args.get("timer_kind"),
                         )
                     }
                 elif action == "subscription.upsert":
@@ -2379,10 +2423,10 @@ class CompanyGateway:
     def _effective_rbac_action(
         action: str, actor: CallerPrincipal, args: Mapping[str, Any]
     ) -> str:
-        if action in ("routine.upsert", "routine.disable") and actor.kind == "agent":
+        if action in ("timer.create", "timer.cancel") and actor.kind == "agent":
             owner = str(args.get("owner_id") or actor.principal_id)
             if owner == actor.principal_id:
-                return "routine.manage.self"
+                return "timer.manage.self"
         if (
             action in ("subscription.upsert", "subscription.disable")
             and actor.kind == "agent"
@@ -2394,8 +2438,8 @@ class CompanyGateway:
 
     @staticmethod
     def _default_capability_resource(action: str, actor: CallerPrincipal) -> str:
-        if action.startswith("routine."):
-            return f"routine:{actor.principal_id}"
+        if action.startswith("timer."):
+            return f"timer:{actor.principal_id}"
         if action.startswith("subscription."):
             return f"subscription:{actor.principal_id}"
         if action.startswith("desk."):
@@ -2417,9 +2461,9 @@ class CompanyGateway:
             return f"artifact:{args['artifact_id']}"
         if action.startswith("approval.") and args.get("approval_id"):
             return f"approval:{args['approval_id']}"
-        if action.startswith("routine."):
+        if action.startswith("timer."):
             owner = str(args.get("owner_id") or actor.principal_id)
-            return f"routine:{owner}"
+            return f"timer:{owner}"
         if action.startswith("subscription."):
             target = str(args.get("agent_id") or actor.principal_id)
             return f"subscription:{target}"

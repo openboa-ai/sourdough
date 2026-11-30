@@ -1,4 +1,4 @@
-"""Connected end-to-end flow proving Routine, Event Bus, single Actor Inbox, Messages, Approvals, and Pause."""
+"""Connected end-to-end flow proving Timers (follow_up & schedule), Event Bus, Batched Actor Inbox, Deferred Approvals, and Pause."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from sourdough.company import (
     inbox,
     interactions,
     ledger,
+    timers,
 )
 from sourdough.external import SandboxVenueConnector, TradingDomain
 from sourdough.foundation.contracts import (
@@ -30,14 +31,17 @@ from sourdough.resident import ResidentCompanyService, found_company_store
 
 class ConnectedFlow(unittest.TestCase):
     def test_end_to_end(self) -> None:
-        """Prove pure Event-first Routine -> Event Bus -> single Actor Inbox across all 3 zones."""
+        """Prove pure Event-first Timer -> Event Bus -> batched Actor Inbox across all 3 zones."""
         t0 = time_ns()
         observed_wakes: list[tuple[str, str, int]] = []
         founder_initialized = [False]
+        followup_seen: list[str] = []
+        board_batch_sizes: list[int] = []
         analyst_id_holder: list[str] = []
         book_id = "book-alpha"
         permission_apr_id_holder: list[str] = []
         transferred_art_id_holder: list[str] = []
+        followup_timer_id_holder: list[str] = []
 
         def scripted_shift(
             item: InboxItem,
@@ -52,15 +56,20 @@ class ConnectedFlow(unittest.TestCase):
             assert "Workplace Operating Rules" in prefix
             assert "## Company Charter" in prefix
 
-            # TRACE 1: Founder wakes autonomously via its initial Routine (topic='routine:due', zero onboarding!).
+            # Handle batched events gracefully if multiple events arrived in one shift.
+            bundled_topics = [str(ev.get("topic")) for ev in item.bundled_events] or [
+                item.topic
+            ]
+
+            # TRACE 1: Founder wakes autonomously via its initial schedule Timer (topic='timer:due').
             if (
                 item.agent_id == "agent-founder"
-                and item.topic == "routine:due"
+                and item.topic == "timer:due"
                 and not founder_initialized[0]
             ):
                 founder_initialized[0] = True
                 skill = desk.read_skill("work-and-wakeups")
-                assert "Routine" in skill and "Inbox" in skill
+                assert "Timer" in skill and "Inbox" in skill
 
                 proj = gateway.call(
                     "domain.projection.read",
@@ -115,29 +124,44 @@ class ConnectedFlow(unittest.TestCase):
                 )
                 assert kickoff.ok
 
-                # Tune Founder's recurring operating Routine to 60s so Pause coalesce test runs cleanly.
-                tuned = gateway.call(
-                    "routine.upsert",
+                # Set a one-shot follow_up Timer with a note to verify onboarding progress!
+                fu = gateway.call(
+                    "timer.create",
                     {
+                        "timer_kind": "follow_up",
+                        "label": "verify_analyst_progress",
+                        "delay_seconds": 3,
+                        "note": "Check Analyst onboarding and permission progress",
+                    },
+                    call_id=f"c-fu-{item.run_id}",
+                )
+                assert fu.ok, fu
+                followup_timer_id_holder.append(fu.data["timer"]["timer_id"])  # type: ignore[index]
+
+                # Tune Founder's recurring operating schedule Timer to 60s so Pause coalesce test runs cleanly.
+                tuned = gateway.call(
+                    "timer.create",
+                    {
+                        "timer_kind": "schedule",
                         "label": "operating",
                         "interval_ns": 60 * 10**9,
                     },
-                    call_id=f"c-rtn-{item.run_id}",
+                    call_id=f"c-sched-{item.run_id}",
                 )
-                assert tuned.ok
+                assert tuned.ok, tuned
 
                 posted = gateway.call(
                     "channel.post",
                     {
                         "channel_id": "board",
-                        "body": "Autonomous founding routine complete: book opened, Analyst hired via DM.",
+                        "body": "Autonomous founding check-in complete: book opened, Analyst hired via DM.",
                     },
                     call_id=f"c-checkin-{item.run_id}",
                 )
                 assert posted.ok
                 return AdapterTurnOutput(
                     status="completed",
-                    final_text="Founder initial routine done",
+                    final_text="Founder initial timer done",
                     input_tokens=800,
                     cached_input_tokens=200,
                     output_tokens=150,
@@ -157,16 +181,18 @@ class ConnectedFlow(unittest.TestCase):
                 )
                 assert sub.ok, sub
 
+                desired_order_args = {
+                    "book_id": book_id,
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 100_000,
+                    "idempotency_key": "e2e-order-1",
+                }
                 # Unauthorized order submit -> policy_denied with requestable=True
                 denied = gateway.call(
                     "trading.order.submit",
-                    {
-                        "book_id": book_id,
-                        "instrument_id": "BTC-USDT",
-                        "side": "buy",
-                        "quantity": 1,
-                        "limit_price_minor": 100_000,
-                    },
+                    desired_order_args,
                     call_id=f"c-denied-ord-{item.run_id}",
                 )
                 assert (
@@ -175,7 +201,7 @@ class ConnectedFlow(unittest.TestCase):
                     and denied.requestable
                 )
 
-                # Request JIT permission via governance-only Approval!
+                # Request JIT permission via governance-only Approval with deferred_action + deferred_args!
                 apr = gateway.call(
                     "approval.create",
                     {
@@ -184,6 +210,8 @@ class ConnectedFlow(unittest.TestCase):
                         "resource_pattern": "*",
                         "ttl_seconds": 3600,
                         "justification": "Execute initial sandbox rebalance",
+                        "deferred_action": "trading.order.submit",
+                        "deferred_args": desired_order_args,
                     },
                     call_id=f"c-perm-apr-{item.run_id}",
                 )
@@ -220,17 +248,18 @@ class ConnectedFlow(unittest.TestCase):
                     cost_minor=1,
                 )
 
-            # TRACE 3: Founder wakes on Board message in #board (priority tier 0!)
+            # TRACE 3: Founder wakes on Board message(s) in #board (priority tier 0, batched!)
             if (
                 item.agent_id == "agent-founder"
                 and item.topic == "message:posted"
                 and item.resource_ref == "channel:board"
             ):
+                board_batch_sizes.append(len(item.bundled_events))
                 reply = gateway.call(
                     "channel.post",
                     {
                         "channel_id": "board",
-                        "body": "Acknowledged Board directive with priority tier 0.",
+                        "body": f"Acknowledged {len(item.bundled_events)} Board directive(s) with priority tier 0.",
                     },
                     call_id=f"c-board-reply-{item.run_id}",
                 )
@@ -242,22 +271,34 @@ class ConnectedFlow(unittest.TestCase):
                     cost_minor=1,
                 )
 
-            # TRACE 4: Founder wakes on approval:opened -> approves Analyst's JIT permission Grant!
-            if item.agent_id == "agent-founder" and item.topic == "approval:opened":
-                ev_payload = item.payload.get("event_payload") or {}
-                apr_id = ev_payload.get("approval_id")
-                if apr_id:
-                    dec = gateway.call(
-                        "approval.decide",
-                        {
-                            "approval_id": apr_id,
-                            "expected_revision": 1,
-                            "decision": "approve",
-                            "ttl_seconds": 3600,
-                        },
-                        call_id=f"c-dec-{item.run_id}",
-                    )
-                    assert dec.ok, dec
+            # TRACE 4: Founder wakes on approval:opened (possibly batched with follow_up timer:due!)
+            if item.agent_id == "agent-founder" and (
+                item.topic == "approval:opened" or "approval:opened" in bundled_topics
+            ):
+                events_to_check = item.bundled_events or (
+                    {"topic": item.topic, "payload": item.payload},
+                )
+                for ev in events_to_check:
+                    ev_payload = (ev.get("payload") or {}).get("event_payload") or {}
+                    if ev.get("topic") == "approval:opened":
+                        apr_id = ev_payload.get("approval_id")
+                        if apr_id:
+                            dec = gateway.call(
+                                "approval.decide",
+                                {
+                                    "approval_id": apr_id,
+                                    "expected_revision": 1,
+                                    "decision": "approve",
+                                    "ttl_seconds": 3600,
+                                },
+                                call_id=f"c-dec-{item.run_id}-{apr_id}",
+                            )
+                            assert dec.ok, dec
+                    elif (
+                        ev.get("topic") == "timer:due"
+                        and ev_payload.get("timer_kind") == "follow_up"
+                    ):
+                        followup_seen.append(str(ev_payload.get("note") or ""))
                 return AdapterTurnOutput(
                     status="completed",
                     input_tokens=200,
@@ -265,22 +306,35 @@ class ConnectedFlow(unittest.TestCase):
                     cost_minor=1,
                 )
 
-            # TRACE 5: Analyst wakes on approval:decided -> executes authorized trading.order.submit!
+            # TRACE 4b: Founder wakes on standalone one-shot follow_up timer:due!
+            if item.agent_id == "agent-founder" and item.topic == "timer:due":
+                ev_payload = item.payload.get("event_payload") or {}
+                if ev_payload.get("timer_kind") == "follow_up":
+                    followup_seen.append(str(ev_payload.get("note") or ""))
+                    return AdapterTurnOutput(
+                        status="completed",
+                        input_tokens=150,
+                        output_tokens=30,
+                        cost_minor=1,
+                    )
+
+            # TRACE 5: Analyst wakes on approval:decided -> reads deferred_action/deferred_args from request_payload!
             if item.agent_id == "agent-analyst" and item.topic == "approval:decided":
                 ev_payload = item.payload.get("event_payload") or {}
-                if ev_payload.get("approval_kind") == "permission":
+                req_payload = ev_payload.get("request_payload") or {}
+                deferred_action = req_payload.get("deferred_action")
+                deferred_args = req_payload.get("deferred_args") or {}
+                if (
+                    ev_payload.get("approval_kind") == "permission"
+                    and deferred_action == "trading.order.submit"
+                ):
                     ord_res = gateway.call(
-                        "trading.order.submit",
-                        {
-                            "book_id": book_id,
-                            "instrument_id": "BTC-USDT",
-                            "side": "buy",
-                            "quantity": 1,
-                            "limit_price_minor": 100_000,
-                            "idempotency_key": "e2e-order-1",
-                        },
+                        deferred_action,
+                        deferred_args,
                         call_id=f"c-order-ok-{item.run_id}",
-                        idempotency_key="e2e-order-1",
+                        idempotency_key=str(
+                            deferred_args.get("idempotency_key") or "e2e-order-1"
+                        ),
                     )
                     assert ord_res.ok, ord_res
                 return AdapterTurnOutput(
@@ -290,7 +344,7 @@ class ConnectedFlow(unittest.TestCase):
                     cost_minor=1,
                 )
 
-            # Routine / Broadcast subscription wakes (e.g. trading:order_filled): read live projection!
+            # Schedule timer / Broadcast subscription wakes (e.g. trading:order_filled): read live projection!
             proj = gateway.call(
                 "domain.projection.read",
                 {
@@ -351,15 +405,26 @@ class ConnectedFlow(unittest.TestCase):
             try:
                 client = ControlPlaneClient(Path(info.socket_path))
 
-                # 1. Run Founder autonomous Routine -> DM kickoff -> Analyst Approval & Artifact transfer -> Order fill!
+                # 1. Run Founder autonomous schedule Timer -> DM kickoff -> follow_up Timer -> Deferred Approval -> Order fill!
                 now = max(t0, time_ns()) + 10**9
                 for _ in range(10):
-                    now = max(now, time_ns()) + 10**9
+                    now = max(now, time_ns()) + 2 * 10**9
                     service.tick_once(now_ns=now)
 
                 self.assertEqual(analyst_id_holder, ["agent-analyst"])
                 self.assertEqual(len(permission_apr_id_holder), 1)
                 self.assertEqual(len(transferred_art_id_holder), 1)
+                self.assertEqual(
+                    followup_seen,
+                    ["Check Analyst onboarding and permission progress"],
+                )
+
+                # Verify one-shot follow_up Timer transitioned to status='done' with fire_count=1!
+                fu_row = timers.get_timer(
+                    service.conn, cid, followup_timer_id_holder[0]
+                )
+                self.assertEqual(fu_row["status"], "done")
+                self.assertEqual(fu_row["fire_count"], 1)
 
                 # Verify artifact.transfer moved custody cleanly to Founder with owner_epoch=2.
                 art_after = interactions.get_artifact(
@@ -368,7 +433,7 @@ class ConnectedFlow(unittest.TestCase):
                 self.assertEqual(art_after["custodian_id"], "agent-founder")
                 self.assertEqual(art_after["owner_epoch"], 2)
 
-                # Verify Analyst's order filled & balanced journal posted (notional + fee + provider costs).
+                # Verify Analyst's deferred order filled & balanced journal posted (notional + fee + provider costs).
                 fills = service.conn.execute(
                     "SELECT * FROM trading_fill WHERE company_id = ?", (cid,)
                 ).fetchall()
@@ -385,8 +450,8 @@ class ConnectedFlow(unittest.TestCase):
                 ).fetchall()
                 self.assertEqual(unbalanced, [])
 
-                # 2. Board posts to #board via unified channel.post -> tier-0 wake -> Founder replies.
-                status_post, post_res = client.submit_command(
+                # 2. Board posts TWO rapid messages to #board -> Inbox batches both into ONE Founder shift!
+                status_post1, post_res1 = client.submit_command(
                     company_id=cid,
                     command_id="cmd-board-msg-1",
                     command_type="channel.post",
@@ -395,14 +460,29 @@ class ConnectedFlow(unittest.TestCase):
                         "body": "Focus on risk discipline this week.",
                     },
                 )
-                self.assertEqual(status_post, 200)
-                self.assertEqual(post_res["state"], "applied")
+                status_post2, post_res2 = client.submit_command(
+                    company_id=cid,
+                    command_id="cmd-board-msg-2",
+                    command_type="channel.post",
+                    payload={
+                        "channel_id": "board",
+                        "body": "Also monitor ETH liquidity.",
+                    },
+                )
+                self.assertEqual((status_post1, status_post2), (200, 200))
+                self.assertEqual(
+                    (post_res1["state"], post_res2["state"]), ("applied", "applied")
+                )
                 now = max(now, time_ns()) + 10**9
                 service.tick_once(now_ns=now)
+                self.assertEqual(board_batch_sizes, [2])
                 msgs = interactions.list_messages(service.conn, cid, channel_id="board")
                 self.assertTrue(
-                    any("priority tier 0" in m["body"] for m in msgs),
-                    f"Missing Founder tier-0 reply in #board: {msgs}",
+                    any(
+                        "2 Board directive(s) with priority tier 0" in m["body"]
+                        for m in msgs
+                    ),
+                    f"Missing Founder batched tier-0 reply in #board: {msgs}",
                 )
 
                 # 3. External Outbox outcome_unknown reconcile -> emits trading:order_filled -> wakes Analyst subscriber!
@@ -436,7 +516,7 @@ class ConnectedFlow(unittest.TestCase):
                     f"Analyst did not wake on trading:order_filled: {observed_wakes}",
                 )
 
-                # 4. Whole-Company Pause (stacked P1 + P2) & Cron Routine automatic coalesce recovery!
+                # 4. Whole-Company Pause (stacked P1 + P2) & schedule Timer automatic coalesce recovery!
                 s_p1, p1 = client.submit_command(
                     company_id=cid,
                     command_id="cmd-e2e-p1",
@@ -456,11 +536,11 @@ class ConnectedFlow(unittest.TestCase):
                 self.assertEqual((s_p1, s_p2), (200, 200))
                 self.assertEqual(client.meta()["operational_status"], "paused")
 
-                # Advance time by 10 Routine intervals while paused -> 0 wakes occur!
+                # Advance time by 10 schedule Timer intervals while paused -> 0 wakes occur!
                 wakes_before_pause = len(observed_wakes)
                 now = max(now, time_ns()) + 600 * 10**9
                 t_paused = service.tick_once(now_ns=now)
-                self.assertEqual(t_paused["routines_fired"], 0)
+                self.assertEqual(t_paused["timers_fired"], 0)
                 self.assertEqual(t_paused["enqueued"], 0)
                 self.assertEqual(t_paused["executed"], 0)
                 self.assertEqual(len(observed_wakes), wakes_before_pause)
@@ -477,7 +557,7 @@ class ConnectedFlow(unittest.TestCase):
                 )
                 self.assertEqual(client.meta()["operational_status"], "paused")
 
-                # Release P2 -> live again! Cron Routine coalesces 10 missed intervals to AT MOST 1 routine:due wake!
+                # Release P2 -> live again! Schedule Timer coalesces 10 missed intervals to AT MOST 1 timer:due wake!
                 client.submit_command(
                     company_id=cid,
                     command_id="cmd-e2e-rel2",
@@ -489,13 +569,11 @@ class ConnectedFlow(unittest.TestCase):
                 )
                 self.assertEqual(client.meta()["operational_status"], "live")
                 t_resumed = service.tick_once(now_ns=max(now, time_ns()) + 10**9)
-                self.assertEqual(t_resumed["routines_fired"], 1)
+                self.assertEqual(t_resumed["timers_fired"], 1)
                 self.assertEqual(t_resumed["enqueued"], 1)
                 self.assertEqual(t_resumed["executed"], 1)
                 self.assertEqual(len(observed_wakes), wakes_before_pause + 1)
-                self.assertEqual(
-                    observed_wakes[-1], ("agent-founder", "routine:due", 1)
-                )
+                self.assertEqual(observed_wakes[-1], ("agent-founder", "timer:due", 1))
 
                 # Confirm General Ledger has settled provider costs & venue fees.
                 balances = ledger.read_account_balances(service.conn, cid)
