@@ -219,6 +219,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
                     "runtime_binding": {"type": "object"},
                     "manager_id": {"type": "string"},
                     "onboarding_note": {"type": "string"},
+                    "operating_cadence_seconds": {"type": "integer"},
                 },
                 "required": ["display_name", "title", "runtime_binding"],
             },
@@ -1307,6 +1308,11 @@ class CompanyGateway:
                         manager_id=args.get("manager_id"),
                         principal_id=args.get("principal_id"),
                         onboarding_note=str(args.get("onboarding_note") or ""),
+                        operating_cadence_seconds=(
+                            int(args["operating_cadence_seconds"])
+                            if args.get("operating_cadence_seconds") is not None
+                            else None
+                        ),
                         now_ns=now_ns,
                     )
                     sync_principals.append(str(result["principal"]["principal_id"]))

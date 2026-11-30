@@ -469,7 +469,7 @@ def found_company_store(
     company_id: str | None = None,
     initial_capital_minor: int = 0,
     company_mandate: str | None = None,
-    operating_cadence_seconds: int = workplace.DEFAULT_CEO_OPERATING_CADENCE_SECONDS,
+    operating_cadence_seconds: int = workplace.DEFAULT_OPERATING_CADENCE_SECONDS,
     enable_trading_domain: bool = False,
     grant_founder_trading: bool = False,
     lease_dir: Path | None = None,

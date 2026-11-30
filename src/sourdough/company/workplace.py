@@ -37,7 +37,7 @@ from .queue import (
 )
 from .triggers import disable_agent_triggers, upsert_trigger_rule
 
-DEFAULT_CEO_OPERATING_CADENCE_SECONDS = 900
+DEFAULT_OPERATING_CADENCE_SECONDS = 900
 DEFAULT_COMPANY_MANDATE = (
     "Operate as an autonomous company that creates durable value using allocated capital, "
     "authorized Grants, and installed Domain capabilities without waiting for manual Board prompts. "
@@ -111,7 +111,7 @@ def found_company(
     service_id: str = "service-system",
     initial_capital_minor: int = 0,
     company_mandate: str | None = None,
-    operating_cadence_seconds: int = DEFAULT_CEO_OPERATING_CADENCE_SECONDS,
+    operating_cadence_seconds: int = DEFAULT_OPERATING_CADENCE_SECONDS,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Create company, charter, board, service, founder, baseline roles/channels/triggers, and Day-1 wake."""
@@ -326,7 +326,7 @@ def found_company(
         interval_ns=operating_cadence_seconds * 1_000_000_000,
         misfire_policy="coalesce_single",
         overlap_policy="buffer_one",
-        label="ceo_operating_cadence",
+        label="operating_cadence",
         created_by=board_id,
         now_ns=ts,
     )
@@ -347,8 +347,8 @@ def found_company(
                 "inspect company capital (ledger.read), #board/#general, and active domain projections. "
                 "Immediately begin executing toward the Charter within your authorized Grants: publish an "
                 "operating plan artifact, initialize needed domain resources, hire/delegate specialist "
-                "employees if warranted, review or tune your recurring ceo_operating_cadence timer, and "
-                "post a concise execution report to #board. Escalate to the Board only when an action "
+                "employees if warranted, review or tune your armed triggers (trigger.list / trigger.upsert), "
+                "and post a concise execution report to #board. Escalate to the Board only when an action "
                 "exceeds your Grants or risk/budget boundaries."
             ),
         },
@@ -379,6 +379,7 @@ def hire_employee(
     principal_id: str | None = None,
     extra_direct_grants: Sequence[tuple[str, str]] = (),
     onboarding_note: str = "",
+    operating_cadence_seconds: int | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Joiner flow: create agent principal, issue attenuated roles/grants, baseline triggers, Day-1 wake."""
@@ -452,6 +453,21 @@ def hire_employee(
         start_from_latest_event=True,
         now_ns=ts,
     )
+    if operating_cadence_seconds is not None:
+        if type(operating_cadence_seconds) is not int or operating_cadence_seconds <= 0:
+            raise DomainRefused("operating_cadence_seconds must be a positive integer")
+        upsert_trigger_rule(
+            conn,
+            company_id,
+            target_agent_id=pid,
+            trigger_kind="timer",
+            interval_ns=operating_cadence_seconds * 1_000_000_000,
+            misfire_policy="coalesce_single",
+            overlap_policy="buffer_one",
+            label="operating_cadence",
+            created_by=hired_by,
+            now_ns=ts,
+        )
 
     onboarding_env = enqueue_envelope(
         conn,
@@ -621,8 +637,8 @@ def build_desk_projection_spec(
 
 __all__ = [
     "BOARD_ROLE_ACTIONS",
-    "DEFAULT_CEO_OPERATING_CADENCE_SECONDS",
     "DEFAULT_COMPANY_MANDATE",
+    "DEFAULT_OPERATING_CADENCE_SECONDS",
     "EMPLOYEE_ROLE_ACTIONS",
     "FOUNDER_ROLE_ACTIONS",
     "build_desk_projection_spec",

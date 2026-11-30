@@ -354,12 +354,12 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
             self.conn, self.company_id, target_agent_id="agent-founder"
         )
         by_label = {r["label"]: r for r in rules}
-        self.assertIn("ceo_operating_cadence", by_label)
-        cadence = by_label["ceo_operating_cadence"]
+        self.assertIn("operating_cadence", by_label)
+        cadence = by_label["operating_cadence"]
         self.assertEqual(cadence["trigger_kind"], "timer")
         self.assertEqual(
             cadence["interval_ns"],
-            workplace.DEFAULT_CEO_OPERATING_CADENCE_SECONDS * 1_000_000_000,
+            workplace.DEFAULT_OPERATING_CADENCE_SECONDS * 1_000_000_000,
         )
         self.assertEqual(cadence["misfire_policy"], "coalesce_single")
         self.assertEqual(cadence["overlap_policy"], "buffer_one")
@@ -417,6 +417,36 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 and item["resource_ref"] == "domain:trading"
                 for item in q
             )
+        )
+
+        # Any hired employee can use the exact same standard timer trigger seed interface.
+        with write_tx(self.conn):
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by="agent-founder",
+                display_name="Ops Specialist",
+                title="Operations Specialist",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6.2-sol",
+                    "adapter": "scripted",
+                },
+                store_dir=self.root,
+                operating_cadence_seconds=300,
+                now_ns=now + 7_000_000_000,
+            )
+        emp_rules = {
+            r["label"]: r
+            for r in triggers.list_trigger_rules(
+                self.conn,
+                self.company_id,
+                target_agent_id=hired["principal"]["principal_id"],
+            )
+        }
+        self.assertEqual(emp_rules["operating_cadence"]["trigger_kind"], "timer")
+        self.assertEqual(
+            emp_rules["operating_cadence"]["interval_ns"], 300 * 1_000_000_000
         )
 
 
