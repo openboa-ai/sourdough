@@ -246,7 +246,56 @@ def list_journal_transactions(
     ]
 
 
+def company_cash_balance(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    currency: str = "USD",
+) -> int:
+    """Return the company's current cash ledger balance in minor units."""
+    row = conn.execute(
+        """SELECT COALESCE(SUM(amount_minor), 0) AS bal
+             FROM journal
+            WHERE company_id = ?
+              AND account = 'cash'
+              AND currency = ?""",
+        (company_id, currency.strip().upper()),
+    ).fetchone()
+    return int(row["bal"]) if row is not None else 0
+
+
+def inference_spend_minor(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    actor_id: str | None = None,
+    since_ns: int | None = None,
+    currency: str = "USD",
+) -> int:
+    """Return total settled provider inference spend (minor units) for a company or agent."""
+    clauses = [
+        "company_id = ?",
+        "entry_kind = 'provider_cost'",
+        "account = 'expense:inference_compute'",
+        "currency = ?",
+    ]
+    params: list[Any] = [company_id, currency.strip().upper()]
+    if actor_id is not None:
+        clauses.append("actor_id = ?")
+        params.append(actor_id)
+    if since_ns is not None:
+        clauses.append("occurred_at_ns >= ?")
+        params.append(int(since_ns))
+    row = conn.execute(
+        f"SELECT COALESCE(SUM(amount_minor), 0) AS total FROM journal WHERE {' AND '.join(clauses)}",
+        params,
+    ).fetchone()
+    return int(row["total"]) if row is not None else 0
+
+
 __all__ = [
+    "company_cash_balance",
+    "inference_spend_minor",
     "list_journal_entries",
     "list_journal_transactions",
     "post_balanced_journal",

@@ -10,6 +10,7 @@ Invariants:
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import time_ns
@@ -36,6 +37,8 @@ from .quotes import (
     normalize_instrument_id,
 )
 from .schema import TRADING_SCHEMA_PACK
+
+QTY_SCALE = 100_000_000
 
 _TRADING_DESK_SKILL = """---
 name: trading-desk
@@ -609,17 +612,25 @@ class TradingDomain:
             )
 
         positions = ctx.query_all(
-            """SELECT instrument_id, net_quantity, avg_cost_minor
+            """SELECT instrument_id, net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor
                  FROM trading_position
                 WHERE company_id = ? AND book_id = ?""",
             (ctx.company_id, book_id),
         )
-        pos_by_inst = {
-            str(p["instrument_id"]): (int(p["net_quantity"]), int(p["avg_cost_minor"]))
-            for p in positions
-        }
+        pos_by_inst: dict[str, tuple[int, int]] = {}
+        for p in positions:
+            p_scale = int(p.get("quantity_scale") or QTY_SCALE)
+            p_scaled = int(p.get("net_quantity_scaled") or 0)
+            if p_scaled == 0 and int(p["net_quantity"]) != 0:
+                p_scaled = int(p["net_quantity"]) * p_scale
+            if p_scale != QTY_SCALE:
+                p_scaled = (p_scaled * QTY_SCALE) // p_scale
+            pos_by_inst[str(p["instrument_id"])] = (p_scaled, int(p["avg_cost_minor"]))
+
         short_exposure = sum(
-            abs(qty) * avg for qty, avg in pos_by_inst.values() if qty < 0
+            (abs(qty_e8) * avg + QTY_SCALE - 1) // QTY_SCALE
+            for qty_e8, avg in pos_by_inst.values()
+            if qty_e8 < 0
         )
 
         pending_orders = ctx.query_all(
@@ -629,12 +640,13 @@ class TradingDomain:
             (ctx.company_id, book_id),
         )
         pending_buy_reserved = 0
-        pending_buy_qty_by_inst: dict[str, int] = {}
-        pending_sell_qty_by_inst: dict[str, int] = {}
+        pending_buy_qty_e8_by_inst: dict[str, int] = {}
+        pending_sell_qty_e8_by_inst: dict[str, int] = {}
         pending_short_reserved = 0
         for pord in pending_orders:
             p_inst = str(pord["instrument_id"])
             p_qty = int(pord["quantity"])
+            p_qty_e8 = p_qty * QTY_SCALE
             p_price = (
                 int(pord["limit_price_minor"])
                 if pord["limit_price_minor"] is not None
@@ -644,20 +656,24 @@ class TradingDomain:
             p_fee_reserve = self._reserve_fee_minor(p_notional)
             if str(pord["side"]).lower() == "buy":
                 pending_buy_reserved += p_notional + p_fee_reserve
-                pending_buy_qty_by_inst[p_inst] = (
-                    pending_buy_qty_by_inst.get(p_inst, 0) + p_qty
+                pending_buy_qty_e8_by_inst[p_inst] = (
+                    pending_buy_qty_e8_by_inst.get(p_inst, 0) + p_qty_e8
                 )
             else:
-                prev_long = max(0, pos_by_inst.get(p_inst, (0, 0))[0])
-                already_reserved = pending_sell_qty_by_inst.get(p_inst, 0)
-                avail_long = max(0, prev_long - already_reserved)
-                excess_short = max(0, p_qty - avail_long)
-                pending_sell_qty_by_inst[p_inst] = already_reserved + p_qty
-                if excess_short > 0:
-                    pending_short_reserved += excess_short * p_price + p_fee_reserve
+                prev_long_e8 = max(0, pos_by_inst.get(p_inst, (0, 0))[0])
+                already_reserved_e8 = pending_sell_qty_e8_by_inst.get(p_inst, 0)
+                avail_long_e8 = max(0, prev_long_e8 - already_reserved_e8)
+                excess_short_e8 = max(0, p_qty_e8 - avail_long_e8)
+                pending_sell_qty_e8_by_inst[p_inst] = already_reserved_e8 + p_qty_e8
+                if excess_short_e8 > 0:
+                    excess_margin = (
+                        excess_short_e8 * p_price + QTY_SCALE - 1
+                    ) // QTY_SCALE
+                    pending_short_reserved += excess_margin + p_fee_reserve
 
         available_cash = book_cash - pending_buy_reserved
-        new_short_qty = 0
+        order_qty_e8 = quantity * QTY_SCALE
+        new_short_qty_e8 = 0
         if side == "buy":
             required_cash = order_notional + order_fee_reserve
             if required_cash > available_cash:
@@ -668,14 +684,17 @@ class TradingDomain:
             # pending short margin reserves so unrelated buys cannot consume short collateral.
             # Buys that directly close an existing short on the same instrument release only
             # that instrument's short collateral.
-            prev_qty, prev_avg = pos_by_inst.get(instrument_id, (0, 0))
-            prev_short = max(0, -prev_qty)
-            already_covering = pending_buy_qty_by_inst.get(instrument_id, 0)
-            closing_short_qty = min(quantity, max(0, prev_short - already_covering))
-            if closing_short_qty > 0:
+            prev_qty_e8, prev_avg = pos_by_inst.get(instrument_id, (0, 0))
+            prev_short_e8 = max(0, -prev_qty_e8)
+            already_covering_e8 = pending_buy_qty_e8_by_inst.get(instrument_id, 0)
+            closing_short_e8 = min(
+                order_qty_e8, max(0, prev_short_e8 - already_covering_e8)
+            )
+            if closing_short_e8 > 0:
                 released_short_exposure = (
-                    min(prev_short, already_covering + closing_short_qty) * prev_avg
-                )
+                    min(prev_short_e8, already_covering_e8 + closing_short_e8)
+                    * prev_avg
+                ) // QTY_SCALE
             else:
                 released_short_exposure = 0
             remaining_short_exposure = max(0, short_exposure - released_short_exposure)
@@ -687,12 +706,12 @@ class TradingDomain:
                     f"Order notional + fee reserve ({required_cash}) exceeds unencumbered book headroom ({unencumbered_buy_headroom}) after reserving short collateral"
                 )
         else:
-            prev_long = max(0, pos_by_inst.get(instrument_id, (0, 0))[0])
-            avail_long = max(
-                0, prev_long - pending_sell_qty_by_inst.get(instrument_id, 0)
+            prev_long_e8 = max(0, pos_by_inst.get(instrument_id, (0, 0))[0])
+            avail_long_e8 = max(
+                0, prev_long_e8 - pending_sell_qty_e8_by_inst.get(instrument_id, 0)
             )
-            new_short_qty = max(0, quantity - avail_long)
-            if new_short_qty > 0:
+            new_short_qty_e8 = max(0, order_qty_e8 - avail_long_e8)
+            if new_short_qty_e8 > 0:
                 # Existing shorts carry 1x sale proceeds in book_cash plus 1x margin collateral (2 * short_exposure).
                 short_headroom = (
                     book_cash
@@ -700,7 +719,9 @@ class TradingDomain:
                     - (2 * short_exposure)
                     - pending_short_reserved
                 )
-                required_margin = new_short_qty * est_price + order_fee_reserve
+                required_margin = (
+                    new_short_qty_e8 * est_price + QTY_SCALE - 1
+                ) // QTY_SCALE + order_fee_reserve
                 if required_margin > short_headroom:
                     raise DomainRefused(
                         f"Short exposure + fee reserve ({required_margin}) exceeds available book margin headroom ({short_headroom})"
@@ -748,7 +769,7 @@ class TradingDomain:
                 "max_price_minor": est_price,
                 "max_notional_minor": order_notional,
                 "max_total_cost_minor": order_notional + order_fee_reserve,
-                "is_short_opening": (side == "sell" and new_short_qty > 0),
+                "is_short_opening": (side == "sell" and new_short_qty_e8 > 0),
             },
         )
 
@@ -809,11 +830,35 @@ class TradingDomain:
         side = str(
             payload.get("side") or (order_row["side"] if order_row else "")
         ).lower()
-        quantity = int(payload["quantity"])
+        raw_scale = int(payload.get("quantity_scale") or QTY_SCALE)
+        if raw_scale <= 0:
+            raw_scale = QTY_SCALE
+        if payload.get("quantity_scaled") is not None:
+            raw_scaled = int(payload["quantity_scaled"])
+            qty_e8 = (
+                raw_scaled
+                if raw_scale == QTY_SCALE
+                else (raw_scaled * QTY_SCALE) // raw_scale
+            )
+        else:
+            qty_e8 = int(payload["quantity"]) * QTY_SCALE
+        quantity = qty_e8 // QTY_SCALE
         fill_price = int(payload["fill_price_minor"])
-        notional = int(payload.get("notional_minor") or fill_price * quantity)
+        notional = int(
+            payload.get("notional_minor") or max(1, (fill_price * qty_e8) // QTY_SCALE)
+        )
         fee_minor = max(0, int(result.fee_minor or payload.get("fee_minor") or 0))
         currency = str(result.currency or payload.get("currency") or "USD")
+        commission_breakdown = (
+            list(payload["commission_breakdown"])
+            if isinstance(payload.get("commission_breakdown"), list)
+            else []
+        )
+        external_fee_assets = (
+            list(payload["external_fee_assets"])
+            if isinstance(payload.get("external_fee_assets"), list)
+            else []
+        )
 
         ctx.execute(
             """UPDATE trading_order
@@ -824,8 +869,9 @@ class TradingDomain:
         fill_cur = ctx.execute(
             """INSERT OR IGNORE INTO trading_fill (
                    fill_id, company_id, book_id, order_id, instrument_id, side,
-                   quantity, fill_price_minor, notional_minor, fee_minor, currency, filled_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   quantity, quantity_scaled, quantity_scale, fill_price_minor,
+                   notional_minor, fee_minor, currency, commission_breakdown_json, filled_at_ns
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 fill_id,
                 ctx.company_id,
@@ -834,10 +880,13 @@ class TradingDomain:
                 instrument_id,
                 side,
                 quantity,
+                qty_e8,
+                QTY_SCALE,
                 fill_price,
                 notional,
                 fee_minor,
                 currency,
+                json.dumps(commission_breakdown, sort_keys=True, separators=(",", ":")),
                 now,
             ),
         )
@@ -851,15 +900,19 @@ class TradingDomain:
                     "instrument_id": instrument_id,
                     "side": side,
                     "quantity": quantity,
+                    "quantity_scaled": qty_e8,
+                    "quantity_scale": QTY_SCALE,
                     "fill_price_minor": fill_price,
                     "notional_minor": notional,
                     "fee_minor": fee_minor,
+                    "commission_breakdown": commission_breakdown,
+                    "external_fee_assets": external_fee_assets,
                     "status": "filled",
                 }
             )
 
-        # Update book cash and net position cleanly.
-        signed_qty = quantity if side == "buy" else -quantity
+        # Update book cash and net position cleanly using exact fixed-point quantities.
+        signed_qty_e8 = qty_e8 if side == "buy" else -qty_e8
         cash_delta = (
             (-notional - fee_minor) if side == "buy" else (notional - fee_minor)
         )
@@ -876,43 +929,58 @@ class TradingDomain:
         book_cash_after = (
             int(book_after_rows[0]["cash_minor"]) if book_after_rows else 0
         )
-        overdrawn_book = book_cash_after < 0
-        if overdrawn_book:
-            # Defense-in-depth containment: halt the book immediately if an external venue fill
-            # ever exceeded admitted book headroom so no further orders can run on an overdrawn book.
-            ctx.execute(
-                """UPDATE trading_book
-                      SET status = 'closed', updated_at_ns = ?
-                    WHERE company_id = ? AND book_id = ?""",
-                (now, ctx.company_id, book_id),
-            )
         pos_rows = ctx.query_all(
-            """SELECT net_quantity, avg_cost_minor FROM trading_position
+            """SELECT net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor
+                 FROM trading_position
                 WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
             (ctx.company_id, book_id, instrument_id),
         )
-        prev_qty = int(pos_rows[0]["net_quantity"]) if pos_rows else 0
-        prev_avg = int(pos_rows[0]["avg_cost_minor"]) if pos_rows else 0
+        if pos_rows:
+            p_scale = int(pos_rows[0].get("quantity_scale") or QTY_SCALE)
+            prev_qty_e8 = int(pos_rows[0].get("net_quantity_scaled") or 0)
+            if prev_qty_e8 == 0 and int(pos_rows[0]["net_quantity"]) != 0:
+                prev_qty_e8 = int(pos_rows[0]["net_quantity"]) * p_scale
+            if p_scale != QTY_SCALE:
+                prev_qty_e8 = (prev_qty_e8 * QTY_SCALE) // p_scale
+            prev_avg = int(pos_rows[0]["avg_cost_minor"])
+        else:
+            prev_qty_e8 = 0
+            prev_avg = 0
+
         if not pos_rows:
+            whole_net = int(signed_qty_e8 / QTY_SCALE)
             ctx.execute(
                 """INSERT INTO trading_position (
-                       company_id, book_id, instrument_id, net_quantity, avg_cost_minor, updated_at_ns
-                   ) VALUES (?, ?, ?, ?, ?, ?)""",
-                (ctx.company_id, book_id, instrument_id, signed_qty, fill_price, now),
+                       company_id, book_id, instrument_id, net_quantity,
+                       net_quantity_scaled, quantity_scale, avg_cost_minor, updated_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ctx.company_id,
+                    book_id,
+                    instrument_id,
+                    whole_net,
+                    signed_qty_e8,
+                    QTY_SCALE,
+                    fill_price,
+                    now,
+                ),
             )
         else:
-            new_qty = prev_qty + signed_qty
-            if new_qty == 0:
+            new_qty_e8 = prev_qty_e8 + signed_qty_e8
+            whole_net = int(new_qty_e8 / QTY_SCALE)
+            if new_qty_e8 == 0:
                 new_avg = 0
             elif (
-                prev_qty == 0
-                or (prev_qty > 0 and signed_qty > 0)
-                or (prev_qty < 0 and signed_qty < 0)
+                prev_qty_e8 == 0
+                or (prev_qty_e8 > 0 and signed_qty_e8 > 0)
+                or (prev_qty_e8 < 0 and signed_qty_e8 < 0)
             ):
                 new_avg = (
-                    abs(prev_qty) * prev_avg + abs(signed_qty) * fill_price
-                ) // abs(new_qty)
-            elif (prev_qty > 0 and new_qty > 0) or (prev_qty < 0 and new_qty < 0):
+                    abs(prev_qty_e8) * prev_avg + abs(signed_qty_e8) * fill_price
+                ) // abs(new_qty_e8)
+            elif (prev_qty_e8 > 0 and new_qty_e8 > 0) or (
+                prev_qty_e8 < 0 and new_qty_e8 < 0
+            ):
                 # Partial close without crossing zero: remaining inventory keeps original average cost.
                 new_avg = prev_avg
             else:
@@ -920,9 +988,52 @@ class TradingDomain:
                 new_avg = fill_price
             ctx.execute(
                 """UPDATE trading_position
-                      SET net_quantity = ?, avg_cost_minor = ?, updated_at_ns = ?
+                      SET net_quantity = ?, net_quantity_scaled = ?, quantity_scale = ?,
+                          avg_cost_minor = ?, updated_at_ns = ?
                     WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
-                (new_qty, new_avg, now, ctx.company_id, book_id, instrument_id),
+                (
+                    whole_net,
+                    new_qty_e8,
+                    QTY_SCALE,
+                    new_avg,
+                    now,
+                    ctx.company_id,
+                    book_id,
+                    instrument_id,
+                ),
+            )
+
+        # Defense-in-depth containment: verify BOTH non-negative book cash AND full short
+        # collateral coverage (2 * short_exposure) after every fill. If an external venue
+        # fill ever breaches cash or short margin (e.g. a LIMIT SELL filling far above reserve),
+        # immediately halt/close the book and emit trading:drift_detected.
+        all_pos_after = ctx.query_all(
+            """SELECT net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor
+                 FROM trading_position
+                WHERE company_id = ? AND book_id = ?""",
+            (ctx.company_id, book_id),
+        )
+        total_short_exposure_after = 0
+        for ap in all_pos_after:
+            ap_scale = int(ap.get("quantity_scale") or QTY_SCALE)
+            ap_scaled = int(ap.get("net_quantity_scaled") or 0)
+            if ap_scaled == 0 and int(ap["net_quantity"]) != 0:
+                ap_scaled = int(ap["net_quantity"]) * ap_scale
+            if ap_scale != QTY_SCALE:
+                ap_scaled = (ap_scaled * QTY_SCALE) // ap_scale
+            if ap_scaled < 0:
+                total_short_exposure_after += (
+                    abs(ap_scaled) * int(ap["avg_cost_minor"]) + QTY_SCALE - 1
+                ) // QTY_SCALE
+        required_short_collateral = 2 * total_short_exposure_after
+        overdrawn_book = book_cash_after < 0
+        margin_breached = book_cash_after < required_short_collateral
+        if overdrawn_book or margin_breached:
+            ctx.execute(
+                """UPDATE trading_book
+                      SET status = 'closed', updated_at_ns = ?
+                    WHERE company_id = ? AND book_id = ?""",
+                (now, ctx.company_id, book_id),
             )
 
         # Balanced double-entry JournalIntents separating inventory carrying cost from realized PnL.
@@ -930,17 +1041,17 @@ class TradingDomain:
         inv_acct = f"asset:trading_inventory:{book_id}:{instrument_id}"
         cash_notional_leg = -notional if side == "buy" else notional
         if (
-            prev_qty == 0
-            or (prev_qty > 0 and signed_qty > 0)
-            or (prev_qty < 0 and signed_qty < 0)
+            prev_qty_e8 == 0
+            or (prev_qty_e8 > 0 and signed_qty_e8 > 0)
+            or (prev_qty_e8 < 0 and signed_qty_e8 < 0)
         ):
             inv_leg = notional if side == "buy" else -notional
             realized_pnl_leg = 0
         else:
-            closed_qty = min(abs(prev_qty), quantity)
-            opened_qty = quantity - closed_qty
-            carrying_basis = closed_qty * prev_avg
-            open_notional = opened_qty * fill_price
+            closed_qty_e8 = min(abs(prev_qty_e8), qty_e8)
+            opened_qty_e8 = qty_e8 - closed_qty_e8
+            carrying_basis = (closed_qty_e8 * prev_avg) // QTY_SCALE
+            open_notional = (opened_qty_e8 * fill_price) // QTY_SCALE
             inv_leg = (
                 (carrying_basis + open_notional)
                 if side == "buy"
@@ -997,6 +1108,38 @@ class TradingDomain:
                     ),
                 ]
             )
+        for ext_fee in external_fee_assets:
+            if not isinstance(ext_fee, Mapping):
+                continue
+            ext_asset = str(ext_fee.get("asset") or "").strip().upper()
+            ext_usd = ext_fee.get("usd_minor")
+            if ext_asset and isinstance(ext_usd, int) and ext_usd > 0:
+                intents.extend(
+                    [
+                        JournalIntent(
+                            entry_kind="connector_fee",
+                            account="expense:trading_fees",
+                            currency=currency,
+                            amount_minor=ext_usd,
+                            reference_id=fill_id,
+                            metadata={
+                                "fee_asset": ext_asset,
+                                "fee_amount": str(ext_fee.get("amount") or ""),
+                            },
+                        ),
+                        JournalIntent(
+                            entry_kind="connector_fee",
+                            account=f"asset:trading_fee_asset:{book_id}:{ext_asset}",
+                            currency=currency,
+                            amount_minor=-ext_usd,
+                            reference_id=fill_id,
+                            metadata={
+                                "fee_asset": ext_asset,
+                                "fee_amount": str(ext_fee.get("amount") or ""),
+                            },
+                        ),
+                    ]
+                )
 
         event_list: list[EventIntent] = [
             EventIntent(
@@ -1010,24 +1153,33 @@ class TradingDomain:
                     "instrument_id": instrument_id,
                     "side": side,
                     "quantity": quantity,
+                    "quantity_scaled": qty_e8,
+                    "quantity_scale": QTY_SCALE,
                     "fill_price_minor": fill_price,
                     "notional_minor": notional,
                     "fee_minor": fee_minor,
+                    "commission_breakdown": commission_breakdown,
+                    "external_fee_assets": external_fee_assets,
                 },
             )
         ]
-        if overdrawn_book:
+        if overdrawn_book or margin_breached:
             event_list.append(
                 EventIntent(
                     topic="trading:drift_detected",
                     resource_ref=f"trading:book:{book_id}",
-                    source_event_id=f"overdraft:{fill_id}",
+                    source_event_id=f"margin_breach:{fill_id}",
                     payload={
-                        "reason": "over_reservation_fill",
+                        "reason": (
+                            "over_reservation_fill"
+                            if overdrawn_book
+                            else "short_margin_breach"
+                        ),
                         "book_id": book_id,
                         "order_id": order_id,
                         "fill_id": fill_id,
                         "cash_minor": book_cash_after,
+                        "required_short_collateral_minor": required_short_collateral,
                         "book_status": "closed",
                     },
                 )
@@ -1041,11 +1193,16 @@ class TradingDomain:
                 "instrument_id": instrument_id,
                 "side": side,
                 "quantity": quantity,
+                "quantity_scaled": qty_e8,
+                "quantity_scale": QTY_SCALE,
                 "fill_price_minor": fill_price,
                 "notional_minor": notional,
                 "fee_minor": fee_minor,
+                "commission_breakdown": commission_breakdown,
+                "external_fee_assets": external_fee_assets,
                 "status": "filled",
                 "book_overdrawn": overdrawn_book,
+                "book_margin_breached": margin_breached,
             },
             journal_intents=tuple(intents),
             event_intents=tuple(event_list),

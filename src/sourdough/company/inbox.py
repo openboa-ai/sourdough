@@ -25,13 +25,16 @@ from ..foundation.contracts import (
     RuntimeBinding,
 )
 from ..foundation.storage.db import write_tx
-from .access import get_principal, is_paused
-from .ledger import settle_provider_cost
+from .access import activate_pause, get_principal, is_paused
+from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
 
 DEFAULT_LEASE_DURATION_NS = 120 * 1_000_000_000
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BASE_BACKOFF_NS = 5 * 1_000_000_000
 DEFAULT_MAX_BATCH_SIZE = 10
+DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR = 2_500_000
+DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR = 10_000_000
+_INFERENCE_QUOTA_WINDOW_NS = 86_400 * 1_000_000_000
 
 
 def enqueue_inbox_item(
@@ -146,6 +149,12 @@ def claim_next_inbox_item(
                     WHERE r.company_id = i.company_id
                       AND r.agent_id = i.agent_id
                       AND r.state = 'running'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM pause ps
+                    WHERE ps.company_id = i.company_id
+                      AND ps.status = 'active'
+                      AND ps.scope_ref = ('agent:' || i.agent_id)
                )
                {agent_filter}
              ORDER BY i.priority_tier ASC, i.next_attempt_at_ns ASC, i.created_at_ns ASC
@@ -711,6 +720,10 @@ class CompanyDispatcher:
         lease_renew_interval_s: float | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         base_backoff_ns: int = DEFAULT_BASE_BACKOFF_NS,
+        max_agent_daily_inference_minor: int
+        | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
+        max_company_daily_inference_minor: int
+        | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
         db_lock: threading.RLock | None = None,
     ) -> None:
         self._conn = conn
@@ -727,7 +740,41 @@ class CompanyDispatcher:
             )
         self._max_attempts = max_attempts
         self._base_backoff_ns = base_backoff_ns
+        self._max_agent_daily_inference_minor = max_agent_daily_inference_minor
+        self._max_company_daily_inference_minor = max_company_daily_inference_minor
         self._db_lock = db_lock or threading.RLock()
+
+    def _check_budget_violation_locked(
+        self,
+        *,
+        agent_id: str,
+        is_paid_binding: bool,
+        now_ns: int,
+    ) -> tuple[str, str] | None:
+        """Return (pause_scope_ref, reason) when cash or inference-spend quotas are exhausted."""
+        cash_bal = company_cash_balance(self._conn, self._company_id)
+        if cash_bal < 0:
+            return ("company:all", "company_cash_overdrawn")
+        total_spend = inference_spend_minor(self._conn, self._company_id)
+        if (is_paid_binding or total_spend > 0) and cash_bal <= 0:
+            return ("company:all", "company_cash_exhausted")
+        window_start = now_ns - _INFERENCE_QUOTA_WINDOW_NS
+        if self._max_company_daily_inference_minor is not None:
+            company_24h = inference_spend_minor(
+                self._conn, self._company_id, since_ns=window_start
+            )
+            if company_24h >= self._max_company_daily_inference_minor:
+                return ("company:all", "company_inference_quota_exceeded")
+        if self._max_agent_daily_inference_minor is not None:
+            agent_24h = inference_spend_minor(
+                self._conn,
+                self._company_id,
+                actor_id=agent_id,
+                since_ns=window_start,
+            )
+            if agent_24h >= self._max_agent_daily_inference_minor:
+                return (f"agent:{agent_id}", "agent_inference_quota_exceeded")
+        return None
 
     def step(
         self,
@@ -758,14 +805,46 @@ class CompanyDispatcher:
                 return None
             item, _row = claimed
             principal = get_principal(self._conn, self._company_id, item.agent_id)
+            raw_binding = principal.get("runtime_binding") or {}
+            binding = RuntimeBinding(
+                provider=str(raw_binding.get("provider") or "scripted"),
+                model=str(raw_binding.get("model") or "gpt-6.2-sol"),
+                adapter=str(raw_binding.get("adapter") or "scripted"),
+                profile_id=str(raw_binding.get("profile_id") or "default"),
+            )
+            is_paid_binding = (
+                binding.adapter != "scripted" and binding.provider != "scripted"
+            )
+            violation = self._check_budget_violation_locked(
+                agent_id=item.agent_id,
+                is_paid_binding=is_paid_binding,
+                now_ns=ts,
+            )
+            if violation is not None:
+                pause_scope, reason = violation
+                self._conn.execute(
+                    """UPDATE inbox
+                          SET state = 'waiting',
+                              run_id = NULL,
+                              fencing_token = NULL,
+                              lease_expires_at_ns = NULL,
+                              last_error = ?,
+                              updated_at_ns = ?
+                        WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
+                    (reason, ts, self._company_id, item.run_id),
+                )
+                if not is_paused(self._conn, self._company_id, pause_scope):
+                    activate_pause(
+                        self._conn,
+                        self._company_id,
+                        triggered_by=self._company_id,
+                        reason=reason,
+                        scope_ref=pause_scope,
+                        cause_category="safety_hold",
+                        now_ns=ts,
+                    )
+                return None
 
-        raw_binding = principal.get("runtime_binding") or {}
-        binding = RuntimeBinding(
-            provider=str(raw_binding.get("provider") or "scripted"),
-            model=str(raw_binding.get("model") or "gpt-6.2-sol"),
-            adapter=str(raw_binding.get("adapter") or "scripted"),
-            profile_id=str(raw_binding.get("profile_id") or "default"),
-        )
         desk_path = Path(str(principal.get("desk_path") or "")).absolute()
         desk = self._desk_opener(desk_path, item.run_id)
         actor = CallerPrincipal(
@@ -857,6 +936,24 @@ class CompanyDispatcher:
                     base_backoff_ns=self._base_backoff_ns,
                     now_ns=settle_ts,
                 )
+                if outcome.cost_minor > 0:
+                    post_violation = self._check_budget_violation_locked(
+                        agent_id=item.agent_id,
+                        is_paid_binding=is_paid_binding,
+                        now_ns=settle_ts,
+                    )
+                    if post_violation is not None:
+                        pause_scope, reason = post_violation
+                        if not is_paused(self._conn, self._company_id, pause_scope):
+                            activate_pause(
+                                self._conn,
+                                self._company_id,
+                                triggered_by=self._company_id,
+                                reason=reason,
+                                scope_ref=pause_scope,
+                                cause_category="safety_hold",
+                                now_ns=settle_ts,
+                            )
         return item, outcome
 
 

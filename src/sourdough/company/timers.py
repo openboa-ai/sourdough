@@ -22,6 +22,11 @@ from ..errors import DomainRefused
 from .access import get_principal, is_paused
 from .events import publish_event
 
+MIN_SCHEDULE_INTERVAL_NS = 60 * 1_000_000_000
+DEFAULT_MAX_AGENT_WAKES_PER_HOUR = 60
+DEFAULT_MAX_COMPANY_WAKES_PER_HOUR = 300
+_WAKE_WINDOW_NS = 3_600 * 1_000_000_000
+
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     out = dict(row)
@@ -81,9 +86,10 @@ def create_timer(
             raise DomainRefused("follow_up timer requires due_at_ns or delay_seconds")
         resolved_interval: int | None = None
     else:
-        if type(interval_ns) is not int or interval_ns <= 0:
+        if type(interval_ns) is not int or interval_ns < MIN_SCHEDULE_INTERVAL_NS:
             raise DomainRefused(
-                "schedule timer requires a positive integer interval_ns"
+                f"schedule timer requires an integer interval_ns of at least "
+                f"{MIN_SCHEDULE_INTERVAL_NS} (60s), got {interval_ns!r}"
             )
         resolved_interval = interval_ns
         if due_at_ns is not None:
@@ -297,8 +303,18 @@ class TimerScheduler:
     2. Updates each timer by category:
        - follow_up: marks status = 'done'.
        - schedule: advances due_at_ns past now (coalescing any missed intervals to 1).
-    3. Emits Event(topic='timer:due') to EventBus (never writes to Inbox directly).
+    3. Enforces per-agent and per-company rolling 1-hour wake quotas before emitting
+       Event(topic='timer:due') to EventBus (never writes to Inbox directly).
     """
+
+    def __init__(
+        self,
+        *,
+        max_agent_wakes_per_hour: int = DEFAULT_MAX_AGENT_WAKES_PER_HOUR,
+        max_company_wakes_per_hour: int = DEFAULT_MAX_COMPANY_WAKES_PER_HOUR,
+    ) -> None:
+        self._max_agent_wakes_per_hour = max(1, int(max_agent_wakes_per_hour))
+        self._max_company_wakes_per_hour = max(1, int(max_company_wakes_per_hour))
 
     def tick(
         self,
@@ -310,6 +326,26 @@ class TimerScheduler:
         if is_paused(conn, company_id, "company:all"):
             return 0
         ts = now_ns if now_ns is not None else time_ns()
+        window_start = ts - _WAKE_WINDOW_NS
+        recent_rows = conn.execute(
+            """SELECT payload_json
+                 FROM event
+                WHERE company_id = ?
+                  AND topic = 'timer:due'
+                  AND occurred_at_ns >= ?""",
+            (company_id, window_start),
+        ).fetchall()
+        company_wakes = len(recent_rows)
+        agent_wakes: dict[str, int] = {}
+        for r in recent_rows:
+            try:
+                p = json.loads(r["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                p = {}
+            oid = str(p.get("owner_id") or "")
+            if oid:
+                agent_wakes[oid] = agent_wakes.get(oid, 0) + 1
+
         rows = conn.execute(
             """SELECT * FROM timer
                 WHERE company_id = ?
@@ -350,6 +386,12 @@ class TimerScheduler:
                     (next_due, ts, tid),
                 )
 
+            if (
+                company_wakes >= self._max_company_wakes_per_hour
+                or agent_wakes.get(owner_id, 0) >= self._max_agent_wakes_per_hour
+            ):
+                continue
+
             owner = get_principal(conn, company_id, owner_id)
             target_ids = (owner_id,) if owner["kind"] == "agent" else ()
             ev_payload: dict[str, Any] = {
@@ -382,10 +424,15 @@ class TimerScheduler:
             )
             if not ev.get("deduplicated"):
                 emitted += 1
+                company_wakes += 1
+                agent_wakes[owner_id] = agent_wakes.get(owner_id, 0) + 1
         return emitted
 
 
 __all__ = [
+    "DEFAULT_MAX_AGENT_WAKES_PER_HOUR",
+    "DEFAULT_MAX_COMPANY_WAKES_PER_HOUR",
+    "MIN_SCHEDULE_INTERVAL_NS",
     "TimerScheduler",
     "cancel_agent_timers",
     "cancel_timer",

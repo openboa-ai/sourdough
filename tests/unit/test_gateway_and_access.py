@@ -4502,6 +4502,606 @@ class TestGatewayAndAccess(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(drift_ev)
 
+    def test_binance_fractional_fills_commission_assets_and_reconcile_errors(
+        self,
+    ) -> None:
+        """Binance preserves fractional quantities, handles BTC/BNB commissionAsset, and keeps HTTP 400 -1021 unknown."""
+        import json
+        from decimal import Decimal
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from sourdough.external.connectors.binance import QTY_SCALE, BinanceConnector
+
+        scenario = {"post": "fractional_expired", "get": "err_1021"}
+
+        class _BinanceEdgeServer(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                _ = args
+
+            def _reply(self, status: int, body: dict) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if scenario["post"] == "fractional_expired":
+                    self._reply(
+                        200,
+                        {
+                            "symbol": "BTCUSDT",
+                            "orderId": 88001,
+                            "status": "EXPIRED",
+                            "side": "BUY",
+                            "origQty": "1",
+                            "executedQty": "0.1",
+                            "cummulativeQuoteQty": "10.00",
+                            "fills": [
+                                {
+                                    "price": "100.00",
+                                    "qty": "0.1",
+                                    "commission": "0.00",
+                                    "commissionAsset": "USDT",
+                                }
+                            ],
+                        },
+                    )
+                elif scenario["post"] == "btc_commission":
+                    self._reply(
+                        200,
+                        {
+                            "symbol": "BTCUSDT",
+                            "orderId": 88002,
+                            "status": "FILLED",
+                            "side": "BUY",
+                            "origQty": "1",
+                            "executedQty": "1",
+                            "cummulativeQuoteQty": "60000.00",
+                            "fills": [
+                                {
+                                    "price": "60000.00",
+                                    "qty": "1",
+                                    "commission": "0.001",
+                                    "commissionAsset": "BTC",
+                                }
+                            ],
+                        },
+                    )
+                elif scenario["post"] == "bnb_commission":
+                    self._reply(
+                        200,
+                        {
+                            "symbol": "ETHUSDT",
+                            "orderId": 88003,
+                            "status": "FILLED",
+                            "side": "BUY",
+                            "origQty": "1",
+                            "executedQty": "1",
+                            "cummulativeQuoteQty": "1000.00",
+                            "fills": [
+                                {
+                                    "price": "1000.00",
+                                    "qty": "1",
+                                    "commission": "0.01",
+                                    "commissionAsset": "BNB",
+                                }
+                            ],
+                        },
+                    )
+                else:
+                    self.send_response(503)
+                    self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                if scenario["get"] == "err_1021":
+                    self._reply(
+                        400,
+                        {
+                            "code": -1021,
+                            "msg": "Timestamp for this request is outside recvWindow",
+                        },
+                    )
+                else:
+                    self._reply(
+                        400,
+                        {"code": -2013, "msg": "Order does not exist."},
+                    )
+
+        srv = HTTPServer(("127.0.0.1", 0), _BinanceEdgeServer)
+        host, port = srv.server_address[:2]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.vault.store_keychain_secret("bin_edge", "k:s")
+            conn = BinanceConnector(
+                base_url=f"http://{host}:{port}",
+                asset_price_lookup=lambda asset: Decimal("600.00")
+                if asset == "BNB"
+                else None,
+            )
+            self.gw.register_connector(
+                conn,
+                company_id=self.company_id,
+                environment="external_test",
+                endpoint_allowlist=("127.0.0.1",),
+                vault_key_ref="keychain:bin_edge",
+            )
+            self.gw.register_domain(
+                TradingDomain(
+                    store_path=self.store,
+                    connector_plugin="binance",
+                    fee_reserve_bps=0,
+                ),
+                company_id=self.company_id,
+            )
+            self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-frac",
+                    "name": "Fractional",
+                    "environment": "external_test",
+                    "initial_cash_minor": 10_000,
+                },
+                call_id="c-frac-open",
+            )
+
+            # 1. EXPIRED with executedQty="0.1", cummulativeQuoteQty="10.00":
+            # MUST book 0.1 BTC (10_000_000 scaled), NOT 1 whole BTC!
+            frac = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-frac",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 10_000,
+                    "idempotency_key": "frac-1",
+                },
+                call_id="c-frac-1",
+                idempotency_key="frac-1",
+            )
+            self.assertTrue(frac.ok, frac)
+            self.assertEqual(frac.data["quantity"], 0)  # type: ignore[index]
+            self.assertEqual(frac.data["quantity_scaled"], QTY_SCALE // 10)  # type: ignore[index]
+            self.assertEqual(frac.data["fill_price_minor"], 10_000)  # type: ignore[index]
+            self.assertEqual(frac.data["notional_minor"], 1_000)  # type: ignore[index]
+            pos_frac = self.conn.execute(
+                "SELECT net_quantity, net_quantity_scaled, avg_cost_minor FROM trading_position WHERE company_id = ? AND book_id = 'b-frac' AND instrument_id = 'BTC-USDT'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(pos_frac["net_quantity_scaled"]), QTY_SCALE // 10)
+            self.assertEqual(int(pos_frac["avg_cost_minor"]), 10_000)
+            # Selling 1 full BTC when holding only 0.1 BTC requires 0.9 BTC margin (9,000) == remaining cash (9,000).
+            # Selling 2 full BTC requires 1.9 BTC margin (19,000) > 9,000 and MUST be refused!
+            over_sell = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-frac",
+                    "instrument_id": "BTC-USDT",
+                    "side": "sell",
+                    "quantity": 2,
+                    "limit_price_minor": 10_000,
+                    "idempotency_key": "frac-sell-over",
+                },
+                call_id="c-frac-sell-over",
+                idempotency_key="frac-sell-over",
+            )
+            self.assertFalse(over_sell.ok)
+            self.assertEqual(over_sell.code, "invalid_args")
+
+            # 2. BTC base-asset commission (0.001 BTC on 1 BTC @ $60,000):
+            # MUST book 0.999 BTC (99_900_000 scaled), inventory = 5_994_000, fee_minor = 6_000, total cash paid = 6_000_000!
+            self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-comm",
+                    "name": "Commissions",
+                    "environment": "external_test",
+                    "initial_cash_minor": 10_000_000,
+                },
+                call_id="c-comm-open",
+            )
+            scenario["post"] = "btc_commission"
+            btc_fill = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-comm",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 6_000_000,
+                    "idempotency_key": "comm-btc-1",
+                },
+                call_id="c-comm-btc-1",
+                idempotency_key="comm-btc-1",
+            )
+            self.assertTrue(btc_fill.ok, btc_fill)
+            self.assertEqual(btc_fill.data["quantity_scaled"], 99_900_000)  # type: ignore[index]
+            self.assertEqual(btc_fill.data["notional_minor"], 5_994_000)  # type: ignore[index]
+            self.assertEqual(btc_fill.data["fee_minor"], 6_000)  # type: ignore[index]
+            pos_btc = self.conn.execute(
+                "SELECT net_quantity_scaled FROM trading_position WHERE company_id = ? AND book_id = 'b-comm' AND instrument_id = 'BTC-USDT'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(pos_btc["net_quantity_scaled"]), 99_900_000)
+            cash_after_btc = self.conn.execute(
+                "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-comm'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(cash_after_btc["cash_minor"]), 4_000_000)
+
+            # 3. BNB third-party commission (0.01 BNB @ $600 = $6.00 = 600 minor):
+            # MUST NOT debit USD cash or treat 0.01 BNB as 1 cent; MUST value & record external BNB fee asset!
+            scenario["post"] = "bnb_commission"
+            bnb_fill = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-comm",
+                    "instrument_id": "ETH-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 100_000,
+                    "idempotency_key": "comm-bnb-1",
+                },
+                call_id="c-comm-bnb-1",
+                idempotency_key="comm-bnb-1",
+            )
+            self.assertTrue(bnb_fill.ok, bnb_fill)
+            self.assertEqual(bnb_fill.data["fee_minor"], 0)  # type: ignore[index]
+            ext_fees = bnb_fill.data["external_fee_assets"]  # type: ignore[index]
+            self.assertEqual(len(ext_fees), 1)
+            self.assertEqual(ext_fees[0]["asset"], "BNB")
+            self.assertEqual(ext_fees[0]["usd_minor"], 600)
+            cash_after_bnb = self.conn.execute(
+                "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-comm'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(cash_after_bnb["cash_minor"]), 3_900_000)
+
+            # 4. Reconcile HTTP 400 with code=-1021 MUST stay outcome_unknown (NOT mark rejected!);
+            # only HTTP 400 with code=-2013 confirms order does not exist and settles as rejected!
+            scenario["post"] = "ambig_503"
+            ambig = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-comm",
+                    "instrument_id": "ETH-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 100_000,
+                    "idempotency_key": "rec-err-1",
+                },
+                call_id="c-rec-err-1",
+                idempotency_key="rec-err-1",
+            )
+            self.assertFalse(ambig.ok)
+            self.assertEqual(ambig.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+
+            scenario["get"] = "err_1021"
+            r1 = self.gw.reconcile_outbox(self.company_id)
+            self.assertEqual(len(r1), 1)
+            self.assertEqual(r1[0]["status"], "still_unknown")
+            ord_still = self.conn.execute(
+                "SELECT status FROM trading_order WHERE company_id = ? AND idempotency_key = 'rec-err-1'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(str(ord_still["status"]), "prepared")
+
+            scenario["get"] = "err_2013"
+            r2 = self.gw.reconcile_outbox(self.company_id)
+            self.assertEqual(len(r2), 1)
+            self.assertEqual(r2[0]["status"], "failed")
+            ord_rej = self.conn.execute(
+                "SELECT status FROM trading_order WHERE company_id = ? AND idempotency_key = 'rec-err-1'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(str(ord_rej["status"]), "rejected")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_recurring_timer_cadence_wake_quota_and_inference_spend_gate(self) -> None:
+        """Schedules enforce >=60s cadence, rolling hourly wake quotas, and cash/inference-spend gates."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AdapterTurnOutput,
+            AgentRunner,
+            LocalDeskHandle,
+            ScriptedAdapter,
+        )
+        from sourdough.company import ledger
+
+        _, founder_actor = self._claim_founder_actor()
+
+        # 1. Sub-minimum schedule cadence (e.g. interval_ns=1) MUST be rejected!
+        too_fast = self.gw.call(
+            founder_actor,
+            "timer.create",
+            {
+                "timer_kind": "schedule",
+                "label": "spin-fast",
+                "interval_ns": 1,
+            },
+            call_id="c-tmr-fast",
+        )
+        self.assertFalse(too_fast.ok)
+        self.assertEqual(too_fast.code, "invalid_args")
+
+        # 2. Rolling per-agent / company hourly wake quota caps TimerScheduler.tick() emissions.
+        sched = timers.TimerScheduler(
+            max_agent_wakes_per_hour=2, max_company_wakes_per_hour=5
+        )
+        base_t = self.t0 + 7_200 * 10**9
+        with write_tx(self.conn):
+            for t in timers.list_timers(self.conn, self.company_id):
+                timers.cancel_timer(
+                    self.conn, self.company_id, t["timer_id"], now_ns=base_t
+                )
+            timers.upsert_schedule_timer(
+                self.conn,
+                self.company_id,
+                owner_id=self.founder_id,
+                label="bounded",
+                interval_ns=timers.MIN_SCHEDULE_INTERVAL_NS,
+                created_by=self.founder_id,
+                due_at_ns=base_t + timers.MIN_SCHEDULE_INTERVAL_NS,
+                now_ns=base_t,
+            )
+            f1 = sched.tick(
+                self.conn,
+                self.company_id,
+                now_ns=base_t + 1 * timers.MIN_SCHEDULE_INTERVAL_NS,
+            )
+            f2 = sched.tick(
+                self.conn,
+                self.company_id,
+                now_ns=base_t + 2 * timers.MIN_SCHEDULE_INTERVAL_NS,
+            )
+            f3 = sched.tick(
+                self.conn,
+                self.company_id,
+                now_ns=base_t + 3 * timers.MIN_SCHEDULE_INTERVAL_NS,
+            )
+        self.assertEqual((f1, f2, f3), (1, 1, 0))
+
+        # 3. Inference-spend / company-cash budget gate blocks further shifts and activates safety_hold
+        # once cash is exhausted or daily inference quota is reached.
+        reg = AdapterRegistry()
+        calls_run = {"n": 0}
+
+        def _expensive_shift(_item, _gw, _desk, _binding, _caps):
+            calls_run["n"] += 1
+            return AdapterTurnOutput(
+                status="completed",
+                final_text="done",
+                input_tokens=100,
+                output_tokens=100,
+                cost_minor=600_000,
+            )
+
+        reg.register(ScriptedAdapter(_expensive_shift), name="company_proxy")
+        runner = AgentRunner(registry=reg)
+        dispatcher = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.company_id,
+            gateway=self.gw,
+            runner=runner,
+            desk_opener=LocalDeskHandle.open_for_run,
+            max_agent_daily_inference_minor=500_000,
+            max_company_daily_inference_minor=1_000_000,
+        )
+        # Clear any active run on founder from earlier claim and enqueue two fresh events.
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=inbox.list_inbox(
+                    self.conn,
+                    self.company_id,
+                    agent_id=self.founder_id,
+                    states=("running",),
+                )[0]["item_id"],
+                run_id=founder_actor.run_id or "",
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                ),
+                now_ns=self.t0 + 10,
+            )
+            e1 = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(self.founder_id,),
+                occurred_at_ns=self.t0 + 20,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                event_id=e1["event_id"],
+                topic="timer:due",
+                now_ns=self.t0 + 20,
+            )
+        first = dispatcher.step(agent_id=self.founder_id, now_ns=self.t0 + 30)
+        self.assertIsNotNone(first)
+        self.assertEqual(calls_run["n"], 1)
+        # Agent daily inference quota (500_000) was exceeded (600_000) -> safety_hold pause activated on agent!
+        self.assertTrue(
+            access.is_paused(self.conn, self.company_id, f"agent:{self.founder_id}")
+        )
+        with write_tx(self.conn):
+            e2 = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(self.founder_id,),
+                occurred_at_ns=self.t0 + 40,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                event_id=e2["event_id"],
+                topic="timer:due",
+                now_ns=self.t0 + 40,
+            )
+        second = dispatcher.step(agent_id=self.founder_id, now_ns=self.t0 + 50)
+        self.assertIsNone(second)
+        self.assertEqual(calls_run["n"], 1)
+        self.assertGreater(ledger.company_cash_balance(self.conn, self.company_id), 0)
+
+    def test_short_sale_binance_cap_and_settlement_margin_containment(self) -> None:
+        """Binance Spot rejects uncappable short-opening sells; settlement contains short fills breaching 2x margin."""
+        from sourdough.external.connectors.binance import BinanceConnector
+        from sourdough.foundation.contracts import (
+            ActionHints,
+            ConnectorOperationSpec,
+            ConnectorResult,
+        )
+
+        # 1. Binance Spot refuses short-opening SELL (LIMIT SELL only sets a floor, not a max short notional cap).
+        self.vault.store_keychain_secret("bin_short", "k:s")
+        self.gw.register_connector(
+            BinanceConnector(base_url="http://127.0.0.1:9"),
+            company_id=self.company_id,
+            environment="external_test",
+            endpoint_allowlist=("127.0.0.1",),
+            vault_key_ref="keychain:bin_short",
+        )
+        self.gw.register_domain(
+            TradingDomain(
+                store_path=self.store,
+                connector_plugin="binance",
+                fee_reserve_bps=0,
+            ),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-shcap",
+                "name": "ShortCap",
+                "environment": "external_test",
+                "initial_cash_minor": 101,
+            },
+            call_id="c-shcap-open",
+        )
+        refused_short = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-shcap",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 1,
+                "limit_price_minor": 100,
+                "idempotency_key": "shcap-1",
+            },
+            call_id="c-shcap-1",
+            idempotency_key="shcap-1",
+        )
+        self.assertFalse(refused_short.ok)
+        self.assertEqual(
+            refused_short.data["error_code"],
+            "binance_spot_short_not_capped",  # type: ignore[index]
+        )
+
+        # 2. Settlement defense-in-depth: a short-sale fill at 1,000 on a 101-cash book yields cash=1,101
+        # against 2,000 required short collateral -> MUST close the book and emit trading:drift_detected!
+        class _HighShortFillVenue:
+            plugin_name = "binance"
+
+            def describe_operations(self):
+                return (
+                    ConnectorOperationSpec(
+                        operation="order.submit",
+                        hints=ActionHints(open_world=False, idempotent=True),
+                        input_schema={"type": "object"},
+                    ),
+                )
+
+            def execute(self, ctx, operation, payload, secret, idempotency_key):
+                _ = (ctx, operation, secret)
+                return ConnectorResult(
+                    status="settled",
+                    external_ref="fill-sh-breach-1",
+                    payload={
+                        "fill_id": "fill-sh-breach-1",
+                        "order_id": payload["order_id"],
+                        "book_id": payload["book_id"],
+                        "instrument_id": payload["instrument_id"],
+                        "side": "sell",
+                        "quantity": 1,
+                        "fill_price_minor": 1_000,
+                        "notional_minor": 1_000,
+                        "fee_minor": 0,
+                        "currency": "USD",
+                        "idempotency_key": idempotency_key,
+                    },
+                    fee_minor=0,
+                    currency="USD",
+                )
+
+            def reconcile(self, ctx, idempotency_key, secret):
+                _ = (ctx, idempotency_key, secret)
+                return ConnectorResult(
+                    status="outcome_unknown", external_ref=None, payload={}
+                )
+
+        self.gw.register_connector(
+            _HighShortFillVenue(),
+            company_id=self.company_id,
+            environment="external_test",
+            endpoint_allowlist=("127.0.0.1",),
+            vault_key_ref="keychain:bin_short",
+        )
+        breached = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-shcap",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 1,
+                "limit_price_minor": 100,
+                "idempotency_key": "shcap-breach-1",
+            },
+            call_id="c-shcap-breach-1",
+            idempotency_key="shcap-breach-1",
+        )
+        self.assertTrue(breached.ok, breached)
+        self.assertTrue(breached.data.get("book_margin_breached"))  # type: ignore[union-attr]
+        row_after = self.conn.execute(
+            "SELECT cash_minor, status FROM trading_book WHERE company_id = ? AND book_id = 'b-shcap'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(row_after["cash_minor"]), 1_101)
+        self.assertEqual(str(row_after["status"]), "closed")
+        drift = self.conn.execute(
+            "SELECT payload_json FROM event WHERE company_id = ? AND topic = 'trading:drift_detected' ORDER BY seq DESC LIMIT 1",
+            (self.company_id,),
+        ).fetchone()
+        self.assertIsNotNone(drift)
+        self.assertIn("short_margin_breach", str(drift["payload_json"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,6 +30,7 @@ from .company import (
     default_socket_path,
     events,
     inbox,
+    ledger,
     timers,
     workplace,
 )
@@ -325,11 +326,35 @@ class ResidentCompanyService:
                     except Exception:  # noqa: BLE001
                         return False
 
+            def _check_proxy_budget(cid: str, agent_id: str) -> str | None:
+                if cid != self._company_id or self._conn is None:
+                    return "unknown_company"
+                with self._lock:
+                    if ledger.company_cash_balance(self._conn, cid) <= 0:
+                        return "company_cash_exhausted"
+                    window_start = time_ns() - 86_400 * 1_000_000_000
+                    if (
+                        ledger.inference_spend_minor(
+                            self._conn, cid, since_ns=window_start
+                        )
+                        >= inbox.DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR
+                    ):
+                        return "company_inference_quota_exceeded"
+                    if (
+                        ledger.inference_spend_minor(
+                            self._conn, cid, actor_id=agent_id, since_ns=window_start
+                        )
+                        >= inbox.DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR
+                    ):
+                        return "agent_inference_quota_exceeded"
+                    return None
+
             self._llm_proxy = CompanyLLMProxy(
                 vault=self._vault,
                 is_paused_fn=lambda cid: self._gateway is not None
                 and self._gateway.is_paused(cid, "company:all"),
                 verify_run_fn=_verify_proxy_run,
+                check_budget_fn=_check_proxy_budget,
             )
             proxy_url = self._llm_proxy.start()
             proxy_auth_token = self._llm_proxy.auth_token

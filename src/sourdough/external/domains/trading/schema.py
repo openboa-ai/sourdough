@@ -37,28 +37,33 @@ TRADING_SCHEMA_PACK: tuple[str, ...] = (
     """,
     """
     CREATE TABLE IF NOT EXISTS trading_fill (
-        fill_id          TEXT PRIMARY KEY,
-        company_id       TEXT NOT NULL,
-        book_id          TEXT NOT NULL REFERENCES trading_book(book_id),
-        order_id         TEXT NOT NULL REFERENCES trading_order(order_id),
-        instrument_id    TEXT NOT NULL,
-        side             TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
-        quantity         INTEGER NOT NULL CHECK (quantity > 0),
-        fill_price_minor INTEGER NOT NULL CHECK (fill_price_minor > 0),
-        notional_minor   INTEGER NOT NULL CHECK (notional_minor > 0),
-        fee_minor        INTEGER NOT NULL DEFAULT 0 CHECK (fee_minor >= 0),
-        currency         TEXT NOT NULL DEFAULT 'USD',
-        filled_at_ns     INTEGER NOT NULL
+        fill_id                   TEXT PRIMARY KEY,
+        company_id                TEXT NOT NULL,
+        book_id                   TEXT NOT NULL REFERENCES trading_book(book_id),
+        order_id                  TEXT NOT NULL REFERENCES trading_order(order_id),
+        instrument_id             TEXT NOT NULL,
+        side                      TEXT NOT NULL CHECK (side IN ('buy', 'sell')),
+        quantity                  INTEGER NOT NULL DEFAULT 0 CHECK (quantity >= 0),
+        quantity_scaled           INTEGER NOT NULL CHECK (quantity_scaled > 0),
+        quantity_scale            INTEGER NOT NULL DEFAULT 100000000 CHECK (quantity_scale > 0),
+        fill_price_minor          INTEGER NOT NULL CHECK (fill_price_minor > 0),
+        notional_minor            INTEGER NOT NULL CHECK (notional_minor > 0),
+        fee_minor                 INTEGER NOT NULL DEFAULT 0 CHECK (fee_minor >= 0),
+        currency                  TEXT NOT NULL DEFAULT 'USD',
+        commission_breakdown_json TEXT NOT NULL DEFAULT '[]',
+        filled_at_ns              INTEGER NOT NULL
     ) STRICT
     """,
     """
     CREATE TABLE IF NOT EXISTS trading_position (
-        company_id       TEXT NOT NULL,
-        book_id          TEXT NOT NULL REFERENCES trading_book(book_id),
-        instrument_id    TEXT NOT NULL,
-        net_quantity     INTEGER NOT NULL DEFAULT 0,
-        avg_cost_minor   INTEGER NOT NULL DEFAULT 0,
-        updated_at_ns    INTEGER NOT NULL,
+        company_id          TEXT NOT NULL,
+        book_id             TEXT NOT NULL REFERENCES trading_book(book_id),
+        instrument_id       TEXT NOT NULL,
+        net_quantity        INTEGER NOT NULL DEFAULT 0,
+        net_quantity_scaled INTEGER NOT NULL DEFAULT 0,
+        quantity_scale      INTEGER NOT NULL DEFAULT 100000000 CHECK (quantity_scale > 0),
+        avg_cost_minor      INTEGER NOT NULL DEFAULT 0,
+        updated_at_ns       INTEGER NOT NULL,
         PRIMARY KEY (company_id, book_id, instrument_id)
     ) STRICT
     """,

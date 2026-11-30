@@ -513,6 +513,7 @@ class CompanyLLMProxy:
         vault: CompanyVault,
         is_paused_fn: Callable[[str], bool],
         verify_run_fn: RunVerifier | None = None,
+        check_budget_fn: Callable[[str, str], str | None] | None = None,
         auth_token: str | None = None,
         max_requests_per_run: int = 64,
         host: str = "127.0.0.1",
@@ -525,6 +526,7 @@ class CompanyLLMProxy:
         self._vault = vault
         self._is_paused_fn = is_paused_fn
         self._verify_run_fn = verify_run_fn
+        self._check_budget_fn = check_budget_fn
         self._auth_token = (auth_token or secrets.token_urlsafe(32)).strip()
         if not self._auth_token:
             raise DomainRefused("CompanyLLMProxy auth_token must be non-empty")
@@ -627,6 +629,14 @@ class CompanyLLMProxy:
                 if proxy._is_paused_fn(company_id):
                     self._send_json(423, {"error": "company_paused"})
                     return False
+                if proxy._check_budget_fn is not None:
+                    try:
+                        budget_err = proxy._check_budget_fn(company_id, agent_id)
+                    except Exception:  # noqa: BLE001
+                        budget_err = "budget_check_failed"
+                    if budget_err:
+                        self._send_json(402, {"error": str(budget_err)})
+                        return False
                 if proxy._verify_run_fn is not None:
                     try:
                         verified = bool(

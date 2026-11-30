@@ -10,7 +10,9 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from time import time
 from typing import Any
@@ -23,6 +25,54 @@ from ...foundation.contracts import (
     VerifiedCallContext,
 )
 from .http_connector import _NoRedirectHandler, _assert_host_allowlisted
+
+QTY_SCALE = 100_000_000
+_QTY_SCALE_DEC = Decimal(QTY_SCALE)
+_MINOR_SCALE_DEC = Decimal(100)
+_USD_QUOTE_ASSETS = frozenset({"USD", "USDT", "USDC", "FDUSD", "BUSD", "TUSD"})
+_KNOWN_QUOTES = (
+    "USDT",
+    "USDC",
+    "FDUSD",
+    "BUSD",
+    "TUSD",
+    "USD",
+    "BTC",
+    "ETH",
+    "BNB",
+)
+_BINANCE_ORDER_NOT_FOUND_CODE = -2013
+AssetUsdPriceLookup = Callable[[str], Decimal | None]
+
+
+def _parse_decimal(raw: Any) -> Decimal:
+    if raw is None or raw == "":
+        return Decimal("0")
+    try:
+        dec = raw if isinstance(raw, Decimal) else Decimal(str(raw).strip())
+    except (InvalidOperation, ValueError):
+        return Decimal("0")
+    return dec if dec.is_finite() else Decimal("0")
+
+
+def _decimal_to_scaled(dec: Decimal, scale: Decimal = _QTY_SCALE_DEC) -> int:
+    if dec <= 0:
+        return 0
+    return int((dec * scale).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _split_base_quote(instrument_id: str, symbol: str) -> tuple[str, str]:
+    clean_inst = (instrument_id or "").strip().upper()
+    for sep in ("-", "/", "_"):
+        if sep in clean_inst:
+            base, quote = clean_inst.split(sep, 1)
+            if base and quote:
+                return (base, quote)
+    clean_sym = (symbol or clean_inst).strip().upper()
+    for q in _KNOWN_QUOTES:
+        if clean_sym.endswith(q) and len(clean_sym) > len(q):
+            return (clean_sym[: -len(q)], q)
+    return (clean_sym, "USD")
 
 
 def _to_binance_symbol(payload: Mapping[str, Any]) -> str:
@@ -37,15 +87,16 @@ def _normalize_binance_order_result(
     body: Mapping[str, Any],
     order_meta: Mapping[str, Any],
     idempotency_key: str,
+    asset_price_lookup: AssetUsdPriceLookup | None = None,
 ) -> ConnectorResult:
     raw_status = str(body.get("status") or "FILLED").upper()
     order_id = str(order_meta.get("order_id") or "")
     book_id = str(order_meta.get("book_id") or "")
-    instrument_id = str(
-        order_meta.get("instrument_id") or body.get("symbol") or ""
-    ).upper()
+    symbol = str(body.get("symbol") or order_meta.get("symbol") or "").upper()
+    instrument_id = str(order_meta.get("instrument_id") or symbol).upper()
     side = str(body.get("side") or order_meta.get("side") or "").lower()
-    executed_qty_float = float(body.get("executedQty") or 0.0)
+    executed_qty_dec = _parse_decimal(body.get("executedQty"))
+    executed_qty_scaled = _decimal_to_scaled(executed_qty_dec)
     is_terminal_cancel_or_expire = raw_status in (
         "REJECTED",
         "EXPIRED",
@@ -53,7 +104,7 @@ def _normalize_binance_order_result(
         "EXPIRED_IN_MATCH",
     )
 
-    if is_terminal_cancel_or_expire and executed_qty_float <= 0.0:
+    if is_terminal_cancel_or_expire and executed_qty_scaled <= 0:
         return ConnectorResult(
             status="failed",
             external_ref=str(body.get("orderId") or "") or None,
@@ -78,50 +129,210 @@ def _normalize_binance_order_result(
         )
 
     if is_terminal_cancel_or_expire:
-        # Terminal CANCELED/EXPIRED order with nonzero executedQty: settle ONLY the executed portion.
-        qty_float = executed_qty_float
-        quantity = max(1, int(round(qty_float)))
+        # Terminal CANCELED/EXPIRED order with nonzero executedQty: settle ONLY the exact executed portion.
+        gross_qty_scaled = executed_qty_scaled
     else:
-        raw_qty = (
-            body.get("executedQty")
-            or body.get("origQty")
-            or order_meta.get("quantity")
-            or 0
-        )
-        qty_float = float(raw_qty)
-        quantity = (
-            max(1, int(round(qty_float)))
-            if qty_float > 0
-            else int(order_meta.get("quantity") or 1)
-        )
+        gross_qty_scaled = executed_qty_scaled
+        if gross_qty_scaled <= 0:
+            gross_qty_scaled = _decimal_to_scaled(
+                _parse_decimal(body.get("origQty") or order_meta.get("quantity"))
+            )
+        if gross_qty_scaled <= 0:
+            return ConnectorResult(
+                status="outcome_unknown",
+                external_ref=str(body.get("orderId") or "") or None,
+                payload={"order_id": order_id, "idempotency_key": idempotency_key},
+                error_code="binance_zero_executed_qty",
+            )
 
-    cumm_quote = float(body.get("cummulativeQuoteQty") or 0.0)
+    gross_qty_dec = Decimal(gross_qty_scaled) / _QTY_SCALE_DEC
+    cumm_quote_dec = _parse_decimal(body.get("cummulativeQuoteQty"))
     fills = body.get("fills") if isinstance(body.get("fills"), list) else []
-    fee_minor = 0
-    if fills:
-        fee_total = sum(
-            float(f.get("commission") or 0.0) for f in fills if isinstance(f, Mapping)
-        )
-        fee_minor = max(0, int(round(fee_total * 100)))
 
-    if cumm_quote > 0 and qty_float > 0:
-        notional_minor = max(1, int(round(cumm_quote * 100)))
-        fill_price_minor = max(1, int(round((cumm_quote / qty_float) * 100)))
-    elif body.get("price") and float(body["price"]) > 0:
-        fill_price_minor = max(1, int(round(float(body["price"]) * 100)))
-        notional_minor = fill_price_minor * quantity
-    elif fills and float(fills[0].get("price") or 0.0) > 0:
-        fill_price_minor = max(1, int(round(float(fills[0]["price"]) * 100)))
-        notional_minor = fill_price_minor * quantity
+    if cumm_quote_dec > 0:
+        gross_notional_minor = max(
+            1,
+            int(
+                (cumm_quote_dec * _MINOR_SCALE_DEC).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            ),
+        )
+        fill_price_minor = max(
+            1,
+            int(
+                ((cumm_quote_dec / gross_qty_dec) * _MINOR_SCALE_DEC).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            ),
+        )
+    elif _parse_decimal(body.get("price")) > 0:
+        price_dec = _parse_decimal(body.get("price"))
+        fill_price_minor = max(
+            1,
+            int(
+                (price_dec * _MINOR_SCALE_DEC).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            ),
+        )
+        gross_notional_minor = max(
+            1,
+            int(
+                (price_dec * gross_qty_dec * _MINOR_SCALE_DEC).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            ),
+        )
+    elif (
+        fills
+        and isinstance(fills[0], Mapping)
+        and _parse_decimal(fills[0].get("price")) > 0
+    ):
+        price_dec = _parse_decimal(fills[0].get("price"))
+        fill_price_minor = max(
+            1,
+            int(
+                (price_dec * _MINOR_SCALE_DEC).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            ),
+        )
+        gross_notional_minor = max(
+            1,
+            int(
+                (price_dec * gross_qty_dec * _MINOR_SCALE_DEC).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            ),
+        )
     elif order_meta.get("limit_price_minor") is not None:
         fill_price_minor = max(1, int(order_meta["limit_price_minor"]))
-        notional_minor = fill_price_minor * quantity
+        gross_notional_minor = max(
+            1,
+            int(
+                (
+                    Decimal(fill_price_minor)
+                    * Decimal(gross_qty_scaled)
+                    / _QTY_SCALE_DEC
+                ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            ),
+        )
     else:
         return ConnectorResult(
             status="outcome_unknown",
             external_ref=str(body.get("orderId") or "") or None,
             payload={"order_id": order_id, "idempotency_key": idempotency_key},
             error_code="binance_missing_fill_price",
+        )
+
+    # Asset-aware commission accounting: respect commissionAsset (quote/USD, base asset, or third-party asset like BNB).
+    base_asset, quote_asset = _split_base_quote(instrument_id, symbol)
+    quote_fee_dec = Decimal("0")
+    base_fee_scaled = 0
+    third_party_fees: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    commission_breakdown: list[dict[str, Any]] = []
+    for fill in fills:
+        if not isinstance(fill, Mapping):
+            continue
+        comm_dec = _parse_decimal(fill.get("commission"))
+        if comm_dec <= 0:
+            continue
+        comm_asset = (
+            str(fill.get("commissionAsset") or quote_asset or "USD").strip().upper()
+        )
+        comm_scaled = _decimal_to_scaled(comm_dec)
+        entry: dict[str, Any] = {
+            "asset": comm_asset,
+            "amount": format(comm_dec.normalize(), "f"),
+            "amount_scaled": comm_scaled,
+        }
+        if comm_asset == quote_asset or comm_asset in _USD_QUOTE_ASSETS:
+            quote_fee_dec += comm_dec
+            entry["category"] = "quote"
+        elif base_asset and comm_asset == base_asset:
+            base_fee_scaled += comm_scaled
+            entry["category"] = "base"
+        else:
+            third_party_fees[comm_asset] += comm_dec
+            entry["category"] = "external_asset"
+        commission_breakdown.append(entry)
+
+    quote_fee_minor = (
+        int(
+            (quote_fee_dec * _MINOR_SCALE_DEC).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
+        if quote_fee_dec > 0
+        else 0
+    )
+
+    net_qty_scaled = gross_qty_scaled
+    notional_minor = gross_notional_minor
+    fee_minor = quote_fee_minor
+    external_fee_assets: list[dict[str, Any]] = []
+
+    if base_fee_scaled > 0:
+        # Valuation of base-asset commission in USD minor units at fill price.
+        base_fee_minor = max(
+            1,
+            int(
+                (
+                    Decimal(gross_notional_minor)
+                    * Decimal(base_fee_scaled)
+                    / Decimal(gross_qty_scaled)
+                ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            ),
+        )
+        if side == "buy":
+            # On BUY, Binance deducts base-asset commission directly from the received inventory:
+            # cash paid stays gross_notional_minor (+ quote_fee_minor), inventory receives net_qty_scaled
+            # valued at gross_notional_minor - base_fee_minor, and base_fee_minor is recorded as fee expense.
+            if base_fee_scaled >= gross_qty_scaled:
+                return ConnectorResult(
+                    status="outcome_unknown",
+                    external_ref=str(body.get("orderId") or "") or None,
+                    payload={"order_id": order_id, "idempotency_key": idempotency_key},
+                    error_code="binance_commission_exceeds_fill",
+                )
+            net_qty_scaled = gross_qty_scaled - base_fee_scaled
+            capped_base_fee = min(base_fee_minor, max(0, gross_notional_minor - 1))
+            notional_minor = gross_notional_minor - capped_base_fee
+            fee_minor = quote_fee_minor + capped_base_fee
+        else:
+            # On SELL, base-asset commission reduces base asset separately from quote cash proceeds.
+            external_fee_assets.append(
+                {
+                    "asset": base_asset,
+                    "amount": format(
+                        (Decimal(base_fee_scaled) / _QTY_SCALE_DEC).normalize(), "f"
+                    ),
+                    "amount_scaled": base_fee_scaled,
+                    "usd_minor": base_fee_minor,
+                }
+            )
+
+    for ext_asset, ext_dec in sorted(third_party_fees.items()):
+        usd_minor: int | None = None
+        if asset_price_lookup is not None:
+            px = asset_price_lookup(ext_asset)
+            if px is not None and px > 0:
+                usd_minor = max(
+                    1,
+                    int(
+                        (ext_dec * px * _MINOR_SCALE_DEC).quantize(
+                            Decimal("1"), rounding=ROUND_HALF_UP
+                        )
+                    ),
+                )
+        external_fee_assets.append(
+            {
+                "asset": ext_asset,
+                "amount": format(ext_dec.normalize(), "f"),
+                "amount_scaled": _decimal_to_scaled(ext_dec),
+                "usd_minor": usd_minor,
+            }
         )
 
     ext_id = str(body.get("orderId") or idempotency_key)
@@ -133,7 +344,10 @@ def _normalize_binance_order_result(
             "book_id": book_id,
             "instrument_id": instrument_id,
             "side": side,
-            "quantity": quantity,
+            "quantity": net_qty_scaled // QTY_SCALE,
+            "quantity_scaled": net_qty_scaled,
+            "quantity_scale": QTY_SCALE,
+            "gross_quantity_scaled": gross_qty_scaled,
             "fill_price_minor": fill_price_minor,
             "notional_minor": notional_minor,
             "fee_minor": fee_minor,
@@ -141,6 +355,8 @@ def _normalize_binance_order_result(
             "idempotency_key": idempotency_key,
             "binance_status": raw_status,
             "partial_terminal": is_terminal_cancel_or_expire,
+            "commission_breakdown": commission_breakdown,
+            "external_fee_assets": external_fee_assets,
         }
     )
     return ConnectorResult(
@@ -190,11 +406,13 @@ class BinanceConnector:
         base_url: str = "https://testnet.binance.vision",
         timeout_seconds: float = 10.0,
         meta_path: Path | None = None,
+        asset_price_lookup: AssetUsdPriceLookup | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
         self._opener = urllib.request.build_opener(_NoRedirectHandler)
         self._meta_path = meta_path.resolve() if meta_path is not None else None
+        self._asset_price_lookup = asset_price_lookup
         self._submitted_meta: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         if self._meta_path is not None and self._meta_path.is_file():
@@ -323,6 +541,18 @@ class BinanceConnector:
                 self._submitted_meta[f"{ctx.company_id}:{idempotency_key}"] = order_meta
                 self._persist_meta_locked()
 
+            if order_meta["side"] == "sell" and bool(payload.get("is_short_opening")):
+                # Binance Spot SELL orders only set a minimum price floor (never a maximum short-notional cap).
+                return ConnectorResult(
+                    status="failed",
+                    external_ref=None,
+                    payload={
+                        "order_id": order_meta["order_id"],
+                        "idempotency_key": idempotency_key,
+                    },
+                    error_code="binance_spot_short_not_capped",
+                )
+
             explicit_type = payload.get("order_type")
             limit_price = order_meta["limit_price_minor"]
             raw_max_price = payload.get("max_price_minor")
@@ -377,6 +607,7 @@ class BinanceConnector:
                     body=body,
                     order_meta=order_meta,
                     idempotency_key=idempotency_key,
+                    asset_price_lookup=self._asset_price_lookup,
                 )
             except urllib.error.HTTPError as exc:
                 status = (
@@ -453,9 +684,24 @@ class BinanceConnector:
                 body=body,
                 order_meta=order_meta,
                 idempotency_key=idempotency_key,
+                asset_price_lookup=self._asset_price_lookup,
             )
         except urllib.error.HTTPError as exc:
-            if exc.code == 400:
+            binance_code: int | None = None
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+                parsed_err = json.loads(raw_err)
+                if isinstance(parsed_err, dict) and isinstance(
+                    parsed_err.get("code"), int
+                ):
+                    binance_code = int(parsed_err["code"])
+            except (OSError, ValueError, json.JSONDecodeError):
+                binance_code = None
+
+            # Only Binance code -2013 ("Order does not exist") confirms non-execution.
+            # All other 4xx errors (e.g. -1021 timestamp drift, -1022 bad signature) are lookup
+            # failures and MUST stay outcome_unknown so reconciliation retries safely.
+            if exc.code in (400, 404) and binance_code == _BINANCE_ORDER_NOT_FOUND_CODE:
                 return ConnectorResult(
                     status="failed",
                     external_ref=None,
@@ -463,6 +709,7 @@ class BinanceConnector:
                         "order_id": order_meta["order_id"],
                         "idempotency_key": idempotency_key,
                         "http_status": exc.code,
+                        "binance_error_code": binance_code,
                     },
                     error_code="binance_order_not_found",
                 )
@@ -473,8 +720,13 @@ class BinanceConnector:
                     "order_id": order_meta["order_id"],
                     "idempotency_key": idempotency_key,
                     "http_status": exc.code,
+                    "binance_error_code": binance_code,
                 },
-                error_code=f"http_{exc.code}",
+                error_code=(
+                    f"binance_http_{exc.code}_code_{binance_code}"
+                    if binance_code is not None
+                    else f"http_{exc.code}"
+                ),
             )
         except (urllib.error.URLError, TimeoutError, OSError):
             return ConnectorResult(
