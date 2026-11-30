@@ -100,6 +100,7 @@ class WebBridgeInfo:
     host: str
     port: int
     url: str
+    bootstrap_url: str
     cookie_name: str
     session_token: str
     socket_path: str
@@ -380,6 +381,9 @@ class ClientWebBridge:
         self._host_runtime_probe = host_runtime_probe
         self._bearer_token = secrets.token_urlsafe(32)
         self._cookie_secret = secrets.token_urlsafe(32)
+        self._bootstrap_code = secrets.token_urlsafe(32)
+        self._bootstrap_consumed = False
+        self._bootstrap_lock = threading.Lock()
         self._instance_id = secrets.token_hex(6)
         self._server: _LoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -390,14 +394,28 @@ class ClientWebBridge:
     def info(self) -> WebBridgeInfo:
         if self._bound_port is None or self._cookie_name is None:
             raise IpcRefused("ClientWebBridge is not running")
+        base_url = f"http://{self._host}:{self._bound_port}/"
         return WebBridgeInfo(
             host=self._host,
             port=self._bound_port,
-            url=f"http://{self._host}:{self._bound_port}/",
+            url=base_url,
+            bootstrap_url=f"{base_url}auth/bootstrap/{self._bootstrap_code}",
             cookie_name=self._cookie_name,
             session_token=self._bearer_token,
             socket_path=str(self._socket_path),
         )
+
+    def _consume_bootstrap_code(self, candidate: str) -> bool:
+        clean = (candidate or "").strip()
+        if not clean:
+            return False
+        with self._bootstrap_lock:
+            if self._bootstrap_consumed:
+                return False
+            if not hmac.compare_digest(clean, self._bootstrap_code):
+                return False
+            self._bootstrap_consumed = True
+            return True
 
     def _host_runtime_providers_payload(self) -> dict[str, Any]:
         cli_items = self._host_runtime_probe() if self._host_runtime_probe else []
@@ -715,14 +733,33 @@ class ClientWebBridge:
                         return None
                 return cur if cur.is_file() else None
 
+            def _session_cookie_header(self) -> str:
+                return (
+                    f"{bridge._cookie_name}={bridge._cookie_secret}; "
+                    "HttpOnly; SameSite=Strict; Path=/"
+                )
+
+            def _handle_bootstrap_redirect(self, code: str) -> None:
+                if not bridge._consume_bootstrap_code(code):
+                    self._send_json(
+                        401, {"error": "Invalid or already consumed bootstrap code"}
+                    )
+                    return
+                self._send_bytes(
+                    303,
+                    b"",
+                    content_type="text/plain; charset=utf-8",
+                    extra_headers={
+                        "Location": "/",
+                        "Set-Cookie": self._session_cookie_header(),
+                    },
+                    no_store=True,
+                )
+
             def _serve_static(self) -> None:
                 parsed = urlsplit(self.path)
                 rel = unquote(parsed.path).lstrip("/")
                 static_root = bridge._static_dir
-                set_cookie = (
-                    f"{bridge._cookie_name}={bridge._cookie_secret}; "
-                    "HttpOnly; SameSite=Strict; Path=/"
-                )
                 if not static_root.is_dir():
                     html = (
                         "<!doctype html><html><head><meta charset='utf-8'>"
@@ -733,7 +770,6 @@ class ClientWebBridge:
                         200,
                         html,
                         content_type="text/html; charset=utf-8",
-                        extra_headers={"Set-Cookie": set_cookie},
                     )
                     return
 
@@ -771,7 +807,6 @@ class ClientWebBridge:
                     200,
                     data,
                     content_type=ctype,
-                    extra_headers={"Set-Cookie": set_cookie} if is_html else None,
                     no_store=is_html,
                     style_nonce=nonce,
                 )
@@ -781,11 +816,36 @@ class ClientWebBridge:
                 if not ok:
                     return
                 parsed = urlsplit(self.path)
+                if parsed.path.startswith("/auth/bootstrap/"):
+                    if method != "GET":
+                        self._send_json(405, {"error": "Method not allowed"})
+                        return
+                    code = unquote(parsed.path[len("/auth/bootstrap/") :])
+                    self._handle_bootstrap_redirect(code)
+                    return
                 if parsed.path.startswith("/api/"):
                     auth_kind = self._auth_kind()
                     if auth_kind is None:
                         self._send_json(
                             401, {"error": "Session authentication required"}
+                        )
+                        return
+                    if parsed.path in ("/api/session", "/api/v1/session"):
+                        if method != "POST":
+                            self._send_json(405, {"error": "Method not allowed"})
+                            return
+                        if auth_kind != "bearer":
+                            self._send_json(
+                                401,
+                                {
+                                    "error": "Bearer authentication required to issue session cookie"
+                                },
+                            )
+                            return
+                        self._send_json(
+                            200,
+                            {"ok": True, "cookie_name": bridge._cookie_name},
+                            extra_headers={"Set-Cookie": self._session_cookie_header()},
                         )
                         return
                     if auth_kind == "cookie" and method in ("POST", "PUT", "DELETE"):

@@ -16,9 +16,16 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 
+def _canonical_store_path(store: Path) -> Path:
+    """Normalize store path and resolve parent directory symlinks without following a symlinked store file."""
+    normalized = Path(os.path.normpath(str(store.absolute())))
+    parent = Path(os.path.realpath(normalized.parent))
+    return parent / normalized.name
+
+
 def store_identity_key(store: Path) -> tuple[int, int]:
     """Return canonical (st_dev, st_ino) for a store file (rejecting symlinks and hardlinks)."""
-    resolved = store.absolute()
+    resolved = _canonical_store_path(store)
     info = os.lstat(resolved)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise LeaseLost(f"Company store must be a regular non-symlink file: {resolved}")
@@ -30,13 +37,13 @@ def store_identity_key(store: Path) -> tuple[int, int]:
 
 
 def _ensure_private_dir(directory: Path) -> Path:
-    resolved = directory.absolute()
+    resolved = Path(os.path.normpath(str(directory.absolute())))
     resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = os.lstat(resolved)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise LeaseLost(f"Lease directory must be a non-symlink directory: {resolved}")
     os.chmod(resolved, 0o700)
-    return resolved
+    return Path(os.path.realpath(resolved))
 
 
 class WriterLease:
@@ -49,7 +56,7 @@ class WriterLease:
         *,
         lease_directory: Path | None = None,
     ) -> None:
-        self.store = store.absolute()
+        self.store = _canonical_store_path(store)
         self.company_id = company_id
         self._lease_directory = lease_directory
         self._fd: int | None = None

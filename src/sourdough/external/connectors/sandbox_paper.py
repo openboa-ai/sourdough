@@ -271,12 +271,17 @@ class SandboxVenueConnector:
                     payload={"idempotency_key": idempotency_key},
                     error_code="sandbox_receipt_store_ephemeral",
                 )
-        return ConnectorResult(
-            status="failed",
-            external_ref=None,
-            payload={"idempotency_key": idempotency_key},
-            error_code="order_not_found_at_venue",
-        )
+            # Persist a durable rejection tombstone so a delayed execute() for the same
+            # idempotency_key cannot subsequently create a fill after reconciliation rejected it.
+            rejected = ConnectorResult(
+                status="failed",
+                external_ref=None,
+                payload={"idempotency_key": idempotency_key},
+                error_code="order_not_found_at_venue",
+            )
+            self._receipts[receipt_key] = rejected
+            self._persist_receipts()
+            return rejected
 
 
 __all__ = ["PriceLookupFn", "SandboxVenueConnector"]

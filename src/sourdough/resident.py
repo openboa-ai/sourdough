@@ -394,7 +394,9 @@ class ResidentCompanyService:
             company_id=self._company_id,
             store_path=str(self._store_path),
             socket_path=str(sock_path),
-            web_url=self._web_info.url if self._web_info is not None else None,
+            web_url=self._web_info.bootstrap_url
+            if self._web_info is not None
+            else None,
             proxy_url=proxy_url,
             operational_status="paused" if paused else "live",
             active_domains=tuple(sorted(self._gateway.domains.keys())),

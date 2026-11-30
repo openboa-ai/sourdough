@@ -8,6 +8,7 @@ import signal
 import sys
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .company import CompanyGateway, CompanyVault, access
 from .external import TradingDomain
@@ -152,7 +153,7 @@ def _cmd_pause(args: argparse.Namespace) -> int:
                     "cause_category": args.cause,
                     "reason": args.reason,
                 },
-                call_id=args.call_id or f"cli-pause-{args.cause}",
+                call_id=args.call_id or f"cli-pause-{args.cause}-{uuid4().hex[:12]}",
             )
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             print(
@@ -195,7 +196,8 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                     "pause_id": args.pause_id,
                     "expected_revision": args.expected_revision,
                 },
-                call_id=args.call_id or f"cli-resume-{args.pause_id}",
+                call_id=args.call_id
+                or f"cli-resume-{args.pause_id}-{uuid4().hex[:12]}",
             )
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             print(

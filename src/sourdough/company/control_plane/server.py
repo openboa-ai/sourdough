@@ -538,10 +538,15 @@ class CompanyDaemon:
     ) -> None:
         with scoped_reader(self._store_path) as rconn:
             row = rconn.execute(
-                """SELECT call_id, action, decision, effect_state, response_redacted_json,
-                          error_code, updated_at_ns
-                     FROM gateway_call
-                    WHERE company_id = ? AND call_id = ?""",
+                """SELECT g.call_id, g.action, g.decision, g.effect_state,
+                          g.response_redacted_json, g.error_code, g.updated_at_ns
+                     FROM gateway_call g
+                     JOIN principal p
+                       ON p.company_id = g.company_id AND p.principal_id = g.actor_id
+                    WHERE g.company_id = ?
+                      AND g.call_id = ?
+                      AND p.kind = 'board'
+                      AND g.action NOT LIKE 'desk.%'""",
                 (self._company_id, command_id),
             ).fetchone()
         if row is None:

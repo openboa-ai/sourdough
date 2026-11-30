@@ -159,6 +159,108 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                     prov_data = json.loads(resp.read().decode("utf-8"))
                 self.assertIn("cli_runtimes", prov_data)
                 self.assertIn("api_providers", prov_data)
+
+                # Board command receipt endpoint returns Board receipts but MUST hide agent private Desk calls!
+                board_rcpt = client.command_receipt("cmd-pause-1")
+                self.assertEqual(board_rcpt["status"], "found")
+
+                now_d = time_ns() + 10
+                with write_tx(service.conn):
+                    ev_d = events.publish_event(
+                        service.conn,
+                        cid,
+                        topic="timer:due",
+                        producer_domain="company",
+                        actor_id=cid,
+                        target_ids=(founder_id,),
+                        occurred_at_ns=now_d,
+                    )
+                    inbox.enqueue_inbox_item(
+                        service.conn,
+                        cid,
+                        agent_id=founder_id,
+                        event_id=ev_d["event_id"],
+                        topic="timer:due",
+                        now_ns=now_d,
+                    )
+                    claimed_d = inbox.claim_next_inbox_item(
+                        service.conn, cid, agent_id=founder_id, now_ns=now_d
+                    )
+                assert claimed_d is not None
+                item_d, _ = claimed_d
+                f_actor = CallerPrincipal(
+                    cid,
+                    founder_id,
+                    "agent",
+                    run_id=item_d.run_id,
+                    fencing_token=item_d.fencing_token,
+                )
+                w_d = service.gateway.call(
+                    f_actor,
+                    "desk.draft.write",
+                    {"draft_name": "private.md", "content": "eyes-only-secret"},
+                    call_id="c-agent-draft-w",
+                )
+                self.assertTrue(w_d.ok, w_d)
+                r_d = service.gateway.call(
+                    f_actor,
+                    "desk.draft.read",
+                    {"draft_name": "private.md"},
+                    call_id="c-agent-draft-r",
+                )
+                self.assertTrue(r_d.ok, r_d)
+                draft_rcpt = client.command_receipt("c-agent-draft-r")
+                self.assertEqual(draft_rcpt["status"], "not_found")
+
+                # WebBridge security: unauthenticated GET / NEVER issues session cookie,
+                # bootstrap_url works strictly once, and POST /api/v1/session requires Bearer auth.
+                class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN202
+                        return None
+
+                no_redir = urllib.request.build_opener(_NoRedirect)
+                with no_redir.open(service.web_info.url, timeout=5.0) as root_resp:
+                    self.assertIsNone(root_resp.headers.get("Set-Cookie"))
+                with self.assertRaises(urllib.error.HTTPError) as unauth_ctx:
+                    no_redir.open(f"{service.web_info.url}api/v1/meta", timeout=5.0)
+                self.assertEqual(unauth_ctx.exception.code, 401)
+
+                # First use of single-use bootstrap_url returns 303 + Set-Cookie; second use returns 401!
+                with self.assertRaises(urllib.error.HTTPError) as boot_ctx:
+                    no_redir.open(service.web_info.bootstrap_url, timeout=5.0)
+                self.assertEqual(boot_ctx.exception.code, 303)
+                cookie_hdr = boot_ctx.exception.headers.get("Set-Cookie") or ""
+                self.assertIn(f"{service.web_info.cookie_name}=", cookie_hdr)
+
+                with self.assertRaises(urllib.error.HTTPError) as replay_ctx:
+                    no_redir.open(service.web_info.bootstrap_url, timeout=5.0)
+                self.assertEqual(replay_ctx.exception.code, 401)
+                self.assertIsNone(replay_ctx.exception.headers.get("Set-Cookie"))
+
+                # Cookie issued via authenticated bootstrap accesses /api/v1/meta cleanly.
+                cookie_pair = cookie_hdr.split(";", 1)[0]
+                cookie_req = urllib.request.Request(
+                    f"{service.web_info.url}api/v1/meta",
+                    headers={"Cookie": cookie_pair},
+                )
+                with urllib.request.urlopen(cookie_req, timeout=5.0) as cresp:
+                    self.assertEqual(
+                        json.loads(cresp.read().decode("utf-8"))["company_id"], cid
+                    )
+
+                # Bearer-authenticated POST /api/v1/session also issues session cookie cleanly.
+                sess_req = urllib.request.Request(
+                    f"{service.web_info.url}api/v1/session",
+                    method="POST",
+                    headers={
+                        "Authorization": f"Bearer {service.web_info.session_token}"
+                    },
+                )
+                with urllib.request.urlopen(sess_req, timeout=5.0) as sresp:
+                    self.assertIn(
+                        f"{service.web_info.cookie_name}=",
+                        sresp.headers.get("Set-Cookie") or "",
+                    )
             finally:
                 service.stop()
 

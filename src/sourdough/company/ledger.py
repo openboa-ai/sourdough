@@ -207,8 +207,48 @@ def list_journal_entries(
     return out
 
 
+def list_journal_transactions(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    limit: int = 100,
+) -> list[list[dict[str, Any]]]:
+    """Return the newest `limit` complete double-entry transactions with all legs intact."""
+    tx_rows = conn.execute(
+        """SELECT tx_id, MAX(posted_at_ns) AS latest_posted_at_ns
+             FROM journal
+            WHERE company_id = ?
+            GROUP BY tx_id
+            ORDER BY latest_posted_at_ns DESC, tx_id DESC
+            LIMIT ?""",
+        (company_id, max(1, min(500, int(limit)))),
+    ).fetchall()
+    if not tx_rows:
+        return []
+    ordered_tx_ids = [str(r["tx_id"]) for r in tx_rows]
+    placeholders = ", ".join("?" for _ in ordered_tx_ids)
+    leg_rows = conn.execute(
+        f"""SELECT * FROM journal
+             WHERE company_id = ?
+               AND tx_id IN ({placeholders})
+             ORDER BY posted_at_ns DESC, leg_index ASC""",
+        [company_id, *ordered_tx_ids],
+    ).fetchall()
+    by_tx: dict[str, list[dict[str, Any]]] = {tid: [] for tid in ordered_tx_ids}
+    for row in leg_rows:
+        item = dict(row)
+        item["metadata"] = json.loads(item.get("metadata_json") or "{}")
+        by_tx[str(item["tx_id"])].append(item)
+    return [
+        sorted(by_tx[tid], key=lambda x: int(x["leg_index"]))
+        for tid in ordered_tx_ids
+        if by_tx[tid]
+    ]
+
+
 __all__ = [
     "list_journal_entries",
+    "list_journal_transactions",
     "post_balanced_journal",
     "read_account_balances",
     "settle_provider_cost",

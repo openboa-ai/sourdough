@@ -740,7 +740,7 @@ class CompanyGateway:
         self._domains: dict[str, Domain] = {}
         self._domain_actions: dict[str, tuple[str, DomainActionSpec]] = {}
         self._domain_projections: dict[tuple[str, str], DomainProjectionSpec] = {}
-        self._in_flight_prepared_calls: set[str] = set()
+        self._in_flight_external_calls: set[str] = set()
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -1160,7 +1160,8 @@ class CompanyGateway:
             scope_paused = access.is_paused(
                 self._conn, company_id, f"action:{clean_action}"
             ) or (
-                bool(resource_ref)
+                clean_action != "pause.release"
+                and bool(resource_ref)
                 and access.is_paused(self._conn, company_id, resource_ref)
             )
 
@@ -1674,7 +1675,8 @@ class CompanyGateway:
 
         company_paused = access.is_paused(self._conn, company_id, "company:all")
         scope_paused = access.is_paused(self._conn, company_id, f"action:{action}") or (
-            bool(resource_ref)
+            action != "pause.release"
+            and bool(resource_ref)
             and access.is_paused(self._conn, company_id, resource_ref)
         )
         pause_blocked = False
@@ -2726,7 +2728,7 @@ class CompanyGateway:
                     response=None,
                     now_ns=now_ns,
                 )
-                self._in_flight_prepared_calls.add(call_id)
+                self._in_flight_external_calls.add(call_id)
                 connector_cfg = dict(conn_row)
         except AuthorizationRefused as exc:
             return self._fail_and_audit(
@@ -2768,8 +2770,9 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
 
-        # Boundary B: Revalidate authority atomically while transitioning prepared -> dispatch_started,
-        # then resolve CompanyVault secret and execute external I/O outside SQLite lock.
+        # Boundary B + C: Keep call_id tracked in _in_flight_external_calls until Boundary C
+        # (or outcome_unknown recording) completes so concurrent reconcile_outbox never races
+        # a live in-process connector.execute().
         try:
             with self._write_tx():
                 gate_now = time_ns()
@@ -2826,92 +2829,92 @@ class CompanyGateway:
                     raise ConflictRefused(
                         f"Concurrent dispatch conflict for call_id={call_id}"
                     )
+
+            vault_ref = connector_cfg.get("vault_key_ref")
+            secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+            allowlist = tuple(
+                json.loads(connector_cfg.get("endpoint_allowlist_json") or "[]")
+            )
+            verified_ctx = VerifiedCallContext(
+                company_id=company_id,
+                actor_id=actor.principal_id,
+                connector_id=str(connector_cfg["connector_id"]),
+                environment=connector_cfg["environment"],
+                endpoint_allowlist=allowlist,
+                correlation_id=call_id,
+            )
+
+            try:
+                ext_result = connector.execute(
+                    verified_ctx,
+                    spec.connector_operation,
+                    prepared.connector_payload,
+                    secret,
+                    eff_idemp,
+                )
+            except Exception as exc:  # noqa: BLE001
+                ext_result = ConnectorResult(
+                    status="outcome_unknown",
+                    external_ref=None,
+                    payload={"error": self._vault.scrub_text(str(exc))},
+                    error_code=type(exc).__name__,
+                )
+
+            if ext_result.status == "outcome_unknown":
+                unknown_resp = GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="internal_error",
+                    resource_ref=prepared.resource_ref,
+                    data={
+                        "effect_state": "outcome_unknown",
+                        "idempotency_key": eff_idemp,
+                        "error_code": ext_result.error_code,
+                    },
+                    error_message="External call outcome unknown; queued for outbox reconciliation",
+                )
+                with self._write_tx():
+                    cur = self._conn.execute(
+                        """UPDATE gateway_call
+                              SET effect_state = 'outcome_unknown',
+                                  response_redacted_json = ?,
+                                  error_code = ?,
+                                  updated_at_ns = ?
+                            WHERE company_id = ? AND call_id = ? AND effect_state = 'dispatch_started'""",
+                        (
+                            self._encode_response(unknown_resp),
+                            ext_result.error_code or "outcome_unknown",
+                            time_ns(),
+                            company_id,
+                            call_id,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        existing_terminal = self._conn.execute(
+                            "SELECT * FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                            (company_id, call_id),
+                        ).fetchone()
+                        if (
+                            existing_terminal is not None
+                            and existing_terminal["response_redacted_json"]
+                        ):
+                            return self._decode_cached_response(existing_terminal)
+                return unknown_resp
+
+            # Boundary C: Settle Domain tables + balanced Ledger + Event + gateway_call atomically.
+            return self._settle_external_call(
+                company_id=company_id,
+                call_id=call_id,
+                actor=actor,
+                domain_name=domain_name,
+                spec=spec,
+                idempotency_key=eff_idemp,
+                resource_ref=prepared.resource_ref,
+                ext_result=ext_result,
+            )
         finally:
             with self._db_lock:
-                self._in_flight_prepared_calls.discard(call_id)
-
-        vault_ref = connector_cfg.get("vault_key_ref")
-        secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
-        allowlist = tuple(
-            json.loads(connector_cfg.get("endpoint_allowlist_json") or "[]")
-        )
-        verified_ctx = VerifiedCallContext(
-            company_id=company_id,
-            actor_id=actor.principal_id,
-            connector_id=str(connector_cfg["connector_id"]),
-            environment=connector_cfg["environment"],
-            endpoint_allowlist=allowlist,
-            correlation_id=call_id,
-        )
-
-        try:
-            ext_result = connector.execute(
-                verified_ctx,
-                spec.connector_operation,
-                prepared.connector_payload,
-                secret,
-                eff_idemp,
-            )
-        except Exception as exc:  # noqa: BLE001
-            ext_result = ConnectorResult(
-                status="outcome_unknown",
-                external_ref=None,
-                payload={"error": self._vault.scrub_text(str(exc))},
-                error_code=type(exc).__name__,
-            )
-
-        if ext_result.status == "outcome_unknown":
-            unknown_resp = GatewayResponse(
-                ok=False,
-                call_id=call_id,
-                code="internal_error",
-                resource_ref=prepared.resource_ref,
-                data={
-                    "effect_state": "outcome_unknown",
-                    "idempotency_key": eff_idemp,
-                    "error_code": ext_result.error_code,
-                },
-                error_message="External call outcome unknown; queued for outbox reconciliation",
-            )
-            with self._write_tx():
-                cur = self._conn.execute(
-                    """UPDATE gateway_call
-                          SET effect_state = 'outcome_unknown',
-                              response_redacted_json = ?,
-                              error_code = ?,
-                              updated_at_ns = ?
-                        WHERE company_id = ? AND call_id = ? AND effect_state = 'dispatch_started'""",
-                    (
-                        self._encode_response(unknown_resp),
-                        ext_result.error_code or "outcome_unknown",
-                        time_ns(),
-                        company_id,
-                        call_id,
-                    ),
-                )
-                if cur.rowcount != 1:
-                    existing_terminal = self._conn.execute(
-                        "SELECT * FROM gateway_call WHERE company_id = ? AND call_id = ?",
-                        (company_id, call_id),
-                    ).fetchone()
-                    if (
-                        existing_terminal is not None
-                        and existing_terminal["response_redacted_json"]
-                    ):
-                        return self._decode_cached_response(existing_terminal)
-            return unknown_resp
-
-        # Boundary C: Settle Domain tables + balanced Ledger + Event + gateway_call atomically.
-        return self._settle_external_call(
-            company_id=company_id,
-            call_id=call_id,
-            actor=actor,
-            domain_name=domain_name,
-            spec=spec,
-            idempotency_key=eff_idemp,
-            resource_ref=prepared.resource_ref,
-            ext_result=ext_result,
-        )
+                self._in_flight_external_calls.discard(call_id)
 
     def _settle_external_call(
         self,
@@ -3015,9 +3018,11 @@ class CompanyGateway:
                     ORDER BY seq ASC""",
                 (company_id,),
             ).fetchall()
-            in_flight_prepared = set(self._in_flight_prepared_calls)
+            in_flight_external = set(self._in_flight_external_calls)
         results: list[dict[str, Any]] = []
         for row in rows:
+            if str(row["call_id"]) in in_flight_external:
+                continue
             action = str(row["action"])
             entry = self._domain_actions.get(action)
             if entry is None:
@@ -3029,8 +3034,6 @@ class CompanyGateway:
             if not idemp:
                 continue
             if str(row["effect_state"]) == "prepared":
-                if str(row["call_id"]) in in_flight_prepared:
-                    continue
                 if int(row["dispatch_count"] or 0) == 0:
                     orig_actor = CallerPrincipal(
                         company_id=company_id,
@@ -3324,6 +3327,24 @@ class CompanyGateway:
         elif action.startswith("subscription."):
             target = str(args.get("agent_id") or actor.principal_id)
             derived = f"subscription:{target}"
+        elif action == "pause.release" and args.get("pause_id"):
+            prow = self._conn.execute(
+                "SELECT scope_ref FROM pause WHERE company_id = ? AND pause_id = ?",
+                (actor.company_id, str(args["pause_id"])),
+            ).fetchone()
+            if prow is None:
+                raise DomainRefused(f"Pause not found: {args['pause_id']}")
+            derived = str(prow["scope_ref"])
+            supplied_scope = args.get("scope_ref")
+            if (
+                isinstance(supplied_scope, str)
+                and supplied_scope.strip()
+                and supplied_scope.strip() != derived
+            ):
+                raise DomainRefused(
+                    f"Caller-supplied scope_ref {supplied_scope.strip()!r} does not match "
+                    f"stored pause scope {derived!r}"
+                )
         elif action.startswith("pause."):
             derived = str(args.get("scope_ref") or "company:all")
         elif action.startswith("desk."):

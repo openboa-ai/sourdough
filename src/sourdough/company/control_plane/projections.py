@@ -692,16 +692,12 @@ def build_finance_projection(
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
     balances = ledger.read_account_balances(conn, company_id)
-    entries = ledger.list_journal_entries(conn, company_id, limit=250)
-
-    by_tx: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for e in entries:
-        by_tx[str(e["tx_id"])].append(e)
+    tx_groups = ledger.list_journal_transactions(conn, company_id, limit=100)
 
     journals = []
-    for tx_id, legs in by_tx.items():
-        legs_sorted = sorted(legs, key=lambda x: int(x["leg_index"]))
+    for legs_sorted in tx_groups:
         first = legs_sorted[0]
+        tx_id = str(first["tx_id"])
         dt = datetime.fromtimestamp(
             int(first["occurred_at_ns"]) / 1e9, tz=timezone.utc
         ).strftime("%Y-%m-%d")

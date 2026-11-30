@@ -2649,6 +2649,265 @@ class TestGatewayAndAccess(unittest.TestCase):
         ).fetchone()
         self.assertEqual(int(dm_msgs["n"]), 0)
 
+    def test_pause_release_authorizes_stored_scope_and_rejects_mismatch(self) -> None:
+        """An agent with pause.release on one scope cannot release a pause protecting another scope."""
+        p_resp = self.gw.call(
+            self.board,
+            "pause.activate",
+            {
+                "scope_ref": "action:trading.order.submit",
+                "cause_category": "safety_hold",
+                "reason": "risk review",
+            },
+            call_id="c-pause-scope-1",
+        )
+        self.assertTrue(p_resp.ok, p_resp)
+        pause_id = str(p_resp.data["pause"]["pause_id"])  # type: ignore[index]
+
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="pause.release",
+                resource_pattern="action:channel.post",
+                enforce_attenuation=False,
+            )
+
+        _item, founder_actor = self._claim_founder_actor()
+        # Forged scope_ref mismatch is rejected cleanly.
+        forged = self.gw.call(
+            founder_actor,
+            "pause.release",
+            {
+                "pause_id": pause_id,
+                "expected_revision": 1,
+                "scope_ref": "action:channel.post",
+            },
+            call_id="c-rel-forged-1",
+        )
+        self.assertFalse(forged.ok)
+        self.assertEqual(forged.code, "invalid_args")
+
+        # Omitting scope_ref derives stored scope 'action:trading.order.submit' -> policy_denied.
+        denied = self.gw.call(
+            founder_actor,
+            "pause.release",
+            {"pause_id": pause_id, "expected_revision": 1},
+            call_id="c-rel-denied-1",
+        )
+        self.assertFalse(denied.ok)
+        self.assertEqual(denied.code, "policy_denied")
+        self.assertTrue(
+            access.is_paused(self.conn, self.company_id, "action:trading.order.submit")
+        )
+
+    def test_sandbox_reconcile_miss_persists_tombstone_and_gateway_skips_in_flight(
+        self,
+    ) -> None:
+        """Durable reconcile miss prevents late fills via tombstone, and reconcile_outbox skips live in-flight calls."""
+        from sourdough.foundation.contracts import VerifiedCallContext
+
+        receipts_file = self.root / "tombstone_receipts.json"
+        venue = SandboxVenueConnector(receipts_path=receipts_file)
+        vctx = VerifiedCallContext(
+            company_id=self.company_id,
+            actor_id=self.board_id,
+            connector_id="conn-tomb",
+            environment="sandbox",
+            endpoint_allowlist=(),
+            correlation_id="corr-tomb",
+        )
+        rec = venue.reconcile(vctx, "race-miss-1", None)
+        self.assertEqual(rec.status, "failed")
+        self.assertEqual(rec.error_code, "order_not_found_at_venue")
+
+        # A delayed execute() arriving after reconcile() returned failed MUST NOT fill the order!
+        late_exec = venue.execute(
+            vctx,
+            "order.submit",
+            {
+                "order_id": "ord-late-1",
+                "book_id": "b1",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            None,
+            "race-miss-1",
+        )
+        self.assertEqual(late_exec.status, "failed")
+        self.assertEqual(late_exec.error_code, "order_not_found_at_venue")
+
+        # In-flight execute() inside CompanyGateway is skipped by concurrent reconcile_outbox().
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _DelayedVenue(SandboxVenueConnector):
+            def execute(self, ctx, operation, payload, secret, idempotency_key):  # noqa: ANN001
+                entered.set()
+                release.wait(timeout=5.0)
+                return super().execute(ctx, operation, payload, secret, idempotency_key)
+
+        delayed = _DelayedVenue(receipts_path=self.root / "delayed_receipts.json")
+        self.gw.register_connector(
+            delayed, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-fly", "name": "Fly Book", "initial_cash_minor": 1_000_000},
+            call_id="c-fly-open",
+        )
+
+        outcome_box: list[object] = []
+
+        def _submit() -> None:
+            outcome_box.append(
+                self.gw.call(
+                    self.board,
+                    "trading.order.submit",
+                    {
+                        "book_id": "b-fly",
+                        "instrument_id": "BTC-USDT",
+                        "side": "buy",
+                        "quantity": 1,
+                        "limit_price_minor": 100,
+                    },
+                    call_id="c-fly-order-1",
+                    idempotency_key="fly-1",
+                )
+            )
+
+        t = threading.Thread(target=_submit, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=3.0))
+        # Concurrent reconcile_outbox MUST skip in-flight call_id rather than rejecting it mid-flight!
+        rec_mid = self.gw.reconcile_outbox(self.company_id)
+        self.assertEqual(rec_mid, [])
+        release.set()
+        t.join(timeout=5.0)
+        self.assertEqual(len(outcome_box), 1)
+        self.assertTrue(outcome_box[0].ok, outcome_box[0])
+        self.assertEqual(outcome_box[0].data["status"], "filled")
+
+    def test_finance_projection_limits_complete_balanced_transactions(self) -> None:
+        """Finance projection limits by complete tx_id so oldest displayed journal never truncates legs."""
+        from sourdough.company import ledger
+        from sourdough.company.control_plane.projections import build_finance_projection
+        from sourdough.foundation.contracts import JournalIntent
+
+        base_ts = self.t0 + 5_000
+        with write_tx(self.conn):
+            for i in range(105):
+                ledger.post_balanced_journal(
+                    self.conn,
+                    self.company_id,
+                    idempotency_key=f"tx-4leg-{i}",
+                    actor_id=self.board_id,
+                    occurred_at_ns=base_ts + i,
+                    posted_at_ns=base_ts + i,
+                    legs=(
+                        JournalIntent("settlement", "asset:inv", "USD", 100),
+                        JournalIntent("settlement", "cash", "USD", -100),
+                        JournalIntent("connector_fee", "expense:fee", "USD", 5),
+                        JournalIntent("connector_fee", "cash", "USD", -5),
+                    ),
+                )
+
+        proj = build_finance_projection(self.conn, self.company_id)
+        journals = proj["journals"]
+        self.assertEqual(len(journals), 100)
+        for j in journals:
+            self.assertEqual(sum(line["amount_minor"] for line in j["lines"]), 0)
+            self.assertEqual(len(j["lines"]), 4)
+
+    def test_writer_lease_canonicalizes_aliased_store_paths(self) -> None:
+        """Aliased paths (e.g. sub/../company.sqlite) contend for the exact same shared writer lock."""
+        from sourdough.errors import LeaseLost
+        from sourdough.foundation.storage.lease import WriterLease
+
+        lease_dir = self.root / "shared_leases"
+        alias_store = self.store.parent / "sub" / ".." / self.store.name
+        lease1 = WriterLease(
+            self.store, self.company_id, lease_directory=lease_dir
+        ).acquire()
+        try:
+            with self.assertRaises(LeaseLost):
+                WriterLease(
+                    alias_store, self.company_id, lease_directory=lease_dir
+                ).acquire()
+        finally:
+            lease1.release()
+
+    def test_cli_pause_generates_unique_default_call_ids(self) -> None:
+        """Omitting --call-id on CLI pause generates a fresh call_id so pause/resume/pause works."""
+        import argparse
+        import io
+        from contextlib import redirect_stdout
+
+        from sourdough import cli
+
+        lease_dir = str(self.root / "cli_leases")
+        buf1 = io.StringIO()
+        with redirect_stdout(buf1):
+            rc1 = cli._cmd_pause(  # noqa: SLF001
+                argparse.Namespace(
+                    store=str(self.store),
+                    company_id=self.company_id,
+                    principal=self.board_id,
+                    scope_ref="company:all",
+                    cause="board_pause",
+                    reason="first pause",
+                    call_id=None,
+                    lease_dir=lease_dir,
+                )
+            )
+        self.assertEqual(rc1, 0)
+        import json as _json
+
+        p1 = _json.loads(buf1.getvalue())["data"]["pause"]["pause_id"]
+
+        buf_res = io.StringIO()
+        with redirect_stdout(buf_res):
+            rc_res = cli._cmd_resume(  # noqa: SLF001
+                argparse.Namespace(
+                    store=str(self.store),
+                    company_id=self.company_id,
+                    principal=self.board_id,
+                    pause_id=p1,
+                    expected_revision=1,
+                    call_id=None,
+                    lease_dir=lease_dir,
+                )
+            )
+        self.assertEqual(rc_res, 0)
+        self.assertFalse(access.is_paused(self.conn, self.company_id, "company:all"))
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli._cmd_pause(  # noqa: SLF001
+                argparse.Namespace(
+                    store=str(self.store),
+                    company_id=self.company_id,
+                    principal=self.board_id,
+                    scope_ref="company:all",
+                    cause="board_pause",
+                    reason="second pause",
+                    call_id=None,
+                    lease_dir=lease_dir,
+                )
+            )
+        self.assertEqual(rc2, 0)
+        p2 = _json.loads(buf2.getvalue())["data"]["pause"]["pause_id"]
+        self.assertNotEqual(p1, p2)
+        self.assertTrue(access.is_paused(self.conn, self.company_id, "company:all"))
+
 
 if __name__ == "__main__":
     unittest.main()
