@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -145,6 +145,7 @@ class VerifiedCallContext:
     environment: Literal["sandbox", "external_test", "live", "internal"]
     endpoint_allowlist: tuple[str, ...]
     correlation_id: str
+    reconcile_payload: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

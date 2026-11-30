@@ -214,6 +214,37 @@ class SandboxVenueConnector:
                 if self._fee_bps > 0
                 else 0
             )
+            # Enforce admitted price collar / total cost cap so market orders never exceed book headroom.
+            enforce_collar = side == "buy" or bool(payload.get("is_short_opening"))
+            if enforce_collar:
+                raw_max_price = payload.get("max_price_minor")
+                raw_max_cost = payload.get("max_total_cost_minor")
+                collar_err: str | None = None
+                if raw_max_price is not None and fill_price > int(raw_max_price):
+                    collar_err = "price_collar_exceeded"
+                elif raw_max_cost is not None and (notional_minor + fee_minor) > int(
+                    raw_max_cost
+                ):
+                    collar_err = "headroom_cap_exceeded"
+                if collar_err is not None:
+                    rejected = ConnectorResult(
+                        status="failed",
+                        external_ref=None,
+                        payload={
+                            "order_id": order_id,
+                            "book_id": book_id,
+                            "instrument_id": instrument_id,
+                            "idempotency_key": idempotency_key,
+                            "fill_price_minor": fill_price,
+                            "notional_minor": notional_minor,
+                            "fee_minor": fee_minor,
+                        },
+                        error_code=collar_err,
+                    )
+                    self._receipts[receipt_key] = rejected
+                    self._persist_receipts()
+                    return rejected
+
             fill_id = f"fill-{uuid4().hex[:12]}"
 
             settled = ConnectorResult(

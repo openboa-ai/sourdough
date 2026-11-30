@@ -4176,6 +4176,332 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertTrue(decided.ok, decided)
         self.assertTrue(decided.data["approval"]["resolution"].get("grant_id"))  # type: ignore[index]
 
+    def test_binance_partial_terminal_settlement_and_post_restart_reconciliation(
+        self,
+    ) -> None:
+        """Binance settles executedQty on CANCELED/EXPIRED orders and reconciles cleanly after connector restart."""
+        import json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        from sourdough.external.connectors.binance import BinanceConnector
+
+        mode = {"post": "expired_partial", "get": "filled"}
+
+        class _FakeBinance(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                _ = args
+
+            def do_POST(self) -> None:  # noqa: N802
+                if mode["post"] == "expired_partial":
+                    body = {
+                        "symbol": "BTCUSDT",
+                        "orderId": 77001,
+                        "status": "EXPIRED",
+                        "side": "BUY",
+                        "origQty": "5",
+                        "executedQty": "1",
+                        "cummulativeQuoteQty": "100.00",
+                        "fills": [
+                            {"price": "100.00", "qty": "1", "commission": "0.10"}
+                        ],
+                    }
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif mode["post"] == "ambiguous_503":
+                    self.send_response(503)
+                    self.end_headers()
+                else:
+                    body = {
+                        "symbol": "ETHUSDT",
+                        "orderId": 77002,
+                        "status": "CANCELED",
+                        "side": "BUY",
+                        "origQty": "3",
+                        "executedQty": "0",
+                        "cummulativeQuoteQty": "0.00",
+                    }
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                qs = parse_qs(urlparse(self.path).query)
+                sym = (qs.get("symbol") or [""])[0]
+                body = {
+                    "symbol": sym or "BTCUSDT",
+                    "orderId": 77003,
+                    "status": "CANCELED",
+                    "side": "BUY",
+                    "origQty": "4",
+                    "executedQty": "2",
+                    "cummulativeQuoteQty": "200.00",
+                    "fills": [{"price": "100.00", "qty": "2", "commission": "0.20"}],
+                }
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = HTTPServer(("127.0.0.1", 0), _FakeBinance)
+        host, port = srv.server_address[:2]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.vault.store_keychain_secret("binance_test", "pubk:privsec")
+            base_url = f"http://{host}:{port}"
+            conn_a = BinanceConnector(base_url=base_url)
+            self.gw.register_connector(
+                conn_a,
+                company_id=self.company_id,
+                environment="external_test",
+                endpoint_allowlist=("127.0.0.1",),
+                vault_key_ref="keychain:binance_test",
+            )
+            self.gw.register_domain(
+                TradingDomain(
+                    store_path=self.store,
+                    connector_plugin="binance",
+                    fee_reserve_bps=0,
+                ),
+                company_id=self.company_id,
+            )
+            opened = self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-bin-rec",
+                    "name": "Binance Rec",
+                    "environment": "external_test",
+                    "initial_cash_minor": 100_000,
+                },
+                call_id="c-bin-rec-open",
+            )
+            self.assertTrue(opened.ok, opened)
+
+            # 1. EXPIRED order with executedQty=1 settles the 1 executed unit (not dropped as failed!).
+            partial = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-bin-rec",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 5,
+                    "limit_price_minor": 10_000,
+                    "idempotency_key": "bin-exp-1",
+                },
+                call_id="c-bin-exp-1",
+                idempotency_key="bin-exp-1",
+            )
+            self.assertTrue(partial.ok, partial)
+            self.assertEqual(partial.data["quantity"], 1)  # type: ignore[index]
+            self.assertEqual(partial.data["notional_minor"], 10_000)  # type: ignore[index]
+            self.assertEqual(partial.data["fee_minor"], 10)  # type: ignore[index]
+
+            # 2. CANCELED order with executedQty=0 fails cleanly without booking a fill.
+            mode["post"] = "canceled_zero"
+            zero_cancel = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-bin-rec",
+                    "instrument_id": "ETH-USDT",
+                    "side": "buy",
+                    "quantity": 3,
+                    "limit_price_minor": 10_000,
+                    "idempotency_key": "bin-can-0",
+                },
+                call_id="c-bin-can-0",
+                idempotency_key="bin-can-0",
+            )
+            self.assertFalse(zero_cancel.ok)
+
+            # 3. Ambiguous 503 submission followed by a brand-new BinanceConnector instance (restart)
+            # MUST recover symbol/metadata from durable gateway outbox and settle executedQty=2 on CANCELED!
+            mode["post"] = "ambiguous_503"
+            ambig = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-bin-rec",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 4,
+                    "limit_price_minor": 10_000,
+                    "idempotency_key": "bin-rst-1",
+                },
+                call_id="c-bin-rst-1",
+                idempotency_key="bin-rst-1",
+            )
+            self.assertFalse(ambig.ok)
+            self.assertEqual(ambig.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+
+            # Simulate restart: replace connector with a brand-new empty BinanceConnector instance!
+            conn_after_restart = BinanceConnector(base_url=base_url)
+            self.gw.register_connector(
+                conn_after_restart,
+                company_id=self.company_id,
+                environment="external_test",
+                endpoint_allowlist=("127.0.0.1",),
+                vault_key_ref="keychain:binance_test",
+            )
+            reconciled = self.gw.reconcile_outbox(self.company_id)
+            self.assertEqual(len(reconciled), 1)
+            self.assertEqual(reconciled[0]["status"], "settled")
+
+            pos = self.conn.execute(
+                "SELECT net_quantity FROM trading_position WHERE company_id = ? AND book_id = 'b-bin-rec' AND instrument_id = 'BTC-USDT'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(pos["net_quantity"]), 3)
+            # Cash: 100_000 - (10_000 + 10) - (20_000 + 20) = 69_970
+            book_row = self.conn.execute(
+                "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-bin-rec'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(book_row["cash_minor"]), 69_970)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_market_order_enforces_admitted_price_collar_and_contains_overdraft(
+        self,
+    ) -> None:
+        """Market buys carry admitted price collars to connectors and contain over-reservation fills."""
+        from sourdough.external.domains.trading.quotes import (
+            MarketQuote,
+            StaticQuoteProvider,
+        )
+        from sourdough.foundation.contracts import (
+            ActionHints,
+            ConnectorOperationSpec,
+            ConnectorResult,
+        )
+
+        # 1. Repro: 101-minor-unit book admitted at quote=100, venue tries to fill at 1,000 -> REJECTED by collar!
+        quotes = StaticQuoteProvider(
+            {"BTC-USDT": MarketQuote("BTC-USDT", 100, self.t0, "static")}
+        )
+        spiking_venue = SandboxVenueConnector(
+            price_lookup=lambda _inst: 1_000, fee_bps=10
+        )
+        self.gw.register_connector(
+            spiking_venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, quote_provider=quotes),
+            company_id=self.company_id,
+        )
+        opened = self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-collar", "name": "Collar", "initial_cash_minor": 101},
+            call_id="c-col-open",
+        )
+        self.assertTrue(opened.ok, opened)
+
+        spiked = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-collar",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+            },
+            call_id="c-col-buy-1",
+            idempotency_key="col-1",
+        )
+        self.assertFalse(spiked.ok)
+        self.assertEqual(spiked.data["error_code"], "price_collar_exceeded")  # type: ignore[index]
+        cash_after_reject = self.conn.execute(
+            "SELECT cash_minor, status FROM trading_book WHERE company_id = ? AND book_id = 'b-collar'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(cash_after_reject["cash_minor"]), 101)
+        self.assertEqual(str(cash_after_reject["status"]), "open")
+
+        # 2. Defense-in-depth containment: if a custom external connector ignores the collar
+        # and returns an over-reservation fill, settlement halts/closes the book and emits trading:drift_detected.
+        class _OverfillVenue:
+            plugin_name = "trading_venue"
+
+            def describe_operations(self):
+                return (
+                    ConnectorOperationSpec(
+                        operation="order.submit",
+                        hints=ActionHints(open_world=False, idempotent=True),
+                        input_schema={"type": "object"},
+                    ),
+                )
+
+            def execute(self, ctx, operation, payload, secret, idempotency_key):
+                _ = (ctx, operation, secret)
+                return ConnectorResult(
+                    status="settled",
+                    external_ref="fill-over-1",
+                    payload={
+                        "fill_id": "fill-over-1",
+                        "order_id": payload["order_id"],
+                        "book_id": payload["book_id"],
+                        "instrument_id": payload["instrument_id"],
+                        "side": payload["side"],
+                        "quantity": payload["quantity"],
+                        "fill_price_minor": 1_000,
+                        "notional_minor": 1_000,
+                        "fee_minor": 0,
+                        "currency": "USD",
+                        "idempotency_key": idempotency_key,
+                    },
+                    fee_minor=0,
+                    currency="USD",
+                )
+
+            def reconcile(self, ctx, idempotency_key, secret):
+                _ = (ctx, idempotency_key, secret)
+                return ConnectorResult(
+                    status="outcome_unknown", external_ref=None, payload={}
+                )
+
+        self.gw.register_connector(
+            _OverfillVenue(), company_id=self.company_id, environment="sandbox"
+        )
+        overfilled = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-collar",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+            },
+            call_id="c-col-overfill",
+            idempotency_key="col-over-1",
+        )
+        self.assertTrue(overfilled.ok, overfilled)
+        self.assertTrue(overfilled.data.get("book_overdrawn"))  # type: ignore[union-attr]
+        book_closed = self.conn.execute(
+            "SELECT cash_minor, status FROM trading_book WHERE company_id = ? AND book_id = 'b-collar'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(book_closed["cash_minor"]), -899)
+        self.assertEqual(str(book_closed["status"]), "closed")
+        drift_ev = self.conn.execute(
+            "SELECT * FROM event WHERE company_id = ? AND topic = 'trading:drift_detected'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertIsNotNone(drift_ev)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3249,6 +3249,11 @@ class CompanyGateway:
                 continue
             vault_ref = conn_row["vault_key_ref"]
             secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+            try:
+                stored_req = json.loads(str(row["request_redacted_json"] or "{}"))
+                reconcile_payload = stored_req if isinstance(stored_req, dict) else {}
+            except json.JSONDecodeError:
+                reconcile_payload = {}
             verified_ctx = VerifiedCallContext(
                 company_id=company_id,
                 actor_id=str(row["actor_id"]),
@@ -3258,6 +3263,7 @@ class CompanyGateway:
                     json.loads(conn_row["endpoint_allowlist_json"] or "[]")
                 ),
                 correlation_id=str(row["call_id"]),
+                reconcile_payload=reconcile_payload,
             )
             rec = connector.reconcile(verified_ctx, idemp, secret)
             if rec.status == "outcome_unknown":

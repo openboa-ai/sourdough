@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from time import time
 from typing import Any
 
@@ -43,8 +45,15 @@ def _normalize_binance_order_result(
         order_meta.get("instrument_id") or body.get("symbol") or ""
     ).upper()
     side = str(body.get("side") or order_meta.get("side") or "").lower()
+    executed_qty_float = float(body.get("executedQty") or 0.0)
+    is_terminal_cancel_or_expire = raw_status in (
+        "REJECTED",
+        "EXPIRED",
+        "CANCELED",
+        "EXPIRED_IN_MATCH",
+    )
 
-    if raw_status in ("REJECTED", "EXPIRED", "CANCELED", "EXPIRED_IN_MATCH"):
+    if is_terminal_cancel_or_expire and executed_qty_float <= 0.0:
         return ConnectorResult(
             status="failed",
             external_ref=str(body.get("orderId") or "") or None,
@@ -68,18 +77,23 @@ def _normalize_binance_order_result(
             error_code=f"binance_{raw_status.lower()}",
         )
 
-    raw_qty = (
-        body.get("executedQty")
-        or body.get("origQty")
-        or order_meta.get("quantity")
-        or 0
-    )
-    qty_float = float(raw_qty)
-    quantity = (
-        max(1, int(round(qty_float)))
-        if qty_float > 0
-        else int(order_meta.get("quantity") or 1)
-    )
+    if is_terminal_cancel_or_expire:
+        # Terminal CANCELED/EXPIRED order with nonzero executedQty: settle ONLY the executed portion.
+        qty_float = executed_qty_float
+        quantity = max(1, int(round(qty_float)))
+    else:
+        raw_qty = (
+            body.get("executedQty")
+            or body.get("origQty")
+            or order_meta.get("quantity")
+            or 0
+        )
+        qty_float = float(raw_qty)
+        quantity = (
+            max(1, int(round(qty_float)))
+            if qty_float > 0
+            else int(order_meta.get("quantity") or 1)
+        )
 
     cumm_quote = float(body.get("cummulativeQuoteQty") or 0.0)
     fills = body.get("fills") if isinstance(body.get("fills"), list) else []
@@ -125,6 +139,8 @@ def _normalize_binance_order_result(
             "fee_minor": fee_minor,
             "currency": "USD",
             "idempotency_key": idempotency_key,
+            "binance_status": raw_status,
+            "partial_terminal": is_terminal_cancel_or_expire,
         }
     )
     return ConnectorResult(
@@ -134,6 +150,33 @@ def _normalize_binance_order_result(
         fee_minor=fee_minor,
         currency="USD",
     )
+
+
+def _order_meta_from_payload(payload: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        symbol = _to_binance_symbol(payload)
+    except ValueError:
+        return None
+    raw_side = str(payload.get("side") or "").strip().lower()
+    raw_qty = payload.get("quantity")
+    try:
+        qty = int(raw_qty) if raw_qty is not None else 0
+    except (TypeError, ValueError):
+        qty = 0
+    raw_limit = payload.get("limit_price_minor")
+    try:
+        limit_minor = int(raw_limit) if raw_limit is not None else None
+    except (TypeError, ValueError):
+        limit_minor = None
+    return {
+        "symbol": symbol,
+        "order_id": str(payload.get("order_id") or ""),
+        "book_id": str(payload.get("book_id") or ""),
+        "instrument_id": str(payload.get("instrument_id") or symbol).upper(),
+        "side": raw_side,
+        "quantity": qty,
+        "limit_price_minor": limit_minor,
+    }
 
 
 class BinanceConnector:
@@ -146,12 +189,45 @@ class BinanceConnector:
         *,
         base_url: str = "https://testnet.binance.vision",
         timeout_seconds: float = 10.0,
+        meta_path: Path | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_seconds = timeout_seconds
         self._opener = urllib.request.build_opener(_NoRedirectHandler)
+        self._meta_path = meta_path.resolve() if meta_path is not None else None
         self._submitted_meta: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        if self._meta_path is not None and self._meta_path.is_file():
+            self._load_persisted_meta()
+
+    def _load_persisted_meta(self) -> None:
+        if self._meta_path is None:
+            return
+        try:
+            raw = json.loads(self._meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    self._submitted_meta[k] = dict(v)
+
+    def _persist_meta_locked(self) -> None:
+        if self._meta_path is None:
+            return
+        self._meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = self._meta_path.with_name(f".{self._meta_path.name}.tmp.{os.getpid()}")
+        encoded = json.dumps(
+            self._submitted_meta, sort_keys=True, separators=(",", ":")
+        )
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, encoded.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self._meta_path)
 
     def describe_operations(self) -> Sequence[ConnectorOperationSpec]:
         return (
@@ -245,14 +321,30 @@ class BinanceConnector:
             }
             with self._lock:
                 self._submitted_meta[f"{ctx.company_id}:{idempotency_key}"] = order_meta
+                self._persist_meta_locked()
 
             explicit_type = payload.get("order_type")
             limit_price = order_meta["limit_price_minor"]
-            order_type = (
-                str(explicit_type).upper()
-                if explicit_type
-                else ("LIMIT" if limit_price is not None else "MARKET")
+            raw_max_price = payload.get("max_price_minor")
+            max_price_collar = (
+                int(raw_max_price)
+                if raw_max_price is not None and int(raw_max_price) > 0
+                else None
             )
+            use_collared_ioc = (
+                not explicit_type
+                and limit_price is None
+                and max_price_collar is not None
+                and (
+                    order_meta["side"] == "buy" or bool(payload.get("is_short_opening"))
+                )
+            )
+            if explicit_type:
+                order_type = str(explicit_type).upper()
+            elif limit_price is not None or use_collared_ioc:
+                order_type = "LIMIT"
+            else:
+                order_type = "MARKET"
             params: dict[str, str] = {
                 "symbol": symbol,
                 "side": str(payload["side"]).upper(),
@@ -264,6 +356,10 @@ class BinanceConnector:
             if order_type == "LIMIT" and limit_price is not None:
                 params["timeInForce"] = str(payload.get("time_in_force") or "GTC")
                 params["price"] = f"{limit_price / 100:.2f}"
+            elif use_collared_ioc and max_price_collar is not None:
+                # Cap unpriced market buys/shorts on Binance with an IOC price collar matching admitted headroom.
+                params["timeInForce"] = "IOC"
+                params["price"] = f"{max_price_collar / 100:.2f}"
             qs = urllib.parse.urlencode(params)
             sig = hmac.new(
                 api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256
@@ -324,6 +420,8 @@ class BinanceConnector:
     ) -> ConnectorResult:
         with self._lock:
             order_meta = self._submitted_meta.get(f"{ctx.company_id}:{idempotency_key}")
+        if order_meta is None and ctx.reconcile_payload:
+            order_meta = _order_meta_from_payload(ctx.reconcile_payload)
         if order_meta is None:
             return ConnectorResult(
                 status="outcome_unknown",

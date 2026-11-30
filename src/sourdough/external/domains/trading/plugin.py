@@ -657,6 +657,7 @@ class TradingDomain:
                     pending_short_reserved += excess_short * p_price + p_fee_reserve
 
         available_cash = book_cash - pending_buy_reserved
+        new_short_qty = 0
         if side == "buy":
             required_cash = order_notional + order_fee_reserve
             if required_cash > available_cash:
@@ -744,6 +745,10 @@ class TradingDomain:
                 "limit_price_minor": int(limit_price)
                 if limit_price is not None
                 else None,
+                "max_price_minor": est_price,
+                "max_notional_minor": order_notional,
+                "max_total_cost_minor": order_notional + order_fee_reserve,
+                "is_short_opening": (side == "sell" and new_short_qty > 0),
             },
         )
 
@@ -755,16 +760,25 @@ class TradingDomain:
         now = time_ns()
         payload = result.payload
         order_id = str(payload.get("order_id") or "")
-        if not order_id:
-            # Look up by idempotency_key if connector omitted order_id on failure.
+        order_row: Mapping[str, Any] | None = None
+        if order_id:
+            found = ctx.query_all(
+                "SELECT order_id, book_id, instrument_id, side FROM trading_order WHERE company_id = ? AND order_id = ?",
+                (ctx.company_id, order_id),
+            )
+            if found:
+                order_row = found[0]
+        else:
+            # Look up by idempotency_key when connector omitted order_id (e.g. post-restart reconciliation).
             idemp = str(payload.get("idempotency_key") or "")
             if idemp:
                 found = ctx.query_all(
-                    "SELECT order_id FROM trading_order WHERE company_id = ? AND idempotency_key = ?",
+                    "SELECT order_id, book_id, instrument_id, side FROM trading_order WHERE company_id = ? AND idempotency_key = ?",
                     (ctx.company_id, idemp),
                 )
                 if found:
-                    order_id = str(found[0]["order_id"])
+                    order_row = found[0]
+                    order_id = str(order_row["order_id"])
 
         if result.status != "settled":
             if order_id:
@@ -783,9 +797,18 @@ class TradingDomain:
         fill_id = str(
             payload.get("fill_id") or result.external_ref or f"fill-{uuid4().hex[:10]}"
         )
-        book_id = str(payload["book_id"])
-        instrument_id = normalize_instrument_id(str(payload["instrument_id"]))
-        side = str(payload["side"]).lower()
+        book_id = str(
+            payload.get("book_id") or (order_row["book_id"] if order_row else "")
+        )
+        instrument_id = normalize_instrument_id(
+            str(
+                payload.get("instrument_id")
+                or (order_row["instrument_id"] if order_row else "")
+            )
+        )
+        side = str(
+            payload.get("side") or (order_row["side"] if order_row else "")
+        ).lower()
         quantity = int(payload["quantity"])
         fill_price = int(payload["fill_price_minor"])
         notional = int(payload.get("notional_minor") or fill_price * quantity)
@@ -846,6 +869,23 @@ class TradingDomain:
                 WHERE company_id = ? AND book_id = ?""",
             (cash_delta, now, ctx.company_id, book_id),
         )
+        book_after_rows = ctx.query_all(
+            "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = ?",
+            (ctx.company_id, book_id),
+        )
+        book_cash_after = (
+            int(book_after_rows[0]["cash_minor"]) if book_after_rows else 0
+        )
+        overdrawn_book = book_cash_after < 0
+        if overdrawn_book:
+            # Defense-in-depth containment: halt the book immediately if an external venue fill
+            # ever exceeded admitted book headroom so no further orders can run on an overdrawn book.
+            ctx.execute(
+                """UPDATE trading_book
+                      SET status = 'closed', updated_at_ns = ?
+                    WHERE company_id = ? AND book_id = ?""",
+                (now, ctx.company_id, book_id),
+            )
         pos_rows = ctx.query_all(
             """SELECT net_quantity, avg_cost_minor FROM trading_position
                 WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
@@ -958,6 +998,41 @@ class TradingDomain:
                 ]
             )
 
+        event_list: list[EventIntent] = [
+            EventIntent(
+                topic="trading:order_filled",
+                resource_ref=f"trading:book:{book_id}",
+                source_event_id=fill_id,
+                payload={
+                    "fill_id": fill_id,
+                    "order_id": order_id,
+                    "book_id": book_id,
+                    "instrument_id": instrument_id,
+                    "side": side,
+                    "quantity": quantity,
+                    "fill_price_minor": fill_price,
+                    "notional_minor": notional,
+                    "fee_minor": fee_minor,
+                },
+            )
+        ]
+        if overdrawn_book:
+            event_list.append(
+                EventIntent(
+                    topic="trading:drift_detected",
+                    resource_ref=f"trading:book:{book_id}",
+                    source_event_id=f"overdraft:{fill_id}",
+                    payload={
+                        "reason": "over_reservation_fill",
+                        "book_id": book_id,
+                        "order_id": order_id,
+                        "fill_id": fill_id,
+                        "cash_minor": book_cash_after,
+                        "book_status": "closed",
+                    },
+                )
+            )
+
         return DomainSettlement(
             output={
                 "order_id": order_id,
@@ -970,26 +1045,10 @@ class TradingDomain:
                 "notional_minor": notional,
                 "fee_minor": fee_minor,
                 "status": "filled",
+                "book_overdrawn": overdrawn_book,
             },
             journal_intents=tuple(intents),
-            event_intents=(
-                EventIntent(
-                    topic="trading:order_filled",
-                    resource_ref=f"trading:book:{book_id}",
-                    source_event_id=fill_id,
-                    payload={
-                        "fill_id": fill_id,
-                        "order_id": order_id,
-                        "book_id": book_id,
-                        "instrument_id": instrument_id,
-                        "side": side,
-                        "quantity": quantity,
-                        "fill_price_minor": fill_price,
-                        "notional_minor": notional,
-                        "fee_minor": fee_minor,
-                    },
-                ),
-            ),
+            event_intents=tuple(event_list),
         )
 
     # ------------------------------------------------------------------
