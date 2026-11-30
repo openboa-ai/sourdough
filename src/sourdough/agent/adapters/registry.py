@@ -88,7 +88,13 @@ def build_default_adapter_registry(
     registry.register(proxy, name="anthropic_api")
     registry.register(proxy, name="gemini_api")
     registry.register(CodexCliAdapter(), name="codex_cli")
-    registry.register(GeminiCliAdapter(), name="gemini_cli")
+    registry.register(
+        GeminiCliAdapter(
+            proxy_base_url=proxy_base_url,
+            proxy_auth_token=proxy_auth_token,
+        ),
+        name="gemini_cli",
+    )
     return registry
 
 

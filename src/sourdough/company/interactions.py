@@ -309,6 +309,23 @@ def publish_artifact(
         raise DomainRefused(f"Unsupported artifact kind: {kind!r}")
     if visibility not in ("company", "project", "board"):
         raise DomainRefused(f"Unsupported artifact visibility: {visibility!r}")
+    if channel_id is not None:
+        ch = conn.execute(
+            "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+            (company_id, channel_id),
+        ).fetchone()
+        if ch is None:
+            raise DomainRefused(f"Unknown channel: {channel_id}")
+        author = find_principal(conn, company_id, author_id)
+        if (
+            author is not None
+            and author["kind"] == "agent"
+            and str(ch["visibility"]) == "members"
+            and author_id not in set(json.loads(ch["members_json"] or "[]"))
+        ):
+            raise AuthorizationRefused(
+                f"Agent is not a member of private channel '{channel_id}'"
+            )
     clean_title = (title or "").strip()
     if not clean_title or not isinstance(content, str):
         raise DomainRefused("Artifact title and string content are required")
@@ -534,6 +551,13 @@ def _resolve_permission_approver(
     return (_resolve_board_principal(conn, company_id), "board_approval")
 
 
+_PERMISSION_GRANT_FIELDS = frozenset(
+    {"action_pattern", "resource_pattern", "ttl_seconds"}
+)
+_GRANT_ORIGIN_KEY = "_grant_origin"
+_GRANT_ORIGIN_PERMISSION = "permission_request"
+
+
 def create_approval(
     conn: sqlite3.Connection,
     company_id: str,
@@ -554,6 +578,8 @@ def create_approval(
         )
     ts = now_ns if now_ns is not None else time_ns()
     data = dict(payload or {})
+    if _GRANT_ORIGIN_KEY in data:
+        raise DomainRefused(f"Reserved approval payload field: {_GRANT_ORIGIN_KEY!r}")
     effective_kind = approval_kind
 
     if approval_kind == "permission":
@@ -561,6 +587,16 @@ def create_approval(
         res_pat = str(data.get("resource_pattern") or "*").strip() or "*"
         if not act_pat:
             raise DomainRefused("permission approval requires payload.action_pattern")
+        if "ttl_seconds" in data and data["ttl_seconds"] is not None:
+            raw_ttl = data["ttl_seconds"]
+            if (
+                isinstance(raw_ttl, bool)
+                or not isinstance(raw_ttl, int)
+                or raw_ttl <= 0
+            ):
+                raise DomainRefused(
+                    "permission approval ttl_seconds must be a positive integer"
+                )
         resolved_target, effective_kind = _resolve_permission_approver(
             conn,
             company_id,
@@ -571,7 +607,16 @@ def create_approval(
         )
         data["action_pattern"] = act_pat
         data["resource_pattern"] = res_pat
+        # Server-owned marker so escalated permission approvals remain distinguishable from
+        # direct board_approval requests when deciding whether to issue a Grant.
+        data[_GRANT_ORIGIN_KEY] = _GRANT_ORIGIN_PERMISSION
     else:
+        forbidden = sorted(k for k in _PERMISSION_GRANT_FIELDS if k in data)
+        if forbidden:
+            raise DomainRefused(
+                f"Direct board_approval requests cannot include permission grant fields "
+                f"({', '.join(forbidden)}); use approval_kind='permission' instead"
+            )
         resolved_target = _resolve_board_principal(conn, company_id)
 
     aid = f"apr-{uuid4().hex[:12]}"
@@ -674,10 +719,15 @@ def decide_approval(
             )
         new_status = "approved" if decision == "approve" else "declined"
 
-        if new_status == "approved" and (
-            kind == "permission" or apr["payload"].get("action_pattern")
+        if (
+            new_status == "approved"
+            and apr["payload"].get(_GRANT_ORIGIN_KEY) == _GRANT_ORIGIN_PERMISSION
         ):
             act_pat = str(apr["payload"].get("action_pattern") or "").strip()
+            if not act_pat:
+                raise DomainRefused(
+                    f"Permission approval {approval_id} is missing action_pattern"
+                )
             res_pat = str(apr["payload"].get("resource_pattern") or "*").strip() or "*"
             eff_ttl = (
                 ttl_seconds

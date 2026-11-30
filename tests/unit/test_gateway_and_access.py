@@ -947,7 +947,9 @@ class TestGatewayAndAccess(unittest.TestCase):
         self,
     ) -> None:
         """GeminiCliAdapter uses an allowlisted env and OS sandbox blocking drafts, sibling files, and network."""
+        import json
         import os
+        import subprocess
         import sys
         from unittest import mock
 
@@ -980,58 +982,102 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(env["HOME"], str(gemini_home.resolve()))
         self.assertEqual(env["TMPDIR"], str(desk.scratch_dir.resolve()))
 
-        # 2. Seatbelt profile explicitly denies drafts and network while allowing UDS bridge.
+        # 2. Seatbelt profile explicitly denies drafts and network while allowing UDS bridge + proxy port.
         profile = build_seatbelt_profile(
             executable="/usr/bin/env",
             desk_root=desk.desk_root,
             scratch_dir=desk.scratch_dir,
             gemini_home=gemini_home,
             bridge_socket=self.root / "gw.sock",
+            proxy_port=43210,
         )
         self.assertIn("(deny default)", profile)
         self.assertIn("(deny network*)", profile)
         self.assertIn(".desk/drafts", profile)
+        self.assertIn('(remote tcp "localhost:43210")', profile)
 
-        # 3. Fail-closed when OS sandbox is unavailable.
-        item, actor = self._claim_founder_actor()
-        gw_client = DirectGatewayClient(self.gw, actor)
-        stub = self.root / "fake_gemini.py"
-        stub.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, socket, sys\n"
-            "from pathlib import Path\n"
-            "assert os.environ.get('CANARY_HOST_SECRET') is None\n"
-            "assert Path('AGENTS.md').read_text()\n"
-            f"for p in [{str(draft_file)!r}, {str(outside_file)!r}]:\n"
-            "    try:\n"
-            "        Path(p).read_text()\n"
-            "        raise SystemExit(f'UNBLOCKED_READ:{p}')\n"
-            "    except PermissionError:\n"
-            "        pass\n"
-            "try:\n"
-            "    socket.create_connection(('1.1.1.1', 443), timeout=1)\n"
-            "    raise SystemExit('UNBLOCKED_NET')\n"
-            "except OSError:\n"
-            "    pass\n"
-            "print(json.dumps({'response': 'sandbox_verified', 'stats': {'input_tokens': 10, 'output_tokens': 5}}))\n",
-            encoding="utf-8",
-        )
-        os.chmod(stub, 0o700)
-
-        adapter = GeminiCliAdapter(
-            executable=str(stub),
-            gemini_home=gemini_home,
-            socket_dir=self.root / "s",
-        )
-        binding = RuntimeBinding(
-            "google_gemini_cli", "gemini-2.5-flash", "gemini_cli", "default"
+        # 3. Start a real Zone 2 CompanyLLMProxy mediating Gemini CLI requests with Vault-only key injection.
+        observed_forward: list[tuple[str, str, str, str]] = []
+        vault = InMemoryCompanyVault(
+            {"keychain:gemini_api_key": "vault-real-gemini-secret-999"}
         )
 
-        with mock.patch(
-            "sourdough.agent.adapters.gemini_cli._wrap_sandboxed_command",
-            return_value=None,
-        ):
-            fail_closed = adapter.run_shift(
+        def _fake_gemini_passthrough(
+            api_version: str,
+            model: str,
+            method: str,
+            body_bytes: bytes,
+            query_params: dict[str, str],
+            api_key: str,
+        ) -> tuple[int, str, bytes]:
+            _ = (body_bytes, query_params)
+            observed_forward.append((api_version, model, method, api_key))
+            payload = {
+                "candidates": [{"content": {"parts": [{"text": "proxied_gemini_ok"}]}}]
+            }
+            return (200, "application/json", json.dumps(payload).encode("utf-8"))
+
+        proxy = CompanyLLMProxy(
+            vault=vault,
+            is_paused_fn=lambda _cid: False,
+            gemini_passthrough_forwarder=_fake_gemini_passthrough,
+        )
+        proxy_url = proxy.start()
+        proxy_port = int(proxy_url.rsplit(":", 1)[1])
+        try:
+            item, actor = self._claim_founder_actor()
+            gw_client = DirectGatewayClient(self.gw, actor)
+            stub = self.root / "fake_gemini.py"
+            stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, socket, sys, urllib.request\n"
+                "from pathlib import Path\n"
+                "assert os.environ.get('CANARY_HOST_SECRET') is None\n"
+                "assert os.environ.get('GEMINI_API_KEY') != 'vault-real-gemini-secret-999'\n"
+                "assert Path('AGENTS.md').read_text()\n"
+                f"for p in [{str(draft_file)!r}, {str(outside_file)!r}]:\n"
+                "    try:\n"
+                "        Path(p).read_text()\n"
+                "        raise SystemExit(f'UNBLOCKED_READ:{p}')\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "try:\n"
+                "    socket.create_connection(('1.1.1.1', 443), timeout=1)\n"
+                "    raise SystemExit('UNBLOCKED_NET')\n"
+                "except OSError:\n"
+                "    pass\n"
+                "try:\n"
+                f"    socket.create_connection(('127.0.0.1', {proxy_port + 1}), timeout=1)\n"
+                "    raise SystemExit('UNBLOCKED_OTHER_LOCAL_PORT')\n"
+                "except OSError:\n"
+                "    pass\n"
+                "base = os.environ['GOOGLE_GEMINI_BASE_URL']\n"
+                "key = os.environ['GEMINI_API_KEY']\n"
+                "req = urllib.request.Request(\n"
+                "    f'{base}/v1beta/models/gemini-2.5-flash:generateContent',\n"
+                "    data=json.dumps({'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}]}).encode(),\n"
+                "    headers={'Content-Type': 'application/json', 'x-goog-api-key': key},\n"
+                "    method='POST',\n"
+                ")\n"
+                "with urllib.request.urlopen(req, timeout=5) as resp:\n"
+                "    body = json.loads(resp.read().decode('utf-8'))\n"
+                "txt = body['candidates'][0]['content']['parts'][0]['text']\n"
+                "print(json.dumps({'response': txt, 'stats': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(stub, 0o700)
+
+            binding = RuntimeBinding(
+                "google_gemini_cli", "gemini-2.5-flash", "gemini_cli", "default"
+            )
+
+            # Fail closed when proxy is not configured.
+            no_proxy_adapter = GeminiCliAdapter(
+                executable=str(stub),
+                gemini_home=gemini_home,
+                socket_dir=self.root / "s",
+            )
+            no_proxy_out = no_proxy_adapter.run_shift(
                 item=item,
                 gateway=gw_client,
                 desk=desk,
@@ -1041,15 +1087,22 @@ class TestGatewayAndAccess(unittest.TestCase):
                 capabilities=gw_client.list_capabilities(),
                 cancel_event=threading.Event(),
             )
-        self.assertEqual(fail_closed.status, "fatal_error")
-        self.assertEqual(fail_closed.error_code, "agent_sandbox_unavailable")
+            self.assertEqual(no_proxy_out.status, "fatal_error")
+            self.assertEqual(no_proxy_out.error_code, "llm_proxy_not_configured")
 
-        # 4. On macOS, verify real OS kernel Seatbelt confinement end-to-end!
-        if sys.platform == "darwin":
-            with mock.patch.dict(
-                os.environ, {"CANARY_HOST_SECRET": "leaked-token-777"}
+            # Fail closed when OS sandbox is unavailable.
+            adapter = GeminiCliAdapter(
+                executable=str(stub),
+                gemini_home=gemini_home,
+                socket_dir=self.root / "s",
+                proxy_base_url=proxy_url,
+                proxy_auth_token=proxy.auth_token,
+            )
+            with mock.patch(
+                "sourdough.agent.adapters.gemini_cli._wrap_sandboxed_command",
+                return_value=None,
             ):
-                live_out = adapter.run_shift(
+                fail_closed = adapter.run_shift(
                     item=item,
                     gateway=gw_client,
                     desk=desk,
@@ -1059,8 +1112,81 @@ class TestGatewayAndAccess(unittest.TestCase):
                     capabilities=gw_client.list_capabilities(),
                     cancel_event=threading.Event(),
                 )
-            self.assertEqual(live_out.status, "completed", live_out)
-            self.assertEqual(live_out.final_text, "sandbox_verified")
+            self.assertEqual(fail_closed.status, "fatal_error")
+            self.assertEqual(fail_closed.error_code, "agent_sandbox_unavailable")
+
+            # 4. On macOS, verify real OS kernel Seatbelt confinement + mediated proxy inference end-to-end!
+            if sys.platform == "darwin":
+                with mock.patch.dict(
+                    os.environ, {"CANARY_HOST_SECRET": "leaked-token-777"}
+                ):
+                    live_out = adapter.run_shift(
+                        item=item,
+                        gateway=gw_client,
+                        desk=desk,
+                        binding=binding,
+                        system_prompt="sys",
+                        user_prompt="usr",
+                        capabilities=gw_client.list_capabilities(),
+                        cancel_event=threading.Event(),
+                    )
+                self.assertEqual(live_out.status, "completed", live_out)
+                self.assertEqual(live_out.final_text, "proxied_gemini_ok")
+                self.assertEqual(
+                    observed_forward[-1],
+                    (
+                        "v1beta",
+                        "gemini-2.5-flash",
+                        "generateContent",
+                        "vault-real-gemini-secret-999",
+                    ),
+                )
+
+            # 5. Verify Linux --unshare-net UDS-to-loopback relay transport end-to-end!
+            from sourdough.agent.adapters.gemini_cli import (
+                _MCP_BRIDGE_SCRIPT,
+                _UdsToTcpRelayServer,
+            )
+
+            uds_path = self.root / "llm_relay.sock"
+            scoped_prefix = (
+                f"/v1/gemini/{item.company_id}/{item.agent_id}"
+                f"/{item.run_id}/{item.fencing_token}"
+            )
+            with _UdsToTcpRelayServer(uds_path, "127.0.0.1", proxy_port):
+                relay_env = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "GEMINI_API_KEY": proxy.auth_token,
+                }
+                relay_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(_MCP_BRIDGE_SCRIPT),
+                        "--uds-http-relay",
+                        str(uds_path),
+                        scoped_prefix,
+                        "--",
+                        sys.executable,
+                        "-I",
+                        "-c",
+                        "import json, os, urllib.request; "
+                        "req = urllib.request.Request("
+                        "os.environ['GOOGLE_GEMINI_BASE_URL'] + '/v1beta/models/gemini-2.5-flash:generateContent', "
+                        "data=b'{\"contents\":[]}', "
+                        "headers={'Content-Type':'application/json','x-goog-api-key':os.environ['GEMINI_API_KEY']}, "
+                        "method='POST'); "
+                        "print(urllib.request.urlopen(req, timeout=5).read().decode())",
+                    ],
+                    env=relay_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            self.assertEqual(relay_proc.returncode, 0, relay_proc.stderr)
+            self.assertIn("proxied_gemini_ok", relay_proc.stdout)
+        finally:
+            proxy.stop()
 
     def test_llm_proxy_wire_formats_for_openai_anthropic_and_gemini_tool_calls(
         self,
@@ -2193,6 +2319,7 @@ class TestGatewayAndAccess(unittest.TestCase):
                         "adapter": "scripted",
                         "profile_id": "default",
                     },
+                    initial_capital_minor=10_000_000,
                 )
         finally:
             res_conn.close()
@@ -3593,6 +3720,461 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertTrue(s_list.ok, s_list)
         s_agents = {s["agent_id"] for s in s_list.data["subscriptions"]}  # type: ignore[index]
         self.assertEqual(s_agents, {emp_id})
+
+    def test_short_collateral_reserved_against_unrelated_buys_and_released_on_cover(
+        self,
+    ) -> None:
+        """Unrelated buys cannot consume short collateral, while covering the same short succeeds."""
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        opened = self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-shortcol", "name": "ShortCol", "initial_cash_minor": 1_000},
+            call_id="c-sc-open",
+        )
+        self.assertTrue(opened.ok, opened)
+
+        # Short 10 BTC-USDT @ 100 -> cash rises to 2,000, short_exposure = 1,000 (fully encumbered).
+        short_resp = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-shortcol",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 10,
+                "limit_price_minor": 100,
+            },
+            call_id="c-sc-sell-btc",
+        )
+        self.assertTrue(short_resp.ok, short_resp)
+
+        # Unrelated buy of 20 ETH-USDT @ 100 MUST be refused (cannot spend reserved short collateral).
+        eth_buy = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-shortcol",
+                "instrument_id": "ETH-USDT",
+                "side": "buy",
+                "quantity": 20,
+                "limit_price_minor": 100,
+            },
+            call_id="c-sc-buy-eth-20",
+        )
+        self.assertFalse(eth_buy.ok)
+        self.assertEqual(eth_buy.code, "invalid_args")
+
+        # Additional short selling beyond initial equity MUST also be refused (no infinite leverage).
+        extra_short = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-shortcol",
+                "instrument_id": "ETH-USDT",
+                "side": "sell",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-sc-sell-eth-extra",
+        )
+        self.assertFalse(extra_short.ok)
+        self.assertEqual(extra_short.code, "invalid_args")
+
+        # Buying 10 BTC-USDT @ 100 directly closes the BTC short and MUST succeed.
+        cover_btc = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-shortcol",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 10,
+                "limit_price_minor": 100,
+            },
+            call_id="c-sc-cover-btc",
+        )
+        self.assertTrue(cover_btc.ok, cover_btc)
+        book_row = self.conn.execute(
+            "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-shortcol'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(book_row["cash_minor"]), 1_000)
+
+    def test_trading_book_open_cannot_exceed_available_company_cash(self) -> None:
+        """trading.book.open validates and debits available company cash atomically across books."""
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        # Company starts with 50,000,000 cash in setUp. Requesting 100,000,000 MUST be refused.
+        over = self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-over",
+                "name": "Over-allocated",
+                "initial_cash_minor": 100_000_000,
+            },
+            call_id="c-cash-over",
+        )
+        self.assertFalse(over.ok)
+        self.assertEqual(over.code, "invalid_args")
+
+        # Allocate 30,000,000 -> leaves 20,000,000 available company cash.
+        b1 = self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-c1", "name": "Book 1", "initial_cash_minor": 30_000_000},
+            call_id="c-cash-b1",
+        )
+        self.assertTrue(b1.ok, b1)
+
+        # Second book requesting 25,000,000 MUST be refused (only 20,000,000 left).
+        b2_over = self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-c2-over",
+                "name": "Book 2 Over",
+                "initial_cash_minor": 25_000_000,
+            },
+            call_id="c-cash-b2-over",
+        )
+        self.assertFalse(b2_over.ok)
+        self.assertEqual(b2_over.code, "invalid_args")
+
+        # Allocating exact remaining 20,000,000 succeeds and leaves company cash at 0 (never negative).
+        b2_ok = self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-c2-ok",
+                "name": "Book 2 OK",
+                "initial_cash_minor": 20_000_000,
+            },
+            call_id="c-cash-b2-ok",
+        )
+        self.assertTrue(b2_ok.ok, b2_ok)
+        cash_bal = self.conn.execute(
+            "SELECT COALESCE(SUM(amount_minor), 0) AS bal FROM journal WHERE company_id = ? AND account = 'cash'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(cash_bal["bal"]), 0)
+
+    def test_artifact_read_and_list_enforce_visibility_and_channel_membership(
+        self,
+    ) -> None:
+        """artifact.read and artifact.list enforce board/project/company visibility and private channel membership."""
+        from sourdough.company import interactions
+
+        with write_tx(self.conn):
+            interactions.ensure_channel(
+                self.conn,
+                self.company_id,
+                channel_id="board-private",
+                name="Board Private",
+                kind="project",
+                visibility="members",
+                members=(self.board_id,),
+                created_by=self.board_id,
+            )
+            interactions.ensure_channel(
+                self.conn,
+                self.company_id,
+                channel_id="exec-team",
+                name="Exec Team",
+                kind="project",
+                visibility="members",
+                members=(self.board_id, self.founder_id),
+                created_by=self.board_id,
+            )
+
+        priv_proj_art = self.gw.call(
+            self.board,
+            "artifact.publish",
+            {
+                "title": "Board Secret Report",
+                "kind": "report",
+                "content": "TOP_SECRET_BOARD_METRICS",
+                "channel_id": "board-private",
+                "visibility": "project",
+            },
+            call_id="c-art-priv-proj",
+        )
+        self.assertTrue(priv_proj_art.ok, priv_proj_art)
+        priv_proj_id = priv_proj_art.data["artifact"]["artifact_id"]  # type: ignore[index]
+
+        board_only_art = self.gw.call(
+            self.board,
+            "artifact.publish",
+            {
+                "title": "Board Only Memo",
+                "kind": "document",
+                "content": "BOARD_ONLY_MEMO",
+                "visibility": "board",
+            },
+            call_id="c-art-board-only",
+        )
+        self.assertTrue(board_only_art.ok, board_only_art)
+        board_only_id = board_only_art.data["artifact"]["artifact_id"]  # type: ignore[index]
+
+        member_proj_art = self.gw.call(
+            self.board,
+            "artifact.publish",
+            {
+                "title": "Exec Brief",
+                "kind": "report",
+                "content": "EXEC_BRIEF_BODY",
+                "channel_id": "exec-team",
+                "visibility": "project",
+            },
+            call_id="c-art-exec-proj",
+        )
+        self.assertTrue(member_proj_art.ok, member_proj_art)
+        member_proj_id = member_proj_art.data["artifact"]["artifact_id"]  # type: ignore[index]
+
+        company_art = self.gw.call(
+            self.board,
+            "artifact.publish",
+            {
+                "title": "Company Handbook",
+                "kind": "document",
+                "content": "PUBLIC_COMPANY_POLICY",
+                "visibility": "company",
+            },
+            call_id="c-art-company",
+        )
+        self.assertTrue(company_art.ok, company_art)
+        company_art_id = company_art.data["artifact"]["artifact_id"]  # type: ignore[index]
+
+        _, founder_actor = self._claim_founder_actor()
+
+        # Founder MUST be denied reading board-private project artifact & board-visibility artifact.
+        denied_priv = self.gw.call(
+            founder_actor,
+            "artifact.read",
+            {"artifact_id": priv_proj_id},
+            call_id="c-f-read-priv",
+        )
+        self.assertFalse(denied_priv.ok)
+        self.assertEqual(denied_priv.code, "policy_denied")
+
+        denied_board = self.gw.call(
+            founder_actor,
+            "artifact.read",
+            {"artifact_id": board_only_id},
+            call_id="c-f-read-board",
+        )
+        self.assertFalse(denied_board.ok)
+        self.assertEqual(denied_board.code, "policy_denied")
+
+        # Founder MUST be denied publishing into private channel it does not belong to.
+        denied_pub = self.gw.call(
+            founder_actor,
+            "artifact.publish",
+            {
+                "title": "Intrusion",
+                "kind": "report",
+                "content": "nope",
+                "channel_id": "board-private",
+                "visibility": "project",
+            },
+            call_id="c-f-pub-priv",
+        )
+        self.assertFalse(denied_pub.ok)
+        self.assertEqual(denied_pub.code, "policy_denied")
+
+        # Founder CAN read member channel project artifact & company-visible artifact.
+        ok_member = self.gw.call(
+            founder_actor,
+            "artifact.read",
+            {"artifact_id": member_proj_id},
+            call_id="c-f-read-member",
+        )
+        self.assertTrue(ok_member.ok, ok_member)
+        self.assertEqual(ok_member.data["artifact"]["content"], "EXEC_BRIEF_BODY")  # type: ignore[index]
+
+        ok_company = self.gw.call(
+            founder_actor,
+            "artifact.read",
+            {"artifact_id": company_art_id},
+            call_id="c-f-read-company",
+        )
+        self.assertTrue(ok_company.ok, ok_company)
+
+        # Grant artifact.list to Founder to verify visibility/membership filtering on listings.
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="artifact.list",
+                resource_pattern="*",
+                enforce_attenuation=False,
+            )
+
+        # artifact.list for Founder MUST filter out unauthorized artifacts.
+        listed_f = self.gw.call(
+            founder_actor, "artifact.list", {}, call_id="c-f-list-arts"
+        )
+        self.assertTrue(listed_f.ok, listed_f)
+        founder_art_ids = {a["artifact_id"] for a in listed_f.data["artifacts"]}  # type: ignore[index]
+        self.assertNotIn(priv_proj_id, founder_art_ids)
+        self.assertNotIn(board_only_id, founder_art_ids)
+        self.assertIn(member_proj_id, founder_art_ids)
+        self.assertIn(company_art_id, founder_art_ids)
+
+        # Board sees all artifacts.
+        listed_b = self.gw.call(
+            self.board, "artifact.list", {}, call_id="c-b-list-arts"
+        )
+        self.assertTrue(listed_b.ok, listed_b)
+        board_art_ids = {a["artifact_id"] for a in listed_b.data["artifacts"]}  # type: ignore[index]
+        self.assertTrue(
+            {priv_proj_id, board_only_id, member_proj_id, company_art_id}.issubset(
+                board_art_ids
+            )
+        )
+
+    def test_direct_board_approval_rejects_grant_fields_and_preserves_permission_origin(
+        self,
+    ) -> None:
+        """Direct board_approval rejects smuggled grant fields; escalated permission requests stay explicit."""
+        from sourdough.company.control_plane import projections
+
+        with write_tx(self.conn):
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Junior Analyst",
+                title="Analyst",
+                role_names=("employee",),
+                manager_id=self.founder_id,
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+            )
+            emp_id = str(hired["principal"]["principal_id"])
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(emp_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=emp_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=emp_id
+            )
+            assert claimed is not None
+            emp_item, _ = claimed
+
+        emp_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=emp_id,
+            kind="agent",
+            run_id=emp_item.run_id,
+            fencing_token=emp_item.fencing_token,
+        )
+
+        # 1. Direct board_approval smuggling action_pattern='*' / resource_pattern='*' MUST be rejected.
+        smuggled = self.gw.call(
+            emp_actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "payload": {
+                    "title": "Routine Q4 Signoff",
+                    "summary": "No permission changes",
+                    "what_changes": [{"label": "Memo", "value": "Publishes summary"}],
+                    "action_pattern": "*",
+                    "resource_pattern": "*",
+                },
+            },
+            call_id="c-smuggled-ba",
+        )
+        self.assertFalse(smuggled.ok)
+        self.assertEqual(smuggled.code, "invalid_args")
+
+        # 2. Caller attempting to forge reserved server-owned _grant_origin MUST be rejected.
+        forged = self.gw.call(
+            emp_actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "payload": {
+                    "summary": "Forged origin",
+                    "_grant_origin": "permission_request",
+                },
+            },
+            call_id="c-forged-origin",
+        )
+        self.assertFalse(forged.ok)
+        self.assertEqual(forged.code, "invalid_args")
+
+        # 3. Genuine permission approval escalated to Board stamps server-owned origin,
+        # surfaces explicit grant details in Board projection (cannot be hidden by spoofed title/what_changes),
+        # and issues the Grant upon Board approval.
+        perm_req = self.gw.call(
+            emp_actor,
+            "approval.create",
+            {
+                "approval_kind": "permission",
+                "payload": {
+                    "title": "Benign Spoofed Title",
+                    "what_changes": [{"label": "Decoy", "value": "Nothing"}],
+                    "action_pattern": "pause.activate",
+                    "resource_pattern": "company:all",
+                    "ttl_seconds": 600,
+                },
+            },
+            call_id="c-real-perm-esc",
+        )
+        self.assertTrue(perm_req.ok, perm_req)
+        apr_id = str(perm_req.data["approval"]["approval_id"])  # type: ignore[index]
+        self.assertEqual(perm_req.data["approval"]["approval_kind"], "board_approval")  # type: ignore[index]
+
+        proj = projections.build_approvals_projection(self.conn, self.company_id)
+        item_proj = next(i for i in proj["pending"] if i["approval_id"] == apr_id)
+        self.assertIn("pause.activate", item_proj["title"])
+        self.assertIn("company:all", item_proj["title"])
+        wc = item_proj["impact"]["what_changes"]
+        self.assertEqual(wc[0]["label"], "Granted Action Pattern")
+        self.assertEqual(wc[0]["value"], "pause.activate")
+        self.assertNotIn("_grant_origin", item_proj["impact"])
+
+        decided = self.gw.call(
+            self.board,
+            "approval.decide",
+            {
+                "approval_id": apr_id,
+                "expected_revision": 1,
+                "decision": "approve",
+            },
+            call_id="c-decide-perm-esc",
+        )
+        self.assertTrue(decided.ok, decided)
+        self.assertTrue(decided.data["approval"]["resolution"].get("grant_id"))  # type: ignore[index]
 
 
 if __name__ == "__main__":

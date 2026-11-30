@@ -624,15 +624,35 @@ def build_approvals_projection(
     def _to_item(a: Mapping[str, Any]) -> dict[str, Any]:
         author = principals.get(str(a["requester_id"]))
         payload = a["payload"]
+        is_permission_grant = payload.get("_grant_origin") == "permission_request"
         action_pat = payload.get("action_pattern")
-        title = str(
-            payload.get("title")
-            or (
-                f"Permission: {action_pat}"
-                if action_pat
-                else a["approval_kind"].replace("_", " ").title()
+        res_pat = str(payload.get("resource_pattern") or "*").strip() or "*"
+        impact = {k: v for k, v in payload.items() if k != "_grant_origin"}
+        if is_permission_grant and action_pat:
+            ttl_raw = payload.get("ttl_seconds")
+            ttl_int = (
+                ttl_raw
+                if isinstance(ttl_raw, int)
+                and not isinstance(ttl_raw, bool)
+                and ttl_raw > 0
+                else None
             )
-        )
+            ttl_desc = f"TTL {ttl_int}s" if ttl_int is not None else "Non-expiring"
+            grant_rows = [
+                {"label": "Granted Action Pattern", "value": str(action_pat)},
+                {"label": "Granted Resource Pattern", "value": res_pat},
+                {"label": "Grant Expiration", "value": ttl_desc},
+            ]
+            existing_rows = impact.get("what_changes")
+            if isinstance(existing_rows, list):
+                impact["what_changes"] = [*grant_rows, *existing_rows]
+            else:
+                impact["what_changes"] = grant_rows
+            title = f"Permission Grant: {action_pat} ({res_pat})"
+        else:
+            title = str(
+                payload.get("title") or a["approval_kind"].replace("_", " ").title()
+            )
         summary = str(
             payload.get("justification")
             or payload.get("summary")
@@ -650,7 +670,7 @@ def build_approvals_projection(
             "kind": str(a["approval_kind"]),
             "title": title,
             "summary": summary,
-            "impact": dict(payload),
+            "impact": impact,
             "options": ["approve", "decline"],
             "revision": int(a["revision"]),
             "payload_hash": str(a["revision"]),

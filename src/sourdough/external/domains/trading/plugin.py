@@ -357,6 +357,12 @@ class TradingDomain:
         initial_cash = int(args.get("initial_cash_minor") or 0)
         if initial_cash < 0:
             raise DomainRefused("initial_cash_minor cannot be negative")
+        if initial_cash > 0:
+            available_company_cash = ctx.account_balance("cash", "USD")
+            if initial_cash > available_company_cash:
+                raise DomainRefused(
+                    f"Requested initial_cash_minor ({initial_cash}) exceeds available company cash ({available_company_cash})"
+                )
         book_id = str(args.get("book_id") or f"book-{uuid4().hex[:10]}").strip()
         now = time_ns()
         ctx.execute(
@@ -623,6 +629,7 @@ class TradingDomain:
             (ctx.company_id, book_id),
         )
         pending_buy_reserved = 0
+        pending_buy_qty_by_inst: dict[str, int] = {}
         pending_sell_qty_by_inst: dict[str, int] = {}
         pending_short_reserved = 0
         for pord in pending_orders:
@@ -637,6 +644,9 @@ class TradingDomain:
             p_fee_reserve = self._reserve_fee_minor(p_notional)
             if str(pord["side"]).lower() == "buy":
                 pending_buy_reserved += p_notional + p_fee_reserve
+                pending_buy_qty_by_inst[p_inst] = (
+                    pending_buy_qty_by_inst.get(p_inst, 0) + p_qty
+                )
             else:
                 prev_long = max(0, pos_by_inst.get(p_inst, (0, 0))[0])
                 already_reserved = pending_sell_qty_by_inst.get(p_inst, 0)
@@ -653,6 +663,28 @@ class TradingDomain:
                 raise DomainRefused(
                     f"Order notional + fee reserve ({required_cash}) exceeds available book cash headroom ({available_cash})"
                 )
+            # Reserve 100% short sale proceeds + 100% initial margin (2 * short_exposure) plus
+            # pending short margin reserves so unrelated buys cannot consume short collateral.
+            # Buys that directly close an existing short on the same instrument release only
+            # that instrument's short collateral.
+            prev_qty, prev_avg = pos_by_inst.get(instrument_id, (0, 0))
+            prev_short = max(0, -prev_qty)
+            already_covering = pending_buy_qty_by_inst.get(instrument_id, 0)
+            closing_short_qty = min(quantity, max(0, prev_short - already_covering))
+            if closing_short_qty > 0:
+                released_short_exposure = (
+                    min(prev_short, already_covering + closing_short_qty) * prev_avg
+                )
+            else:
+                released_short_exposure = 0
+            remaining_short_exposure = max(0, short_exposure - released_short_exposure)
+            unencumbered_buy_headroom = (
+                available_cash - (2 * remaining_short_exposure) - pending_short_reserved
+            )
+            if required_cash > unencumbered_buy_headroom:
+                raise DomainRefused(
+                    f"Order notional + fee reserve ({required_cash}) exceeds unencumbered book headroom ({unencumbered_buy_headroom}) after reserving short collateral"
+                )
         else:
             prev_long = max(0, pos_by_inst.get(instrument_id, (0, 0))[0])
             avail_long = max(
@@ -660,10 +692,11 @@ class TradingDomain:
             )
             new_short_qty = max(0, quantity - avail_long)
             if new_short_qty > 0:
+                # Existing shorts carry 1x sale proceeds in book_cash plus 1x margin collateral (2 * short_exposure).
                 short_headroom = (
                     book_cash
                     - pending_buy_reserved
-                    - short_exposure
+                    - (2 * short_exposure)
                     - pending_short_reserved
                 )
                 required_margin = new_short_qty * est_price + order_fee_reserve

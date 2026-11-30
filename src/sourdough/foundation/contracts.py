@@ -199,6 +199,8 @@ class DomainContext(Protocol):
 
     def outbox_state(self, idempotency_key: str) -> str | None: ...
 
+    def account_balance(self, account: str, currency: str = "USD") -> int: ...
+
 
 @dataclass(frozen=True)
 class JournalIntent:

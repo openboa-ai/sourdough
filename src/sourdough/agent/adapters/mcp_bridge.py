@@ -7,8 +7,12 @@ the bridge never imports from an Agent's writable Desk directory or user site-pa
 from __future__ import annotations
 
 import json
+import os
+import signal
 import socket
+import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -156,7 +160,101 @@ def _run_mcp_stdio_bridge(sock_path: Path, manifest_path: Path) -> int:
     return 0
 
 
+def _pump_bidirectional(a: socket.socket, b: socket.socket) -> None:
+    def _pipe(src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while True:
+                chunk = src.recv(16384)
+                if not chunk:
+                    break
+                dst.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    t1 = threading.Thread(target=_pipe, args=(a, b), daemon=True)
+    t2 = threading.Thread(target=_pipe, args=(b, a), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    for sock in (a, b):
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _run_uds_http_relay(uds_path: Path, path_prefix: str, child_cmd: list[str]) -> int:
+    """Bind an in-namespace loopback TCP port forwarding exclusively to the host proxy UDS socket."""
+    if not child_cmd:
+        return 2
+    stop_event = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    local_port = int(srv.getsockname()[1])
+    srv.listen(32)
+    srv.settimeout(0.25)
+
+    def _serve() -> None:
+        while not stop_event.is_set():
+            try:
+                client, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                upstream.connect(str(uds_path))
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(
+                target=_pump_bidirectional,
+                args=(client, upstream),
+                daemon=True,
+            ).start()
+
+    relay_thread = threading.Thread(target=_serve, daemon=True)
+    relay_thread.start()
+
+    env = dict(os.environ)
+    clean_prefix = path_prefix if path_prefix.startswith("/") else f"/{path_prefix}"
+    base_url = f"http://127.0.0.1:{local_port}{clean_prefix}"
+    env["GOOGLE_GEMINI_BASE_URL"] = base_url
+    env["GEMINI_API_BASE_URL"] = base_url
+
+    proc = subprocess.Popen(child_cmd, env=env)
+
+    def _forward_term(signum: int, _frame: Any) -> None:
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _forward_term)
+    try:
+        return int(proc.wait())
+    finally:
+        stop_event.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        relay_thread.join(timeout=1.0)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--mcp-bridge":
         raise SystemExit(_run_mcp_stdio_bridge(Path(sys.argv[2]), Path(sys.argv[3])))
+    if len(sys.argv) >= 6 and sys.argv[1] == "--uds-http-relay" and sys.argv[4] == "--":
+        raise SystemExit(
+            _run_uds_http_relay(Path(sys.argv[2]), sys.argv[3], sys.argv[5:])
+        )
     raise SystemExit(2)

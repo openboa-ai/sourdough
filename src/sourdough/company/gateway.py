@@ -190,6 +190,18 @@ class _ScopedDomainContext:
         ).fetchone()
         return str(row["effect_state"]) if row is not None else None
 
+    def account_balance(self, account: str, currency: str = "USD") -> int:
+        """Read-only lookup of the company's current ledger balance for an account inside the active tx."""
+        row = self._conn.execute(
+            """SELECT COALESCE(SUM(amount_minor), 0) AS bal
+                 FROM journal
+                WHERE company_id = ?
+                  AND account = ?
+                  AND currency = ?""",
+            (self.company_id, str(account), str(currency)),
+        ).fetchone()
+        return int(row["bal"]) if row is not None else 0
+
 
 @dataclass(frozen=True)
 class _CoreActionDef:
@@ -1757,6 +1769,51 @@ class CompanyGateway:
     # STAGE 5A: CORE DISPATCH
     # ------------------------------------------------------------------
 
+    def _can_read_artifact(
+        self,
+        company_id: str,
+        actor: CallerPrincipal,
+        artifact: Mapping[str, Any],
+        now_ns: int,
+    ) -> bool:
+        """Enforce stored artifact visibility and associated channel read authority."""
+        if actor.kind in ("board", "company"):
+            return True
+        visibility = str(artifact.get("visibility") or "project").strip()
+        if visibility == "board":
+            return False
+        if visibility == "company":
+            return True
+        if visibility == "project":
+            ch_id = artifact.get("channel_id")
+            if ch_id is not None and str(ch_id).strip():
+                clean_ch = str(ch_id).strip()
+                ch_row = self._conn.execute(
+                    "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+                    (company_id, clean_ch),
+                ).fetchone()
+                if ch_row is None:
+                    return False
+                if str(
+                    ch_row["visibility"]
+                ) == "members" and actor.principal_id not in set(
+                    json.loads(ch_row["members_json"] or "[]")
+                ):
+                    return False
+                return access.evaluate_grant(
+                    self._conn,
+                    company_id,
+                    actor.principal_id,
+                    "channel.read",
+                    f"channel:{clean_ch}",
+                    now_ns=now_ns,
+                )
+            return actor.principal_id in (
+                str(artifact.get("author_id") or ""),
+                str(artifact.get("custodian_id") or ""),
+            )
+        return False
+
     def _dispatch_core(
         self,
         *,
@@ -2120,11 +2177,19 @@ class CompanyGateway:
                         str(args["artifact_id"]),
                         artifact_dir=self._artifact_dir,
                     )
+                    if not self._can_read_artifact(company_id, actor, art, now_ns):
+                        raise AuthorizationRefused(
+                            f"Principal '{actor.principal_id}' is not authorized to read artifact '{art['artifact_id']}'"
+                        )
                     data = {"artifact": art}
                 elif action == "artifact.list":
-                    data = {
-                        "artifacts": interactions.list_artifacts(self._conn, company_id)
-                    }
+                    all_arts = interactions.list_artifacts(self._conn, company_id)
+                    visible_arts = [
+                        art
+                        for art in all_arts
+                        if self._can_read_artifact(company_id, actor, art, now_ns)
+                    ]
+                    data = {"artifacts": visible_arts}
                 elif action == "artifact.transfer":
                     art = interactions.transfer_artifact(
                         self._conn,

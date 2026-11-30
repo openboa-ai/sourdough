@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import secrets
 import threading
 import urllib.error
@@ -23,7 +24,18 @@ from ..errors import AuthorizationRefused, DomainRefused
 from .vault import CompanyVault
 
 ProviderForwarder = Callable[[dict[str, Any], str], dict[str, Any]]
+GeminiPassthroughForwarder = Callable[
+    [str, str, str, bytes, dict[str, str], str],
+    tuple[int, str, bytes],
+]
 RunVerifier = Callable[[str, str, str, int], bool]
+
+_GEMINI_PASSTHROUGH_RE = re.compile(
+    r"^/v1/gemini/(?P<company_id>[^/]+)/(?P<agent_id>[^/]+)/(?P<run_id>[^/]+)"
+    r"/(?P<fencing_token>[1-9][0-9]*)/(?P<api_version>v1(?:beta)?)"
+    r"/models/(?P<model>[A-Za-z0-9._-]+):"
+    r"(?P<method>generateContent|streamGenerateContent|countTokens)$"
+)
 
 _PROVIDER_VAULT_REFS: dict[str, tuple[str, ...]] = {
     "openai": ("keychain:openai_api_key", "envref:OPENAI_API_KEY"),
@@ -462,6 +474,36 @@ def _default_gemini_forward(payload: dict[str, Any], api_key: str) -> dict[str, 
     }
 
 
+def _default_gemini_passthrough_forward(
+    api_version: str,
+    model: str,
+    method: str,
+    body_bytes: bytes,
+    query_params: dict[str, str],
+    api_key: str,
+) -> tuple[int, str, bytes]:
+    """Forward a validated Gemini CLI request strictly to generativelanguage.googleapis.com."""
+    safe_model = urllib.parse.quote(model, safe="")
+    url = f"https://generativelanguage.googleapis.com/{api_version}/models/{safe_model}:{method}"
+    filtered_qs = {
+        k: v for k, v in query_params.items() if k.lower() != "key" and v is not None
+    }
+    if filtered_qs:
+        url = f"{url}?{urllib.parse.urlencode(filtered_qs)}"
+    req = urllib.request.Request(
+        url,
+        data=body_bytes,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60.0) as resp:
+        ctype = resp.headers.get("Content-Type") or "application/json"
+        return (int(resp.status), str(ctype), resp.read())
+
+
 class CompanyLLMProxy:
     """Zone 2 loopback HTTP server mediating remote API LLM inference through CompanyVault."""
 
@@ -476,6 +518,7 @@ class CompanyLLMProxy:
         host: str = "127.0.0.1",
         port: int = 0,
         forwarders: dict[str, ProviderForwarder] | None = None,
+        gemini_passthrough_forwarder: GeminiPassthroughForwarder | None = None,
     ) -> None:
         if host not in ("127.0.0.1", "localhost"):
             raise DomainRefused("CompanyLLMProxy must bind strictly to loopback")
@@ -497,6 +540,9 @@ class CompanyLLMProxy:
         }
         if forwarders:
             self._forwarders.update(forwarders)
+        self._gemini_passthrough_forwarder: GeminiPassthroughForwarder = (
+            gemini_passthrough_forwarder or _default_gemini_passthrough_forward
+        )
         self._server: _LoopbackProxyServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -529,8 +575,157 @@ class CompanyLLMProxy:
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 _ = (format, args)
 
+            def _read_request_body(
+                self, max_bytes: int = 2 * 1024 * 1024
+            ) -> bytes | None:
+                te = str(self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        size_line = self.rfile.readline(64)
+                        if not size_line:
+                            return None
+                        try:
+                            chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
+                        except ValueError:
+                            return None
+                        if chunk_size < 0 or total + chunk_size > max_bytes:
+                            return None
+                        if chunk_size == 0:
+                            # Consume trailing CRLF / empty trailer headers.
+                            while True:
+                                trailer = self.rfile.readline(1024)
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    break
+                            break
+                        data = self.rfile.read(chunk_size)
+                        if len(data) != chunk_size:
+                            return None
+                        chunks.append(data)
+                        total += chunk_size
+                        crlf = self.rfile.read(2)
+                        if crlf != b"\r\n":
+                            return None
+                    return b"".join(chunks)
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    return None
+                if length <= 0 or length > max_bytes:
+                    return None
+                raw = self.rfile.read(length)
+                return raw if len(raw) == length else None
+
+            def _enforce_run_guards(
+                self,
+                company_id: str,
+                agent_id: str,
+                run_id: str,
+                fencing_token: int,
+            ) -> bool:
+                if proxy._is_paused_fn(company_id):
+                    self._send_json(423, {"error": "company_paused"})
+                    return False
+                if proxy._verify_run_fn is not None:
+                    try:
+                        verified = bool(
+                            proxy._verify_run_fn(
+                                company_id, agent_id, run_id, fencing_token
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        verified = False
+                    if not verified:
+                        self._send_json(403, {"error": "run_fenced"})
+                        return False
+                with proxy._count_lock:
+                    key = (company_id, run_id)
+                    if proxy._run_counts[key] >= proxy._max_requests_per_run:
+                        self._send_json(429, {"error": "rate_limited"})
+                        return False
+                    proxy._run_counts[key] += 1
+                return True
+
+            def _handle_gemini_passthrough(
+                self, match: re.Match[str], query_string: str
+            ) -> None:
+                qs_pairs = urllib.parse.parse_qsl(query_string, keep_blank_values=False)
+                query_params = {k: v for k, v in qs_pairs}
+                auth_header = str(self.headers.get("Authorization") or "")
+                presented_token = str(self.headers.get("x-goog-api-key") or "")
+                if not presented_token and auth_header.startswith("Bearer "):
+                    presented_token = auth_header[len("Bearer ") :]
+                if not presented_token:
+                    presented_token = str(query_params.get("key") or "")
+                if not presented_token or not hmac.compare_digest(
+                    presented_token, proxy._auth_token
+                ):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+
+                company_id = urllib.parse.unquote(match.group("company_id")).strip()
+                agent_id = urllib.parse.unquote(match.group("agent_id")).strip()
+                run_id = urllib.parse.unquote(match.group("run_id")).strip()
+                fencing_token = int(match.group("fencing_token"))
+                api_version = match.group("api_version")
+                model = match.group("model")
+                method = match.group("method")
+                if not company_id or not agent_id or not run_id:
+                    self._send_json(400, {"error": "invalid_run_scope"})
+                    return
+
+                raw_body = self._read_request_body()
+                if raw_body is None:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+
+                if not self._enforce_run_guards(
+                    company_id, agent_id, run_id, fencing_token
+                ):
+                    return
+
+                try:
+                    api_key = proxy._resolve_provider_key("gemini")
+                except AuthorizationRefused as exc:
+                    self._send_json(403, {"error": str(exc)})
+                    return
+
+                try:
+                    status, ctype, resp_bytes = proxy._gemini_passthrough_forwarder(
+                        api_version,
+                        model,
+                        method,
+                        raw_body,
+                        query_params,
+                        api_key,
+                    )
+                except urllib.error.HTTPError as exc:
+                    self._send_json(
+                        exc.code if 400 <= exc.code < 600 else 502,
+                        {"error": f"upstream_http_{exc.code}"},
+                    )
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(
+                        502,
+                        {"error": proxy._vault.scrub_text(str(exc))[:200]},
+                    )
+                    return
+
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/v1/inference":
+                parsed_url = urllib.parse.urlsplit(self.path)
+                gemini_match = _GEMINI_PASSTHROUGH_RE.match(parsed_url.path)
+                if gemini_match is not None:
+                    self._handle_gemini_passthrough(gemini_match, parsed_url.query)
+                    return
+                if parsed_url.path != "/v1/inference":
                     self._send_json(404, {"error": "not_found"})
                     return
                 auth_header = str(self.headers.get("Authorization") or "")
@@ -540,12 +735,12 @@ class CompanyLLMProxy:
                 ):
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                raw_body = self._read_request_body()
+                if raw_body is None:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
                 try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                    if length <= 0 or length > 2 * 1024 * 1024:
-                        self._send_json(400, {"error": "invalid_content_length"})
-                        return
-                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    payload = json.loads(raw_body.decode("utf-8"))
                 except (ValueError, json.JSONDecodeError):
                     self._send_json(400, {"error": "invalid_json"})
                     return
@@ -570,27 +765,10 @@ class CompanyLLMProxy:
                         },
                     )
                     return
-                if proxy._is_paused_fn(company_id):
-                    self._send_json(423, {"error": "company_paused"})
+                if not self._enforce_run_guards(
+                    company_id, agent_id, run_id, raw_fence
+                ):
                     return
-                if proxy._verify_run_fn is not None:
-                    try:
-                        verified = bool(
-                            proxy._verify_run_fn(
-                                company_id, agent_id, run_id, raw_fence
-                            )
-                        )
-                    except Exception:  # noqa: BLE001
-                        verified = False
-                    if not verified:
-                        self._send_json(403, {"error": "run_fenced"})
-                        return
-                with proxy._count_lock:
-                    key = (company_id, run_id)
-                    if proxy._run_counts[key] >= proxy._max_requests_per_run:
-                        self._send_json(429, {"error": "rate_limited"})
-                        return
-                    proxy._run_counts[key] += 1
 
                 provider = str(payload.get("provider") or "").strip().lower()
                 forwarder = proxy._forwarders.get(provider)
@@ -649,8 +827,10 @@ class CompanyLLMProxy:
 
 __all__ = [
     "CompanyLLMProxy",
+    "GeminiPassthroughForwarder",
     "ProviderForwarder",
     "_default_anthropic_forward",
     "_default_gemini_forward",
+    "_default_gemini_passthrough_forward",
     "_default_openai_forward",
 ]
