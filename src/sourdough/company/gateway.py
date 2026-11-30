@@ -1031,16 +1031,8 @@ class CompanyGateway:
         company_id = actor.company_id
 
         with self._db_lock:
-            # Check idempotent replay first.
-            existing = self._conn.execute(
-                """SELECT * FROM gateway_call
-                    WHERE company_id = ? AND call_id = ?""",
-                (company_id, clean_call_id),
-            ).fetchone()
-            if existing is not None and existing["response_redacted_json"]:
-                return self._decode_cached_response(existing)
-
-            # Stage 1: Authenticate CallerPrincipal & verify active run fencing.
+            # Stage 1: Authenticate CallerPrincipal & verify active run fencing
+            # (must run BEFORE any cached response replay or resource lookup).
             principal = access.find_principal(
                 self._conn, company_id, actor.principal_id
             )
@@ -1117,7 +1109,31 @@ class CompanyGateway:
                 )
                 return resp
 
-            resource_ref = self._resolve_resource_ref(clean_action, actor, arg_map)
+            try:
+                resource_ref = self._resolve_resource_ref(
+                    clean_action, actor, arg_map, domain_entry=domain_entry
+                )
+            except DomainRefused as exc:
+                resp = GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="invalid_args",
+                    error_message=str(exc),
+                )
+                self._record_audit(
+                    company_id=company_id,
+                    call_id=clean_call_id,
+                    actor=actor,
+                    action=clean_action,
+                    resource_ref="",
+                    decision="deny",
+                    effect_state="none",
+                    idempotency_key=None,
+                    args=arg_map,
+                    response=resp,
+                    now_ns=now,
+                )
+                return resp
 
             # Stage 2: Unconditional fail-closed Pause enforcement.
             company_paused = access.is_paused(self._conn, company_id, "company:all")
@@ -1213,6 +1229,15 @@ class CompanyGateway:
                 and actor.kind == "agent"
             ):
                 sub_agent = str(arg_map.get("agent_id") or actor.principal_id)
+                if clean_action == "subscription.disable" and arg_map.get(
+                    "subscription_id"
+                ):
+                    srow = self._conn.execute(
+                        "SELECT agent_id FROM subscription WHERE company_id = ? AND subscription_id = ?",
+                        (company_id, str(arg_map["subscription_id"])),
+                    ).fetchone()
+                    if srow is not None:
+                        sub_agent = str(srow["agent_id"])
                 if sub_agent != actor.principal_id and not access.evaluate_grant(
                     self._conn,
                     company_id,
@@ -1356,6 +1381,48 @@ class CompanyGateway:
                     now_ns=now,
                 )
                 return resp
+
+            # Authenticated, fenced, unpaused, and authorized idempotent call_id replay check.
+            existing = self._conn.execute(
+                """SELECT * FROM gateway_call
+                    WHERE company_id = ? AND call_id = ?""",
+                (company_id, clean_call_id),
+            ).fetchone()
+            if existing is not None:
+                expected_req = json.dumps(
+                    self._vault.scrub_value(dict(arg_map)),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                if str(existing["actor_id"]) != actor.principal_id:
+                    return GatewayResponse(
+                        ok=False,
+                        call_id=clean_call_id,
+                        code="policy_denied",
+                        resource_ref=resource_ref,
+                        error_message="call_id belongs to a different principal",
+                    )
+                if (
+                    str(existing["action"]) != clean_action
+                    or str(existing["request_redacted_json"] or "") != expected_req
+                ):
+                    return GatewayResponse(
+                        ok=False,
+                        call_id=clean_call_id,
+                        code="conflict",
+                        resource_ref=resource_ref,
+                        error_message="call_id already used for a different action or arguments",
+                    )
+                if existing["response_redacted_json"]:
+                    return self._decode_cached_response(existing)
+                return GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="conflict",
+                    resource_ref=resource_ref,
+                    data={"effect_state": str(existing["effect_state"])},
+                    error_message="Call with this call_id is already in progress",
+                )
 
             # Stage 4: Confidentiality taint write-sink guard.
             is_write_sink = (
@@ -2110,14 +2177,79 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
 
-        # Boundary A: Prepare & record effect_state='prepared' atomically.
+        # Boundary A: Check external idempotency BEFORE domain prepare mutates state,
+        # then prepare & record effect_state='prepared' atomically.
+        candidate_idemp = (
+            idempotency_key or str(args.get("idempotency_key") or "")
+        ).strip() or None
+        normalized_terms = {
+            k: v
+            for k, v in self._vault.scrub_value(dict(args)).items()
+            if k != "idempotency_key"
+        }
+
+        def _handle_existing_idemp(dup: sqlite3.Row, key: str) -> GatewayResponse:
+            if str(dup["actor_id"]) != actor.principal_id:
+                return GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="policy_denied",
+                    resource_ref=resource_ref,
+                    error_message="idempotency_key belongs to a different principal",
+                )
+            stored_raw = json.loads(str(dup["request_redacted_json"] or "{}"))
+            stored_terms = {
+                k: v for k, v in stored_raw.items() if k != "idempotency_key"
+            }
+            if str(dup["action"]) != spec.action or stored_terms != normalized_terms:
+                return GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="conflict",
+                    resource_ref=resource_ref,
+                    error_message="idempotency_key already used with different action or arguments",
+                )
+            if dup["response_redacted_json"]:
+                return self._decode_cached_response(dup)
+            return GatewayResponse(
+                ok=False,
+                call_id=call_id,
+                code="conflict",
+                resource_ref=str(dup["resource_ref"] or resource_ref),
+                data={
+                    "effect_state": str(dup["effect_state"]),
+                    "idempotency_key": key,
+                },
+                error_message="External call with this idempotency_key is already in progress",
+            )
+
         try:
             with self._write_tx():
+                if candidate_idemp:
+                    pre_dup = self._conn.execute(
+                        """SELECT * FROM gateway_call
+                            WHERE company_id = ? AND idempotency_key = ?""",
+                        (company_id, candidate_idemp),
+                    ).fetchone()
+                    if pre_dup is not None:
+                        return _handle_existing_idemp(pre_dup, candidate_idemp)
+
                 dctx = _ScopedDomainContext(
                     self._conn, company_id=company_id, domain_name=domain_name
                 )
                 prepared = spec.prepare(dctx, actor, args)
-                eff_idemp = idempotency_key or prepared.idempotency_key
+                if prepared.resource_ref != resource_ref and not access.evaluate_grant(
+                    self._conn,
+                    company_id,
+                    actor.principal_id,
+                    spec.action,
+                    prepared.resource_ref,
+                    now_ns=now_ns,
+                ):
+                    raise AuthorizationRefused(
+                        f"No active Grant covers ({spec.action}, {prepared.resource_ref})"
+                    )
+                eff_idemp = candidate_idemp or prepared.idempotency_key
                 conn_row = self._conn.execute(
                     """SELECT * FROM connector
                         WHERE company_id = ? AND plugin_name = ? AND environment = ? AND status = 'active'""",
@@ -2138,14 +2270,14 @@ class CompanyGateway:
                     if spend_row and int(spend_row["used"]) >= int(budget_limit):
                         raise DomainRefused("budget_exceeded")
 
-                # Check idempotency key deduplication on gateway_call.
+                # Check idempotency key deduplication on gateway_call when derived by prepare().
                 dup = self._conn.execute(
                     """SELECT * FROM gateway_call
                         WHERE company_id = ? AND idempotency_key = ?""",
                     (company_id, eff_idemp),
                 ).fetchone()
-                if dup is not None and dup["response_redacted_json"]:
-                    return self._decode_cached_response(dup)
+                if dup is not None:
+                    return _handle_existing_idemp(dup, eff_idemp)
 
                 self._insert_gateway_call_row(
                     company_id=company_id,
@@ -2162,6 +2294,30 @@ class CompanyGateway:
                     now_ns=now_ns,
                 )
                 connector_cfg = dict(conn_row)
+        except AuthorizationRefused as exc:
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code="policy_denied",
+                decision="deny",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+        except (ConflictRefused, sqlite3.IntegrityError) as exc:
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code="conflict",
+                decision="error",
+                message=str(exc),
+                now_ns=now_ns,
+            )
         except DomainRefused as exc:
             code: GatewayErrorCode = (
                 "budget_exceeded" if str(exc) == "budget_exceeded" else "invalid_args"
@@ -2448,37 +2604,88 @@ class CompanyGateway:
             return "channel:board"
         return "*"
 
-    @staticmethod
     def _resolve_resource_ref(
-        action: str, actor: CallerPrincipal, args: Mapping[str, Any]
+        self,
+        action: str,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+        *,
+        domain_entry: tuple[str, DomainActionSpec] | None = None,
     ) -> str:
-        explicit = args.get("resource_ref")
-        if isinstance(explicit, str) and explicit.strip():
-            return explicit.strip()
-        if action.startswith("channel.") and args.get("channel_id"):
-            return f"channel:{args['channel_id']}"
-        if action.startswith("artifact.") and args.get("artifact_id"):
-            return f"artifact:{args['artifact_id']}"
-        if action.startswith("approval.") and args.get("approval_id"):
-            return f"approval:{args['approval_id']}"
-        if action.startswith("timer."):
+        """Derive authorization resource strictly from authoritative target arguments and reject mismatches."""
+        derived: str | None = None
+        if domain_entry is not None:
+            dname, dspec = domain_entry
+            if dspec.resolve_resource is not None:
+                dctx = _ScopedDomainContext(
+                    self._conn, company_id=actor.company_id, domain_name=dname
+                )
+                derived = str(dspec.resolve_resource(dctx, actor, args)).strip()
+            else:
+                if args.get("environment"):
+                    derived = f"connector:{args['environment']}:{dname}"
+                else:
+                    derived = f"domain:{dname}"
+        elif action.startswith("channel.") and args.get("channel_id"):
+            derived = f"channel:{args['channel_id']}"
+        elif action.startswith("artifact.") and args.get("artifact_id"):
+            derived = f"artifact:{args['artifact_id']}"
+        elif action.startswith("approval.") and args.get("approval_id"):
+            derived = f"approval:{args['approval_id']}"
+        elif action == "timer.cancel" and args.get("timer_id"):
+            trow = self._conn.execute(
+                "SELECT owner_id FROM timer WHERE company_id = ? AND timer_id = ?",
+                (actor.company_id, str(args["timer_id"])),
+            ).fetchone()
+            owner = (
+                str(trow["owner_id"])
+                if trow is not None
+                else str(args.get("owner_id") or actor.principal_id)
+            )
+            derived = f"timer:{owner}"
+        elif action.startswith("timer."):
             owner = str(args.get("owner_id") or actor.principal_id)
-            return f"timer:{owner}"
-        if action.startswith("subscription."):
+            derived = f"timer:{owner}"
+        elif action == "subscription.disable" and args.get("subscription_id"):
+            srow = self._conn.execute(
+                "SELECT agent_id FROM subscription WHERE company_id = ? AND subscription_id = ?",
+                (actor.company_id, str(args["subscription_id"])),
+            ).fetchone()
+            target = (
+                str(srow["agent_id"])
+                if srow is not None
+                else str(args.get("agent_id") or actor.principal_id)
+            )
+            derived = f"subscription:{target}"
+        elif action.startswith("subscription."):
             target = str(args.get("agent_id") or actor.principal_id)
-            return f"subscription:{target}"
-        if action.startswith("pause."):
-            return str(args.get("scope_ref") or "company:all")
-        if action.startswith("desk."):
-            return f"desk:{actor.principal_id}"
-        if action == "domain.projection.read" and args.get("domain_name"):
-            return f"domain:{args['domain_name']}"
-        if "." in action:
+            derived = f"subscription:{target}"
+        elif action.startswith("pause."):
+            derived = str(args.get("scope_ref") or "company:all")
+        elif action.startswith("desk."):
+            derived = f"desk:{actor.principal_id}"
+        elif action == "domain.projection.read" and args.get("domain_name"):
+            derived = f"domain:{args['domain_name']}"
+        elif "." in action:
             prefix = action.split(".", 1)[0]
             if args.get("environment"):
-                return f"connector:{args['environment']}:{prefix}"
-            return f"domain:{prefix}"
-        return "*"
+                derived = f"connector:{args['environment']}:{prefix}"
+            else:
+                derived = f"domain:{prefix}"
+        else:
+            derived = "*"
+
+        explicit = args.get("resource_ref")
+        if isinstance(explicit, str) and explicit.strip():
+            clean_explicit = explicit.strip()
+            if derived and derived != "*" and clean_explicit != derived:
+                raise DomainRefused(
+                    f"Caller-supplied resource_ref {clean_explicit!r} does not match "
+                    f"authoritative target resource {derived!r}"
+                )
+            if derived == "*":
+                return clean_explicit
+        return derived or "*"
 
     def _encode_response(self, response: GatewayResponse) -> str:
         payload = self._vault.scrub_value(
@@ -2574,6 +2781,13 @@ class CompanyGateway:
         now_ns: int,
     ) -> None:
         with self._write_tx():
+            # Never overwrite or fail with UNIQUE violation if another principal probes an existing call_id.
+            exists = self._conn.execute(
+                "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                (company_id, call_id),
+            ).fetchone()
+            if exists is not None:
+                return
             self._insert_gateway_call_row(
                 company_id=company_id,
                 call_id=call_id,

@@ -267,6 +267,15 @@ class DomainProjectionReader(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
+class DomainResourceResolver(Protocol):
+    def __call__(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> str: ...
+
+
 @dataclass(frozen=True)
 class DomainActionSpec:
     """Declarative Domain action specification (local or two-phase prepare/settle)."""
@@ -281,6 +290,7 @@ class DomainActionSpec:
     connector_operation: str | None = None
     prepare: DomainPrepareHandler | None = None
     settle: DomainSettleHandler | None = None
+    resolve_resource: DomainResourceResolver | None = None
 
 
 @dataclass(frozen=True)
@@ -405,6 +415,7 @@ __all__ = [
     "DomainPrepareHandler",
     "DomainProjectionReader",
     "DomainProjectionSpec",
+    "DomainResourceResolver",
     "DomainSettleHandler",
     "DomainSettlement",
     "EventIntent",

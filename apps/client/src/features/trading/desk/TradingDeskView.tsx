@@ -109,12 +109,8 @@ export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
     (b) => b.environment === targetEnv || (!isLive && b.environment === "external_test")
   );
   const bookIds = new Set(books.map((b) => b.book_id));
-  const positions = data.data.positions.filter(
-    (p) => bookIds.size === 0 || bookIds.has(p.book_id)
-  );
-  const fills = data.data.fills.filter(
-    (f) => bookIds.size === 0 || bookIds.has(f.book_id)
-  );
+  const positions = data.data.positions.filter((p) => bookIds.has(p.book_id));
+  const fills = data.data.fills.filter((f) => bookIds.has(f.book_id));
   const quotes = Object.entries(data.data.quotes ?? {});
 
   const quoteCols: DataColumn[] = [

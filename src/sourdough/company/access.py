@@ -343,10 +343,11 @@ def _active_effective_pairs(
     company_id: str,
     principal_id: str,
     now_ns: int,
-) -> list[tuple[str, str]]:
-    """Return effective (action_pattern, resource_pattern) tuples for active grants."""
+) -> list[tuple[str, str, int | None]]:
+    """Return effective (action_pattern, resource_pattern, expires_at_ns) tuples for active grants."""
     rows = conn.execute(
-        """SELECT g.role_id, g.action_pattern, g.resource_pattern, r.action_patterns_json
+        """SELECT g.role_id, g.action_pattern, g.resource_pattern, g.expires_at_ns,
+                  r.action_patterns_json
              FROM "grant" g
              LEFT JOIN role r
                ON r.company_id = g.company_id AND r.role_id = g.role_id
@@ -356,9 +357,12 @@ def _active_effective_pairs(
               AND (g.expires_at_ns IS NULL OR g.expires_at_ns > ?)""",
         (company_id, principal_id, now_ns),
     ).fetchall()
-    pairs: list[tuple[str, str]] = []
+    pairs: list[tuple[str, str, int | None]] = []
     for row in rows:
         grant_res = str(row["resource_pattern"] or "*")
+        grant_exp = (
+            int(row["expires_at_ns"]) if row["expires_at_ns"] is not None else None
+        )
         if row["role_id"] is not None:
             entries = json.loads(row["action_patterns_json"] or "[]")
             for entry in entries:
@@ -371,9 +375,9 @@ def _active_effective_pairs(
                     effective_res = entry_res
                 else:
                     continue
-                pairs.append((act, effective_res))
+                pairs.append((act, effective_res, grant_exp))
         elif row["action_pattern"] is not None:
-            pairs.append((str(row["action_pattern"]), grant_res))
+            pairs.append((str(row["action_pattern"]), grant_res, grant_exp))
     return pairs
 
 
@@ -383,8 +387,10 @@ def _check_delegation_attenuation(
     granter_id: str,
     requested_pairs: Sequence[tuple[str, str]],
     now_ns: int,
+    *,
+    requested_expires_at_ns: int | None = None,
 ) -> None:
-    """Ensure granter cannot delegate authority exceeding its own active grants."""
+    """Ensure granter cannot delegate authority or lifetime exceeding its own active grants."""
     granter = get_principal(conn, company_id, granter_id)
     if granter["status"] != "active":
         raise AuthorizationRefused(f"Granter principal is not active: {granter_id}")
@@ -395,12 +401,19 @@ def _check_delegation_attenuation(
         covered = any(
             _is_pattern_subset(req_action, g_act)
             and _is_pattern_subset(req_resource, g_res)
-            for g_act, g_res in granter_pairs
+            and (
+                g_exp is None
+                or (
+                    requested_expires_at_ns is not None
+                    and requested_expires_at_ns <= g_exp
+                )
+            )
+            for g_act, g_res, g_exp in granter_pairs
         )
         if not covered:
             raise AuthorizationRefused(
                 f"Delegation attenuation refused: {granter_id} does not hold "
-                f"({req_action}, {req_resource})"
+                f"({req_action}, {req_resource}) covering requested lifetime"
             )
 
 
@@ -457,7 +470,14 @@ def issue_grant(
         action_pattern = act_pat
 
     if enforce_attenuation:
-        _check_delegation_attenuation(conn, company_id, granted_by, requested_pairs, ts)
+        _check_delegation_attenuation(
+            conn,
+            company_id,
+            granted_by,
+            requested_pairs,
+            ts,
+            requested_expires_at_ns=expires_at_ns,
+        )
 
     gid = (grant_id or f"grant-{uuid4().hex[:12]}").strip()
     conn.execute(

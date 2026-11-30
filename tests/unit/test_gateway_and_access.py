@@ -11,8 +11,13 @@ from time import time_ns
 from sourdough.agent import (
     CompanyProxyAdapter,
     DirectGatewayClient,
+    GeminiCliAdapter,
     LocalDeskHandle,
     project_desk_files,
+)
+from sourdough.agent.adapters.gemini_cli import (
+    build_sanitized_gemini_env,
+    build_seatbelt_profile,
 )
 from sourdough.company import (
     CompanyGateway,
@@ -582,6 +587,428 @@ class TestGatewayAndAccess(unittest.TestCase):
             self.assertEqual(paused_out.error_code, "paused")
         finally:
             proxy.stop()
+
+    def test_authoritative_resource_derivation_blocks_forged_resource_ref(
+        self,
+    ) -> None:
+        """Caller cannot bypass a book-scoped grant by supplying a forged resource_ref."""
+        venue = SandboxVenueConnector()
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "allowed", "name": "Allowed", "initial_cash_minor": 10_000_000},
+            call_id="c-open-allowed",
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "forbidden",
+                "name": "Forbidden",
+                "initial_cash_minor": 10_000_000,
+            },
+            call_id="c-open-forbidden",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:allowed",
+                enforce_attenuation=False,
+            )
+
+        _item, actor = self._claim_founder_actor()
+        # Forging resource_ref='trading:book:allowed' while targeting book_id='forbidden' MUST be rejected.
+        forged = self.gw.call(
+            actor,
+            "trading.order.submit",
+            {
+                "book_id": "forbidden",
+                "resource_ref": "trading:book:allowed",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100_000,
+            },
+            call_id="c-forged-ref",
+        )
+        self.assertFalse(forged.ok)
+        self.assertEqual(forged.code, "invalid_args")
+
+        # Targeting forbidden without forged resource_ref returns policy_denied on trading:book:forbidden.
+        denied = self.gw.call(
+            actor,
+            "trading.order.submit",
+            {
+                "book_id": "forbidden",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100_000,
+            },
+            call_id="c-forbidden-book",
+        )
+        self.assertFalse(denied.ok)
+        self.assertEqual(denied.code, "policy_denied")
+        self.assertEqual(denied.resource_ref, "trading:book:forbidden")
+
+        # Confirm zero orders/fills hit the forbidden book.
+        forbidden_orders = self.conn.execute(
+            "SELECT * FROM trading_order WHERE company_id = ? AND book_id = 'forbidden'",
+            (self.company_id,),
+        ).fetchall()
+        self.assertEqual(forbidden_orders, [])
+
+        # Authorized book succeeds.
+        ok = self.gw.call(
+            actor,
+            "trading.order.submit",
+            {
+                "book_id": "allowed",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100_000,
+                "idempotency_key": "allowed-ord-1",
+            },
+            call_id="c-allowed-book",
+        )
+        self.assertTrue(ok.ok, ok)
+
+    def test_cached_call_id_replay_requires_authentication_ownership_and_matching_request(
+        self,
+    ) -> None:
+        """Reusing another principal's call_id must never bypass auth or leak cached responses."""
+        board_res = self.gw.call(
+            self.board, "principal.list", {}, call_id="c-board-priv-list"
+        )
+        self.assertTrue(board_res.ok)
+
+        # 1. Nonexistent agent cannot read Board's cached response.
+        ghost = CallerPrincipal(
+            self.company_id, "agent-nonexistent", "agent", run_id="r", fencing_token=1
+        )
+        ghost_res = self.gw.call(
+            ghost, "company.status", {}, call_id="c-board-priv-list"
+        )
+        self.assertFalse(ghost_res.ok)
+        self.assertEqual(ghost_res.code, "unauthenticated")
+
+        # 2. Authenticated active agent cannot steal Board's cached response via call_id.
+        _item, founder_actor = self._claim_founder_actor()
+        theft = self.gw.call(
+            founder_actor, "principal.list", {}, call_id="c-board-priv-list"
+        )
+        self.assertFalse(theft.ok)
+        self.assertEqual(theft.code, "policy_denied")
+
+        # 3. Same principal replaying same call_id with a different action gets conflict.
+        mismatch = self.gw.call(
+            self.board, "company.status", {}, call_id="c-board-priv-list"
+        )
+        self.assertFalse(mismatch.ok)
+        self.assertEqual(mismatch.code, "conflict")
+
+        # 4. Same principal replaying exact call_id + action + args gets cached receipt.
+        legit = self.gw.call(
+            self.board, "principal.list", {}, call_id="c-board-priv-list"
+        )
+        self.assertTrue(legit.ok)
+        self.assertEqual(legit.data, board_res.data)
+
+    def test_external_idempotency_checked_before_domain_prepare_and_partial_close_preserves_avg_cost(
+        self,
+    ) -> None:
+        """Retrying with a new call_id and same idempotency_key never hits IntegrityError, and partial close preserves avg_cost."""
+        venue = SandboxVenueConnector(simulate_unknown_keys={"idemp-unk-retry"})
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-idem", "name": "Idem", "initial_cash_minor": 10_000_000},
+            call_id="c-idem-open",
+        )
+        buy_args = {
+            "book_id": "b-idem",
+            "instrument_id": "BTC-USDT",
+            "side": "buy",
+            "quantity": 2,
+            "limit_price_minor": 100,
+            "idempotency_key": "idemp-buy-2",
+        }
+        first = self.gw.call(
+            self.board, "trading.order.submit", buy_args, call_id="c-b1"
+        )
+        self.assertTrue(first.ok, first)
+
+        # Retry with a NEW call_id and same idempotency_key -> returns original receipt cleanly (zero IntegrityError).
+        retry = self.gw.call(
+            self.board, "trading.order.submit", buy_args, call_id="c-b2"
+        )
+        self.assertTrue(retry.ok, retry)
+        self.assertEqual(retry.data, first.data)
+
+        # Retry with same idempotency_key but changed quantity -> conflict (not IntegrityError).
+        conflict = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            dict(buy_args, quantity=5),
+            call_id="c-b3",
+        )
+        self.assertFalse(conflict.ok)
+        self.assertEqual(conflict.code, "conflict")
+
+        # Partial close: sell 1 @ 150 -> net_quantity=1, avg_cost_minor MUST stay 100 (not 150)!
+        sell1 = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-idem",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 1,
+                "limit_price_minor": 150,
+                "idempotency_key": "idemp-sell-1",
+            },
+            call_id="c-s1",
+        )
+        self.assertTrue(sell1.ok, sell1)
+        pos1 = self.conn.execute(
+            "SELECT net_quantity, avg_cost_minor FROM trading_position WHERE company_id = ? AND book_id = 'b-idem' AND instrument_id = 'BTC-USDT'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(pos1["net_quantity"]), 1)
+        self.assertEqual(int(pos1["avg_cost_minor"]), 100)
+
+        # Reversal across zero: sell 2 @ 180 -> net_quantity=-1, avg_cost_minor becomes 180.
+        sell2 = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-idem",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 2,
+                "limit_price_minor": 180,
+                "idempotency_key": "idemp-sell-2",
+            },
+            call_id="c-s2",
+        )
+        self.assertTrue(sell2.ok, sell2)
+        pos2 = self.conn.execute(
+            "SELECT net_quantity, avg_cost_minor FROM trading_position WHERE company_id = ? AND book_id = 'b-idem' AND instrument_id = 'BTC-USDT'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(pos2["net_quantity"]), -1)
+        self.assertEqual(int(pos2["avg_cost_minor"]), 180)
+
+        # Unknown outcome retry with a new call_id returns cached unknown receipt cleanly.
+        unk_args = {
+            "book_id": "b-idem",
+            "instrument_id": "ETH-USDT",
+            "side": "buy",
+            "quantity": 1,
+            "limit_price_minor": 200,
+            "idempotency_key": "idemp-unk-retry",
+        }
+        unk1 = self.gw.call(
+            self.board, "trading.order.submit", unk_args, call_id="c-u1"
+        )
+        self.assertFalse(unk1.ok)
+        self.assertEqual(unk1.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+        unk2 = self.gw.call(
+            self.board, "trading.order.submit", unk_args, call_id="c-u2"
+        )
+        self.assertFalse(unk2.ok)
+        self.assertEqual(unk2.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+
+    def test_delegation_attenuation_preserves_expiration_ceiling(self) -> None:
+        """Holder of a temporary grant cannot delegate a permanent or longer-lived child grant."""
+        now = time_ns()
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b1",
+                expires_at_ns=now + 60 * 10**9,
+                enforce_attenuation=False,
+                now_ns=now,
+            )
+            # Attempting to self-issue permanent grant (expires_at_ns=None) MUST fail!
+            with self.assertRaises(AuthorizationRefused):
+                access.issue_grant(
+                    self.conn,
+                    self.company_id,
+                    principal_id=self.founder_id,
+                    granted_by=self.founder_id,
+                    action_pattern="trading.order.submit",
+                    resource_pattern="trading:book:b1",
+                    expires_at_ns=None,
+                    enforce_attenuation=True,
+                    now_ns=now,
+                )
+            # Attempting to extend expiration beyond source ceiling (+120s > +60s) MUST fail!
+            with self.assertRaises(AuthorizationRefused):
+                access.issue_grant(
+                    self.conn,
+                    self.company_id,
+                    principal_id=self.founder_id,
+                    granted_by=self.founder_id,
+                    action_pattern="trading.order.submit",
+                    resource_pattern="trading:book:b1",
+                    expires_at_ns=now + 120 * 10**9,
+                    enforce_attenuation=True,
+                    now_ns=now,
+                )
+            # Delegating within the ceiling (+30s <= +60s) succeeds!
+            child = access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.founder_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b1",
+                expires_at_ns=now + 30 * 10**9,
+                enforce_attenuation=True,
+                now_ns=now,
+            )
+            self.assertEqual(child["expires_at_ns"], now + 30 * 10**9)
+
+    def test_gemini_cli_adapter_allowlisted_env_and_os_sandbox_confinement(
+        self,
+    ) -> None:
+        """GeminiCliAdapter uses an allowlisted env and OS sandbox blocking drafts, sibling files, and network."""
+        import os
+        import sys
+        from unittest import mock
+
+        desk_root = self.root / "agent_desk"
+        project_desk_files(
+            desk_root,
+            company_name="Acme Co",
+            agent_id=self.founder_id,
+            display_name="Founder",
+            title="CEO",
+            role_names=("founder",),
+            installed_domains=(),
+        )
+        draft_file = desk_root / ".desk" / "drafts" / "secret.md"
+        draft_file.write_text("TOP_SECRET_DRAFT", encoding="utf-8")
+        outside_file = self.root / "company_secret.txt"
+        outside_file.write_text("COMPANY_DB_BYTES", encoding="utf-8")
+        gemini_home = self.root / "gemini_home"
+        desk = LocalDeskHandle.open_for_run(desk_root, "run-sandbox-1")
+
+        # 1. Strict allowlisted env excludes arbitrary host credentials.
+        with mock.patch.dict(os.environ, {"CANARY_HOST_SECRET": "leaked-token-777"}):
+            env = build_sanitized_gemini_env(
+                gemini_home=gemini_home,
+                scratch_dir=desk.scratch_dir,
+                socket_path=self.root / "gw.sock",
+                manifest_path=self.root / "manifest.json",
+            )
+        self.assertNotIn("CANARY_HOST_SECRET", env)
+        self.assertEqual(env["HOME"], str(gemini_home.resolve()))
+        self.assertEqual(env["TMPDIR"], str(desk.scratch_dir.resolve()))
+
+        # 2. Seatbelt profile explicitly denies drafts and network while allowing UDS bridge.
+        profile = build_seatbelt_profile(
+            executable="/usr/bin/env",
+            desk_root=desk.desk_root,
+            scratch_dir=desk.scratch_dir,
+            gemini_home=gemini_home,
+            bridge_socket=self.root / "gw.sock",
+        )
+        self.assertIn("(deny default)", profile)
+        self.assertIn("(deny network*)", profile)
+        self.assertIn(".desk/drafts", profile)
+
+        # 3. Fail-closed when OS sandbox is unavailable.
+        item, actor = self._claim_founder_actor()
+        gw_client = DirectGatewayClient(self.gw, actor)
+        stub = self.root / "fake_gemini.py"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, socket, sys\n"
+            "from pathlib import Path\n"
+            "assert os.environ.get('CANARY_HOST_SECRET') is None\n"
+            "assert Path('AGENTS.md').read_text()\n"
+            f"for p in [{str(draft_file)!r}, {str(outside_file)!r}]:\n"
+            "    try:\n"
+            "        Path(p).read_text()\n"
+            "        raise SystemExit(f'UNBLOCKED_READ:{p}')\n"
+            "    except PermissionError:\n"
+            "        pass\n"
+            "try:\n"
+            "    socket.create_connection(('1.1.1.1', 443), timeout=1)\n"
+            "    raise SystemExit('UNBLOCKED_NET')\n"
+            "except OSError:\n"
+            "    pass\n"
+            "print(json.dumps({'response': 'sandbox_verified', 'stats': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(stub, 0o700)
+
+        adapter = GeminiCliAdapter(
+            executable=str(stub),
+            gemini_home=gemini_home,
+            socket_dir=self.root / "s",
+        )
+        binding = RuntimeBinding(
+            "google_gemini_cli", "gemini-2.5-flash", "gemini_cli", "default"
+        )
+
+        with mock.patch(
+            "sourdough.agent.adapters.gemini_cli._wrap_sandboxed_command",
+            return_value=None,
+        ):
+            fail_closed = adapter.run_shift(
+                item=item,
+                gateway=gw_client,
+                desk=desk,
+                binding=binding,
+                system_prompt="sys",
+                user_prompt="usr",
+                capabilities=gw_client.list_capabilities(),
+                cancel_event=threading.Event(),
+            )
+        self.assertEqual(fail_closed.status, "fatal_error")
+        self.assertEqual(fail_closed.error_code, "agent_sandbox_unavailable")
+
+        # 4. On macOS, verify real OS kernel Seatbelt confinement end-to-end!
+        if sys.platform == "darwin":
+            with mock.patch.dict(
+                os.environ, {"CANARY_HOST_SECRET": "leaked-token-777"}
+            ):
+                live_out = adapter.run_shift(
+                    item=item,
+                    gateway=gw_client,
+                    desk=desk,
+                    binding=binding,
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    capabilities=gw_client.list_capabilities(),
+                    cancel_event=threading.Event(),
+                )
+            self.assertEqual(live_out.status, "completed", live_out)
+            self.assertEqual(live_out.final_text, "sandbox_verified")
 
 
 if __name__ == "__main__":

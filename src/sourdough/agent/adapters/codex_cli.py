@@ -27,34 +27,32 @@ from .protocol import AdapterTurnOutput, estimate_model_cost_minor
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
 _ISOLATION_PROFILE = "sourdough-agent"
-_STRIPPED_ENV_KEYS = frozenset(
-    {
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "SOURDOUGH_STORE_PATH",
-        "SOURDOUGH_VAULT_SECRET",
-    }
-)
+_ALLOWLISTED_PASSTHROUGH_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
 
 
 def _resolve_cli_path() -> str:
-    existing = os.environ.get("PATH", "")
     parts = [
         str(Path(sys.executable).parent),
         "/opt/homebrew/bin",
         "/usr/local/bin",
-        *(existing.split(os.pathsep) if existing else []),
-        *os.defpath.split(os.pathsep),
+        "/usr/bin",
+        "/bin",
     ]
     return os.pathsep.join(dict.fromkeys(p for p in parts if p))
 
 
-def _sanitized_cli_env(*, codex_home: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_KEYS}
-    env["CODEX_HOME"] = str(codex_home)
-    env["PATH"] = _resolve_cli_path()
+def _sanitized_cli_env(*, codex_home: Path, scratch_dir: Path) -> dict[str, str]:
+    """Construct a strict allowlisted environment (zero inherited host secrets or credentials)."""
+    env: dict[str, str] = {
+        "PATH": _resolve_cli_path(),
+        "HOME": str(codex_home.resolve()),
+        "CODEX_HOME": str(codex_home.resolve()),
+        "TMPDIR": str(scratch_dir.resolve()),
+    }
+    for key in _ALLOWLISTED_PASSTHROUGH_ENV:
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
     return env
 
 
@@ -122,7 +120,13 @@ class CodexCliAdapter:
                 error_code="codex_cli_not_found",
             )
         home = ensure_isolated_cli_home(self._codex_home or default_codex_home())
-        env = _sanitized_cli_env(codex_home=home)
+        raw_scratch = getattr(desk, "scratch_dir", None)
+        scratch_dir = ensure_isolated_cli_home(
+            raw_scratch
+            if isinstance(raw_scratch, Path)
+            else (desk.desk_root / ".desk" / "scratch" / item.run_id)
+        )
+        env = _sanitized_cli_env(codex_home=home, scratch_dir=scratch_dir)
         full_prompt = f"{system_prompt}\n\n{user_prompt}"
 
         with UdsGatewayBridgeServer(
@@ -243,6 +247,10 @@ class CodexCliAdapter:
 
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
             in_tok, cached_tok, out_tok, final_text, explicit_status = (
                 self._parse_ndjson(stdout_lines)

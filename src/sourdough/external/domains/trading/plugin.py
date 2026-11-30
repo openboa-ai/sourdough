@@ -97,6 +97,7 @@ class TradingDomain:
                     "required": ["instrument_id"],
                 },
                 handler=self._handle_quote_read,
+                resolve_resource=self._resolve_quote_resource,
             ),
             DomainActionSpec(
                 action="trading.book.open",
@@ -117,6 +118,7 @@ class TradingDomain:
                     "required": ["name"],
                 },
                 handler=self._handle_book_open,
+                resolve_resource=self._resolve_book_open_resource,
             ),
             DomainActionSpec(
                 action="trading.book.read",
@@ -128,6 +130,7 @@ class TradingDomain:
                     "properties": {"book_id": {"type": "string"}},
                 },
                 handler=self._handle_book_read,
+                resolve_resource=self._resolve_optional_book_resource,
             ),
             DomainActionSpec(
                 action="trading.order.submit",
@@ -150,6 +153,7 @@ class TradingDomain:
                 connector_operation="order.submit",
                 prepare=self._prepare_order_submit,
                 settle=self._settle_order_submit,
+                resolve_resource=self._resolve_required_book_resource,
             ),
             DomainActionSpec(
                 action="trading.order.cancel",
@@ -162,6 +166,7 @@ class TradingDomain:
                     "required": ["order_id"],
                 },
                 handler=self._handle_order_cancel,
+                resolve_resource=self._resolve_order_cancel_resource,
             ),
             DomainActionSpec(
                 action="trading.reconcile",
@@ -173,6 +178,7 @@ class TradingDomain:
                     "properties": {"book_id": {"type": "string"}},
                 },
                 handler=self._handle_reconcile,
+                resolve_resource=self._resolve_optional_book_resource,
             ),
         )
 
@@ -189,6 +195,77 @@ class TradingDomain:
                 reader=self._read_book_summary_projection,
             ),
         )
+
+    # ------------------------------------------------------------------
+    # AUTHORITATIVE RESOURCE TARGET RESOLVERS
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_quote_resource(
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> str:
+        _ = (ctx, actor)
+        raw = str(args.get("instrument_id") or "").strip()
+        if raw:
+            return f"trading:quote:{normalize_instrument_id(raw)}"
+        return "domain:trading"
+
+    @staticmethod
+    def _resolve_book_open_resource(
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> str:
+        _ = (ctx, actor)
+        book_id = str(args.get("book_id") or "").strip()
+        if book_id:
+            return f"trading:book:{book_id}"
+        env = str(args.get("environment") or "sandbox").strip()
+        return f"trading:env:{env}"
+
+    @staticmethod
+    def _resolve_required_book_resource(
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> str:
+        _ = (ctx, actor)
+        book_id = str(args.get("book_id") or "").strip()
+        if not book_id:
+            raise DomainRefused("book_id is required for trading order submission")
+        return f"trading:book:{book_id}"
+
+    @staticmethod
+    def _resolve_optional_book_resource(
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> str:
+        _ = (ctx, actor)
+        book_id = str(args.get("book_id") or "").strip()
+        if book_id:
+            return f"trading:book:{book_id}"
+        return "domain:trading"
+
+    @staticmethod
+    def _resolve_order_cancel_resource(
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> str:
+        _ = actor
+        order_id = str(args.get("order_id") or "").strip()
+        if not order_id:
+            raise DomainRefused("order_id is required for trading.order.cancel")
+        rows = ctx.query_all(
+            "SELECT book_id FROM trading_order WHERE company_id = ? AND order_id = ?",
+            (ctx.company_id, order_id),
+        )
+        if rows:
+            return f"trading:book:{rows[0]['book_id']}"
+        return f"trading:order:{order_id}"
 
     # ------------------------------------------------------------------
     # LOCAL DOMAIN HANDLERS
@@ -585,13 +662,19 @@ class TradingDomain:
             new_qty = prev_qty + signed_qty
             if new_qty == 0:
                 new_avg = 0
-            elif (prev_qty >= 0 and signed_qty > 0) or (
-                prev_qty <= 0 and signed_qty < 0
+            elif (
+                prev_qty == 0
+                or (prev_qty > 0 and signed_qty > 0)
+                or (prev_qty < 0 and signed_qty < 0)
             ):
                 new_avg = (
                     abs(prev_qty) * prev_avg + abs(signed_qty) * fill_price
                 ) // abs(new_qty)
+            elif (prev_qty > 0 and new_qty > 0) or (prev_qty < 0 and new_qty < 0):
+                # Partial close without crossing zero: remaining inventory keeps original average cost.
+                new_avg = prev_avg
             else:
+                # Reversal across zero: new net inventory opens at the reversing fill price.
                 new_avg = fill_price
             ctx.execute(
                 """UPDATE trading_position
