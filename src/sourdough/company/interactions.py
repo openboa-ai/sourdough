@@ -25,6 +25,7 @@ from .queue import wake_waiting_envelopes
 from .triggers import publish_event
 
 MAX_REQUEST_HOP_COUNT = 6
+COMPANY_CHARTER_ARTIFACT_ID = "company-charter"
 _DESK_PATH_RE = re.compile(r"/[^\s\"']*/\.desk/[^\s\"']*")
 
 
@@ -304,6 +305,29 @@ def get_artifact(
     else:
         out["content"] = ""
     return out
+
+
+def read_company_charter(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    artifact_dir: Path | None = None,
+) -> str:
+    """Return the company's latest Charter text from the company-charter artifact, or empty string."""
+    row = conn.execute(
+        "SELECT * FROM artifact WHERE company_id = ? AND artifact_id = ?",
+        (company_id, COMPANY_CHARTER_ARTIFACT_ID),
+    ).fetchone()
+    if row is None:
+        return ""
+    ref = str(row["content_ref"] or "")
+    if ref.startswith("inline:"):
+        return ref[len("inline:") :]
+    if ref.startswith("file:") and artifact_dir is not None:
+        blob_path = artifact_dir.absolute() / ref[len("file:") :]
+        if blob_path.is_file() and not blob_path.is_symlink():
+            return blob_path.read_text(encoding="utf-8")
+    return ""
 
 
 def list_artifacts(conn: sqlite3.Connection, company_id: str) -> list[dict[str, Any]]:
@@ -804,6 +828,7 @@ def _request_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 __all__ = [
+    "COMPANY_CHARTER_ARTIFACT_ID",
     "MAX_REQUEST_HOP_COUNT",
     "create_request",
     "decide_request",
@@ -816,5 +841,6 @@ __all__ = [
     "list_requests",
     "post_message",
     "publish_artifact",
+    "read_company_charter",
     "transfer_artifacts_on_retirement",
 ]

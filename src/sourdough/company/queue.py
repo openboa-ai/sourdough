@@ -596,7 +596,7 @@ class CompanyDispatcher:
         raw_binding = principal.get("runtime_binding") or {}
         binding = RuntimeBinding(
             provider=str(raw_binding.get("provider") or "scripted"),
-            model=str(raw_binding.get("model") or "gpt-6-luna"),
+            model=str(raw_binding.get("model") or "gpt-6.2-sol"),
             adapter=str(raw_binding.get("adapter") or "scripted"),
             profile_id=str(raw_binding.get("profile_id") or "default"),
         )

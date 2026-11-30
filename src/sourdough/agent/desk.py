@@ -107,6 +107,7 @@ def render_agents_markdown(
     role_names: Sequence[str],
     installed_domains: Sequence[str],
     skill_summaries: Mapping[str, str],
+    company_charter: str = "",
 ) -> str:
     """Render deterministic AGENTS.md projected strictly post-commit into an employee Desk."""
     roles_text = ", ".join(sorted(role_names)) if role_names else "(no assigned roles)"
@@ -118,14 +119,28 @@ def render_agents_markdown(
         f"- **Active Roles:** {roles_text}",
         f"- **Active Domains:** {domains_text}",
         "",
-        "## Workplace Operating Rules",
-        "1. Every internal and external action flows strictly through `CompanyGateway`.",
-        "2. Never attempt to access company databases, raw secrets, or external endpoints directly.",
-        "3. If an action returns `policy_denied` with `requestable: true`, submit a formal `permission` request via `request.create`.",
-        "4. Treat timer and event wakes as level-triggered hints: read authoritative live state before acting.",
-        "",
-        "## Available Skills (`skills/<name>/SKILL.md`)",
     ]
+    clean_charter = (company_charter or "").strip()
+    if clean_charter:
+        lines.extend(
+            [
+                "## Company Charter",
+                clean_charter,
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Workplace Operating Rules",
+            "1. Operate proactively toward the Company Charter within your Roles and Grants without waiting for manual Board nudges; escalate to the Board only when an action exceeds your authority or risk/budget bounds.",
+            "2. Every internal and external action flows strictly through `CompanyGateway`.",
+            "3. Never attempt to access company databases, raw secrets, or external endpoints directly.",
+            "4. If an action returns `policy_denied` with `requestable: true`, submit a formal `permission` request via `request.create`.",
+            "5. Treat timer and event wakes as level-triggered hints: read authoritative live state before acting.",
+            "",
+            "## Available Skills (`skills/<name>/SKILL.md`)",
+        ]
+    )
     for slug in sorted(skill_summaries):
         lines.append(f"- `{slug}` (`skills/{slug}/SKILL.md`): {skill_summaries[slug]}")
     lines.append("")
@@ -142,6 +157,7 @@ def project_desk_files(
     role_names: Sequence[str],
     installed_domains: Sequence[str],
     domain_skills: Mapping[str, str] | None = None,
+    company_charter: str = "",
 ) -> Path:
     """Materialize 3-tier Private Desk directories, AGENTS.md, and skills/ post-commit."""
     root = _ensure_private_dir(desk_root)
@@ -178,6 +194,7 @@ def project_desk_files(
         role_names=role_names,
         installed_domains=installed_domains,
         skill_summaries=summaries,
+        company_charter=company_charter,
     )
     _write_private_file(root / "AGENTS.md", agents_md)
     return root

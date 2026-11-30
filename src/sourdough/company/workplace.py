@@ -22,7 +22,13 @@ from .access import (
     retire_principal_record,
     revoke_all_principal_grants,
 )
-from .interactions import ensure_channel, transfer_artifacts_on_retirement
+from .interactions import (
+    COMPANY_CHARTER_ARTIFACT_ID,
+    ensure_channel,
+    publish_artifact,
+    read_company_charter,
+    transfer_artifacts_on_retirement,
+)
 from .ledger import post_balanced_journal
 from .queue import (
     cancel_agent_queued_envelopes,
@@ -30,6 +36,15 @@ from .queue import (
     interrupt_running_envelopes,
 )
 from .triggers import disable_agent_triggers, upsert_trigger_rule
+
+DEFAULT_CEO_OPERATING_CADENCE_SECONDS = 900
+DEFAULT_COMPANY_MANDATE = (
+    "Operate as an autonomous company that creates durable value using allocated capital, "
+    "authorized Grants, and installed Domain capabilities without waiting for manual Board prompts. "
+    "Formulate plans, organize and delegate to specialist staff when warranted, maintain a disciplined "
+    "recurring operating rhythm, and escalate to the Board only for decisions that exceed delegated "
+    "authority, budget, or risk boundaries."
+)
 
 BOARD_ROLE_ACTIONS: tuple[str, ...] = ("*",)
 
@@ -95,14 +110,19 @@ def found_company(
     founder_id: str = "agent-founder",
     service_id: str = "service-system",
     initial_capital_minor: int = 0,
+    company_mandate: str | None = None,
+    operating_cadence_seconds: int = DEFAULT_CEO_OPERATING_CADENCE_SECONDS,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Create company, board, service, founder principals, baseline roles/channels/triggers, and Day-1 onboarding."""
+    """Create company, charter, board, service, founder, baseline roles/channels/triggers, and Day-1 wake."""
     ts = now_ns if now_ns is not None else time_ns()
     cid = (company_id or uuid4().hex).strip()
     clean_name = (company_name or "").strip()
     if not clean_name:
         raise DomainRefused("company_name must be non-empty")
+    if type(operating_cadence_seconds) is not int or operating_cadence_seconds <= 0:
+        raise DomainRefused("operating_cadence_seconds must be a positive integer")
+    resolved_mandate = (company_mandate or "").strip() or DEFAULT_COMPANY_MANDATE
 
     company_principal = create_principal(
         conn,
@@ -197,6 +217,18 @@ def found_company(
         visibility="company",
         now_ns=ts,
     )
+    charter_artifact = publish_artifact(
+        conn,
+        cid,
+        author_id=board_id,
+        title="Company Charter",
+        kind="document",
+        content=resolved_mandate,
+        visibility="company",
+        artifact_dir=store_dir.absolute() / "artifacts",
+        artifact_id=COMPANY_CHARTER_ARTIFACT_ID,
+        now_ns=ts,
+    )
 
     if initial_capital_minor > 0:
         post_balanced_journal(
@@ -276,6 +308,28 @@ def found_company(
         created_by=board_id,
         now_ns=ts,
     )
+    upsert_trigger_rule(
+        conn,
+        cid,
+        target_agent_id=founder_id,
+        trigger_kind="event",
+        topic_pattern="domain:installed",
+        label="domain_plugins_installed",
+        created_by=board_id,
+        now_ns=ts,
+    )
+    upsert_trigger_rule(
+        conn,
+        cid,
+        target_agent_id=founder_id,
+        trigger_kind="timer",
+        interval_ns=operating_cadence_seconds * 1_000_000_000,
+        misfire_policy="coalesce_single",
+        overlap_policy="buffer_one",
+        label="ceo_operating_cadence",
+        created_by=board_id,
+        now_ns=ts,
+    )
     onboarding_env = enqueue_envelope(
         conn,
         cid,
@@ -288,9 +342,14 @@ def found_company(
             "company_name": clean_name,
             "role": "founder",
             "instructions": (
-                "Review your AGENTS.md and skills, inspect #board and #general, "
-                "check active domain projections, arm any needed recurring triggers, "
-                "and post a concise Day-1 check-in to #board."
+                "You are the autonomous CEO. Do not wait for Board prompts to start operating. "
+                "Review the Company Charter in AGENTS.md, read relevant core and active-domain skills, "
+                "inspect company capital (ledger.read), #board/#general, and active domain projections. "
+                "Immediately begin executing toward the Charter within your authorized Grants: publish an "
+                "operating plan artifact, initialize needed domain resources, hire/delegate specialist "
+                "employees if warranted, review or tune your recurring ceo_operating_cadence timer, and "
+                "post a concise execution report to #board. Escalate to the Board only when an action "
+                "exceeds your Grants or risk/budget boundaries."
             ),
         },
         dedupe_key=f"onboarding:{founder_id}",
@@ -298,6 +357,7 @@ def found_company(
     )
     return {
         "company": company_principal,
+        "charter": charter_artifact,
         "board": board_principal,
         "service": service_principal,
         "founder": founder_principal,
@@ -541,9 +601,15 @@ def build_desk_projection_spec(
     agent = get_principal(conn, company_id, principal_id)
     grants = list_active_grants(conn, company_id, principal_id)
     role_names = sorted({str(g["role_name"]) for g in grants if g.get("role_name")})
+    desk_root = Path(str(agent["desk_path"])).absolute()
+    store_dir = desk_root.parent.parent
+    charter_text = read_company_charter(
+        conn, company_id, artifact_dir=store_dir / "artifacts"
+    )
     return {
-        "desk_root": Path(str(agent["desk_path"])).absolute(),
+        "desk_root": desk_root,
         "company_name": str(company["display_name"]),
+        "company_charter": charter_text,
         "agent_id": principal_id,
         "display_name": str(agent["display_name"]),
         "title": str(agent["title"]),
@@ -555,6 +621,8 @@ def build_desk_projection_spec(
 
 __all__ = [
     "BOARD_ROLE_ACTIONS",
+    "DEFAULT_CEO_OPERATING_CADENCE_SECONDS",
+    "DEFAULT_COMPANY_MANDATE",
     "EMPLOYEE_ROLE_ACTIONS",
     "FOUNDER_ROLE_ACTIONS",
     "build_desk_projection_spec",

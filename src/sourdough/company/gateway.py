@@ -763,6 +763,7 @@ class CompanyGateway:
         domain: Domain,
         *,
         company_id: str,
+        emit_event: bool = True,
         now_ns: int | None = None,
     ) -> dict[str, Any]:
         dname = (domain.domain_name or "").strip()
@@ -803,6 +804,11 @@ class CompanyGateway:
             ],
         }
         with self._write_tx():
+            prior = self._conn.execute(
+                "SELECT status FROM domain_plugin WHERE company_id = ? AND domain_name = ?",
+                (company_id, dname),
+            ).fetchone()
+            was_active = prior is not None and str(prior["status"]) == "active"
             install_domain_schema_pack(
                 self._conn, domain_name=dname, statements=domain.schema_pack()
             )
@@ -822,6 +828,22 @@ class CompanyGateway:
                     ts,
                 ),
             )
+            if emit_event and not was_active:
+                triggers.publish_event(
+                    self._conn,
+                    company_id,
+                    topic="domain:installed",
+                    producer_domain="company",
+                    producer_actor_id=company_id,
+                    resource_ref=f"domain:{dname}",
+                    payload={
+                        "domain_name": dname,
+                        "version": domain.version,
+                        "actions": [a.action for a in actions],
+                        "skills": sorted(skills.keys()),
+                    },
+                    occurred_at_ns=ts,
+                )
             row = self._conn.execute(
                 "SELECT * FROM domain_plugin WHERE company_id = ? AND domain_name = ?",
                 (company_id, dname),

@@ -36,6 +36,8 @@ def _cmd_found(args: argparse.Namespace) -> int:
         founder_title=args.founder_title,
         company_id=args.company_id,
         initial_capital_minor=args.initial_capital_minor,
+        company_mandate=args.mandate,
+        operating_cadence_seconds=args.cadence_seconds,
         enable_trading_domain=bool(args.enable_domain == "trading"),
         grant_founder_trading=bool(args.grant_founder_trading),
         lease_dir=Path(args.lease_dir) if args.lease_dir else None,
@@ -251,10 +253,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_found.add_argument("--founder-name", default="Founder")
     p_found.add_argument("--founder-title", default="Founder & CEO")
     p_found.add_argument("--founder-provider", default="openai_codex")
-    p_found.add_argument("--founder-model", default="gpt-6-luna")
+    p_found.add_argument("--founder-model", default="gpt-6.2-sol")
     p_found.add_argument("--founder-adapter", default="codex_cli")
     p_found.add_argument("--founder-profile-id", default="default")
     p_found.add_argument("--initial-capital-minor", type=int, default=0)
+    p_found.add_argument("--mandate", default=None)
+    p_found.add_argument("--cadence-seconds", type=int, default=900)
     p_found.add_argument("--enable-domain", default=None)
     p_found.add_argument("--grant-founder-trading", action="store_true")
     p_found.add_argument("--lease-dir", default=None)

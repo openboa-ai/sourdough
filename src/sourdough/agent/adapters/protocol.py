@@ -17,8 +17,11 @@ from ...foundation.contracts import (
 
 # Per-1M-token USD pricing table: (input_usd, cached_input_usd, output_usd).
 _MODEL_PRICING_PER_M: dict[str, tuple[Decimal, Decimal, Decimal]] = {
-    "gpt-6-luna": (Decimal("0.40"), Decimal("0.10"), Decimal("1.60")),
     "gpt-6.2-sol": (Decimal("2.50"), Decimal("0.625"), Decimal("10.00")),
+    "gpt-6.1-terra": (Decimal("1.50"), Decimal("0.375"), Decimal("6.00")),
+    "gpt-6-luna": (Decimal("0.40"), Decimal("0.10"), Decimal("1.60")),
+    "gpt-5.6-sol": (Decimal("2.00"), Decimal("0.50"), Decimal("8.00")),
+    "gpt-5.6-luna": (Decimal("0.30"), Decimal("0.075"), Decimal("1.20")),
     "gpt-5-mini": (Decimal("0.25"), Decimal("0.06"), Decimal("2.00")),
     "gpt-5": (Decimal("1.25"), Decimal("0.3125"), Decimal("10.00")),
     "gpt-4.1-mini": (Decimal("0.40"), Decimal("0.10"), Decimal("1.60")),

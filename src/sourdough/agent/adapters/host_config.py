@@ -112,8 +112,14 @@ def probe_host_cli_runtimes(
             executable=codex_bin,
             isolated_home=str(c_home),
             logged_in=codex_logged_in,
-            default_model="gpt-6-luna",
-            available_models=("gpt-6-luna", "gpt-6.2-sol", "gpt-5-mini"),
+            default_model="gpt-6.2-sol",
+            available_models=(
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+                "gpt-5.6-sol",
+                "gpt-5.6-luna",
+            ),
         ),
         HostCliStatus(
             provider="google_gemini_cli",

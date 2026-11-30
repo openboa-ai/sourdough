@@ -206,6 +206,7 @@ class ResidentCompanyService:
             role_names=spec["role_names"],
             installed_domains=spec["installed_domains"],
             domain_skills=spec["domain_skills"],
+            company_charter=spec["company_charter"],
         )
 
     def sync_all_agent_desks(self) -> None:
@@ -467,6 +468,8 @@ def found_company_store(
     founder_title: str = "Founder & CEO",
     company_id: str | None = None,
     initial_capital_minor: int = 0,
+    company_mandate: str | None = None,
+    operating_cadence_seconds: int = workplace.DEFAULT_CEO_OPERATING_CADENCE_SECONDS,
     enable_trading_domain: bool = False,
     grant_founder_trading: bool = False,
     lease_dir: Path | None = None,
@@ -493,6 +496,8 @@ def found_company_store(
                     founder_title=founder_title,
                     company_id=company_id,
                     initial_capital_minor=initial_capital_minor,
+                    company_mandate=company_mandate,
+                    operating_cadence_seconds=operating_cadence_seconds,
                     now_ns=now_ns,
                 )
             cid = str(founded["company"]["principal_id"])
@@ -506,7 +511,9 @@ def found_company_store(
                     conn=conn, store_dir=resolved.parent, vault=CompanyVault()
                 )
                 trading = TradingDomain(store_path=resolved)
-                gw.register_domain(trading, company_id=cid, now_ns=now_ns)
+                gw.register_domain(
+                    trading, company_id=cid, emit_event=False, now_ns=now_ns
+                )
                 installed_domains.append("trading")
                 domain_skills.update(trading.skills())
                 if grant_founder_trading:
@@ -538,6 +545,7 @@ def found_company_store(
                 role_names=spec["role_names"],
                 installed_domains=spec["installed_domains"],
                 domain_skills=spec["domain_skills"],
+                company_charter=spec["company_charter"],
             )
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return founded

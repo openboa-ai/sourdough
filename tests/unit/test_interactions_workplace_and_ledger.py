@@ -335,6 +335,90 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                     ),
                 )
 
+    def test_autonomous_company_charter_ceo_cadence_and_domain_installed_event(
+        self,
+    ) -> None:
+        """Founding publishes a domain-agnostic Company Charter, projects it to Desk, arms CEO cadence timer, and wakes Founder on new Domain installation."""
+        from time import time_ns
+
+        from sourdough.agent import project_desk_files
+        from sourdough.company import CompanyGateway, InMemoryCompanyVault, triggers
+        from sourdough.external import TradingDomain
+
+        charter = interactions.read_company_charter(
+            self.conn, self.company_id, artifact_dir=self.root / "artifacts"
+        )
+        self.assertIn("autonomous company", charter)
+
+        rules = triggers.list_trigger_rules(
+            self.conn, self.company_id, target_agent_id="agent-founder"
+        )
+        by_label = {r["label"]: r for r in rules}
+        self.assertIn("ceo_operating_cadence", by_label)
+        cadence = by_label["ceo_operating_cadence"]
+        self.assertEqual(cadence["trigger_kind"], "timer")
+        self.assertEqual(
+            cadence["interval_ns"],
+            workplace.DEFAULT_CEO_OPERATING_CADENCE_SECONDS * 1_000_000_000,
+        )
+        self.assertEqual(cadence["misfire_policy"], "coalesce_single")
+        self.assertEqual(cadence["overlap_policy"], "buffer_one")
+        self.assertIn("domain_plugins_installed", by_label)
+        self.assertEqual(
+            by_label["domain_plugins_installed"]["topic_pattern"], "domain:installed"
+        )
+
+        spec = workplace.build_desk_projection_spec(
+            self.conn,
+            self.company_id,
+            "agent-founder",
+            installed_domains=["trading"],
+        )
+        self.assertEqual(spec["company_charter"], charter)
+        desk_root = project_desk_files(
+            spec["desk_root"],
+            company_name=spec["company_name"],
+            agent_id=spec["agent_id"],
+            display_name=spec["display_name"],
+            title=spec["title"],
+            role_names=spec["role_names"],
+            installed_domains=spec["installed_domains"],
+            company_charter=spec["company_charter"],
+        )
+        agents_md = (desk_root / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("## Company Charter", agents_md)
+        self.assertIn("autonomous company", agents_md)
+
+        # Registering a new domain post-founding emits domain:installed -> triggers Founder wake.
+        now = time_ns()
+        gw = CompanyGateway(
+            conn=self.conn,
+            store_dir=self.root,
+            vault=InMemoryCompanyVault(),
+        )
+        gw.register_domain(
+            TradingDomain(store_path=self.root / "company.sqlite"),
+            company_id=self.company_id,
+            now_ns=now + 5_000_000_000,
+        )
+        router = triggers.TriggerRouter()
+        with write_tx(self.conn):
+            enqueued = router.tick(
+                self.conn,
+                self.company_id,
+                enqueue_fn=queue.enqueue_envelope,
+                now_ns=now + 6_000_000_000,
+            )
+        self.assertEqual(enqueued, 1)
+        q = queue.list_agent_queue(self.conn, self.company_id, agent_id="agent-founder")
+        self.assertTrue(
+            any(
+                item["source_kind"] == "domain_event"
+                and item["resource_ref"] == "domain:trading"
+                for item in q
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
