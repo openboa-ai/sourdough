@@ -493,48 +493,50 @@ class EventBus:
                         rfilter = sub["resource_filter"]
                         if rfilter and not match_pattern(str(rfilter), ev_resource):
                             continue
-                        if ev_topic.startswith(
-                            "message:"
-                        ) and not _can_receive_channel_broadcast(
-                            conn,
-                            company_id,
-                            agent_id=agent_id,
-                            resource_ref=ev_resource,
-                            now_ns=ts,
-                        ):
-                            continue
-                        if ev_topic.startswith(
-                            "approval:"
-                        ) and not _can_receive_approval_broadcast(
-                            conn,
-                            company_id,
-                            agent_id=agent_id,
-                            resource_ref=ev_resource,
-                            ev_payload=ev_payload,
-                        ):
-                            continue
-                        if ev_topic.startswith(
-                            "timer:"
-                        ) and not _can_receive_timer_broadcast(
-                            conn,
-                            company_id,
-                            agent_id=agent_id,
-                            resource_ref=ev_resource,
-                            ev_payload=ev_payload,
-                        ):
-                            continue
-                        if ev_domain not in ("core", "company") and not evaluate_grant(
-                            conn,
-                            company_id,
-                            agent_id,
-                            "domain.projection.read",
-                            f"domain:{ev_domain}",
-                            now_ns=ts,
-                        ):
-                            continue
                         matched = True
                         break
                 if not matched:
+                    continue
+
+                # Enforce live Grants and audience/membership visibility uniformly on BOTH
+                # directly addressed (DM/@mention/approval/timer) and broadcast deliveries
+                # so static membership or target_ids can never defeat live Grant revocation.
+                if ev_topic.startswith(
+                    "message:"
+                ) and not _can_receive_channel_broadcast(
+                    conn,
+                    company_id,
+                    agent_id=agent_id,
+                    resource_ref=ev_resource,
+                    now_ns=ts,
+                ):
+                    continue
+                if ev_topic.startswith(
+                    "approval:"
+                ) and not _can_receive_approval_broadcast(
+                    conn,
+                    company_id,
+                    agent_id=agent_id,
+                    resource_ref=ev_resource,
+                    ev_payload=ev_payload,
+                ):
+                    continue
+                if ev_topic.startswith("timer:") and not _can_receive_timer_broadcast(
+                    conn,
+                    company_id,
+                    agent_id=agent_id,
+                    resource_ref=ev_resource,
+                    ev_payload=ev_payload,
+                ):
+                    continue
+                if ev_domain not in ("core", "company") and not evaluate_grant(
+                    conn,
+                    company_id,
+                    agent_id,
+                    "domain.projection.read",
+                    f"domain:{ev_domain}",
+                    now_ns=ts,
+                ):
                     continue
 
                 priority_tier = _event_priority(

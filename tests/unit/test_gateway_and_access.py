@@ -6900,6 +6900,88 @@ class TestGatewayAndAccess(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_revoked_channel_read_grant_blocks_direct_dm_and_mention_delivery(
+        self,
+    ) -> None:
+        """Revoking channel.read prevents EventBus from delivering direct DMs or @mentions."""
+        # Create a private DM channel between Board and Founder.
+        dm_resp = self.gw.call(
+            self.board,
+            "channel.create",
+            {
+                "channel_id": "dm-board-founder-rev",
+                "kind": "direct",
+                "name": "Board-Founder DM",
+                "visibility": "members",
+                "members": [self.board_id, self.founder_id],
+            },
+            call_id="c-rev-dm-create",
+        )
+        self.assertTrue(dm_resp.ok, dm_resp)
+
+        # Revoke ALL active Grants for Founder so channel.read evaluates False.
+        with write_tx(self.conn):
+            grants = self.conn.execute(
+                'SELECT grant_id FROM "grant" WHERE company_id = ? AND principal_id = ? AND revoked_at_ns IS NULL',
+                (self.company_id, self.founder_id),
+            ).fetchall()
+            for g in grants:
+                access.revoke_grant(
+                    self.conn,
+                    self.company_id,
+                    grant_id=str(g["grant_id"]),
+                    now_ns=self.t0 + 100,
+                )
+        self.assertFalse(
+            access.evaluate_grant(
+                self.conn,
+                self.company_id,
+                self.founder_id,
+                "channel.read",
+                "channel:dm-board-founder-rev",
+                now_ns=self.t0 + 200,
+            )
+        )
+
+        # Board sends a confidential DM and a board-channel @mention to Founder.
+        post_dm = self.gw.call(
+            self.board,
+            "channel.post",
+            {
+                "channel_id": "dm-board-founder-rev",
+                "body": "CONFIDENTIAL_BOARD_DM_SECRET",
+            },
+            call_id="c-rev-dm-post",
+        )
+        self.assertTrue(post_dm.ok, post_dm)
+        post_mention = self.gw.call(
+            self.board,
+            "channel.post",
+            {
+                "channel_id": "board",
+                "body": f"@{self.founder_id} CONFIDENTIAL_MENTION_SECRET",
+            },
+            call_id="c-rev-mention-post",
+        )
+        self.assertTrue(post_mention.ok, post_mention)
+
+        # EventBus MUST NOT enqueue either message into Founder's Inbox.
+        with write_tx(self.conn):
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 300,
+            )
+        founder_msgs = [
+            it
+            for it in inbox.list_inbox(
+                self.conn, self.company_id, agent_id=self.founder_id
+            )
+            if str(it["topic"]).startswith("message:")
+        ]
+        self.assertEqual(founder_msgs, [])
+
 
 if __name__ == "__main__":
     unittest.main()
