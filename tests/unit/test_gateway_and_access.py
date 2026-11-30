@@ -6050,6 +6050,561 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(norm_bad.status, "failed")
         self.assertEqual(norm_bad.error_code, "quote_currency_mismatch")
 
+    def test_budget_blocked_inbox_items_requeue_and_resume_when_capacity_returns(
+        self,
+    ) -> None:
+        """Budget-blocked Inbox items stay queued behind safety_hold and execute once capacity returns."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AdapterTurnOutput,
+            AgentRunner,
+            ScriptedAdapter,
+        )
+        from sourdough.company import ledger
+        from sourdough.foundation.contracts import JournalIntent
+
+        # Clear founder's bootstrap timer shift first so we control every queued item cleanly.
+        item0, _actor0 = self._claim_founder_actor()
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=item0.item_id,
+                run_id=item0.run_id,
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                ),
+                now_ns=self.t0 + 10,
+            )
+            # Post prior provider_cost that already exhausts the 500_000 daily agent quota.
+            ledger.post_balanced_journal(
+                self.conn,
+                self.company_id,
+                idempotency_key="prior-daily-quota-spend",
+                actor_id=self.founder_id,
+                occurred_at_ns=self.t0 + 20,
+                posted_at_ns=self.t0 + 20,
+                legs=(
+                    JournalIntent(
+                        entry_kind="provider_cost",
+                        account="expense:inference_compute",
+                        currency="USD",
+                        amount_minor=500_000,
+                    ),
+                    JournalIntent(
+                        entry_kind="provider_cost",
+                        account="asset:company_cash",
+                        currency="USD",
+                        amount_minor=-500_000,
+                    ),
+                ),
+            )
+            # Enqueue two Board messages that will batch together on claim.
+            for idx in (1, 2):
+                ev = events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="message:posted",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=f"channel:board:{idx}",
+                    target_ids=(self.founder_id,),
+                    payload={"seq": idx},
+                    occurred_at_ns=self.t0 + 30 + idx,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.company_id,
+                    agent_id=self.founder_id,
+                    event_id=ev["event_id"],
+                    topic="message:posted",
+                    payload={"seq": idx},
+                    now_ns=self.t0 + 30 + idx,
+                )
+
+        runs_executed: list[int] = []
+
+        def _ok_shift(item, _gw, _desk, _binding, _caps):
+            runs_executed.append(len(item.bundled_events))
+            return AdapterTurnOutput(
+                status="completed",
+                final_text="handled",
+                input_tokens=10,
+                output_tokens=10,
+                cost_minor=100,
+            )
+
+        reg = AdapterRegistry()
+        reg.register(ScriptedAdapter(_ok_shift), name="company_proxy")
+        dispatcher = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.company_id,
+            gateway=self.gw,
+            runner=AgentRunner(registry=reg),
+            desk_opener=LocalDeskHandle.open_for_run,
+            max_agent_daily_inference_minor=500_000,
+            max_company_daily_inference_minor=1_000_000,
+        )
+
+        # Pre-dispatch budget check blocks shift, activates safety_hold, and keeps both items queued.
+        blocked = dispatcher.step(agent_id=self.founder_id, now_ns=self.t0 + 100)
+        self.assertIsNone(blocked)
+        self.assertEqual(runs_executed, [])
+        self.assertTrue(
+            access.is_paused(self.conn, self.company_id, f"agent:{self.founder_id}")
+        )
+        queued_rows = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=self.founder_id, states=("queued",)
+        )
+        waiting_rows = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=self.founder_id, states=("waiting",)
+        )
+        self.assertEqual(len(queued_rows), 2)
+        self.assertEqual(len(waiting_rows), 0)
+        self.assertTrue(all(int(r["attempt_count"]) == 0 for r in queued_rows))
+
+        # Advance past 24h rolling window and release safety_hold -> items execute immediately!
+        t_after = self.t0 + (25 * 3600 * 1_000_000_000)
+        active_pauses = access.list_active_pauses(self.conn, self.company_id)
+        for p in active_pauses:
+            if p["scope_ref"] == f"agent:{self.founder_id}":
+                with write_tx(self.conn):
+                    access.release_pause(
+                        self.conn,
+                        self.company_id,
+                        pause_id=str(p["pause_id"]),
+                        expected_revision=int(p["revision"]),
+                        released_by=self.board_id,
+                        now_ns=t_after,
+                    )
+        resumed = dispatcher.step(agent_id=self.founder_id, now_ns=t_after + 10)
+        self.assertIsNotNone(resumed)
+        self.assertEqual(runs_executed, [2])
+
+    def test_connector_budget_usage_scoped_to_selected_connector(self) -> None:
+        """Sandbox connector fees never exhaust an unrelated external_test connector's budget."""
+        sbx_venue = SandboxVenueConnector(fee_bps=100)
+        ext_venue = SandboxVenueConnector(fee_bps=100)
+        self.gw.register_connector(
+            sbx_venue,
+            company_id=self.company_id,
+            environment="sandbox",
+            budget_limit_minor=None,
+        )
+        self.gw.register_connector(
+            ext_venue,
+            company_id=self.company_id,
+            environment="external_test",
+            budget_limit_minor=1,
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=100),
+            company_id=self.company_id,
+        )
+        self.assertTrue(
+            self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-sbx",
+                    "name": "SandboxBook",
+                    "environment": "sandbox",
+                    "initial_cash_minor": 100_000,
+                },
+                call_id="c-open-sbx",
+            ).ok
+        )
+        self.assertTrue(
+            self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-ext",
+                    "name": "ExtTestBook",
+                    "environment": "external_test",
+                    "initial_cash_minor": 100_000,
+                },
+                call_id="c-open-ext",
+            ).ok
+        )
+
+        # Sandbox order incurs >= 1 minor unit of connector_fee.
+        r_sbx = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-sbx",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 1_000,
+            },
+            call_id="c-sbx-ord-1",
+            idempotency_key="c-sbx-ord-1",
+        )
+        self.assertTrue(r_sbx.ok, r_sbx)
+        self.assertGreaterEqual(int(r_sbx.data["fee_minor"]), 1)
+
+        # First external_test order MUST succeed because external_test has spent 0 so far.
+        r_ext1 = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-ext",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 1_000,
+            },
+            call_id="c-ext-ord-1",
+            idempotency_key="c-ext-ord-1",
+        )
+        self.assertTrue(r_ext1.ok, r_ext1)
+        self.assertGreaterEqual(int(r_ext1.data["fee_minor"]), 1)
+
+        # Second external_test order IS refused with budget_exceeded now that external_test spent >= 1.
+        r_ext2 = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-ext",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 1_000,
+            },
+            call_id="c-ext-ord-2",
+            idempotency_key="c-ext-ord-2",
+        )
+        self.assertFalse(r_ext2.ok)
+        self.assertEqual(r_ext2.code, "budget_exceeded")
+
+    def test_audit_projection_returns_newest_200_events_past_200_total(self) -> None:
+        """Audit projection always returns the latest 200 events in descending seq order."""
+        from sourdough.company.control_plane.projections import build_audit_projection
+
+        with write_tx(self.conn):
+            for i in range(210):
+                events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="audit:tick",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=f"tick:{i}",
+                    occurred_at_ns=self.t0 + 1_000 + i,
+                )
+
+        proj = build_audit_projection(self.conn, self.company_id)
+        latest_seq = int(proj["event_seq"])
+        self.assertGreaterEqual(latest_seq, 210)
+        self.assertEqual(len(proj["events"]), 200)
+        seqs = [int(ev["event_seq"]) for ev in proj["events"]]
+        self.assertEqual(seqs[0], latest_seq)
+        self.assertEqual(seqs[-1], latest_seq - 199)
+        self.assertEqual(seqs, sorted(seqs, reverse=True))
+
+    def test_approval_list_scoped_to_requester_or_assigned_approver_live_and_cached(
+        self,
+    ) -> None:
+        """Employees only see approvals they requested or are assigned to decide (live and cached)."""
+        with write_tx(self.conn):
+            alice = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                display_name="Alice",
+                title="Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "openai",
+                    "model": "gpt-6-luna",
+                    "adapter": "company_proxy",
+                    "profile_id": "default",
+                },
+                manager_id=self.founder_id,
+                hired_by=self.board_id,
+                store_dir=self.root,
+                now_ns=self.t0 + 10,
+            )["principal"]["principal_id"]
+            bob = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                display_name="Bob",
+                title="Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "openai",
+                    "model": "gpt-6-luna",
+                    "adapter": "company_proxy",
+                    "profile_id": "default",
+                },
+                manager_id=self.founder_id,
+                hired_by=self.board_id,
+                store_dir=self.root,
+                now_ns=self.t0 + 20,
+            )["principal"]["principal_id"]
+
+        def _claim_agent(agent_id: str, tag: str) -> tuple[InboxItem, CallerPrincipal]:
+            ts = time_ns()
+            with write_tx(self.conn):
+                ev = events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="board:ping",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=f"ping:{tag}",
+                    target_ids=(agent_id,),
+                    payload={"tag": tag},
+                    occurred_at_ns=ts,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.company_id,
+                    agent_id=agent_id,
+                    event_id=ev["event_id"],
+                    topic="board:ping",
+                    payload={"tag": tag},
+                    now_ns=ts,
+                )
+                claimed = inbox.claim_next_inbox_item(
+                    self.conn, self.company_id, agent_id=agent_id, now_ns=ts
+                )
+                assert claimed is not None
+                it, _ = claimed
+            return it, CallerPrincipal(
+                company_id=self.company_id,
+                principal_id=agent_id,
+                kind="agent",
+                run_id=it.run_id,
+                fencing_token=it.fencing_token,
+            )
+
+        alice_item, alice_actor = _claim_agent(alice, "alice-1")
+        bob_item, bob_actor = _claim_agent(bob, "bob-1")
+
+        # Alice reads/writes a private draft and submits a Board-targeted approval with private text.
+        self.assertTrue(
+            self.gw.call(
+                alice_actor,
+                "desk.draft.write",
+                {"draft_name": "memo.txt", "content": "ALICE_PRIVATE_NOTE"},
+                call_id="c-alice-dw",
+            ).ok
+        )
+        alice_apr = self.gw.call(
+            alice_actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "summary": "Board review",
+                "payload": {"secret_note": "ALICE_PRIVATE_NOTE"},
+            },
+            call_id="c-alice-apr",
+        )
+        self.assertTrue(alice_apr.ok, alice_apr)
+        alice_apr_id = str(alice_apr.data["approval"]["approval_id"])
+
+        # Bob MUST NOT see Alice's Board-targeted approval (nor get tainted by it).
+        bob_list = self.gw.call(bob_actor, "approval.list", {}, call_id="c-bob-ap-list")
+        self.assertTrue(bob_list.ok, bob_list)
+        bob_ids = [str(a["approval_id"]) for a in bob_list.data["approvals"]]
+        self.assertNotIn(alice_apr_id, bob_ids)
+        self.assertFalse(
+            inbox.is_run_private_desk_tainted(
+                self.conn, self.company_id, bob_item.run_id
+            )
+        )
+
+        # Cached replay for Bob also obeys strict requester/target scoping even if cached payload had extra rows.
+        import json as _json
+
+        row_cached = self.conn.execute(
+            "SELECT response_redacted_json FROM gateway_call WHERE company_id = ? AND call_id = 'c-bob-ap-list'",
+            (self.company_id,),
+        ).fetchone()
+        assert row_cached is not None
+        decoded = _json.loads(str(row_cached["response_redacted_json"]))
+        decoded["data"]["approvals"] = [alice_apr.data["approval"]]
+        with write_tx(self.conn):
+            self.conn.execute(
+                "UPDATE gateway_call SET response_redacted_json = ? WHERE company_id = ? AND call_id = 'c-bob-ap-list'",
+                (_json.dumps(decoded), self.company_id),
+            )
+        bob_replay = self.gw.call(
+            bob_actor, "approval.list", {}, call_id="c-bob-ap-list"
+        )
+        self.assertTrue(bob_replay.ok, bob_replay)
+        self.assertEqual(bob_replay.data["approvals"], [])
+
+        # Alice sees her own approval, and Board sees all company approvals.
+        alice_list = self.gw.call(
+            alice_actor, "approval.list", {}, call_id="c-alice-ap-list"
+        )
+        self.assertTrue(alice_list.ok, alice_list)
+        self.assertIn(
+            alice_apr_id,
+            [str(a["approval_id"]) for a in alice_list.data["approvals"]],
+        )
+        board_list = self.gw.call(
+            self.board, "approval.list", {}, call_id="c-board-ap-list"
+        )
+        self.assertTrue(board_list.ok, board_list)
+        self.assertIn(
+            alice_apr_id,
+            [str(a["approval_id"]) for a in board_list.data["approvals"]],
+        )
+
+    def test_tainted_run_blocks_metadata_writes_and_network_observations(self) -> None:
+        """Private-desk-tainted runs block channel/subscription/artifact/book writes and network quotes."""
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-meta", "name": "MetaBook", "initial_cash_minor": 100_000},
+            call_id="c-meta-open",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.*",
+                resource_pattern="*",
+                enforce_attenuation=False,
+            )
+
+        # Run 1 writes a private draft (becomes tainted) -> metadata writes & network observations blocked!
+        item1, actor1 = self._claim_founder_actor()
+        self.assertTrue(
+            self.gw.call(
+                actor1,
+                "desk.draft.write",
+                {"draft_name": "CHUNK1.txt", "content": "TOP_SECRET_DATA"},
+                call_id="c-meta-dw",
+            ).ok
+        )
+        for cid, action, args in (
+            (
+                "c-meta-ch",
+                "channel.create",
+                {
+                    "channel_id": "ch-launder",
+                    "kind": "project",
+                    "name": "TOP_SECRET_DATA",
+                },
+            ),
+            (
+                "c-meta-sub",
+                "subscription.upsert",
+                {"label": "TOP_SECRET_DATA", "topic_pattern": "timer:*"},
+            ),
+            (
+                "c-meta-art",
+                "artifact.publish",
+                {"title": "TOP_SECRET_DATA", "kind": "report", "content": "secret"},
+            ),
+            (
+                "c-meta-book",
+                "trading.book.open",
+                {
+                    "book_id": "b-launder",
+                    "name": "TOP_SECRET_DATA",
+                    "initial_cash_minor": 100,
+                },
+            ),
+            (
+                "c-meta-quote",
+                "trading.quote.read",
+                {"instrument_id": "BTC-USDT"},
+            ),
+        ):
+            res = self.gw.call(actor1, action, args, call_id=cid)
+            self.assertFalse(res.ok, f"Expected {action} blocked while tainted: {res}")
+            self.assertEqual(res.code, "write_sink_blocked", f"{action}: {res}")
+
+        # Run 2 (clean shift) listing non-empty .desk/drafts/ becomes tainted -> blocks external write sink.
+        ts2 = time_ns()
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=item1.item_id,
+                run_id=item1.run_id,
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                ),
+                now_ns=ts2,
+            )
+            ev2 = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="board:ping",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="ping:draft-list",
+                target_ids=(self.founder_id,),
+                payload={"tag": "draft-list"},
+                occurred_at_ns=ts2,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                event_id=ev2["event_id"],
+                topic="board:ping",
+                payload={"tag": "draft-list"},
+                now_ns=ts2,
+            )
+            claimed2 = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=self.founder_id, now_ns=ts2
+            )
+            assert claimed2 is not None
+            item2, _ = claimed2
+        actor2 = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item2.run_id,
+            fencing_token=item2.fencing_token,
+        )
+        dl = self.gw.call(actor2, "desk.draft.list", {}, call_id="c-meta-dl")
+        self.assertTrue(dl.ok, dl)
+        self.assertIn("CHUNK1.txt", dl.data["drafts"])
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
+        )
+        blk = self.gw.call(
+            actor2,
+            "trading.order.submit",
+            {
+                "book_id": "b-meta",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-meta-ord-blk",
+        )
+        self.assertFalse(blk.ok)
+        self.assertEqual(blk.code, "write_sink_blocked")
+
 
 if __name__ == "__main__":
     unittest.main()

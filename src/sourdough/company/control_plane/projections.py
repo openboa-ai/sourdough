@@ -870,7 +870,7 @@ def build_pauses_projection(
 def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
-    ev_rows = events.list_events_after(conn, company_id, after_seq=0, limit=200)
+    ev_rows = events.list_recent_events(conn, company_id, limit=200)
     gw_rows = conn.execute(
         """SELECT seq, call_id, actor_id, run_id, action, resource_ref, decision,
                   effect_state, error_code, created_at_ns
@@ -900,7 +900,7 @@ def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[st
                 "event_type": str(e["topic"]),
                 "recorded_at_ns": int(e["occurred_at_ns"]),
             }
-            for e in reversed(ev_rows)
+            for e in ev_rows
         ],
         "gateway_calls": [dict(r) for r in gw_rows],
         "timers": all_timers,

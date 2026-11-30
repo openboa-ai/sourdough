@@ -18,7 +18,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from time import time_ns
@@ -142,6 +142,59 @@ def _list_private_drafts(desk_root: Path) -> list[str]:
     )
 
 
+# Non-read-only actions whose persistent outputs carry authoritative private-desk taint
+# provenance across wakeups, list/read queries, and cached replays. Every other write
+# action (external sinks and shared metadata writes like channel.create, subscription.upsert,
+# artifact.publish, principal.hire, domain writes, etc.) plus any external network
+# observation is blocked fail-closed with write_sink_blocked while private_desk_tainted.
+_TAINT_PRESERVING_WRITE_ACTIONS = frozenset(
+    {
+        "desk.draft.write",
+        "channel.post",
+        "approval.create",
+        "timer.create",
+    }
+)
+
+
+def _is_taint_blocked_action(
+    action: str,
+    *,
+    is_core: bool,
+    domain_spec: DomainActionSpec | None,
+) -> bool:
+    """Return True if action must be blocked while an agent run is private_desk_tainted."""
+    if is_core:
+        action_def = _CORE_ACTIONS[action]
+        if action_def.is_external_write_sink:
+            return True
+        if action_def.spec.hints.read_only:
+            return False
+        return action not in _TAINT_PRESERVING_WRITE_ACTIONS
+    assert domain_spec is not None
+    if domain_spec.is_external_write_sink or domain_spec.connector_plugin is not None:
+        return True
+    if domain_spec.observe is not None:
+        return True
+    if domain_spec.hints.read_only:
+        return False
+    return action not in _TAINT_PRESERVING_WRITE_ACTIONS
+
+
+def _filter_approvals_for_actor(
+    actor: CallerPrincipal, approvals: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Scope approval listings for agents to rows they requested or are assigned to decide."""
+    if actor.kind != "agent":
+        return [dict(a) for a in approvals]
+    return [
+        dict(a)
+        for a in approvals
+        if str(a.get("requester_id") or "") == actor.principal_id
+        or str(a.get("target_principal_id") or "") == actor.principal_id
+    ]
+
+
 def _response_carries_private_taint(
     action: str, data: Mapping[str, Any] | None
 ) -> bool:
@@ -150,6 +203,8 @@ def _response_carries_private_taint(
         return True
     if not isinstance(data, Mapping):
         return False
+    if action == "desk.draft.list":
+        return bool(data.get("drafts"))
     if action == "channel.read":
         for msg in data.get("messages") or ():
             if (
@@ -1567,6 +1622,18 @@ class CompanyGateway:
                     cached = self._decode_cached_response(existing)
                     if (
                         cached.ok
+                        and clean_action == "approval.list"
+                        and actor.kind == "agent"
+                        and isinstance(cached.data, Mapping)
+                        and isinstance(cached.data.get("approvals"), list)
+                    ):
+                        scoped_data = dict(cached.data)
+                        scoped_data["approvals"] = _filter_approvals_for_actor(
+                            actor, scoped_data["approvals"]
+                        )
+                        cached = replace(cached, data=scoped_data)
+                    if (
+                        cached.ok
                         and actor.kind == "agent"
                         and actor.run_id
                         and _response_carries_private_taint(clean_action, cached.data)
@@ -1585,11 +1652,11 @@ class CompanyGateway:
                     error_message="Call with this call_id is already in progress",
                 )
 
-            # Stage 4: Confidentiality taint write-sink guard.
-            is_write_sink = (
-                _CORE_ACTIONS[clean_action].is_external_write_sink
-                if is_core
-                else domain_entry[1].is_external_write_sink  # type: ignore[index]
+            # Stage 4: Confidentiality taint write-sink & metadata-laundering guard.
+            is_write_sink = _is_taint_blocked_action(
+                clean_action,
+                is_core=is_core,
+                domain_spec=None if is_core else domain_entry[1],  # type: ignore[index]
             )
             if (
                 is_write_sink
@@ -2295,13 +2362,14 @@ class CompanyGateway:
                         sync_principals.append(str(apr["requester_id"]))
                     data = {"approval": apr}
                 elif action == "approval.list":
+                    all_approvals = interactions.list_approvals(
+                        self._conn,
+                        company_id,
+                        status=args.get("status"),
+                        approval_kind=args.get("approval_kind"),
+                    )
                     data = {
-                        "approvals": interactions.list_approvals(
-                            self._conn,
-                            company_id,
-                            status=args.get("status"),
-                            approval_kind=args.get("approval_kind"),
-                        )
+                        "approvals": _filter_approvals_for_actor(actor, all_approvals)
                     }
                     if (
                         actor.kind == "agent"
@@ -2484,7 +2552,12 @@ class CompanyGateway:
                             )
                         data = meta
                     else:
-                        data = {"drafts": _list_private_drafts(desk_root)}
+                        drafts = _list_private_drafts(desk_root)
+                        if drafts and actor.kind == "agent" and actor.run_id:
+                            inbox.mark_run_private_desk_tainted(
+                                self._conn, company_id, actor.run_id
+                            )
+                        data = {"drafts": drafts}
                 elif action == "domain.projection.read":
                     dname = str(args["domain_name"])
                     pid = str(args["projection_id"])
@@ -2911,8 +2984,11 @@ class CompanyGateway:
                     spend_row = self._conn.execute(
                         """SELECT COALESCE(SUM(ABS(amount_minor)), 0) AS used
                              FROM journal
-                            WHERE company_id = ? AND entry_kind = 'connector_fee' AND amount_minor > 0""",
-                        (company_id,),
+                            WHERE company_id = ?
+                              AND entry_kind = 'connector_fee'
+                              AND amount_minor > 0
+                              AND json_extract(metadata_json, '$.connector_id') = ?""",
+                        (company_id, str(conn_row["connector_id"])),
                     ).fetchone()
                     if spend_row and int(spend_row["used"]) >= int(budget_limit):
                         raise DomainRefused("budget_exceeded")
@@ -3181,27 +3257,46 @@ class CompanyGateway:
                     f"Concurrent settlement conflict for call_id={call_id}"
                 )
 
+            call_lineage = self._conn.execute(
+                """SELECT connector_id, correlation_id, causation_id, loop_depth
+                     FROM gateway_call
+                    WHERE company_id = ? AND call_id = ?""",
+                (company_id, call_id),
+            ).fetchone()
+            call_connector_id = (
+                str(call_lineage["connector_id"])
+                if call_lineage is not None and call_lineage["connector_id"]
+                else None
+            )
             dctx = _ScopedDomainContext(
                 self._conn, company_id=company_id, domain_name=domain_name
             )
             settlement = spec.settle(dctx, ext_result)
             if settlement.journal_intents:
+                attributed_legs = [
+                    (
+                        replace(
+                            leg,
+                            metadata={
+                                **dict(leg.metadata or {}),
+                                "connector_id": call_connector_id,
+                            },
+                        )
+                        if call_connector_id and leg.entry_kind == "connector_fee"
+                        else leg
+                    )
+                    for leg in settlement.journal_intents
+                ]
                 ledger.post_balanced_journal(
                     self._conn,
                     company_id,
                     idempotency_key=idempotency_key,
-                    legs=settlement.journal_intents,
+                    legs=attributed_legs,
                     actor_id=actor.principal_id,
                     run_id=actor.run_id,
                     occurred_at_ns=settle_ts,
                     posted_at_ns=settle_ts,
                 )
-            call_lineage = self._conn.execute(
-                """SELECT correlation_id, causation_id, loop_depth
-                     FROM gateway_call
-                    WHERE company_id = ? AND call_id = ?""",
-                (company_id, call_id),
-            ).fetchone()
             ev_correlation_id = (
                 str(call_lineage["correlation_id"])
                 if call_lineage is not None and call_lineage["correlation_id"]

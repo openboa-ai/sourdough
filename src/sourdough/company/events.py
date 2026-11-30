@@ -134,6 +134,23 @@ def list_events_after(
     return [_event_row_to_dict(r) for r in rows]
 
 
+def list_recent_events(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Return the most recent events ordered newest-first (seq DESC)."""
+    rows = conn.execute(
+        """SELECT * FROM event
+            WHERE company_id = ?
+            ORDER BY seq DESC
+            LIMIT ?""",
+        (company_id, max(1, min(500, int(limit)))),
+    ).fetchall()
+    return [_event_row_to_dict(r) for r in rows]
+
+
 def upsert_subscription(
     conn: sqlite3.Connection,
     company_id: str,
@@ -486,6 +503,7 @@ __all__ = [
     "disable_subscription",
     "latest_event_seq",
     "list_events_after",
+    "list_recent_events",
     "list_subscriptions",
     "match_topic_pattern",
     "publish_event",

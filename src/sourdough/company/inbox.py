@@ -862,12 +862,15 @@ class CompanyDispatcher:
             )
             if violation is not None:
                 pause_scope, reason = violation
+                # Keep budget-blocked items queued behind the safety_hold pause (without burning
+                # retry attempts) so releasing the pause once capacity recovers resumes delivery.
                 self._conn.execute(
                     """UPDATE inbox
-                          SET state = 'waiting',
+                          SET state = 'queued',
                               run_id = NULL,
                               fencing_token = NULL,
                               lease_expires_at_ns = NULL,
+                              attempt_count = MAX(0, attempt_count - 1),
                               last_error = ?,
                               updated_at_ns = ?
                         WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
