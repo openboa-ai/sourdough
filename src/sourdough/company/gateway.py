@@ -2438,20 +2438,40 @@ class CompanyGateway:
                     )
                     data = {"timer": tmr}
                 elif action == "timer.list":
-                    req_owner = args.get("owner_id")
-                    if req_owner:
-                        list_owner: str | None = str(req_owner)
-                    elif actor.kind == "agent" and not access.evaluate_grant(
-                        self._conn,
-                        company_id,
-                        actor.principal_id,
-                        "timer.list",
-                        "timer:*",
-                        now_ns=now_ns,
-                    ):
-                        list_owner = actor.principal_id
+                    req_owner = str(args.get("owner_id") or "").strip() or None
+                    if actor.kind == "agent":
+                        can_manage_all = access.evaluate_grant(
+                            self._conn,
+                            company_id,
+                            actor.principal_id,
+                            "timer.create",
+                            "timer:*",
+                            now_ns=now_ns,
+                        )
+                        if req_owner and req_owner != actor.principal_id:
+                            if not (
+                                can_manage_all
+                                or access.evaluate_grant(
+                                    self._conn,
+                                    company_id,
+                                    actor.principal_id,
+                                    "timer.create",
+                                    f"timer:{req_owner}",
+                                    now_ns=now_ns,
+                                )
+                            ):
+                                raise AuthorizationRefused(
+                                    f"Principal '{actor.principal_id}' is not authorized to list timers for '{req_owner}'"
+                                )
+                            list_owner: str | None = req_owner
+                        elif req_owner:
+                            list_owner = req_owner
+                        elif can_manage_all:
+                            list_owner = None
+                        else:
+                            list_owner = actor.principal_id
                     else:
-                        list_owner = None
+                        list_owner = req_owner
                     data = {
                         "timers": timers.list_timers(
                             self._conn,
@@ -2498,20 +2518,40 @@ class CompanyGateway:
                     )
                     data = {"subscription": sub}
                 elif action == "subscription.list":
-                    req_agent = args.get("agent_id")
-                    if req_agent:
-                        list_agent: str | None = str(req_agent)
-                    elif actor.kind == "agent" and not access.evaluate_grant(
-                        self._conn,
-                        company_id,
-                        actor.principal_id,
-                        "subscription.list",
-                        "subscription:*",
-                        now_ns=now_ns,
-                    ):
-                        list_agent = actor.principal_id
+                    req_agent = str(args.get("agent_id") or "").strip() or None
+                    if actor.kind == "agent":
+                        can_manage_all_subs = access.evaluate_grant(
+                            self._conn,
+                            company_id,
+                            actor.principal_id,
+                            "subscription.upsert",
+                            "subscription:*",
+                            now_ns=now_ns,
+                        )
+                        if req_agent and req_agent != actor.principal_id:
+                            if not (
+                                can_manage_all_subs
+                                or access.evaluate_grant(
+                                    self._conn,
+                                    company_id,
+                                    actor.principal_id,
+                                    "subscription.upsert",
+                                    f"subscription:{req_agent}",
+                                    now_ns=now_ns,
+                                )
+                            ):
+                                raise AuthorizationRefused(
+                                    f"Principal '{actor.principal_id}' is not authorized to list subscriptions for '{req_agent}'"
+                                )
+                            list_agent: str | None = req_agent
+                        elif req_agent:
+                            list_agent = req_agent
+                        elif can_manage_all_subs:
+                            list_agent = None
+                        else:
+                            list_agent = actor.principal_id
                     else:
-                        list_agent = None
+                        list_agent = req_agent
                     data = {
                         "subscriptions": events.list_subscriptions(
                             self._conn,

@@ -102,6 +102,8 @@ def _normalize_binance_order_result(
     body: Mapping[str, Any],
     order_meta: Mapping[str, Any],
     idempotency_key: str,
+    connector_id: str = "",
+    environment: str = "",
     asset_price_lookup: AssetUsdPriceLookup | None = None,
 ) -> ConnectorResult:
     raw_status = str(body.get("status") or "FILLED").upper()
@@ -365,11 +367,23 @@ def _normalize_binance_order_result(
             }
         )
 
-    ext_id = str(body.get("orderId") or idempotency_key)
+    raw_order_id = str(body.get("orderId") or "").strip()
+    scope_parts = [
+        part
+        for part in (
+            "binance",
+            connector_id.strip(),
+            environment.strip(),
+            symbol.strip().upper(),
+        )
+        if part
+    ]
+    ext_id = f"{':'.join(scope_parts)}:{raw_order_id or idempotency_key}"
     normalized: dict[str, Any] = dict(body)
     normalized.update(
         {
             "fill_id": ext_id,
+            "venue_order_id": raw_order_id or None,
             "order_id": order_id,
             "book_id": book_id,
             "instrument_id": instrument_id,
@@ -657,6 +671,8 @@ class BinanceConnector:
                     body=body,
                     order_meta=order_meta,
                     idempotency_key=idempotency_key,
+                    connector_id=ctx.connector_id,
+                    environment=ctx.environment,
                     asset_price_lookup=self._asset_price_lookup,
                 )
             except urllib.error.HTTPError as exc:
@@ -816,6 +832,8 @@ class BinanceConnector:
                 body=body,
                 order_meta=order_meta,
                 idempotency_key=idempotency_key,
+                connector_id=ctx.connector_id,
+                environment=ctx.environment,
                 asset_price_lookup=self._asset_price_lookup,
             )
         except urllib.error.HTTPError as exc:

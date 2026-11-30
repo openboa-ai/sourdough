@@ -341,6 +341,64 @@ def _can_receive_channel_broadcast(
     return True
 
 
+def _can_receive_approval_broadcast(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    agent_id: str,
+    resource_ref: str,
+    ev_payload: Mapping[str, Any],
+) -> bool:
+    """Enforce requester/assigned-approver visibility on approval:* broadcast subscriptions."""
+    if (
+        str(ev_payload.get("requester_id") or "") == agent_id
+        or str(ev_payload.get("target_principal_id") or "") == agent_id
+    ):
+        return True
+    approval_id = (
+        resource_ref.split(":", 1)[1]
+        if resource_ref.startswith("approval:")
+        else str(ev_payload.get("approval_id") or "")
+    )
+    if not approval_id:
+        return False
+    row = conn.execute(
+        """SELECT requester_id, target_principal_id
+             FROM approval
+            WHERE company_id = ? AND approval_id = ?""",
+        (company_id, approval_id),
+    ).fetchone()
+    if row is None:
+        return False
+    return (
+        str(row["requester_id"] or "") == agent_id
+        or str(row["target_principal_id"] or "") == agent_id
+    )
+
+
+def _can_receive_timer_broadcast(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    agent_id: str,
+    resource_ref: str,
+    ev_payload: Mapping[str, Any],
+) -> bool:
+    """Enforce owner/company visibility on timer:* broadcast subscriptions."""
+    owner_id = str(ev_payload.get("owner_id") or "")
+    if not owner_id and resource_ref.startswith("timer:"):
+        tid = resource_ref.split(":", 1)[1]
+        row = conn.execute(
+            "SELECT owner_id FROM timer WHERE company_id = ? AND timer_id = ?",
+            (company_id, tid),
+        ).fetchone()
+        if row is not None:
+            owner_id = str(row["owner_id"] or "")
+    if not owner_id:
+        return False
+    return owner_id in (agent_id, company_id)
+
+
 def _event_priority(
     conn: sqlite3.Connection,
     company_id: str,
@@ -424,6 +482,7 @@ class EventBus:
                 ev_domain = str(ev["producer_domain"] or "")
                 ev_resource = str(ev["resource_ref"] or "")
                 ev_targets = json.loads(ev["target_ids_json"] or "[]")
+                ev_payload = json.loads(ev["payload_json"] or "{}")
                 is_addressed = agent_id in ev_targets
 
                 matched = is_addressed
@@ -444,6 +503,26 @@ class EventBus:
                             now_ns=ts,
                         ):
                             continue
+                        if ev_topic.startswith(
+                            "approval:"
+                        ) and not _can_receive_approval_broadcast(
+                            conn,
+                            company_id,
+                            agent_id=agent_id,
+                            resource_ref=ev_resource,
+                            ev_payload=ev_payload,
+                        ):
+                            continue
+                        if ev_topic.startswith(
+                            "timer:"
+                        ) and not _can_receive_timer_broadcast(
+                            conn,
+                            company_id,
+                            agent_id=agent_id,
+                            resource_ref=ev_resource,
+                            ev_payload=ev_payload,
+                        ):
+                            continue
                         if ev_domain not in ("core", "company") and not evaluate_grant(
                             conn,
                             company_id,
@@ -458,7 +537,6 @@ class EventBus:
                 if not matched:
                     continue
 
-                ev_payload = json.loads(ev["payload_json"] or "{}")
                 priority_tier = _event_priority(
                     conn,
                     company_id,

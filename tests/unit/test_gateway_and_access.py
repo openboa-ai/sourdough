@@ -6605,6 +6605,301 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertFalse(blk.ok)
         self.assertEqual(blk.code, "write_sink_blocked")
 
+    def test_approval_and_timer_broadcast_subscriptions_enforce_audience_isolation(
+        self,
+    ) -> None:
+        """Broadcast subscriptions on approval:* and timer:* never leak another employee's rows."""
+        with write_tx(self.conn):
+            alice = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                display_name="Alice",
+                title="Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "openai",
+                    "model": "gpt-6-luna",
+                    "adapter": "company_proxy",
+                    "profile_id": "default",
+                },
+                manager_id=self.founder_id,
+                hired_by=self.board_id,
+                store_dir=self.root,
+                now_ns=self.t0 + 10,
+            )["principal"]["principal_id"]
+            bob = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                display_name="Bob",
+                title="Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "openai",
+                    "model": "gpt-6-luna",
+                    "adapter": "company_proxy",
+                    "profile_id": "default",
+                },
+                manager_id=self.founder_id,
+                hired_by=self.board_id,
+                store_dir=self.root,
+                now_ns=self.t0 + 20,
+            )["principal"]["principal_id"]
+
+        def _claim(agent_id: str, tag: str) -> tuple[InboxItem, CallerPrincipal]:
+            ts = time_ns()
+            with write_tx(self.conn):
+                ev = events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="board:ping",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=f"ping:{tag}",
+                    target_ids=(agent_id,),
+                    payload={"tag": tag},
+                    occurred_at_ns=ts,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.company_id,
+                    agent_id=agent_id,
+                    event_id=ev["event_id"],
+                    topic="board:ping",
+                    payload={"tag": tag},
+                    now_ns=ts,
+                )
+                claimed = inbox.claim_next_inbox_item(
+                    self.conn, self.company_id, agent_id=agent_id, now_ns=ts
+                )
+                assert claimed is not None
+                it, _ = claimed
+            return it, CallerPrincipal(
+                company_id=self.company_id,
+                principal_id=agent_id,
+                kind="agent",
+                run_id=it.run_id,
+                fencing_token=it.fencing_token,
+            )
+
+        _alice_item, alice_actor = _claim(alice, "a-sub")
+        _bob_item, bob_actor = _claim(bob, "b-sub")
+
+        # Bob registers wildcard broadcast subscriptions on approval:* and timer:*.
+        self.assertTrue(
+            self.gw.call(
+                bob_actor,
+                "subscription.upsert",
+                {"label": "watch-approvals", "topic_pattern": "approval:*"},
+                call_id="c-bob-sub-apr",
+            ).ok
+        )
+        self.assertTrue(
+            self.gw.call(
+                bob_actor,
+                "subscription.upsert",
+                {"label": "watch-timers", "topic_pattern": "timer:*"},
+                call_id="c-bob-sub-tmr",
+            ).ok
+        )
+
+        # Alice opens a Board-targeted approval and sets a personal follow_up timer.
+        apr_res = self.gw.call(
+            alice_actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "summary": "CONFIDENTIAL_ALICE_APPROVAL",
+                "payload": {"secret": "CONFIDENTIAL_ALICE_APPROVAL"},
+            },
+            call_id="c-alice-sub-apr",
+        )
+        self.assertTrue(apr_res.ok, apr_res)
+        apr_obj = apr_res.data["approval"]
+        dec_res = self.gw.call(
+            self.board,
+            "approval.decide",
+            {
+                "approval_id": apr_obj["approval_id"],
+                "expected_revision": apr_obj["revision"],
+                "decision": "approve",
+            },
+            call_id="c-board-sub-dec",
+        )
+        self.assertTrue(dec_res.ok, dec_res)
+
+        tmr_res = self.gw.call(
+            alice_actor,
+            "timer.create",
+            {
+                "timer_kind": "follow_up",
+                "label": "alice-private-reminder",
+                "delay_seconds": 0,
+                "note": "CONFIDENTIAL_ALICE_TIMER",
+            },
+            call_id="c-alice-sub-tmr",
+        )
+        self.assertTrue(tmr_res.ok, tmr_res)
+
+        t_route = time_ns() + 1_000_000_000
+        with write_tx(self.conn):
+            timers.TimerScheduler().tick(self.conn, self.company_id, now_ns=t_route)
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=t_route,
+            )
+
+        # Bob MUST NOT receive any of Alice's approval:* or timer:* events.
+        bob_queued = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=bob, states=("queued",)
+        )
+        bob_topics = [str(r["topic"]) for r in bob_queued]
+        self.assertFalse(
+            any(t.startswith(("approval:", "timer:")) for t in bob_topics),
+            f"Bob unexpectedly received private events: {bob_queued}",
+        )
+
+        # Alice DOES receive her own approval:decided and timer:due events.
+        alice_queued = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=alice, states=("queued",)
+        )
+        alice_topics = {str(r["topic"]) for r in alice_queued}
+        self.assertIn("approval:decided", alice_topics)
+        self.assertIn("timer:due", alice_topics)
+
+    def test_binance_fill_id_namespaced_across_symbols_with_same_order_id(
+        self,
+    ) -> None:
+        """Binance numeric orderId reused across BTCUSDT and ETHUSDT books both fills cleanly."""
+        import json as _json
+        import urllib.parse
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from sourdough.external.connectors.binance import BinanceConnector
+
+        class _SameOrderIdHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                sym = qs.get("symbol", ["BTCUSDT"])[0]
+                px = "100.00" if sym == "BTCUSDT" else "50.00"
+                body = _json.dumps(
+                    {
+                        "symbol": sym,
+                        "orderId": 42,
+                        "status": "FILLED",
+                        "side": "BUY",
+                        "executedQty": "1.00000000",
+                        "cummulativeQuoteQty": px,
+                        "fills": [
+                            {
+                                "price": px,
+                                "qty": "1.00000000",
+                                "commission": "0.00",
+                                "commissionAsset": "USDT",
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _SameOrderIdHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            self.vault.put("keychain:binance_dup_id", "k:s")
+            bconn = BinanceConnector(base_url=f"http://127.0.0.1:{port}")
+            self.gw.register_connector(
+                bconn,
+                company_id=self.company_id,
+                environment="external_test",
+                endpoint_allowlist=("127.0.0.1",),
+                vault_key_ref="keychain:binance_dup_id",
+            )
+            self.gw.register_domain(
+                TradingDomain(
+                    store_path=self.store,
+                    connector_plugin="binance",
+                    fee_reserve_bps=0,
+                ),
+                company_id=self.company_id,
+            )
+            self.assertTrue(
+                self.gw.call(
+                    self.board,
+                    "trading.book.open",
+                    {
+                        "book_id": "b-bin-dup",
+                        "name": "BinDupBook",
+                        "environment": "external_test",
+                        "initial_cash_minor": 100_000,
+                    },
+                    call_id="c-bin-dup-open",
+                ).ok
+            )
+
+            r_btc = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-bin-dup",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 10_000,
+                },
+                call_id="c-bin-btc-42",
+                idempotency_key="c-bin-btc-42",
+            )
+            self.assertTrue(r_btc.ok, r_btc)
+            r_eth = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-bin-dup",
+                    "instrument_id": "ETH-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 5_000,
+                },
+                call_id="c-bin-eth-42",
+                idempotency_key="c-bin-eth-42",
+            )
+            self.assertTrue(r_eth.ok, r_eth)
+            self.assertNotEqual(r_btc.data["fill_id"], r_eth.data["fill_id"])
+
+            fills = self.conn.execute(
+                "SELECT instrument_id, fill_id FROM trading_fill WHERE company_id = ? AND book_id = 'b-bin-dup'",
+                (self.company_id,),
+            ).fetchall()
+            self.assertEqual(
+                {str(r["instrument_id"]) for r in fills}, {"BTC-USDT", "ETH-USDT"}
+            )
+            positions = self.conn.execute(
+                "SELECT instrument_id, net_quantity FROM trading_position WHERE company_id = ? AND book_id = 'b-bin-dup'",
+                (self.company_id,),
+            ).fetchall()
+            self.assertEqual(
+                {str(r["instrument_id"]): int(r["net_quantity"]) for r in positions},
+                {"BTC-USDT": 1, "ETH-USDT": 1},
+            )
+            book = self.conn.execute(
+                "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-bin-dup'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(book["cash_minor"]), 100_000 - 10_000 - 5_000)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
