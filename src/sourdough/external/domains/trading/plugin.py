@@ -612,7 +612,7 @@ class TradingDomain:
                 WHERE company_id = ? AND order_id = ?""",
             (fill_id, now, ctx.company_id, order_id),
         )
-        ctx.execute(
+        fill_cur = ctx.execute(
             """INSERT OR IGNORE INTO trading_fill (
                    fill_id, company_id, book_id, order_id, instrument_id, side,
                    quantity, fill_price_minor, notional_minor, fee_minor, currency, filled_at_ns
@@ -632,6 +632,22 @@ class TradingDomain:
                 now,
             ),
         )
+        if getattr(fill_cur, "rowcount", 1) == 0:
+            # Fill was already applied idempotently; do not double-apply cash or positions.
+            return DomainSettlement(
+                output={
+                    "order_id": order_id,
+                    "fill_id": fill_id,
+                    "book_id": book_id,
+                    "instrument_id": instrument_id,
+                    "side": side,
+                    "quantity": quantity,
+                    "fill_price_minor": fill_price,
+                    "notional_minor": notional,
+                    "fee_minor": fee_minor,
+                    "status": "filled",
+                }
+            )
 
         # Update book cash and net position cleanly.
         signed_qty = quantity if side == "buy" else -quantity

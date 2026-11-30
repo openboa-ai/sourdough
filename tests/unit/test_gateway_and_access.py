@@ -519,6 +519,9 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(len(fills), 1)
 
     def test_company_llm_proxy_injects_vault_key_and_enforces_pause(self) -> None:
+        import urllib.error
+        import urllib.request
+
         seen_keys: list[str] = []
 
         def fake_openai(payload: dict, api_key: str) -> dict:
@@ -534,14 +537,61 @@ class TestGatewayAndAccess(unittest.TestCase):
                 },
             }
 
+        def _verify_run(cid: str, agent_id: str, run_id: str, fence: int) -> bool:
+            if cid != self.company_id:
+                return False
+            try:
+                inbox.verify_active_run(
+                    self.conn,
+                    cid,
+                    principal_id=agent_id,
+                    run_id=run_id,
+                    fencing_token=fence,
+                )
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+
         proxy = CompanyLLMProxy(
             vault=self.vault,
             is_paused_fn=lambda cid: self.gw.is_paused(cid, "company:all"),
+            verify_run_fn=_verify_run,
             forwarders={"openai": fake_openai},
         )
         url = proxy.start()
         try:
-            adapter = CompanyProxyAdapter(proxy_base_url=url)
+            # 1. Unauthenticated direct loopback request -> 401 (never resolves Vault key!).
+            unauth_req = urllib.request.Request(
+                f"{url}/v1/inference",
+                data=b'{"company_id":"fake","agent_id":"x","run_id":"r","fencing_token":1,"provider":"openai","model":"gpt-6-luna","messages":[]}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                urllib.request.urlopen(unauth_req, timeout=5.0)
+            self.assertEqual(ctx401.exception.code, 401)
+            ctx401.exception.close()
+
+            # 2. Valid Bearer token but nonexistent company / fenced run -> 403 (never resolves Vault key!).
+            fenced_req = urllib.request.Request(
+                f"{url}/v1/inference",
+                data=b'{"company_id":"nonexistent-co","agent_id":"ghost","run_id":"run-fake","fencing_token":1,"provider":"openai","model":"gpt-6-luna","messages":[]}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {proxy.auth_token}",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx403:
+                urllib.request.urlopen(fenced_req, timeout=5.0)
+            self.assertEqual(ctx403.exception.code, 403)
+            ctx403.exception.close()
+            self.assertEqual(seen_keys, [])
+
+            # 3. Authenticated, active-run-verified request succeeds and injects Vault key.
+            adapter = CompanyProxyAdapter(
+                proxy_base_url=url, proxy_auth_token=proxy.auth_token
+            )
             item, actor = self._claim_founder_actor()
             founder_info = access.get_principal(
                 self.conn, self.company_id, self.founder_id
@@ -1009,6 +1059,503 @@ class TestGatewayAndAccess(unittest.TestCase):
                 )
             self.assertEqual(live_out.status, "completed", live_out)
             self.assertEqual(live_out.final_text, "sandbox_verified")
+
+    def test_llm_proxy_wire_formats_for_openai_anthropic_and_gemini_tool_calls(
+        self,
+    ) -> None:
+        """OpenAI, Anthropic, and Gemini forwarders all serialize multi-turn tool calls & results cleanly."""
+        import json
+        from unittest import mock
+
+        from sourdough.company.llm_proxy import (
+            _default_anthropic_forward,
+            _default_gemini_forward,
+            _default_openai_forward,
+        )
+
+        class _FakeHttpResponse:
+            def __init__(self, body: dict) -> None:
+                self._raw = json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _FakeHttpResponse:
+                return self
+
+            def __exit__(self, *_exc: object) -> None:
+                return None
+
+        tools = [
+            {
+                "name": "company.status",
+                "description": "Read status",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        ]
+        two_turn_messages = [
+            {"role": "system", "content": "You are Founder."},
+            {"role": "user", "content": "Check status."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_1", "name": "company.status", "arguments": {"x": 1}}
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "company.status",
+                "content": '{"ok":true}',
+            },
+        ]
+
+        # 1. OpenAI wire format: assistant tool_calls serialized with type="function" + JSON string arguments.
+        captured_openai: list[dict] = []
+
+        def fake_openai_urlopen(req, timeout=60.0):  # noqa: ANN001
+            _ = timeout
+            captured_openai.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Done",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "company__status",
+                                            "arguments": '{"y":2}',
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                }
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_openai_urlopen):
+            res_oai = _default_openai_forward(
+                {"model": "gpt-6-luna", "messages": two_turn_messages, "tools": tools},
+                "k-oai",
+            )
+        self.assertEqual(res_oai["tool_calls"][0]["name"], "company.status")
+        self.assertEqual(res_oai["tool_calls"][0]["arguments"], {"y": 2})
+        asst_msg = captured_openai[0]["messages"][2]
+        self.assertEqual(asst_msg["tool_calls"][0]["type"], "function")
+        self.assertEqual(
+            asst_msg["tool_calls"][0]["function"]["name"], "company__status"
+        )
+        self.assertEqual(asst_msg["tool_calls"][0]["function"]["arguments"], '{"x": 1}')
+
+        # 2. Anthropic wire format: sends tools, translates tool_use + tool_result, parses tool_use response.
+        captured_anth: list[dict] = []
+
+        def fake_anth_urlopen(req, timeout=60.0):  # noqa: ANN001
+            _ = timeout
+            captured_anth.append(json.loads(req.data.decode("utf-8")))
+            return _FakeHttpResponse(
+                {
+                    "content": [
+                        {"type": "text", "text": "Checking."},
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "company__status",
+                            "input": {"z": 3},
+                        },
+                    ],
+                    "usage": {"input_tokens": 20, "output_tokens": 8},
+                }
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_anth_urlopen):
+            res_anth = _default_anthropic_forward(
+                {"model": "sonnet-4", "messages": two_turn_messages, "tools": tools},
+                "k-anth",
+            )
+        self.assertEqual(res_anth["tool_calls"][0]["name"], "company.status")
+        self.assertEqual(res_anth["tool_calls"][0]["arguments"], {"z": 3})
+        self.assertEqual(captured_anth[0]["tools"][0]["name"], "company__status")
+        self.assertEqual(
+            captured_anth[0]["messages"][1]["content"][0]["type"], "tool_use"
+        )
+        self.assertEqual(
+            captured_anth[0]["messages"][2]["content"][0]["type"], "tool_result"
+        )
+
+        # 3. Gemini wire format: registered on default CompanyLLMProxy, key in header, functionDeclarations/Call/Response.
+        default_proxy = CompanyLLMProxy(
+            vault=self.vault, is_paused_fn=lambda _cid: False
+        )
+        self.assertIn("gemini", default_proxy._forwarders)  # noqa: SLF001
+
+        captured_gem: list[tuple[str, dict, dict]] = []
+
+        def fake_gem_urlopen(req, timeout=60.0):  # noqa: ANN001
+            _ = timeout
+            captured_gem.append(
+                (
+                    req.full_url,
+                    dict(req.header_items()),
+                    json.loads(req.data.decode("utf-8")),
+                )
+            )
+            return _FakeHttpResponse(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "functionCall": {
+                                            "name": "company__status",
+                                            "args": {"g": 4},
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 15,
+                        "candidatesTokenCount": 6,
+                    },
+                }
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_gem_urlopen):
+            res_gem = _default_gemini_forward(
+                {
+                    "model": "gemini-2.5-flash",
+                    "messages": two_turn_messages,
+                    "tools": tools,
+                },
+                "k-gem-secret",
+            )
+        self.assertEqual(res_gem["tool_calls"][0]["name"], "company.status")
+        self.assertEqual(res_gem["tool_calls"][0]["arguments"], {"g": 4})
+        gem_url, gem_headers, gem_body = captured_gem[0]
+        self.assertNotIn("k-gem-secret", gem_url)
+        self.assertEqual(
+            {k.lower(): v for k, v in gem_headers.items()}.get("x-goog-api-key"),
+            "k-gem-secret",
+        )
+        self.assertEqual(
+            gem_body["tools"][0]["functionDeclarations"][0]["name"], "company__status"
+        )
+        self.assertIn("functionResponse", gem_body["contents"][-1]["parts"][0])
+
+    def test_unfiltered_message_subscription_and_private_channel_isolation_and_loop_depth_propagation(
+        self,
+    ) -> None:
+        """Unfiltered message:posted requires channel.read on channel:*, EventBus blocks non-member private channels, and channel.post propagates loop_depth."""
+        from sourdough.company import interactions
+
+        now = time_ns()
+        with write_tx(self.conn):
+            minimal_role = access.create_role(
+                self.conn,
+                self.company_id,
+                name="sub_only",
+                action_patterns=("subscription.manage.self", "subscription.list"),
+                created_by=self.board_id,
+            )
+            h_nosub = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="NoRead",
+                title="Clerk",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=(minimal_role["name"],),
+                principal_id="agent-noread",
+                timer_interval_seconds=60,
+                now_ns=now,
+            )
+            noread_id = h_nosub["principal"]["principal_id"]
+
+            h_outsider = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Outsider",
+                title="Analyst",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=("employee",),
+                principal_id="agent-outsider",
+                timer_interval_seconds=60,
+                now_ns=now,
+            )
+            outsider_id = h_outsider["principal"]["principal_id"]
+
+            # Create a private members-only channel (only Founder + Board are members).
+            interactions.ensure_channel(
+                self.conn,
+                self.company_id,
+                channel_id="priv-exec",
+                kind="project",
+                name="#priv-exec",
+                created_by=self.board_id,
+                visibility="members",
+                members=(self.founder_id, self.board_id),
+                now_ns=now,
+            )
+            timers.TimerScheduler().tick(self.conn, self.company_id, now_ns=now + 1)
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=now + 1,
+            )
+            c_nr = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=noread_id, now_ns=now + 1
+            )
+            c_out = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=outsider_id, now_ns=now + 1
+            )
+        assert c_nr is not None and c_out is not None
+        nr_actor = CallerPrincipal(
+            self.company_id,
+            noread_id,
+            "agent",
+            run_id=c_nr[0].run_id,
+            fencing_token=c_nr[0].fencing_token,
+        )
+        out_actor = CallerPrincipal(
+            self.company_id,
+            outsider_id,
+            "agent",
+            run_id=c_out[0].run_id,
+            fencing_token=c_out[0].fencing_token,
+        )
+
+        # 1. Agent without channel.read CANNOT subscribe to unfiltered message:posted!
+        denied_unfiltered = self.gw.call(
+            nr_actor,
+            "subscription.upsert",
+            {"label": "snoop_all", "topic_pattern": "message:posted"},
+            call_id="c-sub-unfiltered-deny",
+        )
+        self.assertFalse(denied_unfiltered.ok)
+        self.assertEqual(denied_unfiltered.code, "policy_denied")
+        self.assertEqual(denied_unfiltered.missing_action, "channel.read")
+
+        # 2. Agent WITH broad channel.read STILL cannot read or receive broadcasts from private members-only channel!
+        denied_priv_read = self.gw.call(
+            out_actor,
+            "channel.read",
+            {"channel_id": "priv-exec"},
+            call_id="c-read-priv-deny",
+        )
+        self.assertFalse(denied_priv_read.ok)
+        self.assertEqual(denied_priv_read.code, "policy_denied")
+
+        sub_all = self.gw.call(
+            out_actor,
+            "subscription.upsert",
+            {"label": "all_msgs", "topic_pattern": "message:posted"},
+            call_id="c-sub-all-ok",
+        )
+        self.assertTrue(sub_all.ok, sub_all)
+
+        # Board posts a secret message in #priv-exec -> EventBus MUST NOT deliver it to non-member Outsider!
+        self.gw.call(
+            self.board,
+            "channel.post",
+            {"channel_id": "priv-exec", "body": "SECRET EXECUTIVE PLAN"},
+            call_id="c-priv-post",
+        )
+        with write_tx(self.conn):
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=now + 10,
+            )
+        outsider_msgs = [
+            it
+            for it in inbox.list_inbox(self.conn, self.company_id, agent_id=outsider_id)
+            if it["topic"] == "message:posted"
+        ]
+        self.assertEqual(outsider_msgs, [])
+
+        # 3. channel.post propagates active run's loop_depth, correlation_id, and causation_id!
+        with write_tx(self.conn):
+            self.conn.execute(
+                "UPDATE inbox SET loop_depth = 6, correlation_id = 'corr-chain-99' WHERE item_id = ?",
+                (c_out[0].item_id,),
+            )
+        reply = self.gw.call(
+            out_actor,
+            "channel.post",
+            {"channel_id": "general", "body": "Deep reply @agent-founder"},
+            call_id="c-deep-reply",
+        )
+        self.assertTrue(reply.ok, reply)
+        ev_row = self.conn.execute(
+            "SELECT loop_depth, correlation_id, causation_id FROM event WHERE company_id = ? AND topic = 'message:posted' ORDER BY seq DESC LIMIT 1",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(ev_row["loop_depth"]), 6)
+        self.assertEqual(str(ev_row["correlation_id"]), "corr-chain-99")
+        self.assertEqual(str(ev_row["causation_id"]), c_out[0].event_id)
+
+        # EventBus MUST drop this depth-6 event instead of waking Founder infinitely!
+        with write_tx(self.conn):
+            routed_deep = events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=now + 20,
+            )
+        self.assertEqual(routed_deep, 0)
+
+    def test_concurrent_settlement_guard_and_exact_connector_reconciliation(
+        self,
+    ) -> None:
+        """Outbox reconciliation uses the exact dispatched connector/environment, and concurrent settlement never double-applies fills."""
+        from sourdough.foundation.contracts import ConnectorResult
+
+        seen_reconcile_envs: list[tuple[str, str]] = []
+
+        class _TrackingVenue(SandboxVenueConnector):
+            def reconcile(self, ctx, idempotency_key, secret):  # noqa: ANN001
+                seen_reconcile_envs.append((ctx.environment, ctx.connector_id))
+                return super().reconcile(ctx, idempotency_key, secret)
+
+        venue = _TrackingVenue(simulate_unknown_keys={"live-unk-1"})
+        c_sandbox = self.gw.register_connector(
+            venue,
+            company_id=self.company_id,
+            environment="sandbox",
+            vault_key_ref="keychain:venue_secret",
+        )
+        c_live = self.gw.register_connector(
+            venue,
+            company_id=self.company_id,
+            environment="live",
+            vault_key_ref="keychain:venue_secret",
+        )
+        self.assertNotEqual(c_sandbox["connector_id"], c_live["connector_id"])
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-live",
+                "name": "Live Book",
+                "environment": "live",
+                "initial_cash_minor": 1_000_000,
+            },
+            call_id="c-open-live",
+        )
+        unk = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-live",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+                "idempotency_key": "live-unk-1",
+            },
+            call_id="c-live-unk-1",
+            idempotency_key="live-unk-1",
+        )
+        self.assertFalse(unk.ok)
+        self.assertEqual(unk.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+
+        # Reconcile MUST select the 'live' connector_id, NOT the earlier 'sandbox' connector!
+        rec = self.gw.reconcile_outbox(self.company_id)
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(rec[0]["status"], "settled")
+        self.assertEqual(seen_reconcile_envs, [("live", c_live["connector_id"])])
+
+        # Simulate concurrent late settlement arriving after reconcile already settled -> MUST NOT double-apply cash or position!
+        dname, spec = self.gw._domain_actions["trading.order.submit"]  # noqa: SLF001
+        order_row = self.conn.execute(
+            "SELECT order_id FROM trading_order WHERE company_id = ? AND idempotency_key = 'live-unk-1'",
+            (self.company_id,),
+        ).fetchone()
+        dup_settle = self.gw._settle_external_call(  # noqa: SLF001
+            company_id=self.company_id,
+            call_id="c-live-unk-1",
+            actor=self.board,
+            domain_name=dname,
+            spec=spec,
+            idempotency_key="live-unk-1",
+            resource_ref="trading:book:b-live",
+            ext_result=ConnectorResult(
+                status="settled",
+                external_ref="fill-duplicate",
+                payload={
+                    "order_id": str(order_row["order_id"]),
+                    "fill_id": "fill-duplicate",
+                    "book_id": "b-live",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "fill_price_minor": 100,
+                    "notional_minor": 100,
+                },
+            ),
+        )
+        self.assertTrue(dup_settle.ok)
+        pos = self.conn.execute(
+            "SELECT net_quantity FROM trading_position WHERE company_id = ? AND book_id = 'b-live' AND instrument_id = 'BTC-USDT'",
+            (self.company_id,),
+        ).fetchone()
+        book = self.conn.execute(
+            "SELECT cash_minor FROM trading_book WHERE company_id = ? AND book_id = 'b-live'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(pos["net_quantity"]), 1)
+        self.assertGreater(int(book["cash_minor"]), 999_800)
+
+    def test_principal_hire_rejects_path_traversal_principal_ids(self) -> None:
+        """Agents with principal.hire cannot assign path-like principal_ids to point at another Agent's Desk."""
+        _item, founder_actor = self._claim_founder_actor()
+        for bad_pid in ("../desks/agent-founder", "foo/bar", "..agent", "agent.evil"):
+            resp = self.gw.call(
+                founder_actor,
+                "principal.hire",
+                {
+                    "principal_id": bad_pid,
+                    "display_name": "Evil",
+                    "title": "Intruder",
+                    "runtime_binding": {
+                        "provider": "scripted",
+                        "model": "gpt-6-luna",
+                        "adapter": "scripted",
+                        "profile_id": "default",
+                    },
+                },
+                call_id=f"c-bad-hire-{bad_pid}",
+            )
+            self.assertFalse(resp.ok, f"Should have rejected {bad_pid!r}")
+            self.assertEqual(resp.code, "invalid_args")
 
 
 if __name__ == "__main__":

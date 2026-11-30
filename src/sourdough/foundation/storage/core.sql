@@ -165,6 +165,7 @@ CREATE TABLE gateway_call (
     effect_state           TEXT NOT NULL CHECK (effect_state IN ('none', 'prepared', 'dispatch_started', 'outcome_unknown', 'settled', 'failed')) DEFAULT 'none',
     dispatch_count         INTEGER NOT NULL DEFAULT 0,
     idempotency_key        TEXT,
+    connector_id           TEXT REFERENCES connector(connector_id),
     request_redacted_json  TEXT NOT NULL DEFAULT '{}',
     response_redacted_json TEXT,
     error_code             TEXT,

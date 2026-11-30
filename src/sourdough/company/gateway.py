@@ -1306,37 +1306,82 @@ class CompanyGateway:
                                 now_ns=now,
                             )
                             return resp
-                    if res_flt.startswith("channel:") and not access.evaluate_grant(
-                        self._conn,
-                        company_id,
-                        actor.principal_id,
-                        "channel.read",
-                        res_flt,
-                        now_ns=now,
-                    ):
-                        resp = GatewayResponse(
-                            ok=False,
-                            call_id=clean_call_id,
-                            code="policy_denied",
-                            missing_action="channel.read",
-                            resource_ref=res_flt,
-                            requestable=True,
-                            error_message=f"No Grant covers reading '{res_flt}'",
+                    matches_messages = events.match_topic_pattern(
+                        topic_pat, "message:posted"
+                    )
+                    if res_flt.startswith("channel:") or matches_messages:
+                        required_channel_scope = (
+                            res_flt if res_flt.startswith("channel:") else "channel:*"
                         )
-                        self._record_audit(
-                            company_id=company_id,
-                            call_id=clean_call_id,
-                            actor=actor,
-                            action=clean_action,
-                            resource_ref=res_flt,
-                            decision="deny",
-                            effect_state="none",
-                            idempotency_key=None,
-                            args=arg_map,
-                            response=resp,
+                        if not access.evaluate_grant(
+                            self._conn,
+                            company_id,
+                            actor.principal_id,
+                            "channel.read",
+                            required_channel_scope,
                             now_ns=now,
-                        )
-                        return resp
+                        ):
+                            resp = GatewayResponse(
+                                ok=False,
+                                call_id=clean_call_id,
+                                code="policy_denied",
+                                missing_action="channel.read",
+                                resource_ref=required_channel_scope,
+                                requestable=True,
+                                error_message=f"No Grant covers reading '{required_channel_scope}'",
+                            )
+                            self._record_audit(
+                                company_id=company_id,
+                                call_id=clean_call_id,
+                                actor=actor,
+                                action=clean_action,
+                                resource_ref=required_channel_scope,
+                                decision="deny",
+                                effect_state="none",
+                                idempotency_key=None,
+                                args=arg_map,
+                                response=resp,
+                                now_ns=now,
+                            )
+                            return resp
+                        if (
+                            required_channel_scope.startswith("channel:")
+                            and "*" not in required_channel_scope
+                        ):
+                            cid = required_channel_scope.split(":", 1)[1]
+                            ch_row = self._conn.execute(
+                                "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+                                (company_id, cid),
+                            ).fetchone()
+                            if (
+                                ch_row is not None
+                                and str(ch_row["visibility"]) == "members"
+                                and actor.principal_id
+                                not in json.loads(ch_row["members_json"] or "[]")
+                            ):
+                                resp = GatewayResponse(
+                                    ok=False,
+                                    call_id=clean_call_id,
+                                    code="policy_denied",
+                                    missing_action="channel.read",
+                                    resource_ref=required_channel_scope,
+                                    requestable=False,
+                                    error_message=f"Agent is not a member of private channel '{cid}'",
+                                )
+                                self._record_audit(
+                                    company_id=company_id,
+                                    call_id=clean_call_id,
+                                    actor=actor,
+                                    action=clean_action,
+                                    resource_ref=required_channel_scope,
+                                    decision="deny",
+                                    effect_state="none",
+                                    idempotency_key=None,
+                                    args=arg_map,
+                                    response=resp,
+                                    now_ns=now,
+                                )
+                                return resp
 
             allowed = access.evaluate_grant(
                 self._conn,
@@ -1725,6 +1770,13 @@ class CompanyGateway:
                         "channels": interactions.list_channels(self._conn, company_id)
                     }
                 elif action == "channel.post":
+                    run_ctx = (
+                        inbox.get_active_run_context(
+                            self._conn, company_id, actor.run_id
+                        )
+                        if actor.kind == "agent" and actor.run_id
+                        else None
+                    )
                     msg = interactions.post_message(
                         self._conn,
                         company_id,
@@ -1734,16 +1786,53 @@ class CompanyGateway:
                         reply_to_id=args.get("reply_to_id"),
                         artifact_id=args.get("artifact_id"),
                         mentions=args.get("mentions") or (),
+                        correlation_id=(
+                            str(run_ctx["correlation_id"])
+                            if run_ctx is not None
+                            else None
+                        ),
+                        causation_id=(
+                            str(run_ctx["event_id"]) if run_ctx is not None else None
+                        ),
+                        loop_depth=(
+                            int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                        ),
                         now_ns=now_ns,
                     )
                     data = {"message": msg}
                 elif action == "channel.read":
+                    ch_id = args.get("channel_id")
+                    if actor.kind == "agent" and ch_id:
+                        ch_row = self._conn.execute(
+                            "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+                            (company_id, str(ch_id)),
+                        ).fetchone()
+                        if (
+                            ch_row is not None
+                            and str(ch_row["visibility"]) == "members"
+                            and actor.principal_id
+                            not in json.loads(ch_row["members_json"] or "[]")
+                        ):
+                            raise AuthorizationRefused(
+                                f"Agent is not a member of private channel '{ch_id}'"
+                            )
                     msgs = interactions.list_messages(
                         self._conn,
                         company_id,
-                        channel_id=args.get("channel_id"),
+                        channel_id=ch_id,
                         limit=int(args.get("limit") or 50),
                     )
+                    if actor.kind == "agent" and not ch_id:
+                        # Filter out members-only channels where the agent is not a member.
+                        allowed_channels = {
+                            str(c["channel_id"])
+                            for c in interactions.list_channels(self._conn, company_id)
+                            if str(c["visibility"]) != "members"
+                            or actor.principal_id in (c.get("members") or ())
+                        }
+                        msgs = [
+                            m for m in msgs if str(m["channel_id"]) in allowed_channels
+                        ]
                     data = {"messages": msgs}
                 elif action == "artifact.publish":
                     art = interactions.publish_artifact(
@@ -2289,6 +2378,7 @@ class CompanyGateway:
                     effect_state="prepared",
                     dispatch_count=0,
                     idempotency_key=eff_idemp,
+                    connector_id=str(conn_row["connector_id"]),
                     args=args,
                     response=None,
                     now_ns=now_ns,
@@ -2393,13 +2483,13 @@ class CompanyGateway:
                 error_message="External call outcome unknown; queued for outbox reconciliation",
             )
             with self._write_tx():
-                self._conn.execute(
+                cur = self._conn.execute(
                     """UPDATE gateway_call
                           SET effect_state = 'outcome_unknown',
                               response_redacted_json = ?,
                               error_code = ?,
                               updated_at_ns = ?
-                        WHERE company_id = ? AND call_id = ?""",
+                        WHERE company_id = ? AND call_id = ? AND effect_state = 'dispatch_started'""",
                     (
                         self._encode_response(unknown_resp),
                         ext_result.error_code or "outcome_unknown",
@@ -2408,6 +2498,16 @@ class CompanyGateway:
                         call_id,
                     ),
                 )
+                if cur.rowcount != 1:
+                    existing_terminal = self._conn.execute(
+                        "SELECT * FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                        (company_id, call_id),
+                    ).fetchone()
+                    if (
+                        existing_terminal is not None
+                        and existing_terminal["response_redacted_json"]
+                    ):
+                        return self._decode_cached_response(existing_terminal)
             return unknown_resp
 
         # Boundary C: Settle Domain tables + balanced Ledger + Event + gateway_call atomically.
@@ -2436,7 +2536,30 @@ class CompanyGateway:
     ) -> GatewayResponse:
         assert spec.settle is not None
         settle_ts = time_ns()
+        final_state = "settled" if ext_result.status == "settled" else "failed"
         with self._write_tx():
+            # Atomically check & transition gateway_call BEFORE invoking spec.settle so
+            # concurrent execute() and reconcile_outbox() can never double-settle a fill.
+            cur = self._conn.execute(
+                """UPDATE gateway_call
+                      SET effect_state = ?,
+                          updated_at_ns = ?
+                    WHERE company_id = ?
+                      AND call_id = ?
+                      AND effect_state IN ('prepared', 'dispatch_started', 'outcome_unknown')""",
+                (final_state, settle_ts, company_id, call_id),
+            )
+            if cur.rowcount != 1:
+                existing = self._conn.execute(
+                    "SELECT * FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                    (company_id, call_id),
+                ).fetchone()
+                if existing is not None and existing["response_redacted_json"]:
+                    return self._decode_cached_response(existing)
+                raise ConflictRefused(
+                    f"Concurrent settlement conflict for call_id={call_id}"
+                )
+
             dctx = _ScopedDomainContext(
                 self._conn, company_id=company_id, domain_name=domain_name
             )
@@ -2465,7 +2588,6 @@ class CompanyGateway:
                     occurred_at_ns=settle_ts,
                 )
             redacted = self._vault.scrub_value(dict(settlement.output))
-            final_state = "settled" if ext_result.status == "settled" else "failed"
             resp = GatewayResponse(
                 ok=ext_result.status == "settled",
                 call_id=call_id,
@@ -2478,13 +2600,11 @@ class CompanyGateway:
             )
             self._conn.execute(
                 """UPDATE gateway_call
-                      SET effect_state = ?,
-                          response_redacted_json = ?,
+                      SET response_redacted_json = ?,
                           error_code = ?,
                           updated_at_ns = ?
                     WHERE company_id = ? AND call_id = ?""",
                 (
-                    final_state,
                     self._encode_response(resp),
                     ext_result.error_code,
                     settle_ts,
@@ -2519,12 +2639,14 @@ class CompanyGateway:
             idemp = str(row["idempotency_key"] or "")
             if not idemp:
                 continue
+            dispatched_connector_id = row["connector_id"]
+            if not dispatched_connector_id:
+                continue
             with self._db_lock:
                 conn_row = self._conn.execute(
                     """SELECT * FROM connector
-                        WHERE company_id = ? AND plugin_name = ? AND status = 'active'
-                        ORDER BY created_at_ns ASC LIMIT 1""",
-                    (company_id, spec.connector_plugin),
+                        WHERE company_id = ? AND connector_id = ? AND status = 'active'""",
+                    (company_id, str(dispatched_connector_id)),
                 ).fetchone()
             if conn_row is None:
                 continue
@@ -2731,6 +2853,7 @@ class CompanyGateway:
         args: Mapping[str, Any],
         response: GatewayResponse | None,
         now_ns: int,
+        connector_id: str | None = None,
     ) -> None:
         req_redacted = json.dumps(
             self._vault.scrub_value(dict(args)), sort_keys=True, separators=(",", ":")
@@ -2743,9 +2866,9 @@ class CompanyGateway:
             """INSERT INTO gateway_call (
                    call_id, company_id, actor_id, run_id, action, resource_ref,
                    decision, effect_state, dispatch_count, idempotency_key,
-                   request_redacted_json, response_redacted_json, error_code,
+                   connector_id, request_redacted_json, response_redacted_json, error_code,
                    created_at_ns, updated_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 call_id,
                 company_id,
@@ -2757,6 +2880,7 @@ class CompanyGateway:
                 effect_state,
                 dispatch_count,
                 idempotency_key,
+                connector_id,
                 req_redacted,
                 resp_redacted,
                 err_code,

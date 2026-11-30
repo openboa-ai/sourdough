@@ -45,6 +45,7 @@ class CompanyProxyAdapter:
         self,
         *,
         proxy_base_url: str | None = None,
+        proxy_auth_token: str | None = None,
         timeout_seconds: float = 60.0,
         max_turns: int = _MAX_TURNS,
     ) -> None:
@@ -53,11 +54,16 @@ class CompanyProxyAdapter:
             if proxy_base_url is not None
             else None
         )
+        self._proxy_auth_token = (proxy_auth_token or "").strip() or None
         self._timeout_seconds = timeout_seconds
         self._max_turns = max(1, min(32, max_turns))
 
-    def set_proxy_base_url(self, proxy_base_url: str) -> None:
+    def set_proxy_base_url(
+        self, proxy_base_url: str, *, auth_token: str | None = None
+    ) -> None:
         self._proxy_base_url = _validate_loopback_proxy_url(proxy_base_url)
+        if auth_token is not None:
+            self._proxy_auth_token = auth_token.strip() or None
 
     def _build_tools(self, capabilities: CapabilityCatalog) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = [
@@ -89,10 +95,16 @@ class CompanyProxyAdapter:
         body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self._proxy_auth_token:
+            headers["Authorization"] = f"Bearer {self._proxy_auth_token}"
         req = urllib.request.Request(
             f"{self._proxy_base_url}/v1/inference",
             data=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=headers,
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self._timeout_seconds) as resp:
@@ -148,6 +160,7 @@ class CompanyProxyAdapter:
                         "company_id": item.company_id,
                         "agent_id": item.agent_id,
                         "run_id": item.run_id,
+                        "fencing_token": item.fencing_token,
                         "provider": binding.provider,
                         "model": binding.model,
                         "messages": messages,

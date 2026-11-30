@@ -300,16 +300,39 @@ class ResidentCompanyService:
             self._gateway.register_domain(domain, company_id=self._company_id)
 
         proxy_url = ""
+        proxy_auth_token: str | None = None
         if self._start_llm_proxy:
+
+            def _verify_proxy_run(
+                cid: str, agent_id: str, run_id: str, fencing_token: int
+            ) -> bool:
+                if cid != self._company_id or self._conn is None:
+                    return False
+                with self._lock:
+                    try:
+                        inbox.verify_active_run(
+                            self._conn,
+                            cid,
+                            principal_id=agent_id,
+                            run_id=run_id,
+                            fencing_token=fencing_token,
+                        )
+                        return True
+                    except Exception:  # noqa: BLE001
+                        return False
+
             self._llm_proxy = CompanyLLMProxy(
                 vault=self._vault,
                 is_paused_fn=lambda cid: self._gateway is not None
                 and self._gateway.is_paused(cid, "company:all"),
+                verify_run_fn=_verify_proxy_run,
             )
             proxy_url = self._llm_proxy.start()
+            proxy_auth_token = self._llm_proxy.auth_token
 
         registry = self._provided_registry or build_default_adapter_registry(
-            proxy_base_url=proxy_url or None
+            proxy_base_url=proxy_url or None,
+            proxy_auth_token=proxy_auth_token,
         )
         self._runner = AgentRunner(registry=registry)
         self._dispatcher = inbox.CompanyDispatcher(

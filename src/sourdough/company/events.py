@@ -13,6 +13,7 @@ from uuid import uuid4
 from ..errors import DomainRefused
 from .access import (
     advance_principal_event_seq,
+    evaluate_grant,
     find_principal,
     get_principal,
     is_paused,
@@ -290,6 +291,35 @@ def list_subscriptions(
     return [dict(r) for r in rows]
 
 
+def _can_receive_channel_broadcast(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    agent_id: str,
+    resource_ref: str,
+    now_ns: int,
+) -> bool:
+    """Enforce live channel.read Grant and members-only channel isolation on broadcast message delivery."""
+    if not resource_ref.startswith("channel:"):
+        return False
+    if not evaluate_grant(
+        conn, company_id, agent_id, "channel.read", resource_ref, now_ns=now_ns
+    ):
+        return False
+    channel_id = resource_ref.split(":", 1)[1]
+    ch = conn.execute(
+        "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+        (company_id, channel_id),
+    ).fetchone()
+    if ch is None:
+        return False
+    if str(ch["visibility"]) == "members":
+        members = json.loads(ch["members_json"] or "[]")
+        if agent_id not in members:
+            return False
+    return True
+
+
 def _event_priority(
     conn: sqlite3.Connection,
     company_id: str,
@@ -381,6 +411,17 @@ class EventBus:
                             continue
                         rfilter = sub["resource_filter"]
                         if rfilter and not match_pattern(str(rfilter), ev_resource):
+                            continue
+                        if (
+                            ev_topic == "message:posted"
+                            and not _can_receive_channel_broadcast(
+                                conn,
+                                company_id,
+                                agent_id=agent_id,
+                                resource_ref=ev_resource,
+                                now_ns=ts,
+                            )
+                        ):
                             continue
                         matched = True
                         break

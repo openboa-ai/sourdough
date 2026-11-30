@@ -572,6 +572,30 @@ def wake_waiting_items(
     return int(cur.rowcount)
 
 
+def get_active_run_context(
+    conn: sqlite3.Connection,
+    company_id: str,
+    run_id: str | None,
+) -> dict[str, Any] | None:
+    """Return event propagation metadata (loop_depth, correlation_id, event_id) for an active run."""
+    if not run_id:
+        return None
+    row = conn.execute(
+        """SELECT event_id, correlation_id, loop_depth
+             FROM inbox
+            WHERE company_id = ? AND run_id = ? AND state = 'running'
+            LIMIT 1""",
+        (company_id, run_id),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "event_id": str(row["event_id"]),
+        "correlation_id": str(row["correlation_id"]),
+        "loop_depth": int(row["loop_depth"]),
+    }
+
+
 def list_inbox(
     conn: sqlite3.Connection,
     company_id: str,
@@ -764,6 +788,7 @@ __all__ = [
     "claim_next_inbox_item",
     "complete_inbox_item",
     "enqueue_inbox_item",
+    "get_active_run_context",
     "interrupt_running_items",
     "is_run_private_desk_tainted",
     "list_inbox",

@@ -8,6 +8,7 @@ and unconditional company:all Pause semantics.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Mapping, Sequence
 from time import time_ns
@@ -79,6 +80,19 @@ def _is_pattern_subset(child: str, parent: str) -> bool:
 # ============================================================================
 
 
+_SAFE_PRINCIPAL_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def validate_principal_id(value: str, label: str = "principal_id") -> str:
+    """Validate that a principal/company identifier is a single safe non-path identifier."""
+    clean = (value or "").strip()
+    if not clean or _SAFE_PRINCIPAL_ID_RE.fullmatch(clean) is None:
+        raise DomainRefused(
+            f"Invalid {label}: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$"
+        )
+    return clean
+
+
 def create_principal(
     conn: sqlite3.Connection,
     *,
@@ -94,10 +108,11 @@ def create_principal(
     metadata: Mapping[str, Any] | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    pid = (principal_id or uuid4().hex).strip()
+    pid = validate_principal_id(principal_id or uuid4().hex, "principal_id")
+    company_id = validate_principal_id(company_id, "company_id")
     name = (display_name or "").strip()
-    if not pid or not name:
-        raise DomainRefused("principal_id and display_name must be non-empty")
+    if not name:
+        raise DomainRefused("display_name must be non-empty")
     ts = now_ns if now_ns is not None else time_ns()
     binding_json = (
         json.dumps(dict(runtime_binding), sort_keys=True, separators=(",", ":"))
@@ -770,4 +785,5 @@ __all__ = [
     "revoke_all_principal_grants",
     "revoke_grant",
     "update_runtime_binding",
+    "validate_principal_id",
 ]

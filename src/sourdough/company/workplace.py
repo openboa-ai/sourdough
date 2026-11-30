@@ -27,6 +27,7 @@ from .access import (
     list_principals,
     retire_principal_record,
     revoke_all_principal_grants,
+    validate_principal_id,
 )
 from .events import disable_agent_subscriptions, latest_event_seq, upsert_subscription
 from .inbox import cancel_agent_queued_items, interrupt_running_items
@@ -106,6 +107,31 @@ EMPLOYEE_ROLE_ACTIONS: tuple[str, ...] = (
     "desk.draft.list",
     "domain.projection.read",
 )
+
+
+def _resolve_unique_desk_path(
+    conn: sqlite3.Connection,
+    store_dir: Path,
+    principal_id: str,
+) -> str:
+    """Validate principal_id as a single safe component and ensure a unique canonical Desk under <store>/desks."""
+    clean_pid = validate_principal_id(principal_id, "principal_id")
+    desks_root = (store_dir.resolve() / "desks").resolve()
+    candidate = (desks_root / clean_pid).resolve()
+    if candidate.parent != desks_root or candidate.name != clean_pid:
+        raise DomainRefused(
+            f"Desk path escapes isolated desks root for principal_id={principal_id!r}"
+        )
+    canonical = str(candidate)
+    existing = conn.execute(
+        "SELECT principal_id FROM principal WHERE desk_path = ?",
+        (canonical,),
+    ).fetchone()
+    if existing is not None:
+        raise DomainRefused(
+            f"Desk path is already assigned to principal {existing['principal_id']}"
+        )
+    return canonical
 
 
 def found_company(
@@ -268,7 +294,7 @@ def found_company(
             ),
         )
 
-    founder_desk = str((store_dir.absolute() / "desks" / founder_id).absolute())
+    founder_desk = _resolve_unique_desk_path(conn, store_dir, founder_id)
     founder_principal = create_principal(
         conn,
         company_id=cid,
@@ -363,8 +389,10 @@ def hire_employee(
 ) -> dict[str, Any]:
     """Joiner flow: create agent principal at latest event offset, attenuated Grants, DM channel, optional Timer."""
     ts = now_ns if now_ns is not None else time_ns()
-    pid = (principal_id or f"agent-{uuid4().hex[:10]}").strip()
-    desk_path = str((store_dir.absolute() / "desks" / pid).absolute())
+    pid = validate_principal_id(
+        principal_id or f"agent-{uuid4().hex[:10]}", "principal_id"
+    )
+    desk_path = _resolve_unique_desk_path(conn, store_dir, pid)
     current_seq = latest_event_seq(conn, company_id)
 
     agent = create_principal(
