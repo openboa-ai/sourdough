@@ -9,18 +9,19 @@ from pathlib import Path
 
 CORE_TABLE_OWNERS: Mapping[str, frozenset[str]] = {
     "principal": frozenset(
-        {"company/access.py", "company/workplace.py", "company/queue.py"}
+        {"company/access.py", "company/workplace.py", "company/inbox.py"}
     ),
     "role": frozenset({"company/access.py"}),
     "grant": frozenset({"company/access.py"}),
     "pause": frozenset({"company/access.py"}),
     "gateway_call": frozenset({"company/gateway.py"}),
-    "agent_queue": frozenset({"company/queue.py"}),
-    "event": frozenset({"company/triggers.py"}),
-    "trigger_rule": frozenset({"company/triggers.py"}),
+    "inbox": frozenset({"company/inbox.py"}),
+    "event": frozenset({"company/events.py"}),
+    "routine": frozenset({"company/routines.py"}),
+    "subscription": frozenset({"company/events.py"}),
     "channel": frozenset({"company/interactions.py"}),
     "message": frozenset({"company/interactions.py"}),
-    "request": frozenset({"company/interactions.py"}),
+    "approval": frozenset({"company/interactions.py"}),
     "artifact": frozenset({"company/interactions.py"}),
     "journal": frozenset({"company/ledger.py"}),
     "connector": frozenset({"company/gateway.py"}),

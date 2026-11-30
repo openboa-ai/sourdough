@@ -15,30 +15,29 @@ from ..foundation.contracts import (
     CapabilityCatalog,
     DeskHandle,
     GatewayClient,
+    InboxItem,
     RunOutcome,
     RuntimeBinding,
-    WakeEnvelope,
 )
 from .adapters.registry import AdapterRegistry, build_default_adapter_registry
 from .desk import LocalDeskHandle
 
 
 def build_shift_user_prompt(
-    envelope: WakeEnvelope,
+    item: InboxItem,
     capabilities: CapabilityCatalog,
 ) -> str:
-    """Format a deterministic, concise shift prompt from the WakeEnvelope and capabilities."""
+    """Format a deterministic, concise shift prompt from the InboxItem and capabilities."""
     authorized_names = [cap.action for cap in capabilities.authorized]
     requestable = list(capabilities.requestable_actions)
-    payload_json = json.dumps(
-        dict(envelope.payload), sort_keys=True, ensure_ascii=False
-    )
+    payload_json = json.dumps(dict(item.payload), sort_keys=True, ensure_ascii=False)
     lines = [
-        f"Wake Event: `{envelope.source_kind}` (priority tier {envelope.priority_tier})",
-        f"- Envelope ID: `{envelope.envelope_id}`",
-        f"- Run ID: `{envelope.run_id}`",
-        f"- Resource: `{envelope.resource_ref or 'company'}`",
-        f"- Correlation ID: `{envelope.correlation_id}`",
+        f"Inbox Event: `{item.topic}` (priority tier {item.priority_tier})",
+        f"- Item ID: `{item.item_id}`",
+        f"- Event ID: `{item.event_id}`",
+        f"- Run ID: `{item.run_id}`",
+        f"- Resource: `{item.resource_ref or 'company'}`",
+        f"- Correlation ID: `{item.correlation_id}`",
         f"- Payload: {payload_json}",
         "",
         "Authorized Gateway Actions: "
@@ -46,7 +45,7 @@ def build_shift_user_prompt(
     ]
     if requestable:
         lines.append(
-            "Requestable Actions (use `request.create` with `request_kind='permission'`): "
+            "Requestable Actions (use `approval.create` with `approval_kind='permission'`): "
             + ", ".join(f"`{name}`" for name in requestable)
         )
     lines.extend(
@@ -61,7 +60,7 @@ def build_shift_user_prompt(
 
 
 class AgentRunner:
-    """Stateless shift runner executing one WakeEnvelope against a GatewayClient and DeskHandle."""
+    """Stateless shift runner executing one InboxItem against a GatewayClient and DeskHandle."""
 
     def __init__(
         self,
@@ -91,21 +90,21 @@ class AgentRunner:
                 count += 1
             return count
 
-    def run_envelope(
+    def run_item(
         self,
-        envelope: WakeEnvelope,
+        item: InboxItem,
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
     ) -> RunOutcome:
         cancel_event = threading.Event()
         with self._lock:
-            self._active_cancels[envelope.run_id] = cancel_event
+            self._active_cancels[item.run_id] = cancel_event
 
         try:
             system_prompt, _prefix_hash = desk.materialize_prefix()
             capabilities = gateway.list_capabilities()
-            user_prompt = build_shift_user_prompt(envelope, capabilities)
+            user_prompt = build_shift_user_prompt(item, capabilities)
             try:
                 adapter = self._registry.resolve(binding.adapter)
             except DomainRefused as exc:
@@ -119,7 +118,7 @@ class AgentRunner:
                 )
 
             turn = adapter.run_shift(
-                envelope=envelope,
+                item=item,
                 gateway=gateway,
                 desk=desk,
                 binding=binding,
@@ -139,7 +138,7 @@ class AgentRunner:
             )
         finally:
             with self._lock:
-                self._active_cancels.pop(envelope.run_id, None)
+                self._active_cancels.pop(item.run_id, None)
             if isinstance(desk, LocalDeskHandle):
                 desk.cleanup_scratch()
 

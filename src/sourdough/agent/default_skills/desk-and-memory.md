@@ -1,6 +1,6 @@
 ---
 name: desk-and-memory
-description: How to use your isolated Private Desk, read onboarding skills without taint, and manage drafts safely.
+description: How to use your isolated Private Desk, read workplace skills without taint, and manage drafts safely.
 audience_scope: company
 ---
 

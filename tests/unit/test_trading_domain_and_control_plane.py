@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from time import time_ns
 
 from sourdough.agent import (
     DirectGatewayClient,
@@ -16,7 +17,14 @@ from sourdough.agent import (
     UdsGatewayBridgeServer,
     project_desk_files,
 )
-from sourdough.company import ControlPlaneClient, InMemoryCompanyVault, access, queue
+from sourdough.company import (
+    ControlPlaneClient,
+    InMemoryCompanyVault,
+    access,
+    events,
+    inbox,
+    routines,
+)
 from sourdough.foundation.contracts import CallerPrincipal
 from sourdough.foundation.storage import write_tx
 from sourdough.resident import ResidentCompanyService, found_company_store
@@ -72,6 +80,7 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                 self.assertEqual(meta["company_id"], cid)
                 self.assertEqual(meta["operational_status"], "live")
                 self.assertIn("trading", meta["active_domains"])
+                self.assertIn("autonomous company", meta["charter_text"])
 
                 status, etag, graph = client.projection("agents-graph")
                 self.assertEqual(status, 200)
@@ -79,7 +88,8 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                 assert graph is not None
                 self.assertFalse(graph["company_control"]["per_agent_controls_allowed"])
                 self.assertEqual(len(graph["nodes"]), 1)
-                self.assertGreaterEqual(len(graph["armed_triggers"]), 3)
+                self.assertGreaterEqual(len(graph["routines"]), 1)
+                self.assertGreaterEqual(len(graph["subscriptions"]), 2)
 
                 # Conditional GET with ETag returns 304.
                 status_304, _, body_304 = client.projection(
@@ -156,6 +166,7 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store = root / "company.sqlite"
+            t0 = time_ns()
             founded = found_company_store(
                 store_path=store,
                 company_name="MCP Bridge Co",
@@ -166,6 +177,7 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                     "profile_id": "default",
                 },
                 lease_dir=root / "l",
+                now_ns=t0,
             )
             cid = founded["company"]["principal_id"]
             founder_id = founded["founder"]["principal_id"]
@@ -180,12 +192,20 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
             )
             service.start(run_background_loop=False)
             try:
+                now = max(t0, time_ns()) + 1
                 with write_tx(service.conn):
-                    claimed = queue.claim_next_envelope(
-                        service.conn, cid, agent_id=founder_id
+                    routines.RoutineScheduler().tick(service.conn, cid, now_ns=now)
+                    events.EventBus().route(
+                        service.conn,
+                        cid,
+                        enqueue_fn=inbox.enqueue_inbox_item,
+                        now_ns=now,
+                    )
+                    claimed = inbox.claim_next_inbox_item(
+                        service.conn, cid, agent_id=founder_id, now_ns=now
                     )
                 assert claimed is not None
-                env, _ = claimed
+                item, _ = claimed
                 founder = access.get_principal(service.conn, cid, founder_id)
                 desk_root = Path(founder["desk_path"])
                 project_desk_files(
@@ -197,13 +217,13 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                     role_names=("founder",),
                     installed_domains=(),
                 )
-                desk = LocalDeskHandle.open_for_run(desk_root, env.run_id)
+                desk = LocalDeskHandle.open_for_run(desk_root, item.run_id)
                 actor = CallerPrincipal(
                     cid,
                     founder_id,
                     "agent",
-                    run_id=env.run_id,
-                    fencing_token=env.fencing_token,
+                    run_id=item.run_id,
+                    fencing_token=item.fencing_token,
                 )
                 gw_client = DirectGatewayClient(service.gateway, actor)
 

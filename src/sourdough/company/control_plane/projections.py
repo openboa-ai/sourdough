@@ -1,4 +1,4 @@
-"""Pure read-only Control Plane projections over the 15 Core SQLite tables and registered Domains.
+"""Pure read-only Control Plane projections over the 16 Core SQLite tables and registered Domains.
 
 Zero direct writes, zero hardcoded domain names, and zero private Desk draft content leaks.
 """
@@ -10,10 +10,11 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from .. import access, interactions, ledger, queue, triggers
+from .. import access, events, inbox, interactions, ledger, routines
 from ..gateway import CompanyGateway
 from .protocol import CONTROL_PLANE_VERSION
 
@@ -27,11 +28,7 @@ def _avatar_for_agent(agent_id: str, index: int) -> str:
 
 
 def _latest_event_seq(conn: sqlite3.Connection, company_id: str) -> int:
-    row = conn.execute(
-        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM event WHERE company_id = ?",
-        (company_id,),
-    ).fetchone()
-    return int(row["max_seq"]) if row else 0
+    return events.latest_event_seq(conn, company_id)
 
 
 def _active_domains(conn: sqlite3.Connection, company_id: str) -> list[dict[str, Any]]:
@@ -104,6 +101,7 @@ def build_meta_payload(
     daemon_pid: int,
     principal_id: str | None = None,
     resident_health: Mapping[str, Any] | None = None,
+    artifact_dir: Path | None = None,
 ) -> dict[str, Any]:
     company = access.get_principal(conn, company_id, company_id)
     boards = access.list_principals(conn, company_id, kind="board", status="active")
@@ -111,10 +109,11 @@ def build_meta_payload(
     founder_id = str(agents[0]["principal_id"]) if agents else None
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
-    open_board_reqs = interactions.list_requests(
-        conn, company_id, status="open", request_kind="board_approval"
-    )
+    open_approvals = interactions.list_approvals(conn, company_id, status="open")
     domains = _active_domains(conn, company_id)
+    charter_text = interactions.read_company_charter(
+        conn, company_id, artifact_dir=artifact_dir
+    )
     resolved_board = principal_id or (
         str(boards[0]["principal_id"]) if boards else "board-owner"
     )
@@ -124,6 +123,7 @@ def build_meta_payload(
         "company_id": company_id,
         "company_name": str(company["display_name"]),
         "charter_revision": "1",
+        "charter_text": charter_text,
         "founder_id": founder_id,
         "store_key": store_key,
         "service_incarnation_id": incarnation_id,
@@ -140,7 +140,7 @@ def build_meta_payload(
             "principal_id": resolved_board,
             "binding_revision": 1,
         },
-        "pending_approvals_count": len(open_board_reqs),
+        "pending_approvals_count": len(open_approvals),
         "active_restrictions_count": len(active_pauses),
         "supported_projections": [
             "agents-graph",
@@ -160,7 +160,7 @@ def build_meta_payload(
             "company.emergency_shutdown": ["1"],
             "company.resume": ["1"],
             "channel.post": ["1"],
-            "request.decide": ["1"],
+            "approval.decide": ["1"],
             "principal.hire": ["1"],
             "principal.role_change": ["1"],
             "principal.retire": ["1"],
@@ -182,19 +182,23 @@ def build_agents_graph_projection(
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
     agents = access.list_principals(conn, company_id, kind="agent")
-    all_queue = queue.list_agent_queue(conn, company_id, limit=300)
-    all_triggers = triggers.list_trigger_rules(conn, company_id)
+    all_inbox = inbox.list_inbox(conn, company_id, limit=300)
+    all_routines = routines.list_routines(conn, company_id)
+    all_subscriptions = events.list_subscriptions(conn, company_id)
     all_artifacts = interactions.list_artifacts(conn, company_id)
-    open_requests = interactions.list_requests(conn, company_id, status="open")
     roles = access.list_roles(conn, company_id)
 
-    queue_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in all_queue:
-        queue_by_agent[str(item["agent_id"])].append(item)
+    inbox_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in all_inbox:
+        inbox_by_agent[str(item["agent_id"])].append(item)
 
-    triggers_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for trig in all_triggers:
-        triggers_by_agent[str(trig["target_agent_id"])].append(trig)
+    routines_by_owner: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rtn in all_routines:
+        routines_by_owner[str(rtn["owner_id"])].append(rtn)
+
+    subs_by_agent: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for sub in all_subscriptions:
+        subs_by_agent[str(sub["agent_id"])].append(sub)
 
     artifacts_by_author: dict[str, int] = defaultdict(int)
     for art in all_artifacts:
@@ -203,13 +207,14 @@ def build_agents_graph_projection(
     nodes: list[dict[str, Any]] = []
     for idx, agent in enumerate(agents):
         aid = str(agent["principal_id"])
-        agent_q = queue_by_agent.get(aid, [])
-        running = next((q for q in agent_q if q["state"] == "running"), None)
-        waiting = next((q for q in agent_q if q["state"] == "waiting"), None)
-        queued_items = [q for q in agent_q if q["state"] == "queued"]
-        agent_trigs = [
-            t for t in triggers_by_agent.get(aid, []) if int(t["enabled"]) == 1
+        agent_inbox = inbox_by_agent.get(aid, [])
+        running = next((q for q in agent_inbox if q["state"] == "running"), None)
+        waiting = next((q for q in agent_inbox if q["state"] == "waiting"), None)
+        queued_items = [q for q in agent_inbox if q["state"] == "queued"]
+        agent_routines = [
+            r for r in routines_by_owner.get(aid, []) if int(r["enabled"]) == 1
         ]
+        agent_subs = [s for s in subs_by_agent.get(aid, []) if int(s["enabled"]) == 1]
         agent_roles = _roles_for_agent(conn, company_id, aid)
         live_status, avatar_state = _agent_live_status(
             agent,
@@ -221,29 +226,29 @@ def build_agents_graph_projection(
         active_run = None
         if running is not None:
             current_task = (
-                f"{running['source_kind']} ({running['resource_ref'] or 'company'})"
+                f"{running['topic']} ({running['resource_ref'] or 'company'})"
             )
             active_run = {
                 "run_id": str(running["run_id"] or ""),
-                "envelope_id": str(running["envelope_id"]),
-                "work_item_id": str(running["envelope_id"]),
-                "source_kind": str(running["source_kind"]),
-                "duty_kind": str(running["source_kind"]),
+                "item_id": str(running["item_id"]),
+                "event_id": str(running["event_id"]),
+                "topic": str(running["topic"]),
                 "status": "running",
                 "fencing_token": int(running["fencing_token"] or 0),
                 "budget_ceiling_minor": 0,
                 "updated_at_ns": int(running["updated_at_ns"]),
             }
         elif queued_items:
-            current_task = (
-                f"{len(queued_items)} queued ({queued_items[0]['source_kind']})"
-            )
+            current_task = f"{len(queued_items)} in Inbox ({queued_items[0]['topic']})"
         elif company_paused:
             current_task = "Paused (company:all)"
         else:
-            current_task = (
-                f"{len(agent_trigs)} armed trigger(s)" if agent_trigs else "Ready"
-            )
+            parts: list[str] = []
+            if agent_routines:
+                parts.append(f"{len(agent_routines)} routine(s)")
+            if agent_subs:
+                parts.append(f"{len(agent_subs)} subscription(s)")
+            current_task = ", ".join(parts) if parts else "Ready"
 
         nodes.append(
             {
@@ -262,35 +267,19 @@ def build_agents_graph_projection(
                 "current_task": current_task,
                 "active_run": active_run,
                 "runtime_binding": agent.get("runtime_binding"),
+                "last_event_seq": int(agent.get("last_event_seq") or 0),
                 "queued_count": len(queued_items),
-                "armed_triggers_count": len(agent_trigs),
-                "queued_envelopes": queued_items[:10],
-                "armed_triggers": agent_trigs,
+                "routines_count": len(agent_routines),
+                "subscriptions_count": len(agent_subs),
+                "inbox_items": queued_items[:10],
+                "routines": agent_routines,
+                "subscriptions": agent_subs,
                 "monthly_budget_minor": 0,
                 "private_draft_count": 0,
                 "published_count": artifacts_by_author.get(aid, 0),
                 "grant_scope": ", ".join(agent_roles) or "direct",
             }
         )
-
-    edges: list[dict[str, Any]] = []
-    for req in open_requests:
-        if req["request_kind"] in ("peer_request", "handoff") and req.get(
-            "target_principal_id"
-        ):
-            edges.append(
-                {
-                    "edge_id": str(req["request_id"]),
-                    "source_agent_id": str(req["requester_id"]),
-                    "target_agent_id": str(req["target_principal_id"]),
-                    "kind": str(req["request_kind"]),
-                    "state": str(req["status"]),
-                    "active": True,
-                    "label": str(req["request_kind"].replace("_", " ")),
-                    "channel_id": str(req.get("channel_id") or "general"),
-                    "updated_at_ns": int(req["updated_at_ns"]),
-                }
-            )
 
     return {
         "projection": "agents-graph-v1",
@@ -311,12 +300,13 @@ def build_agents_graph_projection(
             }
             for r in roles
         ],
-        "agent_queues": [
-            q for q in all_queue if q["state"] in ("running", "queued", "waiting")
+        "inbox": [
+            q for q in all_inbox if q["state"] in ("running", "queued", "waiting")
         ],
-        "armed_triggers": [t for t in all_triggers if int(t["enabled"]) == 1],
+        "routines": [r for r in all_routines if int(r["enabled"]) == 1],
+        "subscriptions": [s for s in all_subscriptions if int(s["enabled"]) == 1],
         "nodes": nodes,
-        "edges": edges,
+        "edges": [],
     }
 
 
@@ -330,10 +320,9 @@ def build_agent_detail_projection(
     agent = access.get_principal(conn, company_id, agent_id)
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
-    agent_q = queue.list_agent_queue(conn, company_id, agent_id=agent_id, limit=100)
-    agent_trigs = triggers.list_trigger_rules(
-        conn, company_id, target_agent_id=agent_id
-    )
+    agent_inbox = inbox.list_inbox(conn, company_id, agent_id=agent_id, limit=100)
+    agent_routines = routines.list_routines(conn, company_id, owner_id=agent_id)
+    agent_subs = events.list_subscriptions(conn, company_id, agent_id=agent_id)
     grants = access.list_active_grants(conn, company_id, agent_id, now_ns=now)
     role_names = sorted({str(g["role_name"]) for g in grants if g.get("role_name")})
     artifacts = [
@@ -341,10 +330,10 @@ def build_agent_detail_projection(
         for a in interactions.list_artifacts(conn, company_id)
         if a["author_id"] == agent_id or a["custodian_id"] == agent_id
     ]
-    requests = [
-        r
-        for r in interactions.list_requests(conn, company_id, limit=100)
-        if r["requester_id"] == agent_id or r["target_principal_id"] == agent_id
+    approvals = [
+        a
+        for a in interactions.list_approvals(conn, company_id, limit=100)
+        if a["requester_id"] == agent_id or a.get("decided_by") == agent_id
     ]
     messages = [
         m
@@ -352,8 +341,8 @@ def build_agent_detail_projection(
         if m["sender_id"] == agent_id
     ]
 
-    running = next((q for q in agent_q if q["state"] == "running"), None)
-    waiting = next((q for q in agent_q if q["state"] == "waiting"), None)
+    running = next((q for q in agent_inbox if q["state"] == "running"), None)
+    waiting = next((q for q in agent_inbox if q["state"] == "waiting"), None)
     live_status, avatar_state = _agent_live_status(
         agent,
         company_paused=company_paused,
@@ -386,16 +375,18 @@ def build_agent_detail_projection(
             "avatar_state": avatar_state,
             "live_status": live_status,
             "archived": agent["status"] == "retired",
+            "last_event_seq": int(agent.get("last_event_seq") or 0),
             "current_task": (
-                f"{running['source_kind']} ({running['resource_ref']})"
+                f"{running['topic']} ({running['resource_ref'] or 'company'})"
                 if running
                 else "Ready"
             ),
             "active_run": (
                 {
                     "run_id": str(running["run_id"] or ""),
-                    "work_item_id": str(running["envelope_id"]),
-                    "duty_kind": str(running["source_kind"]),
+                    "item_id": str(running["item_id"]),
+                    "event_id": str(running["event_id"]),
+                    "topic": str(running["topic"]),
                     "status": "running",
                     "fencing_token": int(running["fencing_token"] or 0),
                     "budget_ceiling_minor": 0,
@@ -411,9 +402,6 @@ def build_agent_detail_projection(
             "execution_profile": str(binding.get("profile_id") or "default"),
             "grant_id": str(grants[0]["grant_id"]) if grants else None,
             "archive_reason": None,
-            "onboarding_state": "done",
-            "onboarding_purpose": None,
-            "onboarding_attempts": 1,
             "allocated_turns": None,
         },
         "runtime_binding": {
@@ -435,39 +423,21 @@ def build_agent_detail_projection(
             }
             for g in grants
         ],
-        "agent_queue": agent_q,
-        "armed_triggers": [t for t in agent_trigs if int(t["enabled"]) == 1],
-        "armed_conditions": [
-            {
-                "condition_id": str(t["trigger_id"]),
-                "trigger_kind": str(t["trigger_kind"]),
-                "label": str(t["label"]),
-                "topic_pattern": t.get("topic_pattern"),
-                "due_at_ns": t.get("next_fire_at_ns"),
-                "interval_ns": t.get("interval_ns"),
-                "source_identity": t.get("topic_pattern") or str(t["label"]),
-                "status": "armed" if int(t["enabled"]) == 1 else "disabled",
-                "condition_revision": int(t["rule_revision"]),
-                "cooldown_ns": t.get("cooldown_ns") or 0,
-                "max_fires": t.get("max_fires"),
-                "fire_count": int(t["fire_count"]),
-                "misfire_policy": str(t["misfire_policy"]),
-                "overlap_policy": str(t["overlap_policy"]),
-            }
-            for t in agent_trigs
-        ],
+        "inbox": agent_inbox,
+        "routines": agent_routines,
+        "subscriptions": agent_subs,
         "desk_workspace": {
             "execution_profile": str(binding.get("profile_id") or "default"),
             "desk_manifest_revision": "v1",
             "private_draft_count": 0,
             "private_draft_notice": "Private .desk/drafts/ are isolated from the Board Client; only explicitly published Artifacts appear here.",
             "published_count": len(artifacts),
-            "work_run_count": len(agent_q),
+            "work_run_count": len(agent_inbox),
         },
         "authority_budget": {
             "grant_id": str(grants[0]["grant_id"]) if grants else None,
             "grant_scope": ", ".join(role_names) or "direct",
-            "can_hire": any("founder" == r for r in role_names),
+            "can_hire": any(r == "founder" for r in role_names),
             "hiring_slots": None,
             "hiring_turns": None,
             "monthly_budget_minor": 0,
@@ -479,48 +449,27 @@ def build_agent_detail_projection(
             ],
         },
         "tabs": {
-            "work_activity": [
+            "inbox_items": [
                 {
-                    "run_id": str(q["run_id"] or q["envelope_id"]),
-                    "work_item_id": str(q["envelope_id"]),
-                    "duty_kind": str(q["source_kind"]),
-                    "status": str(q["state"]),
+                    "item_id": str(q["item_id"]),
+                    "run_id": str(q["run_id"] or q["item_id"]),
+                    "event_id": str(q["event_id"]),
+                    "topic": str(q["topic"]),
+                    "priority_tier": int(q["priority_tier"]),
+                    "state": str(q["state"]),
+                    "resource_ref": str(q["resource_ref"]),
                     "fencing_token": int(q["fencing_token"] or 0),
-                    "budget_ceiling_minor": 0,
-                    "outcome": {"last_error": q.get("last_error")},
+                    "attempt_count": int(q["attempt_count"]),
+                    "next_attempt_at_ns": int(q["next_attempt_at_ns"]),
+                    "payload": q["payload"],
+                    "last_error": q.get("last_error"),
                     "created_at_ns": int(q["created_at_ns"]),
                     "updated_at_ns": int(q["updated_at_ns"]),
                 }
-                for q in agent_q
+                for q in agent_inbox
             ],
-            "work_items": [
-                {
-                    "work_item_id": str(q["envelope_id"]),
-                    "duty_kind": str(q["source_kind"]),
-                    "state": str(q["state"]),
-                    "source_kind": str(q["source_kind"]),
-                    "source_id": str(q.get("trigger_id") or q["correlation_id"]),
-                    "payload": q["payload"],
-                    "attempt_count": int(q["attempt_count"]),
-                    "next_retry_at_ns": int(q["next_attempt_at_ns"]),
-                    "updated_at_ns": int(q["updated_at_ns"]),
-                }
-                for q in agent_q
-            ],
-            "conditions": [
-                {
-                    "condition_id": str(t["trigger_id"]),
-                    "trigger_kind": str(t["trigger_kind"]),
-                    "due_at_ns": t.get("next_fire_at_ns"),
-                    "source_identity": t.get("topic_pattern") or str(t["label"]),
-                    "status": "armed" if int(t["enabled"]) == 1 else "disabled",
-                    "condition_revision": int(t["rule_revision"]),
-                    "cooldown_ns": t.get("cooldown_ns") or 0,
-                    "max_fires": t.get("max_fires"),
-                    "fire_count": int(t["fire_count"]),
-                }
-                for t in agent_trigs
-            ],
+            "routines": agent_routines,
+            "subscriptions": agent_subs,
             "interactions_and_talks": [
                 {
                     "message_id": str(m["message_id"]),
@@ -546,57 +495,7 @@ def build_agent_detail_projection(
                 }
                 for a in artifacts
             ],
-            "peer_requests": [
-                {
-                    "request_id": str(r["request_id"]),
-                    "direction": "outbound"
-                    if r["requester_id"] == agent_id
-                    else "inbound",
-                    "requester_agent_id": str(r["requester_id"]),
-                    "requester_name": principals_by_id.get(
-                        str(r["requester_id"]), str(r["requester_id"])
-                    ),
-                    "recipient_agent_id": str(r["target_principal_id"] or ""),
-                    "recipient_name": principals_by_id.get(
-                        str(r["target_principal_id"] or ""), ""
-                    ),
-                    "project_id": r.get("channel_id"),
-                    "question": str(r["payload"].get("summary") or r["payload"]),
-                    "expected_decision": str(r["request_kind"]),
-                    "state": str(r["status"]),
-                    "response": r.get("resolution"),
-                    "created_at_ns": int(r["created_at_ns"]),
-                    "hop_count": int(r["hop_count"]),
-                }
-                for r in requests
-                if r["request_kind"] == "peer_request"
-            ],
-            "handoffs": [
-                {
-                    "offer_id": str(r["request_id"]),
-                    "direction": "outbound"
-                    if r["requester_id"] == agent_id
-                    else "inbound",
-                    "sender_id": str(r["requester_id"]),
-                    "sender_name": principals_by_id.get(
-                        str(r["requester_id"]), str(r["requester_id"])
-                    ),
-                    "recipient_id": str(r["target_principal_id"] or ""),
-                    "recipient_name": principals_by_id.get(
-                        str(r["target_principal_id"] or ""), ""
-                    ),
-                    "asset_id": str(r.get("artifact_id") or ""),
-                    "expected_result": str(
-                        r["payload"].get("summary") or "custody handoff"
-                    ),
-                    "state": str(r["status"]),
-                    "accepted": str(r["status"]) == "accepted",
-                    "expires_at": int(r.get("expires_at_ns") or 0),
-                    "successor_work_item_id": None,
-                }
-                for r in requests
-                if r["request_kind"] == "handoff"
-            ],
+            "approvals": approvals,
         },
     }
 
@@ -691,7 +590,7 @@ def build_messages_projection(
         "as_of_ns": now,
         "event_seq": seq,
         "ceo_thread": {
-            "channel_id": "ceo-direct",
+            "channel_id": "board",
             "ceo_agent_id": founder_id,
             "ceo_display_name": str(founder["display_name"]) if founder else "Founder",
             "ceo_role_label": str(founder["title"]) if founder else "Founder & CEO",
@@ -699,7 +598,7 @@ def build_messages_projection(
             "ceo_avatar_state": "idle",
             "ceo_live_status": "ready",
             "writable": True,
-            "advisory_notice": "Messages to #board wake the Founder with priority tier 0; free-text messages never approve pending Requests.",
+            "advisory_notice": "Messages to #board wake subscribers with priority tier 0; free-text messages never approve pending Approvals.",
             "messages": board_msgs,
         },
         "internal_channels": internal_channels,
@@ -714,50 +613,50 @@ def build_approvals_projection(
     principals = {
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }
-    all_reqs = interactions.list_requests(conn, company_id, limit=200)
+    all_approvals = interactions.list_approvals(conn, company_id, limit=200)
 
-    def _to_item(r: Mapping[str, Any]) -> dict[str, Any]:
-        author = principals.get(str(r["requester_id"]))
-        payload = r["payload"]
+    def _to_item(a: Mapping[str, Any]) -> dict[str, Any]:
+        author = principals.get(str(a["requester_id"]))
+        payload = a["payload"]
         action_pat = payload.get("action_pattern")
         title = str(
             payload.get("title")
             or (
                 f"Permission: {action_pat}"
                 if action_pat
-                else r["request_kind"].replace("_", " ").title()
+                else a["approval_kind"].replace("_", " ").title()
             )
         )
         summary = str(
             payload.get("justification")
             or payload.get("summary")
-            or f"Request {r['request_id']} ({r['request_kind']})"
+            or f"Approval {a['approval_id']} ({a['approval_kind']})"
         )
-        status = str(r["status"])
+        status = str(a["status"])
         mapped_state = (
             "open"
             if status == "open"
-            else ("applied" if status in ("accepted", "answered") else "declined")
+            else ("applied" if status == "approved" else "declined")
         )
         return {
-            "question_id": str(r["request_id"]),
-            "request_id": str(r["request_id"]),
-            "kind": str(r["request_kind"]),
+            "approval_id": str(a["approval_id"]),
+            "question_id": str(a["approval_id"]),
+            "kind": str(a["approval_kind"]),
             "title": title,
             "summary": summary,
             "impact": dict(payload),
-            "options": ["accept", "decline"],
-            "revision": int(r["revision"]),
-            "payload_hash": str(r["revision"]),
+            "options": ["approve", "decline"],
+            "revision": int(a["revision"]),
+            "payload_hash": str(a["revision"]),
             "state": mapped_state,
-            "respond_by_ns": r.get("expires_at_ns"),
-            "created_by_agent_id": str(r["requester_id"]),
+            "respond_by_ns": None,
+            "created_by_agent_id": str(a["requester_id"]),
             "created_by_name": str(author["display_name"])
             if author
-            else str(r["requester_id"]),
+            else str(a["requester_id"]),
             "created_by_role": str(author["title"]) if author else "",
-            "created_at_ns": int(r["created_at_ns"]),
-            "resolved_at_ns": int(r["updated_at_ns"]) if status != "open" else None,
+            "created_at_ns": int(a["created_at_ns"]),
+            "resolved_at_ns": int(a["updated_at_ns"]) if status != "open" else None,
             "resolved_command_id": None,
             "resolution_choice": status if status != "open" else None,
             "resolution_reason": None,
@@ -765,13 +664,9 @@ def build_approvals_projection(
             "delivery_status": "delivered",
         }
 
-    board_reqs = [
-        _to_item(r)
-        for r in all_reqs
-        if r["request_kind"] in ("board_approval", "permission")
-    ]
-    pending = [i for i in board_reqs if i["state"] == "open"]
-    history = [i for i in board_reqs if i["state"] != "open"]
+    items = [_to_item(a) for a in all_approvals]
+    pending = [i for i in items if i["state"] == "open"]
+    history = [i for i in items if i["state"] != "open"]
     return {
         "projection": "approvals-v1",
         "company_id": company_id,
@@ -845,12 +740,20 @@ def build_finance_projection(
     }
 
 
-def build_org_projection(conn: sqlite3.Connection, company_id: str) -> dict[str, Any]:
+def build_org_projection(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    artifact_dir: Path | None = None,
+) -> dict[str, Any]:
     graph = build_agents_graph_projection(conn, company_id)
     principals = {
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }
     artifacts = interactions.list_artifacts(conn, company_id)
+    charter_text = interactions.read_company_charter(
+        conn, company_id, artifact_dir=artifact_dir
+    )
     retired = [
         p
         for p in principals.values()
@@ -861,14 +764,13 @@ def build_org_projection(conn: sqlite3.Connection, company_id: str) -> dict[str,
         "company_id": company_id,
         "as_of_ns": graph["as_of_ns"],
         "event_seq": graph["event_seq"],
+        "charter_text": charter_text,
         "roster": [
             node
             | {
                 "execution_profile": str(
                     (node.get("runtime_binding") or {}).get("profile_id") or "default"
                 ),
-                "onboarding_state": "done",
-                "onboarding_attempts": 1,
             }
             for node in graph["nodes"]
         ],
@@ -942,7 +844,7 @@ def build_pauses_projection(
 def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
-    ev_rows = triggers.list_events_after(conn, company_id, after_seq=0, limit=200)
+    ev_rows = events.list_events_after(conn, company_id, after_seq=0, limit=200)
     gw_rows = conn.execute(
         """SELECT seq, call_id, actor_id, run_id, action, resource_ref, decision,
                   effect_state, error_code, created_at_ns
@@ -952,8 +854,9 @@ def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[st
             LIMIT 200""",
         (company_id,),
     ).fetchall()
-    trigs = triggers.list_trigger_rules(conn, company_id)
-    running = queue.list_agent_queue(conn, company_id, states=("running",))
+    all_routines = routines.list_routines(conn, company_id)
+    all_subs = events.list_subscriptions(conn, company_id)
+    running = inbox.list_inbox(conn, company_id, states=("running",))
     boards = access.list_principals(conn, company_id, kind="board")
 
     return {
@@ -974,22 +877,14 @@ def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[st
             for e in reversed(ev_rows)
         ],
         "gateway_calls": [dict(r) for r in gw_rows],
-        "conditions": [
-            {
-                "condition_id": str(t["trigger_id"]),
-                "owner_agent_id": str(t["target_agent_id"]),
-                "trigger_kind": str(t["trigger_kind"]),
-                "due_at_ns": t.get("next_fire_at_ns"),
-                "source_identity": t.get("topic_pattern") or str(t["label"]),
-                "status": "armed" if int(t["enabled"]) == 1 else "disabled",
-            }
-            for t in trigs
-        ],
+        "routines": all_routines,
+        "subscriptions": all_subs,
         "active_fences": [
             {
                 "run_id": str(r["run_id"] or ""),
                 "agent_id": str(r["agent_id"]),
-                "duty_kind": str(r["source_kind"]),
+                "item_id": str(r["item_id"]),
+                "topic": str(r["topic"]),
                 "status": str(r["state"]),
                 "fencing_token": int(r["fencing_token"] or 0),
                 "lease_owner": "company-dispatcher",

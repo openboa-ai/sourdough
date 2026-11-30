@@ -11,8 +11,8 @@ from ...foundation.contracts import (
     CapabilityCatalog,
     DeskHandle,
     GatewayClient,
+    InboxItem,
     RuntimeBinding,
-    WakeEnvelope,
 )
 
 # Per-1M-token USD pricing table: (input_usd, cached_input_usd, output_usd).
@@ -95,7 +95,7 @@ class ProviderAdapter(Protocol):
     def run_shift(
         self,
         *,
-        envelope: WakeEnvelope,
+        item: InboxItem,
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,

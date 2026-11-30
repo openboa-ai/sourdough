@@ -1,3 +1,4 @@
+import type { RoutineItem, SubscriptionItem } from "./agents";
 import type { AuditEventItem, RestrictionItem } from "./common";
 
 export interface SystemSafetyProjection {
@@ -166,18 +167,14 @@ export interface SystemAuditProjection {
   as_of_ns: number;
   event_seq: number;
   events: AuditEventItem[];
-  conditions: Array<{
-    condition_id: string;
-    owner_agent_id: string;
-    trigger_kind: string;
-    due_at_ns: number | null;
-    source_identity: string | null;
-    status: string;
-  }>;
+  routines?: RoutineItem[];
+  subscriptions?: SubscriptionItem[];
   active_fences: Array<{
     run_id: string;
     agent_id: string;
-    duty_kind: string;
+    item_id?: string;
+    topic?: string;
+    duty_kind?: string;
     status: string;
     fencing_token: number;
     lease_owner: string | null;

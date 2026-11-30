@@ -1,12 +1,11 @@
 export function detailStatusTone(
   archived: boolean,
-  activeRunStatus: string | undefined,
-  onboardingState: string | null
+  activeRunStatus: string | undefined
 ): "neutral" | "brand" | "warning" | "danger" | "success" {
   if (archived) return "neutral";
   if (activeRunStatus === "running" || activeRunStatus === "working") return "brand";
   if (activeRunStatus === "waiting") return "warning";
-  if (onboardingState === "blocked" || activeRunStatus === "blocked") return "danger";
+  if (activeRunStatus === "blocked") return "danger";
   return "success";
 }
 

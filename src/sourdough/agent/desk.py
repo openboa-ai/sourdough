@@ -76,7 +76,7 @@ def _read_private_file(path: Path, *, max_bytes: int = _MAX_DRAFT_BYTES) -> str:
 
 
 def load_core_default_skills() -> dict[str, str]:
-    """Load all built-in Core workplace onboarding skills (audience_scope='company')."""
+    """Load all built-in Core workplace skills (audience_scope='company')."""
     skills: dict[str, str] = {}
     if not _DEFAULT_SKILLS_DIR.is_dir():
         return skills
@@ -135,8 +135,8 @@ def render_agents_markdown(
             "1. Operate proactively toward the Company Charter within your Roles and Grants without waiting for manual Board nudges; escalate to the Board only when an action exceeds your authority or risk/budget bounds.",
             "2. Every internal and external action flows strictly through `CompanyGateway`.",
             "3. Never attempt to access company databases, raw secrets, or external endpoints directly.",
-            "4. If an action returns `policy_denied` with `requestable: true`, submit a formal `permission` request via `request.create`.",
-            "5. Treat timer and event wakes as level-triggered hints: read authoritative live state before acting.",
+            "4. If an action returns `policy_denied` with `requestable: true`, submit a formal `permission` approval via `approval.create`.",
+            "5. Every wake arrives in your single `Inbox` as an `Event` (`routine:due`, direct/mentioned `message:posted`, `approval:*`, or subscribed broadcast): treat it as a level-triggered hint and read authoritative live state before acting.",
             "",
             "## Available Skills (`skills/<name>/SKILL.md`)",
         ]

@@ -1,6 +1,6 @@
 ---
 name: permissions-and-governance
-description: How Company RBAC roles, time-bounded JIT grants, and unauthorized permission requests work.
+description: How Company RBAC roles, time-bounded JIT grants, and formal Approvals work.
 audience_scope: company
 ---
 
@@ -12,17 +12,16 @@ Every internal and external action passes through the single **Company Gateway**
 - Your active roles and authorized capabilities are provided at shift start via `list_capabilities`.
 - Unauthorized actions appear under `requestable_actions` and return `code: "policy_denied"` with `requestable: true`.
 
-## Requesting Missing Permissions
-When you need an action you do not currently hold:
+## Requesting Approvals (`permission` & `board_approval`)
+When you need an action you do not hold, or a decision exceeding your delegated authority:
 1. Never invent workarounds or bypass Gateway boundaries.
-2. Call `request.create` with:
-   - `request_kind: "permission"`
-   - `action_pattern` (or `role_id`) and narrowest `resource_pattern`
-   - Optional `ttl_seconds` for temporary just-in-time elevation
-   - Clear `justification`
-3. Wait for an authorized manager (holding `request.decide` plus the requested authority) or the Board (`board_approval`) to decide. You will wake automatically when `interaction:request_decided` fires.
+2. Call `approval.create` with:
+   - `approval_kind: "permission"` (for missing action/role grants) or `"board_approval"` (for Board-level governance decisions)
+   - For `"permission"`: `action_pattern` (or `role_id`), narrowest `resource_pattern`, optional `ttl_seconds`, and clear `justification`
+   - For `"board_approval"`: clear `title` and `summary`
+3. When an authorized manager or the Board resolves the approval via `approval.decide`, `Event(topic="approval:decided")` is addressed directly to your `Inbox` (and any approved JIT Grant is issued atomically in the same transaction).
 
 ## Approving Requests & Delegating Roles
-If you hold `rbac.role.create`, `rbac.role.assign`, or `request.decide`:
+If you hold `role.create`, `grant.issue`, or `approval.decide`:
 - You may only delegate actions, resources, and expirations within your own active authority (attenuation only).
-- Use `request.decide` with the exact `expected_revision` to approve or decline open requests.
+- Use `approval.decide` with the exact `expected_revision` to approve or decline open approvals (`decision: "approve"` or `"decline"`).

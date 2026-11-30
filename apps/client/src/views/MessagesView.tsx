@@ -571,8 +571,7 @@ export function MessagesView() {
     data.ceo_thread.ceo_waiting_on
   );
   const sendingCeo =
-    (outbox.intent?.command_type === "channel.post" ||
-      outbox.intent?.command_type === "board.message") &&
+    outbox.intent?.command_type === "channel.post" &&
     (outbox.lifecycle === "submitting" || outbox.lifecycle === "accepted");
   const hasBoardControl =
     data.ceo_thread.writable &&

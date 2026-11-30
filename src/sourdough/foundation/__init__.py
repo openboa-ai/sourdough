@@ -25,6 +25,7 @@ from .contracts import (
     GatewayClient,
     GatewayErrorCode,
     GatewayResponse,
+    InboxItem,
     JournalIntent,
     MaskedSecret,
     PreparedExternalCall,
@@ -33,7 +34,6 @@ from .contracts import (
     RunOutcome,
     RuntimeBinding,
     VerifiedCallContext,
-    WakeEnvelope,
 )
 
 __all__ = [
@@ -59,6 +59,7 @@ __all__ = [
     "GatewayClient",
     "GatewayErrorCode",
     "GatewayResponse",
+    "InboxItem",
     "JournalIntent",
     "MaskedSecret",
     "PreparedExternalCall",
@@ -67,5 +68,4 @@ __all__ = [
     "Runner",
     "RuntimeBinding",
     "VerifiedCallContext",
-    "WakeEnvelope",
 ]

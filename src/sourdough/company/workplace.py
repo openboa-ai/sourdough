@@ -1,4 +1,10 @@
-"""Company founding and Joiner/Mover/Leaver (JML) staffing orchestration."""
+"""Company founding and Joiner/Mover/Leaver (JML) staffing orchestration.
+
+Zero 'onboarding' special path: founding seeds Company Charter, baseline channels, Founder's
+initial Routine (due immediately), and broadcast Subscriptions. Newly hired employees get
+their direct channel, baseline Grants, optional Routine, and start their Event offset at
+latest_event_seq (zero historical replay flood).
+"""
 
 from __future__ import annotations
 
@@ -22,6 +28,8 @@ from .access import (
     retire_principal_record,
     revoke_all_principal_grants,
 )
+from .events import disable_agent_subscriptions, latest_event_seq, upsert_subscription
+from .inbox import cancel_agent_queued_items, interrupt_running_items
 from .interactions import (
     COMPANY_CHARTER_ARTIFACT_ID,
     ensure_channel,
@@ -30,20 +38,15 @@ from .interactions import (
     transfer_artifacts_on_retirement,
 )
 from .ledger import post_balanced_journal
-from .queue import (
-    cancel_agent_queued_envelopes,
-    enqueue_envelope,
-    interrupt_running_envelopes,
-)
-from .triggers import disable_agent_triggers, upsert_trigger_rule
+from .routines import disable_agent_routines, upsert_routine
 
-DEFAULT_OPERATING_CADENCE_SECONDS = 900
+DEFAULT_ROUTINE_INTERVAL_SECONDS = 900
 DEFAULT_COMPANY_MANDATE = (
     "Operate as an autonomous company that creates durable value using allocated capital, "
     "authorized Grants, and installed Domain capabilities without waiting for manual Board prompts. "
-    "Formulate plans, organize and delegate to specialist staff when warranted, maintain a disciplined "
-    "recurring operating rhythm, and escalate to the Board only for decisions that exceed delegated "
-    "authority, budget, or risk boundaries."
+    "Formulate plans, organize and delegate to specialist staff via Messages when warranted, "
+    "maintain a disciplined recurring Routine, and escalate via Approvals only for decisions "
+    "that exceed delegated authority, budget, or risk boundaries."
 )
 
 BOARD_ROLE_ACTIONS: tuple[str, ...] = ("*",)
@@ -64,11 +67,18 @@ FOUNDER_ROLE_ACTIONS: tuple[str, ...] = (
     "channel.read",
     "artifact.publish",
     "artifact.read",
-    "request.create",
-    "request.decide",
-    "request.list",
-    "trigger.manage.self",
-    "trigger.list",
+    "artifact.transfer",
+    "approval.create",
+    "approval.decide",
+    "approval.list",
+    "routine.manage.self",
+    "routine.upsert",
+    "routine.disable",
+    "routine.list",
+    "subscription.manage.self",
+    "subscription.upsert",
+    "subscription.disable",
+    "subscription.list",
     "desk.draft.read",
     "desk.draft.write",
     "desk.draft.list",
@@ -84,11 +94,13 @@ EMPLOYEE_ROLE_ACTIONS: tuple[str, ...] = (
     "channel.read",
     "artifact.publish",
     "artifact.read",
-    "request.create",
-    "request.decide",
-    "request.list",
-    "trigger.manage.self",
-    "trigger.list",
+    "artifact.transfer",
+    "approval.create",
+    "approval.list",
+    "routine.manage.self",
+    "routine.list",
+    "subscription.manage.self",
+    "subscription.list",
     "desk.draft.read",
     "desk.draft.write",
     "desk.draft.list",
@@ -111,17 +123,17 @@ def found_company(
     service_id: str = "service-system",
     initial_capital_minor: int = 0,
     company_mandate: str | None = None,
-    operating_cadence_seconds: int = DEFAULT_OPERATING_CADENCE_SECONDS,
+    routine_interval_seconds: int = DEFAULT_ROUTINE_INTERVAL_SECONDS,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Create company, charter, board, service, founder, baseline roles/channels/triggers, and Day-1 wake."""
+    """Found a company: Charter, principals, roles/grants, channels, initial Routine & Subscriptions."""
     ts = now_ns if now_ns is not None else time_ns()
     cid = (company_id or uuid4().hex).strip()
     clean_name = (company_name or "").strip()
     if not clean_name:
         raise DomainRefused("company_name must be non-empty")
-    if type(operating_cadence_seconds) is not int or operating_cadence_seconds <= 0:
-        raise DomainRefused("operating_cadence_seconds must be a positive integer")
+    if type(routine_interval_seconds) is not int or routine_interval_seconds <= 0:
+        raise DomainRefused("routine_interval_seconds must be a positive integer")
     resolved_mandate = (company_mandate or "").strip() or DEFAULT_COMPANY_MANDATE
 
     company_principal = create_principal(
@@ -267,6 +279,7 @@ def found_company(
         manager_id=board_id,
         runtime_binding=founder_runtime_binding,
         desk_path=founder_desk,
+        last_event_seq=0,
         now_ns=ts,
     )
     issue_grant(
@@ -278,81 +291,47 @@ def found_company(
         enforce_attenuation=False,
         now_ns=ts,
     )
-    upsert_trigger_rule(
+    ensure_channel(
         conn,
         cid,
-        target_agent_id=founder_id,
-        trigger_kind="event",
-        topic_pattern="board:message",
-        label="board_channel_messages",
+        channel_id=f"dm:{founder_id}",
+        kind="direct",
+        name=f"@{founder_id}",
         created_by=board_id,
+        visibility="members",
+        members=(board_id, founder_id),
         now_ns=ts,
     )
-    upsert_trigger_rule(
-        conn,
-        cid,
-        target_agent_id=founder_id,
-        trigger_kind="event",
-        topic_pattern="interaction:request_*",
-        label="interaction_requests",
-        created_by=board_id,
-        now_ns=ts,
-    )
-    upsert_trigger_rule(
-        conn,
-        cid,
-        target_agent_id=founder_id,
-        trigger_kind="event",
-        topic_pattern="interaction:handoff_*",
-        label="interaction_handoffs",
-        created_by=board_id,
-        now_ns=ts,
-    )
-    upsert_trigger_rule(
-        conn,
-        cid,
-        target_agent_id=founder_id,
-        trigger_kind="event",
-        topic_pattern="domain:installed",
-        label="domain_plugins_installed",
-        created_by=board_id,
-        now_ns=ts,
-    )
-    upsert_trigger_rule(
-        conn,
-        cid,
-        target_agent_id=founder_id,
-        trigger_kind="timer",
-        interval_ns=operating_cadence_seconds * 1_000_000_000,
-        misfire_policy="coalesce_single",
-        overlap_policy="buffer_one",
-        label="operating_cadence",
-        created_by=board_id,
-        now_ns=ts,
-    )
-    onboarding_env = enqueue_envelope(
+
+    # Initial broadcast subscriptions (direct target_ids Inbox delivery is built in automatically).
+    upsert_subscription(
         conn,
         cid,
         agent_id=founder_id,
-        source_kind="onboarding",
-        priority_tier=2,
-        resource_ref=f"principal:{founder_id}",
-        payload={
-            "event": "day_one_onboarding",
-            "company_name": clean_name,
-            "role": "founder",
-            "instructions": (
-                "You are the autonomous CEO. Do not wait for Board prompts to start operating. "
-                "Review the Company Charter in AGENTS.md, read relevant core and active-domain skills, "
-                "inspect company capital (ledger.read), #board/#general, and active domain projections. "
-                "Immediately begin executing toward the Charter within your authorized Grants: publish an "
-                "operating plan artifact, initialize needed domain resources, hire/delegate specialist "
-                "employees if warranted, review or tune your armed triggers (trigger.list / trigger.upsert), "
-                "and post a concise execution report to #board. Escalate to the Board only when an action "
-                "exceeds your Grants or risk/budget boundaries."
-            ),
-        },
-        dedupe_key=f"onboarding:{founder_id}",
+        label="board_channel",
+        topic_pattern="message:posted",
+        resource_filter="channel:board",
+        created_by=board_id,
+        now_ns=ts,
+    )
+    upsert_subscription(
+        conn,
+        cid,
+        agent_id=founder_id,
+        label="domains",
+        topic_pattern="domain:installed",
+        created_by=board_id,
+        now_ns=ts,
+    )
+    # Initial Cron Routine due immediately -> emits Event(routine:due) on first tick!
+    initial_routine = upsert_routine(
+        conn,
+        cid,
+        owner_id=founder_id,
+        label="operating",
+        interval_ns=routine_interval_seconds * 1_000_000_000,
+        next_fire_at_ns=ts,
+        created_by=board_id,
         now_ns=ts,
     )
     return {
@@ -361,7 +340,7 @@ def found_company(
         "board": board_principal,
         "service": service_principal,
         "founder": founder_principal,
-        "onboarding_envelope": onboarding_env,
+        "routine": initial_routine,
     }
 
 
@@ -378,14 +357,15 @@ def hire_employee(
     manager_id: str | None = None,
     principal_id: str | None = None,
     extra_direct_grants: Sequence[tuple[str, str]] = (),
-    onboarding_note: str = "",
-    operating_cadence_seconds: int | None = None,
+    routine_interval_seconds: int | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Joiner flow: create agent principal, issue attenuated roles/grants, baseline triggers, Day-1 wake."""
+    """Joiner flow: create agent principal at latest event offset, attenuated Grants, DM channel, optional Routine."""
     ts = now_ns if now_ns is not None else time_ns()
     pid = (principal_id or f"agent-{uuid4().hex[:10]}").strip()
     desk_path = str((store_dir.absolute() / "desks" / pid).absolute())
+    current_seq = latest_event_seq(conn, company_id)
+
     agent = create_principal(
         conn,
         company_id=company_id,
@@ -396,6 +376,7 @@ def hire_employee(
         manager_id=manager_id or hired_by,
         runtime_binding=runtime_binding,
         desk_path=desk_path,
+        last_event_seq=current_seq,
         now_ns=ts,
     )
 
@@ -431,64 +412,38 @@ def hire_employee(
             )
         )
 
-    upsert_trigger_rule(
+    dm_channel = ensure_channel(
         conn,
         company_id,
-        target_agent_id=pid,
-        trigger_kind="event",
-        topic_pattern="interaction:request_*",
-        label="interaction_requests",
+        channel_id=f"dm:{pid}",
+        kind="direct",
+        name=f"@{pid}",
         created_by=hired_by,
-        start_from_latest_event=True,
+        visibility="members",
+        members=(hired_by, pid),
         now_ns=ts,
     )
-    upsert_trigger_rule(
-        conn,
-        company_id,
-        target_agent_id=pid,
-        trigger_kind="event",
-        topic_pattern="interaction:handoff_*",
-        label="interaction_handoffs",
-        created_by=hired_by,
-        start_from_latest_event=True,
-        now_ns=ts,
-    )
-    if operating_cadence_seconds is not None:
-        if type(operating_cadence_seconds) is not int or operating_cadence_seconds <= 0:
-            raise DomainRefused("operating_cadence_seconds must be a positive integer")
-        upsert_trigger_rule(
+
+    seeded_routine = None
+    if routine_interval_seconds is not None:
+        if type(routine_interval_seconds) is not int or routine_interval_seconds <= 0:
+            raise DomainRefused("routine_interval_seconds must be a positive integer")
+        seeded_routine = upsert_routine(
             conn,
             company_id,
-            target_agent_id=pid,
-            trigger_kind="timer",
-            interval_ns=operating_cadence_seconds * 1_000_000_000,
-            misfire_policy="coalesce_single",
-            overlap_policy="buffer_one",
-            label="operating_cadence",
+            owner_id=pid,
+            label="operating",
+            interval_ns=routine_interval_seconds * 1_000_000_000,
+            next_fire_at_ns=ts,
             created_by=hired_by,
             now_ns=ts,
         )
 
-    onboarding_env = enqueue_envelope(
-        conn,
-        company_id,
-        agent_id=pid,
-        source_kind="onboarding",
-        priority_tier=2,
-        resource_ref=f"principal:{pid}",
-        payload={
-            "event": "day_one_onboarding",
-            "hired_by": hired_by,
-            "roles": list(role_names),
-            "note": onboarding_note,
-        },
-        dedupe_key=f"onboarding:{pid}",
-        now_ns=ts,
-    )
     return {
         "principal": agent,
         "grants": grants,
-        "onboarding_envelope": onboarding_env,
+        "dm_channel": dm_channel,
+        "routine": seeded_routine,
     }
 
 
@@ -499,13 +454,16 @@ def change_employee_role(
     changed_by: str,
     principal_id: str,
     new_role_names: Sequence[str],
+    new_title: str | None = None,
+    new_manager_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Mover flow: delta-revoke replaced role grants and issue new role grants under attenuation."""
+    """Mover flow: delta role reconciliation (revoke replaced roles, issue new ones under attenuation)."""
     ts = now_ns if now_ns is not None else time_ns()
-    target = get_principal(conn, company_id, principal_id)
-    if target["kind"] != "agent" or target["status"] != "active":
-        raise DomainRefused(f"Active agent not found: {principal_id}")
+    agent = get_principal(conn, company_id, principal_id)
+    if agent["kind"] != "agent" or agent["status"] != "active":
+        raise DomainRefused(f"Cannot change roles for non-active agent: {principal_id}")
+
     changer = get_principal(conn, company_id, changed_by)
     enforce_atten = changer["kind"] not in ("board", "company", "service")
 
@@ -522,26 +480,36 @@ def change_employee_role(
     }
 
     revoked_count = 0
-    for old_role_id in sorted(current_role_ids - set(desired_roles)):
+    for rid in current_role_ids - set(desired_roles):
         revoked_count += revoke_all_principal_grants(
-            conn, company_id, principal_id, role_id=old_role_id, now_ns=ts
+            conn, company_id, principal_id, role_id=rid, now_ns=ts
         )
 
     added_grants: list[dict[str, Any]] = []
-    for new_role_id in sorted(set(desired_roles) - current_role_ids):
+    for rid in set(desired_roles) - current_role_ids:
         added_grants.append(
             issue_grant(
                 conn,
                 company_id,
                 principal_id=principal_id,
                 granted_by=changed_by,
-                role_id=new_role_id,
+                role_id=rid,
                 enforce_attenuation=enforce_atten,
                 now_ns=ts,
             )
         )
+
+    if new_title is not None or new_manager_id is not None:
+        conn.execute(
+            """UPDATE principal
+                  SET title = COALESCE(?, title),
+                      manager_id = COALESCE(?, manager_id)
+                WHERE company_id = ? AND principal_id = ?""",
+            (new_title, new_manager_id, company_id, principal_id),
+        )
+
     return {
-        "principal_id": principal_id,
+        "principal": get_principal(conn, company_id, principal_id),
         "revoked_role_grants": revoked_count,
         "added_grants": added_grants,
         "active_roles": sorted(r["name"] for r in desired_roles.values()),
@@ -557,7 +525,7 @@ def retire_employee(
     custodian_fallback_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Leaver flow: retire principal, revoke grants, disable triggers, cancel/interrupt work, preserve artifacts."""
+    """Leaver flow: retire principal, revoke grants, disable routines/subscriptions, cancel/interrupt inbox, preserve artifacts."""
     ts = now_ns if now_ns is not None else time_ns()
     target = get_principal(conn, company_id, principal_id)
     if target["kind"] != "agent":
@@ -572,13 +540,16 @@ def retire_employee(
     revoked_grants = revoke_all_principal_grants(
         conn, company_id, principal_id, now_ns=ts
     )
-    disabled_triggers = disable_agent_triggers(
+    disabled_routines = disable_agent_routines(
         conn, company_id, principal_id, now_ns=ts
     )
-    cancelled_queued = cancel_agent_queued_envelopes(
+    disabled_subscriptions = disable_agent_subscriptions(
         conn, company_id, principal_id, now_ns=ts
     )
-    interrupted_runs = interrupt_running_envelopes(
+    cancelled_queued = cancel_agent_queued_items(
+        conn, company_id, principal_id, now_ns=ts
+    )
+    interrupted_runs = interrupt_running_items(
         conn,
         company_id,
         cause_category="retirement",
@@ -596,7 +567,8 @@ def retire_employee(
         "principal": retired,
         "retired_by": retired_by,
         "revoked_grants": revoked_grants,
-        "disabled_triggers": disabled_triggers,
+        "disabled_routines": disabled_routines,
+        "disabled_subscriptions": disabled_subscriptions,
         "cancelled_queued": cancelled_queued,
         "interrupted_runs": interrupted_runs,
         "transferred_artifacts": transferred_artifacts,
@@ -638,7 +610,7 @@ def build_desk_projection_spec(
 __all__ = [
     "BOARD_ROLE_ACTIONS",
     "DEFAULT_COMPANY_MANDATE",
-    "DEFAULT_OPERATING_CADENCE_SECONDS",
+    "DEFAULT_ROUTINE_INTERVAL_SECONDS",
     "EMPLOYEE_ROLE_ACTIONS",
     "FOUNDER_ROLE_ACTIONS",
     "build_desk_projection_spec",

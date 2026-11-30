@@ -1,7 +1,8 @@
--- Canonical clean-sheet v1 Sourdough Core OS schema (15 STRICT SQLite tables).
+-- Canonical Sourdough Core OS schema (16 normalized STRICT SQLite tables).
+-- Routine (Cron) -> Event Bus (Append-Only Log + Stateless Filters) -> Inbox (Single Actor Mailbox per Agent).
 
 -- ============================================================================
--- PRIMITIVE 1: IDENTITY & POLICY (Part 1: principal, role)
+-- 1. IDENTITY & POLICY (Part 1: principal, role)
 -- ============================================================================
 
 CREATE TABLE principal (
@@ -15,6 +16,7 @@ CREATE TABLE principal (
     runtime_binding_json TEXT,
     desk_path            TEXT,
     next_fencing_token   INTEGER NOT NULL DEFAULT 1 CHECK (next_fencing_token >= 1),
+    last_event_seq       INTEGER NOT NULL DEFAULT 0 CHECK (last_event_seq >= 0),
     metadata_json        TEXT NOT NULL DEFAULT '{}',
     created_at_ns        INTEGER NOT NULL,
     retired_at_ns        INTEGER
@@ -35,7 +37,7 @@ CREATE TABLE role (
 ) STRICT;
 
 -- ============================================================================
--- PRIMITIVE 5: INTERACTION (channel, artifact, request, message)
+-- 5. COMMUNICATION, ASSETS & GOVERNANCE (channel, artifact, message, approval)
 -- ============================================================================
 
 CREATE TABLE channel (
@@ -71,30 +73,29 @@ CREATE TABLE artifact (
 CREATE INDEX idx_artifact_custodian
     ON artifact(company_id, custodian_id, kind);
 
-CREATE TABLE request (
-    request_id          TEXT PRIMARY KEY,
+-- Governance approvals strictly for atomic permission grants and Board decisions.
+-- All agent-to-agent collaboration flows exclusively through channel messages.
+CREATE TABLE approval (
+    approval_id         TEXT PRIMARY KEY,
     company_id          TEXT NOT NULL REFERENCES principal(principal_id),
-    request_kind        TEXT NOT NULL CHECK (request_kind IN ('peer_request', 'handoff', 'permission', 'board_approval')),
+    approval_kind       TEXT NOT NULL CHECK (approval_kind IN ('permission', 'board_approval')),
     requester_id        TEXT NOT NULL REFERENCES principal(principal_id),
     target_principal_id TEXT REFERENCES principal(principal_id),
-    channel_id          TEXT REFERENCES channel(channel_id),
-    artifact_id         TEXT REFERENCES artifact(artifact_id),
-    status              TEXT NOT NULL CHECK (status IN ('open', 'accepted', 'answered', 'declined', 'withdrawn', 'expired', 'cancelled')) DEFAULT 'open',
+    status              TEXT NOT NULL CHECK (status IN ('open', 'approved', 'declined', 'withdrawn', 'cancelled')) DEFAULT 'open',
     revision            INTEGER NOT NULL DEFAULT 1,
-    hop_count           INTEGER NOT NULL DEFAULT 0,
     payload_json        TEXT NOT NULL DEFAULT '{}',
     resolution_json     TEXT,
     decided_by          TEXT REFERENCES principal(principal_id),
-    expires_at_ns       INTEGER,
     created_at_ns       INTEGER NOT NULL,
     updated_at_ns       INTEGER NOT NULL
 ) STRICT;
 
-CREATE INDEX idx_request_target
-    ON request(company_id, target_principal_id, status, request_kind);
-CREATE INDEX idx_request_requester
-    ON request(company_id, requester_id, status);
+CREATE INDEX idx_approval_target
+    ON approval(company_id, target_principal_id, status, approval_kind);
+CREATE INDEX idx_approval_requester
+    ON approval(company_id, requester_id, status);
 
+-- Single unified message path across board, project, and direct channels.
 CREATE TABLE message (
     message_id    TEXT PRIMARY KEY,
     company_id    TEXT NOT NULL REFERENCES principal(principal_id),
@@ -103,7 +104,6 @@ CREATE TABLE message (
     reply_to_id   TEXT REFERENCES message(message_id),
     body          TEXT NOT NULL,
     artifact_id   TEXT REFERENCES artifact(artifact_id),
-    wake_policy   TEXT NOT NULL CHECK (wake_policy IN ('default', 'notify_only')) DEFAULT 'notify_only',
     created_at_ns INTEGER NOT NULL
 ) STRICT;
 
@@ -111,7 +111,7 @@ CREATE INDEX idx_message_channel
     ON message(company_id, channel_id, created_at_ns);
 
 -- ============================================================================
--- PRIMITIVE 1: IDENTITY & POLICY (Part 2: grant, pause)
+-- 1. IDENTITY & POLICY (Part 2: grant, pause)
 -- ============================================================================
 
 CREATE TABLE "grant" (
@@ -122,7 +122,7 @@ CREATE TABLE "grant" (
     action_pattern   TEXT,
     resource_pattern TEXT NOT NULL DEFAULT '*',
     granted_by       TEXT NOT NULL REFERENCES principal(principal_id),
-    request_id       TEXT REFERENCES request(request_id),
+    approval_id      TEXT REFERENCES approval(approval_id),
     expires_at_ns    INTEGER,
     revoked_at_ns    INTEGER,
     created_at_ns    INTEGER NOT NULL,
@@ -150,7 +150,7 @@ CREATE INDEX idx_pause_active
     ON pause(company_id, status, scope_ref);
 
 -- ============================================================================
--- PRIMITIVE 2: GATEWAY + VAULT (gateway_call; Host CompanyVault outside SQLite)
+-- 2. GATEWAY + VAULT (gateway_call; Host CompanyVault outside SQLite)
 -- ============================================================================
 
 CREATE TABLE gateway_call (
@@ -181,23 +181,24 @@ CREATE INDEX idx_gateway_call_outbox
     WHERE effect_state IN ('prepared', 'dispatch_started', 'outcome_unknown');
 
 -- ============================================================================
--- PRIMITIVE 4: EVENT & TRIGGER (event, trigger_rule)
+-- 4. ROUTINE (Cron) & EVENT BUS (Append-Only Log + Stateless Subscription Filters)
 -- ============================================================================
 
 CREATE TABLE event (
-    seq               INTEGER PRIMARY KEY AUTOINCREMENT,
-    event_id          TEXT NOT NULL,
-    company_id        TEXT NOT NULL REFERENCES principal(principal_id),
-    topic             TEXT NOT NULL,
-    producer_domain   TEXT NOT NULL,
-    producer_actor_id TEXT REFERENCES principal(principal_id),
-    resource_ref      TEXT NOT NULL DEFAULT '',
-    source_event_id   TEXT,
-    correlation_id    TEXT NOT NULL,
-    causation_id      TEXT,
-    loop_depth        INTEGER NOT NULL DEFAULT 0,
-    payload_json      TEXT NOT NULL DEFAULT '{}',
-    occurred_at_ns    INTEGER NOT NULL,
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id        TEXT NOT NULL,
+    company_id      TEXT NOT NULL REFERENCES principal(principal_id),
+    topic           TEXT NOT NULL,
+    producer_domain TEXT NOT NULL,
+    actor_id        TEXT REFERENCES principal(principal_id),
+    resource_ref    TEXT NOT NULL DEFAULT '',
+    target_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_event_id TEXT,
+    correlation_id  TEXT NOT NULL,
+    causation_id    TEXT,
+    loop_depth      INTEGER NOT NULL DEFAULT 0,
+    payload_json    TEXT NOT NULL DEFAULT '{}',
+    occurred_at_ns  INTEGER NOT NULL,
     UNIQUE (company_id, event_id)
 ) STRICT;
 
@@ -207,50 +208,59 @@ CREATE UNIQUE INDEX idx_event_source_dedupe
 CREATE INDEX idx_event_topic_seq
     ON event(company_id, topic, seq);
 
-CREATE TABLE trigger_rule (
-    trigger_id      TEXT PRIMARY KEY,
+-- Cron-style schedule producer: emits Event(topic='routine:due') when due.
+-- Missed intervals during Pause automatically coalesce to 1 catch-up event.
+CREATE TABLE routine (
+    routine_id      TEXT PRIMARY KEY,
     company_id      TEXT NOT NULL REFERENCES principal(principal_id),
-    target_agent_id TEXT NOT NULL REFERENCES principal(principal_id),
-    trigger_kind    TEXT NOT NULL CHECK (trigger_kind IN ('timer', 'event')),
-    rule_revision   INTEGER NOT NULL DEFAULT 1,
-    enabled         INTEGER NOT NULL CHECK (enabled IN (0, 1)) DEFAULT 1,
-    topic_pattern   TEXT,
-    resource_filter TEXT,
-    last_event_seq  INTEGER NOT NULL DEFAULT 0,
-    next_fire_at_ns INTEGER,
-    interval_ns     INTEGER,
-    cooldown_ns     INTEGER,
-    max_fires       INTEGER,
-    fire_count      INTEGER NOT NULL DEFAULT 0,
-    expires_at_ns   INTEGER,
-    misfire_policy  TEXT NOT NULL CHECK (misfire_policy IN ('coalesce_single', 'skip_missed')) DEFAULT 'coalesce_single',
-    overlap_policy  TEXT NOT NULL CHECK (overlap_policy IN ('buffer_one', 'skip')) DEFAULT 'buffer_one',
+    owner_id        TEXT NOT NULL REFERENCES principal(principal_id),
     label           TEXT NOT NULL,
+    enabled         INTEGER NOT NULL CHECK (enabled IN (0, 1)) DEFAULT 1,
+    interval_ns     INTEGER NOT NULL CHECK (interval_ns > 0),
+    next_fire_at_ns INTEGER NOT NULL,
+    fire_count      INTEGER NOT NULL DEFAULT 0,
     created_by      TEXT NOT NULL REFERENCES principal(principal_id),
     created_at_ns   INTEGER NOT NULL,
-    updated_at_ns   INTEGER NOT NULL
+    updated_at_ns   INTEGER NOT NULL,
+    UNIQUE (company_id, owner_id, label)
 ) STRICT;
 
-CREATE INDEX idx_trigger_active
-    ON trigger_rule(company_id, enabled, trigger_kind, next_fire_at_ns);
-CREATE INDEX idx_trigger_agent
-    ON trigger_rule(company_id, target_agent_id, enabled);
+CREATE INDEX idx_routine_due
+    ON routine(company_id, enabled, next_fire_at_ns);
+
+-- Stateless broadcast subscription filters per agent.
+-- Consumer offset lives 1-per-agent on principal.last_event_seq; direct target_ids
+-- delivery is built into every agent's single Inbox automatically.
+CREATE TABLE subscription (
+    subscription_id TEXT PRIMARY KEY,
+    company_id      TEXT NOT NULL REFERENCES principal(principal_id),
+    agent_id        TEXT NOT NULL REFERENCES principal(principal_id),
+    label           TEXT NOT NULL,
+    enabled         INTEGER NOT NULL CHECK (enabled IN (0, 1)) DEFAULT 1,
+    topic_pattern   TEXT NOT NULL,
+    resource_filter TEXT,
+    created_by      TEXT NOT NULL REFERENCES principal(principal_id),
+    created_at_ns   INTEGER NOT NULL,
+    updated_at_ns   INTEGER NOT NULL,
+    UNIQUE (company_id, agent_id, label)
+) STRICT;
+
+CREATE INDEX idx_subscription_agent
+    ON subscription(company_id, agent_id, enabled);
 
 -- ============================================================================
--- PRIMITIVE 3: AGENT QUEUE (agent_queue; Desk is FS, Runner is stateless)
+-- 3. AGENT INBOX (Single Actor Mailbox per Agent; Desk is FS, Runner is stateless)
+-- Every inbox item references a committed Event row; at most one item per (agent, event).
 -- ============================================================================
 
-CREATE TABLE agent_queue (
-    envelope_id          TEXT PRIMARY KEY,
+CREATE TABLE inbox (
+    item_id              TEXT PRIMARY KEY,
     company_id           TEXT NOT NULL REFERENCES principal(principal_id),
     agent_id             TEXT NOT NULL REFERENCES principal(principal_id),
-    source_kind          TEXT NOT NULL CHECK (source_kind IN ('onboarding', 'board_message', 'peer_message', 'request', 'handoff', 'timer', 'domain_event')),
+    event_id             TEXT NOT NULL,
+    topic                TEXT NOT NULL,
     priority_tier        INTEGER NOT NULL CHECK (priority_tier BETWEEN 0 AND 4),
     state                TEXT NOT NULL CHECK (state IN ('queued', 'running', 'waiting', 'done', 'failed', 'cancelled', 'dead_letter')) DEFAULT 'queued',
-    dedupe_key           TEXT,
-    trigger_id           TEXT REFERENCES trigger_rule(trigger_id),
-    trigger_revision     INTEGER,
-    occurrence_key       TEXT,
     resource_ref         TEXT NOT NULL DEFAULT '',
     payload_json         TEXT NOT NULL DEFAULT '{}',
     correlation_id       TEXT NOT NULL,
@@ -264,26 +274,22 @@ CREATE TABLE agent_queue (
     private_desk_tainted INTEGER NOT NULL DEFAULT 0 CHECK (private_desk_tainted IN (0, 1)),
     last_error           TEXT,
     created_at_ns        INTEGER NOT NULL,
-    updated_at_ns        INTEGER NOT NULL
+    updated_at_ns        INTEGER NOT NULL,
+    FOREIGN KEY (company_id, event_id) REFERENCES event(company_id, event_id),
+    UNIQUE (company_id, agent_id, event_id)
 ) STRICT;
 
-CREATE UNIQUE INDEX idx_agent_queue_one_running
-    ON agent_queue(company_id, agent_id)
+CREATE UNIQUE INDEX idx_inbox_one_running
+    ON inbox(company_id, agent_id)
     WHERE state = 'running';
-CREATE UNIQUE INDEX idx_agent_queue_queued_dedupe
-    ON agent_queue(company_id, agent_id, dedupe_key)
-    WHERE state = 'queued' AND dedupe_key IS NOT NULL;
-CREATE UNIQUE INDEX idx_agent_queue_trigger_occ
-    ON agent_queue(trigger_id, occurrence_key)
-    WHERE trigger_id IS NOT NULL AND occurrence_key IS NOT NULL;
-CREATE INDEX idx_agent_queue_claim
-    ON agent_queue(company_id, agent_id, state, priority_tier, next_attempt_at_ns, created_at_ns);
-CREATE INDEX idx_agent_queue_run
-    ON agent_queue(company_id, run_id)
+CREATE INDEX idx_inbox_claim
+    ON inbox(company_id, agent_id, state, priority_tier, next_attempt_at_ns, created_at_ns);
+CREATE INDEX idx_inbox_run
+    ON inbox(company_id, run_id)
     WHERE run_id IS NOT NULL;
 
 -- ============================================================================
--- PRIMITIVE 6: LEDGER (journal)
+-- 6. LEDGER (journal)
 -- ============================================================================
 
 CREATE TABLE journal (
@@ -311,7 +317,7 @@ CREATE INDEX idx_journal_account
     ON journal(company_id, account, posted_at_ns);
 
 -- ============================================================================
--- PRIMITIVE 7: EXTERNAL PLUGIN (connector, domain_plugin)
+-- 7. EXTERNAL PLUGIN (connector, domain_plugin)
 -- ============================================================================
 
 CREATE TABLE connector (

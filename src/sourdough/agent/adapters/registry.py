@@ -10,8 +10,8 @@ from ...foundation.contracts import (
     CapabilityCatalog,
     DeskHandle,
     GatewayClient,
+    InboxItem,
     RuntimeBinding,
-    WakeEnvelope,
 )
 from .codex_cli import CodexCliAdapter
 from .gemini_cli import GeminiCliAdapter
@@ -19,7 +19,7 @@ from .protocol import AdapterTurnOutput, ProviderAdapter
 from .proxy_http import CompanyProxyAdapter
 
 ScriptedHandler = Callable[
-    [WakeEnvelope, GatewayClient, DeskHandle, RuntimeBinding, CapabilityCatalog],
+    [InboxItem, GatewayClient, DeskHandle, RuntimeBinding, CapabilityCatalog],
     AdapterTurnOutput,
 ]
 
@@ -35,7 +35,7 @@ class ScriptedAdapter:
     def run_shift(
         self,
         *,
-        envelope: WakeEnvelope,
+        item: InboxItem,
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
@@ -47,7 +47,7 @@ class ScriptedAdapter:
         _ = (system_prompt, user_prompt)
         if cancel_event.is_set():
             return AdapterTurnOutput(status="interrupted", error_code="paused")
-        return self._handler(envelope, gateway, desk, binding, capabilities)
+        return self._handler(item, gateway, desk, binding, capabilities)
 
 
 class AdapterRegistry:

@@ -19,16 +19,18 @@ from sourdough.company import (
     CompanyLLMProxy,
     InMemoryCompanyVault,
     access,
-    queue,
+    events,
+    inbox,
+    routines,
     workplace,
 )
 from sourdough.errors import AuthorizationRefused, DomainRefused
 from sourdough.external import SandboxVenueConnector, TradingDomain
 from sourdough.foundation.contracts import (
     CallerPrincipal,
+    InboxItem,
     MaskedSecret,
     RuntimeBinding,
-    WakeEnvelope,
 )
 from sourdough.foundation.storage import (
     configure_writer_connection,
@@ -53,6 +55,7 @@ class TestGatewayAndAccess(unittest.TestCase):
             }
         )
         self.gw = CompanyGateway(conn=self.conn, store_dir=self.root, vault=self.vault)
+        self.t0 = time_ns()
         with write_tx(self.conn):
             founded = workplace.found_company(
                 self.conn,
@@ -65,6 +68,7 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "profile_id": "default",
                 },
                 initial_capital_minor=50_000_000,
+                now_ns=self.t0,
             )
         self.company_id = founded["company"]["principal_id"]
         self.board_id = founded["board"]["principal_id"]
@@ -75,21 +79,29 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.conn.close()
         self._tmp.cleanup()
 
-    def _claim_founder_actor(self) -> tuple[WakeEnvelope, CallerPrincipal]:
+    def _claim_founder_actor(self) -> tuple[InboxItem, CallerPrincipal]:
+        ts = time_ns()
         with write_tx(self.conn):
-            claimed = queue.claim_next_envelope(
-                self.conn, self.company_id, agent_id=self.founder_id
+            routines.RoutineScheduler().tick(self.conn, self.company_id, now_ns=ts)
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=ts,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=self.founder_id, now_ns=ts
             )
         assert claimed is not None
-        env, _ = claimed
+        item, _ = claimed
         actor = CallerPrincipal(
             company_id=self.company_id,
             principal_id=self.founder_id,
             kind="agent",
-            run_id=env.run_id,
-            fencing_token=env.fencing_token,
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
         )
-        return env, actor
+        return item, actor
 
     def test_zero_cross_grant_splicing_and_role_resource_intersection(self) -> None:
         with write_tx(self.conn):
@@ -256,6 +268,92 @@ class TestGatewayAndAccess(unittest.TestCase):
             )
         )
 
+    def test_subscription_grant_scope_and_wildcard_prohibition(self) -> None:
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        with write_tx(self.conn):
+            restricted_role = access.create_role(
+                self.conn,
+                self.company_id,
+                name="minimal_clerk",
+                action_patterns=("subscription.manage.self", "subscription.list"),
+                created_by=self.board_id,
+            )
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Clerk",
+                title="Clerk",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=(restricted_role["name"],),
+                principal_id="agent-clerk",
+                routine_interval_seconds=60,
+                now_ns=self.t0,
+            )
+            clerk_id = hired["principal"]["principal_id"]
+            routines.RoutineScheduler().tick(
+                self.conn, self.company_id, now_ns=self.t0 + 1
+            )
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 1,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=clerk_id, now_ns=self.t0 + 1
+            )
+        assert claimed is not None
+        item, _ = claimed
+        clerk = CallerPrincipal(
+            self.company_id,
+            clerk_id,
+            "agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+
+        # Subscribing to domain topic without domain.projection.read grant -> policy_denied!
+        denied_dom = self.gw.call(
+            clerk,
+            "subscription.upsert",
+            {"label": "watch", "topic_pattern": "trading:order_filled"},
+            call_id="c-sub-deny-dom",
+        )
+        self.assertFalse(denied_dom.ok)
+        self.assertEqual(denied_dom.code, "policy_denied")
+
+        # Subscribing to channel without channel.read grant -> policy_denied!
+        denied_ch = self.gw.call(
+            clerk,
+            "subscription.upsert",
+            {
+                "label": "board_snoop",
+                "topic_pattern": "message:posted",
+                "resource_filter": "channel:board",
+            },
+            call_id="c-sub-deny-ch",
+        )
+        self.assertFalse(denied_ch.ok)
+        self.assertEqual(denied_ch.code, "policy_denied")
+
+        # Wildcard '*' broadcast subscription is strictly forbidden even for Founder/Board!
+        bad_wild = self.gw.call(
+            self.board,
+            "subscription.upsert",
+            {"agent_id": clerk_id, "label": "all", "topic_pattern": "*"},
+            call_id="c-sub-wild",
+        )
+        self.assertFalse(bad_wild.ok)
+
     def test_private_desk_taint_blocks_external_write_sink_but_skill_read_does_not(
         self,
     ) -> None:
@@ -291,8 +389,10 @@ class TestGatewayAndAccess(unittest.TestCase):
             domain_skills=self.gw.collect_domain_skills(),
         )
 
-        env, actor = self._claim_founder_actor()
-        desk = LocalDeskHandle.open_for_run(Path(founder_info["desk_path"]), env.run_id)
+        item, actor = self._claim_founder_actor()
+        desk = LocalDeskHandle.open_for_run(
+            Path(founder_info["desk_path"]), item.run_id
+        )
         # Reading company-scope skill via DeskHandle MUST NOT taint the run.
         skill_text = desk.read_skill("trading-desk")
         self.assertIn("Trading Desk Operating Procedure", skill_text)
@@ -352,8 +452,8 @@ class TestGatewayAndAccess(unittest.TestCase):
             self.company_id,
             self.founder_id,
             "agent",
-            run_id=env.run_id,
-            fencing_token=env.fencing_token + 99,
+            run_id=item.run_id,
+            fencing_token=item.fencing_token + 99,
         )
         fenced = self.gw.call(stale, "company.status", {}, call_id="c-fenced")
         self.assertFalse(fenced.ok)
@@ -439,18 +539,18 @@ class TestGatewayAndAccess(unittest.TestCase):
         url = proxy.start()
         try:
             adapter = CompanyProxyAdapter(proxy_base_url=url)
-            env, actor = self._claim_founder_actor()
+            item, actor = self._claim_founder_actor()
             founder_info = access.get_principal(
                 self.conn, self.company_id, self.founder_id
             )
             desk = LocalDeskHandle.open_for_run(
-                Path(founder_info["desk_path"]), env.run_id
+                Path(founder_info["desk_path"]), item.run_id
             )
             gw_client = DirectGatewayClient(self.gw, actor)
             binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy", "default")
 
             out = adapter.run_shift(
-                envelope=env,
+                item=item,
                 gateway=gw_client,
                 desk=desk,
                 binding=binding,
@@ -471,7 +571,7 @@ class TestGatewayAndAccess(unittest.TestCase):
                 call_id="c-proxy-pause",
             )
             paused_out = adapter.run_shift(
-                envelope=env,
+                item=item,
                 gateway=gw_client,
                 desk=desk,
                 binding=binding,

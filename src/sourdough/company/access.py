@@ -90,6 +90,7 @@ def create_principal(
     manager_id: str | None = None,
     runtime_binding: Mapping[str, Any] | None = None,
     desk_path: str | None = None,
+    last_event_seq: int = 0,
     metadata: Mapping[str, Any] | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
@@ -108,8 +109,8 @@ def create_principal(
         """INSERT INTO principal (
                principal_id, company_id, kind, display_name, title, manager_id,
                status, runtime_binding_json, desk_path, next_fencing_token,
-               metadata_json, created_at_ns, retired_at_ns
-           ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, ?, ?, NULL)""",
+               last_event_seq, metadata_json, created_at_ns, retired_at_ns
+           ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, ?, ?, ?, NULL)""",
         (
             pid,
             company_id,
@@ -119,11 +120,27 @@ def create_principal(
             manager_id,
             binding_json,
             desk_path,
+            max(0, int(last_event_seq)),
             meta_json,
             ts,
         ),
     )
     return get_principal(conn, company_id, pid)
+
+
+def advance_principal_event_seq(
+    conn: sqlite3.Connection,
+    company_id: str,
+    principal_id: str,
+    last_event_seq: int,
+) -> None:
+    """Advance an agent's single consumer offset monotonically."""
+    conn.execute(
+        """UPDATE principal
+              SET last_event_seq = MAX(last_event_seq, ?)
+            WHERE company_id = ? AND principal_id = ?""",
+        (max(0, int(last_event_seq)), company_id, principal_id),
+    )
 
 
 def get_principal(
@@ -396,7 +413,7 @@ def issue_grant(
     role_id: str | None = None,
     action_pattern: str | None = None,
     resource_pattern: str = "*",
-    request_id: str | None = None,
+    approval_id: str | None = None,
     expires_at_ns: int | None = None,
     enforce_attenuation: bool = True,
     grant_id: str | None = None,
@@ -446,7 +463,7 @@ def issue_grant(
     conn.execute(
         """INSERT INTO "grant" (
                grant_id, company_id, principal_id, role_id, action_pattern,
-               resource_pattern, granted_by, request_id, expires_at_ns,
+               resource_pattern, granted_by, approval_id, expires_at_ns,
                revoked_at_ns, created_at_ns
            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
         (
@@ -457,7 +474,7 @@ def issue_grant(
             action_pattern,
             res_pat,
             granted_by,
-            request_id,
+            approval_id,
             expires_at_ns,
             ts,
         ),
@@ -712,6 +729,7 @@ def list_pauses(
 
 __all__ = [
     "activate_pause",
+    "advance_principal_event_seq",
     "create_principal",
     "create_role",
     "evaluate_grant",

@@ -18,8 +18,8 @@ from ...foundation.contracts import (
     CapabilityCatalog,
     DeskHandle,
     GatewayClient,
+    InboxItem,
     RuntimeBinding,
-    WakeEnvelope,
 )
 from .protocol import AdapterTurnOutput, estimate_model_cost_minor
 
@@ -105,7 +105,7 @@ class CompanyProxyAdapter:
     def run_shift(
         self,
         *,
-        envelope: WakeEnvelope,
+        item: InboxItem,
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
@@ -145,9 +145,9 @@ class CompanyProxyAdapter:
             try:
                 reply = self._post_inference(
                     {
-                        "company_id": envelope.company_id,
-                        "agent_id": envelope.agent_id,
-                        "run_id": envelope.run_id,
+                        "company_id": item.company_id,
+                        "agent_id": item.agent_id,
+                        "run_id": item.run_id,
                         "provider": binding.provider,
                         "model": binding.model,
                         "messages": messages,

@@ -1,12 +1,19 @@
-"""Zone 2: Company Core OS — Identity/Policy, Gateway+Vault, Queue, Triggers, Interactions, Ledger, Control Plane."""
+"""Zone 2: Company OS (Identity, Gateway+Vault, Routine, EventBus, Inbox, Interactions, Ledger, Control Plane)."""
 
-from . import access, interactions, ledger, queue, triggers, workplace
+from . import (
+    access,
+    events,
+    inbox,
+    interactions,
+    ledger,
+    routines,
+    workplace,
+)
 from .control_plane import (
     ClientWebBridge,
     CompanyDaemon,
     ControlPlaneClient,
     WebBridgeInfo,
-    default_socket_dir,
     default_socket_path,
 )
 from .gateway import CompanyGateway
@@ -23,11 +30,11 @@ __all__ = [
     "InMemoryCompanyVault",
     "WebBridgeInfo",
     "access",
-    "default_socket_dir",
     "default_socket_path",
+    "events",
+    "inbox",
     "interactions",
     "ledger",
-    "queue",
-    "triggers",
+    "routines",
     "workplace",
 ]

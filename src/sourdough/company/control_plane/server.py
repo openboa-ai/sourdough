@@ -17,7 +17,7 @@ from uuid import uuid4
 from ...errors import DomainRefused
 from ...foundation.contracts import CallerPrincipal
 from ...foundation.storage.db import scoped_reader
-from .. import access, triggers
+from .. import access, events
 from ..gateway import CompanyGateway
 from . import projections
 from .protocol import (
@@ -40,9 +40,7 @@ _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
     "restriction.activate": "pause.activate",
     "restriction.release": "pause.release",
     "channel.post": "channel.post",
-    "board.message": "channel.post",
-    "request.decide": "request.decide",
-    "approval.decide": "request.decide",
+    "approval.decide": "approval.decide",
     "principal.hire": "principal.hire",
     "principal.role_change": "principal.role_change",
     "principal.retire": "principal.retire",
@@ -238,6 +236,7 @@ class CompanyDaemon:
                     daemon_pid=os.getpid(),
                     principal_id=principal,
                     resident_health=health,
+                    artifact_dir=self._store_path.parent / "artifacts",
                 )
             self._write_json(conn, 200, meta, deadline=deadline)
             return
@@ -247,13 +246,13 @@ class CompanyDaemon:
             limit = min(MAX_EVENTS_BATCH, max(1, int((qs.get("limit") or ["100"])[0])))
             wait_ms = min(10_000, max(0, int((qs.get("wait_ms") or ["0"])[0])))
             wait_until = monotonic() + wait_ms / 1000.0
-            events: list[dict[str, Any]] = []
+            ev_rows: list[dict[str, Any]] = []
             while True:
                 with scoped_reader(self._store_path) as rconn:
-                    events = triggers.list_events_after(
+                    ev_rows = events.list_events_after(
                         rconn, self._company_id, after_seq=after_seq, limit=limit
                     )
-                if events or monotonic() >= wait_until or self._stop.is_set():
+                if ev_rows or monotonic() >= wait_until or self._stop.is_set():
                     break
                 sleep(0.1)
             lines = [
@@ -271,7 +270,7 @@ class CompanyDaemon:
                     sort_keys=True,
                     separators=(",", ":"),
                 )
-                for ev in events
+                for ev in ev_rows
             ]
             body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
             write_http_response(
@@ -377,7 +376,9 @@ class CompanyDaemon:
                         )
                     elif name == "org":
                         payload = projections.build_org_projection(
-                            rconn, self._company_id
+                            rconn,
+                            self._company_id,
+                            artifact_dir=self._store_path.parent / "artifacts",
                         )
                     elif name in ("pauses", "restrictions"):
                         payload = projections.build_pauses_projection(
@@ -494,11 +495,9 @@ class CompanyDaemon:
                 args["pause_id"] = args["restriction_id"]
             if "restriction_revision" in args and "expected_revision" not in args:
                 args["expected_revision"] = args["restriction_revision"]
-        elif cmd_type == "board.message":
-            args.setdefault("channel_id", "board")
         elif cmd_type == "approval.decide":
-            if "question_id" in args and "request_id" not in args:
-                args["request_id"] = args["question_id"]
+            if "question_id" in args and "approval_id" not in args:
+                args["approval_id"] = args["question_id"]
             if "choice" in args and "decision" not in args:
                 args["decision"] = args["choice"]
             if "revision" in args and "expected_revision" not in args:

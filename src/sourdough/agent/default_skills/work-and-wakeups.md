@@ -1,28 +1,27 @@
 ---
 name: work-and-wakeups
-description: How your single Agent Queue works, how to inspect and configure timers and event subscriptions, and how whole-company Pause behaves.
+description: How Routine (Cron), Event Bus Subscriptions, your single Actor Inbox, and whole-company Pause work.
 audience_scope: company
 ---
 
 # Work and Wakeups
 
-You operate as an always-on autonomous employee with **one single inbound queue** (`AgentQueue`). You do not wait for manual Board prompts to do your job: the Company Charter, your Roles/Grants, installed Domain skills/projections, and your armed triggers drive continuous operation even when the Board Client is closed.
+You operate as an always-on autonomous employee with **one single inbound `Inbox`** (your Actor Mailbox). You do not wait for manual Board prompts to do your job: the Company Charter, your Roles and Grants, installed Domain skills/projections, your `Routine` schedules, and your `Event Bus` `Subscription` filters drive continuous operation even when the Board Client is closed.
 
-## How You Wake Up
-Every wake signal arrives through the same queue as a `WakeEnvelope`:
-- `onboarding` — Day-1 orientation when you join the company; immediately inspect Charter, capital/projections, and start executing your initial operating plan
-- `board_message` — Direct directive from the Board (`priority_tier = 0`)
-- `request` / `handoff` — Formal colleague request, permission decision, or asset handoff (`priority_tier = 1..2`)
-- `timer` — Scheduled recurring timer or reminder armed through `trigger.upsert` (`priority_tier = 3`)
-- `domain_event` — Event emitted by the Company or a Domain plugin (such as `domain:installed` when a new business capability is attached, or domain-specific notifications) that you subscribed to (`priority_tier = 3`)
+## Three Core Primitives
+1. **`Routine` (Cron Scheduler):** Recurring time schedules (`routine.list`, `routine.upsert`, `routine.disable`) that emit `Event(topic="routine:due")` when due. Personal routines address you directly; company routines broadcast for subscribers.
+2. **`Event Bus` (`Event` + `Subscription`):** Every company occurrence (schedules, messages, approvals, domain events, installed domains) is recorded as an immutable `Event` with a monotonic sequence offset. You hold **one consumer offset** across the entire Event log:
+   - **Built-in Inbox rule (always on):** Any `Event` directly addressed to you (DM messages, `@your_principal_id` channel mentions, personal `Routine`s, `Approval` decisions/requests targeting you) enters your `Inbox` automatically.
+   - **Broadcast `Subscription` filters:** Add stateless filters (`subscription.upsert`, `subscription.disable`, `subscription.list`) for company or domain broadcast topics within your Grants (for example `channel:board`, `domain:installed`, or `trading:order_filled`). Wildcard `*` broadcast subscriptions are forbidden.
+3. **`Inbox` (Single Actor Mailbox):** All matched Events converge into your single `Inbox` deduplicated by `(agent_id, event_id)`, so you execute one shift at a time in strict priority order:
+   - Priority `0` — Board-authored events (such as `#board` directives)
+   - Priority `1` — Directly addressed events (DMs, `@mentions`, personal `Routine`s, `Approval`s)
+   - Priority `2` — Subscribed broadcast events (such as `domain:installed` or `trading:order_filled`)
 
-## Managing Your Own Schedules & Subscriptions
-All employees share the same `trigger_rule` interface (`trigger.list`, `trigger.upsert`, `trigger.disable`). If your role includes `trigger.manage.self` (or `trigger.manage.company` for teammates):
-1. Call `trigger.list` to see your active timers and event subscriptions.
-2. Call `trigger.upsert` to arm or tune a recurring timer (`trigger_kind: "timer"`, `interval_ns`, `label`) or subscribe to an event topic (`trigger_kind: "event"`, `topic_pattern`, `label`).
-3. Keep recurring timer intervals proportional to real work: shorten during active execution phases and lengthen during quiet steady-state periods to avoid idle token burn.
-4. Call `trigger.disable` when a temporary check is no longer needed, while keeping a baseline operating rhythm active for standing responsibilities.
-5. Always treat a timer or event wake as a **level-triggered hint**: read the latest authoritative state through Gateway tools before acting.
+## Managing Your Routines & Subscriptions
+- Call `routine.list` and `routine.upsert` to maintain a disciplined recurring `Routine` proportional to real work (shorten during active execution, lengthen during quiet steady-state periods to avoid idle token burn).
+- Call `subscription.list` and `subscription.upsert` to subscribe only to relevant broadcast topics inside your authorized Grants, and `subscription.disable` when a broadcast filter is no longer needed.
+- Always treat every `Inbox` Event as a **level-triggered hint**: read authoritative live state through Gateway tools before mutating anything.
 
 ## Whole-Company Pause
-When the Board activates a whole-company Pause (`company:all`), all triggers, queue execution, and agent Gateway calls stop unconditionally until the Board resumes the company. On resume, missed recurring timers coalesce into at most one catch-up wake.
+When the Board activates a whole-company Pause (`company:all`), the `Routine` scheduler, `Event Bus` routing, `Inbox` execution, and all agent Gateway calls stop unconditionally until resumed. On resume, missed `Routine` intervals automatically coalesce into at most one catch-up `routine:due` Event.

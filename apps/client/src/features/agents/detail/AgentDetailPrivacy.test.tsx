@@ -8,7 +8,6 @@ import { OutboxProvider } from "../../../state/OutboxContext";
 import { PreferencesProvider } from "../../../state/PreferencesContext";
 import { RouterProvider } from "../../../state/RouterContext";
 import { AgentDeskAuthoritySection } from "./AgentDeskAuthoritySection";
-import { AgentHandoffsTab } from "./AgentHandoffsTab";
 import { AgentMethodsTab } from "./AgentMethodsTab";
 import { AgentWorkTab } from "./AgentWorkTab";
 
@@ -30,7 +29,7 @@ const CANARY_EPISODE_NARRATIVE = "CANARY_SECRET_EPISODE_NARRATIVE_55309";
 const CANARY_PRIVATE_DRAFT_NAME = "canary-private-alpha-notes.md";
 
 const SAMPLE_DETAIL: AgentDetailProjection = {
-  projection: "agent_detail",
+  projection: "agent-detail-v1",
   company_id: "co-p1",
   as_of_ns: 1_700_000_100_000_000_000,
   event_seq: 42,
@@ -42,6 +41,7 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
     avatar_state: "ready",
     live_status: "ready",
     current_task: "Reviewing risk posture",
+    last_event_seq: 42,
     published_count: 1,
     is_ceo: false,
     archived: false,
@@ -52,9 +52,6 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
     execution_profile: "profile-hash-1",
     grant_id: "grant-1",
     archive_reason: null,
-    onboarding_state: "accepted",
-    onboarding_purpose: "assessment",
-    onboarding_attempts: 1,
     allocated_turns: 20,
   },
   runtime_binding: {
@@ -105,16 +102,41 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
       updated_at_ns: 1_700_000_050_000_000_000,
     },
   ],
-  dreaming_summary: {
-    total_runs: 3,
-    completed_runs: 3,
-    failed_runs: 0,
-    last_run_id: "run-dream-3",
-    last_status: "completed",
-    last_run_at_ns: 1_700_000_090_000_000_000,
-    last_outcome: { disposition: "completed", proposals: [] },
-    recent_runs_count: 1,
-  },
+  inbox: [
+    {
+      item_id: "inb-1",
+      agent_id: "agent-quant",
+      event_id: "ev-1",
+      topic: "routine:due",
+      priority_tier: 1,
+      state: "queued",
+      resource_ref: "routine:rtn-1",
+      attempt_count: 1,
+      next_attempt_at_ns: 1_700_000_500_000_000_000,
+      created_at_ns: 1_700_000_040_000_000_000,
+      updated_at_ns: 1_700_000_050_000_000_000,
+    },
+  ],
+  routines: [
+    {
+      routine_id: "rtn-1",
+      owner_id: "agent-quant",
+      label: "operating",
+      enabled: 1,
+      interval_ns: 900_000_000_000,
+      next_fire_at_ns: 1_700_000_500_000_000_000,
+      fire_count: 3,
+    },
+  ],
+  subscriptions: [
+    {
+      subscription_id: "sub-1",
+      agent_id: "agent-quant",
+      label: "fills",
+      enabled: 1,
+      topic_pattern: "trading:order_filled",
+    },
+  ],
   desk_workspace: {
     execution_profile: "profile-hash-1",
     runtime_binding: {
@@ -143,32 +165,10 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
     prohibitions: ["Cannot read another Agent's private Desk drafts"],
   },
   tabs: {
-    work_activity: [],
-    work_items: [
-      {
-        work_item_id: "wi-retry-1",
-        duty_kind: "work.assessment_review",
-        state: "due",
-        source_kind: "timer",
-        source_id: "cond-1",
-        payload: {},
-        attempt_count: 2,
-        next_retry_at_ns: 1_700_000_500_000_000_000,
-        updated_at_ns: 1_700_000_050_000_000_000,
-      },
-    ],
-    conditions: [
-      {
-        condition_id: "cond-1",
-        trigger_kind: "timer",
-        due_at_ns: 1_700_000_500_000_000_000,
-        source_identity: "timer:rev1",
-        status: "armed",
-        cooldown_ns: 300_000_000_000,
-        max_fires: 10,
-        fire_count: 3,
-      },
-    ],
+    inbox_items: [],
+    routines: [],
+    subscriptions: [],
+    approvals: [],
     work_decisions: [
       {
         decision_id: "dec-1",
@@ -180,11 +180,10 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
         action_kind_redacted: false,
         evidence_refs: [{ kind: "work_run", id: "run-1" }],
         evidence_digest: "evdigest1234567890",
-        // Adversarial canary: must NEVER be rendered!
         rationale: CANARY_DECISION_RATIONALE,
         rationale_redacted: true,
         rationale_digest: "ratdigest9988776655",
-        next_condition_id: "cond-1",
+        next_condition_id: "rtn-1",
         active_snapshot_id: "snap_abcdef1234567890",
         decision_at_ns: 1_700_000_060_000_000_000,
       },
@@ -194,10 +193,9 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
         episode_id: "ep-1",
         work_item_id: "wi-retry-1",
         run_id: "run-1",
-        duty_kind: "work.assessment_review",
+        duty_kind: "routine:due",
         outcome_status: "completed",
         active_snapshot_id: "snap_abcdef1234567890",
-        // Adversarial canary: must NEVER be rendered when summary_redacted is true!
         summary_text: CANARY_EPISODE_NARRATIVE,
         summary_redacted: true,
         summary_digest: "epdigest1122334455",
@@ -210,41 +208,6 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
     ],
     interactions_and_talks: [],
     published_reports: [],
-    peer_requests: [
-      {
-        request_id: "pr-1",
-        direction: "outgoing",
-        requester_agent_id: "agent-quant",
-        requester_name: "Quant Lead",
-        recipient_agent_id: "agent-risk",
-        recipient_name: "Risk Officer",
-        project_id: "proj-alpha",
-        question: "Confirm position sizing cap?",
-        expected_decision: "approve or cap",
-        state: "answered",
-        response: { decision: "approved" },
-        created_at_ns: 1_700_000_040_000_000_000,
-        hop_count: 1,
-        chain_depth: 2,
-        delegation_path_length: 2,
-      },
-    ],
-    handoffs: [
-      {
-        offer_id: "ho-1",
-        direction: "outgoing",
-        sender_id: "agent-quant",
-        sender_name: "Quant Lead",
-        recipient_id: "agent-risk",
-        recipient_name: "Risk Officer",
-        asset_id: "asset-1",
-        expected_result: "Risk sign-off",
-        state: "withdrawn",
-        accepted: false,
-        expires_at: 1_700_000_900,
-        successor_work_item_id: null,
-      },
-    ],
   },
 };
 
@@ -254,7 +217,7 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
     clearProjectionCache();
   });
 
-  it("renders Always-On runtime binding, skills, decisions, episodes, dreaming, and peer depth while blocking all private canaries from DOM", () => {
+  it("renders Always-On runtime binding, Inbox, Routines, Subscriptions, and skills while blocking all private canaries from DOM", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(
       () => new Promise(() => undefined)
     );
@@ -268,28 +231,24 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
         />
         <AgentWorkTab
           agentId={SAMPLE_DETAIL.profile.agent_id}
-          workItems={SAMPLE_DETAIL.tabs.work_items}
-          workActivity={SAMPLE_DETAIL.tabs.work_activity}
-          conditions={SAMPLE_DETAIL.tabs.conditions}
-        />
-        <AgentHandoffsTab
-          peerRequests={SAMPLE_DETAIL.tabs.peer_requests}
-          handoffs={SAMPLE_DETAIL.tabs.handoffs}
+          inboxItems={SAMPLE_DETAIL.inbox ?? []}
+          routines={SAMPLE_DETAIL.routines ?? []}
+          subscriptions={SAMPLE_DETAIL.subscriptions ?? []}
         />
       </Providers>
     );
 
     const domText = container.textContent ?? "";
 
-    // Positive read-only queue, triggers & privacy boundary assertions
+    // Positive read-only Inbox, Routine, Subscription & privacy boundary assertions
     expect(domText).toContain("openai · gpt-6-luna (seatbelt)");
     expect(domText).toContain("snap_abcdef1234567890");
     expect(domText).toContain("one_agent · redacted");
     expect(domText).toContain("shared-risk-checklist");
-    expect(domText).toContain("Agent Queue");
-    expect(domText).toContain("Armed Triggers");
-    expect(domText).toContain("d2 · h1");
-    expect(domText).toContain("withdrawn");
+    expect(domText).toContain("Agent Inbox");
+    expect(domText).toContain("Routines");
+    expect(domText).toContain("Subscriptions");
+    expect(domText).toContain("trading:order_filled");
     expect(screen.getByText(/1 active \(2 window wakes\)/)).toBeInTheDocument();
 
     // ZERO per-agent manual Wake/Pause/Resume/Cancel buttons

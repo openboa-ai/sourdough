@@ -1,22 +1,26 @@
-"""Tests for Interactions (Channels, Artifacts, Requests), JML Workplace, and Double-Entry Ledger."""
+"""Tests for Messages (DM/@mention), Artifacts (CAS transfer), Approvals, JML Workplace, and Ledger."""
 
 from __future__ import annotations
 
 import tempfile
 import unittest
 from pathlib import Path
+from time import time_ns
 
+from sourdough.agent import project_desk_files
 from sourdough.company import (
     CompanyGateway,
     InMemoryCompanyVault,
     access,
+    events,
+    inbox,
     interactions,
     ledger,
-    queue,
-    triggers,
+    routines,
     workplace,
 )
 from sourdough.errors import AuthorizationRefused, ConflictRefused, DomainRefused
+from sourdough.external import TradingDomain
 from sourdough.foundation.contracts import JournalIntent
 from sourdough.foundation.storage import (
     configure_writer_connection,
@@ -36,6 +40,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
         self.gw = CompanyGateway(
             conn=self.conn, store_dir=self.root, vault=InMemoryCompanyVault()
         )
+        self.t0 = time_ns()
         with write_tx(self.conn):
             founded = workplace.found_company(
                 self.conn,
@@ -48,6 +53,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                     "profile_id": "default",
                 },
                 initial_capital_minor=10_000_000,
+                now_ns=self.t0,
             )
             self.company_id = founded["company"]["principal_id"]
             self.board_id = founded["board"]["principal_id"]
@@ -66,6 +72,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 },
                 store_dir=self.root,
                 principal_id="agent-alice",
+                now_ns=self.t0 + 1,
             )
             h2 = workplace.hire_employee(
                 self.conn,
@@ -81,6 +88,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 },
                 store_dir=self.root,
                 principal_id="agent-bob",
+                now_ns=self.t0 + 2,
             )
         self.alice_id = h1["principal"]["principal_id"]
         self.bob_id = h2["principal"]["principal_id"]
@@ -89,55 +97,64 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
         self.conn.close()
         self._tmp.cleanup()
 
-    def test_channel_wake_policies_and_peer_cycle_detection(self) -> None:
+    def test_single_message_path_dm_and_mention_routing(self) -> None:
+        """Channel messages without @mention stay quiet; DMs and @mentions route directly to target Inbox."""
+        bus = events.EventBus()
         with write_tx(self.conn):
-            m_board = interactions.post_message(
-                self.conn,
-                self.company_id,
-                channel_id="board",
-                sender_id=self.board_id,
-                body="Welcome!",
-            )
-            m_gen = interactions.post_message(
+            # Unmentioned #general message -> target_ids = [] -> 0 Inbox deliveries!
+            interactions.post_message(
                 self.conn,
                 self.company_id,
                 channel_id="general",
                 sender_id=self.alice_id,
-                body="Hello team",
+                body="Quiet status update for #general.",
+                now_ns=self.t0 + 10,
             )
-            self.assertEqual(m_board["wake_policy"], "default")
-            self.assertEqual(m_gen["wake_policy"], "notify_only")
-
-            # Transitive mutual-wait cycle detection: Alice -> Bob -> Founder -> Alice refused!
-            interactions.create_request(
+            r0 = bus.route(
                 self.conn,
                 self.company_id,
-                request_kind="peer_request",
-                requester_id=self.alice_id,
-                target_principal_id=self.bob_id,
-                payload={"summary": "Need data"},
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 11,
             )
-            interactions.create_request(
+            self.assertEqual(r0, 0)
+
+            # @mention in #general -> target_ids = ["agent-bob"] -> wakes Bob directly!
+            interactions.post_message(
                 self.conn,
                 self.company_id,
-                request_kind="peer_request",
-                requester_id=self.bob_id,
-                target_principal_id=self.founder_id,
-                payload={"summary": "Need review"},
+                channel_id="general",
+                sender_id=self.alice_id,
+                body="Hey @agent-bob please review the benchmark results.",
+                now_ns=self.t0 + 12,
             )
-            with self.assertRaises(DomainRefused):
-                interactions.create_request(
-                    self.conn,
-                    self.company_id,
-                    request_kind="peer_request",
-                    requester_id=self.founder_id,
-                    target_principal_id=self.alice_id,
-                    payload={"summary": "Closes cycle"},
-                )
+            # DM to Alice's dm channel from Founder -> wakes Alice directly!
+            interactions.post_message(
+                self.conn,
+                self.company_id,
+                channel_id="dm:agent-alice",
+                sender_id=self.founder_id,
+                body="Please draft the Q1 research summary.",
+                now_ns=self.t0 + 13,
+            )
+            r1 = bus.route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=self.t0 + 14,
+            )
+        self.assertEqual(r1, 2)
+        bob_inbox = inbox.list_inbox(self.conn, self.company_id, agent_id=self.bob_id)
+        alice_inbox = inbox.list_inbox(
+            self.conn, self.company_id, agent_id=self.alice_id
+        )
+        self.assertEqual(len(bob_inbox), 1)
+        self.assertEqual(bob_inbox[0]["topic"], "message:posted")
+        self.assertEqual(bob_inbox[0]["priority_tier"], 1)
+        self.assertEqual(len(alice_inbox), 1)
+        self.assertEqual(alice_inbox[0]["topic"], "message:posted")
+        self.assertEqual(alice_inbox[0]["resource_ref"], "channel:dm:agent-alice")
 
-    def test_handoff_cas_without_grant_transfer_and_board_approval_strictness(
-        self,
-    ) -> None:
+    def test_artifact_transfer_cas_and_governance_only_approvals(self) -> None:
         with write_tx(self.conn):
             art = interactions.publish_artifact(
                 self.conn,
@@ -159,69 +176,67 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
             bob_grants_before = len(
                 access.list_active_grants(self.conn, self.company_id, self.bob_id)
             )
-            req = interactions.create_request(
+            # Wrong owner_epoch CAS rejected!
+            with self.assertRaises(ConflictRefused):
+                interactions.transfer_artifact(
+                    self.conn,
+                    self.company_id,
+                    artifact_id=art["artifact_id"],
+                    actor_id=self.alice_id,
+                    new_custodian_id=self.bob_id,
+                    expected_owner_epoch=99,
+                )
+            # Valid transfer updates custodian_id and bumps owner_epoch without transferring Grants.
+            transferred = interactions.transfer_artifact(
                 self.conn,
                 self.company_id,
-                request_kind="handoff",
-                requester_id=self.alice_id,
-                target_principal_id=self.bob_id,
                 artifact_id=art["artifact_id"],
+                actor_id=self.alice_id,
+                new_custodian_id=self.bob_id,
+                expected_owner_epoch=1,
             )
-            decided = interactions.decide_request(
-                self.conn,
-                self.company_id,
-                request_id=req["request_id"],
-                expected_revision=1,
-                decider_id=self.bob_id,
-                decision="accept",
-            )
-            self.assertEqual(decided["status"], "accepted")
-            art_after = interactions.get_artifact(
-                self.conn, self.company_id, art["artifact_id"]
-            )
-            self.assertEqual(art_after["custodian_id"], self.bob_id)
-            self.assertEqual(art_after["owner_epoch"], 2)
-            # Zero grants transferred by handoff!
+            self.assertEqual(transferred["custodian_id"], self.bob_id)
+            self.assertEqual(transferred["owner_epoch"], 2)
             self.assertEqual(
                 len(access.list_active_grants(self.conn, self.company_id, self.bob_id)),
                 bob_grants_before,
             )
 
             # board_approval refuses non-board deciders & enforces revision CAS.
-            breq = interactions.create_request(
+            bapr = interactions.create_approval(
                 self.conn,
                 self.company_id,
-                request_kind="board_approval",
+                approval_kind="board_approval",
                 requester_id=self.founder_id,
                 payload={"summary": "Approve budget"},
             )
             with self.assertRaises(AuthorizationRefused):
-                interactions.decide_request(
+                interactions.decide_approval(
                     self.conn,
                     self.company_id,
-                    request_id=breq["request_id"],
+                    approval_id=bapr["approval_id"],
                     expected_revision=1,
                     decider_id=self.founder_id,
-                    decision="accept",
+                    decision="approve",
                 )
             with self.assertRaises(ConflictRefused):
-                interactions.decide_request(
+                interactions.decide_approval(
                     self.conn,
                     self.company_id,
-                    request_id=breq["request_id"],
+                    approval_id=bapr["approval_id"],
                     expected_revision=99,
                     decider_id=self.board_id,
-                    decision="accept",
+                    decision="approve",
                 )
-            ok_board = interactions.decide_request(
+            ok_board = interactions.decide_approval(
                 self.conn,
                 self.company_id,
-                request_id=breq["request_id"],
+                approval_id=bapr["approval_id"],
                 expected_revision=1,
                 decider_id=self.board_id,
-                decision="accept",
+                decision="approve",
             )
-            self.assertEqual(ok_board["status"], "accepted")
+            self.assertEqual(ok_board["status"], "approved")
 
     def test_mover_and_leaver_jml_custody_preservation(self) -> None:
         with write_tx(self.conn):
@@ -242,6 +257,22 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
             self.assertEqual(moved["revoked_role_grants"], 1)
             self.assertEqual(moved["active_roles"], ["senior_researcher"])
 
+            routines.upsert_routine(
+                self.conn,
+                self.company_id,
+                owner_id=self.alice_id,
+                label="alice_check",
+                interval_ns=60 * 10**9,
+                created_by=self.alice_id,
+            )
+            events.upsert_subscription(
+                self.conn,
+                self.company_id,
+                agent_id=self.alice_id,
+                label="alice_sub",
+                topic_pattern="domain:installed",
+                created_by=self.alice_id,
+            )
             art = interactions.publish_artifact(
                 self.conn,
                 self.company_id,
@@ -261,16 +292,25 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 access.list_active_grants(self.conn, self.company_id, self.alice_id), []
             )
             self.assertEqual(
-                triggers.list_trigger_rules(
+                routines.list_routines(
                     self.conn,
                     self.company_id,
-                    target_agent_id=self.alice_id,
+                    owner_id=self.alice_id,
                     enabled_only=True,
                 ),
                 [],
             )
             self.assertEqual(
-                queue.list_agent_queue(
+                events.list_subscriptions(
+                    self.conn,
+                    self.company_id,
+                    agent_id=self.alice_id,
+                    enabled_only=True,
+                ),
+                [],
+            )
+            self.assertEqual(
+                inbox.list_inbox(
                     self.conn,
                     self.company_id,
                     agent_id=self.alice_id,
@@ -335,38 +375,34 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                     ),
                 )
 
-    def test_autonomous_company_charter_ceo_cadence_and_domain_installed_event(
+    def test_autonomous_company_charter_routine_and_domain_installed_event(
         self,
     ) -> None:
-        """Founding publishes a domain-agnostic Company Charter, projects it to Desk, arms CEO cadence timer, and wakes Founder on new Domain installation."""
-        from time import time_ns
-
-        from sourdough.agent import project_desk_files
-        from sourdough.company import CompanyGateway, InMemoryCompanyVault, triggers
-        from sourdough.external import TradingDomain
-
+        """Founding seeds Company Charter, Founder's immediate Routine, broadcast Subscriptions, and zero-flood hiring."""
         charter = interactions.read_company_charter(
             self.conn, self.company_id, artifact_dir=self.root / "artifacts"
         )
         self.assertIn("autonomous company", charter)
 
-        rules = triggers.list_trigger_rules(
-            self.conn, self.company_id, target_agent_id="agent-founder"
+        founder_routines = routines.list_routines(
+            self.conn, self.company_id, owner_id="agent-founder"
         )
-        by_label = {r["label"]: r for r in rules}
-        self.assertIn("operating_cadence", by_label)
-        cadence = by_label["operating_cadence"]
-        self.assertEqual(cadence["trigger_kind"], "timer")
+        self.assertEqual(len(founder_routines), 1)
+        self.assertEqual(founder_routines[0]["label"], "operating")
         self.assertEqual(
-            cadence["interval_ns"],
-            workplace.DEFAULT_OPERATING_CADENCE_SECONDS * 1_000_000_000,
+            founder_routines[0]["interval_ns"],
+            workplace.DEFAULT_ROUTINE_INTERVAL_SECONDS * 1_000_000_000,
         )
-        self.assertEqual(cadence["misfire_policy"], "coalesce_single")
-        self.assertEqual(cadence["overlap_policy"], "buffer_one")
-        self.assertIn("domain_plugins_installed", by_label)
-        self.assertEqual(
-            by_label["domain_plugins_installed"]["topic_pattern"], "domain:installed"
-        )
+
+        subs = {
+            s["label"]: s
+            for s in events.list_subscriptions(
+                self.conn, self.company_id, agent_id="agent-founder"
+            )
+        }
+        self.assertIn("board_channel", subs)
+        self.assertIn("domains", subs)
+        self.assertEqual(subs["domains"]["topic_pattern"], "domain:installed")
 
         spec = workplace.build_desk_projection_spec(
             self.conn,
@@ -389,7 +425,7 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
         self.assertIn("## Company Charter", agents_md)
         self.assertIn("autonomous company", agents_md)
 
-        # Registering a new domain post-founding emits domain:installed -> triggers Founder wake.
+        # Registering a new domain emits domain:installed -> EventBus routes to Founder's Inbox!
         now = time_ns()
         gw = CompanyGateway(
             conn=self.conn,
@@ -401,25 +437,25 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
             company_id=self.company_id,
             now_ns=now + 5_000_000_000,
         )
-        router = triggers.TriggerRouter()
         with write_tx(self.conn):
-            enqueued = router.tick(
+            enqueued = events.EventBus().route(
                 self.conn,
                 self.company_id,
-                enqueue_fn=queue.enqueue_envelope,
+                enqueue_fn=inbox.enqueue_inbox_item,
                 now_ns=now + 6_000_000_000,
             )
         self.assertEqual(enqueued, 1)
-        q = queue.list_agent_queue(self.conn, self.company_id, agent_id="agent-founder")
+        items = inbox.list_inbox(self.conn, self.company_id, agent_id="agent-founder")
         self.assertTrue(
             any(
-                item["source_kind"] == "domain_event"
+                item["topic"] == "domain:installed"
                 and item["resource_ref"] == "domain:trading"
-                for item in q
+                for item in items
             )
         )
 
-        # Any hired employee can use the exact same standard timer trigger seed interface.
+        # Hired employee starts at latest_event_seq (zero historical replay!) and supports optional Routine.
+        latest_seq = events.latest_event_seq(self.conn, self.company_id)
         with write_tx(self.conn):
             hired = workplace.hire_employee(
                 self.conn,
@@ -433,21 +469,17 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                     "adapter": "scripted",
                 },
                 store_dir=self.root,
-                operating_cadence_seconds=300,
+                routine_interval_seconds=300,
                 now_ns=now + 7_000_000_000,
             )
-        emp_rules = {
-            r["label"]: r
-            for r in triggers.list_trigger_rules(
-                self.conn,
-                self.company_id,
-                target_agent_id=hired["principal"]["principal_id"],
-            )
-        }
-        self.assertEqual(emp_rules["operating_cadence"]["trigger_kind"], "timer")
-        self.assertEqual(
-            emp_rules["operating_cadence"]["interval_ns"], 300 * 1_000_000_000
+        self.assertEqual(hired["principal"]["last_event_seq"], latest_seq)
+        emp_routines = routines.list_routines(
+            self.conn,
+            self.company_id,
+            owner_id=hired["principal"]["principal_id"],
         )
+        self.assertEqual(len(emp_routines), 1)
+        self.assertEqual(emp_routines[0]["interval_ns"], 300 * 1_000_000_000)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ export interface MessagesProjection {
   as_of_ns: number;
   event_seq: number;
   ceo_thread: {
-    channel_id: "ceo-direct";
+    channel_id: string;
     ceo_agent_id: string;
     ceo_display_name: string;
     ceo_role_label: string;
@@ -68,6 +68,7 @@ export interface ApprovalImpact {
 }
 
 export interface ApprovalQuestionItem {
+  approval_id?: string;
   question_id: string;
   kind: string;
   title: string;
@@ -165,7 +166,8 @@ export interface OrgProjection {
   company_id: string;
   as_of_ns: number;
   event_seq: number;
-  roster: Array<AgentNodeItem & { execution_profile: string; onboarding_state: string | null; onboarding_attempts: number }>;
+  charter_text?: string;
+  roster: Array<AgentNodeItem & { execution_profile: string }>;
   publications: Array<{
     asset_id: string;
     project_id: string;

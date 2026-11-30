@@ -3,7 +3,7 @@
 Invariants:
 - 0% RBAC / Grant checks (Company Gateway enforces all permissions)
 - 0% LLM shift loops (Agent Zone owns Runner)
-- 0% schedulers / timers (Company TriggerRouter owns all wake rules)
+- 0% schedulers / timers (Company RoutineScheduler & EventBus own schedules and routing)
 - 0% CompanyVault / raw secrets (Company Gateway injects MaskedSecret into Connector)
 - Writes strictly to trading_* tables via DomainContext.
 """
@@ -48,7 +48,7 @@ audience_scope: company
 1. Read current live book state via `domain.projection.read` (`domain_name="trading"`, `projection_id="book_summary"`) or `trading.book.read` before making any order decision.
 2. Check current instrument prices via `trading.quote.read`.
 3. Submit orders strictly through `trading.order.submit` with an explicit `idempotency_key`; Company Gateway enforces your Grants, Vault credentials, write-sink hygiene, and double-entry Journal settlement.
-4. Subscribe to fills via `trigger.upsert` with `trigger_kind="event"`, `topic_pattern="trading:order_filled"` to react asynchronously to settled executions.
+4. Subscribe to fills via `subscription.upsert` with `topic_pattern="trading:order_filled"` to react asynchronously to settled executions in your Inbox.
 5. Never bypass `trading.order.submit` or attempt to store venue credentials in your private Desk.
 """
 

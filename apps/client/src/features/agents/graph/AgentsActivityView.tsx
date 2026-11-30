@@ -70,8 +70,9 @@ export function AgentsActivityView() {
 
   const nodes = data?.nodes ?? [];
   const edges = data?.edges ?? [];
-  const agentQueues = data?.agent_queues ?? [];
-  const armedTriggers = data?.armed_triggers ?? [];
+  const inboxItems = data?.inbox ?? [];
+  const routines = data?.routines ?? [];
+  const subscriptions = data?.subscriptions ?? [];
   const isCompanyPaused = data?.company_control?.operational_status === "paused";
 
   const nodeById = useMemo(
@@ -130,24 +131,24 @@ export function AgentsActivityView() {
     setStatusFilter("all");
   }, []);
 
-  const queueCols: DataColumn[] = [
+  const inboxCols: DataColumn[] = [
     { id: "agent", label: "Agent", kind: "identity" },
-    { id: "source", label: "Wake Source", kind: "role" },
+    { id: "topic", label: "Event Topic", kind: "role" },
     { id: "tier", label: "Priority", kind: "numeric", align: "end" },
     { id: "state", label: "State", kind: "role" },
     { id: "resource", label: "Resource", kind: "text" },
     { id: "updated", label: "Updated", kind: "numeric", align: "end" },
   ];
 
-  const queueRows: DataRow[] = agentQueues.map((q) => {
+  const inboxRows: DataRow[] = inboxItems.map((q) => {
     const owner = nodeById.get(q.agent_id);
     return {
-      id: q.envelope_id,
+      id: q.item_id,
       cells: {
         agent: owner ? owner.display_name : q.agent_id,
-        source: (
+        topic: (
           <Badge tone="neutral" variant="soft" dot={false}>
-            {q.source_kind}
+            {q.topic}
           </Badge>
         ),
         tier: <Text className="sd-tabular">P{q.priority_tier}</Text>,
@@ -181,7 +182,7 @@ export function AgentsActivityView() {
       <Stack gap={16}>
         <PageHeader
           title="Agents & Activity"
-          detail="Loading live team roster, queues, and armed triggers..."
+          detail="Loading live team roster, agent inboxes, routines, and subscriptions..."
         />
         <Skeleton label="Loading agents" lines={5} />
       </Stack>
@@ -207,7 +208,7 @@ export function AgentsActivityView() {
     <Stack gap={12}>
       <PageHeader
         title="Agents"
-        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${agentQueues.length} active queue item(s) · ${armedTriggers.length} armed trigger(s) · Read-only visibility (use topbar Pause/Resume for whole-company control)`}
+        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${inboxItems.length} Inbox item(s) · ${routines.length} Routine(s) · ${subscriptions.length} Subscription(s) · Read-only visibility`}
         action={
           <div className="sd-intrinsic">
             <SegmentedControl
@@ -273,56 +274,67 @@ export function AgentsActivityView() {
 
       <div className="sd-split-equal">
         <Card
-          title={`Agent Queues (${agentQueues.length})`}
-          description="Read-only unified wake queue across all active Agents (running, queued, waiting)"
+          title={`Agent Inboxes (${inboxItems.length})`}
+          description="Read-only single Actor Mailbox across all active Agents (running, queued, waiting)"
           variant="raised"
           density="compact"
           className="sd-ledger-card"
         >
-          {queueRows.length === 0 ? (
-            <Text variant="help">All Agent queues are currently empty.</Text>
+          {inboxRows.length === 0 ? (
+            <Text variant="help">All Agent Inboxes are currently empty.</Text>
           ) : (
-            <DataTable caption="Active agent queues" columns={queueCols} rows={queueRows} />
+            <DataTable caption="Active agent inboxes" columns={inboxCols} rows={inboxRows} />
           )}
         </Card>
 
         <Card
-          title={`Armed Triggers (${armedTriggers.length})`}
-          description="Read-only Agent-managed timers and event-bus subscriptions"
+          title={`Routines (${routines.length}) & Subscriptions (${subscriptions.length})`}
+          description="Read-only Cron Routines and stateless Event Bus broadcast filters"
           variant="raised"
           density="compact"
         >
-          {armedTriggers.length === 0 ? (
-            <Text variant="help">No triggers armed across active Agents.</Text>
+          {routines.length === 0 && subscriptions.length === 0 ? (
+            <Text variant="help">No active Routines or Subscriptions registered.</Text>
           ) : (
-            <List label="Armed company triggers" divided>
-              {armedTriggers.map((t) => {
-                const owner = nodeById.get(t.target_agent_id);
-                const ownerLabel = owner ? owner.display_name : t.target_agent_id;
-                const detailParts = [
-                  ownerLabel,
-                  t.trigger_kind === "event"
-                    ? `topic:${t.topic_pattern ?? "*"}`
-                    : `timer:${Math.round((t.interval_ns ?? 0) / 1_000_000_000)}s`,
-                  `${t.misfire_policy}/${t.overlap_policy}`,
-                  `Fires: ${t.fire_count}`,
-                ];
+            <List label="Company routines and subscriptions" divided>
+              {routines.map((r) => {
+                const owner = nodeById.get(r.owner_id);
+                const ownerLabel = owner ? owner.display_name : r.owner_id;
+                const intervalSec = Math.round(r.interval_ns / 1_000_000_000);
                 return (
-                  <li key={t.trigger_id} className="yg-list-item">
+                  <li key={r.routine_id} className="yg-list-item">
                     <RoutineRow
                       routine={{
-                        id: t.trigger_id,
-                        title: t.label,
-                        cadence: detailParts.join(" · "),
+                        id: r.routine_id,
+                        title: `Routine · ${r.label}`,
+                        cadence: `${ownerLabel} · every ${intervalSec}s · Fires: ${r.fire_count}`,
                         state: isCompanyPaused
                           ? "paused"
-                          : t.enabled === 1
+                          : r.enabled === 1
                             ? "scheduled"
                             : "paused",
-                        nextRun:
-                          t.trigger_kind === "timer" && t.next_fire_at_ns
-                            ? formatFutureNsWithClock(t.next_fire_at_ns, "Pending")
-                            : "Event-driven",
+                        nextRun: formatFutureNsWithClock(r.next_fire_at_ns, "Pending"),
+                      }}
+                    />
+                  </li>
+                );
+              })}
+              {subscriptions.map((s) => {
+                const owner = nodeById.get(s.agent_id);
+                const ownerLabel = owner ? owner.display_name : s.agent_id;
+                return (
+                  <li key={s.subscription_id} className="yg-list-item">
+                    <RoutineRow
+                      routine={{
+                        id: s.subscription_id,
+                        title: `Sub · ${s.label}`,
+                        cadence: `${ownerLabel} · topic:${s.topic_pattern}${s.resource_filter ? ` · res:${s.resource_filter}` : ""}`,
+                        state: isCompanyPaused
+                          ? "paused"
+                          : s.enabled === 1
+                            ? "scheduled"
+                            : "paused",
+                        nextRun: "Event Bus",
                       }}
                     />
                   </li>

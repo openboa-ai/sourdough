@@ -14,8 +14,8 @@ from ...foundation.contracts import (
     CapabilityCatalog,
     DeskHandle,
     GatewayClient,
+    InboxItem,
     RuntimeBinding,
-    WakeEnvelope,
 )
 from ..gateway_client import UdsGatewayBridgeServer
 from .host_config import (
@@ -105,7 +105,7 @@ class CodexCliAdapter:
     def run_shift(
         self,
         *,
-        envelope: WakeEnvelope,
+        item: InboxItem,
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
@@ -114,7 +114,7 @@ class CodexCliAdapter:
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
     ) -> AdapterTurnOutput:
-        _ = capabilities
+        _ = (item, capabilities)
         exe = self._resolve_executable()
         if not exe:
             return AdapterTurnOutput(

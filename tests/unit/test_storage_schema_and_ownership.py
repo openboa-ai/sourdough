@@ -1,4 +1,4 @@
-"""Tests for exact 15-table STRICT Core schema, write-ownership audit, and WriterLease."""
+"""Tests for exact 16-table STRICT Core schema, write-ownership audit, and WriterLease."""
 
 from __future__ import annotations
 
@@ -29,8 +29,8 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "sourdough"
 
 
 class TestStorageSchemaAndOwnership(unittest.TestCase):
-    def test_exact_15_strict_core_tables_and_trading_pack(self) -> None:
-        self.assertEqual(len(CORE_TABLES), 15)
+    def test_exact_16_strict_core_tables_and_trading_pack(self) -> None:
+        self.assertEqual(len(CORE_TABLES), 16)
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "company.sqlite"
             conn = connect_sqlite(db_path)

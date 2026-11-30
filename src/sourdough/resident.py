@@ -28,8 +28,9 @@ from .company import (
     WebBridgeInfo,
     access,
     default_socket_path,
-    queue,
-    triggers,
+    events,
+    inbox,
+    routines,
     workplace,
 )
 from .errors import DomainRefused
@@ -64,7 +65,7 @@ class ResidentRuntimeInfo:
 
 
 class ResidentCompanyService:
-    """Single-writer resident Company OS service owning DB lease, Gateway, TriggerRouter, Dispatcher, and Control Plane."""
+    """Single-writer resident Company OS service owning DB lease, Gateway, RoutineScheduler, EventBus, Inbox Dispatcher, and Control Plane."""
 
     def __init__(
         self,
@@ -109,8 +110,9 @@ class ResidentCompanyService:
         self._gateway: CompanyGateway | None = None
         self._llm_proxy: CompanyLLMProxy | None = None
         self._runner: AgentRunner | None = None
-        self._router = triggers.TriggerRouter()
-        self._dispatcher: queue.CompanyDispatcher | None = None
+        self._scheduler = routines.RoutineScheduler()
+        self._event_bus = events.EventBus()
+        self._dispatcher: inbox.CompanyDispatcher | None = None
         self._daemon: CompanyDaemon | None = None
         self._web_bridge: ClientWebBridge | None = None
         self._web_info: WebBridgeInfo | None = None
@@ -120,7 +122,8 @@ class ResidentCompanyService:
 
         self._ticks_completed = 0
         self._runs_executed = 0
-        self._triggers_enqueued = 0
+        self._routines_fired = 0
+        self._events_routed = 0
         self._recovered_runs_count = 0
         self._last_tick_at_ns: int | None = None
         self._last_good_tick_at_ns: int | None = None
@@ -147,7 +150,7 @@ class ResidentCompanyService:
         return self._runner
 
     @property
-    def dispatcher(self) -> queue.CompanyDispatcher:
+    def dispatcher(self) -> inbox.CompanyDispatcher:
         if self._dispatcher is None:
             raise DomainRefused("ResidentCompanyService is not started")
         return self._dispatcher
@@ -175,7 +178,8 @@ class ResidentCompanyService:
             "running": not self._stop.is_set() and self._conn is not None,
             "ticks_completed": self._ticks_completed,
             "runs_executed": self._runs_executed,
-            "triggers_enqueued": self._triggers_enqueued,
+            "routines_fired": self._routines_fired,
+            "events_routed": self._events_routed,
             "last_tick_at_ns": self._last_tick_at_ns,
             "last_error": self._last_error,
             "sleep_state": "paused" if paused else "awake",
@@ -308,7 +312,7 @@ class ResidentCompanyService:
             proxy_base_url=proxy_url or None
         )
         self._runner = AgentRunner(registry=registry)
-        self._dispatcher = queue.CompanyDispatcher(
+        self._dispatcher = inbox.CompanyDispatcher(
             conn=conn,
             company_id=self._company_id,
             gateway=self._gateway,
@@ -370,8 +374,9 @@ class ResidentCompanyService:
         )
 
     def tick_once(self, *, now_ns: int | None = None) -> dict[str, int]:
-        """Execute one deterministic resident tick: reconcile outbox, route triggers, run up to one shift."""
+        """Execute one deterministic resident tick: reconcile outbox, fire Routines, route Events, run up to one shift."""
         ts = now_ns if now_ns is not None else time_ns()
+        routines_fired = 0
         enqueued = 0
         executed = 0
         reconciled = 0
@@ -380,36 +385,52 @@ class ResidentCompanyService:
                 rec_list = self.gateway.reconcile_outbox(self._company_id)
                 reconciled = len(rec_list)
                 with write_tx(self.conn):
-                    reclaimed = queue.reclaim_expired_runs(
+                    reclaimed = inbox.reclaim_expired_runs(
                         self.conn, self._company_id, now_ns=ts
                     )
                     self._recovered_runs_count += reclaimed
-                    enqueued = self._router.tick(
+                    routines_fired = self._scheduler.tick(
                         self.conn,
                         self._company_id,
-                        enqueue_fn=queue.enqueue_envelope,
                         now_ns=ts,
                     )
-                    self._triggers_enqueued += enqueued
+                    self._routines_fired += routines_fired
+                    enqueued = self._event_bus.route(
+                        self.conn,
+                        self._company_id,
+                        enqueue_fn=inbox.enqueue_inbox_item,
+                        now_ns=ts,
+                    )
+                    self._events_routed += enqueued
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
                 self._last_tick_at_ns = ts
-                return {"enqueued": 0, "executed": 0, "reconciled": reconciled}
+                return {
+                    "routines_fired": 0,
+                    "enqueued": 0,
+                    "executed": 0,
+                    "reconciled": reconciled,
+                }
 
         # Run shift OUTSIDE self._lock so Control Plane & Pause commands remain instantly responsive!
         stepped = self.dispatcher.step(now_ns=ts)
         if stepped is not None:
-            env, _outcome = stepped
+            item, _outcome = stepped
             executed = 1
             self._runs_executed += 1
             self._wake_count += 1
-            self._last_wake_reason = env.source_kind
+            self._last_wake_reason = item.topic
 
         self._ticks_completed += 1
         self._last_tick_at_ns = ts
         self._last_good_tick_at_ns = ts
         self._last_error = None
-        return {"enqueued": enqueued, "executed": executed, "reconciled": reconciled}
+        return {
+            "routines_fired": routines_fired,
+            "enqueued": enqueued,
+            "executed": executed,
+            "reconciled": reconciled,
+        }
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
@@ -469,13 +490,13 @@ def found_company_store(
     company_id: str | None = None,
     initial_capital_minor: int = 0,
     company_mandate: str | None = None,
-    operating_cadence_seconds: int = workplace.DEFAULT_OPERATING_CADENCE_SECONDS,
+    routine_interval_seconds: int = workplace.DEFAULT_ROUTINE_INTERVAL_SECONDS,
     enable_trading_domain: bool = False,
     grant_founder_trading: bool = False,
     lease_dir: Path | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Initialize a brand-new 15-table company store, found the company, and project Founder's Desk."""
+    """Initialize a brand-new 16-table company store, found the company, and project Founder's Desk."""
     resolved = store_path.absolute()
     resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with hold_company_writer(
@@ -497,7 +518,7 @@ def found_company_store(
                     company_id=company_id,
                     initial_capital_minor=initial_capital_minor,
                     company_mandate=company_mandate,
-                    operating_cadence_seconds=operating_cadence_seconds,
+                    routine_interval_seconds=routine_interval_seconds,
                     now_ns=now_ns,
                 )
             cid = str(founded["company"]["principal_id"])

@@ -79,8 +79,8 @@ export function OrgReportsView() {
       if (!showArchived && agent.archived) return false;
       if (!q) return true;
       const g = graphById.get(agent.agent_id);
-      const liveStatus = g?.live_status ?? agent.live_status ?? agent.onboarding_state ?? "active";
-      return `${agent.display_name} ${agent.agent_id} ${agent.role_label} ${agent.grant_scope} ${agent.onboarding_state ?? ""} ${liveStatus}`
+      const liveStatus = g?.live_status ?? agent.live_status ?? "active";
+      return `${agent.display_name} ${agent.agent_id} ${agent.role_label} ${agent.grant_scope} ${liveStatus}`
         .toLowerCase()
         .includes(q);
     });
@@ -199,7 +199,7 @@ export function OrgReportsView() {
     <Stack gap={16}>
       <PageHeader
         title="Reports"
-        detail="Published company assets, employee roster, onboarding status, and delegated HR custody audit"
+        detail="Published company assets, employee roster, and delegated HR custody audit"
       />
 
       <Tabs
@@ -212,13 +212,13 @@ export function OrgReportsView() {
             id: "roster",
             label: `Roster (${filteredRoster.length})`,
             panel: tab === "roster" ? (
-              <Card title="Company Roster & Onboarding" variant="raised">
+              <Card title="Company Roster" variant="raised">
                 <Stack gap={12}>
                   <Stack gap={8}>
                     <FilterBar
                       label="Filter roster"
                       hiddenLabel
-                      placeholder="Filter by agent, role, grant scope, or onboarding state..."
+                      placeholder="Filter by agent, role, grant scope, or status..."
                       size="compact"
                       query={rosterQuery}
                       onQueryChange={setRosterQuery}
@@ -243,25 +243,16 @@ export function OrgReportsView() {
                         const derivedAvatarState =
                           graphNode?.avatar_state ??
                           agent.avatar_state ??
-                          (agent.archived
-                            ? "done"
-                            : agent.onboarding_state === "blocked"
-                              ? "blocked"
-                              : "ready");
+                          (agent.archived ? "done" : "ready");
                         const derivedLiveStatus =
                           graphNode?.live_status ??
                           agent.live_status ??
-                          (agent.archived
-                            ? "archived"
-                            : agent.onboarding_state === "blocked"
-                              ? "blocked"
-                              : agent.onboarding_state ?? "active");
+                          (agent.archived ? "archived" : "active");
                         const derivedStatusLabel = formatLiveStatusLabel(
                           derivedLiveStatus,
                           graphNode?.waiting_on ?? agent.waiting_on,
                           agent.archived
                         );
-                        const onboardingLabel = agent.onboarding_state ?? "none";
 
                         return (
                           <li key={agent.agent_id} className="yg-list-item sd-list-row-padded">
@@ -296,7 +287,7 @@ export function OrgReportsView() {
                                     {derivedStatusLabel}
                                   </Badge>
                                   <Text variant="meta">
-                                    Onboarding: {onboardingLabel} ({agent.onboarding_attempts}/3) · Budget:{" "}
+                                    Event Offset: #{agent.last_event_seq ?? 0} · Budget:{" "}
                                     {formatMinorCurrency(agent.monthly_budget_minor)}
                                   </Text>
                                 </Inline>
@@ -420,7 +411,7 @@ export function OrgReportsView() {
             panel: tab === "custody" ? (
               <Stack gap={12}>
                 <Notice title={data.delegated_hr_custody.policy_notice} tone="neutral">
-                  Routine onboarding and offboarding custody transfers are delegated to Founder ·
+                  Hiring and offboarding custody transfers are delegated to Founder ·
                   CEO under standing authority. Board members inspect offboarding custody transfers
                   here read-only.
                 </Notice>

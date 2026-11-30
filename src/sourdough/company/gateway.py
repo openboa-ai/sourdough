@@ -47,7 +47,7 @@ from ..foundation.contracts import (
 )
 from ..foundation.storage.db import write_tx
 from ..foundation.storage.schema import install_domain_schema_pack
-from . import access, interactions, ledger, queue, triggers, workplace
+from . import access, events, inbox, interactions, ledger, routines, workplace
 from .vault import CompanyVault
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -208,7 +208,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
     "principal.hire": _CoreActionDef(
         CapabilitySpec(
             action="principal.hire",
-            description="Hire a new Agent employee with attenuated role/grant assignment and Day-1 onboarding.",
+            description="Hire a new Agent employee with attenuated role/grant assignment, DM channel, and optional Routine.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
@@ -218,8 +218,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
                     "role_names": {"type": "array", "items": {"type": "string"}},
                     "runtime_binding": {"type": "object"},
                     "manager_id": {"type": "string"},
-                    "onboarding_note": {"type": "string"},
-                    "operating_cadence_seconds": {"type": "integer"},
+                    "routine_interval_seconds": {"type": "integer"},
                 },
                 "required": ["display_name", "title", "runtime_binding"],
             },
@@ -390,7 +389,10 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
     "channel.post": _CoreActionDef(
         CapabilitySpec(
             action="channel.post",
-            description="Post a durable message to a company channel (#board wakes Founder; others notify_only).",
+            description=(
+                "Post a message to any channel (board, project, or direct). "
+                "DM recipients and @principal_id mentions wake immediately in their Inbox."
+            ),
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
@@ -399,6 +401,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
                     "body": {"type": "string"},
                     "reply_to_id": {"type": "string"},
                     "artifact_id": {"type": "string"},
+                    "mentions": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["channel_id", "body"],
             },
@@ -456,106 +459,161 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
             input_schema={"type": "object", "properties": {}},
         )
     ),
-    "request.create": _CoreActionDef(
+    "artifact.transfer": _CoreActionDef(
         CapabilitySpec(
-            action="request.create",
-            description="Create a formal Request (peer_request, handoff, permission, or board_approval).",
+            action="artifact.transfer",
+            description="Transfer shared Artifact custody with expected_owner_epoch CAS (never transfers Grants).",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "request_kind": {"type": "string"},
-                    "target_principal_id": {"type": "string"},
-                    "channel_id": {"type": "string"},
                     "artifact_id": {"type": "string"},
+                    "new_custodian_id": {"type": "string"},
+                    "expected_owner_epoch": {"type": "integer"},
+                },
+                "required": [
+                    "artifact_id",
+                    "new_custodian_id",
+                    "expected_owner_epoch",
+                ],
+            },
+        )
+    ),
+    "approval.create": _CoreActionDef(
+        CapabilitySpec(
+            action="approval.create",
+            description="Open a governance Approval (permission JIT grant or board_approval). Use channel.post for agent-to-agent messages.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "approval_kind": {
+                        "type": "string",
+                        "enum": ["permission", "board_approval"],
+                    },
                     "payload": {"type": "object"},
                     "action_pattern": {"type": "string"},
                     "resource_pattern": {"type": "string"},
                     "ttl_seconds": {"type": "integer"},
                     "justification": {"type": "string"},
-                    "hop_count": {"type": "integer"},
                 },
-                "required": ["request_kind"],
+                "required": ["approval_kind"],
             },
         )
     ),
-    "request.decide": _CoreActionDef(
+    "approval.decide": _CoreActionDef(
         CapabilitySpec(
-            action="request.decide",
-            description="Decide an open Request with exact expected_revision CAS.",
+            action="approval.decide",
+            description="Decide an open governance Approval with exact expected_revision CAS.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "request_id": {"type": "string"},
+                    "approval_id": {"type": "string"},
                     "expected_revision": {"type": "integer"},
                     "decision": {"type": "string"},
                     "ttl_seconds": {"type": "integer"},
                     "resolution": {"type": "object"},
                 },
-                "required": ["request_id", "expected_revision", "decision"],
+                "required": ["approval_id", "expected_revision", "decision"],
             },
         )
     ),
-    "request.list": _CoreActionDef(
+    "approval.list": _CoreActionDef(
         CapabilitySpec(
-            action="request.list",
-            description="List open or recent company Requests.",
+            action="approval.list",
+            description="List open or recent governance Approvals.",
             hints=ActionHints(read_only=True, idempotent=True),
             input_schema={
                 "type": "object",
                 "properties": {
                     "status": {"type": "string"},
-                    "request_kind": {"type": "string"},
+                    "approval_kind": {"type": "string"},
                 },
             },
         )
     ),
-    "trigger.upsert": _CoreActionDef(
+    "routine.upsert": _CoreActionDef(
         CapabilitySpec(
-            action="trigger.upsert",
-            description="Arm or update a recurring timer or event-bus Trigger rule for yourself.",
+            action="routine.upsert",
+            description="Create or update a Cron-style recurring Routine that emits routine:due Events.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "trigger_id": {"type": "string"},
-                    "target_agent_id": {"type": "string"},
-                    "trigger_kind": {"type": "string"},
+                    "routine_id": {"type": "string"},
+                    "owner_id": {"type": "string"},
                     "label": {"type": "string"},
-                    "topic_pattern": {"type": "string"},
-                    "resource_filter": {"type": "string"},
                     "interval_ns": {"type": "integer"},
                     "next_fire_at_ns": {"type": "integer"},
-                    "cooldown_ns": {"type": "integer"},
-                    "max_fires": {"type": "integer"},
-                    "misfire_policy": {"type": "string"},
-                    "overlap_policy": {"type": "string"},
+                    "enabled": {"type": "boolean"},
                 },
-                "required": ["trigger_kind", "label"],
+                "required": ["label", "interval_ns"],
             },
         )
     ),
-    "trigger.disable": _CoreActionDef(
+    "routine.disable": _CoreActionDef(
         CapabilitySpec(
-            action="trigger.disable",
-            description="Disable an armed Trigger rule.",
+            action="routine.disable",
+            description="Disable a recurring Routine.",
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
-                "properties": {"trigger_id": {"type": "string"}},
-                "required": ["trigger_id"],
+                "properties": {"routine_id": {"type": "string"}},
+                "required": ["routine_id"],
             },
         )
     ),
-    "trigger.list": _CoreActionDef(
+    "routine.list": _CoreActionDef(
         CapabilitySpec(
-            action="trigger.list",
-            description="List armed Trigger rules.",
+            action="routine.list",
+            description="List recurring Routines.",
             hints=ActionHints(read_only=True, idempotent=True),
             input_schema={
                 "type": "object",
-                "properties": {"target_agent_id": {"type": "string"}},
+                "properties": {"owner_id": {"type": "string"}},
+            },
+        )
+    ),
+    "subscription.upsert": _CoreActionDef(
+        CapabilitySpec(
+            action="subscription.upsert",
+            description="Add or update a broadcast Event Subscription filter for your single Inbox (within your Grants).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "subscription_id": {"type": "string"},
+                    "agent_id": {"type": "string"},
+                    "label": {"type": "string"},
+                    "topic_pattern": {"type": "string"},
+                    "resource_filter": {"type": "string"},
+                    "enabled": {"type": "boolean"},
+                },
+                "required": ["label", "topic_pattern"],
+            },
+        )
+    ),
+    "subscription.disable": _CoreActionDef(
+        CapabilitySpec(
+            action="subscription.disable",
+            description="Disable a broadcast Event Subscription filter.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {"subscription_id": {"type": "string"}},
+                "required": ["subscription_id"],
+            },
+        )
+    ),
+    "subscription.list": _CoreActionDef(
+        CapabilitySpec(
+            action="subscription.list",
+            description="List broadcast Event Subscription filters.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {"agent_id": {"type": "string"}},
             },
         )
     ),
@@ -830,12 +888,12 @@ class CompanyGateway:
                 ),
             )
             if emit_event and not was_active:
-                triggers.publish_event(
+                events.publish_event(
                     self._conn,
                     company_id,
                     topic="domain:installed",
                     producer_domain="company",
-                    producer_actor_id=company_id,
+                    actor_id=company_id,
                     resource_ref=f"domain:{dname}",
                     payload={
                         "domain_name": dname,
@@ -989,7 +1047,7 @@ class CompanyGateway:
 
             if actor.kind == "agent":
                 try:
-                    queue.verify_active_run(
+                    inbox.verify_active_run(
                         self._conn,
                         company_id,
                         principal_id=actor.principal_id,
@@ -1096,16 +1154,16 @@ class CompanyGateway:
             # Stage 3: Default-deny single-Grant RBAC evaluation.
             rbac_action = self._effective_rbac_action(clean_action, actor, arg_map)
             if (
-                clean_action in ("trigger.upsert", "trigger.disable")
+                clean_action in ("routine.upsert", "routine.disable")
                 and actor.kind == "agent"
             ):
-                target_agent = str(arg_map.get("target_agent_id") or actor.principal_id)
-                if target_agent != actor.principal_id and not access.evaluate_grant(
+                owner = str(arg_map.get("owner_id") or actor.principal_id)
+                if owner != actor.principal_id and not access.evaluate_grant(
                     self._conn,
                     company_id,
                     actor.principal_id,
                     clean_action,
-                    f"trigger:{target_agent}",
+                    f"routine:{owner}",
                     now_ns=now,
                 ):
                     resp = GatewayResponse(
@@ -1113,16 +1171,16 @@ class CompanyGateway:
                         call_id=clean_call_id,
                         code="policy_denied",
                         missing_action=clean_action,
-                        resource_ref=f"trigger:{target_agent}",
+                        resource_ref=f"routine:{owner}",
                         requestable=True,
-                        error_message="Agents may only manage their own trigger rules without delegated authority",
+                        error_message="Agents may only manage their own Routines without delegated authority",
                     )
                     self._record_audit(
                         company_id=company_id,
                         call_id=clean_call_id,
                         actor=actor,
                         action=clean_action,
-                        resource_ref=f"trigger:{target_agent}",
+                        resource_ref=f"routine:{owner}",
                         decision="deny",
                         effect_state="none",
                         idempotency_key=None,
@@ -1131,6 +1189,111 @@ class CompanyGateway:
                         now_ns=now,
                     )
                     return resp
+
+            if (
+                clean_action in ("subscription.upsert", "subscription.disable")
+                and actor.kind == "agent"
+            ):
+                sub_agent = str(arg_map.get("agent_id") or actor.principal_id)
+                if sub_agent != actor.principal_id and not access.evaluate_grant(
+                    self._conn,
+                    company_id,
+                    actor.principal_id,
+                    clean_action,
+                    f"subscription:{sub_agent}",
+                    now_ns=now,
+                ):
+                    resp = GatewayResponse(
+                        ok=False,
+                        call_id=clean_call_id,
+                        code="policy_denied",
+                        missing_action=clean_action,
+                        resource_ref=f"subscription:{sub_agent}",
+                        requestable=True,
+                        error_message="Agents may only manage their own Subscriptions without delegated authority",
+                    )
+                    self._record_audit(
+                        company_id=company_id,
+                        call_id=clean_call_id,
+                        actor=actor,
+                        action=clean_action,
+                        resource_ref=f"subscription:{sub_agent}",
+                        decision="deny",
+                        effect_state="none",
+                        idempotency_key=None,
+                        args=arg_map,
+                        response=resp,
+                        now_ns=now,
+                    )
+                    return resp
+                # Subscription topic/channel scope check using existing Grants.
+                if clean_action == "subscription.upsert":
+                    topic_pat = str(arg_map.get("topic_pattern") or "").strip()
+                    res_flt = str(arg_map.get("resource_filter") or "").strip()
+                    if ":" in topic_pat:
+                        prefix = topic_pat.split(":", 1)[0]
+                        if prefix in self._domains and not access.evaluate_grant(
+                            self._conn,
+                            company_id,
+                            actor.principal_id,
+                            "domain.projection.read",
+                            f"domain:{prefix}",
+                            now_ns=now,
+                        ):
+                            resp = GatewayResponse(
+                                ok=False,
+                                call_id=clean_call_id,
+                                code="policy_denied",
+                                missing_action="domain.projection.read",
+                                resource_ref=f"domain:{prefix}",
+                                requestable=True,
+                                error_message=f"No Grant covers domain '{prefix}' for subscription '{topic_pat}'",
+                            )
+                            self._record_audit(
+                                company_id=company_id,
+                                call_id=clean_call_id,
+                                actor=actor,
+                                action=clean_action,
+                                resource_ref=f"domain:{prefix}",
+                                decision="deny",
+                                effect_state="none",
+                                idempotency_key=None,
+                                args=arg_map,
+                                response=resp,
+                                now_ns=now,
+                            )
+                            return resp
+                    if res_flt.startswith("channel:") and not access.evaluate_grant(
+                        self._conn,
+                        company_id,
+                        actor.principal_id,
+                        "channel.read",
+                        res_flt,
+                        now_ns=now,
+                    ):
+                        resp = GatewayResponse(
+                            ok=False,
+                            call_id=clean_call_id,
+                            code="policy_denied",
+                            missing_action="channel.read",
+                            resource_ref=res_flt,
+                            requestable=True,
+                            error_message=f"No Grant covers reading '{res_flt}'",
+                        )
+                        self._record_audit(
+                            company_id=company_id,
+                            call_id=clean_call_id,
+                            actor=actor,
+                            action=clean_action,
+                            resource_ref=res_flt,
+                            decision="deny",
+                            effect_state="none",
+                            idempotency_key=None,
+                            args=arg_map,
+                            response=resp,
+                            now_ns=now,
+                        )
+                        return resp
 
             allowed = access.evaluate_grant(
                 self._conn,
@@ -1185,7 +1348,7 @@ class CompanyGateway:
             if (
                 is_write_sink
                 and actor.kind == "agent"
-                and queue.is_run_private_desk_tainted(
+                and inbox.is_run_private_desk_tainted(
                     self._conn, company_id, actor.run_id
                 )
             ):
@@ -1307,10 +1470,9 @@ class CompanyGateway:
                         role_names=args.get("role_names") or ("employee",),
                         manager_id=args.get("manager_id"),
                         principal_id=args.get("principal_id"),
-                        onboarding_note=str(args.get("onboarding_note") or ""),
-                        operating_cadence_seconds=(
-                            int(args["operating_cadence_seconds"])
-                            if args.get("operating_cadence_seconds") is not None
+                        routine_interval_seconds=(
+                            int(args["routine_interval_seconds"])
+                            if args.get("routine_interval_seconds") is not None
                             else None
                         ),
                         now_ns=now_ns,
@@ -1404,19 +1566,19 @@ class CompanyGateway:
                     )
                     interrupted: list[str] = []
                     if scope == "company:all":
-                        interrupted = queue.interrupt_running_envelopes(
+                        interrupted = inbox.interrupt_running_items(
                             self._conn,
                             company_id,
                             cause_category=cause,
                             now_ns=now_ns,
                         )
                         pause_interrupt_payload = (company_id, interrupted, cause)
-                    triggers.publish_event(
+                    events.publish_event(
                         self._conn,
                         company_id,
                         topic="company:pause_activated",
                         producer_domain="core",
-                        producer_actor_id=actor.principal_id,
+                        actor_id=actor.principal_id,
                         resource_ref=f"pause:{pause_row['pause_id']}",
                         payload={
                             "pause_id": pause_row["pause_id"],
@@ -1438,12 +1600,12 @@ class CompanyGateway:
                         now_ns=now_ns,
                     )
                     remaining = access.list_active_pauses(self._conn, company_id)
-                    triggers.publish_event(
+                    events.publish_event(
                         self._conn,
                         company_id,
                         topic="company:pause_released",
                         producer_domain="core",
-                        producer_actor_id=actor.principal_id,
+                        actor_id=actor.principal_id,
                         resource_ref=f"pause:{released['pause_id']}",
                         payload={
                             "pause_id": released["pause_id"],
@@ -1486,6 +1648,7 @@ class CompanyGateway:
                         body=str(args["body"]),
                         reply_to_id=args.get("reply_to_id"),
                         artifact_id=args.get("artifact_id"),
+                        mentions=args.get("mentions") or (),
                         now_ns=now_ns,
                     )
                     data = {"message": msg}
@@ -1525,7 +1688,18 @@ class CompanyGateway:
                     data = {
                         "artifacts": interactions.list_artifacts(self._conn, company_id)
                     }
-                elif action == "request.create":
+                elif action == "artifact.transfer":
+                    art = interactions.transfer_artifact(
+                        self._conn,
+                        company_id,
+                        artifact_id=str(args["artifact_id"]),
+                        actor_id=actor.principal_id,
+                        new_custodian_id=str(args["new_custodian_id"]),
+                        expected_owner_epoch=int(args["expected_owner_epoch"]),
+                        now_ns=now_ns,
+                    )
+                    data = {"artifact": art}
+                elif action == "approval.create":
                     payload = dict(args.get("payload") or {})
                     for key in (
                         "action_pattern",
@@ -1536,25 +1710,20 @@ class CompanyGateway:
                     ):
                         if key in args and key not in payload:
                             payload[key] = args[key]
-                    req = interactions.create_request(
+                    apr = interactions.create_approval(
                         self._conn,
                         company_id,
-                        request_kind=str(args["request_kind"]),
+                        approval_kind=str(args["approval_kind"]),
                         requester_id=actor.principal_id,
-                        target_principal_id=args.get("target_principal_id"),
-                        channel_id=args.get("channel_id"),
-                        artifact_id=args.get("artifact_id"),
                         payload=payload,
-                        hop_count=int(args.get("hop_count") or 0),
-                        expires_at_ns=args.get("expires_at_ns"),
                         now_ns=now_ns,
                     )
-                    data = {"request": req}
-                elif action == "request.decide":
-                    req = interactions.decide_request(
+                    data = {"approval": apr}
+                elif action == "approval.decide":
+                    apr = interactions.decide_approval(
                         self._conn,
                         company_id,
-                        request_id=str(args["request_id"]),
+                        approval_id=str(args["approval_id"]),
                         expected_revision=int(args["expected_revision"]),
                         decider_id=actor.principal_id,
                         decision=str(args["decision"]),
@@ -1562,60 +1731,78 @@ class CompanyGateway:
                         ttl_seconds=args.get("ttl_seconds"),
                         now_ns=now_ns,
                     )
-                    if req.get("resolution") and req["resolution"].get("grant_id"):
-                        sync_principals.append(str(req["requester_id"]))
-                    data = {"request": req}
-                elif action == "request.list":
+                    if apr.get("resolution") and apr["resolution"].get("grant_id"):
+                        sync_principals.append(str(apr["requester_id"]))
+                    data = {"approval": apr}
+                elif action == "approval.list":
                     data = {
-                        "requests": interactions.list_requests(
+                        "approvals": interactions.list_approvals(
                             self._conn,
                             company_id,
                             status=args.get("status"),
-                            request_kind=args.get("request_kind"),
-                            target_principal_id=args.get("target_principal_id"),
+                            approval_kind=args.get("approval_kind"),
                         )
                     }
-                elif action == "trigger.upsert":
-                    target_agent = str(
-                        args.get("target_agent_id") or actor.principal_id
-                    )
-                    trig = triggers.upsert_trigger_rule(
+                elif action == "routine.upsert":
+                    owner_id = str(args.get("owner_id") or actor.principal_id)
+                    rtn = routines.upsert_routine(
                         self._conn,
                         company_id,
-                        target_agent_id=target_agent,
-                        trigger_kind=str(args["trigger_kind"]),
+                        owner_id=owner_id,
                         label=str(args["label"]),
+                        interval_ns=int(args["interval_ns"]),
                         created_by=actor.principal_id,
-                        trigger_id=args.get("trigger_id"),
-                        enabled=bool(args.get("enabled", True)),
-                        topic_pattern=args.get("topic_pattern"),
-                        resource_filter=args.get("resource_filter"),
-                        interval_ns=args.get("interval_ns"),
+                        routine_id=args.get("routine_id"),
                         next_fire_at_ns=args.get("next_fire_at_ns"),
-                        cooldown_ns=args.get("cooldown_ns"),
-                        max_fires=args.get("max_fires"),
-                        expires_at_ns=args.get("expires_at_ns"),
-                        misfire_policy=str(
-                            args.get("misfire_policy") or "coalesce_single"
-                        ),
-                        overlap_policy=str(args.get("overlap_policy") or "buffer_one"),
+                        enabled=bool(args.get("enabled", True)),
                         now_ns=now_ns,
                     )
-                    data = {"trigger": trig}
-                elif action == "trigger.disable":
-                    disabled = triggers.disable_trigger_rule(
+                    data = {"routine": rtn}
+                elif action == "routine.disable":
+                    rtn = routines.disable_routine(
                         self._conn,
                         company_id,
-                        str(args["trigger_id"]),
+                        str(args["routine_id"]),
                         now_ns=now_ns,
                     )
-                    data = {"trigger_id": str(args["trigger_id"]), "disabled": disabled}
-                elif action == "trigger.list":
+                    data = {"routine": rtn}
+                elif action == "routine.list":
                     data = {
-                        "triggers": triggers.list_trigger_rules(
+                        "routines": routines.list_routines(
                             self._conn,
                             company_id,
-                            target_agent_id=args.get("target_agent_id"),
+                            owner_id=args.get("owner_id"),
+                        )
+                    }
+                elif action == "subscription.upsert":
+                    sub_agent = str(args.get("agent_id") or actor.principal_id)
+                    sub = events.upsert_subscription(
+                        self._conn,
+                        company_id,
+                        agent_id=sub_agent,
+                        label=str(args["label"]),
+                        topic_pattern=str(args["topic_pattern"]),
+                        created_by=actor.principal_id,
+                        subscription_id=args.get("subscription_id"),
+                        resource_filter=args.get("resource_filter"),
+                        enabled=bool(args.get("enabled", True)),
+                        now_ns=now_ns,
+                    )
+                    data = {"subscription": sub}
+                elif action == "subscription.disable":
+                    sub = events.disable_subscription(
+                        self._conn,
+                        company_id,
+                        str(args["subscription_id"]),
+                        now_ns=now_ns,
+                    )
+                    data = {"subscription": sub}
+                elif action == "subscription.list":
+                    data = {
+                        "subscriptions": events.list_subscriptions(
+                            self._conn,
+                            company_id,
+                            agent_id=args.get("agent_id"),
                         )
                     }
                 elif action in (
@@ -1634,8 +1821,8 @@ class CompanyGateway:
                             desk_root, str(args["draft_name"])
                         )
                         if actor.run_id:
-                            queue.mark_run_private_desk_tainted(
-                                self._conn, company_id, actor.run_id, now_ns=now_ns
+                            inbox.mark_run_private_desk_tainted(
+                                self._conn, company_id, actor.run_id
                             )
                         data = {
                             "draft_name": str(args["draft_name"]),
@@ -1646,8 +1833,8 @@ class CompanyGateway:
                             desk_root, str(args["draft_name"]), str(args["content"])
                         )
                         if actor.run_id:
-                            queue.mark_run_private_desk_tainted(
-                                self._conn, company_id, actor.run_id, now_ns=now_ns
+                            inbox.mark_run_private_desk_tainted(
+                                self._conn, company_id, actor.run_id
                             )
                         data = meta
                     else:
@@ -1789,12 +1976,12 @@ class CompanyGateway:
                         posted_at_ns=now_ns,
                     )
                 for ev in settlement.event_intents:
-                    triggers.publish_event(
+                    events.publish_event(
                         self._conn,
                         company_id,
                         topic=ev.topic,
                         producer_domain=domain_name,
-                        producer_actor_id=actor.principal_id,
+                        actor_id=actor.principal_id,
                         resource_ref=ev.resource_ref,
                         source_event_id=ev.source_event_id,
                         payload=ev.payload,
@@ -2066,12 +2253,12 @@ class CompanyGateway:
                     posted_at_ns=settle_ts,
                 )
             for ev in settlement.event_intents:
-                triggers.publish_event(
+                events.publish_event(
                     self._conn,
                     company_id,
                     topic=ev.topic,
                     producer_domain=domain_name,
-                    producer_actor_id=actor.principal_id,
+                    actor_id=actor.principal_id,
                     resource_ref=ev.resource_ref,
                     source_event_id=ev.source_event_id,
                     payload=ev.payload,
@@ -2192,16 +2379,25 @@ class CompanyGateway:
     def _effective_rbac_action(
         action: str, actor: CallerPrincipal, args: Mapping[str, Any]
     ) -> str:
-        if action in ("trigger.upsert", "trigger.disable") and actor.kind == "agent":
-            target = str(args.get("target_agent_id") or actor.principal_id)
+        if action in ("routine.upsert", "routine.disable") and actor.kind == "agent":
+            owner = str(args.get("owner_id") or actor.principal_id)
+            if owner == actor.principal_id:
+                return "routine.manage.self"
+        if (
+            action in ("subscription.upsert", "subscription.disable")
+            and actor.kind == "agent"
+        ):
+            target = str(args.get("agent_id") or actor.principal_id)
             if target == actor.principal_id:
-                return "trigger.manage.self"
+                return "subscription.manage.self"
         return action
 
     @staticmethod
     def _default_capability_resource(action: str, actor: CallerPrincipal) -> str:
-        if action.startswith("trigger."):
-            return f"trigger:{actor.principal_id}"
+        if action.startswith("routine."):
+            return f"routine:{actor.principal_id}"
+        if action.startswith("subscription."):
+            return f"subscription:{actor.principal_id}"
         if action.startswith("desk."):
             return f"desk:{actor.principal_id}"
         if action.startswith("channel."):
@@ -2219,11 +2415,14 @@ class CompanyGateway:
             return f"channel:{args['channel_id']}"
         if action.startswith("artifact.") and args.get("artifact_id"):
             return f"artifact:{args['artifact_id']}"
-        if action.startswith("request.") and args.get("request_id"):
-            return f"request:{args['request_id']}"
-        if action.startswith("trigger."):
-            target = str(args.get("target_agent_id") or actor.principal_id)
-            return f"trigger:{target}"
+        if action.startswith("approval.") and args.get("approval_id"):
+            return f"approval:{args['approval_id']}"
+        if action.startswith("routine."):
+            owner = str(args.get("owner_id") or actor.principal_id)
+            return f"routine:{owner}"
+        if action.startswith("subscription."):
+            target = str(args.get("agent_id") or actor.principal_id)
+            return f"subscription:{target}"
         if action.startswith("pause."):
             return str(args.get("scope_ref") or "company:all")
         if action.startswith("desk."):

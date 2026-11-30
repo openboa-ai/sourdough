@@ -76,15 +76,17 @@ export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionPro
       },
       {
         id: "runs",
-        label: "Recorded Work Runs",
+        label: "Inbox Shifts",
         value: String(deskWorkspace.work_run_count),
       },
       {
-        id: "onboarding",
-        label: "Onboarding",
-        value: profile.onboarding_state
-          ? `${profile.onboarding_state} (${profile.onboarding_attempts} ${profile.onboarding_attempts === 1 ? "attempt" : "attempts"})`
-          : "Complete / Direct",
+        id: "offset",
+        label: "Event Bus Offset",
+        value: (
+          <Text className="sd-mono">
+            seq #{profile.last_event_seq ?? 0}
+          </Text>
+        ),
       },
     ];
 
@@ -95,14 +97,6 @@ export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionPro
         id: "responsibilities",
         label: "Standing Responsibilities",
         value: `${activeResp.length} active (${totalWakes} window wakes)`,
-      });
-    }
-
-    if (profile.onboarding_purpose) {
-      facts.push({
-        id: "onboarding-purpose",
-        label: "Onboarding Purpose",
-        value: profile.onboarding_purpose,
       });
     }
 
@@ -187,8 +181,7 @@ export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionPro
   );
   const deskStatusTone = detailStatusTone(
     profile.archived,
-    profile.active_run?.status ?? profile.live_status,
-    profile.onboarding_state
+    profile.active_run?.status ?? profile.live_status
   );
 
   return (

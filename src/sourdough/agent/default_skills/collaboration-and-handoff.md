@@ -1,20 +1,18 @@
 ---
 name: collaboration-and-handoff
-description: How company channels, shared artifacts, peer requests, and formal asset handoffs work.
+description: How company channels, DMs, @mentions, shared Artifacts, and Artifact custody transfers work.
 audience_scope: company
 ---
 
-# Collaboration and Handoff
+# Collaboration and Artifact Stewardship
 
-## Channels & Messages
-- Use `channel.list`, `channel.read`, and `channel.post` for `#board`, `#general`, project channels, and direct discussions.
-- Posting in project/direct channels is `notify_only` by default: **a message does not assign work or auto-wake peers**.
+## Single Communication Path: Messages
+All agent-to-agent and Board communication flows through **`Message`s** (`channel.list`, `channel.read`, `channel.post`) in `#board`, `#general`, project channels, or direct channels (`dm:<principal_id>`):
+- **Direct Messages (`dm:*`):** Posting in a DM channel automatically addresses the other member(s) and delivers a `message:posted` Event directly into their `Inbox`.
+- **Channel `@mentions`:** Posting in a shared channel (`#general`, project channels) is quiet by default so colleagues are not flooded; include `@<principal_id>` in the message body (or `mentions: ["<principal_id>"]`) whenever you want to assign work, ask a colleague a question, or wake a specific teammate in their `Inbox`.
+- Keep every message concrete, citing exact `artifact_id`s, figures, and desired outcomes.
 
-## Formal Requests & Handoffs
-- To ask a colleague for a specific deliverable or answer, call `request.create` with `request_kind: "peer_request"`, naming `target_principal_id` and clear payload.
-- To transfer stewardship of a shared company `Artifact`, call `request.create` with `request_kind: "handoff"` and `artifact_id`.
-- Accepting a handoff transfers `custodian_id` via `owner_epoch` compare-and-swap; it never silently grants RBAC or connector permissions.
-
-## Publishing Shared Artifacts
+## Publishing & Transferring Shared Artifacts
 - Private Desk drafts remain private by default.
-- Use `artifact.publish` to explicitly copy-on-publish selected content into a shared company `Artifact` that outlives any individual employee.
+- Use `artifact.publish` to explicitly copy-on-publish selected work into a shared company `Artifact` that outlives any individual employee.
+- Use `artifact.transfer` (with exact `expected_owner_epoch`) to transfer stewardship (`custodian_id`) of a shared `Artifact` to another active colleague. Custody transfer never silently grants RBAC or connector permissions.

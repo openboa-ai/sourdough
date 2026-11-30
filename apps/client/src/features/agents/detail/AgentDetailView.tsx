@@ -2,7 +2,10 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { ThinkingIndicator } from "@openboa/yogurt/motion-thinking-indicator";
 import {
   AgentAvatar,
+  Badge,
   Button,
+  Card,
+  DataTable,
   Inline,
   PageHeader,
   Result,
@@ -11,6 +14,8 @@ import {
   Status,
   Tabs,
   Text,
+  type DataColumn,
+  type DataRow,
 } from "@openboa/yogurt";
 import { normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentDetailProjection, ApprovalQuestionItem } from "../../../api/types";
@@ -20,14 +25,13 @@ import {
   usePendingApprovals,
 } from "../../../components/ContextualApprovalCard";
 import { SpaBreadcrumb } from "../../../components/SpaBreadcrumb";
-import { formatLiveStatusLabel } from "../../../lib/format";
+import { formatLiveStatusLabel, formatNsWithClock } from "../../../lib/format";
 import {
   useControlPlane,
   useEscapeBack,
   useRouter,
 } from "../../../state/store";
 import { AgentDeskAuthoritySection } from "./AgentDeskAuthoritySection";
-import { AgentHandoffsTab } from "./AgentHandoffsTab";
 import { AgentReportsTab } from "./AgentReportsTab";
 import { AgentTalksTab } from "./AgentTalksTab";
 import { AgentWorkTab } from "./AgentWorkTab";
@@ -72,22 +76,6 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
     for (const talk of activeData.tabs.interactions_and_talks) {
       if (talk.sender_id && talk.sender_name) {
         map.set(talk.sender_id, talk.sender_name);
-      }
-    }
-    for (const pr of activeData.tabs.peer_requests) {
-      if (pr.requester_agent_id && pr.requester_name) {
-        map.set(pr.requester_agent_id, pr.requester_name);
-      }
-      if (pr.recipient_agent_id && pr.recipient_name) {
-        map.set(pr.recipient_agent_id, pr.recipient_name);
-      }
-    }
-    for (const h of activeData.tabs.handoffs) {
-      if (h.sender_id && h.sender_name) {
-        map.set(h.sender_id, h.sender_name);
-      }
-      if (h.recipient_id && h.recipient_name) {
-        map.set(h.recipient_id, h.recipient_name);
       }
     }
     if (meta?.founder_id && !map.has(meta.founder_id)) {
@@ -139,9 +127,53 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
     waitingOn,
     profile.archived
   );
+  const activeTopic = activeRun?.topic ?? activeRun?.duty_kind ?? "shift";
   const taskBannerLabel = activeRun
-    ? `${profile.display_name} is executing ${activeRun.duty_kind} · Fence #${activeRun.fencing_token}`
+    ? `${profile.display_name} is executing ${activeTopic} · Fence #${activeRun.fencing_token}`
     : null;
+
+  const inboxItems = activeData.inbox ?? activeData.tabs.inbox_items ?? [];
+  const routines = activeData.routines ?? activeData.tabs.routines ?? [];
+  const subscriptions = activeData.subscriptions ?? activeData.tabs.subscriptions ?? [];
+  const approvalHistory = activeData.tabs.approvals ?? [];
+
+  const approvalCols: DataColumn[] = [
+    { id: "id", label: "Approval ID", kind: "identity" },
+    { id: "kind", label: "Kind", kind: "role" },
+    { id: "status", label: "Status", kind: "role" },
+    { id: "updated", label: "Updated", kind: "numeric", align: "end" },
+  ];
+  const approvalRows: DataRow[] = approvalHistory.map((a) => ({
+    id: a.approval_id,
+    cells: {
+      id: <Text className="sd-mono">{a.approval_id}</Text>,
+      kind: (
+        <Badge tone="neutral" variant="soft" dot={false}>
+          {a.approval_kind}
+        </Badge>
+      ),
+      status: (
+        <Badge
+          tone={
+            a.status === "approved"
+              ? "success"
+              : a.status === "declined"
+                ? "danger"
+                : "warning"
+          }
+          variant="soft"
+          dot={false}
+        >
+          {a.status}
+        </Badge>
+      ),
+      updated: (
+        <Text className="sd-tabular">
+          {formatNsWithClock(a.updated_at_ns, "Unavailable")}
+        </Text>
+      ),
+    },
+  }));
 
   return (
     <Stack gap={12}>
@@ -183,8 +215,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
             <Status
               tone={detailStatusTone(
                 profile.archived,
-                activeRun?.status ?? profile.live_status,
-                profile.onboarding_state
+                activeRun?.status ?? profile.live_status
               )}
             >
               {unifiedStatusLabel}
@@ -229,15 +260,13 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
         items={[
           {
             id: "work",
-            label: `Queue & Triggers (${(activeData.agent_queue?.length ?? activeData.tabs.work_items.length) + (activeData.armed_triggers?.length ?? activeData.tabs.conditions.length)})`,
+            label: `Inbox & Schedules (${inboxItems.length + routines.length + subscriptions.length})`,
             panel: (
               <AgentWorkTab
                 agentId={profile.agent_id}
-                workItems={activeData.tabs.work_items}
-                workActivity={activeData.tabs.work_activity}
-                conditions={activeData.tabs.conditions}
-                armedTriggers={activeData.armed_triggers}
-                agentQueue={activeData.agent_queue}
+                inboxItems={inboxItems}
+                routines={routines}
+                subscriptions={subscriptions}
               />
             ),
           },
@@ -265,13 +294,24 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
             ),
           },
           {
-            id: "peers",
-            label: `Requests & Handoffs (${activeData.tabs.peer_requests.length + activeData.tabs.handoffs.length})`,
+            id: "approvals",
+            label: `Approvals (${approvalHistory.length})`,
             panel: (
-              <AgentHandoffsTab
-                peerRequests={activeData.tabs.peer_requests}
-                handoffs={activeData.tabs.handoffs}
-              />
+              <Card
+                title={`Permission & Board Approvals (${approvalHistory.length})`}
+                description="Governance approvals requested or decided by this Agent"
+                variant="raised"
+              >
+                {approvalRows.length === 0 ? (
+                  <Text variant="help">No governance approvals recorded for this Agent.</Text>
+                ) : (
+                  <DataTable
+                    caption="Agent approvals"
+                    columns={approvalCols}
+                    rows={approvalRows}
+                  />
+                )}
+              </Card>
             ),
           },
         ]}

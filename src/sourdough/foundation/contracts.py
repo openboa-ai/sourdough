@@ -321,19 +321,12 @@ class RuntimeBinding:
 
 
 @dataclass(frozen=True)
-class WakeEnvelope:
-    envelope_id: str
+class InboxItem:
+    item_id: str
     company_id: str
     agent_id: str
-    source_kind: Literal[
-        "onboarding",
-        "board_message",
-        "peer_message",
-        "request",
-        "handoff",
-        "timer",
-        "domain_event",
-    ]
+    event_id: str
+    topic: str
     priority_tier: int
     resource_ref: str
     payload: Mapping[str, Any]
@@ -386,9 +379,9 @@ class DeskHandle(Protocol):
 class Runner(Protocol):
     """Stateless shift runner: 0% direct SQLite DB, 0% Vault/secrets, 0% tool network egress."""
 
-    def run_envelope(
+    def run_item(
         self,
-        envelope: WakeEnvelope,
+        item: InboxItem,
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
@@ -418,6 +411,7 @@ __all__ = [
     "GatewayClient",
     "GatewayErrorCode",
     "GatewayResponse",
+    "InboxItem",
     "JournalIntent",
     "MaskedSecret",
     "PreparedExternalCall",
@@ -426,5 +420,4 @@ __all__ = [
     "Runner",
     "RuntimeBinding",
     "VerifiedCallContext",
-    "WakeEnvelope",
 ]
