@@ -334,6 +334,31 @@ export function extractApprovalImpactRows(
   return rows;
 }
 
+export function formatScaledQuantity(
+  wholeQty: number,
+  scaledQty?: number | null,
+  scale?: number | null
+): string {
+  if (
+    typeof scaledQty === "number" &&
+    Number.isFinite(scaledQty) &&
+    typeof scale === "number" &&
+    Number.isFinite(scale) &&
+    scale > 0
+  ) {
+    const sign = scaledQty < 0 ? "-" : "";
+    const absScaled = Math.abs(Math.trunc(scaledQty));
+    const intScale = Math.trunc(scale);
+    const whole = Math.floor(absScaled / intScale);
+    const rem = absScaled % intScale;
+    if (rem === 0) return `${sign}${whole}`;
+    const decimals = Math.max(1, Math.round(Math.log10(intScale)));
+    const frac = String(rem).padStart(decimals, "0").replace(/0+$/, "");
+    return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
+  }
+  return String(wholeQty);
+}
+
 export function isHighImpactApproval(item: {
   kind: string;
   impact?: { destructive?: boolean } | Record<string, unknown>;

@@ -183,6 +183,27 @@ def claim_next_inbox_item(
         (company_id, target_agent),
     )
 
+    def _payload_has_private_taint(raw_json: Any) -> bool:
+        try:
+            obj = json.loads(raw_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return False
+
+        def _walk(node: Any) -> bool:
+            if not isinstance(node, dict):
+                return False
+            if node.get("_private_desk_tainted") is True:
+                return True
+            for key in ("event_payload", "context", "request_payload"):
+                child = node.get(key)
+                if isinstance(child, dict) and _walk(child):
+                    return True
+            return False
+
+        return _walk(obj)
+
+    initial_tainted = 1 if _payload_has_private_taint(candidate["payload_json"]) else 0
+
     cur = conn.execute(
         """UPDATE inbox
               SET state = 'running',
@@ -190,10 +211,10 @@ def claim_next_inbox_item(
                   fencing_token = ?,
                   lease_expires_at_ns = ?,
                   attempt_count = attempt_count + 1,
-                  private_desk_tainted = 0,
+                  private_desk_tainted = ?,
                   updated_at_ns = ?
             WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
-        (run_id, fencing_token, lease_until, ts, company_id, item_id),
+        (run_id, fencing_token, lease_until, initial_tainted, ts, company_id, item_id),
     )
     if cur.rowcount != 1:
         return None
@@ -212,6 +233,9 @@ def claim_next_inbox_item(
             (company_id, target_agent, ts, batch_limit - 1),
         ).fetchall()
         for sib in siblings:
+            if _payload_has_private_taint(sib["payload_json"]):
+                initial_tainted = 1
+        for sib in siblings:
             sib_id = str(sib["item_id"])
             upd = conn.execute(
                 """UPDATE inbox
@@ -220,10 +244,18 @@ def claim_next_inbox_item(
                           fencing_token = ?,
                           lease_expires_at_ns = ?,
                           attempt_count = attempt_count + 1,
-                          private_desk_tainted = 0,
+                          private_desk_tainted = ?,
                           updated_at_ns = ?
                     WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
-                (run_id, fencing_token, lease_until, ts, company_id, sib_id),
+                (
+                    run_id,
+                    fencing_token,
+                    lease_until,
+                    initial_tainted,
+                    ts,
+                    company_id,
+                    sib_id,
+                ),
             )
             if upd.rowcount == 1:
                 sib_row = conn.execute(
@@ -232,6 +264,14 @@ def claim_next_inbox_item(
                 ).fetchone()
                 if sib_row is not None:
                     sibling_dicts.append(_row_to_dict(sib_row))
+        if initial_tainted:
+            # Ensure primary running row is also marked tainted if a co-batched sibling carried taint.
+            conn.execute(
+                """UPDATE inbox
+                      SET private_desk_tainted = 1, updated_at_ns = ?
+                    WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
+                (ts, company_id, run_id),
+            )
 
     updated = conn.execute(
         "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",

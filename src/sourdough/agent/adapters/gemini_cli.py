@@ -161,6 +161,94 @@ class _UdsToTcpRelayServer:
             pass
 
 
+def _extract_gemini_cli_usage(
+    parsed: dict[str, Any], default_model: str
+) -> tuple[int, int, int, int]:
+    """Aggregate real Gemini CLI telemetry (stats.models[model].tokens) and compute cost_minor."""
+    stats = parsed.get("stats") or parsed.get("usage")
+    if not isinstance(stats, dict):
+        return (0, 0, 0, 0)
+
+    models_obj = stats.get("models")
+    if isinstance(models_obj, dict) and models_obj:
+        total_in = 0
+        total_cached = 0
+        total_out = 0
+        total_cost = 0
+        for model_name, entry in models_obj.items():
+            if not isinstance(entry, dict):
+                continue
+            tokens = entry.get("tokens")
+            if not isinstance(tokens, dict):
+                continue
+            m_in = max(
+                0,
+                int(
+                    tokens.get("prompt")
+                    or tokens.get("input")
+                    or tokens.get("input_tokens")
+                    or 0
+                ),
+            )
+            m_cached = max(
+                0,
+                int(tokens.get("cached") or tokens.get("cached_input_tokens") or 0),
+            )
+            m_cand = max(
+                0,
+                int(
+                    tokens.get("candidates")
+                    or tokens.get("output")
+                    or tokens.get("output_tokens")
+                    or 0
+                ),
+            )
+            m_thoughts = max(
+                0,
+                int(tokens.get("thoughts") or tokens.get("thinking") or 0),
+            )
+            m_out = m_cand + m_thoughts
+            total_in += m_in
+            total_cached += m_cached
+            total_out += m_out
+            total_cost += estimate_model_cost_minor(
+                str(model_name or default_model),
+                input_tokens=m_in,
+                cached_input_tokens=m_cached,
+                output_tokens=m_out,
+            )
+        return (total_in, total_cached, total_out, total_cost)
+
+    in_tok = max(
+        0,
+        int(
+            stats.get("input_tokens") or stats.get("prompt") or stats.get("input") or 0
+        ),
+    )
+    cached_tok = max(
+        0,
+        int(stats.get("cached_input_tokens") or stats.get("cached") or 0),
+    )
+    cand_tok = max(
+        0,
+        int(
+            stats.get("output_tokens")
+            or stats.get("candidates")
+            or stats.get("output")
+            or 0
+        ),
+    )
+    thoughts_tok = max(0, int(stats.get("thoughts") or stats.get("thinking") or 0))
+    out_tok = cand_tok + thoughts_tok
+    cost_minor = estimate_model_cost_minor(
+        default_model,
+        input_tokens=in_tok,
+        cached_input_tokens=cached_tok,
+        output_tokens=out_tok,
+    )
+    return (in_tok, cached_tok, out_tok, cost_minor)
+
+
 def _resolve_cli_path() -> str:
     parts = [
         str(Path(sys.executable).parent),
@@ -631,7 +719,7 @@ class GeminiCliAdapter:
                     proc.stderr.close()
 
             raw_out = "".join(stdout_chunks).strip()
-            in_tok = cached_tok = out_tok = 0
+            in_tok = cached_tok = out_tok = cost_minor = 0
             final_text = raw_out
             if raw_out:
                 try:
@@ -640,19 +728,11 @@ class GeminiCliAdapter:
                         final_text = str(
                             parsed.get("response") or parsed.get("final_text") or ""
                         )
-                        stats = parsed.get("stats") or parsed.get("usage")
-                        if isinstance(stats, dict):
-                            in_tok = int(stats.get("input_tokens") or 0)
-                            cached_tok = int(stats.get("cached_input_tokens") or 0)
-                            out_tok = int(stats.get("output_tokens") or 0)
+                        in_tok, cached_tok, out_tok, cost_minor = (
+                            _extract_gemini_cli_usage(parsed, binding.model)
+                        )
                 except json.JSONDecodeError:
                     pass
-            cost_minor = estimate_model_cost_minor(
-                binding.model,
-                input_tokens=in_tok,
-                cached_input_tokens=cached_tok,
-                output_tokens=out_tok,
-            )
             if interrupted:
                 return AdapterTurnOutput(
                     status="interrupted",

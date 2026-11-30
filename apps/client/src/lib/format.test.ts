@@ -9,6 +9,7 @@ import {
   formatNsClock,
   formatPlural,
   formatRelativeNs,
+  formatScaledQuantity,
   formatSignedPct,
   formatTimestamp,
   isHighImpactApproval,
@@ -126,5 +127,13 @@ describe("lib/format", () => {
       true
     );
     expect(isHighImpactApproval({ kind: "strategy_promotion" })).toBe(false);
+  });
+
+  it("formats fixed-point scaled trading quantities without whole-unit truncation", () => {
+    expect(formatScaledQuantity(0, 10_000_000, 100_000_000)).toBe("0.1");
+    expect(formatScaledQuantity(0, 99_900_000, 100_000_000)).toBe("0.999");
+    expect(formatScaledQuantity(0, -10_000_000, 100_000_000)).toBe("-0.1");
+    expect(formatScaledQuantity(2, 200_000_000, 100_000_000)).toBe("2");
+    expect(formatScaledQuantity(5, undefined, undefined)).toBe("5");
   });
 });

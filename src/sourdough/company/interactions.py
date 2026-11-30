@@ -149,6 +149,7 @@ def post_message(
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
+    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Post a message to any channel and emit one unified Event(topic='message:posted').
@@ -218,6 +219,17 @@ def post_message(
         if p is not None and p["kind"] == "agent" and p["status"] == "active":
             resolved_targets.append(tid)
 
+    msg_ev_payload: dict[str, Any] = {
+        "message_id": mid,
+        "channel_id": channel_id,
+        "channel_kind": ch_kind,
+        "sender_id": sender_id,
+        "body": clean_body,
+        "artifact_id": artifact_id,
+        "mentions": resolved_targets,
+    }
+    if tainted:
+        msg_ev_payload["_private_desk_tainted"] = True
     ev = publish_event(
         conn,
         company_id,
@@ -229,15 +241,7 @@ def post_message(
         correlation_id=correlation_id or f"msg-{mid}",
         causation_id=causation_id,
         loop_depth=loop_depth,
-        payload={
-            "message_id": mid,
-            "channel_id": channel_id,
-            "channel_kind": ch_kind,
-            "sender_id": sender_id,
-            "body": clean_body,
-            "artifact_id": artifact_id,
-            "mentions": resolved_targets,
-        },
+        payload=msg_ev_payload,
         occurred_at_ns=ts,
     )
     row = conn.execute(
@@ -568,6 +572,7 @@ def create_approval(
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
+    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Open a governance approval (permission JIT grant or board_approval)."""
@@ -580,6 +585,9 @@ def create_approval(
     data = dict(payload or {})
     if _GRANT_ORIGIN_KEY in data:
         raise DomainRefused(f"Reserved approval payload field: {_GRANT_ORIGIN_KEY!r}")
+    data.pop("_private_desk_tainted", None)
+    if tainted:
+        data["_private_desk_tainted"] = True
     effective_kind = approval_kind
 
     if approval_kind == "permission":
@@ -778,6 +786,17 @@ def decide_approval(
 
     requester_id = str(apr["requester_id"])
     wake_waiting_items(conn, company_id, agent_id=requester_id, now_ns=ts)
+    decided_payload: dict[str, Any] = {
+        "approval_id": approval_id,
+        "approval_kind": kind,
+        "status": new_status,
+        "requester_id": requester_id,
+        "decided_by": decider_id,
+        "request_payload": apr["payload"],
+        "resolution": res_data,
+    }
+    if apr["payload"].get("_private_desk_tainted") is True:
+        decided_payload["_private_desk_tainted"] = True
     publish_event(
         conn,
         company_id,
@@ -787,15 +806,7 @@ def decide_approval(
         resource_ref=f"approval:{approval_id}",
         target_ids=(requester_id,),
         correlation_id=correlation_id or f"apr-{approval_id}",
-        payload={
-            "approval_id": approval_id,
-            "approval_kind": kind,
-            "status": new_status,
-            "requester_id": requester_id,
-            "decided_by": decider_id,
-            "request_payload": apr["payload"],
-            "resolution": res_data,
-        },
+        payload=decided_payload,
         occurred_at_ns=ts,
     )
     return get_approval(conn, company_id, approval_id)

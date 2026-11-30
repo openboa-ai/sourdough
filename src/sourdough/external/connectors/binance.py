@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.parse
@@ -42,7 +43,21 @@ _KNOWN_QUOTES = (
     "BNB",
 )
 _BINANCE_ORDER_NOT_FOUND_CODE = -2013
+_BINANCE_CLIENT_ORDER_ID_RE = re.compile(r"^[.A-Z:/a-z0-9_-]{1,36}$")
 AssetUsdPriceLookup = Callable[[str], Decimal | None]
+
+
+def _binance_client_order_id(idempotency_key: str) -> str:
+    """Derive a collision-free Binance clientOrderId (<=36 valid chars) from the complete idempotency_key."""
+    clean = (idempotency_key or "").strip()
+    if (
+        clean
+        and not clean.startswith("sd_")
+        and _BINANCE_CLIENT_ORDER_ID_RE.fullmatch(clean) is not None
+    ):
+        return clean
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:33]
+    return f"sd_{digest}"
 
 
 def _parse_decimal(raw: Any) -> Decimal:
@@ -580,7 +595,7 @@ class BinanceConnector:
                 "side": str(payload["side"]).upper(),
                 "type": order_type,
                 "quantity": str(payload["quantity"]),
-                "newClientOrderId": idempotency_key[:36],
+                "newClientOrderId": _binance_client_order_id(idempotency_key),
                 "timestamp": str(int(time() * 1000)),
             }
             if order_type == "LIMIT" and limit_price is not None:
@@ -643,6 +658,53 @@ class BinanceConnector:
             error_code=f"unsupported_operation:{operation}",
         )
 
+    def _fetch_order_trades(
+        self,
+        *,
+        ctx: VerifiedCallContext,
+        symbol: str,
+        order_id: Any,
+        api_key: str,
+        api_secret: str,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch executed trade fills & commissions from GET /api/v3/myTrades for a reconciled order."""
+        trades_url = f"{self._base_url}/api/v3/myTrades"
+        _assert_host_allowlisted(trades_url, ctx.endpoint_allowlist)
+        t_params = {
+            "symbol": symbol,
+            "orderId": str(order_id),
+            "timestamp": str(int(time() * 1000)),
+        }
+        t_qs = urllib.parse.urlencode(t_params)
+        t_sig = hmac.new(
+            api_secret.encode("utf-8"), t_qs.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
+        t_req = urllib.request.Request(
+            f"{trades_url}?{t_qs}&signature={t_sig}",
+            headers={"X-MBX-APIKEY": api_key},
+            method="GET",
+        )
+        try:
+            with self._opener.open(t_req, timeout=self._timeout_seconds) as resp:
+                raw_trades = json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            return None
+        if not isinstance(raw_trades, list):
+            return None
+        fills: list[dict[str, Any]] = []
+        for tr in raw_trades:
+            if not isinstance(tr, Mapping):
+                continue
+            fills.append(
+                {
+                    "price": tr.get("price"),
+                    "qty": tr.get("qty"),
+                    "commission": tr.get("commission"),
+                    "commissionAsset": tr.get("commissionAsset"),
+                }
+            )
+        return fills
+
     def reconcile(
         self,
         ctx: VerifiedCallContext,
@@ -665,7 +727,7 @@ class BinanceConnector:
         api_key, api_secret = self._split_credentials(secret)
         params = {
             "symbol": str(order_meta["symbol"]),
-            "origClientOrderId": idempotency_key[:36],
+            "origClientOrderId": _binance_client_order_id(idempotency_key),
             "timestamp": str(int(time() * 1000)),
         }
         qs = urllib.parse.urlencode(params)
@@ -680,6 +742,41 @@ class BinanceConnector:
         try:
             with self._opener.open(req, timeout=self._timeout_seconds) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
+            if isinstance(body, dict):
+                raw_status = str(body.get("status") or "FILLED").upper()
+                executed_scaled = _decimal_to_scaled(
+                    _parse_decimal(body.get("executedQty"))
+                )
+                has_fills = isinstance(body.get("fills"), list) and bool(body["fills"])
+                is_terminal_with_exec = (
+                    raw_status not in ("NEW", "PENDING_NEW", "PARTIALLY_FILLED")
+                    and executed_scaled > 0
+                )
+                if (
+                    is_terminal_with_exec
+                    and not has_fills
+                    and body.get("orderId") is not None
+                ):
+                    # GET /api/v3/order omits fills/commissions; fetch execution trades before settling.
+                    fetched_fills = self._fetch_order_trades(
+                        ctx=ctx,
+                        symbol=str(body.get("symbol") or order_meta["symbol"]),
+                        order_id=body["orderId"],
+                        api_key=api_key,
+                        api_secret=api_secret,
+                    )
+                    if not fetched_fills:
+                        return ConnectorResult(
+                            status="outcome_unknown",
+                            external_ref=str(body.get("orderId") or "") or None,
+                            payload={
+                                "order_id": order_meta["order_id"],
+                                "idempotency_key": idempotency_key,
+                            },
+                            error_code="binance_reconcile_trades_unavailable",
+                        )
+                    body = dict(body)
+                    body["fills"] = fetched_fills
             return _normalize_binance_order_result(
                 body=body,
                 order_meta=order_meta,

@@ -2099,6 +2099,13 @@ class CompanyGateway:
                         if actor.kind == "agent" and actor.run_id
                         else None
                     )
+                    actor_run_tainted = (
+                        actor.kind == "agent"
+                        and bool(actor.run_id)
+                        and inbox.is_run_private_desk_tainted(
+                            self._conn, company_id, actor.run_id
+                        )
+                    )
                     msg = interactions.post_message(
                         self._conn,
                         company_id,
@@ -2119,6 +2126,7 @@ class CompanyGateway:
                         loop_depth=(
                             int(run_ctx["loop_depth"]) if run_ctx is not None else 0
                         ),
+                        tainted=actor_run_tainted,
                         now_ns=now_ns,
                     )
                     data = {"message": msg}
@@ -2214,12 +2222,20 @@ class CompanyGateway:
                     ):
                         if key in args and key not in payload:
                             payload[key] = args[key]
+                    actor_run_tainted = (
+                        actor.kind == "agent"
+                        and bool(actor.run_id)
+                        and inbox.is_run_private_desk_tainted(
+                            self._conn, company_id, actor.run_id
+                        )
+                    )
                     apr = interactions.create_approval(
                         self._conn,
                         company_id,
                         approval_kind=str(args["approval_kind"]),
                         requester_id=actor.principal_id,
                         payload=payload,
+                        tainted=actor_run_tainted,
                         now_ns=now_ns,
                     )
                     data = {"approval": apr}
@@ -2265,6 +2281,13 @@ class CompanyGateway:
                         args.get("timer_kind")
                         or ("schedule" if resolved_iv is not None else "follow_up")
                     )
+                    actor_run_tainted = (
+                        actor.kind == "agent"
+                        and bool(actor.run_id)
+                        and inbox.is_run_private_desk_tainted(
+                            self._conn, company_id, actor.run_id
+                        )
+                    )
                     tmr = timers.create_timer(
                         self._conn,
                         company_id,
@@ -2286,6 +2309,7 @@ class CompanyGateway:
                         payload=args.get("payload"),
                         note=args.get("note"),
                         timer_id=args.get("timer_id"),
+                        tainted=actor_run_tainted,
                         now_ns=now_ns,
                     )
                     data = {"timer": tmr}

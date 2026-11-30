@@ -627,7 +627,11 @@ def build_approvals_projection(
         is_permission_grant = payload.get("_grant_origin") == "permission_request"
         action_pat = payload.get("action_pattern")
         res_pat = str(payload.get("resource_pattern") or "*").strip() or "*"
-        impact = {k: v for k, v in payload.items() if k != "_grant_origin"}
+        impact = {
+            k: v
+            for k, v in payload.items()
+            if k not in ("_grant_origin", "_private_desk_tainted")
+        }
         if is_permission_grant and action_pat:
             ttl_raw = payload.get("ttl_seconds")
             ttl_int = (

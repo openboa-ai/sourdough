@@ -12,7 +12,11 @@ import {
   type DataRow,
 } from "@openboa/yogurt";
 import { useProjection } from "../../../api/useProjection";
-import { formatMinorCurrency, formatNsWithClock } from "../../../lib/format";
+import {
+  formatMinorCurrency,
+  formatNsWithClock,
+  formatScaledQuantity,
+} from "../../../lib/format";
 
 interface TradingBookRow {
   book_id: string;
@@ -27,6 +31,8 @@ interface TradingPositionRow {
   book_id: string;
   instrument_id: string;
   net_quantity: number;
+  net_quantity_scaled?: number;
+  quantity_scale?: number;
   avg_cost_minor: number;
   updated_at_ns: number;
 }
@@ -47,6 +53,8 @@ interface TradingFillRow {
   instrument_id: string;
   side: string;
   quantity: number;
+  quantity_scaled?: number;
+  quantity_scale?: number;
   fill_price_minor: number;
   notional_minor: number;
   fee_minor: number;
@@ -187,7 +195,11 @@ export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
     cells: {
       instrument: <Text className="sd-mono">{p.instrument_id}</Text>,
       book: <Text className="sd-mono">{p.book_id}</Text>,
-      qty: <Text className="sd-tabular">{p.net_quantity}</Text>,
+      qty: (
+        <Text className="sd-tabular">
+          {formatScaledQuantity(p.net_quantity, p.net_quantity_scaled, p.quantity_scale)}
+        </Text>
+      ),
       avg: <Text className="sd-tabular">{formatMinorCurrency(p.avg_cost_minor, "USD")}</Text>,
     },
   }));
@@ -216,7 +228,11 @@ export function TradingDeskView({ mode }: { mode: "live" | "paper" }) {
           {f.side.toUpperCase()}
         </Badge>
       ),
-      qty: <Text className="sd-tabular">{f.quantity}</Text>,
+      qty: (
+        <Text className="sd-tabular">
+          {formatScaledQuantity(f.quantity, f.quantity_scaled, f.quantity_scale)}
+        </Text>
+      ),
       price: (
         <Text className="sd-tabular">
           {formatMinorCurrency(f.fill_price_minor, f.currency)}

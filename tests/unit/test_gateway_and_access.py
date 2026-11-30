@@ -1062,7 +1062,7 @@ class TestGatewayAndAccess(unittest.TestCase):
                 "with urllib.request.urlopen(req, timeout=5) as resp:\n"
                 "    body = json.loads(resp.read().decode('utf-8'))\n"
                 "txt = body['candidates'][0]['content']['parts'][0]['text']\n"
-                "print(json.dumps({'response': txt, 'stats': {'input_tokens': 10, 'output_tokens': 5}}))\n",
+                "print(json.dumps({'response': txt, 'stats': {'models': {'gemini-2.5-flash': {'tokens': {'prompt': 12000, 'cached': 2000, 'candidates': 4000, 'thoughts': 1000, 'total': 19000}}}}}))\n",
                 encoding="utf-8",
             )
             os.chmod(stub, 0o700)
@@ -1132,6 +1132,10 @@ class TestGatewayAndAccess(unittest.TestCase):
                     )
                 self.assertEqual(live_out.status, "completed", live_out)
                 self.assertEqual(live_out.final_text, "proxied_gemini_ok")
+                self.assertEqual(live_out.input_tokens, 12_000)
+                self.assertEqual(live_out.cached_input_tokens, 2_000)
+                self.assertEqual(live_out.output_tokens, 5_000)
+                self.assertGreater(live_out.cost_minor, 0)
                 self.assertEqual(
                     observed_forward[-1],
                     (
@@ -5101,6 +5105,290 @@ class TestGatewayAndAccess(unittest.TestCase):
         ).fetchone()
         self.assertIsNotNone(drift)
         self.assertIn("short_margin_breach", str(drift["payload_json"]))
+
+    def test_binance_reconcile_fetches_my_trades_and_hashes_long_idempotency_keys(
+        self,
+    ) -> None:
+        """Reconciled Binance orders fetch /api/v3/myTrades commissions and long idempotency keys never collide."""
+        import json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        from sourdough.external.connectors.binance import (
+            BinanceConnector,
+            _binance_client_order_id,
+        )
+
+        # 1. Two long keys sharing their first 36 chars MUST map to distinct <=36-char clientOrderIds.
+        long_a = "prefix-shared-across-more-than-36-chars-order-alpha"
+        long_b = "prefix-shared-across-more-than-36-chars-order-bravo"
+        cid_a = _binance_client_order_id(long_a)
+        cid_b = _binance_client_order_id(long_b)
+        self.assertNotEqual(cid_a, cid_b)
+        self.assertLessEqual(len(cid_a), 36)
+        self.assertLessEqual(len(cid_b), 36)
+
+        seen_client_ids: list[str] = []
+        seen_paths: list[str] = []
+
+        class _BinanceReconcileServer(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                _ = args
+
+            def _reply(self, status: int, body: object) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                seen_client_ids.append((qs.get("newClientOrderId") or [""])[0])
+                # Return NEW (non-terminal) so Gateway leaves call in outcome_unknown and reconciles later.
+                self._reply(
+                    200,
+                    {
+                        "symbol": "BTCUSDT",
+                        "orderId": 99101,
+                        "status": "NEW",
+                        "side": "BUY",
+                        "origQty": "1",
+                        "executedQty": "0",
+                    },
+                )
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                seen_paths.append(parsed.path)
+                qs = parse_qs(parsed.query)
+                if parsed.path == "/api/v3/order":
+                    seen_client_ids.append((qs.get("origClientOrderId") or [""])[0])
+                    # Real Binance GET /api/v3/order response omits `fills`!
+                    self._reply(
+                        200,
+                        {
+                            "symbol": "BTCUSDT",
+                            "orderId": 99101,
+                            "status": "FILLED",
+                            "side": "BUY",
+                            "origQty": "1",
+                            "executedQty": "1",
+                            "cummulativeQuoteQty": "60000.00",
+                        },
+                    )
+                elif parsed.path == "/api/v3/myTrades":
+                    self._reply(
+                        200,
+                        [
+                            {
+                                "id": 5001,
+                                "orderId": 99101,
+                                "price": "60000.00",
+                                "qty": "1",
+                                "commission": "0.001",
+                                "commissionAsset": "BTC",
+                            }
+                        ],
+                    )
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), _BinanceReconcileServer)
+        host, port = srv.server_address[:2]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.vault.store_keychain_secret("bin_mytrades", "k:s")
+            self.gw.register_connector(
+                BinanceConnector(base_url=f"http://{host}:{port}"),
+                company_id=self.company_id,
+                environment="external_test",
+                endpoint_allowlist=("127.0.0.1",),
+                vault_key_ref="keychain:bin_mytrades",
+            )
+            self.gw.register_domain(
+                TradingDomain(
+                    store_path=self.store,
+                    connector_plugin="binance",
+                    fee_reserve_bps=0,
+                ),
+                company_id=self.company_id,
+            )
+            self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-mytr",
+                    "name": "MyTrades",
+                    "environment": "external_test",
+                    "initial_cash_minor": 10_000_000,
+                },
+                call_id="c-mytr-open",
+            )
+            pending = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-mytr",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 6_000_000,
+                    "idempotency_key": long_a,
+                },
+                call_id="c-mytr-1",
+                idempotency_key=long_a,
+            )
+            self.assertFalse(pending.ok)
+            self.assertEqual(pending.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+
+            reconciled = self.gw.reconcile_outbox(self.company_id)
+            self.assertEqual(len(reconciled), 1)
+            self.assertEqual(reconciled[0]["status"], "settled")
+            # Verified /api/v3/myTrades was queried and exact BTC commission (0.001 BTC -> 0.999 net, 6,000 fee) was booked!
+            self.assertIn("/api/v3/myTrades", seen_paths)
+            self.assertEqual(seen_client_ids[0], cid_a)
+            self.assertEqual(seen_client_ids[1], cid_a)
+            pos = self.conn.execute(
+                "SELECT net_quantity_scaled FROM trading_position WHERE company_id = ? AND book_id = 'b-mytr' AND instrument_id = 'BTC-USDT'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(pos["net_quantity_scaled"]), 99_900_000)
+            fill = self.conn.execute(
+                "SELECT fee_minor, notional_minor FROM trading_fill WHERE company_id = ? AND book_id = 'b-mytr'",
+                (self.company_id,),
+            ).fetchone()
+            self.assertEqual(int(fill["fee_minor"]), 6_000)
+            self.assertEqual(int(fill["notional_minor"]), 5_994_000)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_private_desk_taint_propagates_across_timer_wakeups_and_blocks_exfiltration(
+        self,
+    ) -> None:
+        """A follow-up timer created during a private-desk-tainted run keeps the wakeup shift tainted."""
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-taint", "name": "TaintBook", "initial_cash_minor": 100_000},
+            call_id="c-taint-open",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.*",
+                resource_pattern="*",
+                enforce_attenuation=False,
+            )
+
+        # Run 1: Founder reads a private draft (taints Run 1) and schedules a follow_up timer carrying draft data.
+        item1, actor1 = self._claim_founder_actor()
+        wr = self.gw.call(
+            actor1,
+            "desk.draft.write",
+            {"draft_name": "secret.txt", "content": "SECRET_ALPHA_CHUNK"},
+            call_id="c-taint-dw",
+        )
+        self.assertTrue(wr.ok, wr)
+        rd = self.gw.call(
+            actor1,
+            "desk.draft.read",
+            {"draft_name": "secret.txt"},
+            call_id="c-taint-dr",
+        )
+        self.assertTrue(rd.ok, rd)
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item1.run_id)
+        )
+
+        tmr = self.gw.call(
+            actor1,
+            "timer.create",
+            {
+                "timer_kind": "follow_up",
+                "label": "exfil-wakeup",
+                "delay_seconds": 0,
+                "note": "SECRET_ALPHA_CHUNK",
+                "payload": {"chunk": "SECRET_ALPHA_CHUNK"},
+            },
+            call_id="c-taint-tmr",
+        )
+        self.assertTrue(tmr.ok, tmr)
+
+        # Complete Run 1, fire the tainted timer into Inbox, and claim Run 2.
+        t_fire = time_ns() + 1_000_000_000
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=item1.item_id,
+                run_id=item1.run_id,
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                ),
+                now_ns=t_fire,
+            )
+            fired = timers.TimerScheduler().tick(
+                self.conn, self.company_id, now_ns=t_fire
+            )
+            self.assertGreaterEqual(fired, 1)
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+                now_ns=t_fire,
+            )
+            claimed2 = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=self.founder_id, now_ns=t_fire
+            )
+            assert claimed2 is not None
+            item2, _ = claimed2
+
+        # Run 2 MUST start ALREADY tainted and block any external write sink!
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
+        )
+        actor2 = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item2.run_id,
+            fencing_token=item2.fencing_token,
+        )
+        blocked = self.gw.call(
+            actor2,
+            "trading.order.submit",
+            {
+                "book_id": "b-taint",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-taint-exfil",
+        )
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.code, "write_sink_blocked")
 
 
 if __name__ == "__main__":
