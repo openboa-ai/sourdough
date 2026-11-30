@@ -279,7 +279,11 @@ class ResidentCompanyService:
                 return quote.price_minor_units if quote is not None else 5_000_000
 
             self._gateway.register_connector(
-                SandboxVenueConnector(price_lookup=_lookup_price),
+                SandboxVenueConnector(
+                    price_lookup=_lookup_price,
+                    receipts_path=self._store_dir
+                    / f"sandbox_venue_receipts_{self._company_id}.json",
+                ),
                 company_id=self._company_id,
                 environment="sandbox",
             )
@@ -403,10 +407,23 @@ class ResidentCompanyService:
         enqueued = 0
         executed = 0
         reconciled = 0
+        # Reconcile pending external outbox calls OUTSIDE self._lock so slow or hung
+        # connector I/O never blocks Board Pause or emergency-shutdown commands.
+        try:
+            rec_list = self.gateway.reconcile_outbox(self._company_id)
+            reconciled = len(rec_list)
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = str(exc)
+            self._last_tick_at_ns = ts
+            return {
+                "timers_fired": 0,
+                "enqueued": 0,
+                "executed": 0,
+                "reconciled": 0,
+            }
+
         with self._lock:
             try:
-                rec_list = self.gateway.reconcile_outbox(self._company_id)
-                reconciled = len(rec_list)
                 with write_tx(self.conn):
                     reclaimed = inbox.reclaim_expired_runs(
                         self.conn, self._company_id, now_ns=ts
@@ -436,7 +453,7 @@ class ResidentCompanyService:
                 }
 
         # Run shift OUTSIDE self._lock so Control Plane & Pause commands remain instantly responsive!
-        stepped = self.dispatcher.step(now_ns=ts)
+        stepped = self.dispatcher.step(now_ns=now_ns)
         if stepped is not None:
             item, _outcome = stepped
             executed = 1

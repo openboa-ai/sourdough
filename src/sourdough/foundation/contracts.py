@@ -197,6 +197,8 @@ class DomainContext(Protocol):
         self, sql: str, params: Sequence[Any] = ()
     ) -> Sequence[Mapping[str, Any]]: ...
 
+    def outbox_state(self, idempotency_key: str) -> str | None: ...
+
 
 @dataclass(frozen=True)
 class JournalIntent:

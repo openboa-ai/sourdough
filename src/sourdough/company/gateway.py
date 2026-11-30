@@ -175,6 +175,21 @@ class _ScopedDomainContext:
         rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
+    def outbox_state(self, idempotency_key: str) -> str | None:
+        """Read-only lookup of a Gateway outbox call's effect_state for this domain's own action."""
+        clean_key = (idempotency_key or "").strip()
+        if not clean_key:
+            return None
+        row = self._conn.execute(
+            """SELECT effect_state
+                 FROM gateway_call
+                WHERE company_id = ?
+                  AND idempotency_key = ?
+                  AND action LIKE ?""",
+            (self.company_id, clean_key, f"{self._prefix[:-1]}.%"),
+        ).fetchone()
+        return str(row["effect_state"]) if row is not None else None
+
 
 @dataclass(frozen=True)
 class _CoreActionDef:
@@ -964,11 +979,18 @@ class CompanyGateway:
             if principal is None or principal["status"] != "active":
                 return CapabilityCatalog(authorized=(), requestable_actions=())
 
+            effective_pairs = access.list_effective_grant_pairs(
+                self._conn,
+                actor.company_id,
+                actor.principal_id,
+                now_ns=now,
+            )
+
             authorized: list[CapabilitySpec] = []
             requestable: list[str] = []
 
-            all_specs: list[tuple[str, CapabilitySpec, str]] = [
-                (name, entry.spec, self._default_capability_resource(name, actor))
+            all_specs: list[tuple[str, CapabilitySpec, str | None]] = [
+                (name, entry.spec, None)
                 for name, entry in sorted(_CORE_ACTIONS.items())
             ]
             for act_name, (dname, dspec) in sorted(self._domain_actions.items()):
@@ -981,19 +1003,16 @@ class CompanyGateway:
                             hints=dspec.hints,
                             input_schema=dspec.input_schema,
                         ),
-                        f"domain:{dname}",
+                        dname,
                     )
                 )
 
-            for act_name, cap_spec, res_hint in all_specs:
-                grant_action = self._effective_rbac_action(act_name, actor, {})
-                if access.evaluate_grant(
-                    self._conn,
-                    actor.company_id,
-                    actor.principal_id,
-                    grant_action,
-                    res_hint,
-                    now_ns=now,
+            for act_name, cap_spec, domain_name in all_specs:
+                if self._is_capability_authorized(
+                    act_name,
+                    actor,
+                    effective_pairs,
+                    domain_name=domain_name,
                 ):
                     authorized.append(cap_spec)
                 elif act_name not in (
@@ -1184,103 +1203,145 @@ class CompanyGateway:
                 clean_action in ("timer.create", "timer.cancel")
                 and actor.kind == "agent"
             ):
-                owner = str(arg_map.get("owner_id") or actor.principal_id)
-                if clean_action == "timer.cancel" and arg_map.get("timer_id"):
-                    trow = self._conn.execute(
-                        "SELECT owner_id FROM timer WHERE company_id = ? AND timer_id = ?",
-                        (company_id, str(arg_map["timer_id"])),
-                    ).fetchone()
-                    if trow is not None:
-                        owner = str(trow["owner_id"])
-                if owner != actor.principal_id and not access.evaluate_grant(
-                    self._conn,
-                    company_id,
-                    actor.principal_id,
-                    clean_action,
-                    f"timer:{owner}",
-                    now_ns=now,
+                existing_owner = self._existing_timer_owner(
+                    company_id, arg_map.get("timer_id")
+                )
+                requested_owner = (
+                    str(arg_map["owner_id"]).strip()
+                    if arg_map.get("owner_id") is not None
+                    and str(arg_map.get("owner_id")).strip()
+                    else None
+                )
+                owners_to_check: list[str] = []
+                if existing_owner is not None:
+                    owners_to_check.append(existing_owner)
+                if (
+                    requested_owner is not None
+                    and requested_owner not in owners_to_check
                 ):
-                    resp = GatewayResponse(
-                        ok=False,
-                        call_id=clean_call_id,
-                        code="policy_denied",
-                        missing_action=clean_action,
-                        resource_ref=f"timer:{owner}",
-                        requestable=True,
-                        error_message="Agents may only manage their own Timers without delegated authority",
-                    )
-                    self._record_audit(
-                        company_id=company_id,
-                        call_id=clean_call_id,
-                        actor=actor,
-                        action=clean_action,
-                        resource_ref=f"timer:{owner}",
-                        decision="deny",
-                        effect_state="none",
-                        idempotency_key=None,
-                        args=arg_map,
-                        response=resp,
+                    owners_to_check.append(requested_owner)
+                if not owners_to_check:
+                    owners_to_check.append(actor.principal_id)
+                for owner in owners_to_check:
+                    if owner != actor.principal_id and not access.evaluate_grant(
+                        self._conn,
+                        company_id,
+                        actor.principal_id,
+                        clean_action,
+                        f"timer:{owner}",
                         now_ns=now,
-                    )
-                    return resp
+                    ):
+                        resp = GatewayResponse(
+                            ok=False,
+                            call_id=clean_call_id,
+                            code="policy_denied",
+                            missing_action=clean_action,
+                            resource_ref=f"timer:{owner}",
+                            requestable=True,
+                            error_message="Agents may only manage their own Timers without delegated authority",
+                        )
+                        self._record_audit(
+                            company_id=company_id,
+                            call_id=clean_call_id,
+                            actor=actor,
+                            action=clean_action,
+                            resource_ref=f"timer:{owner}",
+                            decision="deny",
+                            effect_state="none",
+                            idempotency_key=None,
+                            args=arg_map,
+                            response=resp,
+                            now_ns=now,
+                        )
+                        return resp
 
             if (
                 clean_action in ("subscription.upsert", "subscription.disable")
                 and actor.kind == "agent"
             ):
-                sub_agent = str(arg_map.get("agent_id") or actor.principal_id)
-                if clean_action == "subscription.disable" and arg_map.get(
-                    "subscription_id"
+                existing_agent = self._existing_subscription_agent(
+                    company_id, arg_map.get("subscription_id")
+                )
+                requested_agent = (
+                    str(arg_map["agent_id"]).strip()
+                    if arg_map.get("agent_id") is not None
+                    and str(arg_map.get("agent_id")).strip()
+                    else None
+                )
+                agents_to_check: list[str] = []
+                if existing_agent is not None:
+                    agents_to_check.append(existing_agent)
+                if (
+                    requested_agent is not None
+                    and requested_agent not in agents_to_check
                 ):
-                    srow = self._conn.execute(
-                        "SELECT agent_id FROM subscription WHERE company_id = ? AND subscription_id = ?",
-                        (company_id, str(arg_map["subscription_id"])),
-                    ).fetchone()
-                    if srow is not None:
-                        sub_agent = str(srow["agent_id"])
-                if sub_agent != actor.principal_id and not access.evaluate_grant(
-                    self._conn,
-                    company_id,
-                    actor.principal_id,
-                    clean_action,
-                    f"subscription:{sub_agent}",
-                    now_ns=now,
-                ):
-                    resp = GatewayResponse(
-                        ok=False,
-                        call_id=clean_call_id,
-                        code="policy_denied",
-                        missing_action=clean_action,
-                        resource_ref=f"subscription:{sub_agent}",
-                        requestable=True,
-                        error_message="Agents may only manage their own Subscriptions without delegated authority",
-                    )
-                    self._record_audit(
-                        company_id=company_id,
-                        call_id=clean_call_id,
-                        actor=actor,
-                        action=clean_action,
-                        resource_ref=f"subscription:{sub_agent}",
-                        decision="deny",
-                        effect_state="none",
-                        idempotency_key=None,
-                        args=arg_map,
-                        response=resp,
+                    agents_to_check.append(requested_agent)
+                if not agents_to_check:
+                    agents_to_check.append(actor.principal_id)
+                for sub_agent in agents_to_check:
+                    if sub_agent != actor.principal_id and not access.evaluate_grant(
+                        self._conn,
+                        company_id,
+                        actor.principal_id,
+                        clean_action,
+                        f"subscription:{sub_agent}",
                         now_ns=now,
-                    )
-                    return resp
+                    ):
+                        resp = GatewayResponse(
+                            ok=False,
+                            call_id=clean_call_id,
+                            code="policy_denied",
+                            missing_action=clean_action,
+                            resource_ref=f"subscription:{sub_agent}",
+                            requestable=True,
+                            error_message="Agents may only manage their own Subscriptions without delegated authority",
+                        )
+                        self._record_audit(
+                            company_id=company_id,
+                            call_id=clean_call_id,
+                            actor=actor,
+                            action=clean_action,
+                            resource_ref=f"subscription:{sub_agent}",
+                            decision="deny",
+                            effect_state="none",
+                            idempotency_key=None,
+                            args=arg_map,
+                            response=resp,
+                            now_ns=now,
+                        )
+                        return resp
                 # Subscription topic/channel scope check using existing Grants.
                 if clean_action == "subscription.upsert":
                     topic_pat = str(arg_map.get("topic_pattern") or "").strip()
                     res_flt = str(arg_map.get("resource_filter") or "").strip()
-                    if ":" in topic_pat:
-                        prefix = topic_pat.split(":", 1)[0]
-                        if prefix in self._domains and not access.evaluate_grant(
+                    domain_candidates: dict[str, set[str]] = {}
+                    for dname, dom in self._domains.items():
+                        domain_candidates.setdefault(dname, {f"{dname}:*"}).update(
+                            str(t).strip() for t in dom.event_topics() if str(t).strip()
+                        )
+                    for prow in self._conn.execute(
+                        "SELECT domain_name, manifest_json FROM domain_plugin WHERE company_id = ?",
+                        (company_id,),
+                    ).fetchall():
+                        dname = str(prow["domain_name"])
+                        cands = domain_candidates.setdefault(dname, {f"{dname}:*"})
+                        try:
+                            manifest = json.loads(prow["manifest_json"] or "{}")
+                            for t in manifest.get("event_topics") or ():
+                                if str(t).strip():
+                                    cands.add(str(t).strip())
+                        except Exception:  # noqa: BLE001
+                            pass
+                    for dname in sorted(domain_candidates):
+                        if any(
+                            access.patterns_overlap(topic_pat, cand)
+                            for cand in domain_candidates[dname]
+                        ) and not access.evaluate_grant(
                             self._conn,
                             company_id,
                             actor.principal_id,
                             "domain.projection.read",
-                            f"domain:{prefix}",
+                            f"domain:{dname}",
                             now_ns=now,
                         ):
                             resp = GatewayResponse(
@@ -1288,16 +1349,16 @@ class CompanyGateway:
                                 call_id=clean_call_id,
                                 code="policy_denied",
                                 missing_action="domain.projection.read",
-                                resource_ref=f"domain:{prefix}",
+                                resource_ref=f"domain:{dname}",
                                 requestable=True,
-                                error_message=f"No Grant covers domain '{prefix}' for subscription '{topic_pat}'",
+                                error_message=f"No Grant covers domain '{dname}' for subscription '{topic_pat}'",
                             )
                             self._record_audit(
                                 company_id=company_id,
                                 call_id=clean_call_id,
                                 actor=actor,
                                 action=clean_action,
-                                resource_ref=f"domain:{prefix}",
+                                resource_ref=f"domain:{dname}",
                                 decision="deny",
                                 effect_state="none",
                                 idempotency_key=None,
@@ -1306,9 +1367,7 @@ class CompanyGateway:
                                 now_ns=now,
                             )
                             return resp
-                    matches_messages = events.match_topic_pattern(
-                        topic_pat, "message:posted"
-                    )
+                    matches_messages = access.patterns_overlap(topic_pat, "message:*")
                     if res_flt.startswith("channel:") or matches_messages:
                         required_channel_scope = (
                             res_flt if res_flt.startswith("channel:") else "channel:*"
@@ -1459,7 +1518,18 @@ class CompanyGateway:
                         error_message="call_id already used for a different action or arguments",
                     )
                 if existing["response_redacted_json"]:
-                    return self._decode_cached_response(existing)
+                    cached = self._decode_cached_response(existing)
+                    if (
+                        cached.ok
+                        and clean_action in ("desk.draft.read", "desk.draft.write")
+                        and actor.kind == "agent"
+                        and actor.run_id
+                    ):
+                        with write_tx(self._conn):
+                            inbox.mark_run_private_desk_tainted(
+                                self._conn, company_id, actor.run_id
+                            )
+                    return cached
                 return GatewayResponse(
                     ok=False,
                     call_id=clean_call_id,
@@ -1920,7 +1990,12 @@ class CompanyGateway:
                         )
                     }
                 elif action == "timer.create":
-                    owner_id = str(args.get("owner_id") or actor.principal_id)
+                    owner_id = (
+                        str(args["owner_id"]).strip()
+                        if args.get("owner_id") is not None
+                        and str(args.get("owner_id")).strip()
+                        else self._resolve_timer_owner(company_id, actor, args)
+                    )
                     raw_iv_ns = args.get("interval_ns")
                     raw_iv_sec = args.get("interval_seconds")
                     resolved_iv: int | None = None
@@ -1975,7 +2050,12 @@ class CompanyGateway:
                         )
                     }
                 elif action == "subscription.upsert":
-                    sub_agent = str(args.get("agent_id") or actor.principal_id)
+                    sub_agent = (
+                        str(args["agent_id"]).strip()
+                        if args.get("agent_id") is not None
+                        and str(args.get("agent_id")).strip()
+                        else self._resolve_subscription_agent(company_id, actor, args)
+                    )
                     sub = events.upsert_subscription(
                         self._conn,
                         company_id,
@@ -2326,7 +2406,10 @@ class CompanyGateway:
                 dctx = _ScopedDomainContext(
                     self._conn, company_id=company_id, domain_name=domain_name
                 )
-                prepared = spec.prepare(dctx, actor, args)
+                prepare_args = dict(args)
+                if candidate_idemp and not prepare_args.get("idempotency_key"):
+                    prepare_args["idempotency_key"] = candidate_idemp
+                prepared = spec.prepare(dctx, actor, prepare_args)
                 if prepared.resource_ref != resource_ref and not access.evaluate_grant(
                     self._conn,
                     company_id,
@@ -2697,34 +2780,167 @@ class CompanyGateway:
     # HELPERS & AUDIT RECORDING
     # ------------------------------------------------------------------
 
-    @staticmethod
+    def _existing_timer_owner(self, company_id: str, timer_id: Any) -> str | None:
+        if not timer_id:
+            return None
+        trow = self._conn.execute(
+            "SELECT owner_id FROM timer WHERE company_id = ? AND timer_id = ?",
+            (company_id, str(timer_id)),
+        ).fetchone()
+        return str(trow["owner_id"]) if trow is not None else None
+
+    def _existing_subscription_agent(
+        self, company_id: str, subscription_id: Any
+    ) -> str | None:
+        if not subscription_id:
+            return None
+        srow = self._conn.execute(
+            "SELECT agent_id FROM subscription WHERE company_id = ? AND subscription_id = ?",
+            (company_id, str(subscription_id)),
+        ).fetchone()
+        return str(srow["agent_id"]) if srow is not None else None
+
+    def _resolve_timer_owner(
+        self, company_id: str, actor: CallerPrincipal, args: Mapping[str, Any]
+    ) -> str:
+        existing_owner = self._existing_timer_owner(company_id, args.get("timer_id"))
+        if existing_owner is not None:
+            return existing_owner
+        return str(args.get("owner_id") or actor.principal_id)
+
+    def _resolve_subscription_agent(
+        self, company_id: str, actor: CallerPrincipal, args: Mapping[str, Any]
+    ) -> str:
+        existing_agent = self._existing_subscription_agent(
+            company_id, args.get("subscription_id")
+        )
+        if existing_agent is not None:
+            return existing_agent
+        return str(args.get("agent_id") or actor.principal_id)
+
     def _effective_rbac_action(
-        action: str, actor: CallerPrincipal, args: Mapping[str, Any]
+        self, action: str, actor: CallerPrincipal, args: Mapping[str, Any]
     ) -> str:
         if action in ("timer.create", "timer.cancel") and actor.kind == "agent":
-            owner = str(args.get("owner_id") or actor.principal_id)
-            if owner == actor.principal_id:
+            existing_owner = self._existing_timer_owner(
+                actor.company_id, args.get("timer_id")
+            )
+            requested_owner = (
+                str(args["owner_id"]).strip()
+                if args.get("owner_id") is not None
+                and str(args.get("owner_id")).strip()
+                else None
+            )
+            effective_owner = existing_owner or requested_owner or actor.principal_id
+            if effective_owner == actor.principal_id and (
+                requested_owner is None or requested_owner == actor.principal_id
+            ):
                 return "timer.manage.self"
         if (
             action in ("subscription.upsert", "subscription.disable")
             and actor.kind == "agent"
         ):
-            target = str(args.get("agent_id") or actor.principal_id)
-            if target == actor.principal_id:
+            existing_agent = self._existing_subscription_agent(
+                actor.company_id, args.get("subscription_id")
+            )
+            requested_agent = (
+                str(args["agent_id"]).strip()
+                if args.get("agent_id") is not None
+                and str(args.get("agent_id")).strip()
+                else None
+            )
+            effective_agent = existing_agent or requested_agent or actor.principal_id
+            if effective_agent == actor.principal_id and (
+                requested_agent is None or requested_agent == actor.principal_id
+            ):
                 return "subscription.manage.self"
         return action
 
     @staticmethod
-    def _default_capability_resource(action: str, actor: CallerPrincipal) -> str:
+    def _capability_resource_patterns(
+        action: str,
+        actor: CallerPrincipal,
+        *,
+        domain_name: str | None = None,
+    ) -> tuple[str, ...]:
+        if domain_name is not None:
+            return (
+                f"domain:{domain_name}",
+                f"{domain_name}:*",
+                f"connector:sandbox:{domain_name}",
+                f"connector:external_test:{domain_name}",
+                f"connector:live:{domain_name}",
+                f"connector:internal:{domain_name}",
+            )
         if action.startswith("timer."):
-            return f"timer:{actor.principal_id}"
+            return ("timer:*", "domain:timer")
         if action.startswith("subscription."):
-            return f"subscription:{actor.principal_id}"
+            return ("subscription:*", "domain:subscription")
         if action.startswith("desk."):
-            return f"desk:{actor.principal_id}"
+            return (f"desk:{actor.principal_id}",)
         if action.startswith("channel."):
-            return "channel:board"
-        return "*"
+            return ("channel:*", "domain:channel")
+        if action.startswith("artifact."):
+            return ("artifact:*", "domain:artifact")
+        if action.startswith("approval."):
+            return ("approval:*", "domain:approval")
+        if action == "domain.projection.read":
+            return ("domain:*",)
+        if action.startswith("pause."):
+            return ("company:all", "action:*")
+        if "." in action:
+            prefix = action.split(".", 1)[0]
+            return (f"domain:{prefix}",)
+        return ("*",)
+
+    @classmethod
+    def _is_capability_authorized(
+        cls,
+        action: str,
+        actor: CallerPrincipal,
+        effective_pairs: Sequence[tuple[str, str]],
+        *,
+        domain_name: str | None = None,
+    ) -> bool:
+        if not effective_pairs:
+            return False
+        if actor.kind == "agent":
+            if action in ("timer.create", "timer.cancel"):
+                self_res = f"timer:{actor.principal_id}"
+                if any(
+                    access.match_pattern(ap, "timer.manage.self")
+                    and access.match_pattern(rp, self_res)
+                    for ap, rp in effective_pairs
+                ):
+                    return True
+            elif action in ("subscription.upsert", "subscription.disable"):
+                self_res = f"subscription:{actor.principal_id}"
+                if any(
+                    access.match_pattern(ap, "subscription.manage.self")
+                    and access.match_pattern(rp, self_res)
+                    for ap, rp in effective_pairs
+                ):
+                    return True
+
+        res_patterns = cls._capability_resource_patterns(
+            action, actor, domain_name=domain_name
+        )
+        for act_pat, res_pat in effective_pairs:
+            if not access.match_pattern(act_pat, action):
+                continue
+            if action.startswith("desk."):
+                if access.match_pattern(res_pat, f"desk:{actor.principal_id}"):
+                    return True
+                continue
+            if any(access.patterns_overlap(res_pat, target) for target in res_patterns):
+                return True
+            if (
+                (action.startswith("pause.") or domain_name is not None)
+                and act_pat == action
+                and bool(res_pat.strip())
+            ):
+                return True
+        return False
 
     def _resolve_resource_ref(
         self,
@@ -2754,30 +2970,14 @@ class CompanyGateway:
             derived = f"artifact:{args['artifact_id']}"
         elif action.startswith("approval.") and args.get("approval_id"):
             derived = f"approval:{args['approval_id']}"
-        elif action == "timer.cancel" and args.get("timer_id"):
-            trow = self._conn.execute(
-                "SELECT owner_id FROM timer WHERE company_id = ? AND timer_id = ?",
-                (actor.company_id, str(args["timer_id"])),
-            ).fetchone()
-            owner = (
-                str(trow["owner_id"])
-                if trow is not None
-                else str(args.get("owner_id") or actor.principal_id)
-            )
+        elif action in ("timer.create", "timer.cancel"):
+            owner = self._resolve_timer_owner(actor.company_id, actor, args)
             derived = f"timer:{owner}"
         elif action.startswith("timer."):
             owner = str(args.get("owner_id") or actor.principal_id)
             derived = f"timer:{owner}"
-        elif action == "subscription.disable" and args.get("subscription_id"):
-            srow = self._conn.execute(
-                "SELECT agent_id FROM subscription WHERE company_id = ? AND subscription_id = ?",
-                (actor.company_id, str(args["subscription_id"])),
-            ).fetchone()
-            target = (
-                str(srow["agent_id"])
-                if srow is not None
-                else str(args.get("agent_id") or actor.principal_id)
-            )
+        elif action in ("subscription.upsert", "subscription.disable"):
+            target = self._resolve_subscription_agent(actor.company_id, actor, args)
             derived = f"subscription:{target}"
         elif action.startswith("subscription."):
             target = str(args.get("agent_id") or actor.principal_id)

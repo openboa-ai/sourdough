@@ -113,6 +113,10 @@ def create_timer(
         ).fetchone()
 
     if existing is not None:
+        if str(existing["owner_id"]) != owner_id:
+            raise DomainRefused(
+                f"Timer {existing['timer_id']} belongs to {existing['owner_id']}, not {owner_id}"
+            )
         tid = str(existing["timer_id"])
         conn.execute(
             """UPDATE timer

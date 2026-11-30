@@ -179,6 +179,10 @@ def upsert_subscription(
         ).fetchone()
 
     if existing is not None:
+        if str(existing["agent_id"]) != agent_id:
+            raise DomainRefused(
+                f"Subscription {existing['subscription_id']} belongs to {existing['agent_id']}, not {agent_id}"
+            )
         sid = str(existing["subscription_id"])
         conn.execute(
             """UPDATE subscription
@@ -400,6 +404,7 @@ class EventBus:
                     continue
 
                 ev_topic = str(ev["topic"])
+                ev_domain = str(ev["producer_domain"] or "")
                 ev_resource = str(ev["resource_ref"] or "")
                 ev_targets = json.loads(ev["target_ids_json"] or "[]")
                 is_addressed = agent_id in ev_targets
@@ -412,15 +417,23 @@ class EventBus:
                         rfilter = sub["resource_filter"]
                         if rfilter and not match_pattern(str(rfilter), ev_resource):
                             continue
-                        if (
-                            ev_topic == "message:posted"
-                            and not _can_receive_channel_broadcast(
-                                conn,
-                                company_id,
-                                agent_id=agent_id,
-                                resource_ref=ev_resource,
-                                now_ns=ts,
-                            )
+                        if ev_topic.startswith(
+                            "message:"
+                        ) and not _can_receive_channel_broadcast(
+                            conn,
+                            company_id,
+                            agent_id=agent_id,
+                            resource_ref=ev_resource,
+                            now_ns=ts,
+                        ):
+                            continue
+                        if ev_domain not in ("core", "company") and not evaluate_grant(
+                            conn,
+                            company_id,
+                            agent_id,
+                            "domain.projection.read",
+                            f"domain:{ev_domain}",
+                            now_ns=ts,
                         ):
                             continue
                         matched = True

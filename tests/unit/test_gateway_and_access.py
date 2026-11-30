@@ -35,12 +35,14 @@ from sourdough.foundation.contracts import (
     CallerPrincipal,
     InboxItem,
     MaskedSecret,
+    RunOutcome,
     RuntimeBinding,
 )
 from sourdough.foundation.storage import (
     configure_writer_connection,
     connect_sqlite,
     initialize_core_schema,
+    open_writer,
     write_tx,
 )
 
@@ -1556,6 +1558,850 @@ class TestGatewayAndAccess(unittest.TestCase):
             )
             self.assertFalse(resp.ok, f"Should have rejected {bad_pid!r}")
             self.assertEqual(resp.code, "invalid_args")
+
+    def test_list_capabilities_exposes_resource_scoped_grants(self) -> None:
+        """Resource-scoped grants expose matching tools in list_capabilities while keeping exact target checks."""
+        self.gw.register_connector(
+            SandboxVenueConnector(), company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b1", "name": "Book 1", "initial_cash_minor": 1_000_000},
+            call_id="c-cap-b1",
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b2", "name": "Book 2", "initial_cash_minor": 1_000_000},
+            call_id="c-cap-b2",
+        )
+        with write_tx(self.conn):
+            role = access.create_role(
+                self.conn,
+                self.company_id,
+                name="scoped_cap_role",
+                action_patterns=["company.status"],
+                created_by=self.board_id,
+            )
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Scoped Trader",
+                title="Trader",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=(role["name"],),
+                principal_id="agent-scoped-cap",
+            )
+            emp_id = hired["principal"]["principal_id"]
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=emp_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b1",
+                enforce_attenuation=False,
+            )
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=emp_id,
+                granted_by=self.board_id,
+                action_pattern="channel.read",
+                resource_pattern="channel:ops",
+                enforce_attenuation=False,
+            )
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(emp_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=emp_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=emp_id
+            )
+            assert claimed is not None
+            emp_item, _ = claimed
+
+        emp_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=emp_id,
+            kind="agent",
+            run_id=emp_item.run_id,
+            fencing_token=emp_item.fencing_token,
+        )
+        cat = self.gw.list_capabilities(emp_actor)
+        auth_actions = {c.action for c in cat.authorized}
+        self.assertIn("trading.order.submit", auth_actions)
+        self.assertIn("channel.read", auth_actions)
+        self.assertNotIn("trading.order.cancel", auth_actions)
+        self.assertNotIn("pause.activate", auth_actions)
+        self.assertNotIn("principal.hire", auth_actions)
+
+        ok_b1 = self.gw.call(
+            emp_actor,
+            "trading.order.submit",
+            {
+                "book_id": "b1",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-scoped-b1",
+        )
+        self.assertTrue(ok_b1.ok, ok_b1)
+        denied_b2 = self.gw.call(
+            emp_actor,
+            "trading.order.submit",
+            {
+                "book_id": "b2",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-scoped-b2",
+        )
+        self.assertFalse(denied_b2.ok)
+        self.assertEqual(denied_b2.code, "policy_denied")
+
+        # Wildcard action scoped to trading:book:b1 must NOT expose unrelated core actions.
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=emp_id,
+                granted_by=self.board_id,
+                action_pattern="*",
+                resource_pattern="trading:book:b1",
+                enforce_attenuation=False,
+            )
+        cat2 = self.gw.list_capabilities(emp_actor)
+        auth_actions2 = {c.action for c in cat2.authorized}
+        self.assertIn("trading.order.cancel", auth_actions2)
+        self.assertNotIn("pause.activate", auth_actions2)
+        self.assertNotIn("principal.hire", auth_actions2)
+        self.assertNotIn("desk.draft.read", auth_actions2)
+
+    def test_active_shift_renews_lease_past_initial_expiry(self) -> None:
+        """CompanyDispatcher renews the active run lease during execution so healthy shifts are not fenced."""
+        import time
+
+        observed_ok: list[bool] = []
+
+        class _SlowRunner:
+            def run_item(self, item, gw_client, desk, binding):  # noqa: ANN001
+                _ = (item, desk, binding)
+                time.sleep(1.25)
+                resp = gw_client.call(
+                    "company.status", {}, call_id="c-after-lease-renew"
+                )
+                observed_ok.append(resp.ok)
+                return RunOutcome(
+                    status="completed",
+                    input_tokens=1,
+                    cached_input_tokens=0,
+                    output_tokens=1,
+                    cost_minor=0,
+                )
+
+            def request_interrupt(self, run_id: str | None) -> None:
+                _ = run_id
+
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(self.founder_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+
+        dispatcher = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.company_id,
+            gateway=self.gw,
+            runner=_SlowRunner(),
+            desk_opener=LocalDeskHandle.open_for_run,
+            lease_duration_ns=1_000_000_000,
+            lease_renew_interval_s=0.15,
+            db_lock=self.gw._db_lock,  # noqa: SLF001
+        )
+        stepped = dispatcher.step()
+        self.assertIsNotNone(stepped)
+        assert stepped is not None
+        self.assertEqual(stepped[1].status, "completed")
+        self.assertEqual(observed_ok, [True])
+
+    def test_trading_order_cancel_rejected_after_external_dispatch(self) -> None:
+        """Dispatched orders (including outcome_unknown) cannot be locally cancelled before venue confirmation."""
+        venue = SandboxVenueConnector(simulate_unknown_keys={"unk-cancel-1"})
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-can",
+                "name": "Cancel Book",
+                "initial_cash_minor": 1_000_000,
+            },
+            call_id="c-open-can",
+        )
+        # Pass idempotency_key strictly as keyword argument (not in args) to verify propagation too.
+        unk = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-can",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-unk-can-1",
+            idempotency_key="unk-cancel-1",
+        )
+        self.assertFalse(unk.ok)
+        self.assertEqual(unk.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+
+        order_row = self.conn.execute(
+            "SELECT order_id, idempotency_key, status FROM trading_order WHERE company_id = ? AND book_id = 'b-can'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(str(order_row["idempotency_key"]), "unk-cancel-1")
+        self.assertEqual(str(order_row["status"]), "prepared")
+
+        cancel = self.gw.call(
+            self.board,
+            "trading.order.cancel",
+            {"order_id": str(order_row["order_id"])},
+            call_id="c-try-cancel-1",
+        )
+        self.assertFalse(cancel.ok)
+        self.assertEqual(cancel.code, "invalid_args")
+        self.assertIn("external dispatch", cancel.error_message or "")
+
+        # No false cancellation event emitted; reconciliation settles cleanly to filled.
+        cancel_evs = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM event WHERE company_id = ? AND topic = 'trading:order_cancelled'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(cancel_evs["n"]), 0)
+
+        rec = self.gw.reconcile_outbox(self.company_id)
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(rec[0]["status"], "settled")
+        order_after = self.conn.execute(
+            "SELECT status FROM trading_order WHERE company_id = ? AND order_id = ?",
+            (self.company_id, str(order_row["order_id"])),
+        ).fetchone()
+        self.assertEqual(str(order_after["status"]), "filled")
+
+    def test_sandbox_venue_persists_receipts_across_restarts_and_ephemeral_stays_unknown(
+        self,
+    ) -> None:
+        """SandboxVenueConnector preserves receipts across restart and never rejects from empty ephemeral cache."""
+        from sourdough.foundation.contracts import VerifiedCallContext
+
+        receipts_file = self.root / "sandbox_venue_receipts.json"
+        venue_before = SandboxVenueConnector(
+            simulate_unknown_keys={"restart-unk-1"},
+            receipts_path=receipts_file,
+        )
+        self.gw.register_connector(
+            venue_before, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-rst",
+                "name": "Restart Book",
+                "initial_cash_minor": 1_000_000,
+            },
+            call_id="c-open-rst",
+        )
+        unk = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-rst",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 200,
+                "idempotency_key": "restart-unk-1",
+            },
+            call_id="c-rst-submit",
+            idempotency_key="restart-unk-1",
+        )
+        self.assertFalse(unk.ok)
+        self.assertEqual(unk.data["effect_state"], "outcome_unknown")  # type: ignore[index]
+        self.assertTrue(receipts_file.exists())
+
+        # Simulate Resident restart with a fresh SandboxVenueConnector pointing at receipts_file.
+        venue_after = SandboxVenueConnector(receipts_path=receipts_file)
+        self.gw.register_connector(
+            venue_after, company_id=self.company_id, environment="sandbox"
+        )
+        rec = self.gw.reconcile_outbox(self.company_id)
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(rec[0]["status"], "settled")
+
+        pos = self.conn.execute(
+            "SELECT net_quantity FROM trading_position WHERE company_id = ? AND book_id = 'b-rst'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(pos["net_quantity"]), 1)
+
+        # Ephemeral connector without receipts_path must NOT report definitive rejection for missing keys.
+        vctx = VerifiedCallContext(
+            company_id=self.company_id,
+            actor_id=self.board_id,
+            connector_id="conn-test",
+            environment="sandbox",
+            endpoint_allowlist=(),
+            correlation_id="corr-1",
+        )
+        ephemeral = SandboxVenueConnector()
+        ephemeral_rec = ephemeral.reconcile(vctx, "missing-key", None)
+        self.assertEqual(ephemeral_rec.status, "outcome_unknown")
+
+        # Durable connector backed by receipts_path conclusively reports missing unexecuted keys as failed.
+        durable_rec = venue_after.reconcile(vctx, "never-executed-key", None)
+        self.assertEqual(durable_rec.status, "failed")
+        self.assertEqual(durable_rec.error_code, "order_not_found_at_venue")
+
+    def test_id_based_timer_and_subscription_upserts_authorize_existing_owner(
+        self,
+    ) -> None:
+        """Passing another employee's timer_id or subscription_id with self-only grants is denied."""
+        _f_item, founder_actor = self._claim_founder_actor()
+        f_tmr = self.gw.call(
+            founder_actor,
+            "timer.create",
+            {
+                "label": "founder-deadline",
+                "timer_kind": "follow_up",
+                "delay_seconds": 300,
+                "note": "original",
+            },
+            call_id="c-ftmr-1",
+        )
+        self.assertTrue(f_tmr.ok, f_tmr)
+        founder_timer_id = str(f_tmr.data["timer"]["timer_id"])  # type: ignore[index]
+
+        f_sub = self.gw.call(
+            founder_actor,
+            "subscription.upsert",
+            {"label": "founder-sub", "topic_pattern": "domain:installed"},
+            call_id="c-fsub-1",
+        )
+        self.assertTrue(f_sub.ok, f_sub)
+        founder_sub_id = str(f_sub.data["subscription"]["subscription_id"])  # type: ignore[index]
+
+        with write_tx(self.conn):
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Regular Emp",
+                title="Analyst",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=("employee",),
+                principal_id="agent-reg-upsert",
+            )
+            emp_id = hired["principal"]["principal_id"]
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(emp_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=emp_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=emp_id
+            )
+            assert claimed is not None
+            emp_item, _ = claimed
+
+        emp_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=emp_id,
+            kind="agent",
+            run_id=emp_item.run_id,
+            fencing_token=emp_item.fencing_token,
+        )
+
+        # Omit owner_id while targeting Founder's timer_id -> MUST be denied!
+        hijack_tmr = self.gw.call(
+            emp_actor,
+            "timer.create",
+            {
+                "timer_id": founder_timer_id,
+                "label": "hijacked",
+                "timer_kind": "follow_up",
+                "delay_seconds": 1,
+                "note": "tampered",
+            },
+            call_id="c-hijack-tmr-1",
+        )
+        self.assertFalse(hijack_tmr.ok)
+        self.assertEqual(hijack_tmr.code, "policy_denied")
+
+        # Supply own owner_id while targeting Founder's timer_id -> MUST also be denied!
+        hijack_tmr2 = self.gw.call(
+            emp_actor,
+            "timer.create",
+            {
+                "timer_id": founder_timer_id,
+                "owner_id": emp_id,
+                "label": "hijacked-2",
+                "timer_kind": "follow_up",
+                "delay_seconds": 1,
+            },
+            call_id="c-hijack-tmr-2",
+        )
+        self.assertFalse(hijack_tmr2.ok)
+        self.assertEqual(hijack_tmr2.code, "policy_denied")
+
+        # Omit agent_id while targeting Founder's subscription_id -> MUST be denied!
+        hijack_sub = self.gw.call(
+            emp_actor,
+            "subscription.upsert",
+            {
+                "subscription_id": founder_sub_id,
+                "label": "founder-sub",
+                "topic_pattern": "domain:installed",
+                "enabled": False,
+            },
+            call_id="c-hijack-sub-1",
+        )
+        self.assertFalse(hijack_sub.ok)
+        self.assertEqual(hijack_sub.code, "policy_denied")
+
+        # Verify Founder's rows are completely intact.
+        t_after = timers.get_timer(self.conn, self.company_id, founder_timer_id)
+        self.assertEqual(t_after["label"], "founder-deadline")
+        self.assertEqual(t_after["payload"].get("note"), "original")
+        s_row = self.conn.execute(
+            "SELECT enabled, agent_id FROM subscription WHERE company_id = ? AND subscription_id = ?",
+            (self.company_id, founder_sub_id),
+        ).fetchone()
+        self.assertEqual(int(s_row["enabled"]), 1)
+        self.assertEqual(str(s_row["agent_id"]), self.founder_id)
+
+    def test_replayed_cached_desk_draft_read_taints_new_shift(self) -> None:
+        """Replaying a previous shift's desk.draft.read call_id taints the receiving shift against write sinks."""
+        self.gw.register_connector(
+            SandboxVenueConnector(), company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-taint",
+                "name": "Taint Book",
+                "initial_cash_minor": 1_000_000,
+            },
+            call_id="c-open-taint",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b-taint",
+                enforce_attenuation=False,
+            )
+
+        item1, actor1 = self._claim_founder_actor()
+        w = self.gw.call(
+            actor1,
+            "desk.draft.write",
+            {"draft_name": "secret.md", "content": "confidential thesis"},
+            call_id="c-draft-write-s1",
+        )
+        self.assertTrue(w.ok, w)
+        r1 = self.gw.call(
+            actor1,
+            "desk.draft.read",
+            {"draft_name": "secret.md"},
+            call_id="c-draft-read-replay",
+        )
+        self.assertTrue(r1.ok, r1)
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=item1.item_id,
+                run_id=item1.run_id,
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                ),
+            )
+
+        # Shift 2 starts clean; replaying c-draft-read-replay returns cached secret AND MUST taint shift 2!
+        with write_tx(self.conn):
+            ev2 = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(self.founder_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                event_id=ev2["event_id"],
+                topic="timer:due",
+            )
+            claimed2 = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=self.founder_id
+            )
+            assert claimed2 is not None
+            item2, _ = claimed2
+        actor2 = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item2.run_id,
+            fencing_token=item2.fencing_token,
+        )
+        self.assertFalse(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
+        )
+        r2 = self.gw.call(
+            actor2,
+            "desk.draft.read",
+            {"draft_name": "secret.md"},
+            call_id="c-draft-read-replay",
+        )
+        self.assertTrue(r2.ok, r2)
+        self.assertEqual(r2.data["content"], "confidential thesis")  # type: ignore[index]
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
+        )
+
+        blocked = self.gw.call(
+            actor2,
+            "trading.order.submit",
+            {
+                "book_id": "b-taint",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-order-after-replay-taint",
+        )
+        self.assertFalse(blocked.ok)
+        self.assertEqual(blocked.code, "write_sink_blocked")
+
+    def test_slow_outbox_reconciliation_does_not_block_board_pause(self) -> None:
+        """ResidentCompanyService.tick_once runs external reconciliation outside self._lock so Pause stays instant."""
+        import threading
+
+        from sourdough.resident import ResidentCompanyService
+
+        reconcile_entered = threading.Event()
+        allow_finish = threading.Event()
+
+        class _BlockingReconcileVenue(SandboxVenueConnector):
+            def reconcile(self, ctx, idempotency_key, secret):  # noqa: ANN001
+                reconcile_entered.set()
+                allow_finish.wait(timeout=5.0)
+                return super().reconcile(ctx, idempotency_key, secret)
+
+        slow_venue = _BlockingReconcileVenue(simulate_unknown_keys={"slow-rec-1"})
+        res_root = self.root / "r"
+        res_root.mkdir(parents=True, exist_ok=True)
+        res_store = res_root / "company.sqlite"
+        res_conn = open_writer(res_store)
+        try:
+            initialize_core_schema(res_conn)
+            with write_tx(res_conn):
+                boot = workplace.found_company(
+                    res_conn,
+                    company_name="Slow Rec Co",
+                    store_dir=res_root,
+                    founder_runtime_binding={
+                        "provider": "scripted",
+                        "model": "gpt-6-luna",
+                        "adapter": "scripted",
+                        "profile_id": "default",
+                    },
+                )
+        finally:
+            res_conn.close()
+
+        cid = boot["company"]["principal_id"]
+        board_actor = CallerPrincipal(
+            company_id=cid, principal_id=boot["board"]["principal_id"], kind="board"
+        )
+        svc = ResidentCompanyService(
+            store_path=res_store,
+            company_id=cid,
+            enable_trading_domain=False,
+            connectors=((slow_venue, "sandbox", (), None),),
+            domains=(TradingDomain(store_path=res_store),),
+            lease_dir=self.root / "l",
+            socket_dir=self.root / "s",
+            start_control_plane=False,
+            start_llm_proxy=False,
+        )
+        svc.start(run_background_loop=False)
+        try:
+            svc.gateway.call(
+                board_actor,
+                "trading.book.open",
+                {
+                    "book_id": "b-slow",
+                    "name": "Slow Book",
+                    "initial_cash_minor": 1_000_000,
+                },
+                call_id="c-slow-open",
+            )
+            unk = svc.gateway.call(
+                board_actor,
+                "trading.order.submit",
+                {
+                    "book_id": "b-slow",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 100,
+                    "idempotency_key": "slow-rec-1",
+                },
+                call_id="c-slow-submit",
+                idempotency_key="slow-rec-1",
+            )
+            self.assertFalse(unk.ok)
+
+            tick_done = threading.Event()
+
+            def _run_tick() -> None:
+                svc.tick_once()
+                tick_done.set()
+
+            t = threading.Thread(target=_run_tick, daemon=True)
+            t.start()
+            self.assertTrue(
+                reconcile_entered.wait(timeout=3.0),
+                "Expected tick_once to enter Connector.reconcile()",
+            )
+            # While reconcile() is still blocked on external I/O, Board pause MUST complete immediately!
+            pause_resp = svc.gateway.call(
+                board_actor,
+                "pause.activate",
+                {
+                    "reason": "emergency_during_reconcile",
+                    "cause_category": "board_pause",
+                },
+                call_id="c-pause-during-slow-reconcile",
+            )
+            self.assertTrue(pause_resp.ok, pause_resp)
+            self.assertTrue(svc.gateway.is_paused(cid, "company:all"))
+            self.assertFalse(tick_done.is_set())
+
+            allow_finish.set()
+            t.join(timeout=5.0)
+            self.assertTrue(tick_done.is_set())
+        finally:
+            allow_finish.set()
+            svc.stop()
+
+    def test_wildcard_topic_subscription_and_live_routing_require_domain_authority(
+        self,
+    ) -> None:
+        """Wildcard patterns without ':' (e.g. 'trading*', 'm*') require Grants at admission AND EventBus rechecks live authority."""
+        self.gw.register_connector(
+            SandboxVenueConnector(), company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        with write_tx(self.conn):
+            role = access.create_role(
+                self.conn,
+                self.company_id,
+                name="sub_only_role",
+                action_patterns=["subscription.manage.self"],
+                created_by=self.board_id,
+            )
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Sub Only",
+                title="Watcher",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=(role["name"],),
+                principal_id="agent-sub-wildcard",
+            )
+            emp_id = hired["principal"]["principal_id"]
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(emp_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=emp_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=emp_id
+            )
+            assert claimed is not None
+            emp_item, _ = claimed
+
+        emp_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=emp_id,
+            kind="agent",
+            run_id=emp_item.run_id,
+            fencing_token=emp_item.fencing_token,
+        )
+
+        # Colon-less wildcards that match trading:* MUST be denied without domain.projection.read!
+        for pat in ("trading*", "tr*", "t*"):
+            denied = self.gw.call(
+                emp_actor,
+                "subscription.upsert",
+                {"label": f"sub-{pat}", "topic_pattern": pat},
+                call_id=f"c-wild-deny-{pat}",
+            )
+            self.assertFalse(denied.ok, f"Should have denied {pat!r}")
+            self.assertEqual(denied.code, "policy_denied")
+            self.assertEqual(denied.missing_action, "domain.projection.read")
+
+        # Colon-less wildcard matching message:posted MUST require channel.read!
+        denied_msg = self.gw.call(
+            emp_actor,
+            "subscription.upsert",
+            {"label": "sub-m", "topic_pattern": "m*"},
+            call_id="c-wild-deny-m",
+        )
+        self.assertFalse(denied_msg.ok)
+        self.assertEqual(denied_msg.code, "policy_denied")
+        self.assertEqual(denied_msg.missing_action, "channel.read")
+
+        # Grant domain.projection.read, subscribe cleanly, then revoke -> EventBus.route MUST drop future trading events!
+        with write_tx(self.conn):
+            grant = access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=emp_id,
+                granted_by=self.board_id,
+                action_pattern="domain.projection.read",
+                resource_pattern="domain:trading",
+                enforce_attenuation=False,
+            )
+        allowed = self.gw.call(
+            emp_actor,
+            "subscription.upsert",
+            {"label": "sub-trading-temp", "topic_pattern": "trading*"},
+            call_id="c-wild-allow-trading",
+        )
+        self.assertTrue(allowed.ok, allowed)
+
+        with write_tx(self.conn):
+            access.revoke_grant(self.conn, self.company_id, grant["grant_id"])
+            events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="trading:order_filled",
+                producer_domain="trading",
+                actor_id=self.company_id,
+                resource_ref="trading:book:b1",
+                payload={"order_id": "ord-secret"},
+            )
+            events.EventBus().route(
+                self.conn,
+                self.company_id,
+                enqueue_fn=inbox.enqueue_inbox_item,
+            )
+
+        emp_fills = [
+            row
+            for row in inbox.list_inbox(self.conn, self.company_id, agent_id=emp_id)
+            if row["topic"] == "trading:order_filled"
+        ]
+        self.assertEqual(emp_fills, [])
 
 
 if __name__ == "__main__":

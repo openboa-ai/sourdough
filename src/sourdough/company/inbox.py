@@ -303,6 +303,48 @@ def verify_active_run(
     return _row_to_dict(row)
 
 
+def renew_active_run_lease(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    run_id: str,
+    fencing_token: int,
+    lease_duration_ns: int = DEFAULT_LEASE_DURATION_NS,
+    now_ns: int | None = None,
+) -> bool:
+    """Extend lease_expires_at_ns for an active fenced run (primary + co-batched rows).
+
+    Returns True only while the run is still active with matching (run_id, fencing_token)
+    and has not already expired or been interrupted.
+    """
+    ts = now_ns if now_ns is not None else time_ns()
+    new_exp = ts + max(1_000_000_000, int(lease_duration_ns))
+    cur = conn.execute(
+        """UPDATE inbox
+              SET lease_expires_at_ns = ?,
+                  updated_at_ns = ?
+            WHERE company_id = ?
+              AND run_id = ?
+              AND fencing_token = ?
+              AND state = 'running'
+              AND lease_expires_at_ns > ?""",
+        (new_exp, ts, company_id, run_id, int(fencing_token), ts),
+    )
+    if cur.rowcount != 1:
+        return False
+    conn.execute(
+        """UPDATE inbox
+              SET lease_expires_at_ns = ?,
+                  updated_at_ns = ?
+            WHERE company_id = ?
+              AND run_id = ?
+              AND fencing_token = ?
+              AND state = 'batched'""",
+        (new_exp, ts, company_id, run_id, int(fencing_token)),
+    )
+    return True
+
+
 def mark_run_private_desk_tainted(
     conn: sqlite3.Connection,
     company_id: str,
@@ -666,6 +708,7 @@ class CompanyDispatcher:
         runner: Runner,
         desk_opener: DeskOpener,
         lease_duration_ns: int = DEFAULT_LEASE_DURATION_NS,
+        lease_renew_interval_s: float | None = None,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         base_backoff_ns: int = DEFAULT_BASE_BACKOFF_NS,
         db_lock: threading.RLock | None = None,
@@ -675,7 +718,13 @@ class CompanyDispatcher:
         self._gateway = gateway
         self._runner = runner
         self._desk_opener = desk_opener
-        self._lease_duration_ns = lease_duration_ns
+        self._lease_duration_ns = max(1_000_000_000, int(lease_duration_ns))
+        if lease_renew_interval_s is not None:
+            self._lease_renew_interval_s = max(0.05, float(lease_renew_interval_s))
+        else:
+            self._lease_renew_interval_s = min(
+                30.0, max(0.05, (self._lease_duration_ns / 1_000_000_000.0) / 3.0)
+            )
         self._max_attempts = max_attempts
         self._base_backoff_ns = base_backoff_ns
         self._db_lock = db_lock or threading.RLock()
@@ -728,6 +777,35 @@ class CompanyDispatcher:
         )
         gw_client: GatewayClient = _BoundGatewayClient(self._gateway, actor)
 
+        renew_stop = threading.Event()
+        renew_thread: threading.Thread | None = None
+        if now_ns is None:
+
+            def _renew_lease_loop() -> None:
+                while not renew_stop.wait(self._lease_renew_interval_s):
+                    if renew_stop.is_set():
+                        return
+                    try:
+                        with self._db_lock, write_tx(self._conn):
+                            renewed = renew_active_run_lease(
+                                self._conn,
+                                self._company_id,
+                                run_id=item.run_id,
+                                fencing_token=item.fencing_token,
+                                lease_duration_ns=self._lease_duration_ns,
+                            )
+                        if not renewed:
+                            return
+                    except Exception:  # noqa: BLE001
+                        return
+
+            renew_thread = threading.Thread(
+                target=_renew_lease_loop,
+                name=f"sourdough-lease-{item.run_id}",
+                daemon=True,
+            )
+            renew_thread.start()
+
         outcome: RunOutcome | None = None
         try:
             outcome = self._runner.run_item(item, gw_client, desk, binding)
@@ -741,6 +819,9 @@ class CompanyDispatcher:
                 error_code=f"runner_exception:{type(exc).__name__}",
             )
         finally:
+            renew_stop.set()
+            if renew_thread is not None:
+                renew_thread.join(timeout=2.0)
             if outcome is None:
                 outcome = RunOutcome(
                     status="interrupted",
@@ -794,6 +875,7 @@ __all__ = [
     "list_inbox",
     "mark_run_private_desk_tainted",
     "reclaim_expired_runs",
+    "renew_active_run_lease",
     "verify_active_run",
     "wake_waiting_items",
 ]

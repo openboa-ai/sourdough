@@ -439,6 +439,12 @@ class TradingDomain:
             raise DomainRefused(
                 f"Cannot cancel order {order_id} in status '{order['status']}'"
             )
+        outbox_state = ctx.outbox_state(str(order["idempotency_key"]))
+        if outbox_state is not None:
+            raise DomainRefused(
+                f"Cannot locally cancel order {order_id} after external dispatch has been recorded "
+                f"(outbox effect_state='{outbox_state}'); await reconciliation or confirmed venue cancellation"
+            )
         now = time_ns()
         ctx.execute(
             "UPDATE trading_order SET status = 'cancelled', updated_at_ns = ? WHERE company_id = ? AND order_id = ?",

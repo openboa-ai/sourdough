@@ -75,6 +75,13 @@ def _is_pattern_subset(child: str, parent: str) -> bool:
     return not c.endswith("*") and c == p
 
 
+def patterns_overlap(pattern_a: str, pattern_b: str) -> bool:
+    """Return True iff there exists at least one non-empty string matching both patterns."""
+    return _is_pattern_subset(pattern_a, pattern_b) or _is_pattern_subset(
+        pattern_b, pattern_a
+    )
+
+
 # ============================================================================
 # PRINCIPALS
 # ============================================================================
@@ -595,6 +602,23 @@ def list_active_grants(
     return out
 
 
+def list_effective_grant_pairs(
+    conn: sqlite3.Connection,
+    company_id: str,
+    principal_id: str,
+    *,
+    now_ns: int | None = None,
+) -> list[tuple[str, str]]:
+    """Return active non-expired (action_pattern, resource_pattern) pairs for capability discovery."""
+    ts = now_ns if now_ns is not None else time_ns()
+    return [
+        (act, res)
+        for act, res, _exp in _active_effective_pairs(
+            conn, company_id, principal_id, ts
+        )
+    ]
+
+
 def evaluate_grant(
     conn: sqlite3.Connection,
     company_id: str,
@@ -776,10 +800,12 @@ __all__ = [
     "issue_grant",
     "list_active_grants",
     "list_active_pauses",
+    "list_effective_grant_pairs",
     "list_pauses",
     "list_principals",
     "list_roles",
     "match_pattern",
+    "patterns_overlap",
     "release_pause",
     "retire_principal_record",
     "revoke_all_principal_grants",
