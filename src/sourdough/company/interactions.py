@@ -184,8 +184,8 @@ def post_message(
     conn.execute(
         """INSERT INTO message (
                message_id, company_id, channel_id, sender_id, reply_to_id,
-               body, artifact_id, created_at_ns
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               body, artifact_id, private_desk_tainted, created_at_ns
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             mid,
             company_id,
@@ -194,6 +194,7 @@ def post_message(
             reply_to_id,
             clean_body,
             artifact_id,
+            1 if tainted else 0,
             ts,
         ),
     )

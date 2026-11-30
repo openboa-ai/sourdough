@@ -33,6 +33,7 @@ from ....foundation.contracts import (
 from ....foundation.storage.db import scoped_reader
 from .quotes import (
     MarketQuoteProvider,
+    assert_instrument_compatible_with_currency,
     default_static_quotes,
     normalize_instrument_id,
 )
@@ -577,7 +578,11 @@ class TradingDomain:
         if not books:
             raise DomainRefused(f"Open trading book not found: {book_id}")
         book = books[0]
+        book_currency = str(book["currency"] or "USD").strip().upper()
         instrument_id = normalize_instrument_id(str(args["instrument_id"]))
+        quote_asset = assert_instrument_compatible_with_currency(
+            instrument_id, book_currency
+        )
         side = str(args["side"]).strip().lower()
         if side not in ("buy", "sell"):
             raise DomainRefused(f"Invalid order side: {side!r}")
@@ -612,12 +617,13 @@ class TradingDomain:
             )
 
         positions = ctx.query_all(
-            """SELECT instrument_id, net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor
+            """SELECT instrument_id, net_quantity, net_quantity_scaled, quantity_scale,
+                      avg_cost_minor, cost_basis_minor
                  FROM trading_position
                 WHERE company_id = ? AND book_id = ?""",
             (ctx.company_id, book_id),
         )
-        pos_by_inst: dict[str, tuple[int, int]] = {}
+        pos_by_inst: dict[str, tuple[int, int, int]] = {}
         for p in positions:
             p_scale = int(p.get("quantity_scale") or QTY_SCALE)
             p_scaled = int(p.get("net_quantity_scaled") or 0)
@@ -625,12 +631,14 @@ class TradingDomain:
                 p_scaled = int(p["net_quantity"]) * p_scale
             if p_scale != QTY_SCALE:
                 p_scaled = (p_scaled * QTY_SCALE) // p_scale
-            pos_by_inst[str(p["instrument_id"])] = (p_scaled, int(p["avg_cost_minor"]))
+            p_avg = int(p["avg_cost_minor"])
+            p_basis = int(p.get("cost_basis_minor") or 0)
+            if p_basis == 0 and p_scaled != 0:
+                p_basis = (abs(p_scaled) * p_avg + QTY_SCALE - 1) // QTY_SCALE
+            pos_by_inst[str(p["instrument_id"])] = (p_scaled, p_avg, p_basis)
 
         short_exposure = sum(
-            (abs(qty_e8) * avg + QTY_SCALE - 1) // QTY_SCALE
-            for qty_e8, avg in pos_by_inst.values()
-            if qty_e8 < 0
+            basis for qty_e8, _avg, basis in pos_by_inst.values() if qty_e8 < 0
         )
 
         pending_orders = ctx.query_all(
@@ -660,7 +668,7 @@ class TradingDomain:
                     pending_buy_qty_e8_by_inst.get(p_inst, 0) + p_qty_e8
                 )
             else:
-                prev_long_e8 = max(0, pos_by_inst.get(p_inst, (0, 0))[0])
+                prev_long_e8 = max(0, pos_by_inst.get(p_inst, (0, 0, 0))[0])
                 already_reserved_e8 = pending_sell_qty_e8_by_inst.get(p_inst, 0)
                 avail_long_e8 = max(0, prev_long_e8 - already_reserved_e8)
                 excess_short_e8 = max(0, p_qty_e8 - avail_long_e8)
@@ -684,17 +692,19 @@ class TradingDomain:
             # pending short margin reserves so unrelated buys cannot consume short collateral.
             # Buys that directly close an existing short on the same instrument release only
             # that instrument's short collateral.
-            prev_qty_e8, prev_avg = pos_by_inst.get(instrument_id, (0, 0))
+            prev_qty_e8, _prev_avg, prev_basis = pos_by_inst.get(
+                instrument_id, (0, 0, 0)
+            )
             prev_short_e8 = max(0, -prev_qty_e8)
             already_covering_e8 = pending_buy_qty_e8_by_inst.get(instrument_id, 0)
             closing_short_e8 = min(
                 order_qty_e8, max(0, prev_short_e8 - already_covering_e8)
             )
-            if closing_short_e8 > 0:
+            if closing_short_e8 > 0 and prev_short_e8 > 0:
                 released_short_exposure = (
-                    min(prev_short_e8, already_covering_e8 + closing_short_e8)
-                    * prev_avg
-                ) // QTY_SCALE
+                    prev_basis
+                    * min(prev_short_e8, already_covering_e8 + closing_short_e8)
+                ) // prev_short_e8
             else:
                 released_short_exposure = 0
             remaining_short_exposure = max(0, short_exposure - released_short_exposure)
@@ -706,7 +716,7 @@ class TradingDomain:
                     f"Order notional + fee reserve ({required_cash}) exceeds unencumbered book headroom ({unencumbered_buy_headroom}) after reserving short collateral"
                 )
         else:
-            prev_long_e8 = max(0, pos_by_inst.get(instrument_id, (0, 0))[0])
+            prev_long_e8 = max(0, pos_by_inst.get(instrument_id, (0, 0, 0))[0])
             avail_long_e8 = max(
                 0, prev_long_e8 - pending_sell_qty_e8_by_inst.get(instrument_id, 0)
             )
@@ -770,6 +780,8 @@ class TradingDomain:
                 "max_notional_minor": order_notional,
                 "max_total_cost_minor": order_notional + order_fee_reserve,
                 "is_short_opening": (side == "sell" and new_short_qty_e8 > 0),
+                "book_currency": book_currency,
+                "quote_asset": quote_asset,
             },
         )
 
@@ -930,7 +942,7 @@ class TradingDomain:
             int(book_after_rows[0]["cash_minor"]) if book_after_rows else 0
         )
         pos_rows = ctx.query_all(
-            """SELECT net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor
+            """SELECT net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor, cost_basis_minor
                  FROM trading_position
                 WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
             (ctx.company_id, book_id, instrument_id),
@@ -943,59 +955,100 @@ class TradingDomain:
             if p_scale != QTY_SCALE:
                 prev_qty_e8 = (prev_qty_e8 * QTY_SCALE) // p_scale
             prev_avg = int(pos_rows[0]["avg_cost_minor"])
+            prev_basis = int(pos_rows[0].get("cost_basis_minor") or 0)
+            if prev_basis == 0 and prev_qty_e8 != 0:
+                prev_basis = (abs(prev_qty_e8) * prev_avg) // QTY_SCALE
         else:
             prev_qty_e8 = 0
             prev_avg = 0
+            prev_basis = 0
+
+        # Compute exact aggregate carrying basis and double-entry inventory/PnL legs cleanly
+        # so non-integer weighted averages never leave orphaned ledger inventory on full close.
+        cash_acct = f"asset:trading_cash:{book_id}"
+        inv_acct = f"asset:trading_inventory:{book_id}:{instrument_id}"
+        cash_notional_leg = -notional if side == "buy" else notional
 
         if not pos_rows:
-            whole_net = int(signed_qty_e8 / QTY_SCALE)
+            new_qty_e8 = signed_qty_e8
+            whole_net = int(new_qty_e8 / QTY_SCALE)
+            new_avg = fill_price
+            new_basis = notional
+            inv_leg = notional if side == "buy" else -notional
+            realized_pnl_leg = 0
             ctx.execute(
                 """INSERT INTO trading_position (
                        company_id, book_id, instrument_id, net_quantity,
-                       net_quantity_scaled, quantity_scale, avg_cost_minor, updated_at_ns
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                       net_quantity_scaled, quantity_scale, avg_cost_minor,
+                       cost_basis_minor, updated_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     ctx.company_id,
                     book_id,
                     instrument_id,
                     whole_net,
-                    signed_qty_e8,
+                    new_qty_e8,
                     QTY_SCALE,
-                    fill_price,
+                    new_avg,
+                    new_basis,
                     now,
                 ),
             )
         else:
             new_qty_e8 = prev_qty_e8 + signed_qty_e8
             whole_net = int(new_qty_e8 / QTY_SCALE)
-            if new_qty_e8 == 0:
-                new_avg = 0
-            elif (
+            if (
                 prev_qty_e8 == 0
                 or (prev_qty_e8 > 0 and signed_qty_e8 > 0)
                 or (prev_qty_e8 < 0 and signed_qty_e8 < 0)
             ):
+                new_basis = prev_basis + notional
                 new_avg = (
-                    abs(prev_qty_e8) * prev_avg + abs(signed_qty_e8) * fill_price
-                ) // abs(new_qty_e8)
+                    (new_basis * QTY_SCALE) // abs(new_qty_e8) if new_qty_e8 != 0 else 0
+                )
+                inv_leg = notional if side == "buy" else -notional
+                realized_pnl_leg = 0
+            elif new_qty_e8 == 0:
+                # Full close: clear 100% of remaining aggregate carrying basis (zero orphaned inventory).
+                carrying_basis = prev_basis
+                new_basis = 0
+                new_avg = 0
+                inv_leg = carrying_basis if side == "buy" else -carrying_basis
+                realized_pnl_leg = -(inv_leg + cash_notional_leg)
             elif (prev_qty_e8 > 0 and new_qty_e8 > 0) or (
                 prev_qty_e8 < 0 and new_qty_e8 < 0
             ):
-                # Partial close without crossing zero: remaining inventory keeps original average cost.
+                # Partial close without crossing zero: allocate proportional carrying basis,
+                # preserve rounding remainder in new_basis, and keep original avg_cost_minor.
+                carrying_basis = (prev_basis * qty_e8) // abs(prev_qty_e8)
+                new_basis = max(0, prev_basis - carrying_basis)
                 new_avg = prev_avg
+                inv_leg = carrying_basis if side == "buy" else -carrying_basis
+                realized_pnl_leg = -(inv_leg + cash_notional_leg)
             else:
-                # Reversal across zero: new net inventory opens at the reversing fill price.
+                # Reversal across zero: clear 100% of old side's basis and open new side proportionally.
+                carrying_basis = prev_basis
+                opened_qty_e8 = qty_e8 - abs(prev_qty_e8)
+                open_notional = (notional * opened_qty_e8) // qty_e8
+                new_basis = open_notional
                 new_avg = fill_price
+                inv_leg = (
+                    (carrying_basis + open_notional)
+                    if side == "buy"
+                    else -(carrying_basis + open_notional)
+                )
+                realized_pnl_leg = -(inv_leg + cash_notional_leg)
             ctx.execute(
                 """UPDATE trading_position
                       SET net_quantity = ?, net_quantity_scaled = ?, quantity_scale = ?,
-                          avg_cost_minor = ?, updated_at_ns = ?
+                          avg_cost_minor = ?, cost_basis_minor = ?, updated_at_ns = ?
                     WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
                 (
                     whole_net,
                     new_qty_e8,
                     QTY_SCALE,
                     new_avg,
+                    new_basis,
                     now,
                     ctx.company_id,
                     book_id,
@@ -1008,7 +1061,7 @@ class TradingDomain:
         # fill ever breaches cash or short margin (e.g. a LIMIT SELL filling far above reserve),
         # immediately halt/close the book and emit trading:drift_detected.
         all_pos_after = ctx.query_all(
-            """SELECT net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor
+            """SELECT net_quantity, net_quantity_scaled, quantity_scale, avg_cost_minor, cost_basis_minor
                  FROM trading_position
                 WHERE company_id = ? AND book_id = ?""",
             (ctx.company_id, book_id),
@@ -1022,9 +1075,13 @@ class TradingDomain:
             if ap_scale != QTY_SCALE:
                 ap_scaled = (ap_scaled * QTY_SCALE) // ap_scale
             if ap_scaled < 0:
-                total_short_exposure_after += (
-                    abs(ap_scaled) * int(ap["avg_cost_minor"]) + QTY_SCALE - 1
-                ) // QTY_SCALE
+                ap_basis = int(ap.get("cost_basis_minor") or 0)
+                if ap_basis > 0:
+                    total_short_exposure_after += ap_basis
+                else:
+                    total_short_exposure_after += (
+                        abs(ap_scaled) * int(ap["avg_cost_minor"]) + QTY_SCALE - 1
+                    ) // QTY_SCALE
         required_short_collateral = 2 * total_short_exposure_after
         overdrawn_book = book_cash_after < 0
         margin_breached = book_cash_after < required_short_collateral
@@ -1035,30 +1092,6 @@ class TradingDomain:
                     WHERE company_id = ? AND book_id = ?""",
                 (now, ctx.company_id, book_id),
             )
-
-        # Balanced double-entry JournalIntents separating inventory carrying cost from realized PnL.
-        cash_acct = f"asset:trading_cash:{book_id}"
-        inv_acct = f"asset:trading_inventory:{book_id}:{instrument_id}"
-        cash_notional_leg = -notional if side == "buy" else notional
-        if (
-            prev_qty_e8 == 0
-            or (prev_qty_e8 > 0 and signed_qty_e8 > 0)
-            or (prev_qty_e8 < 0 and signed_qty_e8 < 0)
-        ):
-            inv_leg = notional if side == "buy" else -notional
-            realized_pnl_leg = 0
-        else:
-            closed_qty_e8 = min(abs(prev_qty_e8), qty_e8)
-            opened_qty_e8 = qty_e8 - closed_qty_e8
-            carrying_basis = (closed_qty_e8 * prev_avg) // QTY_SCALE
-            open_notional = (opened_qty_e8 * fill_price) // QTY_SCALE
-            inv_leg = (
-                (carrying_basis + open_notional)
-                if side == "buy"
-                else -(carrying_basis + open_notional)
-            )
-            # Debit-positive / credit-negative convention: negative realized_pnl_leg = realized profit.
-            realized_pnl_leg = -(inv_leg + cash_notional_leg)
 
         intents: list[JournalIntent] = [
             JournalIntent(

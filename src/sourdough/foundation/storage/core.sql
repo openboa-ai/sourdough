@@ -97,14 +97,15 @@ CREATE INDEX idx_approval_requester
 
 -- Single unified message path across board, project, and direct channels.
 CREATE TABLE message (
-    message_id    TEXT PRIMARY KEY,
-    company_id    TEXT NOT NULL REFERENCES principal(principal_id),
-    channel_id    TEXT NOT NULL REFERENCES channel(channel_id),
-    sender_id     TEXT NOT NULL REFERENCES principal(principal_id),
-    reply_to_id   TEXT REFERENCES message(message_id),
-    body          TEXT NOT NULL,
-    artifact_id   TEXT REFERENCES artifact(artifact_id),
-    created_at_ns INTEGER NOT NULL
+    message_id           TEXT PRIMARY KEY,
+    company_id           TEXT NOT NULL REFERENCES principal(principal_id),
+    channel_id           TEXT NOT NULL REFERENCES channel(channel_id),
+    sender_id            TEXT NOT NULL REFERENCES principal(principal_id),
+    reply_to_id          TEXT REFERENCES message(message_id),
+    body                 TEXT NOT NULL,
+    artifact_id          TEXT REFERENCES artifact(artifact_id),
+    private_desk_tainted INTEGER NOT NULL DEFAULT 0 CHECK (private_desk_tainted IN (0, 1)),
+    created_at_ns        INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX idx_message_channel

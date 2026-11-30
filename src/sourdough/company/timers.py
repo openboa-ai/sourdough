@@ -369,6 +369,26 @@ class TimerScheduler:
             iv = int(row["interval_ns"]) if row["interval_ns"] is not None else None
             extra_payload = json.loads(row["payload_json"] or "{}")
 
+            quota_exhausted = (
+                company_wakes >= self._max_company_wakes_per_hour
+                or agent_wakes.get(owner_id, 0) >= self._max_agent_wakes_per_hour
+            )
+            if quota_exhausted:
+                if kind == "schedule":
+                    # Advance schedule cadence past now without firing so throttled schedules do not spin.
+                    assert iv is not None and iv > 0
+                    steps_missed = max(0, (ts - scheduled_ns) // iv)
+                    next_due = scheduled_ns + (steps_missed + 1) * iv
+                    conn.execute(
+                        """UPDATE timer
+                              SET due_at_ns = ?,
+                                  updated_at_ns = ?
+                            WHERE timer_id = ?""",
+                        (next_due, ts, tid),
+                    )
+                # Defer follow_up reminders untouched (still 'active') until wake quota recovers.
+                continue
+
             if kind == "follow_up":
                 conn.execute(
                     """UPDATE timer
@@ -390,12 +410,6 @@ class TimerScheduler:
                         WHERE timer_id = ?""",
                     (next_due, ts, tid),
                 )
-
-            if (
-                company_wakes >= self._max_company_wakes_per_hour
-                or agent_wakes.get(owner_id, 0) >= self._max_agent_wakes_per_hour
-            ):
-                continue
 
             owner = get_principal(conn, company_id, owner_id)
             target_ids = (owner_id,) if owner["kind"] == "agent" else ()

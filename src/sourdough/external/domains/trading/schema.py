@@ -63,6 +63,7 @@ TRADING_SCHEMA_PACK: tuple[str, ...] = (
         net_quantity_scaled INTEGER NOT NULL DEFAULT 0,
         quantity_scale      INTEGER NOT NULL DEFAULT 100000000 CHECK (quantity_scale > 0),
         avg_cost_minor      INTEGER NOT NULL DEFAULT 0,
+        cost_basis_minor    INTEGER NOT NULL DEFAULT 0,
         updated_at_ns       INTEGER NOT NULL,
         PRIMARY KEY (company_id, book_id, instrument_id)
     ) STRICT

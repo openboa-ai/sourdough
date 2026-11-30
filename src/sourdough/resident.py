@@ -435,19 +435,15 @@ class ResidentCompanyService:
         executed = 0
         reconciled = 0
         # Reconcile pending external outbox calls OUTSIDE self._lock so slow or hung
-        # connector I/O never blocks Board Pause or emergency-shutdown commands.
+        # connector I/O never blocks Board Pause or emergency-shutdown commands, and isolate
+        # per-connector failures so unrelated timers, events, and agents keep running.
+        reconcile_error: str | None = None
         try:
             rec_list = self.gateway.reconcile_outbox(self._company_id)
             reconciled = len(rec_list)
         except Exception as exc:  # noqa: BLE001
-            self._last_error = str(exc)
-            self._last_tick_at_ns = ts
-            return {
-                "timers_fired": 0,
-                "enqueued": 0,
-                "executed": 0,
-                "reconciled": 0,
-            }
+            reconcile_error = str(exc)
+            self._last_error = reconcile_error
 
         with self._lock:
             try:
@@ -491,7 +487,7 @@ class ResidentCompanyService:
         self._ticks_completed += 1
         self._last_tick_at_ns = ts
         self._last_good_tick_at_ns = ts
-        self._last_error = None
+        self._last_error = reconcile_error
         return {
             "timers_fired": timers_fired,
             "enqueued": enqueued,

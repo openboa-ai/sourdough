@@ -142,6 +142,38 @@ def _list_private_drafts(desk_root: Path) -> list[str]:
     )
 
 
+def _response_carries_private_taint(
+    action: str, data: Mapping[str, Any] | None
+) -> bool:
+    """Return True if an action result exposes private-desk-tainted content."""
+    if action in ("desk.draft.read", "desk.draft.write"):
+        return True
+    if not isinstance(data, Mapping):
+        return False
+    if action == "channel.read":
+        for msg in data.get("messages") or ():
+            if (
+                isinstance(msg, Mapping)
+                and int(msg.get("private_desk_tainted") or 0) == 1
+            ):
+                return True
+    elif action == "approval.list":
+        for apr in data.get("approvals") or ():
+            if not isinstance(apr, Mapping):
+                continue
+            pl = apr.get("payload")
+            if isinstance(pl, Mapping) and pl.get("_private_desk_tainted") is True:
+                return True
+    elif action == "timer.list":
+        for tmr in data.get("timers") or ():
+            if not isinstance(tmr, Mapping):
+                continue
+            pl = tmr.get("payload")
+            if isinstance(pl, Mapping) and pl.get("_private_desk_tainted") is True:
+                return True
+    return False
+
+
 class _ScopedDomainContext:
     """DomainContext enforcing strict table-prefix scoping inside Company's transaction."""
 
@@ -1535,9 +1567,9 @@ class CompanyGateway:
                     cached = self._decode_cached_response(existing)
                     if (
                         cached.ok
-                        and clean_action in ("desk.draft.read", "desk.draft.write")
                         and actor.kind == "agent"
                         and actor.run_id
+                        and _response_carries_private_taint(clean_action, cached.data)
                     ):
                         with write_tx(self._conn):
                             inbox.mark_run_private_desk_tainted(
@@ -2162,6 +2194,14 @@ class CompanyGateway:
                         limit=int(args.get("limit") or 50),
                     )
                     data = {"messages": msgs}
+                    if (
+                        actor.kind == "agent"
+                        and actor.run_id
+                        and _response_carries_private_taint("channel.read", data)
+                    ):
+                        inbox.mark_run_private_desk_tainted(
+                            self._conn, company_id, actor.run_id
+                        )
                 elif action == "artifact.publish":
                     art = interactions.publish_artifact(
                         self._conn,
@@ -2263,6 +2303,14 @@ class CompanyGateway:
                             approval_kind=args.get("approval_kind"),
                         )
                     }
+                    if (
+                        actor.kind == "agent"
+                        and actor.run_id
+                        and _response_carries_private_taint("approval.list", data)
+                    ):
+                        inbox.mark_run_private_desk_tainted(
+                            self._conn, company_id, actor.run_id
+                        )
                 elif action == "timer.create":
                     owner_id = (
                         str(args["owner_id"]).strip()
@@ -2345,6 +2393,14 @@ class CompanyGateway:
                             timer_kind=args.get("timer_kind"),
                         )
                     }
+                    if (
+                        actor.kind == "agent"
+                        and actor.run_id
+                        and _response_carries_private_taint("timer.list", data)
+                    ):
+                        inbox.mark_run_private_desk_tainted(
+                            self._conn, company_id, actor.run_id
+                        )
                 elif action == "subscription.upsert":
                     sub_agent = (
                         str(args["agent_id"]).strip()
@@ -3234,21 +3290,31 @@ class CompanyGateway:
                         kind="service",
                         run_id=row["run_id"],
                     )
-                    settled_resp = self._settle_external_call(
-                        company_id=company_id,
-                        call_id=str(row["call_id"]),
-                        actor=orig_actor,
-                        domain_name=dname,
-                        spec=spec,
-                        idempotency_key=idemp,
-                        resource_ref=str(row["resource_ref"]),
-                        ext_result=ConnectorResult(
-                            status="failed",
-                            external_ref=None,
-                            payload={"idempotency_key": idemp},
-                            error_code="crash_before_dispatch",
-                        ),
-                    )
+                    try:
+                        settled_resp = self._settle_external_call(
+                            company_id=company_id,
+                            call_id=str(row["call_id"]),
+                            actor=orig_actor,
+                            domain_name=dname,
+                            spec=spec,
+                            idempotency_key=idemp,
+                            resource_ref=str(row["resource_ref"]),
+                            ext_result=ConnectorResult(
+                                status="failed",
+                                external_ref=None,
+                                payload={"idempotency_key": idemp},
+                                error_code="crash_before_dispatch",
+                            ),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        results.append(
+                            {
+                                "call_id": str(row["call_id"]),
+                                "status": "still_unknown",
+                                "error": self._vault.scrub_text(str(exc))[:200],
+                            }
+                        )
+                        continue
                     results.append(
                         {
                             "call_id": str(row["call_id"]),
@@ -3272,24 +3338,38 @@ class CompanyGateway:
             if conn_row is None:
                 continue
             vault_ref = conn_row["vault_key_ref"]
-            secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
             try:
-                stored_req = json.loads(str(row["request_redacted_json"] or "{}"))
-                reconcile_payload = stored_req if isinstance(stored_req, dict) else {}
-            except json.JSONDecodeError:
-                reconcile_payload = {}
-            verified_ctx = VerifiedCallContext(
-                company_id=company_id,
-                actor_id=str(row["actor_id"]),
-                connector_id=str(conn_row["connector_id"]),
-                environment=conn_row["environment"],
-                endpoint_allowlist=tuple(
-                    json.loads(conn_row["endpoint_allowlist_json"] or "[]")
-                ),
-                correlation_id=str(row["call_id"]),
-                reconcile_payload=reconcile_payload,
-            )
-            rec = connector.reconcile(verified_ctx, idemp, secret)
+                secret = (
+                    self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+                )
+                try:
+                    stored_req = json.loads(str(row["request_redacted_json"] or "{}"))
+                    reconcile_payload = (
+                        stored_req if isinstance(stored_req, dict) else {}
+                    )
+                except json.JSONDecodeError:
+                    reconcile_payload = {}
+                verified_ctx = VerifiedCallContext(
+                    company_id=company_id,
+                    actor_id=str(row["actor_id"]),
+                    connector_id=str(conn_row["connector_id"]),
+                    environment=conn_row["environment"],
+                    endpoint_allowlist=tuple(
+                        json.loads(conn_row["endpoint_allowlist_json"] or "[]")
+                    ),
+                    correlation_id=str(row["call_id"]),
+                    reconcile_payload=reconcile_payload,
+                )
+                rec = connector.reconcile(verified_ctx, idemp, secret)
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    {
+                        "call_id": str(row["call_id"]),
+                        "status": "still_unknown",
+                        "error": self._vault.scrub_text(str(exc))[:200],
+                    }
+                )
+                continue
             if rec.status == "outcome_unknown":
                 results.append(
                     {"call_id": str(row["call_id"]), "status": "still_unknown"}
@@ -3301,16 +3381,26 @@ class CompanyGateway:
                 kind="service",
                 run_id=row["run_id"],
             )
-            settled_resp = self._settle_external_call(
-                company_id=company_id,
-                call_id=str(row["call_id"]),
-                actor=orig_actor,
-                domain_name=dname,
-                spec=spec,
-                idempotency_key=idemp,
-                resource_ref=str(row["resource_ref"]),
-                ext_result=rec,
-            )
+            try:
+                settled_resp = self._settle_external_call(
+                    company_id=company_id,
+                    call_id=str(row["call_id"]),
+                    actor=orig_actor,
+                    domain_name=dname,
+                    spec=spec,
+                    idempotency_key=idemp,
+                    resource_ref=str(row["resource_ref"]),
+                    ext_result=rec,
+                )
+            except Exception as exc:  # noqa: BLE001
+                results.append(
+                    {
+                        "call_id": str(row["call_id"]),
+                        "status": "still_unknown",
+                        "error": self._vault.scrub_text(str(exc))[:200],
+                    }
+                )
+                continue
             results.append(
                 {
                     "call_id": str(row["call_id"]),

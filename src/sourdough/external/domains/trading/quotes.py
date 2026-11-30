@@ -18,6 +18,21 @@ from ....errors import DomainRefused
 _INSTRUMENT_RE = re.compile(r"^[A-Z0-9][A-Z0-9._/-]{1,31}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _MINOR_SCALE = Decimal("100")
+USD_QUOTE_ASSETS = frozenset({"USD", "USDT", "USDC", "FDUSD", "BUSD", "TUSD"})
+_KNOWN_QUOTE_SUFFIXES = (
+    "USDT",
+    "USDC",
+    "FDUSD",
+    "BUSD",
+    "TUSD",
+    "USD",
+    "BTC",
+    "ETH",
+    "BNB",
+    "EUR",
+    "GBP",
+    "JPY",
+)
 
 BINANCE_PUBLIC_TICKER_ENDPOINTS: dict[str, str] = {
     "spot": "https://api.binance.com/api/v3/ticker/price",
@@ -44,6 +59,45 @@ def to_venue_symbol(instrument_id: str) -> str:
     if not symbol.isalnum() or len(symbol) < 4:
         raise QuoteRefused(f"Cannot derive venue symbol from '{instrument_id}'")
     return symbol
+
+
+def instrument_quote_asset(instrument_id: str) -> str | None:
+    """Extract the quote currency/asset from an instrument identifier (e.g. 'ETH-BTC' -> 'BTC')."""
+    norm = normalize_instrument_id(instrument_id)
+    for sep in ("-", "/", "_"):
+        if sep in norm:
+            base, quote = norm.split(sep, 1)
+            if base and quote:
+                return quote
+    for suffix in _KNOWN_QUOTE_SUFFIXES:
+        if norm.endswith(suffix) and len(norm) > len(suffix):
+            return suffix
+    return None
+
+
+def assert_instrument_compatible_with_currency(
+    instrument_id: str, book_currency: str
+) -> str:
+    """Ensure the instrument's quote asset matches the trading book's denomination currency."""
+    clean_currency = (book_currency or "USD").strip().upper()
+    quote_asset = instrument_quote_asset(instrument_id)
+    if quote_asset is None:
+        raise QuoteRefused(
+            f"Cannot determine quote asset for instrument '{instrument_id}'; "
+            f"use an explicit pair matching book currency '{clean_currency}' (e.g. BTC-USDT)"
+        )
+    if clean_currency == "USD":
+        if quote_asset not in USD_QUOTE_ASSETS:
+            raise QuoteRefused(
+                f"Instrument '{instrument_id}' quote asset '{quote_asset}' is not USD-denominated "
+                f"and cannot trade on a USD book"
+            )
+    elif quote_asset != clean_currency:
+        raise QuoteRefused(
+            f"Instrument '{instrument_id}' quote asset '{quote_asset}' does not match "
+            f"book currency '{clean_currency}'"
+        )
+    return quote_asset
 
 
 def decimal_price_to_minor_units(price_str: str | Decimal) -> int:
@@ -231,9 +285,12 @@ __all__ = [
     "MarketQuoteProvider",
     "QuoteRefused",
     "StaticQuoteProvider",
+    "USD_QUOTE_ASSETS",
+    "assert_instrument_compatible_with_currency",
     "build_quote_provider_from_spec",
     "decimal_price_to_minor_units",
     "default_static_quotes",
+    "instrument_quote_asset",
     "normalize_instrument_id",
     "to_venue_symbol",
 ]

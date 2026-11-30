@@ -5390,6 +5390,666 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertFalse(blocked.ok)
         self.assertEqual(blocked.code, "write_sink_blocked")
 
+    def test_channel_read_history_and_cached_replay_propagate_private_desk_taint(
+        self,
+    ) -> None:
+        """Reading tainted messages, approvals, or timers (live or cached replay) taints the reader."""
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-hist", "name": "HistBook", "initial_cash_minor": 100_000},
+            call_id="c-hist-open",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.*",
+                resource_pattern="*",
+                enforce_attenuation=False,
+            )
+
+        ch_row = self.conn.execute(
+            "SELECT channel_id FROM channel WHERE company_id = ? LIMIT 1",
+            (self.company_id,),
+        ).fetchone()
+        assert ch_row is not None
+        channel_id = str(ch_row["channel_id"])
+
+        # Run 1: Write private draft -> post message, open approval, create future timer.
+        item1, actor1 = self._claim_founder_actor()
+        self.assertTrue(
+            self.gw.call(
+                actor1,
+                "desk.draft.write",
+                {"draft_name": "secret.txt", "content": "PRIVATE_SECRET_BODY"},
+                call_id="c-hist-dw",
+            ).ok
+        )
+        post_resp = self.gw.call(
+            actor1,
+            "channel.post",
+            {"channel_id": channel_id, "body": "summary: PRIVATE_SECRET_BODY"},
+            call_id="c-hist-post",
+        )
+        self.assertTrue(post_resp.ok, post_resp)
+        apr_resp = self.gw.call(
+            actor1,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "summary": "Review private note",
+                "payload": {"note": "PRIVATE_SECRET_BODY"},
+            },
+            call_id="c-hist-apr",
+        )
+        self.assertTrue(apr_resp.ok, apr_resp)
+        tmr_resp = self.gw.call(
+            actor1,
+            "timer.create",
+            {
+                "timer_kind": "follow_up",
+                "label": "future-check",
+                "delay_seconds": 3600,
+                "note": "PRIVATE_SECRET_BODY",
+            },
+            call_id="c-hist-tmr",
+        )
+        self.assertTrue(tmr_resp.ok, tmr_resp)
+
+        def _start_clean_shift(
+            prev_item: InboxItem, tag: str
+        ) -> tuple[InboxItem, CallerPrincipal]:
+            ts = time_ns()
+            with write_tx(self.conn):
+                inbox.complete_inbox_item(
+                    self.conn,
+                    self.company_id,
+                    item_id=prev_item.item_id,
+                    run_id=prev_item.run_id,
+                    outcome=RunOutcome(
+                        status="completed",
+                        input_tokens=0,
+                        cached_input_tokens=0,
+                        output_tokens=0,
+                        cost_minor=0,
+                    ),
+                    now_ns=ts,
+                )
+                ev = events.publish_event(
+                    self.conn,
+                    self.company_id,
+                    topic="board:ping",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=f"ping:{tag}",
+                    target_ids=(self.founder_id,),
+                    payload={"tag": tag},
+                    occurred_at_ns=ts,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.company_id,
+                    agent_id=self.founder_id,
+                    event_id=ev["event_id"],
+                    topic="board:ping",
+                    payload={"tag": tag},
+                    now_ns=ts,
+                )
+                claimed = inbox.claim_next_inbox_item(
+                    self.conn, self.company_id, agent_id=self.founder_id, now_ns=ts
+                )
+                assert claimed is not None
+                next_item, _ = claimed
+            self.assertFalse(
+                inbox.is_run_private_desk_tainted(
+                    self.conn, self.company_id, next_item.run_id
+                )
+            )
+            return next_item, CallerPrincipal(
+                company_id=self.company_id,
+                principal_id=self.founder_id,
+                kind="agent",
+                run_id=next_item.run_id,
+                fencing_token=next_item.fencing_token,
+            )
+
+        # Run 2: clean shift reads channel history -> becomes tainted -> write sink blocked.
+        item2, actor2 = _start_clean_shift(item1, "read-channel")
+        rd2 = self.gw.call(
+            actor2,
+            "channel.read",
+            {"channel_id": channel_id, "limit": 20},
+            call_id="c-hist-ch-read",
+        )
+        self.assertTrue(rd2.ok, rd2)
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
+        )
+        blk2 = self.gw.call(
+            actor2,
+            "trading.order.submit",
+            {
+                "book_id": "b-hist",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-hist-ord-2",
+        )
+        self.assertFalse(blk2.ok)
+        self.assertEqual(blk2.code, "write_sink_blocked")
+
+        # Run 3: clean shift replays cached channel.read call_id -> ALSO tainted!
+        item3, actor3 = _start_clean_shift(item2, "replay-channel")
+        rd3 = self.gw.call(
+            actor3,
+            "channel.read",
+            {"channel_id": channel_id, "limit": 20},
+            call_id="c-hist-ch-read",
+        )
+        self.assertTrue(rd3.ok, rd3)
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item3.run_id)
+        )
+        blk3 = self.gw.call(
+            actor3,
+            "trading.order.submit",
+            {
+                "book_id": "b-hist",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-hist-ord-3",
+        )
+        self.assertFalse(blk3.ok)
+        self.assertEqual(blk3.code, "write_sink_blocked")
+
+        # Run 4: clean shift lists approvals -> becomes tainted -> write sink blocked.
+        item4, actor4 = _start_clean_shift(item3, "list-approvals")
+        ap4 = self.gw.call(actor4, "approval.list", {}, call_id="c-hist-ap-list")
+        self.assertTrue(ap4.ok, ap4)
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item4.run_id)
+        )
+        blk4 = self.gw.call(
+            actor4,
+            "trading.order.submit",
+            {
+                "book_id": "b-hist",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-hist-ord-4",
+        )
+        self.assertFalse(blk4.ok)
+        self.assertEqual(blk4.code, "write_sink_blocked")
+
+        # Run 5: clean shift lists timers -> becomes tainted -> write sink blocked.
+        item5, actor5 = _start_clean_shift(item4, "list-timers")
+        tm5 = self.gw.call(actor5, "timer.list", {}, call_id="c-hist-tm-list")
+        self.assertTrue(tm5.ok, tm5)
+        self.assertTrue(
+            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item5.run_id)
+        )
+        blk5 = self.gw.call(
+            actor5,
+            "trading.order.submit",
+            {
+                "book_id": "b-hist",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-hist-ord-5",
+        )
+        self.assertFalse(blk5.ok)
+        self.assertEqual(blk5.code, "write_sink_blocked")
+
+    def test_exact_carrying_cost_clears_inventory_and_books_realized_loss_on_full_close(
+        self,
+    ) -> None:
+        """Non-integer weighted average carrying cost clears to zero inventory and exact PnL on close."""
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-basis", "name": "BasisBook", "initial_cash_minor": 100_000},
+            call_id="c-basis-open",
+        )
+
+        # Fee-free sequence: buy 1 @ 100, buy 1 @ 101 (basis=201, truncated avg=100), sell 2 @ 100.
+        for cid, side, qty, px in (
+            ("c-b1", "buy", 1, 100),
+            ("c-b2", "buy", 1, 101),
+            ("c-s1", "sell", 2, 100),
+        ):
+            r = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-basis",
+                    "instrument_id": "BTC-USDT",
+                    "side": side,
+                    "quantity": qty,
+                    "limit_price_minor": px,
+                },
+                call_id=cid,
+                idempotency_key=cid,
+            )
+            self.assertTrue(r.ok, r)
+
+        pos = self.conn.execute(
+            """SELECT net_quantity, net_quantity_scaled, avg_cost_minor, cost_basis_minor
+                 FROM trading_position
+                WHERE company_id = ? AND book_id = 'b-basis' AND instrument_id = 'BTC-USDT'""",
+            (self.company_id,),
+        ).fetchone()
+        self.assertIsNotNone(pos)
+        self.assertEqual(int(pos["net_quantity"]), 0)
+        self.assertEqual(int(pos["net_quantity_scaled"]), 0)
+        self.assertEqual(int(pos["avg_cost_minor"]), 0)
+        self.assertEqual(int(pos["cost_basis_minor"]), 0)
+
+        inv_sum = int(
+            self.conn.execute(
+                """SELECT COALESCE(SUM(amount_minor), 0)
+                     FROM journal
+                    WHERE company_id = ? AND account = 'asset:trading_inventory:b-basis:BTC-USDT'""",
+                (self.company_id,),
+            ).fetchone()[0]
+        )
+        pnl_sum = int(
+            self.conn.execute(
+                """SELECT COALESCE(SUM(amount_minor), 0)
+                     FROM journal
+                    WHERE company_id = ? AND account = 'income:trading_realized_pnl'""",
+                (self.company_id,),
+            ).fetchone()[0]
+        )
+        total_sum = int(
+            self.conn.execute(
+                "SELECT COALESCE(SUM(amount_minor), 0) FROM journal WHERE company_id = ?",
+                (self.company_id,),
+            ).fetchone()[0]
+        )
+        self.assertEqual(inv_sum, 0)
+        self.assertEqual(
+            pnl_sum, 1
+        )  # Realized loss of 1 minor unit (201 cost vs 200 proceeds).
+        self.assertEqual(total_sum, 0)
+
+        # Partial close followed by final close also leaves zero orphaned inventory.
+        for cid, side, qty, px in (
+            ("c-p-b1", "buy", 1, 100),
+            ("c-p-b2", "buy", 2, 101),  # basis = 302 across 3 units
+            (
+                "c-p-s1",
+                "sell",
+                1,
+                105,
+            ),  # releases 100 basis, preserves 202 remaining basis
+        ):
+            r = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-basis",
+                    "instrument_id": "ETH-USDT",
+                    "side": side,
+                    "quantity": qty,
+                    "limit_price_minor": px,
+                },
+                call_id=cid,
+                idempotency_key=cid,
+            )
+            self.assertTrue(r.ok, r)
+        eth_mid = self.conn.execute(
+            """SELECT net_quantity, avg_cost_minor, cost_basis_minor
+                 FROM trading_position
+                WHERE company_id = ? AND book_id = 'b-basis' AND instrument_id = 'ETH-USDT'""",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(eth_mid["net_quantity"]), 2)
+        self.assertEqual(int(eth_mid["avg_cost_minor"]), 100)
+        self.assertEqual(int(eth_mid["cost_basis_minor"]), 202)
+
+        r_final = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-basis",
+                "instrument_id": "ETH-USDT",
+                "side": "sell",
+                "quantity": 2,
+                "limit_price_minor": 105,
+            },
+            call_id="c-p-s2",
+            idempotency_key="c-p-s2",
+        )
+        self.assertTrue(r_final.ok, r_final)
+        eth_inv_sum = int(
+            self.conn.execute(
+                """SELECT COALESCE(SUM(amount_minor), 0)
+                     FROM journal
+                    WHERE company_id = ? AND account = 'asset:trading_inventory:b-basis:ETH-USDT'""",
+                (self.company_id,),
+            ).fetchone()[0]
+        )
+        self.assertEqual(eth_inv_sum, 0)
+
+    def test_follow_up_timer_deferred_not_dropped_when_wake_quota_exhausted(
+        self,
+    ) -> None:
+        """Throttled one-shot follow_up timers stay active and deliver once wake quota recovers."""
+        t_base = self.t0 + 10_000_000_000
+        with write_tx(self.conn):
+            # Cancel bootstrap schedule so only our test timers are active.
+            self.conn.execute(
+                "UPDATE timer SET status = 'cancelled' WHERE company_id = ?",
+                (self.company_id,),
+            )
+            t1 = timers.create_timer(
+                self.conn,
+                self.company_id,
+                owner_id=self.founder_id,
+                timer_kind="follow_up",
+                label="fu-1",
+                created_by=self.founder_id,
+                due_at_ns=t_base,
+                now_ns=self.t0,
+            )
+            t2 = timers.create_timer(
+                self.conn,
+                self.company_id,
+                owner_id=self.founder_id,
+                timer_kind="follow_up",
+                label="fu-2",
+                created_by=self.founder_id,
+                due_at_ns=t_base + 1,
+                now_ns=self.t0,
+            )
+            ts_sched = timers.create_timer(
+                self.conn,
+                self.company_id,
+                owner_id=self.founder_id,
+                timer_kind="schedule",
+                label="sched-throttled",
+                created_by=self.founder_id,
+                due_at_ns=t_base + 2,
+                interval_ns=60 * 1_000_000_000,
+                now_ns=self.t0,
+            )
+
+        sched = timers.TimerScheduler(
+            max_agent_wakes_per_hour=1, max_company_wakes_per_hour=1
+        )
+        with write_tx(self.conn):
+            emitted_1 = sched.tick(self.conn, self.company_id, now_ns=t_base + 100)
+        self.assertEqual(emitted_1, 1)
+
+        r1 = timers.get_timer(self.conn, self.company_id, t1["timer_id"])
+        r2 = timers.get_timer(self.conn, self.company_id, t2["timer_id"])
+        rs = timers.get_timer(self.conn, self.company_id, ts_sched["timer_id"])
+        self.assertEqual(r1["status"], "done")
+        self.assertEqual(r1["fire_count"], 1)
+        # Deferred follow_up MUST remain active with fire_count=0 (never dropped).
+        self.assertEqual(r2["status"], "active")
+        self.assertEqual(r2["fire_count"], 0)
+        # Throttled schedule advances due_at_ns past now without incrementing fire_count.
+        self.assertEqual(rs["status"], "active")
+        self.assertEqual(rs["fire_count"], 0)
+        self.assertGreater(rs["due_at_ns"], t_base + 100)
+
+        # Within the rolling 1-hour window, fu-2 stays deferred.
+        with write_tx(self.conn):
+            emitted_mid = sched.tick(
+                self.conn, self.company_id, now_ns=t_base + 10_000_000_000
+            )
+        self.assertEqual(emitted_mid, 0)
+        self.assertEqual(
+            timers.get_timer(self.conn, self.company_id, t2["timer_id"])["status"],
+            "active",
+        )
+
+        # After the 1-hour rolling window passes, fu-2 fires and transitions to done.
+        with write_tx(self.conn):
+            emitted_2 = sched.tick(
+                self.conn,
+                self.company_id,
+                now_ns=t_base + 3_601 * 1_000_000_000,
+            )
+        self.assertEqual(emitted_2, 1)
+        r2_after = timers.get_timer(self.conn, self.company_id, t2["timer_id"])
+        self.assertEqual(r2_after["status"], "done")
+        self.assertEqual(r2_after["fire_count"], 1)
+
+    def test_reconcile_credential_failure_does_not_stall_unrelated_resident_work(
+        self,
+    ) -> None:
+        """A missing vault secret on one outbox row never stalls timers, routing, or other shifts."""
+        from sourdough.agent.adapters import AdapterRegistry
+        from sourdough.resident import ResidentCompanyService
+
+        res_dir = self.root / "rec-iso"
+        res_dir.mkdir(parents=True, exist_ok=True)
+        res_store = res_dir / "company.sqlite"
+        res_conn = connect_sqlite(res_store)
+        configure_writer_connection(res_conn)
+        initialize_core_schema(res_conn)
+        try:
+            with write_tx(res_conn):
+                boot = workplace.found_company(
+                    res_conn,
+                    company_name="Iso Co",
+                    store_dir=res_dir,
+                    founder_runtime_binding={
+                        "provider": "openai",
+                        "model": "gpt-6-luna",
+                        "adapter": "noop_test",
+                        "profile_id": "default",
+                    },
+                    initial_capital_minor=10_000_000,
+                )
+        finally:
+            res_conn.close()
+
+        cid = boot["company"]["principal_id"]
+        bid = boot["board"]["principal_id"]
+        executed_runs: list[str] = []
+
+        class _NoopAdapter:
+            adapter_name = "noop_test"
+
+            def run_shift(self, *_args: object, **_kwargs: object) -> RunOutcome:
+                executed_runs.append("ran")
+                return RunOutcome(
+                    status="completed",
+                    input_tokens=1,
+                    cached_input_tokens=0,
+                    output_tokens=1,
+                    cost_minor=0,
+                    summary="ok",
+                )
+
+        class _RaisingVault(InMemoryCompanyVault):
+            def resolve_secret(self, key_ref: str) -> MaskedSecret | None:
+                if key_ref == "keychain:deleted_connector_secret":
+                    raise DomainRefused("vault secret removed")
+                return super().resolve_secret(key_ref)
+
+        reg = AdapterRegistry()
+        reg.register(_NoopAdapter())
+        venue = SandboxVenueConnector(fee_bps=0)
+        svc = ResidentCompanyService(
+            store_path=res_store,
+            company_id=cid,
+            vault=_RaisingVault({}),
+            adapter_registry=reg,
+            enable_trading_domain=False,
+            connectors=((venue, "sandbox", (), "keychain:deleted_connector_secret"),),
+            domains=(TradingDomain(store_path=res_store, fee_reserve_bps=0),),
+            lease_dir=self.root / "l-iso",
+            socket_dir=self.root / "s-iso",
+            start_control_plane=False,
+            start_llm_proxy=False,
+        )
+        svc.start(run_background_loop=False)
+        try:
+            assert svc._conn is not None
+            conn_row = svc._conn.execute(
+                "SELECT connector_id FROM connector WHERE company_id = ? AND vault_key_ref = 'keychain:deleted_connector_secret' LIMIT 1",
+                (cid,),
+            ).fetchone()
+            assert conn_row is not None
+            # Seed an outcome_unknown call whose vault_key_ref secret does not exist.
+            with write_tx(svc._conn):
+                svc._conn.execute(
+                    """INSERT INTO gateway_call (
+                           call_id, company_id, actor_id, run_id, action, resource_ref,
+                           decision, effect_state, idempotency_key, connector_id,
+                           dispatch_count, request_redacted_json, response_redacted_json,
+                           created_at_ns, updated_at_ns
+                       ) VALUES (
+                           'c-broken-rec', ?, ?, NULL, 'trading.order.submit', 'trading:book:b1',
+                           'allow', 'outcome_unknown', 'idemp-broken-rec', ?,
+                           1, '{}', NULL, ?, ?
+                       )""",
+                    (cid, bid, str(conn_row["connector_id"]), self.t0, self.t0),
+                )
+
+            rec_out = svc.gateway.reconcile_outbox(cid)
+            self.assertEqual(len(rec_out), 1)
+            self.assertEqual(rec_out[0]["call_id"], "c-broken-rec")
+            self.assertEqual(rec_out[0]["status"], "still_unknown")
+            self.assertIn("error", rec_out[0])
+
+            # Resident tick_once() must STILL fire timers, route events, and execute agent shifts!
+            tick_res = svc.tick_once(now_ns=time_ns() + 1_000_000_000)
+            self.assertGreaterEqual(tick_res["timers_fired"], 1)
+            self.assertGreaterEqual(tick_res["enqueued"], 1)
+            self.assertGreaterEqual(tick_res["executed"], 1)
+            self.assertEqual(len(executed_runs), 1)
+        finally:
+            svc.stop()
+
+    def test_non_usd_quote_instrument_rejected_on_usd_book_and_binance(self) -> None:
+        """Non-USD quote pairs (e.g. ETH-BTC or unknown symbols) are refused on USD books and Binance."""
+        from sourdough.external.connectors.binance import (
+            BinanceConnector,
+            _normalize_binance_order_result,
+        )
+        from sourdough.foundation.contracts import VerifiedCallContext
+
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-usd", "name": "UsdBook", "initial_cash_minor": 100_000},
+            call_id="c-usd-open",
+        )
+
+        # TradingDomain refuses ETH-BTC and unknown non-pair instruments at admission.
+        for cid, inst in (("c-ethbtc", "ETH-BTC"), ("c-unk", "ETHXRP")):
+            resp = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-usd",
+                    "instrument_id": inst,
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 3,
+                },
+                call_id=cid,
+                idempotency_key=cid,
+            )
+            self.assertFalse(resp.ok, resp)
+            self.assertEqual(resp.code, "invalid_args")
+
+        # BinanceConnector refuses non-USD and unknown quote symbols BEFORE any HTTP call.
+        bconn = BinanceConnector(base_url="http://127.0.0.1:9")
+        vctx = VerifiedCallContext(
+            company_id=self.company_id,
+            actor_id=self.board_id,
+            connector_id="conn-binance",
+            environment="testnet",
+            endpoint_allowlist=("127.0.0.1",),
+            correlation_id="corr-quote-check",
+        )
+        for bad_inst in ("ETH-BTC", "ETHXRP"):
+            res = bconn.execute(
+                ctx=vctx,
+                operation="order.submit",
+                payload={
+                    "order_id": "ord-bad",
+                    "book_id": "b-usd",
+                    "book_currency": "USD",
+                    "instrument_id": bad_inst,
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 3,
+                },
+                secret=MaskedSecret("k:s"),
+                idempotency_key=f"k-{bad_inst}",
+            )
+            self.assertEqual(res.status, "failed")
+            self.assertEqual(res.error_code, "quote_currency_mismatch")
+
+        norm_bad = _normalize_binance_order_result(
+            body={
+                "orderId": 42,
+                "symbol": "ETHBTC",
+                "status": "FILLED",
+                "side": "BUY",
+                "executedQty": "1.0",
+                "cummulativeQuoteQty": "0.03",
+                "fills": [],
+            },
+            order_meta={
+                "order_id": "ord-bad",
+                "book_id": "b-usd",
+                "book_currency": "USD",
+                "symbol": "ETHBTC",
+                "instrument_id": "ETH-BTC",
+                "side": "buy",
+                "quantity": 1,
+            },
+            idempotency_key="k-norm-bad",
+        )
+        self.assertEqual(norm_bad.status, "failed")
+        self.assertEqual(norm_bad.error_code, "quote_currency_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

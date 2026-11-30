@@ -87,7 +87,7 @@ def _split_base_quote(instrument_id: str, symbol: str) -> tuple[str, str]:
     for q in _KNOWN_QUOTES:
         if clean_sym.endswith(q) and len(clean_sym) > len(q):
             return (clean_sym[: -len(q)], q)
-    return (clean_sym, "USD")
+    return (clean_sym, "")
 
 
 def _to_binance_symbol(payload: Mapping[str, Any]) -> str:
@@ -243,6 +243,21 @@ def _normalize_binance_order_result(
 
     # Asset-aware commission accounting: respect commissionAsset (quote/USD, base asset, or third-party asset like BNB).
     base_asset, quote_asset = _split_base_quote(instrument_id, symbol)
+    book_currency = str(order_meta.get("book_currency") or "USD").strip().upper()
+    if (book_currency == "USD" and quote_asset not in _USD_QUOTE_ASSETS) or (
+        book_currency != "USD" and quote_asset != book_currency
+    ):
+        return ConnectorResult(
+            status="failed",
+            external_ref=str(body.get("orderId") or "") or None,
+            payload={
+                "order_id": order_id,
+                "idempotency_key": idempotency_key,
+                "quote_asset": quote_asset,
+                "book_currency": book_currency,
+            },
+            error_code="quote_currency_mismatch",
+        )
     quote_fee_dec = Decimal("0")
     base_fee_scaled = 0
     third_party_fees: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
@@ -366,7 +381,7 @@ def _normalize_binance_order_result(
             "fill_price_minor": fill_price_minor,
             "notional_minor": notional_minor,
             "fee_minor": fee_minor,
-            "currency": "USD",
+            "currency": book_currency,
             "idempotency_key": idempotency_key,
             "binance_status": raw_status,
             "partial_terminal": is_terminal_cancel_or_expire,
@@ -379,7 +394,7 @@ def _normalize_binance_order_result(
         external_ref=ext_id,
         payload=normalized,
         fee_minor=fee_minor,
-        currency="USD",
+        currency=book_currency,
     )
 
 
@@ -404,6 +419,7 @@ def _order_meta_from_payload(payload: Mapping[str, Any]) -> dict[str, Any] | Non
         "order_id": str(payload.get("order_id") or ""),
         "book_id": str(payload.get("book_id") or ""),
         "instrument_id": str(payload.get("instrument_id") or symbol).upper(),
+        "book_currency": str(payload.get("book_currency") or "USD").strip().upper(),
         "side": raw_side,
         "quantity": qty,
         "limit_price_minor": limit_minor,
@@ -539,11 +555,30 @@ class BinanceConnector:
             _assert_host_allowlisted(url, ctx.endpoint_allowlist)
             api_key, api_secret = self._split_credentials(secret)
             symbol = _to_binance_symbol(payload)
+            book_currency = str(payload.get("book_currency") or "USD").strip().upper()
+            _base_a, quote_a = _split_base_quote(
+                str(payload.get("instrument_id") or symbol).upper(), symbol
+            )
+            if (book_currency == "USD" and quote_a not in _USD_QUOTE_ASSETS) or (
+                book_currency != "USD" and quote_a != book_currency
+            ):
+                return ConnectorResult(
+                    status="failed",
+                    external_ref=None,
+                    payload={
+                        "order_id": str(payload.get("order_id") or ""),
+                        "idempotency_key": idempotency_key,
+                        "quote_asset": quote_a,
+                        "book_currency": book_currency,
+                    },
+                    error_code="quote_currency_mismatch",
+                )
             order_meta = {
                 "symbol": symbol,
                 "order_id": str(payload.get("order_id") or ""),
                 "book_id": str(payload.get("book_id") or ""),
                 "instrument_id": str(payload.get("instrument_id") or symbol).upper(),
+                "book_currency": book_currency,
                 "side": str(payload["side"]).lower(),
                 "quantity": int(payload["quantity"]),
                 "limit_price_minor": (
