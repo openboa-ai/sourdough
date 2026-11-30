@@ -931,6 +931,77 @@ def build_audit_projection(conn: sqlite3.Connection, company_id: str) -> dict[st
     }
 
 
+def build_safety_projection(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    store_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build the system-safety-v1 projection expected by the Backups & Custody view."""
+    now = time_ns()
+    seq = _latest_event_seq(conn, company_id)
+    active_restrictions = [
+        _pause_to_restriction(p) for p in access.list_active_pauses(conn, company_id)
+    ]
+    checkpoints: list[dict[str, Any]] = []
+    if store_path is not None:
+        cp_dir = store_path.parent / "checkpoints"
+        if cp_dir.is_dir():
+            for entry in cp_dir.iterdir():
+                if not entry.is_file() or entry.suffix.lower() != ".zip":
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                checkpoints.append(
+                    {
+                        "archive_name": entry.name,
+                        "size_bytes": int(st.st_size),
+                        "modified_ns": int(st.st_mtime_ns),
+                    }
+                )
+            checkpoints.sort(key=lambda item: item["modified_ns"], reverse=True)
+
+    has_active_quarantine = any(
+        str(r.get("cause_category") or "") in ("safety_hold", "emergency_shutdown")
+        for r in active_restrictions
+    )
+    return {
+        "projection": "system-safety-v1",
+        "company_id": company_id,
+        "charter_revision": "1",
+        "as_of_ns": now,
+        "event_seq": seq,
+        "checkpoints": checkpoints,
+        "checkpoint_count": len(checkpoints),
+        "latest_checkpoint_ns": (
+            checkpoints[0]["modified_ns"] if checkpoints else None
+        ),
+        "restore_receipts": [],
+        "store_retired": None,
+        "has_active_quarantine": has_active_quarantine,
+        "safe_custody_hold": [
+            {
+                "id": "writer-lease",
+                "label": "Single-writer SQLite lease active",
+                "status": "done",
+            },
+            {
+                "id": "checkpoint-archive",
+                "label": "Verified backup checkpoint archive recorded",
+                "status": "done" if checkpoints else "pending",
+            },
+            {
+                "id": "custody-pause",
+                "label": "Safe Custody Hold / Pause controls ready",
+                "status": "active" if active_restrictions else "done",
+            },
+        ],
+        "active_restrictions": active_restrictions,
+    }
+
+
 def build_extension_projection(
     gateway: CompanyGateway,
     company_id: str,
@@ -962,4 +1033,5 @@ __all__ = [
     "build_meta_payload",
     "build_org_projection",
     "build_pauses_projection",
+    "build_safety_projection",
 ]

@@ -6982,6 +6982,380 @@ class TestGatewayAndAccess(unittest.TestCase):
         ]
         self.assertEqual(founder_msgs, [])
 
+    def test_gemini_proxy_preserves_thought_signature_and_bills_thinking_tokens(
+        self,
+    ) -> None:
+        """Gemini proxy preserves thoughtSignature across tool turns and bills thoughtsTokenCount."""
+        import io
+        import json as _json
+        from unittest.mock import patch
+
+        from sourdough.company.llm_proxy import (
+            _default_gemini_forward,
+            _serialize_gemini_contents,
+        )
+
+        captured_reqs: list[dict[str, object]] = []
+        turn_idx = {"n": 0}
+
+        class _FakeResp:
+            def __init__(self, body: dict[str, object]) -> None:
+                self._raw = _json.dumps(body).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+        def _fake_urlopen(req, timeout=60.0):  # noqa: ANN001, ARG001
+            captured_reqs.append(_json.loads(req.data.decode("utf-8")))
+            turn_idx["n"] += 1
+            if turn_idx["n"] == 1:
+                return _FakeResp(
+                    {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "role": "model",
+                                    "parts": [
+                                        {"text": "internal thought", "thought": True},
+                                        {
+                                            "functionCall": {
+                                                "name": "company__status",
+                                                "args": {},
+                                            },
+                                            "thoughtSignature": "opaque-sig-v3-xyz",
+                                        },
+                                    ],
+                                }
+                            }
+                        ],
+                        "usageMetadata": {
+                            "promptTokenCount": 100,
+                            "candidatesTokenCount": 100,
+                            "thoughtsTokenCount": 10_000,
+                        },
+                    }
+                )
+            return _FakeResp(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "Status checked."}],
+                            }
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 200,
+                        "candidatesTokenCount": 20,
+                        "thoughtsTokenCount": 0,
+                    },
+                }
+            )
+
+        # Direct forwarder + serializer unit assertion:
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            turn1 = _default_gemini_forward(
+                {
+                    "model": "gemini-3-pro-preview",
+                    "messages": [{"role": "user", "content": "Check status"}],
+                    "tools": [
+                        {
+                            "name": "company.status",
+                            "description": "Status",
+                            "input_schema": {"type": "object"},
+                        }
+                    ],
+                },
+                "test-gemini-key",
+            )
+            self.assertEqual(turn1["content"], "")
+            self.assertEqual(turn1["usage"]["output_tokens"], 10_100)
+            self.assertEqual(turn1["usage"]["thinking_tokens"], 10_000)
+            self.assertEqual(
+                turn1["tool_calls"][0]["thought_signature"], "opaque-sig-v3-xyz"
+            )
+
+            _sys, contents = _serialize_gemini_contents(
+                [
+                    {"role": "user", "content": "Check status"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": turn1["tool_calls"],
+                    },
+                    {
+                        "role": "tool",
+                        "name": "company.status",
+                        "content": '{"ok":true}',
+                    },
+                ],
+                {"company.status": "company__status"},
+            )
+            model_parts = contents[1]["parts"]
+            self.assertEqual(model_parts[0]["thoughtSignature"], "opaque-sig-v3-xyz")
+
+        # End-to-end CompanyProxyAdapter -> CompanyLLMProxy -> _default_gemini_forward round trip!
+        import urllib.request as _urllib_req
+
+        captured_reqs.clear()
+        turn_idx["n"] = 0
+        self.vault.put("keychain:gemini_api_key", "test-gemini-key")
+        real_urlopen = _urllib_req.urlopen
+
+        def _dispatch_urlopen(req, timeout=60.0):  # noqa: ANN001
+            full_url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "generativelanguage.googleapis.com" in full_url:
+                return _fake_urlopen(req, timeout=timeout)
+            return real_urlopen(req, timeout=timeout)
+
+        proxy = CompanyLLMProxy(
+            vault=self.vault,
+            is_paused_fn=lambda _cid: False,
+            verify_run_fn=lambda _c, _a, _r, _f: {
+                "provider": "gemini",
+                "model": "gemini-2.5-pro",
+                "adapter": "company_proxy",
+            },
+            forwarders={"gemini": _default_gemini_forward},
+        )
+        proxy_url = proxy.start()
+        try:
+            item, actor = self._claim_founder_actor()
+            desk = LocalDeskHandle.open_for_run(
+                Path(
+                    str(
+                        access.get_principal(
+                            self.conn, self.company_id, self.founder_id
+                        )["desk_path"]
+                    )
+                ),
+                item.run_id,
+            )
+            gw_client = DirectGatewayClient(self.gw, actor)
+            caps = self.gw.list_capabilities(actor)
+            adapter = CompanyProxyAdapter(
+                proxy_base_url=proxy_url,
+                proxy_auth_token=proxy.auth_token,
+                max_turns=4,
+            )
+            with patch("urllib.request.urlopen", side_effect=_dispatch_urlopen):
+                out = adapter.run_shift(
+                    item=item,
+                    gateway=gw_client,
+                    desk=desk,
+                    binding=RuntimeBinding(
+                        provider="gemini",
+                        model="gemini-2.5-pro",
+                        adapter="company_proxy",
+                        profile_id="default",
+                    ),
+                    capabilities=caps,
+                    system_prompt="You are a test agent.",
+                    user_prompt="Check status.",
+                    cancel_event=threading.Event(),
+                )
+            self.assertEqual(out.status, "completed")
+            self.assertEqual(out.final_text, "Status checked.")
+            self.assertEqual(len(captured_reqs), 2)
+            # Second turn request MUST carry thoughtSignature back to Gemini!
+            turn2_contents = captured_reqs[1]["contents"]
+            model_turns = [c for c in turn2_contents if c.get("role") == "model"]
+            self.assertEqual(len(model_turns), 1)
+            self.assertEqual(
+                model_turns[0]["parts"][0]["thoughtSignature"], "opaque-sig-v3-xyz"
+            )
+            # Thinking tokens MUST be included in output_tokens and cost_minor!
+            self.assertEqual(out.output_tokens, 10_120)
+            self.assertGreaterEqual(out.cost_minor, 10)
+        finally:
+            proxy.stop()
+            _ = io.StringIO()
+
+    def test_llm_proxy_enforces_pinned_agent_runtime_binding_before_vault_access(
+        self,
+    ) -> None:
+        """CompanyLLMProxy rejects provider, model, or adapter mismatches before touching Vault."""
+        import json as _json
+        import urllib.error
+        import urllib.request
+
+        vault_lookups: list[str] = []
+
+        class _SpyVault(InMemoryCompanyVault):
+            def resolve_secret(self, vault_key_ref: str) -> MaskedSecret:
+                vault_lookups.append(vault_key_ref)
+                return super().resolve_secret(vault_key_ref)
+
+        spy_vault = _SpyVault(
+            {
+                "keychain:openai_api_key": "sk-openai-test",
+                "keychain:anthropic_api_key": "sk-anth-test",
+                "keychain:gemini_api_key": "sk-gem-test",
+            }
+        )
+        bindings = {
+            "agent-proxy": {
+                "provider": "openai",
+                "model": "gpt-6-luna",
+                "adapter": "company_proxy",
+            },
+            "agent-cli": {
+                "provider": "gemini",
+                "model": "gemini-2.5-pro",
+                "adapter": "gemini_cli",
+            },
+        }
+        proxy = CompanyLLMProxy(
+            vault=spy_vault,
+            is_paused_fn=lambda _cid: False,
+            verify_run_fn=lambda _c, agent_id, _r, _f: bindings.get(agent_id, False),
+            forwarders={
+                "openai": lambda _p, _k: {
+                    "content": "ok-openai",
+                    "tool_calls": [],
+                    "usage": {},
+                },
+                "anthropic": lambda _p, _k: {
+                    "content": "ok-anth",
+                    "tool_calls": [],
+                    "usage": {},
+                },
+            },
+            gemini_passthrough_forwarder=lambda _v, _m, _meth, _b, _q, _k: (
+                200,
+                "application/json",
+                b'{"candidates":[]}',
+            ),
+        )
+        base_url = proxy.start()
+        try:
+
+            def _post_inf(
+                agent_id: str, provider: str, model: str
+            ) -> tuple[int, dict[str, object]]:
+                req = urllib.request.Request(
+                    f"{base_url}/v1/inference",
+                    data=_json.dumps(
+                        {
+                            "company_id": self.company_id,
+                            "agent_id": agent_id,
+                            "run_id": "run-1",
+                            "fencing_token": 1,
+                            "provider": provider,
+                            "model": model,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {proxy.auth_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return int(resp.status), _json.loads(
+                            resp.read().decode("utf-8")
+                        )
+                except urllib.error.HTTPError as exc:
+                    return int(exc.code), _json.loads(exc.read().decode("utf-8"))
+
+            def _post_gem(agent_id: str, model: str) -> tuple[int, dict[str, object]]:
+                req = urllib.request.Request(
+                    f"{base_url}/v1/gemini/{self.company_id}/{agent_id}/run-1/1/v1beta/models/{model}:generateContent",
+                    data=b'{"contents":[]}',
+                    headers={
+                        "x-goog-api-key": proxy.auth_token,
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return int(resp.status), _json.loads(
+                            resp.read().decode("utf-8")
+                        )
+                except urllib.error.HTTPError as exc:
+                    return int(exc.code), _json.loads(exc.read().decode("utf-8"))
+
+            # Wrong provider on /v1/inference -> 403 BEFORE Vault lookup!
+            st, body = _post_inf("agent-proxy", "anthropic", "gpt-6-luna")
+            self.assertEqual(st, 403)
+            self.assertEqual(body["error"], "binding_provider_mismatch")
+
+            # Wrong model on /v1/inference -> 403 BEFORE Vault lookup!
+            st, body = _post_inf("agent-proxy", "openai", "gpt-6.2-sol")
+            self.assertEqual(st, 403)
+            self.assertEqual(body["error"], "binding_model_mismatch")
+
+            # gemini_cli agent attempting /v1/inference (even with Anthropic key!) -> 403 BEFORE Vault lookup!
+            st, body = _post_inf("agent-cli", "anthropic", "claude-3-5-sonnet")
+            self.assertEqual(st, 403)
+            self.assertEqual(body["error"], "binding_adapter_mismatch")
+
+            # gemini_cli agent requesting wrong model on /v1/gemini/... -> 403 BEFORE Vault lookup!
+            st, body = _post_gem("agent-cli", "gemini-2.5-flash")
+            self.assertEqual(st, 403)
+            self.assertEqual(body["error"], "binding_model_mismatch")
+
+            # ZERO Vault lookups occurred across all 4 rejected requests!
+            self.assertEqual(vault_lookups, [])
+
+            # Exact pinned bindings succeed cleanly!
+            st, _ = _post_inf("agent-proxy", "openai", "gpt-6-luna")
+            self.assertEqual(st, 200)
+            st, _ = _post_gem("agent-cli", "gemini-2.5-pro")
+            self.assertEqual(st, 200)
+            self.assertEqual(
+                vault_lookups,
+                ["keychain:openai_api_key", "keychain:gemini_api_key"],
+            )
+        finally:
+            proxy.stop()
+
+    def test_system_safety_projection_contract_matches_backups_view(self) -> None:
+        """system-safety returns checkpoints, restore_receipts, safe_custody_hold, and restrictions."""
+        from sourdough.company.control_plane.projections import build_safety_projection
+
+        cp_dir = self.store.parent / "checkpoints"
+        cp_dir.mkdir(parents=True, exist_ok=True)
+        cp_file = cp_dir / "sourdough-checkpoint-test.zip"
+        cp_file.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+        with write_tx(self.conn):
+            access.activate_pause(
+                self.conn,
+                self.company_id,
+                triggered_by=self.board_id,
+                reason="Pre-backup custody hold",
+                scope_ref="company:all",
+                cause_category="safety_hold",
+                now_ns=self.t0 + 50,
+            )
+
+        proj = build_safety_projection(
+            self.conn, self.company_id, store_path=self.store
+        )
+        self.assertEqual(proj["projection"], "system-safety-v1")
+        self.assertEqual(proj["checkpoint_count"], 1)
+        self.assertEqual(len(proj["checkpoints"]), 1)
+        self.assertEqual(
+            proj["checkpoints"][0]["archive_name"], "sourdough-checkpoint-test.zip"
+        )
+        self.assertIsNotNone(proj["latest_checkpoint_ns"])
+        self.assertEqual(proj["restore_receipts"], [])
+        self.assertIsNone(proj["store_retired"])
+        self.assertTrue(proj["has_active_quarantine"])
+        self.assertEqual(len(proj["active_restrictions"]), 1)
+        self.assertEqual(len(proj["safe_custody_hold"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

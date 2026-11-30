@@ -310,7 +310,7 @@ class ResidentCompanyService:
 
             def _verify_proxy_run(
                 cid: str, agent_id: str, run_id: str, fencing_token: int
-            ) -> bool:
+            ) -> dict[str, Any] | bool:
                 if cid != self._company_id or self._conn is None:
                     return False
                 with self._lock:
@@ -322,7 +322,17 @@ class ResidentCompanyService:
                             run_id=run_id,
                             fencing_token=fencing_token,
                         )
-                        return True
+                        principal = access.get_principal(self._conn, cid, agent_id)
+                        raw_binding = principal.get("runtime_binding")
+                        if not isinstance(raw_binding, Mapping):
+                            return False
+                        binding_dict = dict(raw_binding)
+                        if (
+                            not str(binding_dict.get("provider") or "").strip()
+                            or not str(binding_dict.get("model") or "").strip()
+                        ):
+                            return False
+                        return binding_dict
                     except Exception:  # noqa: BLE001
                         return False
 

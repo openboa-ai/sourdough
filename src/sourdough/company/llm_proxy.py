@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import uuid4
@@ -28,7 +28,7 @@ GeminiPassthroughForwarder = Callable[
     [str, str, str, bytes, dict[str, str], str],
     tuple[int, str, bytes],
 ]
-RunVerifier = Callable[[str, str, str, int], bool]
+RunVerifier = Callable[[str, str, str, int], bool | Mapping[str, Any] | None]
 
 _GEMINI_PASSTHROUGH_RE = re.compile(
     r"^/v1/gemini/(?P<company_id>[^/]+)/(?P<agent_id>[^/]+)/(?P<run_id>[^/]+)"
@@ -386,14 +386,16 @@ def _serialize_gemini_contents(
                 if not isinstance(tc, dict):
                     continue
                 wire_name = _to_wire_name(str(tc.get("name") or ""), orig_to_wire)
-                parts.append(
-                    {
-                        "functionCall": {
-                            "name": wire_name,
-                            "args": _parse_json_object(tc.get("arguments")),
-                        }
+                fc_part: dict[str, Any] = {
+                    "functionCall": {
+                        "name": wire_name,
+                        "args": _parse_json_object(tc.get("arguments")),
                     }
-                )
+                }
+                thought_sig = tc.get("thought_signature") or tc.get("thoughtSignature")
+                if isinstance(thought_sig, str) and thought_sig:
+                    fc_part["thoughtSignature"] = thought_sig
+                parts.append(fc_part)
             if parts:
                 contents.append({"role": "model", "parts": parts})
         elif role == "user":
@@ -450,26 +452,31 @@ def _default_gemini_forward(payload: dict[str, Any], api_key: str) -> dict[str, 
     for idx, part in enumerate(parts):
         if not isinstance(part, dict):
             continue
-        if isinstance(part.get("text"), str):
+        if isinstance(part.get("text"), str) and not bool(part.get("thought")):
             text_parts.append(part["text"])
         fc = part.get("functionCall")
         if isinstance(fc, dict):
             wire_name = str(fc.get("name") or "")
-            tool_calls.append(
-                {
-                    "id": f"gemini_{idx}_{uuid4().hex[:8]}",
-                    "name": wire_to_orig.get(wire_name, wire_name),
-                    "arguments": _parse_json_object(fc.get("args")),
-                }
-            )
+            call_entry: dict[str, Any] = {
+                "id": f"gemini_{idx}_{uuid4().hex[:8]}",
+                "name": wire_to_orig.get(wire_name, wire_name),
+                "arguments": _parse_json_object(fc.get("args")),
+            }
+            thought_sig = part.get("thoughtSignature") or part.get("thought_signature")
+            if isinstance(thought_sig, str) and thought_sig:
+                call_entry["thought_signature"] = thought_sig
+            tool_calls.append(call_entry)
     usage = raw.get("usageMetadata") or {}
+    candidates_tokens = int(usage.get("candidatesTokenCount") or 0)
+    thinking_tokens = int(usage.get("thoughtsTokenCount") or 0)
     return {
         "content": "\n".join(text_parts),
         "tool_calls": tool_calls,
         "usage": {
             "input_tokens": int(usage.get("promptTokenCount") or 0),
             "cached_input_tokens": int(usage.get("cachedContentTokenCount") or 0),
-            "output_tokens": int(usage.get("candidatesTokenCount") or 0),
+            "output_tokens": candidates_tokens + thinking_tokens,
+            "thinking_tokens": thinking_tokens,
         },
     }
 
@@ -625,6 +632,10 @@ class CompanyLLMProxy:
                 agent_id: str,
                 run_id: str,
                 fencing_token: int,
+                *,
+                requested_provider: str,
+                requested_model: str,
+                expected_adapter: str,
             ) -> bool:
                 if proxy._is_paused_fn(company_id):
                     self._send_json(423, {"error": "company_paused"})
@@ -639,16 +650,34 @@ class CompanyLLMProxy:
                         return False
                 if proxy._verify_run_fn is not None:
                     try:
-                        verified = bool(
-                            proxy._verify_run_fn(
-                                company_id, agent_id, run_id, fencing_token
-                            )
+                        verified = proxy._verify_run_fn(
+                            company_id, agent_id, run_id, fencing_token
                         )
                     except Exception:  # noqa: BLE001
                         verified = False
                     if not verified:
                         self._send_json(403, {"error": "run_fenced"})
                         return False
+                    if isinstance(verified, Mapping):
+                        pinned_provider = (
+                            str(verified.get("provider") or "").strip().lower()
+                        )
+                        pinned_model = str(verified.get("model") or "").strip()
+                        pinned_adapter = (
+                            str(verified.get("adapter") or "").strip().lower()
+                        )
+                        if not pinned_provider or not pinned_model:
+                            self._send_json(403, {"error": "invalid_runtime_binding"})
+                            return False
+                        if pinned_adapter and pinned_adapter != expected_adapter:
+                            self._send_json(403, {"error": "binding_adapter_mismatch"})
+                            return False
+                        if pinned_provider != requested_provider.strip().lower():
+                            self._send_json(403, {"error": "binding_provider_mismatch"})
+                            return False
+                        if pinned_model != requested_model.strip():
+                            self._send_json(403, {"error": "binding_model_mismatch"})
+                            return False
                 with proxy._count_lock:
                     key = (company_id, run_id)
                     if proxy._run_counts[key] >= proxy._max_requests_per_run:
@@ -691,7 +720,13 @@ class CompanyLLMProxy:
                     return
 
                 if not self._enforce_run_guards(
-                    company_id, agent_id, run_id, fencing_token
+                    company_id,
+                    agent_id,
+                    run_id,
+                    fencing_token,
+                    requested_provider="gemini",
+                    requested_model=model,
+                    expected_adapter="gemini_cli",
                 ):
                     return
 
@@ -775,12 +810,19 @@ class CompanyLLMProxy:
                         },
                     )
                     return
+                provider = str(payload.get("provider") or "").strip().lower()
+                model = str(payload.get("model") or "").strip()
                 if not self._enforce_run_guards(
-                    company_id, agent_id, run_id, raw_fence
+                    company_id,
+                    agent_id,
+                    run_id,
+                    raw_fence,
+                    requested_provider=provider,
+                    requested_model=model,
+                    expected_adapter="company_proxy",
                 ):
                     return
 
-                provider = str(payload.get("provider") or "").strip().lower()
                 forwarder = proxy._forwarders.get(provider)
                 if forwarder is None:
                     self._send_json(400, {"error": f"unsupported_provider:{provider}"})

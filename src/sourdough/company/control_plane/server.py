@@ -384,9 +384,15 @@ class CompanyDaemon:
                         payload = projections.build_pauses_projection(
                             rconn, self._company_id
                         )
-                    elif name in ("system-audit", "system-safety"):
+                    elif name == "system-audit":
                         payload = projections.build_audit_projection(
                             rconn, self._company_id
+                        )
+                    elif name == "system-safety":
+                        payload = projections.build_safety_projection(
+                            rconn,
+                            self._company_id,
+                            store_path=self._store_path,
                         )
                     else:
                         self._write_json(
