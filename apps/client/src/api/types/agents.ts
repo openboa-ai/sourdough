@@ -67,12 +67,66 @@ export interface AgentEdgeItem {
   updated_at_ns: number;
 }
 
+export interface AgentQueueEnvelopeItem {
+  envelope_id: string;
+  agent_id: string;
+  source_kind: string;
+  priority_tier: number;
+  state: string;
+  trigger_id?: string | null;
+  resource_ref: string;
+  attempt_count: number;
+  next_attempt_at_ns: number;
+  run_id?: string | null;
+  fencing_token?: number | null;
+  last_error?: string | null;
+  created_at_ns: number;
+  updated_at_ns: number;
+}
+
+export interface ArmedTriggerItem {
+  trigger_id: string;
+  target_agent_id: string;
+  trigger_kind: "timer" | "event" | string;
+  rule_revision: number;
+  enabled: number;
+  topic_pattern?: string | null;
+  resource_filter?: string | null;
+  next_fire_at_ns?: number | null;
+  interval_ns?: number | null;
+  cooldown_ns?: number | null;
+  max_fires?: number | null;
+  fire_count: number;
+  misfire_policy: string;
+  overlap_policy: string;
+  label: string;
+}
+
+export interface CompanyControlSummary {
+  operational_status: "live" | "paused";
+  active_pauses: Array<{
+    pause_id?: string;
+    restriction_id: string;
+    cause_category: string;
+    scope_ref: string;
+    revision?: number;
+    restriction_revision: number;
+    reason: string;
+    active: boolean;
+  }>;
+  per_agent_controls_allowed: false;
+}
+
 export interface AgentsGraphProjection {
   projection: string;
   company_id: string;
   as_of_ns: number;
   event_seq: number;
   default_view_mode: "graph" | "list";
+  company_control?: CompanyControlSummary;
+  roles_summary?: Array<{ role_id: string; name: string; action_count: number }>;
+  agent_queues?: AgentQueueEnvelopeItem[];
+  armed_triggers?: ArmedTriggerItem[];
   nodes: AgentNodeItem[];
   edges: AgentEdgeItem[];
 }
@@ -166,6 +220,16 @@ export interface AgentDetailProjection {
   company_id: string;
   as_of_ns: number;
   event_seq: number;
+  company_control?: CompanyControlSummary;
+  agent_queue?: AgentQueueEnvelopeItem[];
+  armed_triggers?: ArmedTriggerItem[];
+  active_grants?: Array<{
+    grant_id: string;
+    role_name?: string | null;
+    action_pattern?: string | null;
+    resource_pattern: string;
+    expires_at_ns?: number | null;
+  }>;
   profile: AgentNodeItem & {
     execution_profile: string;
     grant_id: string | null;

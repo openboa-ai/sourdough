@@ -571,13 +571,13 @@ export function MessagesView() {
     data.ceo_thread.ceo_waiting_on
   );
   const sendingCeo =
-    outbox.intent?.command_type === "send_ceo_message" &&
+    (outbox.intent?.command_type === "channel.post" ||
+      outbox.intent?.command_type === "board.message") &&
     (outbox.lifecycle === "submitting" || outbox.lifecycle === "accepted");
   const hasBoardControl =
     data.ceo_thread.writable &&
     Boolean(data.ceo_thread.ceo_agent_id) &&
-    meta?.board_access.role === "board_control" &&
-    !meta?.board_access.bootstrap_locked;
+    meta?.board_access.role === "board_control";
   const canRenderComposer =
     hasBoardControl &&
     linkState === "live" &&
@@ -586,25 +586,20 @@ export function MessagesView() {
 
   const handleSendCeo = async ({ text }: { text: string }) => {
     const body = text.trim();
-    if (!body || !meta || !data.ceo_thread.ceo_agent_id) return;
+    if (!body || !meta) return;
     const savedDraft = draft;
-    const ctx = pendingAskContext;
     setDraft("");
     const lifecycle = await dispatchCommand({
       company_id: meta.company_id,
-      command_id: newCommandId("ceo-msg"),
-      command_type: "send_ceo_message",
-      contract_version: "ceo-chat-command-v1",
-      preconditions: {
-        ceo_agent_id: data.ceo_thread.ceo_agent_id,
-        charter_revision: data.charter_revision,
-      },
+      command_id: newCommandId("board-msg"),
+      command_type: "channel.post",
+      contract_version: "1",
+      preconditions: {},
       payload: {
-        target_agent_id: data.ceo_thread.ceo_agent_id,
+        channel_id: "board",
         body,
-        ...(ctx ? { context_ref: ctx } : {}),
       },
-      label: `Advisory message to ${ceoDisplayName}`,
+      label: `Message to #board (${ceoDisplayName})`,
       sent_ns: Date.now() * 1_000_000,
     });
     if (
@@ -757,10 +752,7 @@ export function MessagesView() {
               <div className="sd-thread-scroll">
                 {ceoMsgs.length === 0 ? (
                   <Text variant="help">
-                    No messages yet. Ask {ceoDisplayName} about{" "}
-                    {meta?.active_domains.includes("trading")
-                      ? "trading posture, strategy trials, or pending approvals."
-                      : "company posture, active work, or pending approvals."}
+                    No messages yet. Post a directive to #board to wake {ceoDisplayName} with priority tier 0.
                   </Text>
                 ) : (
                   <Transcript

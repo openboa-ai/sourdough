@@ -271,10 +271,6 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
           workItems={SAMPLE_DETAIL.tabs.work_items}
           workActivity={SAMPLE_DETAIL.tabs.work_activity}
           conditions={SAMPLE_DETAIL.tabs.conditions}
-          workDecisions={SAMPLE_DETAIL.tabs.work_decisions}
-          agentEpisodes={SAMPLE_DETAIL.tabs.agent_episodes}
-          responsibilities={SAMPLE_DETAIL.responsibilities}
-          dreamingSummary={SAMPLE_DETAIL.dreaming_summary}
         />
         <AgentHandoffsTab
           peerRequests={SAMPLE_DETAIL.tabs.peer_requests}
@@ -285,22 +281,20 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
 
     const domText = container.textContent ?? "";
 
-    // Positive P1 feature assertions
+    // Positive read-only queue, triggers & privacy boundary assertions
     expect(domText).toContain("openai · gpt-6-luna (seatbelt)");
     expect(domText).toContain("snap_abcdef1234567890");
     expect(domText).toContain("one_agent · redacted");
     expect(domText).toContain("shared-risk-checklist");
-    expect(domText).toContain("Attempts: 2");
-    expect(domText).toContain("5m cooldown");
-    expect(domText).toContain("Fires 3/10");
-    expect(domText).toContain("action:aabbccdd11223344");
-    expect(domText).toContain("ratdigest9988776");
-    expect(domText).toContain("epdigest11223344");
-    expect(domText).toContain("$1.25");
-    expect(domText).toContain("3 total (3 completed · 0 failed)");
+    expect(domText).toContain("Agent Queue");
+    expect(domText).toContain("Armed Triggers");
     expect(domText).toContain("d2 · h1");
     expect(domText).toContain("withdrawn");
     expect(screen.getByText(/1 active \(2 window wakes\)/)).toBeInTheDocument();
+
+    // ZERO per-agent manual Wake/Pause/Resume/Cancel buttons
+    expect(domText).not.toContain("Cancel Work Item");
+    expect(domText).not.toContain("Stop Current Task");
 
     // Strict DOM privacy redaction assertions — ZERO canary leakage allowed
     expect(domText).not.toContain(CANARY_PRIVATE_METHOD_BODY);

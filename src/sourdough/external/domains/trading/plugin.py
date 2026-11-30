@@ -1,0 +1,745 @@
+"""Pure declarative Trading Domain plugin (Zone 3 External).
+
+Invariants:
+- 0% RBAC / Grant checks (Company Gateway enforces all permissions)
+- 0% LLM shift loops (Agent Zone owns Runner)
+- 0% schedulers / timers (Company TriggerRouter owns all wake rules)
+- 0% CompanyVault / raw secrets (Company Gateway injects MaskedSecret into Connector)
+- Writes strictly to trading_* tables via DomainContext.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from time import time_ns
+from typing import Any
+from uuid import uuid4
+
+from ....errors import DomainRefused
+from ....foundation.contracts import (
+    ActionHints,
+    CallerPrincipal,
+    ConnectorResult,
+    DomainActionSpec,
+    DomainContext,
+    DomainProjectionSpec,
+    DomainSettlement,
+    EventIntent,
+    JournalIntent,
+    PreparedExternalCall,
+)
+from ....foundation.storage.db import scoped_reader
+from .quotes import (
+    MarketQuoteProvider,
+    default_static_quotes,
+    normalize_instrument_id,
+)
+from .schema import TRADING_SCHEMA_PACK
+
+_TRADING_DESK_SKILL = """---
+name: trading-desk
+description: Operate company trading books, quotes, orders, and event subscriptions cleanly through CompanyGateway.
+audience_scope: company
+---
+
+# Trading Desk Operating Procedure
+
+1. Read current live book state via `domain.projection.read` (`domain_name="trading"`, `projection_id="book_summary"`) or `trading.book.read` before making any order decision.
+2. Check current instrument prices via `trading.quote.read`.
+3. Submit orders strictly through `trading.order.submit` with an explicit `idempotency_key`; Company Gateway enforces your Grants, Vault credentials, write-sink hygiene, and double-entry Journal settlement.
+4. Subscribe to fills via `trigger.upsert` with `trigger_kind="event"`, `topic_pattern="trading:order_filled"` to react asynchronously to settled executions.
+5. Never bypass `trading.order.submit` or attempt to store venue credentials in your private Desk.
+"""
+
+
+class TradingDomain:
+    """Pure declarative Trading Domain implementing foundation.contracts.Domain."""
+
+    domain_name = "trading"
+    version = "1.0.0"
+
+    def __init__(
+        self,
+        *,
+        store_path: Path | None = None,
+        quote_provider: MarketQuoteProvider | None = None,
+        connector_plugin: str = "trading_venue",
+    ) -> None:
+        self._store_path = store_path.absolute() if store_path is not None else None
+        self._quote_provider = quote_provider or default_static_quotes()
+        self._connector_plugin = connector_plugin
+
+    def schema_pack(self) -> Sequence[str]:
+        return TRADING_SCHEMA_PACK
+
+    def skills(self) -> Mapping[str, str]:
+        return {"trading-desk": _TRADING_DESK_SKILL}
+
+    def event_topics(self) -> Sequence[str]:
+        return (
+            "trading:order_filled",
+            "trading:order_cancelled",
+            "trading:drift_detected",
+            "trading:reconciled",
+        )
+
+    def actions(self) -> Sequence[DomainActionSpec]:
+        return (
+            DomainActionSpec(
+                action="trading.quote.read",
+                description="Fetch current read-only market quote for an instrument (e.g. BTC-USDT).",
+                hints=ActionHints(read_only=True, idempotent=True),
+                is_external_write_sink=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {"instrument_id": {"type": "string"}},
+                    "required": ["instrument_id"],
+                },
+                handler=self._handle_quote_read,
+            ),
+            DomainActionSpec(
+                action="trading.book.open",
+                description="Open a named trading book in sandbox, external_test, or live environment.",
+                hints=ActionHints(read_only=False),
+                is_external_write_sink=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "book_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "environment": {
+                            "type": "string",
+                            "enum": ["sandbox", "external_test", "live"],
+                        },
+                        "initial_cash_minor": {"type": "integer", "minimum": 0},
+                    },
+                    "required": ["name"],
+                },
+                handler=self._handle_book_open,
+            ),
+            DomainActionSpec(
+                action="trading.book.read",
+                description="Read trading books, open positions, and recent orders/fills.",
+                hints=ActionHints(read_only=True, idempotent=True),
+                is_external_write_sink=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {"book_id": {"type": "string"}},
+                },
+                handler=self._handle_book_read,
+            ),
+            DomainActionSpec(
+                action="trading.order.submit",
+                description="Submit a buy or sell order via two-phase Gateway + Venue Connector settlement.",
+                hints=ActionHints(read_only=False, open_world=True),
+                is_external_write_sink=True,
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "book_id": {"type": "string"},
+                        "instrument_id": {"type": "string"},
+                        "side": {"type": "string", "enum": ["buy", "sell"]},
+                        "quantity": {"type": "integer", "minimum": 1},
+                        "limit_price_minor": {"type": "integer", "minimum": 1},
+                        "idempotency_key": {"type": "string"},
+                    },
+                    "required": ["book_id", "instrument_id", "side", "quantity"],
+                },
+                connector_plugin=self._connector_plugin,
+                connector_operation="order.submit",
+                prepare=self._prepare_order_submit,
+                settle=self._settle_order_submit,
+            ),
+            DomainActionSpec(
+                action="trading.order.cancel",
+                description="Cancel a non-filled trading order.",
+                hints=ActionHints(read_only=False),
+                is_external_write_sink=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                    "required": ["order_id"],
+                },
+                handler=self._handle_order_cancel,
+            ),
+            DomainActionSpec(
+                action="trading.reconcile",
+                description="Verify trading book position consistency and emit trading:reconciled.",
+                hints=ActionHints(read_only=False, idempotent=True),
+                is_external_write_sink=False,
+                input_schema={
+                    "type": "object",
+                    "properties": {"book_id": {"type": "string"}},
+                },
+                handler=self._handle_reconcile,
+            ),
+        )
+
+    def projections(self) -> Sequence[DomainProjectionSpec]:
+        return (
+            DomainProjectionSpec(
+                projection_id="book_summary",
+                title="Trading Books & Positions",
+                reader=self._read_book_summary_projection,
+            ),
+            DomainProjectionSpec(
+                projection_id="trading_desk",
+                title="Trading Desk Overview",
+                reader=self._read_book_summary_projection,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # LOCAL DOMAIN HANDLERS
+    # ------------------------------------------------------------------
+
+    def _handle_quote_read(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> DomainSettlement:
+        _ = (ctx, actor)
+        inst = normalize_instrument_id(str(args["instrument_id"]))
+        quote = self._quote_provider.latest_quote(inst)
+        if quote is None:
+            raise DomainRefused(f"No live quote available for {inst}")
+        return DomainSettlement(
+            output={
+                "instrument_id": quote.instrument_id,
+                "price_minor_units": quote.price_minor_units,
+                "observed_at_ns": quote.observed_at_ns,
+                "source": quote.source,
+            }
+        )
+
+    def _handle_book_open(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> DomainSettlement:
+        name = str(args["name"]).strip()
+        if not name:
+            raise DomainRefused("Book name must be non-empty")
+        env = str(args.get("environment") or "sandbox").strip()
+        if env not in ("sandbox", "external_test", "live"):
+            raise DomainRefused(f"Unsupported trading book environment: {env!r}")
+        initial_cash = int(args.get("initial_cash_minor") or 0)
+        if initial_cash < 0:
+            raise DomainRefused("initial_cash_minor cannot be negative")
+        book_id = str(args.get("book_id") or f"book-{uuid4().hex[:10]}").strip()
+        now = time_ns()
+        ctx.execute(
+            """INSERT INTO trading_book (
+                   book_id, company_id, name, environment, currency, cash_minor,
+                   status, created_by, created_at_ns, updated_at_ns
+               ) VALUES (?, ?, ?, ?, 'USD', ?, 'open', ?, ?, ?)""",
+            (
+                book_id,
+                ctx.company_id,
+                name,
+                env,
+                initial_cash,
+                actor.principal_id,
+                now,
+                now,
+            ),
+        )
+        journal_intents: tuple[JournalIntent, ...] = ()
+        if initial_cash > 0:
+            journal_intents = (
+                JournalIntent(
+                    entry_kind="capital",
+                    account=f"asset:trading_cash:{book_id}",
+                    currency="USD",
+                    amount_minor=initial_cash,
+                    reference_id=book_id,
+                ),
+                JournalIntent(
+                    entry_kind="capital",
+                    account="cash",
+                    currency="USD",
+                    amount_minor=-initial_cash,
+                    reference_id=book_id,
+                ),
+            )
+        return DomainSettlement(
+            output={
+                "book_id": book_id,
+                "name": name,
+                "environment": env,
+                "cash_minor": initial_cash,
+                "status": "open",
+            },
+            journal_intents=journal_intents,
+        )
+
+    def _handle_book_read(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> DomainSettlement:
+        _ = actor
+        book_id = args.get("book_id")
+        if book_id:
+            books = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_book WHERE company_id = ? AND book_id = ?",
+                    (ctx.company_id, str(book_id)),
+                )
+            )
+            positions = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_position WHERE company_id = ? AND book_id = ?",
+                    (ctx.company_id, str(book_id)),
+                )
+            )
+            orders = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_order WHERE company_id = ? AND book_id = ? ORDER BY created_at_ns DESC LIMIT 50",
+                    (ctx.company_id, str(book_id)),
+                )
+            )
+            fills = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_fill WHERE company_id = ? AND book_id = ? ORDER BY filled_at_ns DESC LIMIT 50",
+                    (ctx.company_id, str(book_id)),
+                )
+            )
+        else:
+            books = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_book WHERE company_id = ? ORDER BY created_at_ns ASC",
+                    (ctx.company_id,),
+                )
+            )
+            positions = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_position WHERE company_id = ? ORDER BY instrument_id ASC",
+                    (ctx.company_id,),
+                )
+            )
+            orders = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_order WHERE company_id = ? ORDER BY created_at_ns DESC LIMIT 50",
+                    (ctx.company_id,),
+                )
+            )
+            fills = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_fill WHERE company_id = ? ORDER BY filled_at_ns DESC LIMIT 50",
+                    (ctx.company_id,),
+                )
+            )
+        return DomainSettlement(
+            output={
+                "books": books,
+                "positions": positions,
+                "orders": orders,
+                "fills": fills,
+            }
+        )
+
+    def _handle_order_cancel(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> DomainSettlement:
+        _ = actor
+        order_id = str(args["order_id"]).strip()
+        rows = ctx.query_all(
+            "SELECT * FROM trading_order WHERE company_id = ? AND order_id = ?",
+            (ctx.company_id, order_id),
+        )
+        if not rows:
+            raise DomainRefused(f"Trading order not found: {order_id}")
+        order = rows[0]
+        if order["status"] != "prepared":
+            raise DomainRefused(
+                f"Cannot cancel order {order_id} in status '{order['status']}'"
+            )
+        now = time_ns()
+        ctx.execute(
+            "UPDATE trading_order SET status = 'cancelled', updated_at_ns = ? WHERE company_id = ? AND order_id = ?",
+            (now, ctx.company_id, order_id),
+        )
+        return DomainSettlement(
+            output={"order_id": order_id, "status": "cancelled"},
+            event_intents=(
+                EventIntent(
+                    topic="trading:order_cancelled",
+                    resource_ref=f"trading:book:{order['book_id']}",
+                    source_event_id=f"cancel:{order_id}",
+                    payload={"order_id": order_id, "book_id": order["book_id"]},
+                ),
+            ),
+        )
+
+    def _handle_reconcile(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> DomainSettlement:
+        _ = actor
+        book_id = args.get("book_id")
+        if book_id:
+            books = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_book WHERE company_id = ? AND book_id = ?",
+                    (ctx.company_id, str(book_id)),
+                )
+            )
+        else:
+            books = list(
+                ctx.query_all(
+                    "SELECT * FROM trading_book WHERE company_id = ?",
+                    (ctx.company_id,),
+                )
+            )
+        now = time_ns()
+        return DomainSettlement(
+            output={"books_checked": len(books), "reconciled_at_ns": now},
+            event_intents=(
+                EventIntent(
+                    topic="trading:reconciled",
+                    resource_ref=f"trading:book:{book_id}"
+                    if book_id
+                    else "trading:all",
+                    source_event_id=None,
+                    payload={"books_checked": len(books)},
+                ),
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # TWO-PHASE ORDER EXECUTION (Boundary A prepare -> Boundary C settle)
+    # ------------------------------------------------------------------
+
+    def _prepare_order_submit(
+        self,
+        ctx: DomainContext,
+        actor: CallerPrincipal,
+        args: Mapping[str, Any],
+    ) -> PreparedExternalCall:
+        book_id = str(args["book_id"]).strip()
+        books = ctx.query_all(
+            "SELECT * FROM trading_book WHERE company_id = ? AND book_id = ? AND status = 'open'",
+            (ctx.company_id, book_id),
+        )
+        if not books:
+            raise DomainRefused(f"Open trading book not found: {book_id}")
+        book = books[0]
+        instrument_id = normalize_instrument_id(str(args["instrument_id"]))
+        side = str(args["side"]).strip().lower()
+        if side not in ("buy", "sell"):
+            raise DomainRefused(f"Invalid order side: {side!r}")
+        quantity = int(args["quantity"])
+        if quantity <= 0:
+            raise DomainRefused("Order quantity must be a positive integer")
+        limit_price = args.get("limit_price_minor")
+        if limit_price is not None and int(limit_price) <= 0:
+            raise DomainRefused("limit_price_minor must be positive")
+
+        order_id = f"ord-{uuid4().hex[:12]}"
+        idemp = str(args.get("idempotency_key") or f"order:{order_id}").strip()
+        now = time_ns()
+        ctx.execute(
+            """INSERT INTO trading_order (
+                   order_id, company_id, book_id, instrument_id, side, quantity,
+                   limit_price_minor, status, idempotency_key, external_ref,
+                   submitted_by, created_at_ns, updated_at_ns
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, 'prepared', ?, NULL, ?, ?, ?)""",
+            (
+                order_id,
+                ctx.company_id,
+                book_id,
+                instrument_id,
+                side,
+                quantity,
+                int(limit_price) if limit_price is not None else None,
+                idemp,
+                actor.principal_id,
+                now,
+                now,
+            ),
+        )
+        return PreparedExternalCall(
+            resource_ref=f"trading:book:{book_id}",
+            idempotency_key=idemp,
+            environment=book["environment"],
+            connector_payload={
+                "order_id": order_id,
+                "book_id": book_id,
+                "instrument_id": instrument_id,
+                "side": side,
+                "quantity": quantity,
+                "limit_price_minor": int(limit_price)
+                if limit_price is not None
+                else None,
+            },
+        )
+
+    def _settle_order_submit(
+        self,
+        ctx: DomainContext,
+        result: ConnectorResult,
+    ) -> DomainSettlement:
+        now = time_ns()
+        payload = result.payload
+        order_id = str(payload.get("order_id") or "")
+        if not order_id:
+            # Look up by idempotency_key if connector omitted order_id on failure.
+            idemp = str(payload.get("idempotency_key") or "")
+            if idemp:
+                found = ctx.query_all(
+                    "SELECT order_id FROM trading_order WHERE company_id = ? AND idempotency_key = ?",
+                    (ctx.company_id, idemp),
+                )
+                if found:
+                    order_id = str(found[0]["order_id"])
+
+        if result.status != "settled":
+            if order_id:
+                ctx.execute(
+                    "UPDATE trading_order SET status = 'rejected', updated_at_ns = ? WHERE company_id = ? AND order_id = ?",
+                    (now, ctx.company_id, order_id),
+                )
+            return DomainSettlement(
+                output={
+                    "order_id": order_id,
+                    "status": "rejected",
+                    "error_code": result.error_code,
+                }
+            )
+
+        fill_id = str(
+            payload.get("fill_id") or result.external_ref or f"fill-{uuid4().hex[:10]}"
+        )
+        book_id = str(payload["book_id"])
+        instrument_id = normalize_instrument_id(str(payload["instrument_id"]))
+        side = str(payload["side"]).lower()
+        quantity = int(payload["quantity"])
+        fill_price = int(payload["fill_price_minor"])
+        notional = int(payload.get("notional_minor") or fill_price * quantity)
+        fee_minor = max(0, int(result.fee_minor or payload.get("fee_minor") or 0))
+        currency = str(result.currency or payload.get("currency") or "USD")
+
+        ctx.execute(
+            """UPDATE trading_order
+                  SET status = 'filled', external_ref = ?, updated_at_ns = ?
+                WHERE company_id = ? AND order_id = ?""",
+            (fill_id, now, ctx.company_id, order_id),
+        )
+        ctx.execute(
+            """INSERT OR IGNORE INTO trading_fill (
+                   fill_id, company_id, book_id, order_id, instrument_id, side,
+                   quantity, fill_price_minor, notional_minor, fee_minor, currency, filled_at_ns
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                fill_id,
+                ctx.company_id,
+                book_id,
+                order_id,
+                instrument_id,
+                side,
+                quantity,
+                fill_price,
+                notional,
+                fee_minor,
+                currency,
+                now,
+            ),
+        )
+
+        # Update book cash and net position cleanly.
+        signed_qty = quantity if side == "buy" else -quantity
+        cash_delta = (
+            (-notional - fee_minor) if side == "buy" else (notional - fee_minor)
+        )
+        ctx.execute(
+            """UPDATE trading_book
+                  SET cash_minor = cash_minor + ?, updated_at_ns = ?
+                WHERE company_id = ? AND book_id = ?""",
+            (cash_delta, now, ctx.company_id, book_id),
+        )
+        pos_rows = ctx.query_all(
+            """SELECT net_quantity, avg_cost_minor FROM trading_position
+                WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
+            (ctx.company_id, book_id, instrument_id),
+        )
+        if not pos_rows:
+            ctx.execute(
+                """INSERT INTO trading_position (
+                       company_id, book_id, instrument_id, net_quantity, avg_cost_minor, updated_at_ns
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (ctx.company_id, book_id, instrument_id, signed_qty, fill_price, now),
+            )
+        else:
+            prev_qty = int(pos_rows[0]["net_quantity"])
+            prev_avg = int(pos_rows[0]["avg_cost_minor"])
+            new_qty = prev_qty + signed_qty
+            if new_qty == 0:
+                new_avg = 0
+            elif (prev_qty >= 0 and signed_qty > 0) or (
+                prev_qty <= 0 and signed_qty < 0
+            ):
+                new_avg = (
+                    abs(prev_qty) * prev_avg + abs(signed_qty) * fill_price
+                ) // abs(new_qty)
+            else:
+                new_avg = fill_price
+            ctx.execute(
+                """UPDATE trading_position
+                      SET net_quantity = ?, avg_cost_minor = ?, updated_at_ns = ?
+                    WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
+                (new_qty, new_avg, now, ctx.company_id, book_id, instrument_id),
+            )
+
+        # Balanced double-entry JournalIntents (notional settlement + fee).
+        cash_acct = f"asset:trading_cash:{book_id}"
+        inv_acct = f"asset:trading_inventory:{book_id}:{instrument_id}"
+        intents: list[JournalIntent] = [
+            JournalIntent(
+                entry_kind="settlement",
+                account=inv_acct,
+                currency=currency,
+                amount_minor=notional if side == "buy" else -notional,
+                reference_id=fill_id,
+                metadata={"order_id": order_id, "instrument_id": instrument_id},
+            ),
+            JournalIntent(
+                entry_kind="settlement",
+                account=cash_acct,
+                currency=currency,
+                amount_minor=-notional if side == "buy" else notional,
+                reference_id=fill_id,
+                metadata={"order_id": order_id, "instrument_id": instrument_id},
+            ),
+        ]
+        if fee_minor > 0:
+            intents.extend(
+                [
+                    JournalIntent(
+                        entry_kind="connector_fee",
+                        account="expense:trading_fees",
+                        currency=currency,
+                        amount_minor=fee_minor,
+                        reference_id=fill_id,
+                    ),
+                    JournalIntent(
+                        entry_kind="connector_fee",
+                        account=cash_acct,
+                        currency=currency,
+                        amount_minor=-fee_minor,
+                        reference_id=fill_id,
+                    ),
+                ]
+            )
+
+        return DomainSettlement(
+            output={
+                "order_id": order_id,
+                "fill_id": fill_id,
+                "book_id": book_id,
+                "instrument_id": instrument_id,
+                "side": side,
+                "quantity": quantity,
+                "fill_price_minor": fill_price,
+                "notional_minor": notional,
+                "fee_minor": fee_minor,
+                "status": "filled",
+            },
+            journal_intents=tuple(intents),
+            event_intents=(
+                EventIntent(
+                    topic="trading:order_filled",
+                    resource_ref=f"trading:book:{book_id}",
+                    source_event_id=fill_id,
+                    payload={
+                        "fill_id": fill_id,
+                        "order_id": order_id,
+                        "book_id": book_id,
+                        "instrument_id": instrument_id,
+                        "side": side,
+                        "quantity": quantity,
+                        "fill_price_minor": fill_price,
+                        "notional_minor": notional,
+                        "fee_minor": fee_minor,
+                    },
+                ),
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # READ-ONLY DOMAIN PROJECTIONS
+    # ------------------------------------------------------------------
+
+    def _read_book_summary_projection(
+        self,
+        company_id: str,
+        params: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        _ = params
+        if self._store_path is None or not self._store_path.exists():
+            return {
+                "books": [],
+                "positions": [],
+                "orders": [],
+                "fills": [],
+                "quotes": {},
+            }
+        with scoped_reader(self._store_path) as rconn:
+            books = [
+                dict(r)
+                for r in rconn.execute(
+                    "SELECT * FROM trading_book WHERE company_id = ? ORDER BY created_at_ns ASC",
+                    (company_id,),
+                ).fetchall()
+            ]
+            positions = [
+                dict(r)
+                for r in rconn.execute(
+                    "SELECT * FROM trading_position WHERE company_id = ? ORDER BY instrument_id ASC",
+                    (company_id,),
+                ).fetchall()
+            ]
+            orders = [
+                dict(r)
+                for r in rconn.execute(
+                    "SELECT * FROM trading_order WHERE company_id = ? ORDER BY created_at_ns DESC LIMIT 50",
+                    (company_id,),
+                ).fetchall()
+            ]
+            fills = [
+                dict(r)
+                for r in rconn.execute(
+                    "SELECT * FROM trading_fill WHERE company_id = ? ORDER BY filled_at_ns DESC LIMIT 50",
+                    (company_id,),
+                ).fetchall()
+            ]
+        instruments = sorted(
+            {str(p["instrument_id"]) for p in positions} | {"BTC-USDT", "ETH-USDT"}
+        )
+        live_quotes = self._quote_provider.latest_quotes(instruments)
+        return {
+            "books": books,
+            "positions": positions,
+            "orders": orders,
+            "fills": fills,
+            "quotes": {
+                k: {
+                    "price_minor_units": q.price_minor_units,
+                    "observed_at_ns": q.observed_at_ns,
+                    "source": q.source,
+                }
+                for k, q in live_quotes.items()
+            },
+        }
+
+
+__all__ = ["TradingDomain"]

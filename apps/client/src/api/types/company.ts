@@ -115,7 +115,6 @@ export interface FinanceProjection {
   company_id: string;
   as_of_ns: number;
   event_seq: number;
-  trading_enabled: boolean;
   account_balances: Array<{
     account: string;
     currency?: string;
@@ -199,15 +198,8 @@ export interface RestrictionsProjection {
   charter_revision: string;
   as_of_ns: number;
   event_seq: number;
+  operational_status?: "live" | "paused";
   active_causes: RestrictionItem[];
+  active_pauses?: RestrictionItem[];
   history: RestrictionItem[];
-  trading_risk: {
-    paper_suspended: boolean;
-    live_suspended: boolean;
-    effective_revision: number;
-    unresolved_orders_count: number;
-    unresolved_external_actions_count: number;
-    settled_company_ok: boolean;
-    server_freshness_note: string;
-  } | null;
 }

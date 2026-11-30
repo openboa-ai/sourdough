@@ -1,0 +1,2357 @@
+"""Primitive 2: CompanyGateway — Single 5-stage choke point for internal & external actions.
+
+Owns gateway_call, connector, and domain_plugin tables. Enforces:
+1. Authentication, principal active status, active run fencing, and (company_id, call_id) idempotency.
+2. Unconditional fail-closed Pause (FORBID for ALL AgentPrincipal calls under company:all).
+3. Default-deny single-Grant RBAC (zero cross-grant splicing).
+4. Confidentiality taint write-sink guard (private_desk_tainted) & connector budget checks.
+5. Atomic Core / local Domain / two-phase Boundary A-B-C External Connector + Vault dispatch.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import stat
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from time import time_ns
+from typing import Any
+from uuid import uuid4
+
+from ..errors import (
+    AuthorizationRefused,
+    ConflictRefused,
+    DomainRefused,
+    RunFenced,
+)
+from ..foundation.contracts import (
+    ActionHints,
+    CallerPrincipal,
+    CapabilityCatalog,
+    CapabilitySpec,
+    Connector,
+    ConnectorResult,
+    Domain,
+    DomainActionSpec,
+    DomainProjectionSpec,
+    GatewayErrorCode,
+    GatewayResponse,
+    VerifiedCallContext,
+)
+from ..foundation.storage.db import write_tx
+from ..foundation.storage.schema import install_domain_schema_pack
+from . import access, interactions, ledger, queue, triggers, workplace
+from .vault import CompanyVault
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_MAX_DRAFT_BYTES = 256 * 1024
+_SQL_IDENT_RE = re.compile(
+    r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
+    re.I,
+)
+
+
+def _validate_safe_draft_name(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or _SAFE_NAME_RE.fullmatch(name) is None
+        or ".." in name
+    ):
+        raise DomainRefused(f"Invalid draft_name: {name!r}")
+    return name
+
+
+def _private_drafts_dir(desk_root: Path) -> Path:
+    d = (desk_root.absolute() / ".desk" / "drafts").absolute()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = os.lstat(d)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise DomainRefused("Desk drafts path must be a non-symlink directory")
+    os.chmod(d, 0o700)
+    return d
+
+
+def _read_private_draft(desk_root: Path, draft_name: str) -> str:
+    clean = _validate_safe_draft_name(draft_name)
+    target = _private_drafts_dir(desk_root) / clean
+    if not target.exists():
+        raise DomainRefused(f"Draft not found: {clean}")
+    info = os.lstat(target)
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+    ):
+        raise DomainRefused(f"Draft must be a non-symlink regular file: {clean}")
+    if info.st_size > _MAX_DRAFT_BYTES:
+        raise DomainRefused(f"Draft exceeds {_MAX_DRAFT_BYTES}-byte limit")
+    fd = os.open(target, os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        raw = os.read(fd, _MAX_DRAFT_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_DRAFT_BYTES:
+        raise DomainRefused(f"Draft exceeds {_MAX_DRAFT_BYTES}-byte limit")
+    return raw.decode("utf-8")
+
+
+def _write_private_draft(
+    desk_root: Path, draft_name: str, content: str
+) -> dict[str, Any]:
+    clean = _validate_safe_draft_name(draft_name)
+    if not isinstance(content, str):
+        raise DomainRefused("Draft content must be a string")
+    encoded = content.encode("utf-8")
+    if len(encoded) > _MAX_DRAFT_BYTES:
+        raise DomainRefused(f"Draft exceeds {_MAX_DRAFT_BYTES}-byte limit")
+    target = _private_drafts_dir(desk_root) / clean
+    if target.is_symlink():
+        raise DomainRefused(f"Refused to write draft through symlink: {clean}")
+    tmp = target.parent / f".{clean}.tmp.{os.getpid()}"
+    if tmp.is_symlink():
+        tmp.unlink()
+    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, encoded)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
+    os.chmod(target, 0o600)
+    return {
+        "draft_name": clean,
+        "bytes": len(encoded),
+        "sha256": sha256(encoded).hexdigest(),
+    }
+
+
+def _list_private_drafts(desk_root: Path) -> list[str]:
+    d = _private_drafts_dir(desk_root)
+    return sorted(
+        p.name
+        for p in d.iterdir()
+        if not p.name.startswith(".") and p.is_file() and not p.is_symlink()
+    )
+
+
+class _ScopedDomainContext:
+    """DomainContext enforcing strict table-prefix scoping inside Company's transaction."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        company_id: str,
+        domain_name: str,
+    ) -> None:
+        self._conn = conn
+        self.company_id = company_id
+        self._prefix = f"{domain_name}_"
+
+    def _assert_scoped_sql(self, sql: str) -> None:
+        for match in _SQL_IDENT_RE.finditer(sql):
+            table = match.group(1)
+            if not table.startswith(self._prefix):
+                raise AuthorizationRefused(
+                    f"DomainContext for '{self._prefix[:-1]}' cannot access table '{table}'"
+                )
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> Any:
+        self._assert_scoped_sql(sql)
+        return self._conn.execute(sql, tuple(params))
+
+    def query_all(
+        self, sql: str, params: Sequence[Any] = ()
+    ) -> Sequence[Mapping[str, Any]]:
+        self._assert_scoped_sql(sql)
+        rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [dict(r) for r in rows]
+
+
+@dataclass(frozen=True)
+class _CoreActionDef:
+    spec: CapabilitySpec
+    is_external_write_sink: bool = False
+
+
+_CORE_ACTIONS: dict[str, _CoreActionDef] = {
+    "company.status": _CoreActionDef(
+        CapabilitySpec(
+            action="company.status",
+            description="Inspect company operational status, active pauses, and principal counts.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+    "principal.list": _CoreActionDef(
+        CapabilitySpec(
+            action="principal.list",
+            description="List company principals (board, agents, service).",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string"},
+                    "status": {"type": "string"},
+                },
+            },
+        )
+    ),
+    "principal.hire": _CoreActionDef(
+        CapabilitySpec(
+            action="principal.hire",
+            description="Hire a new Agent employee with attenuated role/grant assignment and Day-1 onboarding.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "display_name": {"type": "string"},
+                    "title": {"type": "string"},
+                    "role_names": {"type": "array", "items": {"type": "string"}},
+                    "runtime_binding": {"type": "object"},
+                    "manager_id": {"type": "string"},
+                    "onboarding_note": {"type": "string"},
+                },
+                "required": ["display_name", "title", "runtime_binding"],
+            },
+        )
+    ),
+    "principal.role_change": _CoreActionDef(
+        CapabilitySpec(
+            action="principal.role_change",
+            description="Change an active employee's roles (revokes replaced role grants, issues new roles).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "principal_id": {"type": "string"},
+                    "new_role_names": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["principal_id", "new_role_names"],
+            },
+        )
+    ),
+    "principal.retire": _CoreActionDef(
+        CapabilitySpec(
+            action="principal.retire",
+            description="Retire an employee: revoke grants, disable triggers, cancel work, preserve artifact custody.",
+            hints=ActionHints(destructive=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "principal_id": {"type": "string"},
+                    "custodian_fallback_id": {"type": "string"},
+                },
+                "required": ["principal_id"],
+            },
+        )
+    ),
+    "principal.update_runtime_binding": _CoreActionDef(
+        CapabilitySpec(
+            action="principal.update_runtime_binding",
+            description="Update an active employee's model/provider runtime_binding_json in place.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "principal_id": {"type": "string"},
+                    "runtime_binding": {"type": "object"},
+                },
+                "required": ["principal_id", "runtime_binding"],
+            },
+        )
+    ),
+    "role.create": _CoreActionDef(
+        CapabilitySpec(
+            action="role.create",
+            description="Create a named RBAC role over action/resource patterns.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "action_patterns": {"type": "array"},
+                },
+                "required": ["name", "action_patterns"],
+            },
+        )
+    ),
+    "role.list": _CoreActionDef(
+        CapabilitySpec(
+            action="role.list",
+            description="List company RBAC roles.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+    "grant.issue": _CoreActionDef(
+        CapabilitySpec(
+            action="grant.issue",
+            description="Issue a role or direct grant (subject to delegation attenuation).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "principal_id": {"type": "string"},
+                    "role_id": {"type": "string"},
+                    "action_pattern": {"type": "string"},
+                    "resource_pattern": {"type": "string"},
+                    "ttl_seconds": {"type": "integer"},
+                },
+                "required": ["principal_id"],
+            },
+        )
+    ),
+    "grant.revoke": _CoreActionDef(
+        CapabilitySpec(
+            action="grant.revoke",
+            description="Revoke an active grant immediately.",
+            hints=ActionHints(destructive=True),
+            input_schema={
+                "type": "object",
+                "properties": {"grant_id": {"type": "string"}},
+                "required": ["grant_id"],
+            },
+        )
+    ),
+    "pause.activate": _CoreActionDef(
+        CapabilitySpec(
+            action="pause.activate",
+            description="Activate a company:all or scoped Pause (interrupts all running shifts).",
+            hints=ActionHints(destructive=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "scope_ref": {"type": "string"},
+                    "cause_category": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["reason"],
+            },
+        )
+    ),
+    "pause.release": _CoreActionDef(
+        CapabilitySpec(
+            action="pause.release",
+            description="Release one active Pause cause using exact (pause_id, expected_revision) CAS.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "pause_id": {"type": "string"},
+                    "expected_revision": {"type": "integer"},
+                },
+                "required": ["pause_id", "expected_revision"],
+            },
+        )
+    ),
+    "pause.list": _CoreActionDef(
+        CapabilitySpec(
+            action="pause.list",
+            description="List active and recent company Pauses.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+    "channel.create": _CoreActionDef(
+        CapabilitySpec(
+            action="channel.create",
+            description="Create a project or direct company channel.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "channel_id": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "name": {"type": "string"},
+                    "visibility": {"type": "string"},
+                },
+                "required": ["channel_id", "kind", "name"],
+            },
+        )
+    ),
+    "channel.list": _CoreActionDef(
+        CapabilitySpec(
+            action="channel.list",
+            description="List company channels.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+    "channel.post": _CoreActionDef(
+        CapabilitySpec(
+            action="channel.post",
+            description="Post a durable message to a company channel (#board wakes Founder; others notify_only).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "channel_id": {"type": "string"},
+                    "body": {"type": "string"},
+                    "reply_to_id": {"type": "string"},
+                    "artifact_id": {"type": "string"},
+                },
+                "required": ["channel_id", "body"],
+            },
+        )
+    ),
+    "channel.read": _CoreActionDef(
+        CapabilitySpec(
+            action="channel.read",
+            description="Read recent messages from a company channel.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "channel_id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+        )
+    ),
+    "artifact.publish": _CoreActionDef(
+        CapabilitySpec(
+            action="artifact.publish",
+            description="Copy-on-Publish a shared company Artifact (scrubs secrets and host desk paths).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "content": {"type": "string"},
+                    "channel_id": {"type": "string"},
+                    "visibility": {"type": "string"},
+                },
+                "required": ["title", "kind", "content"],
+            },
+        )
+    ),
+    "artifact.read": _CoreActionDef(
+        CapabilitySpec(
+            action="artifact.read",
+            description="Read a shared company Artifact by artifact_id.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {"artifact_id": {"type": "string"}},
+                "required": ["artifact_id"],
+            },
+        )
+    ),
+    "artifact.list": _CoreActionDef(
+        CapabilitySpec(
+            action="artifact.list",
+            description="List shared company Artifacts.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+    "request.create": _CoreActionDef(
+        CapabilitySpec(
+            action="request.create",
+            description="Create a formal Request (peer_request, handoff, permission, or board_approval).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "request_kind": {"type": "string"},
+                    "target_principal_id": {"type": "string"},
+                    "channel_id": {"type": "string"},
+                    "artifact_id": {"type": "string"},
+                    "payload": {"type": "object"},
+                    "action_pattern": {"type": "string"},
+                    "resource_pattern": {"type": "string"},
+                    "ttl_seconds": {"type": "integer"},
+                    "justification": {"type": "string"},
+                    "hop_count": {"type": "integer"},
+                },
+                "required": ["request_kind"],
+            },
+        )
+    ),
+    "request.decide": _CoreActionDef(
+        CapabilitySpec(
+            action="request.decide",
+            description="Decide an open Request with exact expected_revision CAS.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "request_id": {"type": "string"},
+                    "expected_revision": {"type": "integer"},
+                    "decision": {"type": "string"},
+                    "ttl_seconds": {"type": "integer"},
+                    "resolution": {"type": "object"},
+                },
+                "required": ["request_id", "expected_revision", "decision"],
+            },
+        )
+    ),
+    "request.list": _CoreActionDef(
+        CapabilitySpec(
+            action="request.list",
+            description="List open or recent company Requests.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string"},
+                    "request_kind": {"type": "string"},
+                },
+            },
+        )
+    ),
+    "trigger.upsert": _CoreActionDef(
+        CapabilitySpec(
+            action="trigger.upsert",
+            description="Arm or update a recurring timer or event-bus Trigger rule for yourself.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "trigger_id": {"type": "string"},
+                    "target_agent_id": {"type": "string"},
+                    "trigger_kind": {"type": "string"},
+                    "label": {"type": "string"},
+                    "topic_pattern": {"type": "string"},
+                    "resource_filter": {"type": "string"},
+                    "interval_ns": {"type": "integer"},
+                    "next_fire_at_ns": {"type": "integer"},
+                    "cooldown_ns": {"type": "integer"},
+                    "max_fires": {"type": "integer"},
+                    "misfire_policy": {"type": "string"},
+                    "overlap_policy": {"type": "string"},
+                },
+                "required": ["trigger_kind", "label"],
+            },
+        )
+    ),
+    "trigger.disable": _CoreActionDef(
+        CapabilitySpec(
+            action="trigger.disable",
+            description="Disable an armed Trigger rule.",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {"trigger_id": {"type": "string"}},
+                "required": ["trigger_id"],
+            },
+        )
+    ),
+    "trigger.list": _CoreActionDef(
+        CapabilitySpec(
+            action="trigger.list",
+            description="List armed Trigger rules.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {"target_agent_id": {"type": "string"}},
+            },
+        )
+    ),
+    "desk.draft.read": _CoreActionDef(
+        CapabilitySpec(
+            action="desk.draft.read",
+            description="Read a private draft from .desk/drafts/ (marks active run private_desk_tainted).",
+            hints=ActionHints(read_only=True),
+            input_schema={
+                "type": "object",
+                "properties": {"draft_name": {"type": "string"}},
+                "required": ["draft_name"],
+            },
+        )
+    ),
+    "desk.draft.write": _CoreActionDef(
+        CapabilitySpec(
+            action="desk.draft.write",
+            description="Write a private draft to .desk/drafts/ (marks active run private_desk_tainted).",
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "draft_name": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["draft_name", "content"],
+            },
+        )
+    ),
+    "desk.draft.list": _CoreActionDef(
+        CapabilitySpec(
+            action="desk.draft.list",
+            description="List private draft filenames in your .desk/drafts/ directory.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+    "domain.projection.read": _CoreActionDef(
+        CapabilitySpec(
+            action="domain.projection.read",
+            description="Read a declarative Domain projection (read-only view).",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "domain_name": {"type": "string"},
+                    "projection_id": {"type": "string"},
+                    "params": {"type": "object"},
+                },
+                "required": ["domain_name", "projection_id"],
+            },
+        )
+    ),
+    "ledger.read": _CoreActionDef(
+        CapabilitySpec(
+            action="ledger.read",
+            description="Read company General Ledger account balances and recent entries.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {"limit": {"type": "integer"}},
+            },
+        )
+    ),
+    "reconcile.outbox": _CoreActionDef(
+        CapabilitySpec(
+            action="reconcile.outbox",
+            description="Reconcile pending dispatch_started/outcome_unknown external gateway calls.",
+            hints=ActionHints(idempotent=True),
+            input_schema={"type": "object", "properties": {}},
+        )
+    ),
+}
+
+
+class CompanyGateway:
+    """Single Company choke point mediating all internal, Desk-draft, Domain, and Connector calls."""
+
+    def __init__(
+        self,
+        *,
+        conn: sqlite3.Connection,
+        store_dir: Path,
+        vault: CompanyVault,
+        on_pause_interrupt: Callable[[str, list[str], str], None] | None = None,
+        on_desk_sync: Callable[[str, str], None] | None = None,
+        db_lock: threading.RLock | None = None,
+    ) -> None:
+        self._conn = conn
+        self._store_dir = store_dir.absolute()
+        self._artifact_dir = self._store_dir / "artifacts"
+        self._vault = vault
+        self._on_pause_interrupt = on_pause_interrupt
+        self._on_desk_sync = on_desk_sync
+        self._db_lock = db_lock or threading.RLock()
+        self._connectors: dict[str, Connector] = {}
+        self._domains: dict[str, Domain] = {}
+        self._domain_actions: dict[str, tuple[str, DomainActionSpec]] = {}
+        self._domain_projections: dict[tuple[str, str], DomainProjectionSpec] = {}
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._db_lock, write_tx(self._conn):
+            yield self._conn
+
+    @property
+    def vault(self) -> CompanyVault:
+        return self._vault
+
+    @property
+    def domains(self) -> Mapping[str, Domain]:
+        return self._domains
+
+    def set_callbacks(
+        self,
+        *,
+        on_pause_interrupt: Callable[[str, list[str], str], None] | None = None,
+        on_desk_sync: Callable[[str, str], None] | None = None,
+    ) -> None:
+        if on_pause_interrupt is not None:
+            self._on_pause_interrupt = on_pause_interrupt
+        if on_desk_sync is not None:
+            self._on_desk_sync = on_desk_sync
+
+    # ------------------------------------------------------------------
+    # PLUGIN REGISTRATION (Connector + Domain)
+    # ------------------------------------------------------------------
+
+    def register_connector(
+        self,
+        connector: Connector,
+        *,
+        company_id: str,
+        environment: str = "sandbox",
+        endpoint_allowlist: Sequence[str] = (),
+        vault_key_ref: str | None = None,
+        budget_limit_minor: int | None = None,
+        rate_limit: Mapping[str, Any] | None = None,
+        now_ns: int | None = None,
+    ) -> dict[str, Any]:
+        if environment not in ("sandbox", "external_test", "live", "internal"):
+            raise DomainRefused(f"Unsupported connector environment: {environment!r}")
+        plugin_name = (connector.plugin_name or "").strip()
+        if not plugin_name:
+            raise DomainRefused("Connector plugin_name must be non-empty")
+        self._connectors[plugin_name] = connector
+        ts = now_ns if now_ns is not None else time_ns()
+        with self._write_tx():
+            existing = self._conn.execute(
+                """SELECT * FROM connector
+                    WHERE company_id = ? AND plugin_name = ? AND environment = ?""",
+                (company_id, plugin_name, environment),
+            ).fetchone()
+            allowlist_json = json.dumps(list(endpoint_allowlist), separators=(",", ":"))
+            rate_json = json.dumps(
+                dict(rate_limit or {}), sort_keys=True, separators=(",", ":")
+            )
+            if existing is not None:
+                cid = str(existing["connector_id"])
+                self._conn.execute(
+                    """UPDATE connector
+                          SET endpoint_allowlist_json = ?,
+                              vault_key_ref = ?,
+                              rate_limit_json = ?,
+                              budget_limit_minor = ?,
+                              status = 'active'
+                        WHERE company_id = ? AND connector_id = ?""",
+                    (
+                        allowlist_json,
+                        vault_key_ref,
+                        rate_json,
+                        budget_limit_minor,
+                        company_id,
+                        cid,
+                    ),
+                )
+            else:
+                cid = f"conn-{uuid4().hex[:12]}"
+                self._conn.execute(
+                    """INSERT INTO connector (
+                           connector_id, company_id, plugin_name, environment,
+                           endpoint_allowlist_json, vault_key_ref, rate_limit_json,
+                           budget_limit_minor, status, created_at_ns
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+                    (
+                        cid,
+                        company_id,
+                        plugin_name,
+                        environment,
+                        allowlist_json,
+                        vault_key_ref,
+                        rate_json,
+                        budget_limit_minor,
+                        ts,
+                    ),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM connector WHERE company_id = ? AND connector_id = ?",
+                (company_id, cid),
+            ).fetchone()
+        return dict(row)
+
+    def register_domain(
+        self,
+        domain: Domain,
+        *,
+        company_id: str,
+        now_ns: int | None = None,
+    ) -> dict[str, Any]:
+        dname = (domain.domain_name or "").strip()
+        if not dname:
+            raise DomainRefused("Domain domain_name must be non-empty")
+        actions = list(domain.actions())
+        projections = list(domain.projections())
+        skills = dict(domain.skills())
+        topics = list(domain.event_topics())
+
+        for spec in actions:
+            if not spec.action.startswith(f"{dname}."):
+                raise DomainRefused(
+                    f"Domain '{dname}' action '{spec.action}' must start with '{dname}.'"
+                )
+            has_local = spec.handler is not None
+            has_two_phase = (
+                spec.connector_plugin is not None
+                and spec.connector_operation is not None
+                and spec.prepare is not None
+                and spec.settle is not None
+            )
+            if has_local == has_two_phase:
+                raise DomainRefused(
+                    f"DomainActionSpec '{spec.action}' must define either handler or two-phase prepare/settle"
+                )
+
+        ts = now_ns if now_ns is not None else time_ns()
+        manifest = {
+            "domain_name": dname,
+            "version": domain.version,
+            "actions": [a.action for a in actions],
+            "skills": sorted(skills.keys()),
+            "event_topics": topics,
+            "projections": [
+                {"projection_id": p.projection_id, "title": p.title}
+                for p in projections
+            ],
+        }
+        with self._write_tx():
+            install_domain_schema_pack(
+                self._conn, domain_name=dname, statements=domain.schema_pack()
+            )
+            self._conn.execute(
+                """INSERT INTO domain_plugin (
+                       domain_name, company_id, version, status, manifest_json, installed_at_ns
+                   ) VALUES (?, ?, ?, 'active', ?, ?)
+                   ON CONFLICT (company_id, domain_name) DO UPDATE SET
+                       version = excluded.version,
+                       status = 'active',
+                       manifest_json = excluded.manifest_json""",
+                (
+                    dname,
+                    company_id,
+                    domain.version,
+                    json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+                    ts,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM domain_plugin WHERE company_id = ? AND domain_name = ?",
+                (company_id, dname),
+            ).fetchone()
+
+        self._domains[dname] = domain
+        for spec in actions:
+            self._domain_actions[spec.action] = (dname, spec)
+        for proj in projections:
+            self._domain_projections[(dname, proj.projection_id)] = proj
+        return dict(row)
+
+    def collect_domain_skills(self) -> dict[str, str]:
+        merged: dict[str, str] = {}
+        for dname in sorted(self._domains):
+            for slug, body in self._domains[dname].skills().items():
+                merged[slug] = body
+        return merged
+
+    def read_domain_projection(
+        self,
+        company_id: str,
+        domain_name: str,
+        projection_id: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
+        spec = self._domain_projections.get((domain_name, projection_id))
+        if spec is None:
+            raise DomainRefused(
+                f"Unknown domain projection: {domain_name}/{projection_id}"
+            )
+        return spec.reader(company_id, dict(params or {}))
+
+    # ------------------------------------------------------------------
+    # GATEWAY PROTOCOL METHODS
+    # ------------------------------------------------------------------
+
+    def is_paused(self, company_id: str, scope_ref: str = "company:all") -> bool:
+        with self._db_lock:
+            return access.is_paused(self._conn, company_id, scope_ref)
+
+    def list_capabilities(self, actor: CallerPrincipal) -> CapabilityCatalog:
+        now = time_ns()
+        with self._db_lock:
+            principal = access.find_principal(
+                self._conn, actor.company_id, actor.principal_id
+            )
+            if principal is None or principal["status"] != "active":
+                return CapabilityCatalog(authorized=(), requestable_actions=())
+
+            authorized: list[CapabilitySpec] = []
+            requestable: list[str] = []
+
+            all_specs: list[tuple[str, CapabilitySpec, str]] = [
+                (name, entry.spec, self._default_capability_resource(name, actor))
+                for name, entry in sorted(_CORE_ACTIONS.items())
+            ]
+            for act_name, (dname, dspec) in sorted(self._domain_actions.items()):
+                all_specs.append(
+                    (
+                        act_name,
+                        CapabilitySpec(
+                            action=dspec.action,
+                            description=dspec.description,
+                            hints=dspec.hints,
+                            input_schema=dspec.input_schema,
+                        ),
+                        f"domain:{dname}",
+                    )
+                )
+
+            for act_name, cap_spec, res_hint in all_specs:
+                grant_action = self._effective_rbac_action(act_name, actor, {})
+                if access.evaluate_grant(
+                    self._conn,
+                    actor.company_id,
+                    actor.principal_id,
+                    grant_action,
+                    res_hint,
+                    now_ns=now,
+                ):
+                    authorized.append(cap_spec)
+                elif act_name not in (
+                    "pause.activate",
+                    "pause.release",
+                    "reconcile.outbox",
+                ):
+                    requestable.append(act_name)
+
+        return CapabilityCatalog(
+            authorized=tuple(authorized),
+            requestable_actions=tuple(requestable),
+        )
+
+    def call(
+        self,
+        actor: CallerPrincipal,
+        action: str,
+        args: Mapping[str, Any],
+        *,
+        call_id: str,
+        idempotency_key: str | None = None,
+    ) -> GatewayResponse:
+        clean_action = (action or "").strip()
+        clean_call_id = (call_id or "").strip()
+        if not clean_call_id:
+            return GatewayResponse(
+                ok=False,
+                call_id="",
+                code="invalid_args",
+                error_message="call_id must be non-empty",
+            )
+        arg_map = dict(args or {})
+        now = time_ns()
+        company_id = actor.company_id
+
+        with self._db_lock:
+            # Check idempotent replay first.
+            existing = self._conn.execute(
+                """SELECT * FROM gateway_call
+                    WHERE company_id = ? AND call_id = ?""",
+                (company_id, clean_call_id),
+            ).fetchone()
+            if existing is not None and existing["response_redacted_json"]:
+                return self._decode_cached_response(existing)
+
+            # Stage 1: Authenticate CallerPrincipal & verify active run fencing.
+            principal = access.find_principal(
+                self._conn, company_id, actor.principal_id
+            )
+            if (
+                principal is None
+                or principal["status"] != "active"
+                or principal["kind"] != actor.kind
+            ):
+                return GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="unauthenticated",
+                    error_message="CallerPrincipal is unknown, inactive, or kind-mismatched",
+                )
+
+            if actor.kind == "agent":
+                try:
+                    queue.verify_active_run(
+                        self._conn,
+                        company_id,
+                        principal_id=actor.principal_id,
+                        run_id=actor.run_id,
+                        fencing_token=actor.fencing_token,
+                        now_ns=now,
+                    )
+                except RunFenced as exc:
+                    self._record_audit(
+                        company_id=company_id,
+                        call_id=clean_call_id,
+                        actor=actor,
+                        action=clean_action,
+                        resource_ref="",
+                        decision="forbid",
+                        effect_state="none",
+                        idempotency_key=None,
+                        args=arg_map,
+                        response=GatewayResponse(
+                            ok=False,
+                            call_id=clean_call_id,
+                            code="run_fenced",
+                            error_message=str(exc),
+                        ),
+                        now_ns=now,
+                    )
+                    return GatewayResponse(
+                        ok=False,
+                        call_id=clean_call_id,
+                        code="run_fenced",
+                        error_message=str(exc),
+                    )
+
+            # Verify action exists.
+            is_core = clean_action in _CORE_ACTIONS
+            domain_entry = self._domain_actions.get(clean_action)
+            if not is_core and domain_entry is None:
+                resp = GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="invalid_args",
+                    error_message=f"Unknown gateway action: {clean_action}",
+                )
+                self._record_audit(
+                    company_id=company_id,
+                    call_id=clean_call_id,
+                    actor=actor,
+                    action=clean_action,
+                    resource_ref="",
+                    decision="error",
+                    effect_state="none",
+                    idempotency_key=None,
+                    args=arg_map,
+                    response=resp,
+                    now_ns=now,
+                )
+                return resp
+
+            resource_ref = self._resolve_resource_ref(clean_action, actor, arg_map)
+
+            # Stage 2: Unconditional fail-closed Pause enforcement.
+            company_paused = access.is_paused(self._conn, company_id, "company:all")
+            scope_paused = access.is_paused(
+                self._conn, company_id, f"action:{clean_action}"
+            ) or (
+                bool(resource_ref)
+                and access.is_paused(self._conn, company_id, resource_ref)
+            )
+
+            pause_blocked = False
+            if company_paused:
+                if actor.kind == "agent":
+                    pause_blocked = True
+                elif actor.kind == "service" and not clean_action.startswith(
+                    "reconcile."
+                ):
+                    pause_blocked = True
+            elif scope_paused and actor.kind not in ("board", "company"):
+                pause_blocked = True
+
+            if pause_blocked:
+                resp = GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="paused",
+                    resource_ref=resource_ref,
+                    error_message="Company is paused; execution is halted",
+                )
+                self._record_audit(
+                    company_id=company_id,
+                    call_id=clean_call_id,
+                    actor=actor,
+                    action=clean_action,
+                    resource_ref=resource_ref,
+                    decision="forbid",
+                    effect_state="none",
+                    idempotency_key=None,
+                    args=arg_map,
+                    response=resp,
+                    now_ns=now,
+                )
+                return resp
+
+            # Stage 3: Default-deny single-Grant RBAC evaluation.
+            rbac_action = self._effective_rbac_action(clean_action, actor, arg_map)
+            if (
+                clean_action in ("trigger.upsert", "trigger.disable")
+                and actor.kind == "agent"
+            ):
+                target_agent = str(arg_map.get("target_agent_id") or actor.principal_id)
+                if target_agent != actor.principal_id and not access.evaluate_grant(
+                    self._conn,
+                    company_id,
+                    actor.principal_id,
+                    clean_action,
+                    f"trigger:{target_agent}",
+                    now_ns=now,
+                ):
+                    resp = GatewayResponse(
+                        ok=False,
+                        call_id=clean_call_id,
+                        code="policy_denied",
+                        missing_action=clean_action,
+                        resource_ref=f"trigger:{target_agent}",
+                        requestable=True,
+                        error_message="Agents may only manage their own trigger rules without delegated authority",
+                    )
+                    self._record_audit(
+                        company_id=company_id,
+                        call_id=clean_call_id,
+                        actor=actor,
+                        action=clean_action,
+                        resource_ref=f"trigger:{target_agent}",
+                        decision="deny",
+                        effect_state="none",
+                        idempotency_key=None,
+                        args=arg_map,
+                        response=resp,
+                        now_ns=now,
+                    )
+                    return resp
+
+            allowed = access.evaluate_grant(
+                self._conn,
+                company_id,
+                actor.principal_id,
+                rbac_action,
+                resource_ref,
+                now_ns=now,
+            ) or (
+                rbac_action != clean_action
+                and access.evaluate_grant(
+                    self._conn,
+                    company_id,
+                    actor.principal_id,
+                    clean_action,
+                    resource_ref,
+                    now_ns=now,
+                )
+            )
+            if not allowed:
+                resp = GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="policy_denied",
+                    missing_action=clean_action,
+                    resource_ref=resource_ref,
+                    requestable=clean_action
+                    not in ("pause.activate", "pause.release", "reconcile.outbox"),
+                    error_message=f"No active Grant covers ({clean_action}, {resource_ref})",
+                )
+                self._record_audit(
+                    company_id=company_id,
+                    call_id=clean_call_id,
+                    actor=actor,
+                    action=clean_action,
+                    resource_ref=resource_ref,
+                    decision="deny",
+                    effect_state="none",
+                    idempotency_key=None,
+                    args=arg_map,
+                    response=resp,
+                    now_ns=now,
+                )
+                return resp
+
+            # Stage 4: Confidentiality taint write-sink guard.
+            is_write_sink = (
+                _CORE_ACTIONS[clean_action].is_external_write_sink
+                if is_core
+                else domain_entry[1].is_external_write_sink  # type: ignore[index]
+            )
+            if (
+                is_write_sink
+                and actor.kind == "agent"
+                and queue.is_run_private_desk_tainted(
+                    self._conn, company_id, actor.run_id
+                )
+            ):
+                resp = GatewayResponse(
+                    ok=False,
+                    call_id=clean_call_id,
+                    code="write_sink_blocked",
+                    resource_ref=resource_ref,
+                    error_message=(
+                        "Active run accessed private .desk/drafts/ and is blocked from external write sinks; "
+                        "publish explicitly via artifact.publish in a clean shift"
+                    ),
+                )
+                self._record_audit(
+                    company_id=company_id,
+                    call_id=clean_call_id,
+                    actor=actor,
+                    action=clean_action,
+                    resource_ref=resource_ref,
+                    decision="forbid",
+                    effect_state="none",
+                    idempotency_key=None,
+                    args=arg_map,
+                    response=resp,
+                    now_ns=now,
+                )
+                return resp
+
+        # Stage 5: Dispatch (Core / Local Domain / Two-Phase External Domain).
+        if is_core:
+            return self._dispatch_core(
+                actor=actor,
+                principal=principal,
+                action=clean_action,
+                args=arg_map,
+                call_id=clean_call_id,
+                resource_ref=resource_ref,
+                now_ns=now,
+            )
+
+        assert domain_entry is not None
+        dname, dspec = domain_entry
+        if dspec.handler is not None:
+            return self._dispatch_local_domain(
+                actor=actor,
+                domain_name=dname,
+                spec=dspec,
+                args=arg_map,
+                call_id=clean_call_id,
+                idempotency_key=idempotency_key,
+                resource_ref=resource_ref,
+                now_ns=now,
+            )
+        return self._dispatch_two_phase_domain(
+            actor=actor,
+            domain_name=dname,
+            spec=dspec,
+            args=arg_map,
+            call_id=clean_call_id,
+            idempotency_key=idempotency_key,
+            resource_ref=resource_ref,
+            now_ns=now,
+        )
+
+    # ------------------------------------------------------------------
+    # STAGE 5A: CORE DISPATCH
+    # ------------------------------------------------------------------
+
+    def _dispatch_core(
+        self,
+        *,
+        actor: CallerPrincipal,
+        principal: Mapping[str, Any],
+        action: str,
+        args: dict[str, Any],
+        call_id: str,
+        resource_ref: str,
+        now_ns: int,
+    ) -> GatewayResponse:
+        company_id = actor.company_id
+        sync_principals: list[str] = []
+        pause_interrupt_payload: tuple[str, list[str], str] | None = None
+
+        try:
+            with self._write_tx():
+                data: dict[str, Any]
+                if action == "company.status":
+                    pauses = access.list_active_pauses(self._conn, company_id)
+                    agents = access.list_principals(
+                        self._conn, company_id, kind="agent"
+                    )
+                    data = {
+                        "company_id": company_id,
+                        "operational_status": "paused" if pauses else "live",
+                        "active_pauses": pauses,
+                        "active_agent_count": sum(
+                            1 for a in agents if a["status"] == "active"
+                        ),
+                        "domains": sorted(self._domains.keys()),
+                    }
+                elif action == "principal.list":
+                    data = {
+                        "principals": access.list_principals(
+                            self._conn,
+                            company_id,
+                            kind=args.get("kind"),
+                            status=args.get("status"),
+                        )
+                    }
+                elif action == "principal.hire":
+                    result = workplace.hire_employee(
+                        self._conn,
+                        company_id,
+                        hired_by=actor.principal_id,
+                        display_name=str(args["display_name"]),
+                        title=str(args["title"]),
+                        runtime_binding=args["runtime_binding"],
+                        store_dir=self._store_dir,
+                        role_names=args.get("role_names") or ("employee",),
+                        manager_id=args.get("manager_id"),
+                        principal_id=args.get("principal_id"),
+                        onboarding_note=str(args.get("onboarding_note") or ""),
+                        now_ns=now_ns,
+                    )
+                    sync_principals.append(str(result["principal"]["principal_id"]))
+                    data = result
+                elif action == "principal.role_change":
+                    pid = str(args["principal_id"])
+                    data = workplace.change_employee_role(
+                        self._conn,
+                        company_id,
+                        changed_by=actor.principal_id,
+                        principal_id=pid,
+                        new_role_names=args["new_role_names"],
+                        now_ns=now_ns,
+                    )
+                    sync_principals.append(pid)
+                elif action == "principal.retire":
+                    pid = str(args["principal_id"])
+                    result = workplace.retire_employee(
+                        self._conn,
+                        company_id,
+                        retired_by=actor.principal_id,
+                        principal_id=pid,
+                        custodian_fallback_id=args.get("custodian_fallback_id"),
+                        now_ns=now_ns,
+                    )
+                    if result["interrupted_runs"]:
+                        pause_interrupt_payload = (
+                            company_id,
+                            list(result["interrupted_runs"]),
+                            "retirement",
+                        )
+                    data = result
+                elif action == "principal.update_runtime_binding":
+                    pid = str(args["principal_id"])
+                    updated = access.update_runtime_binding(
+                        self._conn, company_id, pid, args["runtime_binding"]
+                    )
+                    data = {"principal": updated}
+                elif action == "role.create":
+                    role = access.create_role(
+                        self._conn,
+                        company_id,
+                        name=str(args["name"]),
+                        action_patterns=args["action_patterns"],
+                        created_by=actor.principal_id,
+                        now_ns=now_ns,
+                    )
+                    data = {"role": role}
+                elif action == "role.list":
+                    data = {"roles": access.list_roles(self._conn, company_id)}
+                elif action == "grant.issue":
+                    ttl = args.get("ttl_seconds")
+                    exp = (
+                        now_ns + int(ttl) * 10**9
+                        if ttl is not None and int(ttl) > 0
+                        else args.get("expires_at_ns")
+                    )
+                    grant = access.issue_grant(
+                        self._conn,
+                        company_id,
+                        principal_id=str(args["principal_id"]),
+                        granted_by=actor.principal_id,
+                        role_id=args.get("role_id"),
+                        action_pattern=args.get("action_pattern"),
+                        resource_pattern=str(args.get("resource_pattern") or "*"),
+                        expires_at_ns=exp,
+                        enforce_attenuation=actor.kind not in ("board", "company"),
+                        now_ns=now_ns,
+                    )
+                    sync_principals.append(str(args["principal_id"]))
+                    data = {"grant": grant}
+                elif action == "grant.revoke":
+                    revoked = access.revoke_grant(
+                        self._conn, company_id, str(args["grant_id"]), now_ns=now_ns
+                    )
+                    data = {"grant_id": str(args["grant_id"]), "revoked": revoked}
+                elif action == "pause.activate":
+                    cause = str(args.get("cause_category") or "board_pause")
+                    scope = str(args.get("scope_ref") or "company:all")
+                    pause_row = access.activate_pause(
+                        self._conn,
+                        company_id,
+                        triggered_by=actor.principal_id,
+                        reason=str(args["reason"]),
+                        scope_ref=scope,
+                        cause_category=cause,
+                        pause_id=args.get("pause_id"),
+                        now_ns=now_ns,
+                    )
+                    interrupted: list[str] = []
+                    if scope == "company:all":
+                        interrupted = queue.interrupt_running_envelopes(
+                            self._conn,
+                            company_id,
+                            cause_category=cause,
+                            now_ns=now_ns,
+                        )
+                        pause_interrupt_payload = (company_id, interrupted, cause)
+                    triggers.publish_event(
+                        self._conn,
+                        company_id,
+                        topic="company:pause_activated",
+                        producer_domain="core",
+                        producer_actor_id=actor.principal_id,
+                        resource_ref=f"pause:{pause_row['pause_id']}",
+                        payload={
+                            "pause_id": pause_row["pause_id"],
+                            "scope_ref": scope,
+                            "cause_category": cause,
+                            "reason": pause_row["reason"],
+                            "interrupted_runs": interrupted,
+                        },
+                        occurred_at_ns=now_ns,
+                    )
+                    data = {"pause": pause_row, "interrupted_runs": interrupted}
+                elif action == "pause.release":
+                    released = access.release_pause(
+                        self._conn,
+                        company_id,
+                        pause_id=str(args["pause_id"]),
+                        expected_revision=int(args["expected_revision"]),
+                        released_by=actor.principal_id,
+                        now_ns=now_ns,
+                    )
+                    remaining = access.list_active_pauses(self._conn, company_id)
+                    triggers.publish_event(
+                        self._conn,
+                        company_id,
+                        topic="company:pause_released",
+                        producer_domain="core",
+                        producer_actor_id=actor.principal_id,
+                        resource_ref=f"pause:{released['pause_id']}",
+                        payload={
+                            "pause_id": released["pause_id"],
+                            "remaining_active_pauses": len(remaining),
+                        },
+                        occurred_at_ns=now_ns,
+                    )
+                    data = {
+                        "pause": released,
+                        "remaining_active_pauses": len(remaining),
+                    }
+                elif action == "pause.list":
+                    data = {
+                        "active": access.list_active_pauses(self._conn, company_id),
+                        "history": access.list_pauses(self._conn, company_id),
+                    }
+                elif action == "channel.create":
+                    ch = interactions.ensure_channel(
+                        self._conn,
+                        company_id,
+                        channel_id=str(args["channel_id"]),
+                        kind=str(args["kind"]),
+                        name=str(args["name"]),
+                        created_by=actor.principal_id,
+                        visibility=str(args.get("visibility") or "company"),
+                        members=args.get("members") or (),
+                        now_ns=now_ns,
+                    )
+                    data = {"channel": ch}
+                elif action == "channel.list":
+                    data = {
+                        "channels": interactions.list_channels(self._conn, company_id)
+                    }
+                elif action == "channel.post":
+                    msg = interactions.post_message(
+                        self._conn,
+                        company_id,
+                        channel_id=str(args["channel_id"]),
+                        sender_id=actor.principal_id,
+                        body=str(args["body"]),
+                        reply_to_id=args.get("reply_to_id"),
+                        artifact_id=args.get("artifact_id"),
+                        now_ns=now_ns,
+                    )
+                    data = {"message": msg}
+                elif action == "channel.read":
+                    msgs = interactions.list_messages(
+                        self._conn,
+                        company_id,
+                        channel_id=args.get("channel_id"),
+                        limit=int(args.get("limit") or 50),
+                    )
+                    data = {"messages": msgs}
+                elif action == "artifact.publish":
+                    art = interactions.publish_artifact(
+                        self._conn,
+                        company_id,
+                        author_id=actor.principal_id,
+                        title=str(args["title"]),
+                        kind=str(args["kind"]),
+                        content=str(args["content"]),
+                        channel_id=args.get("channel_id"),
+                        visibility=str(args.get("visibility") or "project"),
+                        published_from_desk_hash=args.get("published_from_desk_hash"),
+                        artifact_dir=self._artifact_dir,
+                        scrub_fn=self._vault.scrub_text,
+                        now_ns=now_ns,
+                    )
+                    data = {"artifact": art}
+                elif action == "artifact.read":
+                    art = interactions.get_artifact(
+                        self._conn,
+                        company_id,
+                        str(args["artifact_id"]),
+                        artifact_dir=self._artifact_dir,
+                    )
+                    data = {"artifact": art}
+                elif action == "artifact.list":
+                    data = {
+                        "artifacts": interactions.list_artifacts(self._conn, company_id)
+                    }
+                elif action == "request.create":
+                    payload = dict(args.get("payload") or {})
+                    for key in (
+                        "action_pattern",
+                        "resource_pattern",
+                        "ttl_seconds",
+                        "justification",
+                        "summary",
+                    ):
+                        if key in args and key not in payload:
+                            payload[key] = args[key]
+                    req = interactions.create_request(
+                        self._conn,
+                        company_id,
+                        request_kind=str(args["request_kind"]),
+                        requester_id=actor.principal_id,
+                        target_principal_id=args.get("target_principal_id"),
+                        channel_id=args.get("channel_id"),
+                        artifact_id=args.get("artifact_id"),
+                        payload=payload,
+                        hop_count=int(args.get("hop_count") or 0),
+                        expires_at_ns=args.get("expires_at_ns"),
+                        now_ns=now_ns,
+                    )
+                    data = {"request": req}
+                elif action == "request.decide":
+                    req = interactions.decide_request(
+                        self._conn,
+                        company_id,
+                        request_id=str(args["request_id"]),
+                        expected_revision=int(args["expected_revision"]),
+                        decider_id=actor.principal_id,
+                        decision=str(args["decision"]),
+                        resolution=args.get("resolution"),
+                        ttl_seconds=args.get("ttl_seconds"),
+                        now_ns=now_ns,
+                    )
+                    if req.get("resolution") and req["resolution"].get("grant_id"):
+                        sync_principals.append(str(req["requester_id"]))
+                    data = {"request": req}
+                elif action == "request.list":
+                    data = {
+                        "requests": interactions.list_requests(
+                            self._conn,
+                            company_id,
+                            status=args.get("status"),
+                            request_kind=args.get("request_kind"),
+                            target_principal_id=args.get("target_principal_id"),
+                        )
+                    }
+                elif action == "trigger.upsert":
+                    target_agent = str(
+                        args.get("target_agent_id") or actor.principal_id
+                    )
+                    trig = triggers.upsert_trigger_rule(
+                        self._conn,
+                        company_id,
+                        target_agent_id=target_agent,
+                        trigger_kind=str(args["trigger_kind"]),
+                        label=str(args["label"]),
+                        created_by=actor.principal_id,
+                        trigger_id=args.get("trigger_id"),
+                        enabled=bool(args.get("enabled", True)),
+                        topic_pattern=args.get("topic_pattern"),
+                        resource_filter=args.get("resource_filter"),
+                        interval_ns=args.get("interval_ns"),
+                        next_fire_at_ns=args.get("next_fire_at_ns"),
+                        cooldown_ns=args.get("cooldown_ns"),
+                        max_fires=args.get("max_fires"),
+                        expires_at_ns=args.get("expires_at_ns"),
+                        misfire_policy=str(
+                            args.get("misfire_policy") or "coalesce_single"
+                        ),
+                        overlap_policy=str(args.get("overlap_policy") or "buffer_one"),
+                        now_ns=now_ns,
+                    )
+                    data = {"trigger": trig}
+                elif action == "trigger.disable":
+                    disabled = triggers.disable_trigger_rule(
+                        self._conn,
+                        company_id,
+                        str(args["trigger_id"]),
+                        now_ns=now_ns,
+                    )
+                    data = {"trigger_id": str(args["trigger_id"]), "disabled": disabled}
+                elif action == "trigger.list":
+                    data = {
+                        "triggers": triggers.list_trigger_rules(
+                            self._conn,
+                            company_id,
+                            target_agent_id=args.get("target_agent_id"),
+                        )
+                    }
+                elif action in (
+                    "desk.draft.read",
+                    "desk.draft.write",
+                    "desk.draft.list",
+                ):
+                    desk_raw = principal.get("desk_path")
+                    if not desk_raw:
+                        raise DomainRefused(
+                            "Caller principal has no assigned private Desk"
+                        )
+                    desk_root = Path(str(desk_raw)).absolute()
+                    if action == "desk.draft.read":
+                        content = _read_private_draft(
+                            desk_root, str(args["draft_name"])
+                        )
+                        if actor.run_id:
+                            queue.mark_run_private_desk_tainted(
+                                self._conn, company_id, actor.run_id, now_ns=now_ns
+                            )
+                        data = {
+                            "draft_name": str(args["draft_name"]),
+                            "content": content,
+                        }
+                    elif action == "desk.draft.write":
+                        meta = _write_private_draft(
+                            desk_root, str(args["draft_name"]), str(args["content"])
+                        )
+                        if actor.run_id:
+                            queue.mark_run_private_desk_tainted(
+                                self._conn, company_id, actor.run_id, now_ns=now_ns
+                            )
+                        data = meta
+                    else:
+                        data = {"drafts": _list_private_drafts(desk_root)}
+                elif action == "domain.projection.read":
+                    dname = str(args["domain_name"])
+                    pid = str(args["projection_id"])
+                    params = args.get("params") or {}
+                    proj_data = self.read_domain_projection(
+                        company_id, dname, pid, params
+                    )
+                    data = {
+                        "domain_name": dname,
+                        "projection_id": pid,
+                        "projection": dict(proj_data),
+                    }
+                elif action == "ledger.read":
+                    data = {
+                        "balances": ledger.read_account_balances(
+                            self._conn, company_id
+                        ),
+                        "entries": ledger.list_journal_entries(
+                            self._conn, company_id, limit=int(args.get("limit") or 100)
+                        ),
+                    }
+                elif action == "reconcile.outbox":
+                    # Reconcile runs outside this write tx below.
+                    data = {}
+                else:
+                    raise DomainRefused(f"Unhandled core action: {action}")
+
+                if action != "reconcile.outbox":
+                    redacted_data = self._vault.scrub_value(data)
+                    resp = GatewayResponse(
+                        ok=True, call_id=call_id, code="ok", data=redacted_data
+                    )
+                    self._insert_gateway_call_row(
+                        company_id=company_id,
+                        call_id=call_id,
+                        actor=actor,
+                        action=action,
+                        resource_ref=resource_ref,
+                        decision="allow",
+                        effect_state="settled",
+                        dispatch_count=0,
+                        idempotency_key=None,
+                        args=args,
+                        response=resp,
+                        now_ns=now_ns,
+                    )
+        except AuthorizationRefused as exc:
+            return self._fail_and_audit(
+                actor,
+                action,
+                call_id,
+                resource_ref,
+                args,
+                code="policy_denied",
+                decision="deny",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+        except (ConflictRefused, DomainRefused, KeyError, TypeError, ValueError) as exc:
+            return self._fail_and_audit(
+                actor,
+                action,
+                call_id,
+                resource_ref,
+                args,
+                code="invalid_args",
+                decision="error",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+
+        if action == "reconcile.outbox":
+            reconciled = self.reconcile_outbox(company_id)
+            resp = GatewayResponse(
+                ok=True, call_id=call_id, code="ok", data={"reconciled": reconciled}
+            )
+            self._record_audit(
+                company_id=company_id,
+                call_id=call_id,
+                actor=actor,
+                action=action,
+                resource_ref=resource_ref,
+                decision="allow",
+                effect_state="settled",
+                idempotency_key=None,
+                args=args,
+                response=resp,
+                now_ns=now_ns,
+            )
+            return resp
+
+        # Post-commit hooks (strictly outside SQLite transaction!).
+        if pause_interrupt_payload is not None and self._on_pause_interrupt is not None:
+            self._on_pause_interrupt(*pause_interrupt_payload)
+        if self._on_desk_sync is not None:
+            for pid in sync_principals:
+                self._on_desk_sync(company_id, pid)
+
+        return resp
+
+    # ------------------------------------------------------------------
+    # STAGE 5B: LOCAL PURE DOMAIN DISPATCH
+    # ------------------------------------------------------------------
+
+    def _dispatch_local_domain(
+        self,
+        *,
+        actor: CallerPrincipal,
+        domain_name: str,
+        spec: DomainActionSpec,
+        args: dict[str, Any],
+        call_id: str,
+        idempotency_key: str | None,
+        resource_ref: str,
+        now_ns: int,
+    ) -> GatewayResponse:
+        assert spec.handler is not None
+        company_id = actor.company_id
+        effective_key = idempotency_key or f"call:{call_id}"
+        try:
+            with self._write_tx():
+                dctx = _ScopedDomainContext(
+                    self._conn, company_id=company_id, domain_name=domain_name
+                )
+                settlement = spec.handler(dctx, actor, args)
+                if settlement.journal_intents:
+                    ledger.post_balanced_journal(
+                        self._conn,
+                        company_id,
+                        idempotency_key=effective_key,
+                        legs=settlement.journal_intents,
+                        actor_id=actor.principal_id,
+                        run_id=actor.run_id,
+                        occurred_at_ns=now_ns,
+                        posted_at_ns=now_ns,
+                    )
+                for ev in settlement.event_intents:
+                    triggers.publish_event(
+                        self._conn,
+                        company_id,
+                        topic=ev.topic,
+                        producer_domain=domain_name,
+                        producer_actor_id=actor.principal_id,
+                        resource_ref=ev.resource_ref,
+                        source_event_id=ev.source_event_id,
+                        payload=ev.payload,
+                        occurred_at_ns=now_ns,
+                    )
+                redacted = self._vault.scrub_value(dict(settlement.output))
+                resp = GatewayResponse(
+                    ok=True, call_id=call_id, code="ok", data=redacted
+                )
+                self._insert_gateway_call_row(
+                    company_id=company_id,
+                    call_id=call_id,
+                    actor=actor,
+                    action=spec.action,
+                    resource_ref=resource_ref,
+                    decision="allow",
+                    effect_state="settled",
+                    dispatch_count=0,
+                    idempotency_key=idempotency_key,
+                    args=args,
+                    response=resp,
+                    now_ns=now_ns,
+                )
+                return resp
+        except AuthorizationRefused as exc:
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code="policy_denied",
+                decision="deny",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+        except (ConflictRefused, DomainRefused, KeyError, ValueError) as exc:
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code="invalid_args",
+                decision="error",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+
+    # ------------------------------------------------------------------
+    # STAGE 5C: TWO-PHASE BOUNDARY A / B / C EXTERNAL CONNECTOR DISPATCH
+    # ------------------------------------------------------------------
+
+    def _dispatch_two_phase_domain(
+        self,
+        *,
+        actor: CallerPrincipal,
+        domain_name: str,
+        spec: DomainActionSpec,
+        args: dict[str, Any],
+        call_id: str,
+        idempotency_key: str | None,
+        resource_ref: str,
+        now_ns: int,
+    ) -> GatewayResponse:
+        assert spec.prepare is not None
+        assert spec.settle is not None
+        assert spec.connector_plugin is not None
+        assert spec.connector_operation is not None
+        company_id = actor.company_id
+        connector = self._connectors.get(spec.connector_plugin)
+        if connector is None:
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code="internal_error",
+                decision="error",
+                message=f"Connector plugin not registered: {spec.connector_plugin}",
+                now_ns=now_ns,
+            )
+
+        # Boundary A: Prepare & record effect_state='prepared' atomically.
+        try:
+            with self._write_tx():
+                dctx = _ScopedDomainContext(
+                    self._conn, company_id=company_id, domain_name=domain_name
+                )
+                prepared = spec.prepare(dctx, actor, args)
+                eff_idemp = idempotency_key or prepared.idempotency_key
+                conn_row = self._conn.execute(
+                    """SELECT * FROM connector
+                        WHERE company_id = ? AND plugin_name = ? AND environment = ? AND status = 'active'""",
+                    (company_id, spec.connector_plugin, prepared.environment),
+                ).fetchone()
+                if conn_row is None:
+                    raise DomainRefused(
+                        f"No active connector for ({spec.connector_plugin}, {prepared.environment})"
+                    )
+                budget_limit = conn_row["budget_limit_minor"]
+                if budget_limit is not None:
+                    spend_row = self._conn.execute(
+                        """SELECT COALESCE(SUM(ABS(amount_minor)), 0) AS used
+                             FROM journal
+                            WHERE company_id = ? AND entry_kind = 'connector_fee' AND amount_minor > 0""",
+                        (company_id,),
+                    ).fetchone()
+                    if spend_row and int(spend_row["used"]) >= int(budget_limit):
+                        raise DomainRefused("budget_exceeded")
+
+                # Check idempotency key deduplication on gateway_call.
+                dup = self._conn.execute(
+                    """SELECT * FROM gateway_call
+                        WHERE company_id = ? AND idempotency_key = ?""",
+                    (company_id, eff_idemp),
+                ).fetchone()
+                if dup is not None and dup["response_redacted_json"]:
+                    return self._decode_cached_response(dup)
+
+                self._insert_gateway_call_row(
+                    company_id=company_id,
+                    call_id=call_id,
+                    actor=actor,
+                    action=spec.action,
+                    resource_ref=prepared.resource_ref,
+                    decision="allow",
+                    effect_state="prepared",
+                    dispatch_count=0,
+                    idempotency_key=eff_idemp,
+                    args=args,
+                    response=None,
+                    now_ns=now_ns,
+                )
+                connector_cfg = dict(conn_row)
+        except DomainRefused as exc:
+            code: GatewayErrorCode = (
+                "budget_exceeded" if str(exc) == "budget_exceeded" else "invalid_args"
+            )
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code=code,
+                decision="forbid" if code == "budget_exceeded" else "error",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+
+        # Boundary B: Transition prepared -> dispatch_started, resolve CompanyVault secret, execute external I/O outside SQLite lock.
+        with self._write_tx():
+            cur = self._conn.execute(
+                """UPDATE gateway_call
+                      SET effect_state = 'dispatch_started',
+                          dispatch_count = dispatch_count + 1,
+                          updated_at_ns = ?
+                    WHERE company_id = ? AND call_id = ? AND effect_state = 'prepared'""",
+                (time_ns(), company_id, call_id),
+            )
+            if cur.rowcount != 1:
+                raise ConflictRefused(
+                    f"Concurrent dispatch conflict for call_id={call_id}"
+                )
+
+        vault_ref = connector_cfg.get("vault_key_ref")
+        secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+        allowlist = tuple(
+            json.loads(connector_cfg.get("endpoint_allowlist_json") or "[]")
+        )
+        verified_ctx = VerifiedCallContext(
+            company_id=company_id,
+            actor_id=actor.principal_id,
+            connector_id=str(connector_cfg["connector_id"]),
+            environment=connector_cfg["environment"],
+            endpoint_allowlist=allowlist,
+            correlation_id=call_id,
+        )
+
+        try:
+            ext_result = connector.execute(
+                verified_ctx,
+                spec.connector_operation,
+                prepared.connector_payload,
+                secret,
+                eff_idemp,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ext_result = ConnectorResult(
+                status="outcome_unknown",
+                external_ref=None,
+                payload={"error": self._vault.scrub_text(str(exc))},
+                error_code=type(exc).__name__,
+            )
+
+        if ext_result.status == "outcome_unknown":
+            unknown_resp = GatewayResponse(
+                ok=False,
+                call_id=call_id,
+                code="internal_error",
+                resource_ref=prepared.resource_ref,
+                data={
+                    "effect_state": "outcome_unknown",
+                    "idempotency_key": eff_idemp,
+                    "error_code": ext_result.error_code,
+                },
+                error_message="External call outcome unknown; queued for outbox reconciliation",
+            )
+            with self._write_tx():
+                self._conn.execute(
+                    """UPDATE gateway_call
+                          SET effect_state = 'outcome_unknown',
+                              response_redacted_json = ?,
+                              error_code = ?,
+                              updated_at_ns = ?
+                        WHERE company_id = ? AND call_id = ?""",
+                    (
+                        self._encode_response(unknown_resp),
+                        ext_result.error_code or "outcome_unknown",
+                        time_ns(),
+                        company_id,
+                        call_id,
+                    ),
+                )
+            return unknown_resp
+
+        # Boundary C: Settle Domain tables + balanced Ledger + Event + gateway_call atomically.
+        return self._settle_external_call(
+            company_id=company_id,
+            call_id=call_id,
+            actor=actor,
+            domain_name=domain_name,
+            spec=spec,
+            idempotency_key=eff_idemp,
+            resource_ref=prepared.resource_ref,
+            ext_result=ext_result,
+        )
+
+    def _settle_external_call(
+        self,
+        *,
+        company_id: str,
+        call_id: str,
+        actor: CallerPrincipal,
+        domain_name: str,
+        spec: DomainActionSpec,
+        idempotency_key: str,
+        resource_ref: str,
+        ext_result: ConnectorResult,
+    ) -> GatewayResponse:
+        assert spec.settle is not None
+        settle_ts = time_ns()
+        with self._write_tx():
+            dctx = _ScopedDomainContext(
+                self._conn, company_id=company_id, domain_name=domain_name
+            )
+            settlement = spec.settle(dctx, ext_result)
+            if settlement.journal_intents:
+                ledger.post_balanced_journal(
+                    self._conn,
+                    company_id,
+                    idempotency_key=idempotency_key,
+                    legs=settlement.journal_intents,
+                    actor_id=actor.principal_id,
+                    run_id=actor.run_id,
+                    occurred_at_ns=settle_ts,
+                    posted_at_ns=settle_ts,
+                )
+            for ev in settlement.event_intents:
+                triggers.publish_event(
+                    self._conn,
+                    company_id,
+                    topic=ev.topic,
+                    producer_domain=domain_name,
+                    producer_actor_id=actor.principal_id,
+                    resource_ref=ev.resource_ref,
+                    source_event_id=ev.source_event_id,
+                    payload=ev.payload,
+                    occurred_at_ns=settle_ts,
+                )
+            redacted = self._vault.scrub_value(dict(settlement.output))
+            final_state = "settled" if ext_result.status == "settled" else "failed"
+            resp = GatewayResponse(
+                ok=ext_result.status == "settled",
+                call_id=call_id,
+                code="ok" if ext_result.status == "settled" else "internal_error",
+                resource_ref=resource_ref,
+                data=redacted,
+                error_message=None
+                if ext_result.status == "settled"
+                else (ext_result.error_code or "connector_failed"),
+            )
+            self._conn.execute(
+                """UPDATE gateway_call
+                      SET effect_state = ?,
+                          response_redacted_json = ?,
+                          error_code = ?,
+                          updated_at_ns = ?
+                    WHERE company_id = ? AND call_id = ?""",
+                (
+                    final_state,
+                    self._encode_response(resp),
+                    ext_result.error_code,
+                    settle_ts,
+                    company_id,
+                    call_id,
+                ),
+            )
+            return resp
+
+    def reconcile_outbox(self, company_id: str) -> list[dict[str, Any]]:
+        """Resolve dispatch_started / outcome_unknown external calls via Connector.reconcile -> Domain.settle."""
+        with self._db_lock:
+            rows = self._conn.execute(
+                """SELECT * FROM gateway_call
+                    WHERE company_id = ?
+                      AND effect_state IN ('dispatch_started', 'outcome_unknown')
+                    ORDER BY seq ASC""",
+                (company_id,),
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            action = str(row["action"])
+            entry = self._domain_actions.get(action)
+            if entry is None:
+                continue
+            dname, spec = entry
+            if not spec.connector_plugin or spec.settle is None:
+                continue
+            connector = self._connectors.get(spec.connector_plugin)
+            if connector is None:
+                continue
+            idemp = str(row["idempotency_key"] or "")
+            if not idemp:
+                continue
+            with self._db_lock:
+                conn_row = self._conn.execute(
+                    """SELECT * FROM connector
+                        WHERE company_id = ? AND plugin_name = ? AND status = 'active'
+                        ORDER BY created_at_ns ASC LIMIT 1""",
+                    (company_id, spec.connector_plugin),
+                ).fetchone()
+            if conn_row is None:
+                continue
+            vault_ref = conn_row["vault_key_ref"]
+            secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+            verified_ctx = VerifiedCallContext(
+                company_id=company_id,
+                actor_id=str(row["actor_id"]),
+                connector_id=str(conn_row["connector_id"]),
+                environment=conn_row["environment"],
+                endpoint_allowlist=tuple(
+                    json.loads(conn_row["endpoint_allowlist_json"] or "[]")
+                ),
+                correlation_id=str(row["call_id"]),
+            )
+            rec = connector.reconcile(verified_ctx, idemp, secret)
+            if rec.status == "outcome_unknown":
+                results.append(
+                    {"call_id": str(row["call_id"]), "status": "still_unknown"}
+                )
+                continue
+            orig_actor = CallerPrincipal(
+                company_id=company_id,
+                principal_id=str(row["actor_id"]),
+                kind="service",
+                run_id=row["run_id"],
+            )
+            settled_resp = self._settle_external_call(
+                company_id=company_id,
+                call_id=str(row["call_id"]),
+                actor=orig_actor,
+                domain_name=dname,
+                spec=spec,
+                idempotency_key=idemp,
+                resource_ref=str(row["resource_ref"]),
+                ext_result=rec,
+            )
+            results.append(
+                {
+                    "call_id": str(row["call_id"]),
+                    "status": "settled" if settled_resp.ok else "failed",
+                    "idempotency_key": idemp,
+                }
+            )
+        return results
+
+    # ------------------------------------------------------------------
+    # HELPERS & AUDIT RECORDING
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _effective_rbac_action(
+        action: str, actor: CallerPrincipal, args: Mapping[str, Any]
+    ) -> str:
+        if action in ("trigger.upsert", "trigger.disable") and actor.kind == "agent":
+            target = str(args.get("target_agent_id") or actor.principal_id)
+            if target == actor.principal_id:
+                return "trigger.manage.self"
+        return action
+
+    @staticmethod
+    def _default_capability_resource(action: str, actor: CallerPrincipal) -> str:
+        if action.startswith("trigger."):
+            return f"trigger:{actor.principal_id}"
+        if action.startswith("desk."):
+            return f"desk:{actor.principal_id}"
+        if action.startswith("channel."):
+            return "channel:board"
+        return "*"
+
+    @staticmethod
+    def _resolve_resource_ref(
+        action: str, actor: CallerPrincipal, args: Mapping[str, Any]
+    ) -> str:
+        explicit = args.get("resource_ref")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        if action.startswith("channel.") and args.get("channel_id"):
+            return f"channel:{args['channel_id']}"
+        if action.startswith("artifact.") and args.get("artifact_id"):
+            return f"artifact:{args['artifact_id']}"
+        if action.startswith("request.") and args.get("request_id"):
+            return f"request:{args['request_id']}"
+        if action.startswith("trigger."):
+            target = str(args.get("target_agent_id") or actor.principal_id)
+            return f"trigger:{target}"
+        if action.startswith("pause."):
+            return str(args.get("scope_ref") or "company:all")
+        if action.startswith("desk."):
+            return f"desk:{actor.principal_id}"
+        if action == "domain.projection.read" and args.get("domain_name"):
+            return f"domain:{args['domain_name']}"
+        if "." in action:
+            prefix = action.split(".", 1)[0]
+            if args.get("environment"):
+                return f"connector:{args['environment']}:{prefix}"
+            return f"domain:{prefix}"
+        return "*"
+
+    def _encode_response(self, response: GatewayResponse) -> str:
+        payload = self._vault.scrub_value(
+            {
+                "ok": response.ok,
+                "call_id": response.call_id,
+                "code": response.code,
+                "data": dict(response.data) if response.data is not None else None,
+                "missing_action": response.missing_action,
+                "resource_ref": response.resource_ref,
+                "requestable": response.requestable,
+                "error_message": response.error_message,
+            }
+        )
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def _decode_cached_response(row: sqlite3.Row) -> GatewayResponse:
+        raw = json.loads(str(row["response_redacted_json"]))
+        return GatewayResponse(
+            ok=bool(raw["ok"]),
+            call_id=str(raw["call_id"]),
+            code=raw["code"],
+            data=raw.get("data"),
+            missing_action=raw.get("missing_action"),
+            resource_ref=raw.get("resource_ref"),
+            requestable=bool(raw.get("requestable", False)),
+            error_message=raw.get("error_message"),
+        )
+
+    def _insert_gateway_call_row(
+        self,
+        *,
+        company_id: str,
+        call_id: str,
+        actor: CallerPrincipal,
+        action: str,
+        resource_ref: str,
+        decision: str,
+        effect_state: str,
+        dispatch_count: int,
+        idempotency_key: str | None,
+        args: Mapping[str, Any],
+        response: GatewayResponse | None,
+        now_ns: int,
+    ) -> None:
+        req_redacted = json.dumps(
+            self._vault.scrub_value(dict(args)), sort_keys=True, separators=(",", ":")
+        )
+        resp_redacted = (
+            self._encode_response(response) if response is not None else None
+        )
+        err_code = response.code if (response is not None and not response.ok) else None
+        self._conn.execute(
+            """INSERT INTO gateway_call (
+                   call_id, company_id, actor_id, run_id, action, resource_ref,
+                   decision, effect_state, dispatch_count, idempotency_key,
+                   request_redacted_json, response_redacted_json, error_code,
+                   created_at_ns, updated_at_ns
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                call_id,
+                company_id,
+                actor.principal_id,
+                actor.run_id,
+                action,
+                resource_ref,
+                decision,
+                effect_state,
+                dispatch_count,
+                idempotency_key,
+                req_redacted,
+                resp_redacted,
+                err_code,
+                now_ns,
+                now_ns,
+            ),
+        )
+
+    def _record_audit(
+        self,
+        *,
+        company_id: str,
+        call_id: str,
+        actor: CallerPrincipal,
+        action: str,
+        resource_ref: str,
+        decision: str,
+        effect_state: str,
+        idempotency_key: str | None,
+        args: Mapping[str, Any],
+        response: GatewayResponse,
+        now_ns: int,
+    ) -> None:
+        with self._write_tx():
+            self._insert_gateway_call_row(
+                company_id=company_id,
+                call_id=call_id,
+                actor=actor,
+                action=action,
+                resource_ref=resource_ref,
+                decision=decision,
+                effect_state=effect_state,
+                dispatch_count=0,
+                idempotency_key=idempotency_key,
+                args=args,
+                response=response,
+                now_ns=now_ns,
+            )
+
+    def _fail_and_audit(
+        self,
+        actor: CallerPrincipal,
+        action: str,
+        call_id: str,
+        resource_ref: str,
+        args: Mapping[str, Any],
+        *,
+        code: GatewayErrorCode,
+        decision: str,
+        message: str,
+        now_ns: int,
+    ) -> GatewayResponse:
+        resp = GatewayResponse(
+            ok=False,
+            call_id=call_id,
+            code=code,
+            resource_ref=resource_ref,
+            error_message=self._vault.scrub_text(message),
+        )
+        self._record_audit(
+            company_id=actor.company_id,
+            call_id=call_id,
+            actor=actor,
+            action=action,
+            resource_ref=resource_ref,
+            decision=decision,
+            effect_state="none",
+            idempotency_key=None,
+            args=args,
+            response=resp,
+            now_ns=now_ns,
+        )
+        return resp
+
+
+__all__ = ["CompanyGateway"]

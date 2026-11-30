@@ -125,7 +125,7 @@ export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionPro
           authorityBudget.hiring_turns !== null &&
           authorityBudget.hiring_turns !== undefined
         ? `Can hire up to ${authorityBudget.hiring_slots} slots (${authorityBudget.hiring_turns} turns)`
-        : `Can hire (${authorityBudget.hiring_slots ?? "Unavailable"} slots · ${authorityBudget.hiring_turns ?? "Unavailable"} turns)`;
+        : "Delegated hiring authority (attenuated by active grants)";
 
     return [
       {

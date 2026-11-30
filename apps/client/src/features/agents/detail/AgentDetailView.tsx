@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { ThinkingIndicator } from "@openboa/yogurt/motion-thinking-indicator";
 import {
   AgentAvatar,
@@ -19,24 +19,16 @@ import {
   ContextualApprovalList,
   usePendingApprovals,
 } from "../../../components/ContextualApprovalCard";
-import { ControlledInlineConfirm } from "../../../components/ControlledInlineConfirm";
 import { SpaBreadcrumb } from "../../../components/SpaBreadcrumb";
-import {
-  formatLiveStatusLabel,
-  formatMinorCurrency,
-  newCommandId,
-} from "../../../lib/format";
+import { formatLiveStatusLabel } from "../../../lib/format";
 import {
   useControlPlane,
   useEscapeBack,
-  useOutbox,
   useRouter,
 } from "../../../state/store";
 import { AgentDeskAuthoritySection } from "./AgentDeskAuthoritySection";
 import { AgentHandoffsTab } from "./AgentHandoffsTab";
-import { AgentMethodsTab } from "./AgentMethodsTab";
 import { AgentReportsTab } from "./AgentReportsTab";
-import { AgentSandboxTab } from "./AgentSandboxTab";
 import { AgentTalksTab } from "./AgentTalksTab";
 import { AgentWorkTab } from "./AgentWorkTab";
 import { detailStatusTone } from "./helpers";
@@ -44,25 +36,19 @@ import { detailStatusTone } from "./helpers";
 export function AgentDetailView({ agentId }: { agentId: string }) {
   const { navigate, askCeo } = useRouter();
   const { meta } = useControlPlane();
-  const { canWrite, outbox, dispatchCommand } = useOutbox();
 
   const projectionPath = `agents/${encodeURIComponent(agentId)}`;
   const { data, loading, error, refetch } =
     useProjection<AgentDetailProjection>(projectionPath);
 
   const [activeTab, setActiveTab] = useState("work");
-  const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const prevAgentIdRef = useRef(agentId);
 
   const activeData = data && data.profile.agent_id === agentId ? data : null;
   const isSwitchingAgent = prevAgentIdRef.current !== agentId;
-
-  useEffect(() => {
-    if (prevAgentIdRef.current !== agentId) {
-      prevAgentIdRef.current = agentId;
-      setStopConfirmOpen(false);
-    }
-  }, [agentId]);
+  if (prevAgentIdRef.current !== agentId) {
+    prevAgentIdRef.current = agentId;
+  }
 
   useEscapeBack("/agents", activeData ? activeData.profile.agent_id : agentId);
 
@@ -74,11 +60,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
       if (explicitTarget) {
         return imp.agent_id === agentId || imp.target_agent_id === agentId;
       }
-      return (
-        q.created_by_agent_id === agentId &&
-        q.kind !== "live_promotion" &&
-        q.kind !== "paper_to_live_migration"
-      );
+      return q.created_by_agent_id === agentId;
     },
     [agentId]
   );
@@ -157,38 +139,9 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
     waitingOn,
     profile.archived
   );
-
-  const canInterruptRun =
-    canWrite &&
-    Boolean(meta?.supported_commands?.interrupt_run?.includes("work-command-v1"));
-
   const taskBannerLabel = activeRun
-    ? `${profile.display_name} is ${
-        activeRun.status === "running"
-          ? `executing ${activeRun.duty_kind}`
-          : waitingOn?.kind === "peer"
-            ? `waiting on ${waitingOn.agent_name} (${activeRun.duty_kind})`
-            : waitingOn?.kind === "board"
-              ? `awaiting Board decision (${waitingOn.title})`
-              : `waiting on ${activeRun.duty_kind}`
-      } · Fence #${activeRun.fencing_token}${
-        activeRun.budget_ceiling_minor > 0
-          ? ` · Cap ${formatMinorCurrency(activeRun.budget_ceiling_minor)}`
-          : ""
-      }`
+    ? `${profile.display_name} is executing ${activeRun.duty_kind} · Fence #${activeRun.fencing_token}`
     : null;
-
-  const sandbox = activeData.agent_sandbox ?? null;
-  const hasSandboxActivity = Boolean(
-    sandbox &&
-      (sandbox.fill_count > 0 ||
-        sandbox.orders.length > 0 ||
-        sandbox.positions.some((p) => Math.abs(p.quantity) > 0) ||
-        activeRun?.duty_kind === "trading.agent_sandbox" ||
-        activeRun?.duty_kind === "quant.agent_sandbox")
-  );
-  const showSandboxTab = Boolean(activeData.sandbox_authorized && hasSandboxActivity);
-  const effectiveTab = activeTab === "sandbox" && !showSandboxTab ? "work" : activeTab;
 
   return (
     <Stack gap={12}>
@@ -224,7 +177,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
           />
         }
         title={profile.display_name}
-        detail={`${profile.role_label} · ${profile.execution_profile}`}
+        detail={`${profile.role_label} · ${activeData.runtime_binding?.model || profile.execution_profile}`}
         action={
           <Inline gap={8} align="center" wrap>
             <Status
@@ -236,30 +189,6 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
             >
               {unifiedStatusLabel}
             </Status>
-            {waitingOn?.kind === "peer" ? (
-              <Button
-                emphasis="quiet"
-                size="compact"
-                shape="pill"
-                onClick={() =>
-                  navigate(`/agents/${encodeURIComponent(waitingOn.agent_id)}`)
-                }
-              >
-                Open {waitingOn.agent_name}
-              </Button>
-            ) : waitingOn?.kind === "board" ? (
-              <Button
-                emphasis="soft"
-                tone="brand"
-                size="compact"
-                shape="pill"
-                onClick={() =>
-                  navigate(`/approvals/${encodeURIComponent(waitingOn.question_id)}`)
-                }
-              >
-                Review Approval
-              </Button>
-            ) : null}
             <Button
               emphasis="soft"
               size="compact"
@@ -274,28 +203,11 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
             >
               Ask CEO about {profile.display_name}
             </Button>
-            {!profile.archived &&
-            activeRun &&
-            (activeRun.status === "running" || activeRun.status === "waiting") ? (
-              <Button
-                emphasis="soft"
-                tone="danger"
-                size="compact"
-                shape="pill"
-                disabled={!canInterruptRun}
-                onClick={() => setStopConfirmOpen((v) => !v)}
-              >
-                Stop Current Task
-              </Button>
-            ) : null}
           </Inline>
         }
       />
 
-      {!profile.archived &&
-      activeRun &&
-      (activeRun.status === "running" || activeRun.status === "waiting") &&
-      taskBannerLabel ? (
+      {!profile.archived && activeRun && taskBannerLabel ? (
         <Inline gap={8} align="center" wrap>
           <ThinkingIndicator
             active={activeRun.status === "running"}
@@ -305,71 +217,6 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
         </Inline>
       ) : null}
 
-      {!profile.archived && activeRun && meta ? (
-        <ControlledInlineConfirm
-          open={stopConfirmOpen}
-          pending={
-            (outbox.lifecycle === "submitting" || outbox.lifecycle === "accepted") &&
-            outbox.intent?.command_type === "interrupt_run" &&
-            outbox.intent?.preconditions?.run_id === activeRun.run_id
-          }
-          onCancel={() => setStopConfirmOpen(false)}
-          decision={{
-            id: `interrupt-${activeRun.run_id}`,
-            revision: `${activeRun.run_id}:${activeRun.fencing_token}`,
-            title: `Interrupt ${profile.display_name}'s Current Run`,
-            consequence:
-              "Cancels the active fenced work run immediately and marks its work item cancelled. Does not revoke the agent's standing grant or delete published reports.",
-            confirmLabel: "Stop Current Task",
-            destructive: true,
-            available: canInterruptRun,
-            requireReason: true,
-            defaultReason: `Board interrupted ${activeRun.duty_kind} run`,
-            whatChanges: [
-              { label: "Active run", value: `${activeRun.duty_kind} transitions to cancelled` },
-              {
-                label: "Fencing token",
-                value: `Token #${activeRun.fencing_token} invalidated`,
-              },
-            ],
-            whatStaysUntouched: [
-              { label: "Standing authority", value: "Grant and role remain intact" },
-              {
-                label: "Private Desk & reports",
-                value: "Existing drafts and publications preserved",
-              },
-            ],
-            technicalDetails: [
-              { label: "command_type", value: "interrupt_run" },
-              { label: "run_id", value: activeRun.run_id },
-              { label: "expected_fencing_token", value: String(activeRun.fencing_token) },
-            ],
-          }}
-          onConfirm={async ({ reason }) => {
-            const lifecycle = await dispatchCommand({
-              company_id: meta.company_id,
-              command_id: newCommandId("interrupt"),
-              command_type: "interrupt_run",
-              contract_version: "work-command-v1",
-              preconditions: {
-                run_id: activeRun.run_id,
-                expected_fencing_token: activeRun.fencing_token,
-              },
-              payload: { reason },
-              label: `Stop ${profile.display_name}'s active run`,
-              sent_ns: Date.now() * 1_000_000,
-            });
-            if (
-              lifecycle === "applied" ||
-              lifecycle === "accepted" ||
-              lifecycle === "unknown"
-            ) {
-              setStopConfirmOpen(false);
-            }
-          }}
-        />
-      ) : null}
-
       <ContextualApprovalList questions={agentApprovals} />
 
       <AgentDeskAuthoritySection data={activeData} />
@@ -377,40 +224,26 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
       <Tabs
         label="Agent individual activity"
         presentation="pill"
-        value={effectiveTab}
+        value={activeTab}
         onValueChange={setActiveTab}
         items={[
           {
             id: "work",
-            label: `Work Activity (${activeData.tabs.work_items.length + activeData.tabs.work_activity.length})`,
+            label: `Queue & Triggers (${(activeData.agent_queue?.length ?? activeData.tabs.work_items.length) + (activeData.armed_triggers?.length ?? activeData.tabs.conditions.length)})`,
             panel: (
               <AgentWorkTab
                 agentId={profile.agent_id}
                 workItems={activeData.tabs.work_items}
                 workActivity={activeData.tabs.work_activity}
                 conditions={activeData.tabs.conditions}
-                workDecisions={activeData.tabs.work_decisions ?? []}
-                agentEpisodes={activeData.tabs.agent_episodes ?? []}
-                responsibilities={
-                  activeData.tabs.responsibilities ?? activeData.responsibilities ?? []
-                }
-                dreamingSummary={activeData.dreaming_summary ?? null}
-              />
-            ),
-          },
-          {
-            id: "methods",
-            label: `Active Methods (${(activeData.active_methods ?? []).length})`,
-            panel: (
-              <AgentMethodsTab
-                activeMethods={activeData.active_methods ?? []}
-                activeSnapshotId={activeData.active_snapshot_id ?? null}
+                armedTriggers={activeData.armed_triggers}
+                agentQueue={activeData.agent_queue}
               />
             ),
           },
           {
             id: "talks",
-            label: `Interactions & Talks (${activeData.tabs.interactions_and_talks.length})`,
+            label: `Messages (${activeData.tabs.interactions_and_talks.length})`,
             panel: (
               <AgentTalksTab
                 agentId={profile.agent_id}
@@ -422,7 +255,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
           },
           {
             id: "reports",
-            label: `Published Reports (${activeData.tabs.published_reports.length})`,
+            label: `Published Artifacts (${activeData.tabs.published_reports.length})`,
             panel: (
               <AgentReportsTab
                 agentDisplayName={profile.display_name}
@@ -433,7 +266,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
           },
           {
             id: "peers",
-            label: `Peer Requests & Handoffs (${activeData.tabs.peer_requests.length + activeData.tabs.handoffs.length})`,
+            label: `Requests & Handoffs (${activeData.tabs.peer_requests.length + activeData.tabs.handoffs.length})`,
             panel: (
               <AgentHandoffsTab
                 peerRequests={activeData.tabs.peer_requests}
@@ -441,24 +274,6 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
               />
             ),
           },
-          ...(showSandboxTab && sandbox
-            ? [
-                {
-                  id: "sandbox",
-                  label:
-                    sandbox.fill_count > 0
-                      ? `Trading Sandbox (${sandbox.fill_count} ${sandbox.fill_count === 1 ? "fill" : "fills"})`
-                      : "Trading Sandbox",
-                  panel: (
-                    <AgentSandboxTab
-                      agentDisplayName={profile.display_name}
-                      eventSeq={activeData.event_seq}
-                      sandbox={sandbox}
-                    />
-                  ),
-                },
-              ]
-            : []),
         ]}
       />
     </Stack>

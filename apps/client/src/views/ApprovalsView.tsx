@@ -375,17 +375,22 @@ export function ApprovalsView() {
     reason: string
   ) => {
     if (!meta) return;
+    const normalizedDecision = choice === "approve" ? "accept" : choice;
     const lifecycle = await dispatchCommand({
       company_id: meta.company_id,
-      command_id: newCommandId("approve"),
-      command_type: "submit_decision_answer",
-      contract_version: "decision-command-v1",
+      command_id: newCommandId("req-decide"),
+      command_type: "request.decide",
+      contract_version: "1",
       preconditions: {
-        question_id: item.question_id,
+        request_id: item.question_id,
         expected_revision: item.revision,
-        expected_payload_hash: item.payload_hash,
       },
-      payload: { choice, reason },
+      payload: {
+        request_id: item.question_id,
+        expected_revision: item.revision,
+        decision: normalizedDecision,
+        resolution: { reason },
+      },
       label: `${formatChoiceLabel(choice)}: ${item.title}`,
       sent_ns: Date.now() * 1_000_000,
     });

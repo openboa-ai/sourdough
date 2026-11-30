@@ -33,6 +33,8 @@ export interface ControlPlaneMeta {
   store_key: string;
   service_incarnation_id: string;
   schema_version: number;
+  operational_status?: "live" | "paused";
+  active_pauses?: RestrictionItem[];
   active_domains: string[];
   daemon_pid: number;
   event_seq: number;

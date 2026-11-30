@@ -1,17 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Badge,
   Button,
   Card,
+  DataTable,
   EmptyResult,
   FilterBar,
   PageHeader,
   Result,
+  RoutineRow,
   SegmentedControl,
   Skeleton,
   Stack,
+  Text,
+  List,
+  type DataColumn,
+  type DataRow,
 } from "@openboa/yogurt";
 import type { AgentsGraphProjection } from "../../../api/types";
 import { useProjection } from "../../../api/useProjection";
+import {
+  formatFutureNsWithClock,
+  formatNsWithClock,
+} from "../../../lib/format";
 import { useRouter } from "../../../state/store";
 import { AgentGraphCanvas } from "./AgentGraphCanvas";
 import { AgentListTable } from "./AgentListTable";
@@ -30,7 +41,7 @@ export function AgentsActivityView() {
     useProjection<AgentsGraphProjection>("agents-graph");
 
   const [viewMode, setViewMode] = useState<"graph" | "list">(
-    () => data?.default_view_mode ?? "graph"
+    () => data?.default_view_mode ?? "list"
   );
   const initializedModeRef = useRef(Boolean(data));
   const [query, setQuery] = useState("");
@@ -59,6 +70,9 @@ export function AgentsActivityView() {
 
   const nodes = data?.nodes ?? [];
   const edges = data?.edges ?? [];
+  const agentQueues = data?.agent_queues ?? [];
+  const armedTriggers = data?.armed_triggers ?? [];
+  const isCompanyPaused = data?.company_control?.operational_status === "paused";
 
   const nodeById = useMemo(
     () => new Map(nodes.map((n) => [n.agent_id, n])),
@@ -76,7 +90,6 @@ export function AgentsActivityView() {
   );
 
   const hasActiveFilter = query.trim().length > 0 || statusFilter !== "all";
-
   const pairGroups = useMemo(() => groupEdgesByPair(edges), [edges]);
 
   const filteredEdges = useMemo(
@@ -117,12 +130,58 @@ export function AgentsActivityView() {
     setStatusFilter("all");
   }, []);
 
+  const queueCols: DataColumn[] = [
+    { id: "agent", label: "Agent", kind: "identity" },
+    { id: "source", label: "Wake Source", kind: "role" },
+    { id: "tier", label: "Priority", kind: "numeric", align: "end" },
+    { id: "state", label: "State", kind: "role" },
+    { id: "resource", label: "Resource", kind: "text" },
+    { id: "updated", label: "Updated", kind: "numeric", align: "end" },
+  ];
+
+  const queueRows: DataRow[] = agentQueues.map((q) => {
+    const owner = nodeById.get(q.agent_id);
+    return {
+      id: q.envelope_id,
+      cells: {
+        agent: owner ? owner.display_name : q.agent_id,
+        source: (
+          <Badge tone="neutral" variant="soft" dot={false}>
+            {q.source_kind}
+          </Badge>
+        ),
+        tier: <Text className="sd-tabular">P{q.priority_tier}</Text>,
+        state: (
+          <Badge
+            tone={
+              q.state === "running"
+                ? "brand"
+                : q.state === "waiting"
+                  ? "warning"
+                  : "neutral"
+            }
+            variant="soft"
+            dot={false}
+          >
+            {q.state}
+          </Badge>
+        ),
+        resource: <Text className="sd-mono">{q.resource_ref || "company"}</Text>,
+        updated: (
+          <Text className="sd-tabular">
+            {formatNsWithClock(q.updated_at_ns, "Unavailable")}
+          </Text>
+        ),
+      },
+    };
+  });
+
   if (loading && !data) {
     return (
       <Stack gap={16}>
         <PageHeader
           title="Agents & Activity"
-          detail="Loading live team interaction graph..."
+          detail="Loading live team roster, queues, and armed triggers..."
         />
         <Skeleton label="Loading agents" lines={5} />
       </Stack>
@@ -148,7 +207,7 @@ export function AgentsActivityView() {
     <Stack gap={12}>
       <PageHeader
         title="Agents"
-        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${pairGroups.length} ${pairGroups.length === 1 ? "interaction pair" : "interaction pairs"} · Select any agent to inspect Desk, Authority & Activity`}
+        detail={`${data.nodes.length} ${data.nodes.length === 1 ? "agent" : "agents"} · ${agentQueues.length} active queue item(s) · ${armedTriggers.length} armed trigger(s) · Read-only visibility (use topbar Pause/Resume for whole-company control)`}
         action={
           <div className="sd-intrinsic">
             <SegmentedControl
@@ -211,6 +270,68 @@ export function AgentsActivityView() {
           onClearFilter={clearFilter}
         />
       )}
+
+      <div className="sd-split-equal">
+        <Card
+          title={`Agent Queues (${agentQueues.length})`}
+          description="Read-only unified wake queue across all active Agents (running, queued, waiting)"
+          variant="raised"
+          density="compact"
+          className="sd-ledger-card"
+        >
+          {queueRows.length === 0 ? (
+            <Text variant="help">All Agent queues are currently empty.</Text>
+          ) : (
+            <DataTable caption="Active agent queues" columns={queueCols} rows={queueRows} />
+          )}
+        </Card>
+
+        <Card
+          title={`Armed Triggers (${armedTriggers.length})`}
+          description="Read-only Agent-managed timers and event-bus subscriptions"
+          variant="raised"
+          density="compact"
+        >
+          {armedTriggers.length === 0 ? (
+            <Text variant="help">No triggers armed across active Agents.</Text>
+          ) : (
+            <List label="Armed company triggers" divided>
+              {armedTriggers.map((t) => {
+                const owner = nodeById.get(t.target_agent_id);
+                const ownerLabel = owner ? owner.display_name : t.target_agent_id;
+                const detailParts = [
+                  ownerLabel,
+                  t.trigger_kind === "event"
+                    ? `topic:${t.topic_pattern ?? "*"}`
+                    : `timer:${Math.round((t.interval_ns ?? 0) / 1_000_000_000)}s`,
+                  `${t.misfire_policy}/${t.overlap_policy}`,
+                  `Fires: ${t.fire_count}`,
+                ];
+                return (
+                  <li key={t.trigger_id} className="yg-list-item">
+                    <RoutineRow
+                      routine={{
+                        id: t.trigger_id,
+                        title: t.label,
+                        cadence: detailParts.join(" · "),
+                        state: isCompanyPaused
+                          ? "paused"
+                          : t.enabled === 1
+                            ? "scheduled"
+                            : "paused",
+                        nextRun:
+                          t.trigger_kind === "timer" && t.next_fire_at_ns
+                            ? formatFutureNsWithClock(t.next_fire_at_ns, "Pending")
+                            : "Event-driven",
+                      }}
+                    />
+                  </li>
+                );
+              })}
+            </List>
+          )}
+        </Card>
+      </div>
 
       <AgentTalksPanel
         totalEdgeCount={data.edges.length}
