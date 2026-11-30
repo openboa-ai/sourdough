@@ -2908,6 +2908,442 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertNotEqual(p1, p2)
         self.assertTrue(access.is_paused(self.conn, self.company_id, "company:all"))
 
+    def test_domain_settlement_preserves_event_lineage_and_loop_cutoff(self) -> None:
+        """Domain settlement events preserve correlation_id, causation_id, and loop_depth through direct and reconciled paths."""
+        venue = SandboxVenueConnector(simulate_unknown_keys={"lin-unk-1"})
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-lin",
+                "name": "Lineage Book",
+                "initial_cash_minor": 1_000_000,
+            },
+            call_id="c-lin-open",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b-lin",
+                enforce_attenuation=False,
+            )
+            deep_ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="trading:order_filled",
+                producer_domain="trading",
+                actor_id=self.company_id,
+                correlation_id="corr-loop-chain",
+                loop_depth=events.MAX_EVENT_LOOP_DEPTH - 1,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=self.founder_id,
+                event_id=deep_ev["event_id"],
+                topic="trading:order_filled",
+                correlation_id="corr-loop-chain",
+                causation_id=deep_ev["event_id"],
+                loop_depth=events.MAX_EVENT_LOOP_DEPTH,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=self.founder_id
+            )
+            assert claimed is not None
+            deep_item, _ = claimed
+
+        deep_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=deep_item.run_id,
+            fencing_token=deep_item.fencing_token,
+        )
+        # Submit an ambiguous order, finish the shift, then reconcile -> lineage MUST survive!
+        unk = self.gw.call(
+            deep_actor,
+            "trading.order.submit",
+            {
+                "book_id": "b-lin",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-lin-unk",
+            idempotency_key="lin-unk-1",
+        )
+        self.assertFalse(unk.ok)
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.company_id,
+                item_id=deep_item.item_id,
+                run_id=deep_item.run_id,
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                ),
+            )
+        rec = self.gw.reconcile_outbox(self.company_id)
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(rec[0]["status"], "settled")
+
+        fill_ev = self.conn.execute(
+            """SELECT correlation_id, causation_id, loop_depth
+                 FROM event
+                WHERE company_id = ? AND topic = 'trading:order_filled'
+                ORDER BY seq DESC LIMIT 1""",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(str(fill_ev["correlation_id"]), "corr-loop-chain")
+        self.assertEqual(str(fill_ev["causation_id"]), deep_ev["event_id"])
+        self.assertEqual(int(fill_ev["loop_depth"]), events.MAX_EVENT_LOOP_DEPTH)
+
+    def test_binance_connector_translates_trading_payload_and_normalizes_fill(
+        self,
+    ) -> None:
+        """BinanceConnector translates TradingDomain instrument_id into Binance symbol and settles cleanly."""
+        import json as _json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlsplit
+
+        from sourdough.external.connectors.binance import BinanceConnector
+
+        seen_params: list[dict[str, list[str]]] = []
+
+        class _BinanceStub(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                _ = (format, args)
+
+            def do_POST(self) -> None:  # noqa: N802
+                qs = parse_qs(urlsplit(self.path).query)
+                seen_params.append(qs)
+                body = _json.dumps(
+                    {
+                        "symbol": qs["symbol"][0],
+                        "orderId": 987654,
+                        "status": "FILLED",
+                        "side": qs["side"][0],
+                        "origQty": qs["quantity"][0],
+                        "executedQty": qs["quantity"][0],
+                        "cummulativeQuoteQty": "400.00",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _BinanceStub)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            self.vault.store_keychain_secret("binance_cred", "testkey:testsecret")
+            self.gw.register_connector(
+                BinanceConnector(base_url=f"http://127.0.0.1:{port}"),
+                company_id=self.company_id,
+                environment="external_test",
+                endpoint_allowlist=("127.0.0.1",),
+                vault_key_ref="keychain:binance_cred",
+            )
+            self.gw.register_domain(
+                TradingDomain(store_path=self.store, connector_plugin="binance"),
+                company_id=self.company_id,
+            )
+            self.gw.call(
+                self.board,
+                "trading.book.open",
+                {
+                    "book_id": "b-bn",
+                    "name": "Binance Test",
+                    "environment": "external_test",
+                    "initial_cash_minor": 1_000_000,
+                },
+                call_id="c-bn-open",
+            )
+            res = self.gw.call(
+                self.board,
+                "trading.order.submit",
+                {
+                    "book_id": "b-bn",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 2,
+                    "limit_price_minor": 20_000,
+                },
+                call_id="c-bn-order-1",
+            )
+            self.assertTrue(res.ok, res)
+            self.assertEqual(res.data["status"], "filled")  # type: ignore[index]
+            self.assertEqual(seen_params[0]["symbol"], ["BTCUSDT"])
+            self.assertEqual(res.data["fill_price_minor"], 20_000)  # type: ignore[index]
+            self.assertEqual(res.data["notional_minor"], 40_000)  # type: ignore[index]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_book_risk_limits_and_realized_pnl_accounting(self) -> None:
+        """Orders exceeding book cash/margin headroom are refused; closing fills separate realized PnL from inventory."""
+        from sourdough.company import ledger
+
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-pnl", "name": "Risk & PnL", "initial_cash_minor": 1_000},
+            call_id="c-pnl-open",
+        )
+
+        # 100 x 100 = 10_000 exceeds 1_000 book cash -> refused BEFORE dispatch!
+        oversized_buy = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-pnl",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 100,
+                "limit_price_minor": 100,
+            },
+            call_id="c-over-buy",
+        )
+        self.assertFalse(oversized_buy.ok)
+        self.assertEqual(oversized_buy.code, "invalid_args")
+
+        # 100 x 100 short sell exceeds 1_000 margin headroom -> refused BEFORE dispatch!
+        oversized_sell = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-pnl",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 100,
+                "limit_price_minor": 100,
+            },
+            call_id="c-over-sell",
+        )
+        self.assertFalse(oversized_sell.ok)
+        self.assertEqual(oversized_sell.code, "invalid_args")
+
+        # Buy 1 @ 100, then sell 1 @ 150 -> inventory balance MUST return to 0 and realized PnL = -50 (credit profit).
+        b1 = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-pnl",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-pnl-buy",
+        )
+        self.assertTrue(b1.ok, b1)
+        s1 = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-pnl",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 1,
+                "limit_price_minor": 150,
+            },
+            call_id="c-pnl-sell",
+        )
+        self.assertTrue(s1.ok, s1)
+
+        balances = {
+            row["account"]: int(row["balance_minor"])
+            for row in ledger.read_account_balances(self.conn, self.company_id)
+        }
+        self.assertEqual(balances.get("asset:trading_inventory:b-pnl:BTC-USDT", 0), 0)
+        self.assertEqual(balances.get("income:trading_realized_pnl"), -50)
+        self.assertEqual(balances.get("asset:trading_cash:b-pnl"), 1_050)
+
+    def test_resident_stop_waits_for_active_worker_and_cli_pauses_running_daemon(
+        self,
+    ) -> None:
+        """Resident.stop() settles active worker before closing DB; CLI pause/resume route through running daemon."""
+        import argparse
+        import io
+        import json as _json
+        import time
+        from contextlib import redirect_stdout
+
+        from sourdough import cli
+        from sourdough.agent.adapters import AdapterRegistry
+        from sourdough.resident import ResidentCompanyService
+
+        started_shift = threading.Event()
+
+        class _DelayedCostAdapter:
+            adapter_name = "delayed_cost"
+
+            def run_shift(self, **kwargs):  # noqa: ANN003, ANN202
+                _ = kwargs
+                started_shift.set()
+                time.sleep(0.4)
+                return RunOutcome(
+                    status="completed",
+                    input_tokens=10,
+                    cached_input_tokens=0,
+                    output_tokens=5,
+                    cost_minor=42,
+                )
+
+        reg = AdapterRegistry()
+        reg.register(_DelayedCostAdapter())
+
+        res_root = self.root / "d"
+        res_root.mkdir(parents=True, exist_ok=True)
+        res_store = res_root / "company.sqlite"
+        res_conn = open_writer(res_store)
+        try:
+            initialize_core_schema(res_conn)
+            with write_tx(res_conn):
+                boot = workplace.found_company(
+                    res_conn,
+                    company_name="Daemon CLI Co",
+                    store_dir=res_root,
+                    founder_runtime_binding={
+                        "provider": "scripted",
+                        "model": "gpt-6-luna",
+                        "adapter": "delayed_cost",
+                        "profile_id": "default",
+                    },
+                )
+        finally:
+            res_conn.close()
+
+        cid = boot["company"]["principal_id"]
+        board_id = boot["board"]["principal_id"]
+        sock_dir = self.root / "ds"
+        lease_dir = self.root / "dl"
+        svc = ResidentCompanyService(
+            store_path=res_store,
+            company_id=cid,
+            adapter_registry=reg,
+            socket_dir=sock_dir,
+            lease_dir=lease_dir,
+            tick_interval_seconds=0.05,
+            start_control_plane=True,
+            start_llm_proxy=False,
+        )
+        svc.start(run_background_loop=True)
+        try:
+            # While resident daemon holds WriterLease, CLI pause & resume MUST succeed via Control Plane!
+            buf_p = io.StringIO()
+            with redirect_stdout(buf_p):
+                rc_p = cli._cmd_pause(  # noqa: SLF001
+                    argparse.Namespace(
+                        store=str(res_store),
+                        company_id=cid,
+                        principal=board_id,
+                        scope_ref="company:all",
+                        cause="board_pause",
+                        reason="live daemon cli pause",
+                        call_id=None,
+                        socket_dir=str(sock_dir),
+                        lease_dir=str(lease_dir),
+                        offline=False,
+                    )
+                )
+            self.assertEqual(rc_p, 0, buf_p.getvalue())
+            p_out = _json.loads(buf_p.getvalue())
+            self.assertEqual(p_out["transport"], "control_plane")
+            pid = p_out["data"]["pause"]["pause_id"]
+
+            buf_r = io.StringIO()
+            with redirect_stdout(buf_r):
+                rc_r = cli._cmd_resume(  # noqa: SLF001
+                    argparse.Namespace(
+                        store=str(res_store),
+                        company_id=cid,
+                        principal=board_id,
+                        pause_id=pid,
+                        expected_revision=1,
+                        call_id=None,
+                        socket_dir=str(sock_dir),
+                        lease_dir=str(lease_dir),
+                        offline=False,
+                    )
+                )
+            self.assertEqual(rc_r, 0, buf_r.getvalue())
+            self.assertEqual(
+                _json.loads(buf_r.getvalue())["transport"], "control_plane"
+            )
+
+            # Wait until delayed worker enters shift, then stop() -> cost journal MUST settle before DB closes!
+            self.assertTrue(started_shift.wait(timeout=3.0))
+        finally:
+            svc.stop()
+
+        check_conn = connect_sqlite(res_store)
+        try:
+            cost_row = check_conn.execute(
+                "SELECT COALESCE(SUM(amount_minor), 0) AS total FROM journal WHERE company_id = ? AND account = 'expense:inference_compute'",
+                (cid,),
+            ).fetchone()
+            self.assertEqual(int(cost_row["total"]), 42)
+            running_row = check_conn.execute(
+                "SELECT COUNT(*) AS n FROM inbox WHERE company_id = ? AND state = 'running'",
+                (cid,),
+            ).fetchone()
+            self.assertEqual(int(running_row["n"]), 0)
+        finally:
+            check_conn.close()
+
+    def test_vault_store_keychain_passes_secret_via_stdin_never_argv(self) -> None:
+        """CompanyVault.store_keychain_secret sends secret hex via stdin to `security -i`, never argv."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from sourdough.company.vault import CompanyVault
+
+        captured: list[tuple[list[str], str]] = []
+
+        def _fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            captured.append((list(cmd), str(kwargs.get("input") or "")))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        vault = CompanyVault(use_keychain=True)
+        secret_val = "sk-never-in-argv-value"
+        with mock.patch(
+            "sourdough.company.vault.subprocess.run", side_effect=_fake_run
+        ):
+            ref = vault.store_keychain_secret("openai_api_key", secret_val)
+
+        self.assertEqual(ref, "keychain:openai_api_key")
+        self.assertEqual(len(captured), 1)
+        cmd_argv, stdin_data = captured[0]
+        self.assertEqual(cmd_argv, ["security", "-i"])
+        self.assertNotIn(secret_val, " ".join(cmd_argv))
+        self.assertIn(secret_val.encode("utf-8").hex(), stdin_data)
+
 
 if __name__ == "__main__":
     unittest.main()

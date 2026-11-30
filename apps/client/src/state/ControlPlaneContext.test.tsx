@@ -446,4 +446,123 @@ describe("ControlPlaneContext resident_health idle refresh", () => {
 
     delete (window as unknown as Record<string, unknown>).webkit;
   });
+
+  it("recognizes canonical approval:opened, company:pause_activated, message:posted, and trading:order_filled topics", async () => {
+    const postedNotifications: unknown[] = [];
+    (window as unknown as Record<string, unknown>).webkit = {
+      messageHandlers: {
+        sdNotify: {
+          postMessage: (payload: unknown) => {
+            postedNotifications.push(payload);
+          },
+        },
+      },
+    };
+
+    let liveSent = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/v1/meta")) {
+        return new Response(
+          JSON.stringify({ ...makeMeta({ last_error: null }), event_seq: 16 }),
+          { status: 200 }
+        );
+      }
+      if (url === "/api/local/preferences" && method === "GET") {
+        return new Response(
+          JSON.stringify({ preferences: { notificationsEnabled: true, lastSeenSeq: 12 } }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/api/v1/events")) {
+        if (url.includes("after_seq=12") && url.includes("wait_ms=0")) {
+          const lines = [
+            {
+              event_seq: 13,
+              event_type: "approval:opened",
+              entity_id: "approval:apr-new-1",
+              recorded_at_ns: 1_700_000_000_000_000_000,
+              payload: { approval_id: "apr-new-1" },
+            },
+            {
+              event_seq: 14,
+              event_type: "company:pause_activated",
+              entity_id: "pause:p-new-1",
+              recorded_at_ns: 1_700_000_000_000_000_001,
+              payload: { pause_id: "p-new-1" },
+            },
+            {
+              event_seq: 15,
+              event_type: "message:posted",
+              entity_id: "channel:board",
+              recorded_at_ns: 1_700_000_000_000_000_002,
+              payload: { sender_id: "agent-founder" },
+            },
+            {
+              event_seq: 16,
+              event_type: "trading:order_filled",
+              entity_id: "trading:book:b1",
+              recorded_at_ns: 1_700_000_000_000_000_003,
+              payload: { fill_id: "fill-1" },
+            },
+          ];
+          return new Response(
+            lines.map((l) => JSON.stringify(l)).join("\n") + "\n",
+            { status: 200, headers: { "Content-Type": "application/x-ndjson" } }
+          );
+        }
+        if (!liveSent) {
+          liveSent = true;
+          const live = [
+            {
+              event_seq: 17,
+              event_type: "approval:opened",
+              entity_id: "approval:apr-live-1",
+              recorded_at_ns: 1_700_000_000_000_000_004,
+              payload: { approval_id: "apr-live-1" },
+            },
+            {
+              event_seq: 18,
+              event_type: "company:pause_activated",
+              entity_id: "pause:p-live-1",
+              recorded_at_ns: 1_700_000_000_000_000_005,
+              payload: { pause_id: "p-live-1" },
+            },
+          ];
+          return new Response(
+            live.map((l) => JSON.stringify(l)).join("\n") + "\n",
+            { status: 200, headers: { "Content-Type": "application/x-ndjson" } }
+          );
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          );
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+
+    render(
+      <PreferencesProvider>
+        <RouterProvider>
+          <ControlPlaneProvider idleMetaRefreshMs={60_000}>
+            <HealthProbe />
+          </ControlPlaneProvider>
+        </RouterProvider>
+      </PreferencesProvider>
+    );
+
+    await waitFor(() => {
+      expect(postedNotifications).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ category: "approval", route: "/approvals/apr-live-1" }),
+          expect.objectContaining({ category: "restriction", route: "/controls" }),
+        ])
+      );
+    });
+
+    delete (window as unknown as Record<string, unknown>).webkit;
+  });
 });

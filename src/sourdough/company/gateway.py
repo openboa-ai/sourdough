@@ -2470,6 +2470,11 @@ class CompanyGateway:
                 dctx = _ScopedDomainContext(
                     self._conn, company_id=company_id, domain_name=domain_name
                 )
+                run_ctx = (
+                    inbox.get_active_run_context(self._conn, company_id, actor.run_id)
+                    if actor.kind == "agent" and actor.run_id
+                    else None
+                )
                 settlement = spec.handler(dctx, actor, args)
                 if settlement.journal_intents:
                     ledger.post_balanced_journal(
@@ -2491,6 +2496,17 @@ class CompanyGateway:
                         actor_id=actor.principal_id,
                         resource_ref=ev.resource_ref,
                         source_event_id=ev.source_event_id,
+                        correlation_id=(
+                            str(run_ctx["correlation_id"])
+                            if run_ctx is not None
+                            else None
+                        ),
+                        causation_id=(
+                            str(run_ctx["event_id"]) if run_ctx is not None else None
+                        ),
+                        loop_depth=(
+                            int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                        ),
                         payload=ev.payload,
                         occurred_at_ns=now_ns,
                     )
@@ -2508,6 +2524,15 @@ class CompanyGateway:
                     effect_state="settled",
                     dispatch_count=0,
                     idempotency_key=idempotency_key,
+                    correlation_id=(
+                        str(run_ctx["correlation_id"]) if run_ctx is not None else None
+                    ),
+                    causation_id=(
+                        str(run_ctx["event_id"]) if run_ctx is not None else None
+                    ),
+                    loop_depth=(
+                        int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                    ),
                     args=args,
                     response=resp,
                     now_ns=now_ns,
@@ -2713,6 +2738,11 @@ class CompanyGateway:
                 if dup is not None:
                     return _handle_existing_idemp(dup, eff_idemp)
 
+                run_ctx = (
+                    inbox.get_active_run_context(self._conn, company_id, actor.run_id)
+                    if actor.kind == "agent" and actor.run_id
+                    else None
+                )
                 self._insert_gateway_call_row(
                     company_id=company_id,
                     call_id=call_id,
@@ -2724,6 +2754,15 @@ class CompanyGateway:
                     dispatch_count=0,
                     idempotency_key=eff_idemp,
                     connector_id=str(conn_row["connector_id"]),
+                    correlation_id=(
+                        str(run_ctx["correlation_id"]) if run_ctx is not None else None
+                    ),
+                    causation_id=(
+                        str(run_ctx["event_id"]) if run_ctx is not None else None
+                    ),
+                    loop_depth=(
+                        int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                    ),
                     args=args,
                     response=None,
                     now_ns=now_ns,
@@ -2969,6 +3008,25 @@ class CompanyGateway:
                     occurred_at_ns=settle_ts,
                     posted_at_ns=settle_ts,
                 )
+            call_lineage = self._conn.execute(
+                """SELECT correlation_id, causation_id, loop_depth
+                     FROM gateway_call
+                    WHERE company_id = ? AND call_id = ?""",
+                (company_id, call_id),
+            ).fetchone()
+            ev_correlation_id = (
+                str(call_lineage["correlation_id"])
+                if call_lineage is not None and call_lineage["correlation_id"]
+                else None
+            )
+            ev_causation_id = (
+                str(call_lineage["causation_id"])
+                if call_lineage is not None and call_lineage["causation_id"]
+                else None
+            )
+            ev_loop_depth = (
+                int(call_lineage["loop_depth"] or 0) if call_lineage is not None else 0
+            )
             for ev in settlement.event_intents:
                 events.publish_event(
                     self._conn,
@@ -2978,6 +3036,9 @@ class CompanyGateway:
                     actor_id=actor.principal_id,
                     resource_ref=ev.resource_ref,
                     source_event_id=ev.source_event_id,
+                    correlation_id=ev_correlation_id,
+                    causation_id=ev_causation_id,
+                    loop_depth=ev_loop_depth,
                     payload=ev.payload,
                     occurred_at_ns=settle_ts,
                 )
@@ -3417,6 +3478,9 @@ class CompanyGateway:
         response: GatewayResponse | None,
         now_ns: int,
         connector_id: str | None = None,
+        correlation_id: str | None = None,
+        causation_id: str | None = None,
+        loop_depth: int = 0,
     ) -> None:
         req_redacted = json.dumps(
             self._vault.scrub_value(dict(args)), sort_keys=True, separators=(",", ":")
@@ -3429,9 +3493,10 @@ class CompanyGateway:
             """INSERT INTO gateway_call (
                    call_id, company_id, actor_id, run_id, action, resource_ref,
                    decision, effect_state, dispatch_count, idempotency_key,
-                   connector_id, request_redacted_json, response_redacted_json, error_code,
+                   connector_id, correlation_id, causation_id, loop_depth,
+                   request_redacted_json, response_redacted_json, error_code,
                    created_at_ns, updated_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 call_id,
                 company_id,
@@ -3444,6 +3509,9 @@ class CompanyGateway:
                 dispatch_count,
                 idempotency_key,
                 connector_id,
+                correlation_id,
+                causation_id,
+                max(0, int(loop_depth)),
                 req_redacted,
                 resp_redacted,
                 err_code,

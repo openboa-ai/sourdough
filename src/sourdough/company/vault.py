@@ -86,31 +86,36 @@ class CompanyVault:
             return False
 
     def store_keychain_secret(self, account: str, secret: str) -> str:
-        """Store or update a secret in macOS Keychain and return its opaque vault_key_ref."""
+        """Store or update a secret in macOS Keychain via stdin (never placing secret bytes in argv)."""
         clean_account = (account or "").strip()
         if not clean_account or not secret:
             raise DomainRefused("Keychain account and secret must be non-empty")
+        if not re.fullmatch(r"[A-Za-z0-9._:@/-]+", clean_account):
+            raise DomainRefused(
+                f"Invalid Keychain account identifier: {clean_account!r}"
+            )
+        if not re.fullmatch(r"[A-Za-z0-9._:@/-]+", self._service_name):
+            raise DomainRefused(
+                f"Invalid Keychain service identifier: {self._service_name!r}"
+            )
         if not self._use_keychain:
             raise DomainRefused("macOS Keychain is unavailable on this platform")
+        secret_hex = secret.encode("utf-8").hex()
+        stdin_cmd = (
+            f'add-generic-password -U -s "{self._service_name}" '
+            f'-a "{clean_account}" -X {secret_hex}\n'
+        )
         proc = subprocess.run(
-            [
-                "security",
-                "add-generic-password",
-                "-U",
-                "-s",
-                self._service_name,
-                "-a",
-                clean_account,
-                "-w",
-                secret,
-            ],
+            ["security", "-i"],
+            input=stdin_cmd,
             capture_output=True,
             text=True,
             check=False,
         )
-        if proc.returncode != 0:
+        err_text = (proc.stderr or "").strip()
+        if proc.returncode != 0 or err_text:
             raise DomainRefused(
-                f"Failed to store secret in Keychain: {proc.stderr.strip() or proc.returncode}"
+                f"Failed to store secret in Keychain: {err_text or proc.returncode}"
             )
         self._register_for_scrubbing(secret)
         return f"keychain:{clean_account}"

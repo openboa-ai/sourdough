@@ -487,7 +487,7 @@ class CompanyDaemon:
             args["cause_category"] = "emergency_shutdown"
             args.setdefault("reason", "Board emergency shutdown")
         elif cmd_type == "company.pause":
-            args["scope_ref"] = "company:all"
+            args.setdefault("scope_ref", "company:all")
             args.setdefault("cause_category", "board_pause")
             args.setdefault("reason", "Board pause")
         elif cmd_type == "company.resume":

@@ -528,6 +528,90 @@ class TradingDomain:
         if limit_price is not None and int(limit_price) <= 0:
             raise DomainRefused("limit_price_minor must be positive")
 
+        # Transactional book risk admission & headroom reservation BEFORE Boundary A dispatch.
+        if limit_price is not None:
+            est_price = int(limit_price)
+        else:
+            live_quote = self._quote_provider.latest_quote(instrument_id)
+            if live_quote is None or int(live_quote.price_minor_units) <= 0:
+                raise DomainRefused(
+                    f"Cannot admit market order for {instrument_id}: no live quote or limit_price_minor available"
+                )
+            est_price = int(live_quote.price_minor_units)
+
+        order_notional = est_price * quantity
+        book_cash = int(book["cash_minor"])
+        if book_cash < 0:
+            raise DomainRefused(
+                f"Trading book '{book_id}' has negative cash balance ({book_cash}) and cannot admit new orders"
+            )
+
+        positions = ctx.query_all(
+            """SELECT instrument_id, net_quantity, avg_cost_minor
+                 FROM trading_position
+                WHERE company_id = ? AND book_id = ?""",
+            (ctx.company_id, book_id),
+        )
+        pos_by_inst = {
+            str(p["instrument_id"]): (int(p["net_quantity"]), int(p["avg_cost_minor"]))
+            for p in positions
+        }
+        short_exposure = sum(
+            abs(qty) * avg for qty, avg in pos_by_inst.values() if qty < 0
+        )
+
+        pending_orders = ctx.query_all(
+            """SELECT instrument_id, side, quantity, limit_price_minor
+                 FROM trading_order
+                WHERE company_id = ? AND book_id = ? AND status = 'prepared'""",
+            (ctx.company_id, book_id),
+        )
+        pending_buy_notional = 0
+        pending_sell_qty_by_inst: dict[str, int] = {}
+        pending_short_notional = 0
+        for pord in pending_orders:
+            p_inst = str(pord["instrument_id"])
+            p_qty = int(pord["quantity"])
+            if pord["limit_price_minor"] is not None:
+                p_price = int(pord["limit_price_minor"])
+            else:
+                pq = self._quote_provider.latest_quote(p_inst)
+                p_price = int(pq.price_minor_units) if pq is not None else est_price
+            if str(pord["side"]).lower() == "buy":
+                pending_buy_notional += p_qty * p_price
+            else:
+                prev_long = max(0, pos_by_inst.get(p_inst, (0, 0))[0])
+                already_reserved = pending_sell_qty_by_inst.get(p_inst, 0)
+                avail_long = max(0, prev_long - already_reserved)
+                excess_short = max(0, p_qty - avail_long)
+                pending_sell_qty_by_inst[p_inst] = already_reserved + p_qty
+                pending_short_notional += excess_short * p_price
+
+        available_cash = book_cash - pending_buy_notional
+        if side == "buy":
+            if order_notional > available_cash:
+                raise DomainRefused(
+                    f"Order notional ({order_notional}) exceeds available book cash headroom ({available_cash})"
+                )
+        else:
+            prev_long = max(0, pos_by_inst.get(instrument_id, (0, 0))[0])
+            avail_long = max(
+                0, prev_long - pending_sell_qty_by_inst.get(instrument_id, 0)
+            )
+            new_short_qty = max(0, quantity - avail_long)
+            if new_short_qty > 0:
+                short_headroom = (
+                    book_cash
+                    - pending_buy_notional
+                    - short_exposure
+                    - pending_short_notional
+                )
+                required_margin = new_short_qty * est_price
+                if required_margin > short_headroom:
+                    raise DomainRefused(
+                        f"Short exposure ({required_margin}) exceeds available book margin headroom ({short_headroom})"
+                    )
+
         order_id = f"ord-{uuid4().hex[:12]}"
         idemp = str(args.get("idempotency_key") or f"order:{order_id}").strip()
         now = time_ns()
@@ -671,6 +755,8 @@ class TradingDomain:
                 WHERE company_id = ? AND book_id = ? AND instrument_id = ?""",
             (ctx.company_id, book_id, instrument_id),
         )
+        prev_qty = int(pos_rows[0]["net_quantity"]) if pos_rows else 0
+        prev_avg = int(pos_rows[0]["avg_cost_minor"]) if pos_rows else 0
         if not pos_rows:
             ctx.execute(
                 """INSERT INTO trading_position (
@@ -679,8 +765,6 @@ class TradingDomain:
                 (ctx.company_id, book_id, instrument_id, signed_qty, fill_price, now),
             )
         else:
-            prev_qty = int(pos_rows[0]["net_quantity"])
-            prev_avg = int(pos_rows[0]["avg_cost_minor"])
             new_qty = prev_qty + signed_qty
             if new_qty == 0:
                 new_avg = 0
@@ -705,15 +789,36 @@ class TradingDomain:
                 (new_qty, new_avg, now, ctx.company_id, book_id, instrument_id),
             )
 
-        # Balanced double-entry JournalIntents (notional settlement + fee).
+        # Balanced double-entry JournalIntents separating inventory carrying cost from realized PnL.
         cash_acct = f"asset:trading_cash:{book_id}"
         inv_acct = f"asset:trading_inventory:{book_id}:{instrument_id}"
+        cash_notional_leg = -notional if side == "buy" else notional
+        if (
+            prev_qty == 0
+            or (prev_qty > 0 and signed_qty > 0)
+            or (prev_qty < 0 and signed_qty < 0)
+        ):
+            inv_leg = notional if side == "buy" else -notional
+            realized_pnl_leg = 0
+        else:
+            closed_qty = min(abs(prev_qty), quantity)
+            opened_qty = quantity - closed_qty
+            carrying_basis = closed_qty * prev_avg
+            open_notional = opened_qty * fill_price
+            inv_leg = (
+                (carrying_basis + open_notional)
+                if side == "buy"
+                else -(carrying_basis + open_notional)
+            )
+            # Debit-positive / credit-negative convention: negative realized_pnl_leg = realized profit.
+            realized_pnl_leg = -(inv_leg + cash_notional_leg)
+
         intents: list[JournalIntent] = [
             JournalIntent(
                 entry_kind="settlement",
                 account=inv_acct,
                 currency=currency,
-                amount_minor=notional if side == "buy" else -notional,
+                amount_minor=inv_leg,
                 reference_id=fill_id,
                 metadata={"order_id": order_id, "instrument_id": instrument_id},
             ),
@@ -721,11 +826,22 @@ class TradingDomain:
                 entry_kind="settlement",
                 account=cash_acct,
                 currency=currency,
-                amount_minor=-notional if side == "buy" else notional,
+                amount_minor=cash_notional_leg,
                 reference_id=fill_id,
                 metadata={"order_id": order_id, "instrument_id": instrument_id},
             ),
         ]
+        if realized_pnl_leg != 0:
+            intents.append(
+                JournalIntent(
+                    entry_kind="settlement",
+                    account="income:trading_realized_pnl",
+                    currency=currency,
+                    amount_minor=realized_pnl_leg,
+                    reference_id=fill_id,
+                    metadata={"order_id": order_id, "instrument_id": instrument_id},
+                )
+            )
         if fee_minor > 0:
             intents.extend(
                 [

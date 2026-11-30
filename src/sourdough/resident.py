@@ -487,11 +487,11 @@ class ResidentCompanyService:
         if self._runner is not None:
             self._runner.request_interrupt(None)
 
-    def stop(self) -> None:
+    def stop(self, *, join_timeout_seconds: float | None = None) -> None:
         self.request_stop()
-        if self._loop_thread is not None:
-            self._loop_thread.join(timeout=5.0)
-            self._loop_thread = None
+        # Shut down external ingress and the loopback LLM proxy first so any active shift
+        # waiting on local proxy I/O unwinds promptly, while keeping SQLite and WriterLease
+        # open until the worker loop finishes settling provider cost and Inbox state.
         if self._web_bridge is not None:
             self._web_bridge.stop()
             self._web_bridge = None
@@ -502,13 +502,24 @@ class ResidentCompanyService:
         if self._llm_proxy is not None:
             self._llm_proxy.stop()
             self._llm_proxy = None
+        if self._loop_thread is not None:
+            if join_timeout_seconds is None:
+                self._loop_thread.join()
+            else:
+                self._loop_thread.join(timeout=max(0.0, float(join_timeout_seconds)))
+            if self._loop_thread.is_alive():
+                raise RuntimeError(
+                    "Resident worker loop is still executing; refusing to close SQLite connection or release writer lease"
+                )
+            self._loop_thread = None
         if self._conn is not None:
-            try:
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn.close()
-            self._conn = None
+            with self._lock:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:  # noqa: BLE001
+                    pass
+                self._conn.close()
+                self._conn = None
         if self._lease is not None:
             self._lease.release()
             self._lease = None

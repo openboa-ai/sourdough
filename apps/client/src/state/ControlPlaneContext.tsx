@@ -58,34 +58,79 @@ function postNativeNotification(payload: NativeNotifyPayload): void {
 }
 
 function isApprovalOpenedEvent(eventType: string): boolean {
-  return eventType === "governance.decision_opened";
+  return eventType === "approval:opened" || eventType === "governance.decision_opened";
 }
 
 function isRestrictionAppliedEvent(eventType: string): boolean {
   return (
+    eventType === "company:pause_activated" ||
     eventType === "governance.restriction_applied" ||
     eventType === "governance.system_restriction_applied"
   );
 }
 
 function isOrderFilledEvent(eventType: string): boolean {
-  return eventType.endsWith(".order_filled");
+  return (
+    eventType === "trading:order_filled" ||
+    eventType.endsWith(":order_filled") ||
+    eventType.endsWith(".order_filled")
+  );
+}
+
+function isAgentReplyEvent(ev: AuditEventItem, boardPrincipalId?: string | null): boolean {
+  if (ev.event_type === "ceo.message_replied") {
+    return true;
+  }
+  if (ev.event_type !== "message:posted") {
+    return false;
+  }
+  const sender =
+    ev.payload && typeof ev.payload.sender_id === "string"
+      ? ev.payload.sender_id.trim()
+      : "";
+  if (!sender) {
+    return true;
+  }
+  if (boardPrincipalId && sender === boardPrincipalId) {
+    return false;
+  }
+  return !sender.startsWith("board-");
+}
+
+function extractApprovalId(ev: AuditEventItem): string {
+  const fromPayload =
+    ev.payload && typeof ev.payload.approval_id === "string"
+      ? ev.payload.approval_id.trim()
+      : "";
+  if (fromPayload) return fromPayload;
+  return ev.entity_id.replace(/^approval:/, "");
+}
+
+function extractPauseId(ev: AuditEventItem): string {
+  const fromPayload =
+    ev.payload && typeof ev.payload.pause_id === "string"
+      ? ev.payload.pause_id.trim()
+      : "";
+  if (fromPayload) return fromPayload;
+  return ev.entity_id.replace(/^pause:/, "");
 }
 
 function buildEventNotifications(events: AuditEventItem[]): NativeNotifyPayload[] {
   const notifications: NativeNotifyPayload[] = [];
   for (const ev of events) {
     if (isApprovalOpenedEvent(ev.event_type)) {
+      const approvalId = extractApprovalId(ev);
       notifications.push({
         title: "New Board Approval Required",
-        body: `Approval request ${ev.entity_id} is awaiting your decision.`,
+        body: `Approval request ${approvalId} is awaiting your decision.`,
         category: "approval",
-        route: `/approvals/${encodeURIComponent(ev.entity_id)}`,
+        route: `/approvals/${encodeURIComponent(approvalId)}`,
       });
     } else if (isRestrictionAppliedEvent(ev.event_type)) {
+      const pauseId = extractPauseId(ev);
       notifications.push({
         title: "Operational Restriction Applied",
-        body: `Restriction ${ev.entity_id} is now active.`,
+        body: `Restriction ${pauseId} is now active.`,
         category: "restriction",
         route: "/controls",
       });
@@ -429,7 +474,7 @@ export function ControlPlaneProvider({
               void fetchEventsRange(savedMsgSeq, nextMeta.event_seq, signal)
                 .then(({ events }) => {
                   if (signal?.aborted) return;
-                  if (events.some((e) => e.event_type === "ceo.message_replied")) {
+                  if (events.some((e) => isAgentReplyEvent(e, nextPrincipal))) {
                     const sp = splitRoute(routeRef.current);
                     const ch = new URLSearchParams(
                       sp.search.startsWith("?") ? sp.search.slice(1) : sp.search
@@ -472,7 +517,7 @@ export function ControlPlaneProvider({
                     else if (isOrderFilledEvent(ev.event_type)) newFills += 1;
                     else if (isRestrictionAppliedEvent(ev.event_type)) {
                       newRestrictions += 1;
-                    } else if (ev.event_type === "ceo.message_replied") {
+                    } else if (isAgentReplyEvent(ev, nextPrincipal)) {
                       ceoReplies += 1;
                     }
                   }
@@ -640,8 +685,8 @@ export function ControlPlaneProvider({
             lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq);
             setLastEventSeq(lastSeqRef.current);
             setRecentEventTypes(events.map((e) => e.event_type));
-            const ceoReplies = events.filter(
-              (e) => e.event_type === "ceo.message_replied"
+            const ceoReplies = events.filter((e) =>
+              isAgentReplyEvent(e, principalIdRef.current)
             );
             if (ceoReplies.length > 0) {
               const sp = splitRoute(routeRef.current);

@@ -11,6 +11,8 @@ from typing import Any
 from uuid import uuid4
 
 from .company import CompanyGateway, CompanyVault, access
+from .company.control_plane import ControlPlaneClient, IpcRefused, default_socket_path
+from .errors import LeaseLost
 from .external import TradingDomain
 from .foundation.contracts import CallerPrincipal
 from .foundation.storage import (
@@ -18,6 +20,7 @@ from .foundation.storage import (
     connect_sqlite,
     hold_company_writer,
     scoped_reader,
+    store_identity_key,
 )
 from .resident import ResidentCompanyService, found_company_store
 
@@ -129,8 +132,83 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _try_daemon_command(
+    *,
+    store: Path,
+    company_id: str,
+    principal: str,
+    command_id: str,
+    command_type: str,
+    payload: dict[str, Any],
+    socket_dir: str | None,
+) -> tuple[bool, int]:
+    """Submit a Board command through a running resident daemon's Control Plane if reachable."""
+    if not store.exists():
+        return False, 1
+    try:
+        sock_path = default_socket_path(
+            company_id,
+            store_identity_key(store),
+            socket_dir=Path(socket_dir) if socket_dir else None,
+        )
+    except (OSError, IpcRefused, LeaseLost):
+        return False, 1
+    if not sock_path.exists():
+        return False, 1
+    try:
+        client = ControlPlaneClient(sock_path)
+        status_code, receipt = client.submit_command(
+            company_id=company_id,
+            command_id=command_id,
+            command_type=command_type,
+            payload=payload,
+            principal=principal,
+        )
+    except (OSError, IpcRefused):
+        return False, 1
+    ok = status_code == 200 and receipt.get("state") == "applied"
+    print(
+        json.dumps(
+            {
+                "ok": ok,
+                "code": receipt.get("disposition") or ("ok" if ok else "denied"),
+                "data": dict(receipt.get("result") or {}),
+                "error": receipt.get("error"),
+                "transport": "control_plane",
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return True, (0 if ok else 1)
+
+
 def _cmd_pause(args: argparse.Namespace) -> int:
     store = Path(args.store).absolute()
+    call_id = args.call_id or f"cli-pause-{args.cause}-{uuid4().hex[:12]}"
+    payload = {
+        "scope_ref": args.scope_ref,
+        "cause_category": args.cause,
+        "reason": args.reason,
+    }
+    cmd_type = (
+        "company.emergency_shutdown"
+        if args.cause == "emergency_shutdown"
+        else "company.pause"
+    )
+    if not getattr(args, "offline", False):
+        handled, rc = _try_daemon_command(
+            store=store,
+            company_id=args.company_id,
+            principal=args.principal,
+            command_id=call_id,
+            command_type=cmd_type,
+            payload=payload,
+            socket_dir=getattr(args, "socket_dir", None),
+        )
+        if handled:
+            return rc
+
     with hold_company_writer(
         store,
         args.company_id,
@@ -148,12 +226,8 @@ def _cmd_pause(args: argparse.Namespace) -> int:
             resp = gw.call(
                 board,
                 "pause.activate",
-                {
-                    "scope_ref": args.scope_ref,
-                    "cause_category": args.cause,
-                    "reason": args.reason,
-                },
-                call_id=args.call_id or f"cli-pause-{args.cause}-{uuid4().hex[:12]}",
+                payload,
+                call_id=call_id,
             )
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             print(
@@ -163,6 +237,7 @@ def _cmd_pause(args: argparse.Namespace) -> int:
                         "code": resp.code,
                         "data": dict(resp.data or {}),
                         "error": resp.error_message,
+                        "transport": "offline_writer",
                     },
                     sort_keys=True,
                 ),
@@ -175,6 +250,24 @@ def _cmd_pause(args: argparse.Namespace) -> int:
 
 def _cmd_resume(args: argparse.Namespace) -> int:
     store = Path(args.store).absolute()
+    call_id = args.call_id or f"cli-resume-{args.pause_id}-{uuid4().hex[:12]}"
+    payload = {
+        "pause_id": args.pause_id,
+        "expected_revision": args.expected_revision,
+    }
+    if not getattr(args, "offline", False):
+        handled, rc = _try_daemon_command(
+            store=store,
+            company_id=args.company_id,
+            principal=args.principal,
+            command_id=call_id,
+            command_type="company.resume",
+            payload=payload,
+            socket_dir=getattr(args, "socket_dir", None),
+        )
+        if handled:
+            return rc
+
     with hold_company_writer(
         store,
         args.company_id,
@@ -192,12 +285,8 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             resp = gw.call(
                 board,
                 "pause.release",
-                {
-                    "pause_id": args.pause_id,
-                    "expected_revision": args.expected_revision,
-                },
-                call_id=args.call_id
-                or f"cli-resume-{args.pause_id}-{uuid4().hex[:12]}",
+                payload,
+                call_id=call_id,
             )
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             print(
@@ -207,6 +296,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
                         "code": resp.code,
                         "data": dict(resp.data or {}),
                         "error": resp.error_message,
+                        "transport": "offline_writer",
                     },
                     sort_keys=True,
                 ),
@@ -297,7 +387,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pause.add_argument("--scope-ref", default="company:all")
     p_pause.add_argument("--principal", default="board-owner")
     p_pause.add_argument("--call-id", default=None)
+    p_pause.add_argument("--socket-dir", default=None)
     p_pause.add_argument("--lease-dir", default=None)
+    p_pause.add_argument("--offline", action="store_true")
     p_pause.set_defaults(func=_cmd_pause)
 
     p_resume = sub.add_parser("resume", help="Release one active Pause cause")
@@ -307,7 +399,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--expected-revision", type=int, required=True)
     p_resume.add_argument("--principal", default="board-owner")
     p_resume.add_argument("--call-id", default=None)
+    p_resume.add_argument("--socket-dir", default=None)
     p_resume.add_argument("--lease-dir", default=None)
+    p_resume.add_argument("--offline", action="store_true")
     p_resume.set_defaults(func=_cmd_resume)
 
     p_dom = sub.add_parser("enable-domain", help="Register a pure declarative Domain")

@@ -65,6 +65,7 @@ export interface AuditEventItem {
   entity_id: string;
   event_type: string;
   recorded_at_ns: number;
+  payload?: Record<string, unknown>;
 }
 
 export interface RestrictionItem {
