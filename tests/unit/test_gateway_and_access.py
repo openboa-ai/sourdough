@@ -2403,6 +2403,252 @@ class TestGatewayAndAccess(unittest.TestCase):
         ]
         self.assertEqual(emp_fills, [])
 
+    def test_stage5_dispatch_revalidates_pause_atomically(self) -> None:
+        """A Board pause completing between Stages 1-4 and Stage 5 (or between Boundary A and B) blocks dispatch."""
+        executed_count = 0
+
+        class _CountingVenue(SandboxVenueConnector):
+            def execute(self, ctx, operation, payload, secret, idempotency_key):  # noqa: ANN001
+                nonlocal executed_count
+                executed_count += 1
+                return super().execute(ctx, operation, payload, secret, idempotency_key)
+
+        self.gw.register_connector(
+            _CountingVenue(), company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-race", "name": "Race Book", "initial_cash_minor": 1_000_000},
+            call_id="c-race-open",
+        )
+        with write_tx(self.conn):
+            access.issue_grant(
+                self.conn,
+                self.company_id,
+                principal_id=self.founder_id,
+                granted_by=self.board_id,
+                action_pattern="trading.order.submit",
+                resource_pattern="trading:book:b-race",
+                enforce_attenuation=False,
+            )
+
+        _item, founder_actor = self._claim_founder_actor()
+        orig_two_phase = self.gw._dispatch_two_phase_domain  # noqa: SLF001
+
+        def _pause_before_stage5(**kwargs):  # noqa: ANN003, ANN202
+            self.gw.call(
+                self.board,
+                "pause.activate",
+                {"reason": "race_stop", "cause_category": "board_pause"},
+                call_id="c-race-pause-1",
+            )
+            return orig_two_phase(**kwargs)
+
+        self.gw._dispatch_two_phase_domain = _pause_before_stage5  # type: ignore[method-assign]  # noqa: SLF001
+        try:
+            resp = self.gw.call(
+                founder_actor,
+                "trading.order.submit",
+                {
+                    "book_id": "b-race",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 100,
+                },
+                call_id="c-race-order-1",
+            )
+        finally:
+            self.gw._dispatch_two_phase_domain = orig_two_phase  # type: ignore[method-assign]  # noqa: SLF001
+
+        self.assertFalse(resp.ok)
+        self.assertIn(resp.code, ("paused", "run_fenced"))
+        self.assertEqual(executed_count, 0)
+        order_cnt = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM trading_order WHERE company_id = ? AND book_id = 'b-race'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(int(order_cnt["n"]), 0)
+
+    def test_list_messages_returns_newest_window_in_chronological_order(self) -> None:
+        """list_messages selects the newest bounded window first and restores chronological order."""
+        from sourdough.company import interactions
+
+        base_ts = self.t0 + 1_000
+        with write_tx(self.conn):
+            for idx in range(12):
+                interactions.post_message(
+                    self.conn,
+                    self.company_id,
+                    channel_id="board",
+                    sender_id=self.board_id,
+                    body=f"msg-{idx}",
+                    now_ns=base_ts + idx,
+                )
+
+        recent = interactions.list_messages(
+            self.conn, self.company_id, channel_id="board", limit=5
+        )
+        self.assertEqual(
+            [m["body"] for m in recent], [f"msg-{i}" for i in range(7, 12)]
+        )
+
+    def test_reconcile_outbox_recovers_crashed_prepared_entries(self) -> None:
+        """Stranded prepared (dispatch_count=0) outbox rows from a crashed resident reconcile to failed/rejected."""
+        self.gw.register_connector(
+            SandboxVenueConnector(), company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store), company_id=self.company_id
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-cr", "name": "Crash Book", "initial_cash_minor": 1_000_000},
+            call_id="c-cr-open",
+        )
+        ts = time_ns()
+        with write_tx(self.conn):
+            self.conn.execute(
+                """INSERT INTO trading_order (
+                       order_id, company_id, book_id, instrument_id, side, quantity,
+                       limit_price_minor, status, idempotency_key, external_ref,
+                       submitted_by, created_at_ns, updated_at_ns
+                   ) VALUES ('ord-crash-1', ?, 'b-cr', 'BTC-USDT', 'buy', 1, 100, 'prepared', 'crash-1', NULL, ?, ?, ?)""",
+                (self.company_id, self.board_id, ts, ts),
+            )
+            self.gw._insert_gateway_call_row(  # noqa: SLF001
+                company_id=self.company_id,
+                call_id="c-crash-1",
+                actor=self.board,
+                action="trading.order.submit",
+                resource_ref="trading:book:b-cr",
+                decision="allow",
+                effect_state="prepared",
+                dispatch_count=0,
+                idempotency_key="crash-1",
+                args={
+                    "book_id": "b-cr",
+                    "instrument_id": "BTC-USDT",
+                    "side": "buy",
+                    "quantity": 1,
+                    "limit_price_minor": 100,
+                },
+                response=None,
+                now_ns=ts,
+            )
+
+        rec = self.gw.reconcile_outbox(self.company_id)
+        self.assertEqual(len(rec), 1)
+        self.assertEqual(rec[0]["call_id"], "c-crash-1")
+        self.assertEqual(rec[0]["status"], "failed")
+
+        order_row = self.conn.execute(
+            "SELECT status FROM trading_order WHERE company_id = ? AND order_id = 'ord-crash-1'",
+            (self.company_id,),
+        ).fetchone()
+        self.assertEqual(str(order_row["status"]), "rejected")
+
+        # Retrying the same call_id now returns the cached terminal failure rather than permanent conflict.
+        retry = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-cr",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-crash-1",
+            idempotency_key="crash-1",
+        )
+        self.assertFalse(retry.ok)
+        self.assertNotEqual(retry.code, "conflict")
+
+    def test_private_channel_membership_blocks_nonmember_list_and_post(self) -> None:
+        """Non-member agents cannot discover via channel.list or post to members-only private channels."""
+        with write_tx(self.conn):
+            hired = workplace.hire_employee(
+                self.conn,
+                self.company_id,
+                hired_by=self.board_id,
+                display_name="Outside Emp",
+                title="Analyst",
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "gpt-6-luna",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                role_names=("employee",),
+                principal_id="agent-outsider",
+            )
+            outsider_id = hired["principal"]["principal_id"]
+            ev = events.publish_event(
+                self.conn,
+                self.company_id,
+                topic="timer:due",
+                producer_domain="company",
+                actor_id=self.company_id,
+                target_ids=(outsider_id,),
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.company_id,
+                agent_id=outsider_id,
+                event_id=ev["event_id"],
+                topic="timer:due",
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.company_id, agent_id=outsider_id
+            )
+            assert claimed is not None
+            out_item, _ = claimed
+
+        outsider_actor = CallerPrincipal(
+            company_id=self.company_id,
+            principal_id=outsider_id,
+            kind="agent",
+            run_id=out_item.run_id,
+            fencing_token=out_item.fencing_token,
+        )
+        dm_channel_id = f"dm:{self.founder_id}"
+
+        board_listed = self.gw.call(
+            self.board, "channel.list", {}, call_id="c-brd-list"
+        )
+        self.assertTrue(board_listed.ok, board_listed)
+        self.assertIn(
+            dm_channel_id,
+            {c["channel_id"] for c in board_listed.data["channels"]},  # type: ignore[index]
+        )
+
+        listed = self.gw.call(outsider_actor, "channel.list", {}, call_id="c-out-list")
+        self.assertTrue(listed.ok, listed)
+        visible_ids = {c["channel_id"] for c in listed.data["channels"]}  # type: ignore[index]
+        self.assertNotIn(dm_channel_id, visible_ids)
+
+        post_attempt = self.gw.call(
+            outsider_actor,
+            "channel.post",
+            {"channel_id": dm_channel_id, "body": "injected prompt"},
+            call_id="c-out-post-dm",
+        )
+        self.assertFalse(post_attempt.ok)
+        self.assertEqual(post_attempt.code, "policy_denied")
+
+        dm_msgs = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM message WHERE company_id = ? AND channel_id = ?",
+            (self.company_id, dm_channel_id),
+        ).fetchone()
+        self.assertEqual(int(dm_msgs["n"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

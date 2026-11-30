@@ -166,6 +166,18 @@ def post_message(
     if ch is None:
         raise DomainRefused(f"Unknown channel: {channel_id}")
 
+    members = set(json.loads(ch["members_json"] or "[]"))
+    sender = find_principal(conn, company_id, sender_id)
+    if (
+        sender is not None
+        and sender["kind"] == "agent"
+        and str(ch["visibility"]) == "members"
+        and sender_id not in members
+    ):
+        raise AuthorizationRefused(
+            f"Agent is not a member of private channel '{channel_id}'"
+        )
+
     mid = f"msg-{uuid4().hex[:12]}"
     ts = now_ns if now_ns is not None else time_ns()
     conn.execute(
@@ -198,7 +210,10 @@ def post_message(
             candidate_targets.add(clean_tok)
 
     resolved_targets: list[str] = []
+    is_members_only = str(ch["visibility"]) == "members"
     for tid in sorted(candidate_targets):
+        if is_members_only and tid not in members:
+            continue
         p = find_principal(conn, company_id, tid)
         if p is not None and p["kind"] == "agent" and p["status"] == "active":
             resolved_targets.append(tid)
@@ -240,6 +255,7 @@ def list_messages(
     company_id: str,
     *,
     channel_id: str | None = None,
+    allowed_channel_ids: Sequence[str] | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
     clauses = ["company_id = ?"]
@@ -247,12 +263,22 @@ def list_messages(
     if channel_id is not None:
         clauses.append("channel_id = ?")
         params.append(channel_id)
+    elif allowed_channel_ids is not None:
+        clean_allowed = [str(cid) for cid in allowed_channel_ids if str(cid)]
+        if not clean_allowed:
+            return []
+        placeholders = ", ".join("?" for _ in clean_allowed)
+        clauses.append(f"channel_id IN ({placeholders})")
+        params.extend(clean_allowed)
     params.append(max(1, min(500, int(limit))))
     rows = conn.execute(
-        f"""SELECT * FROM message
-             WHERE {" AND ".join(clauses)}
-             ORDER BY created_at_ns ASC, message_id ASC
-             LIMIT ?""",
+        f"""SELECT * FROM (
+                SELECT * FROM message
+                 WHERE {" AND ".join(clauses)}
+                 ORDER BY created_at_ns DESC, message_id DESC
+                 LIMIT ?
+            )
+            ORDER BY created_at_ns ASC, message_id ASC""",
         params,
     ).fetchall()
     return [dict(r) for r in rows]

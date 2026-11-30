@@ -740,6 +740,7 @@ class CompanyGateway:
         self._domains: dict[str, Domain] = {}
         self._domain_actions: dict[str, tuple[str, DomainActionSpec]] = {}
         self._domain_projections: dict[tuple[str, str], DomainProjectionSpec] = {}
+        self._in_flight_prepared_calls: set[str] = set()
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -1583,6 +1584,8 @@ class CompanyGateway:
                 actor=actor,
                 principal=principal,
                 action=clean_action,
+                rbac_action=rbac_action,
+                is_write_sink=is_write_sink,
                 args=arg_map,
                 call_id=clean_call_id,
                 resource_ref=resource_ref,
@@ -1596,6 +1599,8 @@ class CompanyGateway:
                 actor=actor,
                 domain_name=dname,
                 spec=dspec,
+                rbac_action=rbac_action,
+                is_write_sink=is_write_sink,
                 args=arg_map,
                 call_id=clean_call_id,
                 idempotency_key=idempotency_key,
@@ -1606,12 +1611,145 @@ class CompanyGateway:
             actor=actor,
             domain_name=dname,
             spec=dspec,
+            rbac_action=rbac_action,
+            is_write_sink=is_write_sink,
             args=arg_map,
             call_id=clean_call_id,
             idempotency_key=idempotency_key,
             resource_ref=resource_ref,
             now_ns=now,
         )
+
+    def _revalidate_execution_gate_locked(
+        self,
+        *,
+        actor: CallerPrincipal,
+        action: str,
+        rbac_action: str,
+        is_write_sink: bool,
+        call_id: str,
+        resource_ref: str,
+        now_ns: int,
+    ) -> tuple[GatewayResponse, str] | None:
+        """Atomically revalidate principal status, run fencing, pause state, Grant, and taint inside a write tx."""
+        company_id = actor.company_id
+        principal = access.find_principal(self._conn, company_id, actor.principal_id)
+        if (
+            principal is None
+            or principal["status"] != "active"
+            or principal["kind"] != actor.kind
+        ):
+            return (
+                GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="unauthenticated",
+                    resource_ref=resource_ref,
+                    error_message="CallerPrincipal is unknown, inactive, or kind-mismatched",
+                ),
+                "forbid",
+            )
+
+        if actor.kind == "agent":
+            try:
+                inbox.verify_active_run(
+                    self._conn,
+                    company_id,
+                    principal_id=actor.principal_id,
+                    run_id=actor.run_id,
+                    fencing_token=actor.fencing_token,
+                    now_ns=now_ns,
+                )
+            except RunFenced as exc:
+                return (
+                    GatewayResponse(
+                        ok=False,
+                        call_id=call_id,
+                        code="run_fenced",
+                        resource_ref=resource_ref,
+                        error_message=str(exc),
+                    ),
+                    "forbid",
+                )
+
+        company_paused = access.is_paused(self._conn, company_id, "company:all")
+        scope_paused = access.is_paused(self._conn, company_id, f"action:{action}") or (
+            bool(resource_ref)
+            and access.is_paused(self._conn, company_id, resource_ref)
+        )
+        pause_blocked = False
+        if company_paused:
+            if actor.kind == "agent":
+                pause_blocked = True
+            elif actor.kind == "service" and not action.startswith("reconcile."):
+                pause_blocked = True
+        elif scope_paused and actor.kind not in ("board", "company"):
+            pause_blocked = True
+        if pause_blocked:
+            return (
+                GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="paused",
+                    resource_ref=resource_ref,
+                    error_message="Company is paused; execution is halted",
+                ),
+                "forbid",
+            )
+
+        allowed = access.evaluate_grant(
+            self._conn,
+            company_id,
+            actor.principal_id,
+            rbac_action,
+            resource_ref,
+            now_ns=now_ns,
+        ) or (
+            rbac_action != action
+            and access.evaluate_grant(
+                self._conn,
+                company_id,
+                actor.principal_id,
+                action,
+                resource_ref,
+                now_ns=now_ns,
+            )
+        )
+        if not allowed:
+            return (
+                GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="policy_denied",
+                    missing_action=action,
+                    resource_ref=resource_ref,
+                    requestable=action
+                    not in ("pause.activate", "pause.release", "reconcile.outbox"),
+                    error_message=f"No active Grant covers ({action}, {resource_ref})",
+                ),
+                "deny",
+            )
+
+        if (
+            is_write_sink
+            and actor.kind == "agent"
+            and inbox.is_run_private_desk_tainted(self._conn, company_id, actor.run_id)
+        ):
+            return (
+                GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="write_sink_blocked",
+                    resource_ref=resource_ref,
+                    error_message=(
+                        "Active run accessed private .desk/drafts/ and is blocked from external write sinks; "
+                        "publish explicitly via artifact.publish in a clean shift"
+                    ),
+                ),
+                "forbid",
+            )
+
+        return None
 
     # ------------------------------------------------------------------
     # STAGE 5A: CORE DISPATCH
@@ -1623,6 +1761,8 @@ class CompanyGateway:
         actor: CallerPrincipal,
         principal: Mapping[str, Any],
         action: str,
+        rbac_action: str,
+        is_write_sink: bool,
         args: dict[str, Any],
         call_id: str,
         resource_ref: str,
@@ -1634,6 +1774,38 @@ class CompanyGateway:
 
         try:
             with self._write_tx():
+                gate_now = time_ns()
+                gate_denied = self._revalidate_execution_gate_locked(
+                    actor=actor,
+                    action=action,
+                    rbac_action=rbac_action,
+                    is_write_sink=is_write_sink,
+                    call_id=call_id,
+                    resource_ref=resource_ref,
+                    now_ns=gate_now,
+                )
+                if gate_denied is not None:
+                    denied_resp, decision = gate_denied
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                        (company_id, call_id),
+                    ).fetchone()
+                    if exists is None:
+                        self._insert_gateway_call_row(
+                            company_id=company_id,
+                            call_id=call_id,
+                            actor=actor,
+                            action=action,
+                            resource_ref=resource_ref,
+                            decision=decision,
+                            effect_state="none",
+                            dispatch_count=0,
+                            idempotency_key=None,
+                            args=args,
+                            response=denied_resp,
+                            now_ns=gate_now,
+                        )
+                    return denied_resp
                 data: dict[str, Any]
                 if action == "company.status":
                     pauses = access.list_active_pauses(self._conn, company_id)
@@ -1836,10 +2008,31 @@ class CompanyGateway:
                     )
                     data = {"channel": ch}
                 elif action == "channel.list":
-                    data = {
-                        "channels": interactions.list_channels(self._conn, company_id)
-                    }
+                    channels = interactions.list_channels(self._conn, company_id)
+                    if actor.kind == "agent":
+                        channels = [
+                            c
+                            for c in channels
+                            if str(c["visibility"]) != "members"
+                            or actor.principal_id in (c.get("members") or ())
+                        ]
+                    data = {"channels": channels}
                 elif action == "channel.post":
+                    ch_id = str(args["channel_id"])
+                    if actor.kind == "agent":
+                        ch_row = self._conn.execute(
+                            "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+                            (company_id, ch_id),
+                        ).fetchone()
+                        if (
+                            ch_row is not None
+                            and str(ch_row["visibility"]) == "members"
+                            and actor.principal_id
+                            not in json.loads(ch_row["members_json"] or "[]")
+                        ):
+                            raise AuthorizationRefused(
+                                f"Agent is not a member of private channel '{ch_id}'"
+                            )
                     run_ctx = (
                         inbox.get_active_run_context(
                             self._conn, company_id, actor.run_id
@@ -1850,7 +2043,7 @@ class CompanyGateway:
                     msg = interactions.post_message(
                         self._conn,
                         company_id,
-                        channel_id=str(args["channel_id"]),
+                        channel_id=ch_id,
                         sender_id=actor.principal_id,
                         body=str(args["body"]),
                         reply_to_id=args.get("reply_to_id"),
@@ -1872,6 +2065,7 @@ class CompanyGateway:
                     data = {"message": msg}
                 elif action == "channel.read":
                     ch_id = args.get("channel_id")
+                    allowed_channel_ids: list[str] | None = None
                     if actor.kind == "agent" and ch_id:
                         ch_row = self._conn.execute(
                             "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
@@ -1886,23 +2080,20 @@ class CompanyGateway:
                             raise AuthorizationRefused(
                                 f"Agent is not a member of private channel '{ch_id}'"
                             )
-                    msgs = interactions.list_messages(
-                        self._conn,
-                        company_id,
-                        channel_id=ch_id,
-                        limit=int(args.get("limit") or 50),
-                    )
-                    if actor.kind == "agent" and not ch_id:
-                        # Filter out members-only channels where the agent is not a member.
-                        allowed_channels = {
+                    elif actor.kind == "agent" and not ch_id:
+                        allowed_channel_ids = [
                             str(c["channel_id"])
                             for c in interactions.list_channels(self._conn, company_id)
                             if str(c["visibility"]) != "members"
                             or actor.principal_id in (c.get("members") or ())
-                        }
-                        msgs = [
-                            m for m in msgs if str(m["channel_id"]) in allowed_channels
                         ]
+                    msgs = interactions.list_messages(
+                        self._conn,
+                        company_id,
+                        channel_id=ch_id,
+                        allowed_channel_ids=allowed_channel_ids,
+                        limit=int(args.get("limit") or 50),
+                    )
                     data = {"messages": msgs}
                 elif action == "artifact.publish":
                     art = interactions.publish_artifact(
@@ -2229,6 +2420,8 @@ class CompanyGateway:
         actor: CallerPrincipal,
         domain_name: str,
         spec: DomainActionSpec,
+        rbac_action: str,
+        is_write_sink: bool,
         args: dict[str, Any],
         call_id: str,
         idempotency_key: str | None,
@@ -2240,6 +2433,38 @@ class CompanyGateway:
         effective_key = idempotency_key or f"call:{call_id}"
         try:
             with self._write_tx():
+                gate_now = time_ns()
+                gate_denied = self._revalidate_execution_gate_locked(
+                    actor=actor,
+                    action=spec.action,
+                    rbac_action=rbac_action,
+                    is_write_sink=is_write_sink,
+                    call_id=call_id,
+                    resource_ref=resource_ref,
+                    now_ns=gate_now,
+                )
+                if gate_denied is not None:
+                    denied_resp, decision = gate_denied
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                        (company_id, call_id),
+                    ).fetchone()
+                    if exists is None:
+                        self._insert_gateway_call_row(
+                            company_id=company_id,
+                            call_id=call_id,
+                            actor=actor,
+                            action=spec.action,
+                            resource_ref=resource_ref,
+                            decision=decision,
+                            effect_state="none",
+                            dispatch_count=0,
+                            idempotency_key=None,
+                            args=args,
+                            response=denied_resp,
+                            now_ns=gate_now,
+                        )
+                    return denied_resp
                 dctx = _ScopedDomainContext(
                     self._conn, company_id=company_id, domain_name=domain_name
                 )
@@ -2321,6 +2546,8 @@ class CompanyGateway:
         actor: CallerPrincipal,
         domain_name: str,
         spec: DomainActionSpec,
+        rbac_action: str,
+        is_write_sink: bool,
         args: dict[str, Any],
         call_id: str,
         idempotency_key: str | None,
@@ -2394,6 +2621,39 @@ class CompanyGateway:
 
         try:
             with self._write_tx():
+                gate_now = time_ns()
+                gate_denied = self._revalidate_execution_gate_locked(
+                    actor=actor,
+                    action=spec.action,
+                    rbac_action=rbac_action,
+                    is_write_sink=is_write_sink,
+                    call_id=call_id,
+                    resource_ref=resource_ref,
+                    now_ns=gate_now,
+                )
+                if gate_denied is not None:
+                    denied_resp, decision = gate_denied
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                        (company_id, call_id),
+                    ).fetchone()
+                    if exists is None:
+                        self._insert_gateway_call_row(
+                            company_id=company_id,
+                            call_id=call_id,
+                            actor=actor,
+                            action=spec.action,
+                            resource_ref=resource_ref,
+                            decision=decision,
+                            effect_state="none",
+                            dispatch_count=0,
+                            idempotency_key=None,
+                            args=args,
+                            response=denied_resp,
+                            now_ns=gate_now,
+                        )
+                    return denied_resp
+
                 if candidate_idemp:
                     pre_dup = self._conn.execute(
                         """SELECT * FROM gateway_call
@@ -2466,6 +2726,7 @@ class CompanyGateway:
                     response=None,
                     now_ns=now_ns,
                 )
+                self._in_flight_prepared_calls.add(call_id)
                 connector_cfg = dict(conn_row)
         except AuthorizationRefused as exc:
             return self._fail_and_audit(
@@ -2507,20 +2768,67 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
 
-        # Boundary B: Transition prepared -> dispatch_started, resolve CompanyVault secret, execute external I/O outside SQLite lock.
-        with self._write_tx():
-            cur = self._conn.execute(
-                """UPDATE gateway_call
-                      SET effect_state = 'dispatch_started',
-                          dispatch_count = dispatch_count + 1,
-                          updated_at_ns = ?
-                    WHERE company_id = ? AND call_id = ? AND effect_state = 'prepared'""",
-                (time_ns(), company_id, call_id),
-            )
-            if cur.rowcount != 1:
-                raise ConflictRefused(
-                    f"Concurrent dispatch conflict for call_id={call_id}"
+        # Boundary B: Revalidate authority atomically while transitioning prepared -> dispatch_started,
+        # then resolve CompanyVault secret and execute external I/O outside SQLite lock.
+        try:
+            with self._write_tx():
+                gate_now = time_ns()
+                gate_denied = self._revalidate_execution_gate_locked(
+                    actor=actor,
+                    action=spec.action,
+                    rbac_action=rbac_action,
+                    is_write_sink=is_write_sink,
+                    call_id=call_id,
+                    resource_ref=prepared.resource_ref,
+                    now_ns=gate_now,
                 )
+                if gate_denied is not None:
+                    denied_resp, decision = gate_denied
+                    dctx = _ScopedDomainContext(
+                        self._conn, company_id=company_id, domain_name=domain_name
+                    )
+                    spec.settle(
+                        dctx,
+                        ConnectorResult(
+                            status="failed",
+                            external_ref=None,
+                            payload={"idempotency_key": eff_idemp},
+                            error_code=denied_resp.code,
+                        ),
+                    )
+                    self._conn.execute(
+                        """UPDATE gateway_call
+                              SET decision = ?,
+                                  effect_state = 'failed',
+                                  response_redacted_json = ?,
+                                  error_code = ?,
+                                  updated_at_ns = ?
+                            WHERE company_id = ? AND call_id = ? AND effect_state = 'prepared'""",
+                        (
+                            decision,
+                            self._encode_response(denied_resp),
+                            denied_resp.code,
+                            gate_now,
+                            company_id,
+                            call_id,
+                        ),
+                    )
+                    return denied_resp
+                cur = self._conn.execute(
+                    """UPDATE gateway_call
+                          SET effect_state = 'dispatch_started',
+                              dispatch_count = dispatch_count + 1,
+                              updated_at_ns = ?
+                        WHERE company_id = ? AND call_id = ? AND effect_state = 'prepared'""",
+                    (gate_now, company_id, call_id),
+                )
+                if cur.rowcount != 1:
+                    raise ConflictRefused(
+                        f"Concurrent dispatch conflict for call_id={call_id}"
+                    )
+        finally:
+            with self._db_lock:
+                self._in_flight_prepared_calls.discard(call_id)
 
         vault_ref = connector_cfg.get("vault_key_ref")
         secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
@@ -2698,15 +3006,16 @@ class CompanyGateway:
             return resp
 
     def reconcile_outbox(self, company_id: str) -> list[dict[str, Any]]:
-        """Resolve dispatch_started / outcome_unknown external calls via Connector.reconcile -> Domain.settle."""
+        """Resolve stranded prepared (dispatch_count=0), dispatch_started, and outcome_unknown external calls."""
         with self._db_lock:
             rows = self._conn.execute(
                 """SELECT * FROM gateway_call
                     WHERE company_id = ?
-                      AND effect_state IN ('dispatch_started', 'outcome_unknown')
+                      AND effect_state IN ('prepared', 'dispatch_started', 'outcome_unknown')
                     ORDER BY seq ASC""",
                 (company_id,),
             ).fetchall()
+            in_flight_prepared = set(self._in_flight_prepared_calls)
         results: list[dict[str, Any]] = []
         for row in rows:
             action = str(row["action"])
@@ -2716,11 +3025,44 @@ class CompanyGateway:
             dname, spec = entry
             if not spec.connector_plugin or spec.settle is None:
                 continue
-            connector = self._connectors.get(spec.connector_plugin)
-            if connector is None:
-                continue
             idemp = str(row["idempotency_key"] or "")
             if not idemp:
+                continue
+            if str(row["effect_state"]) == "prepared":
+                if str(row["call_id"]) in in_flight_prepared:
+                    continue
+                if int(row["dispatch_count"] or 0) == 0:
+                    orig_actor = CallerPrincipal(
+                        company_id=company_id,
+                        principal_id=str(row["actor_id"]),
+                        kind="service",
+                        run_id=row["run_id"],
+                    )
+                    settled_resp = self._settle_external_call(
+                        company_id=company_id,
+                        call_id=str(row["call_id"]),
+                        actor=orig_actor,
+                        domain_name=dname,
+                        spec=spec,
+                        idempotency_key=idemp,
+                        resource_ref=str(row["resource_ref"]),
+                        ext_result=ConnectorResult(
+                            status="failed",
+                            external_ref=None,
+                            payload={"idempotency_key": idemp},
+                            error_code="crash_before_dispatch",
+                        ),
+                    )
+                    results.append(
+                        {
+                            "call_id": str(row["call_id"]),
+                            "status": "settled" if settled_resp.ok else "failed",
+                            "idempotency_key": idemp,
+                        }
+                    )
+                    continue
+            connector = self._connectors.get(spec.connector_plugin)
+            if connector is None:
                 continue
             dispatched_connector_id = row["connector_id"]
             if not dispatched_connector_id:
