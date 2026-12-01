@@ -118,12 +118,33 @@ _STAGING_CAPABILITIES = CapabilityCatalog(
 )
 
 
-def _resolve_dream_binding(binding: RuntimeBinding) -> RuntimeBinding:
-    """Use the employee's own configured model for Dreaming, routing via company_proxy for staging isolation."""
-    if binding.adapter.strip().lower() == "scripted" or (
-        binding.provider.strip().lower() == "scripted"
-    ):
+_CLI_DREAM_ADAPTERS = frozenset({"codex_cli", "gemini_cli"})
+
+
+def _resolve_dream_binding(
+    binding: RuntimeBinding,
+    *,
+    adapter_registry: AdapterRegistry | None = None,
+    desk_root: Path | None = None,
+) -> RuntimeBinding:
+    """Resolve the Dream shift binding on the employee's own model, using native CLI MCP bridge when available."""
+    raw_adapter = binding.adapter.strip().lower()
+    if raw_adapter == "scripted" or binding.provider.strip().lower() == "scripted":
         return binding
+    if raw_adapter in _CLI_DREAM_ADAPTERS and adapter_registry is not None:
+        try:
+            adapter = adapter_registry.resolve(raw_adapter)
+        except DomainRefused:
+            adapter = None
+        if adapter is not None:
+            check_fn = getattr(adapter, "is_runtime_available", None)
+            if not callable(check_fn) or bool(check_fn(desk_root)):
+                return RuntimeBinding(
+                    provider=binding.provider,
+                    model=binding.model,
+                    adapter=raw_adapter,
+                    profile_id=binding.profile_id,
+                )
     norm_provider = _normalize_dream_provider(binding.provider)
     return RuntimeBinding(
         provider=norm_provider,
@@ -1009,7 +1030,7 @@ def _build_dream_prompts(
     system_prompt = "\n".join(
         [
             "You are running an isolated Priority Tier 4 Idle-Time Dream consolidation shift.",
-            "Only staging tools (`stage.read`, `stage.write`, `stage.list`, `stage.delete`) are available.",
+            "Only staging tools (`stage.read`, `stage.write`, `stage.list`, `stage.delete` — or MCP-encoded `stage__read`, `stage__write`, `stage__list`, `stage__delete`) are available.",
             "You MUST NEVER write outside memory/ or MEMORY.md, and you MUST NEVER modify or delete daily memory/YYYY-MM-DD.md logs.",
             "",
             "Follow the 4-phase Dreaming protocol strictly:",
@@ -1095,7 +1116,12 @@ class DreamRunner:
                 restricted_resource_refs=restricted_refs,
             )
 
-            dream_binding = _resolve_dream_binding(binding)
+            dream_binding = _resolve_dream_binding(
+                binding,
+                adapter_registry=adapter_registry,
+                desk_root=desk_root,
+            )
+            actual_provider = _normalize_dream_provider(dream_binding.provider)
             try:
                 adapter = adapter_registry.resolve(dream_binding.adapter)
             except DomainRefused as exc:
@@ -1159,7 +1185,7 @@ class DreamRunner:
                     ),
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
                     actual_model=dream_binding.model,
-                    actual_provider=dream_binding.provider,
+                    actual_provider=actual_provider,
                 )
 
             if turn.status != "completed":
@@ -1174,7 +1200,7 @@ class DreamRunner:
                     final_text=turn.final_text,
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
                     actual_model=dream_binding.model,
-                    actual_provider=dream_binding.provider,
+                    actual_provider=actual_provider,
                 )
 
             committed, reason, version_id = _atomic_commit_staging(
@@ -1199,7 +1225,7 @@ class DreamRunner:
                     final_text=turn.final_text,
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
                     actual_model=dream_binding.model,
-                    actual_provider=dream_binding.provider,
+                    actual_provider=actual_provider,
                 )
 
             return RunOutcome(
@@ -1213,7 +1239,7 @@ class DreamRunner:
                 or f"Dream consolidated (version {version_id})",
                 tool_calls_made=max(0, int(turn.tool_calls_made)),
                 actual_model=dream_binding.model,
-                actual_provider=dream_binding.provider,
+                actual_provider=actual_provider,
             )
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)

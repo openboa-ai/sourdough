@@ -34,6 +34,7 @@ DREAM_MAX_AGENT_PER_DAY = 2
 DREAM_MAX_COMPANY_PER_DAY = 8
 
 VaultKeyCheckFn = Callable[[str], bool]
+CliAdapterReadyFn = Callable[[str, Path], bool]
 
 
 def _check_company_wide_idle_gates(
@@ -152,10 +153,12 @@ def _check_agent_non_sql_gates(
     raw_binding: Any,
     state: Mapping[str, Any],
     *,
+    desk_root: Path,
     ts: int,
     has_vault_key_fn: VaultKeyCheckFn | None,
+    cli_adapter_ready_fn: CliAdapterReadyFn | None = None,
 ) -> tuple[bool, str]:
-    """Check per-agent Desk FS and Vault gates (designed to run OUTSIDE DB write_tx)."""
+    """Check per-agent Desk FS, CLI runtime, and Vault gates (designed to run OUTSIDE DB write_tx)."""
     completed_shifts = int(state.get("completed_shifts_since_dream") or 0)
     if completed_shifts < DREAM_MIN_SHIFTS:
         return False, "insufficient_completed_shifts"
@@ -168,11 +171,29 @@ def _check_agent_non_sql_gates(
         return False, "missing_runtime_binding"
     adapter_name = str(raw_binding.get("adapter") or "").strip().lower()
     provider_name = str(raw_binding.get("provider") or "").strip().lower()
-    if (
-        adapter_name != "scripted"
-        and provider_name != "scripted"
-        and has_vault_key_fn is not None
-    ):
+    if adapter_name == "scripted" or provider_name == "scripted":
+        return True, "eligible"
+
+    if adapter_name == "codex_cli":
+        if cli_adapter_ready_fn is not None and cli_adapter_ready_fn(
+            "codex_cli", desk_root
+        ):
+            return True, "eligible"
+        if has_vault_key_fn is not None:
+            mapped_provider = normalize_proxy_provider(provider_name)
+            if has_vault_key_fn(mapped_provider):
+                return True, "eligible"
+            return (
+                False,
+                "cli_runtime_unavailable"
+                if cli_adapter_ready_fn is not None
+                else "missing_vault_provider_key",
+            )
+        if cli_adapter_ready_fn is not None:
+            return False, "cli_runtime_unavailable"
+        return True, "eligible"
+
+    if has_vault_key_fn is not None:
         mapped_provider = normalize_proxy_provider(provider_name)
         if not has_vault_key_fn(mapped_provider):
             return False, "missing_vault_provider_key"
@@ -188,6 +209,7 @@ def evaluate_dream_eligibility(
     *,
     now_ns: int | None = None,
     has_vault_key_fn: VaultKeyCheckFn | None = None,
+    cli_adapter_ready_fn: CliAdapterReadyFn | None = None,
     max_agent_daily_inference_minor: int
     | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
     max_company_daily_inference_minor: int
@@ -230,8 +252,10 @@ def evaluate_dream_eligibility(
     return _check_agent_non_sql_gates(
         principal.get("runtime_binding"),
         state,
+        desk_root=desk_root,
         ts=ts,
         has_vault_key_fn=has_vault_key_fn,
+        cli_adapter_ready_fn=cli_adapter_ready_fn,
     )
 
 
@@ -304,8 +328,9 @@ def filter_dream_candidates_outside_lock(
     *,
     now_ns: int | None = None,
     has_vault_key_fn: VaultKeyCheckFn | None = None,
+    cli_adapter_ready_fn: CliAdapterReadyFn | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Phase A (FS + Vault outside DB lock): filter by shifts/cooldown/Vault and sort fairly."""
+    """Phase A (FS + CLI/Vault outside DB lock): filter by shifts/cooldown/runtime and sort fairly."""
     ts = now_ns if now_ns is not None else time_ns()
     eligible: list[dict[str, Any]] = []
     last_reason = "no_candidates"
@@ -315,8 +340,10 @@ def filter_dream_candidates_outside_lock(
         ok, reason = _check_agent_non_sql_gates(
             cand.get("runtime_binding"),
             state,
+            desk_root=desk_root,
             ts=ts,
             has_vault_key_fn=has_vault_key_fn,
+            cli_adapter_ready_fn=cli_adapter_ready_fn,
         )
         if not ok:
             last_reason = reason
@@ -419,6 +446,7 @@ def maybe_enqueue_dream(
     store_dir: Path | None = None,
     now_ns: int | None = None,
     has_vault_key_fn: VaultKeyCheckFn | None = None,
+    cli_adapter_ready_fn: CliAdapterReadyFn | None = None,
     max_agent_daily_inference_minor: int
     | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
     max_company_daily_inference_minor: int
@@ -440,6 +468,7 @@ def maybe_enqueue_dream(
         sql_candidates,
         now_ns=ts,
         has_vault_key_fn=has_vault_key_fn,
+        cli_adapter_ready_fn=cli_adapter_ready_fn,
     )
     if not filtered:
         return None

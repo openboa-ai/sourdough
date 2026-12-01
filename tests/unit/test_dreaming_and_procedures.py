@@ -12,6 +12,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from time import time_ns
 from typing import Any
+from unittest import mock
 
 from sourdough import cli
 from sourdough.agent import (
@@ -562,9 +563,13 @@ class DreamingAndProceduresTests(unittest.TestCase):
                     now_ns=base_ts + 10,
                 )
 
-            # 2) Now tick_once when idle -> enqueues system:dream_due (Tier 4) and executes
-            #    using CompanyProxyAdapter with the employee's own pinned model ("gpt-6.2-sol")!
-            tick_res = svc.tick_once(now_ns=base_ts + 100)
+            # 2) When host codex CLI is unavailable, tick_once when idle enqueues system:dream_due (Tier 4)
+            #    and falls back to CompanyProxyAdapter with the employee's own pinned model ("gpt-6.2-sol")!
+            with mock.patch(
+                "sourdough.agent.adapters.codex_cli.find_cli_executable",
+                return_value=None,
+            ):
+                tick_res = svc.tick_once(now_ns=base_ts + 100)
             self.assertEqual(tick_res["executed"], 1)
             self.assertGreaterEqual(len(proxy_calls), 2)
             self.assertEqual(proxy_calls[0]["provider"], "openai")
