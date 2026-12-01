@@ -49,6 +49,8 @@ def offload_tool_output(
     run_id: str,
     call_id: str,
     raw_content: str,
+    *,
+    reader_tool: str = "desk.read",
 ) -> str:
     """Stage 1: offload >8 KiB tool JSON payloads to .harness/logs/<run_id>/<call_id>.txt (0o600)."""
     raw_bytes = raw_content.encode("utf-8")
@@ -65,7 +67,8 @@ def offload_tool_output(
     return (
         f"{preview}\n"
         f"[OFFLOADED: {len(raw_bytes)} bytes saved to {rel_path}; "
-        f'use desk.read(path="{rel_path}", offset_line=1, max_lines=200) to inspect]\n'
+        f'use {reader_tool}(path="{rel_path}", offset_line=1, max_lines=200) '
+        f"or offset_char=0, max_chars=4000 for long lines to inspect]\n"
     )
 
 
@@ -117,13 +120,40 @@ def find_user_cycle_cut(
 def extract_open_receipts(
     messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Extract pending approval receipts (approval_id, deferred_action, deferred_args) from messages."""
+    """Extract pending approval receipts (approval_id, deferred_action, deferred_args) from messages.
+
+    Recovers previously compacted open receipts carried on summary checkpoint messages before
+    applying subsequent tool outputs and ``approval:decided`` resolutions.
+    """
     open_by_id: dict[str, dict[str, Any]] = {}
     closed_ids: set[str] = set()
 
     for msg in messages:
         role = msg.get("role")
         content = str(msg.get("content") or "")
+        if is_summary_checkpoint_message(msg):
+            carried = msg.get("_sourdough_open_receipts")
+            if isinstance(carried, list):
+                for raw_entry in carried:
+                    if not isinstance(raw_entry, Mapping):
+                        continue
+                    aid = str(raw_entry.get("approval_id") or "").strip()
+                    if aid:
+                        open_by_id[aid] = dict(raw_entry)
+            for line in content.splitlines():
+                stripped = line.strip()
+                prefix = "- Open Approval Receipt:"
+                if stripped.startswith(prefix):
+                    raw_json = stripped[len(prefix) :].strip()
+                    try:
+                        parsed_rcpt = json.loads(raw_json)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed_rcpt, Mapping):
+                        aid = str(parsed_rcpt.get("approval_id") or "").strip()
+                        if aid and aid not in open_by_id:
+                            open_by_id[aid] = dict(parsed_rcpt)
+            continue
         if role == "tool":
             try:
                 parsed = json.loads(content)

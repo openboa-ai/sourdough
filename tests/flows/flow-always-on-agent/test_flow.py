@@ -692,8 +692,14 @@ class ConnectedFlow(unittest.TestCase):
                     ),
                     principal_id="agent-analyst",
                 )
+                dm_thread_key = desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref="channel:dm:agent-analyst",
+                    payload={},
+                    run_id="check",
+                )
                 dm_session_file = (
-                    analyst_desk / ".harness" / "sessions" / "ch_dm_agent-analyst.jsonl"
+                    analyst_desk / ".harness" / "sessions" / f"{dm_thread_key}.jsonl"
                 )
                 self.assertTrue(dm_session_file.is_file())
                 dm_entries = [
@@ -765,8 +771,14 @@ class ConnectedFlow(unittest.TestCase):
                         founder_desk / "memory" / "topics" / "compacted-notes.md"
                     ).is_file()
                 )
+                gen_thread_key = desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref="channel:general",
+                    payload={},
+                    run_id="check",
+                )
                 gen_session_file = (
-                    founder_desk / ".harness" / "sessions" / "ch_general.jsonl"
+                    founder_desk / ".harness" / "sessions" / f"{gen_thread_key}.jsonl"
                 )
                 gen_entries = [
                     json.loads(line)

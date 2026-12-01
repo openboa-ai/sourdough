@@ -12,6 +12,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from time import time_ns
 from typing import Any, Literal
 from uuid import uuid4
@@ -377,7 +378,9 @@ class CompanyProxyAdapter:
                     active_tasks=active_tasks,
                 )
                 checkpoint_msg = make_summary_checkpoint_message(
-                    summary_md, compacted_through_seq=compacted_through
+                    summary_md,
+                    compacted_through_seq=compacted_through,
+                    open_receipts=open_receipts,
                 )
                 dynamic_messages = [checkpoint_msg, *retained_slice]
                 tokens_after = estimate_context_tokens(
@@ -484,8 +487,19 @@ class CompanyProxyAdapter:
                 }
                 raw_tool_json = json.dumps(tool_result, sort_keys=True)
                 # Stage 1 Compaction: offload tool outputs > 8 KiB to .harness/logs/.
+                # During Dreaming (staging gateway), offload inside dream_staging and point to stage.read.
+                staging_root = getattr(gateway, "staging_dir", None)
+                use_staging_offload = isinstance(staging_root, Path) and any(
+                    c.action == "stage.read" for c in capabilities.authorized
+                )
+                offload_root = staging_root if use_staging_offload else desk.desk_root
+                reader_tool = "stage.read" if use_staging_offload else "desk.read"
                 tool_content = offload_tool_output(
-                    desk.desk_root, item.run_id, call_id, raw_tool_json
+                    offload_root,
+                    item.run_id,
+                    call_id,
+                    raw_tool_json,
+                    reader_tool=reader_tool,
                 )
                 dynamic_messages.append(
                     {

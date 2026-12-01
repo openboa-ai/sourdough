@@ -74,15 +74,23 @@ def binding_to_dict(binding: RuntimeBinding) -> dict[str, str]:
 
 
 def make_summary_checkpoint_message(
-    summary_markdown: str, *, compacted_through_seq: int = 0
+    summary_markdown: str,
+    *,
+    compacted_through_seq: int = 0,
+    open_receipts: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build the synthetic user checkpoint message representing a compaction summary."""
-    return {
+    msg: dict[str, Any] = {
         "role": "user",
         "content": f"{SUMMARY_CHECKPOINT_MARKER}\n{summary_markdown}",
         "_sourdough_compaction_summary": True,
         "_sourdough_compacted_through_seq": max(0, int(compacted_through_seq)),
     }
+    if open_receipts:
+        msg["_sourdough_open_receipts"] = [
+            dict(r) for r in open_receipts if isinstance(r, Mapping)
+        ]
+    return msg
 
 
 def is_summary_checkpoint_message(msg: Mapping[str, Any]) -> bool:
@@ -300,10 +308,18 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
             (int(c.get("compacted_through_seq") or 0) for c in compactions), default=0
         )
         summary_md = str(latest_comp.get("summary_markdown") or "").strip()
+        raw_open_receipts = latest_comp.get("open_receipts_snapshot")
+        preserved_receipts = (
+            [dict(r) for r in raw_open_receipts if isinstance(r, Mapping)]
+            if isinstance(raw_open_receipts, list)
+            else []
+        )
         if summary_md:
             prior_messages.append(
                 make_summary_checkpoint_message(
-                    summary_md, compacted_through_seq=compacted_through
+                    summary_md,
+                    compacted_through_seq=compacted_through,
+                    open_receipts=preserved_receipts,
                 )
             )
 

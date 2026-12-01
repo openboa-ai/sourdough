@@ -855,14 +855,22 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         self.assertNotIn("private_draft_count", blob)
 
         # Tier 0 derive_thread_key & pattern_subsumes.
+        gen_tk = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:general",
+            payload={},
+            run_id="run-1",
+        )
+        self.assertTrue(gen_tk.startswith("ch_general_"))
+        self.assertEqual(len(gen_tk), len("ch_general_") + 12)
         self.assertEqual(
             desk_fs.derive_thread_key(
                 topic="message:posted",
                 resource_ref="channel:general",
                 payload={},
-                run_id="run-1",
+                run_id="run-999",
             ),
-            "ch_general",
+            gen_tk,
         )
         self.assertEqual(
             desk_fs.derive_thread_key(

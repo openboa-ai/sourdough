@@ -175,11 +175,18 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             run_id="run-1",
             resource_ref="channel:general",
         )
+        expected_general_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:general",
+            payload={},
+            run_id="run-1",
+        )
         route1 = resolve_session_route(
             item1, base_caps, binding, "pref1", self.founder_desk, now_ns=t0
         )
         self.assertEqual(route1.mode, "fresh")
-        self.assertEqual(route1.thread_key, "ch_general")
+        self.assertEqual(route1.thread_key, expected_general_key)
+        self.assertTrue(route1.thread_key.startswith("ch_general_"))
         record_session_turn(
             desk_root=self.founder_desk,
             route=route1,
@@ -217,7 +224,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             resource_ref="approval:apr-1",
             payload={
                 "event_payload": {
-                    "request_payload": {"_origin_thread_key": "ch_general"}
+                    "request_payload": {"_origin_thread_key": expected_general_key}
                 }
             },
         )
@@ -225,7 +232,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             item2, expanded_caps, binding, "pref1", self.founder_desk, now_ns=t0 + 10
         )
         self.assertEqual(route2.mode, "resume")
-        self.assertEqual(route2.thread_key, "ch_general")
+        self.assertEqual(route2.thread_key, expected_general_key)
         self.assertEqual(len(route2.prior_messages), 2)
 
         record_session_turn(
@@ -275,7 +282,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
         self.assertEqual(route3.mode, "fresh")
         self.assertEqual(route3.rollover_reason, "capability_revoked")
         archive_dir = self.founder_desk / ".harness" / "sessions" / ".archive"
-        archived_files = list(archive_dir.glob("ch_general_*.jsonl"))
+        archived_files = list(archive_dir.glob(f"{expected_general_key}_*.jsonl"))
         self.assertEqual(len(archived_files), 1)
         self.assertIn('"reason":"capability_revoked"', archived_files[0].read_text())
 
@@ -534,12 +541,18 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             self.founder_desk,
             now_ns=ts + 25,
         )
+        expected_board_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:board",
+            payload={},
+            run_id="check",
+        )
         seen_routes.append((route_check.mode, len(route_check.prior_messages)))
         self.assertEqual(route_check.mode, "resume")
-        self.assertEqual(route_check.thread_key, "ch_board")
+        self.assertEqual(route_check.thread_key, expected_board_key)
         self.assertGreaterEqual(len(route_check.prior_messages), 2)
 
-        # Chained approval.create inside the resumed approval:decided shift preserves _origin_thread_key == "ch_board"!
+        # Chained approval.create inside the resumed approval:decided shift preserves _origin_thread_key!
         actor2 = CallerPrincipal(
             self.company_id,
             self.founder_id,
@@ -555,7 +568,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
         )
         self.assertTrue(apr2.ok, apr2)
         self.assertEqual(
-            apr2.data["approval"]["payload"]["_origin_thread_key"], "ch_board"
+            apr2.data["approval"]["payload"]["_origin_thread_key"], expected_board_key
         )
         self.assertEqual(
             apr2.data["approval"]["payload"]["_correlation_id"], "corr-board-thread-1"
@@ -807,8 +820,14 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             self.assertEqual(len(seen_payloads), 2)  # 1 flush + 1 main compacted call
 
             # Verify JSONL session has non-destructive compaction entry + open receipt + retained turns.
+            gen_key = desk_fs.derive_thread_key(
+                topic="message:posted",
+                resource_ref="channel:general",
+                payload={},
+                run_id="check",
+            )
             session_file = (
-                self.founder_desk / ".harness" / "sessions" / "ch_general.jsonl"
+                self.founder_desk / ".harness" / "sessions" / f"{gen_key}.jsonl"
             )
             loaded = load_session(self.founder_desk, session_file)
             assert loaded is not None

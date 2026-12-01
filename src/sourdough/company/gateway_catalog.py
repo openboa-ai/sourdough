@@ -487,6 +487,8 @@ CORE_ACTIONS: dict[str, CoreActionDef] = {
                     "path": {"type": "string"},
                     "offset_line": {"type": "integer", "minimum": 1},
                     "max_lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "offset_char": {"type": "integer", "minimum": 0},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": 4096},
                 },
                 "required": ["path"],
             },

@@ -882,59 +882,15 @@ class CompanyGateway:
                 )
 
             # Authenticated, fenced, unpaused, and authorized idempotent call_id replay check.
-            existing = self._conn.execute(
-                """SELECT * FROM gateway_call
-                    WHERE company_id = ? AND call_id = ?""",
-                (company_id, clean_call_id),
-            ).fetchone()
-            if existing is not None:
-                expected_req = json.dumps(
-                    self._vault.scrub_value(dict(arg_map)),
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                if str(existing["actor_id"]) != actor.principal_id:
-                    return GatewayResponse(
-                        ok=False,
-                        call_id=clean_call_id,
-                        code="policy_denied",
-                        resource_ref=resource_ref,
-                        error_message="call_id belongs to a different principal",
-                    )
-                if (
-                    str(existing["action"]) != clean_action
-                    or str(existing["request_redacted_json"] or "") != expected_req
-                ):
-                    return GatewayResponse(
-                        ok=False,
-                        call_id=clean_call_id,
-                        code="conflict",
-                        resource_ref=resource_ref,
-                        error_message="call_id already used for a different action or arguments",
-                    )
-                if existing["response_redacted_json"]:
-                    cached = self._decode_cached_response(existing)
-                    if (
-                        cached.ok
-                        and clean_action == "approval.list"
-                        and actor.kind == "agent"
-                        and isinstance(cached.data, Mapping)
-                        and isinstance(cached.data.get("approvals"), list)
-                    ):
-                        scoped_data = dict(cached.data)
-                        scoped_data["approvals"] = _filter_approvals_for_actor(
-                            actor, scoped_data["approvals"]
-                        )
-                        cached = replace(cached, data=scoped_data)
-                    return cached
-                return GatewayResponse(
-                    ok=False,
-                    call_id=clean_call_id,
-                    code="conflict",
-                    resource_ref=resource_ref,
-                    data={"effect_state": str(existing["effect_state"])},
-                    error_message="Call with this call_id is already in progress",
-                )
+            replayed = self._check_existing_call_replay_locked(
+                actor=actor,
+                action=clean_action,
+                args=arg_map,
+                call_id=clean_call_id,
+                resource_ref=resource_ref,
+            )
+            if replayed is not None:
+                return replayed
 
         # Stage 5: Dispatch (Core / Local Domain / Two-Phase External Domain).
         if is_core:
@@ -1170,6 +1126,127 @@ class CompanyGateway:
             )
         return False
 
+    def _check_existing_call_replay_locked(
+        self,
+        *,
+        actor: CallerPrincipal,
+        action: str,
+        args: Mapping[str, Any],
+        call_id: str,
+        resource_ref: str,
+    ) -> GatewayResponse | None:
+        existing = self._conn.execute(
+            """SELECT * FROM gateway_call
+                WHERE company_id = ? AND call_id = ?""",
+            (actor.company_id, call_id),
+        ).fetchone()
+        if existing is None:
+            return None
+        expected_req = json.dumps(
+            self._vault.scrub_value(dict(args)),
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        if str(existing["actor_id"]) != actor.principal_id:
+            return GatewayResponse(
+                ok=False,
+                call_id=call_id,
+                code="policy_denied",
+                resource_ref=resource_ref,
+                error_message="call_id belongs to a different principal",
+            )
+        if (
+            str(existing["action"]) != action
+            or str(existing["request_redacted_json"] or "") != expected_req
+        ):
+            return GatewayResponse(
+                ok=False,
+                call_id=call_id,
+                code="conflict",
+                resource_ref=resource_ref,
+                error_message="call_id already used for a different action or arguments",
+            )
+        if existing["response_redacted_json"]:
+            cached = self._decode_cached_response(existing)
+            if (
+                cached.ok
+                and action == "approval.list"
+                and actor.kind == "agent"
+                and isinstance(cached.data, Mapping)
+                and isinstance(cached.data.get("approvals"), list)
+            ):
+                scoped_data = dict(cached.data)
+                scoped_data["approvals"] = _filter_approvals_for_actor(
+                    actor, scoped_data["approvals"]
+                )
+                cached = replace(cached, data=scoped_data)
+            return cached
+        return GatewayResponse(
+            ok=False,
+            call_id=call_id,
+            code="conflict",
+            resource_ref=resource_ref,
+            data={"effect_state": str(existing["effect_state"])},
+            error_message="Call with this call_id is already in progress",
+        )
+
+    def _settle_reserved_desk_call(
+        self,
+        *,
+        actor: CallerPrincipal,
+        action: str,
+        call_id: str,
+        resource_ref: str,
+        args: Mapping[str, Any],
+        resp: GatewayResponse,
+        decision: str,
+        effect_state: str,
+        reserved: bool,
+    ) -> GatewayResponse:
+        company_id = actor.company_id
+        with self._write_tx():
+            gate_now = time_ns()
+            if reserved:
+                self._conn.execute(
+                    """UPDATE gateway_call
+                          SET decision = ?,
+                              effect_state = ?,
+                              response_redacted_json = ?,
+                              error_code = ?,
+                              updated_at_ns = ?
+                        WHERE company_id = ? AND call_id = ?""",
+                    (
+                        decision,
+                        effect_state,
+                        self._encode_response(resp),
+                        (resp.code if not resp.ok else None),
+                        gate_now,
+                        company_id,
+                        call_id,
+                    ),
+                )
+            else:
+                exists = self._conn.execute(
+                    "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                    (company_id, call_id),
+                ).fetchone()
+                if exists is None:
+                    self._insert_gateway_call_row(
+                        company_id=company_id,
+                        call_id=call_id,
+                        actor=actor,
+                        action=action,
+                        resource_ref=resource_ref,
+                        decision=decision,
+                        effect_state=effect_state,
+                        dispatch_count=0,
+                        idempotency_key=None,
+                        args=args,
+                        response=resp,
+                        now_ns=gate_now,
+                    )
+        return resp
+
     def _execute_desk_outside_tx(
         self,
         *,
@@ -1180,7 +1257,9 @@ class CompanyGateway:
         call_id: str,
         resource_ref: str,
         now_ns: int,
+        reserved: bool = False,
     ) -> GatewayResponse:
+        _ = now_ns
         company_id = actor.company_id
         memory_index_op: tuple[str, Path, str] | None = None
         try:
@@ -1194,6 +1273,8 @@ class CompanyGateway:
                     args["path"],
                     offset_line=offset_line,
                     max_lines=max_lines,
+                    offset_char=args.get("offset_char"),
+                    max_chars=args.get("max_chars"),
                 )
             elif action == "desk.write":
                 mode = "replace" if args.get("mode") is None else str(args["mode"])
@@ -1224,41 +1305,86 @@ class CompanyGateway:
                     limit=limit,
                 )
         except AuthorizationRefused as exc:
-            return self._fail_and_audit(
-                actor,
-                action,
-                call_id,
-                resource_ref,
-                args,
+            err_resp = GatewayResponse(
+                ok=False,
+                call_id=call_id,
                 code="policy_denied",
+                resource_ref=resource_ref,
+                error_message=self._vault.scrub_text(str(exc)),
+            )
+            return self._settle_reserved_desk_call(
+                actor=actor,
+                action=action,
+                call_id=call_id,
+                resource_ref=resource_ref,
+                args=args,
+                resp=err_resp,
                 decision="deny",
-                message=str(exc),
-                now_ns=now_ns,
+                effect_state="failed" if reserved else "none",
+                reserved=reserved,
             )
         except ConflictRefused as exc:
-            return self._fail_and_audit(
-                actor,
-                action,
-                call_id,
-                resource_ref,
-                args,
+            err_resp = GatewayResponse(
+                ok=False,
+                call_id=call_id,
                 code="conflict",
+                resource_ref=resource_ref,
+                error_message=self._vault.scrub_text(str(exc)),
+            )
+            return self._settle_reserved_desk_call(
+                actor=actor,
+                action=action,
+                call_id=call_id,
+                resource_ref=resource_ref,
+                args=args,
+                resp=err_resp,
                 decision="error",
-                message=str(exc),
-                now_ns=now_ns,
+                effect_state="failed" if reserved else "none",
+                reserved=reserved,
             )
         except (DomainRefused, KeyError, TypeError, ValueError) as exc:
-            return self._fail_and_audit(
-                actor,
-                action,
-                call_id,
-                resource_ref,
-                args,
+            err_resp = GatewayResponse(
+                ok=False,
+                call_id=call_id,
                 code="invalid_args",
-                decision="error",
-                message=str(exc),
-                now_ns=now_ns,
+                resource_ref=resource_ref,
+                error_message=self._vault.scrub_text(str(exc)),
             )
+            return self._settle_reserved_desk_call(
+                actor=actor,
+                action=action,
+                call_id=call_id,
+                resource_ref=resource_ref,
+                args=args,
+                resp=err_resp,
+                decision="error",
+                effect_state="failed" if reserved else "none",
+                reserved=reserved,
+            )
+        except BaseException as exc:
+            if reserved:
+                err_resp = GatewayResponse(
+                    ok=False,
+                    call_id=call_id,
+                    code="internal_error",
+                    resource_ref=resource_ref,
+                    error_message=self._vault.scrub_text(str(exc)),
+                )
+                try:
+                    self._settle_reserved_desk_call(
+                        actor=actor,
+                        action=action,
+                        call_id=call_id,
+                        resource_ref=resource_ref,
+                        args=args,
+                        resp=err_resp,
+                        decision="error",
+                        effect_state="failed",
+                        reserved=True,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
 
         if memory_index_op is not None:
             op_kind, op_desk_root, op_relpath = memory_index_op
@@ -1284,31 +1410,20 @@ class CompanyGateway:
                 )
 
         redacted_desk_data = self._vault.scrub_value(desk_data)
-        with self._write_tx():
-            gate_now = time_ns()
-            resp = GatewayResponse(
-                ok=True, call_id=call_id, code="ok", data=redacted_desk_data
-            )
-            exists = self._conn.execute(
-                "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
-                (company_id, call_id),
-            ).fetchone()
-            if exists is None:
-                self._insert_gateway_call_row(
-                    company_id=company_id,
-                    call_id=call_id,
-                    actor=actor,
-                    action=action,
-                    resource_ref=resource_ref,
-                    decision="allow",
-                    effect_state="settled",
-                    dispatch_count=0,
-                    idempotency_key=None,
-                    args=args,
-                    response=resp,
-                    now_ns=gate_now,
-                )
-        return resp
+        ok_resp = GatewayResponse(
+            ok=True, call_id=call_id, code="ok", data=redacted_desk_data
+        )
+        return self._settle_reserved_desk_call(
+            actor=actor,
+            action=action,
+            call_id=call_id,
+            resource_ref=resource_ref,
+            args=args,
+            resp=ok_resp,
+            decision="allow",
+            effect_state="settled",
+            reserved=reserved,
+        )
 
     def _dispatch_core(
         self,
@@ -1337,6 +1452,7 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
 
+        desk_reserved = False
         try:
             with self._write_tx():
                 gate_now = time_ns()
@@ -1351,6 +1467,16 @@ class CompanyGateway:
                 )
                 if denied is not None:
                     return denied
+
+                replayed = self._check_existing_call_replay_locked(
+                    actor=actor,
+                    action=action,
+                    args=args,
+                    call_id=call_id,
+                    resource_ref=resource_ref,
+                )
+                if replayed is not None:
+                    return replayed
 
                 ctx = CoreDispatchContext(
                     conn=self._conn,
@@ -1389,6 +1515,25 @@ class CompanyGateway:
                         response=resp,
                         now_ns=now_ns,
                     )
+                elif result.deferred_kind == "desk" and action in (
+                    "desk.write",
+                    "desk.delete",
+                ):
+                    self._insert_gateway_call_row(
+                        company_id=company_id,
+                        call_id=call_id,
+                        actor=actor,
+                        action=action,
+                        resource_ref=resource_ref,
+                        decision="allow",
+                        effect_state="prepared",
+                        dispatch_count=0,
+                        idempotency_key=None,
+                        args=args,
+                        response=None,
+                        now_ns=gate_now,
+                    )
+                    desk_reserved = True
         except AuthorizationRefused as exc:
             return self._fail_and_audit(
                 actor,
@@ -1436,6 +1581,7 @@ class CompanyGateway:
                 call_id=call_id,
                 resource_ref=resource_ref,
                 now_ns=now_ns,
+                reserved=desk_reserved,
             )
 
         if result.deferred_kind == "domain_projection":

@@ -204,9 +204,12 @@ class LocalDeskHandle:
 
     @classmethod
     def open_for_run(cls, desk_root: Path, run_id: str) -> LocalDeskHandle:
+        from .dreamer import recover_incomplete_dream_commit
+
         clean_run = desk_fs.validate_safe_name(run_id, "run_id")
         with desk_fs.desk_lock(desk_root.absolute()):
             root = _ensure_desk_layout(desk_root)
+            recover_incomplete_dream_commit(root)
             scratch_base = root / ".harness" / "scratch"
             # Sweep stale orphaned scratch directories from prior crashed shifts.
             for child in sorted(scratch_base.iterdir()):

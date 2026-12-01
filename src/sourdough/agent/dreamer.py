@@ -8,6 +8,8 @@ and is atomically committed into live memory only when all 6 pre-commit validati
 from __future__ import annotations
 
 import datetime
+import json
+import logging
 import os
 import shutil
 import stat
@@ -30,6 +32,7 @@ from ..foundation.contracts import (
     RunOutcome,
     RuntimeBinding,
 )
+from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.patterns import (
     normalize_provider_name as _normalize_dream_provider,
     resolve_dream_model,
@@ -37,6 +40,8 @@ from ..foundation.patterns import (
 from .adapters.protocol import ShiftRequest, invoke_adapter_shift
 from .adapters.registry import AdapterRegistry
 
+_LOGGER = get_logger("agent.dreamer")
+_PENDING_COMMIT_FILENAME = "pending_commit.json"
 _MAX_VERSION_SNAPSHOTS = 5
 _MAX_STAGED_SESSIONS = 20
 _MAX_STAGED_SESSIONS_BYTES = 2_097_152
@@ -49,8 +54,8 @@ _STAGING_CAPABILITIES = CapabilityCatalog(
         CapabilitySpec(
             action="stage.read",
             description=(
-                "Read staged MEMORY.md, memory/**, or read-only .harness/sessions/<key>.jsonl "
-                "inside dream_staging."
+                "Read staged MEMORY.md, memory/**, .harness/sessions/<key>.jsonl, or "
+                "offloaded .harness/logs/<run_id>/<call_id>.txt inside dream_staging."
             ),
             hints=ActionHints(read_only=True, idempotent=True),
             input_schema={
@@ -59,6 +64,8 @@ _STAGING_CAPABILITIES = CapabilityCatalog(
                     "path": {"type": "string"},
                     "offset_line": {"type": "integer", "minimum": 1},
                     "max_lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "offset_char": {"type": "integer", "minimum": 0},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": 4096},
                 },
                 "required": ["path"],
             },
@@ -128,7 +135,13 @@ def _resolve_dream_binding(binding: RuntimeBinding) -> RuntimeBinding:
 
 
 def _read_staged_session(
-    staging_dir: Path, relpath: str, *, offset_line: int = 1, max_lines: int = 200
+    staging_dir: Path,
+    relpath: str,
+    *,
+    offset_line: int = 1,
+    max_lines: int = 200,
+    offset_char: int | None = None,
+    max_chars: int | None = None,
 ) -> dict[str, Any]:
     parts = relpath.strip().split("/")
     if (
@@ -154,10 +167,45 @@ def _read_staged_session(
         raise DomainRefused(
             f"max_lines must be an integer between 1 and {desk_fs.READ_MAX_LINES}"
         )
+    use_char_window = offset_char is not None or max_chars is not None
+    start_char = 0
+    limit_chars = desk_fs.READ_MAX_CHARS
+    if use_char_window:
+        start_char = 0 if offset_char is None else offset_char
+        limit_chars = desk_fs.READ_MAX_CHARS if max_chars is None else max_chars
+        if (
+            isinstance(start_char, bool)
+            or not isinstance(start_char, int)
+            or start_char < 0
+        ):
+            raise DomainRefused("offset_char must be an integer >= 0")
+        if (
+            isinstance(limit_chars, bool)
+            or not isinstance(limit_chars, int)
+            or not (1 <= limit_chars <= desk_fs.READ_MAX_CHARS)
+        ):
+            raise DomainRefused(
+                f"max_chars must be an integer between 1 and {desk_fs.READ_MAX_CHARS}"
+            )
     target = desk_fs.resolve_contained_path(staging_dir, relpath)
     if not target.exists():
         raise DomainRefused(f"Staged session file not found: {relpath}")
     text = desk_fs.read_text_strict(staging_dir, target, label=relpath)
+    if use_char_window:
+        total_chars = len(text)
+        chunk = text[start_char : start_char + limit_chars]
+        has_more = (start_char + len(chunk)) < total_chars
+        return {
+            "path": relpath,
+            "kind": "session",
+            "offset_char": start_char,
+            "returned_chars": len(chunk),
+            "total_chars": total_chars,
+            "has_more": has_more,
+            "truncated": has_more,
+            "sha256": sha256(text.encode("utf-8")).hexdigest(),
+            "content": chunk,
+        }
     all_lines = text.splitlines()
     start_idx = offset_line - 1
     selected = all_lines[start_idx : start_idx + max_lines]
@@ -180,6 +228,10 @@ class _StagingGatewayClient:
 
     def __init__(self, staging_dir: Path) -> None:
         self._staging_dir = staging_dir.absolute()
+
+    @property
+    def staging_dir(self) -> Path:
+        return self._staging_dir
 
     def list_capabilities(self) -> CapabilityCatalog:
         return _STAGING_CAPABILITIES
@@ -206,6 +258,8 @@ class _StagingGatewayClient:
                 max_lines = (
                     200 if arg_map.get("max_lines") is None else arg_map["max_lines"]
                 )
+                offset_char = arg_map.get("offset_char")
+                max_chars = arg_map.get("max_chars")
                 norm = path.strip()
                 if norm.startswith(".harness/sessions/"):
                     data = _read_staged_session(
@@ -213,6 +267,8 @@ class _StagingGatewayClient:
                         norm,
                         offset_line=offset_line,
                         max_lines=max_lines,
+                        offset_char=offset_char,
+                        max_chars=max_chars,
                     )
                 else:
                     data = desk_fs.read_private_file(
@@ -220,6 +276,8 @@ class _StagingGatewayClient:
                         norm,
                         offset_line=offset_line,
                         max_lines=max_lines,
+                        offset_char=offset_char,
+                        max_chars=max_chars,
                     )
                 return GatewayResponse(ok=True, call_id=call_id, code="ok", data=data)
 
@@ -406,6 +464,7 @@ def _prepare_staging_snapshot(
     session_snapshot: list[tuple[str, str]] = []
 
     with desk_fs.desk_lock(root):
+        _recover_incomplete_dream_commit_nolock(root)
         baseline_hashes, pre_non_task_bytes, pre_daily_sizes = (
             _capture_live_baseline_nolock(root)
         )
@@ -620,6 +679,109 @@ def _prune_version_snapshots_nolock(
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
+def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
+    """Restore MEMORY.md and memory/{topics,tasks,procedures}/ from .harness/versions/<version_id>/."""
+    clean_ver = desk_fs.validate_safe_name(version_id, "version_id")
+    versions_root = root / ".harness" / "versions"
+    target_ver_dir = desk_fs.resolve_contained_path(
+        root, f".harness/versions/{clean_ver}"
+    )
+    if (
+        not versions_root.is_dir()
+        or versions_root.is_symlink()
+        or not target_ver_dir.is_dir()
+        or target_ver_dir.is_symlink()
+    ):
+        raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
+
+    backup_files: dict[str, str] = {}
+    for rel, path in _iter_mutable_memory_files(target_ver_dir):
+        backup_files[rel] = desk_fs.read_text_strict(root, path, label=rel)
+
+    live_before = {rel for rel, _p in _iter_mutable_memory_files(root)}
+    for rel, content in sorted(backup_files.items()):
+        dest = desk_fs.resolve_contained_path(root, rel)
+        desk_fs.ensure_private_dir(dest.parent, root_boundary=root)
+        desk_fs.write_text_atomic(root, dest, content)
+
+    # Remove mutable files created after the target snapshot (never touch daily logs).
+    for rel in sorted(live_before):
+        if rel == "MEMORY.md" or rel in backup_files:
+            continue
+        if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
+            dest = desk_fs.resolve_contained_path(root, rel)
+            if dest.exists() and not dest.is_symlink() and dest.is_file():
+                dest.unlink()
+
+    if "MEMORY.md" not in backup_files:
+        mem_path = root / "MEMORY.md"
+        if mem_path.exists() and not mem_path.is_symlink() and mem_path.is_file():
+            desk_fs.write_text_atomic(root, mem_path, "")
+
+    return sorted(backup_files.keys())
+
+
+def _pending_commit_marker_path(root: Path) -> Path:
+    return root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+
+
+def _clear_pending_commit_marker_nolock(root: Path) -> None:
+    marker = _pending_commit_marker_path(root)
+    try:
+        if marker.exists() and not marker.is_symlink():
+            marker.unlink()
+    except OSError:
+        pass
+
+
+def _recover_incomplete_dream_commit_nolock(root: Path) -> str | None:
+    """Restore pre-commit backup if an interrupted multi-file Dream commit left a pending marker."""
+    marker = _pending_commit_marker_path(root)
+    if not marker.exists() or marker.is_symlink() or not marker.is_file():
+        return None
+    try:
+        raw = desk_fs.read_text_strict(root, marker, label=_PENDING_COMMIT_FILENAME)
+        parsed = json.loads(raw)
+        version_id = (
+            str(parsed.get("version_id") or "").strip()
+            if isinstance(parsed, Mapping)
+            else ""
+        )
+    except (DomainRefused, OSError, json.JSONDecodeError) as exc:
+        log_scrubbed(
+            _LOGGER,
+            logging.WARNING,
+            "dream_pending_commit_marker_unreadable",
+            error=str(exc),
+        )
+        _clear_pending_commit_marker_nolock(root)
+        return None
+
+    if not version_id:
+        _clear_pending_commit_marker_nolock(root)
+        return None
+
+    restored = _restore_version_snapshot_nolock(root, version_id)
+    _clear_pending_commit_marker_nolock(root)
+    log_scrubbed(
+        _LOGGER,
+        logging.WARNING,
+        "dream_incomplete_commit_recovered",
+        version_id=version_id,
+        restored_files=len(restored),
+    )
+    return version_id
+
+
+def recover_incomplete_dream_commit(desk_root: Path) -> str | None:
+    """Fast-path startup/reopen recovery for interrupted multi-file Dream commits."""
+    root = desk_root.absolute()
+    if not _pending_commit_marker_path(root).exists():
+        return None
+    with desk_fs.desk_lock(root):
+        return _recover_incomplete_dream_commit_nolock(root)
+
+
 def _atomic_commit_staging(
     desk_root: Path,
     staging_dir: Path,
@@ -631,7 +793,7 @@ def _atomic_commit_staging(
     occurred_at_ns: int,
     scrub_fn: Callable[[str], tuple[str, int]] | None = None,
 ) -> tuple[bool, str, str | None]:
-    """Validate staging under desk_lock, snapshot live memory, and atomically commit diff."""
+    """Validate staging under desk_lock, journal backup marker, and commit or roll back cleanly."""
     root = desk_root.absolute()
     stage = staging_dir.absolute()
     safe_run = desk_fs.validate_safe_name(run_id, "run_id")
@@ -640,6 +802,7 @@ def _atomic_commit_staging(
     )
 
     with desk_fs.desk_lock(root):
+        _recover_incomplete_dream_commit_nolock(root)
         ok, reason = validate_dream_staging(
             root,
             stage,
@@ -652,34 +815,78 @@ def _atomic_commit_staging(
             return False, reason, None
 
         _create_version_backup_nolock(root, version_id)
+        marker_path = _pending_commit_marker_path(root)
+        desk_fs.ensure_private_dir(marker_path.parent, root_boundary=root)
+        desk_fs.write_text_atomic(
+            root,
+            marker_path,
+            json.dumps(
+                {
+                    "version_id": version_id,
+                    "run_id": safe_run,
+                    "started_at_ns": int(occurred_at_ns),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n",
+        )
 
-        staged_mutable = {
-            rel: desk_fs.read_text_strict(root, path, label=rel)
-            for rel, path in _iter_mutable_memory_files(stage)
-        }
-        for rel, content in sorted(staged_mutable.items()):
-            target = desk_fs.resolve_contained_path(root, rel)
-            desk_fs.ensure_private_dir(target.parent, root_boundary=root)
-            desk_fs.write_text_atomic(root, target, content)
-
-        # Remove mutable files deleted during Dreaming (never delete MEMORY.md or daily logs).
-        for rel in sorted(baseline_hashes):
-            if rel == "MEMORY.md" or rel in staged_mutable:
-                continue
-            if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
+        try:
+            staged_mutable = {
+                rel: desk_fs.read_text_strict(root, path, label=rel)
+                for rel, path in _iter_mutable_memory_files(stage)
+            }
+            for rel, content in sorted(staged_mutable.items()):
                 target = desk_fs.resolve_contained_path(root, rel)
-                if target.exists() and not target.is_symlink() and target.is_file():
-                    target.unlink()
+                desk_fs.ensure_private_dir(target.parent, root_boundary=root)
+                desk_fs.write_text_atomic(root, target, content)
+
+            # Remove mutable files deleted during Dreaming (never delete MEMORY.md or daily logs).
+            for rel in sorted(baseline_hashes):
+                if rel == "MEMORY.md" or rel in staged_mutable:
+                    continue
+                if any(
+                    rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
+                ):
+                    target = desk_fs.resolve_contained_path(root, rel)
+                    if target.exists() and not target.is_symlink() and target.is_file():
+                        target.unlink()
+
+            desk_fs.write_dream_state(
+                root,
+                {
+                    "last_dream_at_ns": int(occurred_at_ns),
+                    "completed_shifts_since_dream": 0,
+                    "last_version_id": version_id,
+                },
+            )
+            _clear_pending_commit_marker_nolock(root)
+        except BaseException as exc:
+            try:
+                _restore_version_snapshot_nolock(root, version_id)
+                _clear_pending_commit_marker_nolock(root)
+            except Exception as rb_exc:  # noqa: BLE001
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "dream_commit_rollback_failed",
+                    version_id=version_id,
+                    error=str(rb_exc),
+                )
+            if isinstance(exc, Exception):
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "dream_commit_failed_rolled_back",
+                    version_id=version_id,
+                    error_type=type(exc).__name__,
+                    error=str(exc),
+                )
+                return False, f"commit_failed:{type(exc).__name__}", None
+            raise
 
         _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
-        desk_fs.write_dream_state(
-            root,
-            {
-                "last_dream_at_ns": int(occurred_at_ns),
-                "completed_shifts_since_dream": 0,
-                "last_version_id": version_id,
-            },
-        )
     return True, "committed", version_id
 
 
@@ -892,6 +1099,7 @@ def desk_rollback_memory(
     pre_id = desk_fs.validate_safe_name(f"{ts}_pre_rollback"[:64], "version_id")
 
     with desk_fs.desk_lock(root):
+        _recover_incomplete_dream_commit_nolock(root)
         versions_root = root / ".harness" / "versions"
         target_ver_dir = desk_fs.resolve_contained_path(
             root, f".harness/versions/{clean_ver}"
@@ -904,30 +1112,8 @@ def desk_rollback_memory(
         ):
             raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
 
-        # Read backup contents before writing pre-rollback snapshot.
-        backup_files: dict[str, str] = {}
-        for rel, path in _iter_mutable_memory_files(target_ver_dir):
-            backup_files[rel] = desk_fs.read_text_strict(root, path, label=rel)
-
         _create_version_backup_nolock(root, pre_id)
-
-        live_before = {rel for rel, _p in _iter_mutable_memory_files(root)}
-        for rel, content in sorted(backup_files.items()):
-            dest = desk_fs.resolve_contained_path(root, rel)
-            desk_fs.ensure_private_dir(dest.parent, root_boundary=root)
-            desk_fs.write_text_atomic(root, dest, content)
-
-        # Remove mutable files created after the target snapshot (never remove daily logs or MEMORY.md).
-        for rel in sorted(live_before):
-            if rel == "MEMORY.md" or rel in backup_files:
-                continue
-            if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
-                dest = desk_fs.resolve_contained_path(root, rel)
-                if dest.exists() and not dest.is_symlink() and dest.is_file():
-                    dest.unlink()
-
-        if "MEMORY.md" not in backup_files:
-            desk_fs.write_text_atomic(root, root / "MEMORY.md", "")
+        restored = _restore_version_snapshot_nolock(root, clean_ver)
 
         _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
         state = desk_fs.read_dream_state(root)
@@ -937,7 +1123,7 @@ def desk_rollback_memory(
     return {
         "version_id": clean_ver,
         "pre_rollback_version_id": pre_id,
-        "restored_files": sorted(backup_files.keys()),
+        "restored_files": restored,
     }
 
 
@@ -945,5 +1131,6 @@ __all__ = [
     "DreamRunner",
     "_StagingGatewayClient",
     "desk_rollback_memory",
+    "recover_incomplete_dream_commit",
     "validate_dream_staging",
 ]

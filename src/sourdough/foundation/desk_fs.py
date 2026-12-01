@@ -38,6 +38,7 @@ MEMORY_FILE_MAX_BYTES = 65_536
 MEMORY_MAX_FILES = 256
 MEMORY_TOTAL_MAX_BYTES = 4_194_304
 READ_MAX_LINES = 500
+READ_MAX_CHARS = 4_096
 SEARCH_MAX_LIMIT = 50
 _MAX_NON_MEMORY_READ_BYTES = 4_194_304
 
@@ -335,9 +336,11 @@ def read_private_file(
     *,
     offset_line: int = 1,
     max_lines: int = 200,
+    offset_char: int | None = None,
+    max_chars: int | None = None,
 ) -> dict[str, Any]:
-    """Read a Desk file with line-based pagination and full-file SHA-256."""
-    norm, kind = validate_memory_relpath(relpath, mode="read")
+    """Read a Desk file with line-based or bounded character-window pagination and full-file SHA-256."""
+    norm, _kind = validate_memory_relpath(relpath, mode="read")
     if (
         isinstance(offset_line, bool)
         or not isinstance(offset_line, int)
@@ -352,6 +355,28 @@ def read_private_file(
         raise DomainRefused(
             f"max_lines must be an integer between 1 and {READ_MAX_LINES}, got {max_lines!r}"
         )
+    use_char_window = offset_char is not None or max_chars is not None
+    start_char = 0
+    limit_chars = READ_MAX_CHARS
+    if use_char_window:
+        start_char = 0 if offset_char is None else offset_char
+        limit_chars = READ_MAX_CHARS if max_chars is None else max_chars
+        if (
+            isinstance(start_char, bool)
+            or not isinstance(start_char, int)
+            or start_char < 0
+        ):
+            raise DomainRefused(
+                f"offset_char must be an integer >= 0, got {offset_char!r}"
+            )
+        if (
+            isinstance(limit_chars, bool)
+            or not isinstance(limit_chars, int)
+            or not (1 <= limit_chars <= READ_MAX_CHARS)
+        ):
+            raise DomainRefused(
+                f"max_chars must be an integer between 1 and {READ_MAX_CHARS}, got {max_chars!r}"
+            )
     max_read = _MAX_NON_MEMORY_READ_BYTES
     with desk_lock(desk_root):
         target = resolve_contained_path(desk_root, norm)
@@ -360,6 +385,18 @@ def read_private_file(
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise DomainRefused(f"Desk file is not valid UTF-8: {norm}") from exc
+    if use_char_window:
+        total_chars = len(text)
+        chunk = text[start_char : start_char + limit_chars]
+        return {
+            "path": norm,
+            "content": chunk,
+            "offset_char": start_char,
+            "returned_chars": len(chunk),
+            "total_chars": total_chars,
+            "truncated": (start_char + len(chunk)) < total_chars,
+            "sha256": sha256(raw).hexdigest(),
+        }
     lines = text.splitlines()
     total_lines = len(lines)
     start_idx = offset_line - 1

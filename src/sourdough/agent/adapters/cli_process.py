@@ -71,15 +71,28 @@ def run_sandboxed_cli_process(
             spawn_error=f"cli_spawn_failed:{exc.errno or type(exc).__name__}",
         )
 
-    if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-            proc.stdin.close()
-        except OSError:
-            pass
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
 
     stdout_lines: list[str] = []
     stderr_chunks: list[str] = []
+
+    def _feed_stdin() -> None:
+        if stdin_text is None or proc.stdin is None:
+            return
+        try:
+            chunk_size = 16_384
+            for offset in range(0, len(stdin_text), chunk_size):
+                if cancel_event.is_set() or time.monotonic() >= deadline:
+                    break
+                proc.stdin.write(stdin_text[offset : offset + chunk_size])
+                proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
 
     def _drain_stdout() -> None:
         if proc.stdout is None:
@@ -92,12 +105,15 @@ def run_sandboxed_cli_process(
             return
         stderr_chunks.append(proc.stderr.read())
 
+    t_in: threading.Thread | None = None
+    if stdin_text is not None and proc.stdin is not None:
+        t_in = threading.Thread(target=_feed_stdin, daemon=True)
+        t_in.start()
     t_out = threading.Thread(target=_drain_stdout, daemon=True)
     t_err = threading.Thread(target=_drain_stderr, daemon=True)
     t_out.start()
     t_err.start()
 
-    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
     step = 0.05
     interrupted = False
     timed_out = False
@@ -119,6 +135,8 @@ def run_sandboxed_cli_process(
         _signal_process_group(proc, signal.SIGKILL)
         proc.wait(timeout=2.0)
 
+    if t_in is not None:
+        t_in.join(timeout=2.0)
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
     if proc.stdout is not None:

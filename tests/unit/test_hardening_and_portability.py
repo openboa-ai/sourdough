@@ -211,7 +211,13 @@ class Phase1HardeningTests(unittest.TestCase):
             self.founder_desk / ".harness" / "sessions",
             root_boundary=self.founder_desk,
         )
-        sess_file = sess_dir / "ch_general.jsonl"
+        gen_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:general",
+            payload={},
+            run_id="run-1",
+        )
+        sess_file = sess_dir / f"{gen_key}.jsonl"
         # Headerless corrupt file MUST be archived cleanly before returning fresh route.
         sess_file.write_text('{"type":"turn","seq":1}\n', encoding="utf-8")
         item = InboxItem(
@@ -238,7 +244,7 @@ class Phase1HardeningTests(unittest.TestCase):
         )
         self.assertEqual(route.mode, "fresh")
         self.assertEqual(route.rollover_reason, "corrupt_session_archived")
-        archived = list((sess_dir / ".archive").glob("ch_general_corrupt_*.jsonl"))
+        archived = list((sess_dir / ".archive").glob(f"{gen_key}_corrupt_*.jsonl"))
         self.assertEqual(len(archived), 1)
 
         # Monotonic compacted_through_seq even if a later compaction entry has 0.
@@ -248,7 +254,7 @@ class Phase1HardeningTests(unittest.TestCase):
                     "v": 1,
                     "type": "session_header",
                     "session_id": "s1",
-                    "thread_key": "ch_general",
+                    "thread_key": gen_key,
                     "created_at_ns": 10,
                     "capability_digest": "d",
                     "authorized_actions": [],
@@ -2165,6 +2171,596 @@ class Phase1HardeningTests(unittest.TestCase):
             self.assertIn("Baseline v1 steps", skill_file.read_text(encoding="utf-8"))
         finally:
             svc.stop()
+
+    def test_pr213_p1_double_skill_rollback_preserves_project_visibility_and_channel(
+        self,
+    ) -> None:
+        """Rolling back a company->project patched skill twice preserves private project visibility & channel."""
+        now = time_ns()
+        with write_tx(self.conn):
+            outsider_rec = workplace.hire_employee(
+                self.conn,
+                self.cid,
+                hired_by=self.founder_id,
+                display_name="NonMember",
+                title="Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "scripted",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                now_ns=now,
+            )
+            interactions.ensure_channel(
+                self.conn,
+                self.cid,
+                channel_id="priv-team",
+                kind="project",
+                name="Private Team",
+                created_by=self.founder_id,
+                visibility="members",
+                members=(self.founder_id,),
+                now_ns=now,
+            )
+        outsider_id = str(outsider_rec["principal"]["principal_id"])
+
+        # Rev 1: company-visible skill.
+        add_res = self.gateway.call(
+            self.board,
+            "skill.propose",
+            {
+                "slug": "dual-rb-skill",
+                "delta_kind": "ADD",
+                "audience_scope": "company",
+                "title": "Dual Rollback Skill",
+                "description": "Company baseline v1",
+                "instructions": "PUBLIC_COMPANY_V1",
+                "source_episode_refs": ["ep-1"],
+                "negative_triggers": ["never"],
+                "falsification_criteria": ["obsolete"],
+            },
+            call_id="rb2-add",
+        )
+        self.assertTrue(add_res.ok, add_res.error_message)
+        self.assertTrue(
+            self.gateway.call(
+                self.board,
+                "approval.decide",
+                {
+                    "approval_id": add_res.data["approval"]["approval_id"],
+                    "expected_revision": 1,
+                    "decision": "approve",
+                },
+                call_id="rb2-add-app",
+            ).ok
+        )
+
+        # Rev 2: patch into private project scope (only founder is a member).
+        patch_res = self.gateway.call(
+            self.board,
+            "skill.propose",
+            {
+                "slug": "dual-rb-skill",
+                "delta_kind": "PATCH",
+                "audience_scope": "project",
+                "channel_id": "priv-team",
+                "title": "Dual Rollback Skill",
+                "description": "Private project v2",
+                "instructions": "SECRET_PRIVATE_PROJECT_V2",
+                "source_episode_refs": ["ep-2"],
+                "negative_triggers": ["never"],
+                "falsification_criteria": ["obsolete"],
+            },
+            call_id="rb2-patch",
+        )
+        self.assertTrue(patch_res.ok, patch_res.error_message)
+        self.assertTrue(
+            self.gateway.call(
+                self.board,
+                "approval.decide",
+                {
+                    "approval_id": patch_res.data["approval"]["approval_id"],
+                    "expected_revision": 1,
+                    "decision": "approve",
+                },
+                call_id="rb2-patch-app",
+            ).ok
+        )
+
+        # Rollback #1 (rev 2 -> rev 3): restores company v1.
+        rb1 = self.gateway.call(
+            self.board,
+            "skill.rollback",
+            {
+                "slug": "dual-rb-skill",
+                "expected_revision": 2,
+                "reason": "rollback to v1",
+            },
+            call_id="rb2-rb1",
+        )
+        self.assertTrue(rb1.ok, rb1.error_message)
+        self.assertEqual(rb1.data["artifact"]["visibility"], "company")
+        self.assertIsNone(rb1.data["artifact"]["channel_id"])
+        self.assertEqual(rb1.data["resolution"]["previous_visibility"], "project")
+        self.assertEqual(rb1.data["resolution"]["previous_channel_id"], "priv-team")
+
+        # Rollback #2 (rev 3 -> rev 4): restores private project v2 AND MUST keep visibility='project', channel_id='priv-team'!
+        rb2 = self.gateway.call(
+            self.board,
+            "skill.rollback",
+            {
+                "slug": "dual-rb-skill",
+                "expected_revision": 3,
+                "reason": "restore private v2",
+            },
+            call_id="rb2-rb2",
+        )
+        self.assertTrue(rb2.ok, rb2.error_message)
+        self.assertEqual(rb2.data["artifact"]["visibility"], "project")
+        self.assertEqual(rb2.data["artifact"]["channel_id"], "priv-team")
+
+        founder_skills = interactions.list_active_skill_artifacts(
+            self.conn,
+            self.cid,
+            artifact_dir=self.root / "artifacts",
+            principal_id=self.founder_id,
+        )
+        outsider_skills = interactions.list_active_skill_artifacts(
+            self.conn,
+            self.cid,
+            artifact_dir=self.root / "artifacts",
+            principal_id=outsider_id,
+        )
+        self.assertIn("dual-rb-skill", founder_skills)
+        self.assertIn("SECRET_PRIVATE_PROJECT_V2", founder_skills["dual-rb-skill"])
+        self.assertNotIn("dual-rb-skill", outsider_skills)
+
+    def test_pr213_p2_cli_process_large_stdin_respects_deadline_and_cancel(
+        self,
+    ) -> None:
+        """Large stdin payload fed to a sleeping child obeys timeout_seconds from spawn without blocking."""
+        import sys
+        import time
+
+        from sourdough.agent.adapters.cli_process import run_sandboxed_cli_process
+
+        big_stdin = "x" * (1024 * 1024)
+        cancel = threading.Event()
+        start = time.monotonic()
+        res = run_sandboxed_cli_process(
+            [sys.executable, "-c", "import time; time.sleep(3.0)"],
+            cwd=self.root,
+            env={},
+            cancel_event=cancel,
+            timeout_seconds=0.15,
+            stdin_text=big_stdin,
+        )
+        elapsed = time.monotonic() - start
+        self.assertTrue(res.timed_out)
+        self.assertLess(elapsed, 2.0)
+
+    def test_pr213_p2_dreaming_offload_goes_to_staging_and_readable_via_stage_read(
+        self,
+    ) -> None:
+        """During Dreaming, >8 KiB stage.read output offloads into dream_staging and is readable via stage.read."""
+        from sourdough.agent.adapters.proxy_http import CompanyProxyAdapter
+        from sourdough.agent.dreamer import _StagingGatewayClient
+        from sourdough.company import CompanyLLMProxy
+
+        staging_dir = self.root / "dream_stage_offload"
+        desk_fs.ensure_private_dir(staging_dir)
+        big_session = desk_fs.ensure_private_dir(
+            staging_dir / ".harness" / "sessions", root_boundary=staging_dir
+        )
+        long_line = json.dumps({"v": 1, "type": "turn", "blob": "Z" * 12_000}) + "\n"
+        (big_session / "ch_big.jsonl").write_text(long_line, encoding="utf-8")
+
+        staging_gw = _StagingGatewayClient(staging_dir)
+        caps = staging_gw.list_capabilities()
+
+        seen_tool_contents: list[str] = []
+        turn_idx = [0]
+
+        def _fake_forward(payload: dict[str, Any], _key: str) -> dict[str, Any]:
+            turn_idx[0] += 1
+            msgs = payload.get("messages") or []
+            for m in msgs:
+                if m.get("role") == "tool":
+                    seen_tool_contents.append(str(m.get("content") or ""))
+            if turn_idx[0] == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-dream-big-1",
+                            "name": "stage.read",
+                            "arguments": {
+                                "path": ".harness/sessions/ch_big.jsonl",
+                                "offset_line": 1,
+                                "max_lines": 5,
+                            },
+                        }
+                    ],
+                    "usage": {"input_tokens": 50, "output_tokens": 10},
+                }
+            if turn_idx[0] == 2:
+                # Inspect the single-line >8KiB offloaded file via bounded character window in stage.read!
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-dream-read-offload",
+                            "name": "stage.read",
+                            "arguments": {
+                                "path": ".harness/logs/run-dream-offload/call-dream-big-1.txt",
+                                "offset_char": 0,
+                                "max_chars": 4000,
+                            },
+                        }
+                    ],
+                    "usage": {"input_tokens": 60, "output_tokens": 10},
+                }
+            return {
+                "content": "Done",
+                "tool_calls": [],
+                "usage": {"input_tokens": 40, "output_tokens": 5},
+            }
+
+        vault = InMemoryCompanyVault({"keychain:openai_api_key": "test-dream-key-123"})
+        proxy = CompanyLLMProxy(
+            vault=vault,
+            is_paused_fn=lambda *_a: False,
+            verify_run_fn=lambda *_a: {
+                "provider": "openai",
+                "model": "gpt-6.2-sol",
+                "adapter": "company_proxy",
+                "dream_model": "gpt-6-luna",
+                "dream_adapter": "company_proxy",
+            },
+            forwarders={"openai": _fake_forward},
+        )
+        url = proxy.start()
+        try:
+            adapter = CompanyProxyAdapter(
+                proxy_base_url=url, proxy_auth_token=proxy.auth_token, max_turns=4
+            )
+            desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-dream-offload")
+            item = InboxItem(
+                item_id="inb-dr-1",
+                company_id=self.cid,
+                agent_id=self.founder_id,
+                event_id="ev-dr-1",
+                topic="system:dream_due",
+                priority_tier=4,
+                resource_ref=f"desk:{self.founder_id}",
+                payload={},
+                correlation_id="corr-dr-1",
+                causation_id=None,
+                loop_depth=0,
+                run_id="run-dream-offload",
+                fencing_token=1,
+            )
+            out = adapter.run_shift(
+                item=item,
+                gateway=staging_gw,
+                desk=desk,
+                binding=RuntimeBinding(
+                    "openai", "gpt-6-luna", "company_proxy", "default"
+                ),
+                system_prompt="Dream system",
+                user_prompt="Dream user",
+                capabilities=caps,
+                cancel_event=threading.Event(),
+            )
+            self.assertEqual(out.status, "completed")
+            # Offload hint points to stage.read and saved under staging_dir (NOT live Desk).
+            self.assertTrue(
+                any(
+                    'use stage.read(path=".harness/logs/' in c
+                    for c in seen_tool_contents
+                ),
+                seen_tool_contents,
+            )
+            self.assertTrue(
+                (
+                    staging_dir
+                    / ".harness"
+                    / "logs"
+                    / "run-dream-offload"
+                    / "call-dream-big-1.txt"
+                ).is_file()
+            )
+            self.assertFalse(
+                (
+                    self.founder_desk
+                    / ".harness"
+                    / "logs"
+                    / "run-dream-offload"
+                    / "call-dream-big-1.txt"
+                ).exists()
+            )
+            # Second stage.read succeeded (ok: true) reading the offloaded file!
+            self.assertTrue(
+                any('"ok": true' in c and "ZZZZZ" in c for c in seen_tool_contents),
+                seen_tool_contents,
+            )
+        finally:
+            proxy.stop()
+
+    def test_pr213_p2_second_compaction_carries_forward_open_approval_receipts(
+        self,
+    ) -> None:
+        """A second compaction recovers open approval receipts carried on the first summary checkpoint."""
+        from sourdough.agent.compaction import (
+            extract_open_receipts,
+            summarize_turns_deterministic,
+        )
+        from sourdough.agent.sessions import make_summary_checkpoint_message
+
+        # Compaction #1 produced a checkpoint carrying an unresolved approval receipt.
+        rcpt = {
+            "approval_id": "apr-carry-42",
+            "action_pattern": "ledger.read",
+            "deferred_action": "ledger.read",
+            "deferred_args": {"limit": 10},
+        }
+        summary1 = summarize_turns_deterministic(
+            [{"role": "user", "content": "Check ledger"}], open_receipts=[rcpt]
+        )
+        cp1_structured = make_summary_checkpoint_message(
+            summary1, compacted_through_seq=1, open_receipts=[rcpt]
+        )
+        cp1_markdown_only = make_summary_checkpoint_message(
+            summary1, compacted_through_seq=1
+        )
+
+        # Compaction #2 (approval still open) MUST recover the receipt in both modes!
+        for cp in (cp1_structured, cp1_markdown_only):
+            msgs_still_open = [
+                cp,
+                {"role": "user", "content": "Another unrelated turn"},
+                {"role": "assistant", "content": "Still waiting"},
+            ]
+            carried = extract_open_receipts(msgs_still_open)
+            self.assertEqual(len(carried), 1)
+            self.assertEqual(carried[0]["approval_id"], "apr-carry-42")
+            self.assertEqual(carried[0]["deferred_action"], "ledger.read")
+            self.assertEqual(carried[0]["deferred_args"], {"limit": 10})
+
+            # Once approval:decided arrives later, the carried receipt closes cleanly!
+            msgs_decided = [
+                *msgs_still_open,
+                {
+                    "role": "user",
+                    "content": 'approval:decided {"approval_id": "apr-carry-42", "decision": "approve"}',
+                },
+            ]
+            self.assertEqual(extract_open_receipts(msgs_decided), [])
+
+    def test_pr213_p2_concurrent_desk_write_same_call_id_never_duplicates_append(
+        self,
+    ) -> None:
+        """Concurrent desk.write(append) with the same call_id reserves call_id before FS I/O so append runs once."""
+        from unittest.mock import patch
+
+        now = time_ns()
+        with write_tx(self.conn):
+            timers.TimerScheduler().tick(self.conn, self.cid, now_ns=now)
+            events.EventBus().route(
+                self.conn, self.cid, enqueue_fn=inbox.enqueue_inbox_item, now_ns=now
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=now
+            )
+        assert claimed is not None
+        item, _ = claimed
+        actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+
+        orig_write = desk_fs.write_private_file
+        entered_fs = threading.Event()
+        release_fs = threading.Event()
+
+        def _slow_write(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            entered_fs.set()
+            release_fs.wait(timeout=5.0)
+            return orig_write(*args, **kwargs)
+
+        results: list[Any] = [None, None]
+
+        def _worker(idx: int) -> None:
+            results[idx] = self.gateway.call(
+                actor,
+                "desk.write",
+                {
+                    "path": "memory/topics/concurrent-append.md",
+                    "content": "SINGLE_APPEND_LINE\n",
+                    "mode": "append",
+                },
+                call_id="desk-dup-call-1",
+            )
+
+        with patch.object(desk_fs, "write_private_file", side_effect=_slow_write):
+            t1 = threading.Thread(target=_worker, args=(0,))
+            t1.start()
+            self.assertTrue(entered_fs.wait(timeout=5.0))
+            t2 = threading.Thread(target=_worker, args=(1,))
+            t2.start()
+            t2.join(timeout=5.0)
+            release_fs.set()
+            t1.join(timeout=5.0)
+
+        self.assertTrue(results[0].ok, results[0])
+        self.assertFalse(results[1].ok)
+        self.assertEqual(results[1].code, "conflict")
+        content = (
+            self.founder_desk / "memory" / "topics" / "concurrent-append.md"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(content.count("SINGLE_APPEND_LINE"), 1)
+
+        # After settlement, replaying the exact same call_id returns cached ok response without appending again.
+        replay = self.gateway.call(
+            actor,
+            "desk.write",
+            {
+                "path": "memory/topics/concurrent-append.md",
+                "content": "SINGLE_APPEND_LINE\n",
+                "mode": "append",
+            },
+            call_id="desk-dup-call-1",
+        )
+        self.assertTrue(replay.ok, replay)
+        content_after = (
+            self.founder_desk / "memory" / "topics" / "concurrent-append.md"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(content_after.count("SINGLE_APPEND_LINE"), 1)
+
+    def test_pr213_p2_thread_key_collision_resistant_for_similar_and_long_channels(
+        self,
+    ) -> None:
+        """Distinct channel IDs (punctuation variants & long shared prefixes) produce distinct valid thread keys."""
+        k_slash = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:research/alpha",
+            payload={},
+            run_id="r1",
+        )
+        k_under = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:research_alpha",
+            payload={},
+            run_id="r2",
+        )
+        self.assertNotEqual(k_slash, k_under)
+        desk_fs.validate_safe_name(k_slash, "thread_key")
+        desk_fs.validate_safe_name(k_under, "thread_key")
+
+        long_prefix = "a" * 60
+        k_long_1 = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=f"channel:{long_prefix}-one",
+            payload={},
+            run_id="r3",
+        )
+        k_long_2 = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=f"channel:{long_prefix}-two",
+            payload={},
+            run_id="r4",
+        )
+        self.assertNotEqual(k_long_1, k_long_2)
+        self.assertLessEqual(len(k_long_1), 64)
+        self.assertLessEqual(len(k_long_2), 64)
+        desk_fs.validate_safe_name(k_long_1, "thread_key")
+        desk_fs.validate_safe_name(k_long_2, "thread_key")
+
+    def test_pr213_p2_incomplete_multi_file_dream_commit_recovers_atomically(
+        self,
+    ) -> None:
+        """Failure mid-Dream commit rolls back all files immediately, and crashed pending_commit.json recovers on Desk open."""
+        from unittest.mock import patch
+
+        from sourdough.agent.dreamer import (
+            _atomic_commit_staging,
+            _capture_live_baseline_nolock,
+            _prepare_staging_snapshot,
+            recover_incomplete_dream_commit,
+        )
+
+        # 1. Mid-commit I/O failure on file #2 restores file #1 cleanly!
+        desk_dir = self.root / "desks" / "dream-crash-test"
+        desk_fs.ensure_private_dir(desk_dir)
+        desk_fs.write_private_file(desk_dir, "MEMORY.md", "# Old Index\n- baseline\n")
+        desk_fs.write_private_file(
+            desk_dir, "memory/topics/alpha.md", "# Alpha\nOLD_ALPHA_CONTENT\n"
+        )
+        desk_fs.write_private_file(
+            desk_dir, "memory/topics/beta.md", "# Beta\nOLD_BETA_CONTENT\n"
+        )
+
+        staging_dir = (
+            desk_dir / ".harness" / "scratch" / "run-crash-1" / "dream_staging"
+        )
+        baseline_hashes, pre_non_task, pre_daily, _ep, _sess = (
+            _prepare_staging_snapshot(desk_dir, staging_dir, last_dream_at_ns=0)
+        )
+        desk_fs.write_private_file(
+            staging_dir, "memory/topics/alpha.md", "# Alpha\nNEW_ALPHA_CONTENT\n"
+        )
+        desk_fs.write_private_file(
+            staging_dir, "memory/topics/beta.md", "# Beta\nNEW_BETA_CONTENT\n"
+        )
+
+        orig_atomic = desk_fs.write_text_atomic
+        live_beta_target = (desk_dir / "memory" / "topics" / "beta.md").absolute()
+        failed_once = [False]
+
+        def _fail_on_beta(root_p: Path, target_p: Path, text: str) -> None:
+            if target_p.absolute() == live_beta_target and not failed_once[0]:
+                failed_once[0] = True
+                raise OSError("Simulated disk failure on second file")
+            orig_atomic(root_p, target_p, text)
+
+        with patch.object(desk_fs, "write_text_atomic", side_effect=_fail_on_beta):
+            committed, reason, ver = _atomic_commit_staging(
+                desk_dir,
+                staging_dir,
+                run_id="run-crash-1",
+                baseline_hashes=baseline_hashes,
+                pre_non_task_bytes=pre_non_task,
+                pre_daily_sizes=pre_daily,
+                occurred_at_ns=time_ns(),
+            )
+        self.assertFalse(committed)
+        self.assertIn("commit_failed:OSError", reason)
+        self.assertIsNone(ver)
+        # File #1 (alpha.md) MUST be rolled back to OLD_ALPHA_CONTENT, not left mixed!
+        self.assertIn(
+            "OLD_ALPHA_CONTENT",
+            (desk_dir / "memory" / "topics" / "alpha.md").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "OLD_BETA_CONTENT",
+            (desk_dir / "memory" / "topics" / "beta.md").read_text(encoding="utf-8"),
+        )
+        self.assertFalse(
+            (desk_dir / ".harness" / "versions" / "pending_commit.json").exists()
+        )
+
+        # 2. Simulated SIGKILL leaving pending_commit.json + partial file + orphan file recovers on LocalDeskHandle.open_for_run!
+        versions_dir = desk_dir / ".harness" / "versions"
+        snap_dirs = sorted(d for d in versions_dir.iterdir() if d.is_dir())
+        self.assertGreaterEqual(len(snap_dirs), 1)
+        snap_id = snap_dirs[-1].name
+        # Corrupt live state as if SIGKILL happened mid-commit.
+        (desk_dir / "memory" / "topics" / "alpha.md").write_text(
+            "HALF_WRITTEN_NEW_ALPHA\n", encoding="utf-8"
+        )
+        (desk_dir / "memory" / "topics" / "stray-new.md").write_text(
+            "STRAY_PARTIAL_FILE\n", encoding="utf-8"
+        )
+        (versions_dir / "pending_commit.json").write_text(
+            json.dumps({"version_id": snap_id, "run_id": "run-sigkill"}),
+            encoding="utf-8",
+        )
+
+        _ = LocalDeskHandle.open_for_run(desk_dir, "run-reopen-1")
+        self.assertFalse((versions_dir / "pending_commit.json").exists())
+        self.assertIn(
+            "OLD_ALPHA_CONTENT",
+            (desk_dir / "memory" / "topics" / "alpha.md").read_text(encoding="utf-8"),
+        )
+        self.assertFalse((desk_dir / "memory" / "topics" / "stray-new.md").exists())
+        self.assertIsNone(recover_incomplete_dream_commit(desk_dir))
+        _ = _capture_live_baseline_nolock
 
 
 if __name__ == "__main__":

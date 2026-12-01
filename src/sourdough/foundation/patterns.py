@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from hashlib import sha256
 from typing import Any
 
 from ..errors import DomainRefused
@@ -104,6 +105,14 @@ def _safe_thread_slug(raw: str) -> str:
     return cleaned[:54]
 
 
+def _hashed_thread_key(prefix: str, raw: str) -> str:
+    """Build a bounded, collision-resistant SAFE_NAME_RE thread key from the full raw identifier."""
+    raw_str = (raw or "").strip()
+    digest = sha256(raw_str.encode("utf-8")).hexdigest()[:12]
+    slug = _safe_thread_slug(raw_str)[:42]
+    return f"{prefix}_{slug}_{digest}"
+
+
 def derive_thread_key(
     *,
     topic: str,
@@ -116,7 +125,7 @@ def derive_thread_key(
     clean_ref = (resource_ref or "").strip()
     if clean_topic == "message:posted" and clean_ref.startswith("channel:"):
         channel_id = clean_ref[len("channel:") :]
-        return f"ch_{_safe_thread_slug(channel_id)}"
+        return _hashed_thread_key("ch", channel_id)
     if clean_topic == "approval:decided" and isinstance(payload, Mapping):
         event_payload = payload.get("event_payload")
         req_payload: Any = None
@@ -131,7 +140,7 @@ def derive_thread_key(
                     return validate_safe_name(origin.strip(), "origin_thread_key")
                 except DomainRefused:
                     pass
-    return f"shift_{_safe_thread_slug(run_id)}"
+    return _hashed_thread_key("shift", run_id)
 
 
 def normalize_provider_name(raw: str) -> str:
