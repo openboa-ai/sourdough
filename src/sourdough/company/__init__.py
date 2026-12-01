@@ -2,6 +2,7 @@
 
 from . import (
     access,
+    bundles,
     dreaming,
     events,
     inbox,
@@ -32,6 +33,7 @@ __all__ = [
     "InMemoryCompanyVault",
     "WebBridgeInfo",
     "access",
+    "bundles",
     "default_socket_path",
     "dreaming",
     "events",
