@@ -43,6 +43,19 @@ _PROVIDER_VAULT_REFS: dict[str, tuple[str, ...]] = {
     "gemini": ("keychain:gemini_api_key", "envref:GEMINI_API_KEY"),
 }
 
+_PROVIDER_ALIASES: dict[str, str] = {
+    "google_gemini_cli": "gemini",
+    "gemini_cli": "gemini",
+    "google": "gemini",
+    "openai_codex_cli": "openai",
+    "codex_cli": "openai",
+}
+
+
+def _normalize_proxy_provider(raw: str) -> str:
+    clean = (raw or "").strip().lower()
+    return _PROVIDER_ALIASES.get(clean, clean)
+
 
 class _LoopbackProxyServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -659,8 +672,8 @@ class CompanyLLMProxy:
                         self._send_json(403, {"error": "run_fenced"})
                         return False
                     if isinstance(verified, Mapping):
-                        pinned_provider = (
-                            str(verified.get("provider") or "").strip().lower()
+                        pinned_provider = _normalize_proxy_provider(
+                            str(verified.get("provider") or "")
                         )
                         pinned_model = str(verified.get("model") or "").strip()
                         pinned_adapter = (
@@ -672,7 +685,9 @@ class CompanyLLMProxy:
                         if pinned_adapter and pinned_adapter != expected_adapter:
                             self._send_json(403, {"error": "binding_adapter_mismatch"})
                             return False
-                        if pinned_provider != requested_provider.strip().lower():
+                        if pinned_provider != _normalize_proxy_provider(
+                            requested_provider
+                        ):
                             self._send_json(403, {"error": "binding_provider_mismatch"})
                             return False
                         if pinned_model != requested_model.strip():

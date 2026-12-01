@@ -1093,24 +1093,29 @@ class TradingDomain:
                 (now, ctx.company_id, book_id),
             )
 
-        intents: list[JournalIntent] = [
-            JournalIntent(
-                entry_kind="settlement",
-                account=inv_acct,
-                currency=currency,
-                amount_minor=inv_leg,
-                reference_id=fill_id,
-                metadata={"order_id": order_id, "instrument_id": instrument_id},
-            ),
-            JournalIntent(
-                entry_kind="settlement",
-                account=cash_acct,
-                currency=currency,
-                amount_minor=cash_notional_leg,
-                reference_id=fill_id,
-                metadata={"order_id": order_id, "instrument_id": instrument_id},
-            ),
-        ]
+        intents: list[JournalIntent] = []
+        if inv_leg != 0:
+            intents.append(
+                JournalIntent(
+                    entry_kind="settlement",
+                    account=inv_acct,
+                    currency=currency,
+                    amount_minor=inv_leg,
+                    reference_id=fill_id,
+                    metadata={"order_id": order_id, "instrument_id": instrument_id},
+                )
+            )
+        if cash_notional_leg != 0:
+            intents.append(
+                JournalIntent(
+                    entry_kind="settlement",
+                    account=cash_acct,
+                    currency=currency,
+                    amount_minor=cash_notional_leg,
+                    reference_id=fill_id,
+                    metadata={"order_id": order_id, "instrument_id": instrument_id},
+                )
+            )
         if realized_pnl_leg != 0:
             intents.append(
                 JournalIntent(

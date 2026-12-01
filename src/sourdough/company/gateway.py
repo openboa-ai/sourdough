@@ -835,7 +835,8 @@ class CompanyGateway:
         self._on_pause_interrupt = on_pause_interrupt
         self._on_desk_sync = on_desk_sync
         self._db_lock = db_lock or threading.RLock()
-        self._connectors: dict[str, Connector] = {}
+        self._connectors_by_id: dict[str, Connector] = {}
+        self._connectors_by_env: dict[tuple[str, str, str], Connector] = {}
         self._domains: dict[str, Domain] = {}
         self._domain_actions: dict[str, tuple[str, DomainActionSpec]] = {}
         self._domain_projections: dict[tuple[str, str], DomainProjectionSpec] = {}
@@ -886,7 +887,6 @@ class CompanyGateway:
         plugin_name = (connector.plugin_name or "").strip()
         if not plugin_name:
             raise DomainRefused("Connector plugin_name must be non-empty")
-        self._connectors[plugin_name] = connector
         ts = now_ns if now_ns is not None else time_ns()
         with self._write_tx():
             existing = self._conn.execute(
@@ -937,6 +937,8 @@ class CompanyGateway:
                         ts,
                     ),
                 )
+            self._connectors_by_id[cid] = connector
+            self._connectors_by_env[(company_id, plugin_name, environment)] = connector
             row = self._conn.execute(
                 "SELECT * FROM connector WHERE company_id = ? AND connector_id = ?",
                 (company_id, cid),
@@ -2599,17 +2601,11 @@ class CompanyGateway:
                             )
                         data = {"drafts": drafts}
                 elif action == "domain.projection.read":
-                    dname = str(args["domain_name"])
-                    pid = str(args["projection_id"])
-                    params = args.get("params") or {}
-                    proj_data = self.read_domain_projection(
-                        company_id, dname, pid, params
-                    )
-                    data = {
-                        "domain_name": dname,
-                        "projection_id": pid,
-                        "projection": dict(proj_data),
-                    }
+                    # Validate required arguments inside tx; execute projection reader strictly
+                    # outside _write_tx() / _db_lock below so outbound quote I/O never blocks Pause.
+                    _ = str(args["domain_name"])
+                    _ = str(args["projection_id"])
+                    data = {}
                 elif action == "ledger.read":
                     data = {
                         "balances": ledger.read_account_balances(
@@ -2625,7 +2621,7 @@ class CompanyGateway:
                 else:
                     raise DomainRefused(f"Unhandled core action: {action}")
 
-                if action != "reconcile.outbox":
+                if action not in ("reconcile.outbox", "domain.projection.read"):
                     redacted_data = self._vault.scrub_value(data)
                     resp = GatewayResponse(
                         ok=True, call_id=call_id, code="ok", data=redacted_data
@@ -2668,6 +2664,101 @@ class CompanyGateway:
                 message=str(exc),
                 now_ns=now_ns,
             )
+
+        if action == "domain.projection.read":
+            dname = str(args["domain_name"])
+            pid = str(args["projection_id"])
+            params = args.get("params") or {}
+            try:
+                proj_data = self.read_domain_projection(company_id, dname, pid, params)
+            except AuthorizationRefused as exc:
+                return self._fail_and_audit(
+                    actor,
+                    action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="policy_denied",
+                    decision="deny",
+                    message=str(exc),
+                    now_ns=now_ns,
+                )
+            except (
+                ConflictRefused,
+                DomainRefused,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                return self._fail_and_audit(
+                    actor,
+                    action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="invalid_args",
+                    decision="error",
+                    message=str(exc),
+                    now_ns=now_ns,
+                )
+            redacted_data = self._vault.scrub_value(
+                {
+                    "domain_name": dname,
+                    "projection_id": pid,
+                    "projection": dict(proj_data),
+                }
+            )
+            with self._write_tx():
+                gate_now = time_ns()
+                gate_denied = self._revalidate_execution_gate_locked(
+                    actor=actor,
+                    action=action,
+                    rbac_action=rbac_action,
+                    is_write_sink=is_write_sink,
+                    call_id=call_id,
+                    resource_ref=resource_ref,
+                    now_ns=gate_now,
+                )
+                if gate_denied is not None:
+                    denied_resp, decision = gate_denied
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                        (company_id, call_id),
+                    ).fetchone()
+                    if exists is None:
+                        self._insert_gateway_call_row(
+                            company_id=company_id,
+                            call_id=call_id,
+                            actor=actor,
+                            action=action,
+                            resource_ref=resource_ref,
+                            decision=decision,
+                            effect_state="none",
+                            dispatch_count=0,
+                            idempotency_key=None,
+                            args=args,
+                            response=denied_resp,
+                            now_ns=gate_now,
+                        )
+                    return denied_resp
+                resp = GatewayResponse(
+                    ok=True, call_id=call_id, code="ok", data=redacted_data
+                )
+                self._insert_gateway_call_row(
+                    company_id=company_id,
+                    call_id=call_id,
+                    actor=actor,
+                    action=action,
+                    resource_ref=resource_ref,
+                    decision="allow",
+                    effect_state="settled",
+                    dispatch_count=0,
+                    idempotency_key=None,
+                    args=args,
+                    response=resp,
+                    now_ns=gate_now,
+                )
+            return resp
 
         if action == "reconcile.outbox":
             reconciled = self.reconcile_outbox(company_id)
@@ -2772,7 +2863,7 @@ class CompanyGateway:
                     ledger.post_balanced_journal(
                         self._conn,
                         company_id,
-                        idempotency_key=effective_key,
+                        idempotency_key=f"dom:{domain_name}:{effective_key}",
                         legs=settlement.journal_intents,
                         actor_id=actor.principal_id,
                         run_id=actor.run_id,
@@ -2859,6 +2950,20 @@ class CompanyGateway:
     # STAGE 5C: TWO-PHASE BOUNDARY A / B / C EXTERNAL CONNECTOR DISPATCH
     # ------------------------------------------------------------------
 
+    def _resolve_connector_instance(
+        self,
+        *,
+        company_id: str,
+        connector_id: str | None,
+        plugin_name: str,
+        environment: str,
+    ) -> Connector | None:
+        if connector_id:
+            by_id = self._connectors_by_id.get(connector_id)
+            if by_id is not None:
+                return by_id
+        return self._connectors_by_env.get((company_id, plugin_name, environment))
+
     def _dispatch_two_phase_domain(
         self,
         *,
@@ -2878,19 +2983,7 @@ class CompanyGateway:
         assert spec.connector_plugin is not None
         assert spec.connector_operation is not None
         company_id = actor.company_id
-        connector = self._connectors.get(spec.connector_plugin)
-        if connector is None:
-            return self._fail_and_audit(
-                actor,
-                spec.action,
-                call_id,
-                resource_ref,
-                args,
-                code="internal_error",
-                decision="error",
-                message=f"Connector plugin not registered: {spec.connector_plugin}",
-                now_ns=now_ns,
-            )
+        connector: Connector | None = None
 
         # Boundary A: Check external idempotency BEFORE domain prepare mutates state,
         # then prepare & record effect_state='prepared' atomically.
@@ -3018,6 +3111,16 @@ class CompanyGateway:
                 if conn_row is None:
                     raise DomainRefused(
                         f"No active connector for ({spec.connector_plugin}, {prepared.environment})"
+                    )
+                connector = self._resolve_connector_instance(
+                    company_id=company_id,
+                    connector_id=str(conn_row["connector_id"]),
+                    plugin_name=spec.connector_plugin,
+                    environment=prepared.environment,
+                )
+                if connector is None:
+                    raise DomainRefused(
+                        f"Connector plugin not registered for ({spec.connector_plugin}, {prepared.environment})"
                     )
                 budget_limit = conn_row["budget_limit_minor"]
                 if budget_limit is not None:
@@ -3330,7 +3433,7 @@ class CompanyGateway:
                 ledger.post_balanced_journal(
                     self._conn,
                     company_id,
-                    idempotency_key=idempotency_key,
+                    idempotency_key=f"ext:{domain_name}:{idempotency_key}",
                     legs=attributed_legs,
                     actor_id=actor.principal_id,
                     run_id=actor.run_id,
@@ -3458,9 +3561,6 @@ class CompanyGateway:
                         }
                     )
                     continue
-            connector = self._connectors.get(spec.connector_plugin)
-            if connector is None:
-                continue
             dispatched_connector_id = row["connector_id"]
             if not dispatched_connector_id:
                 continue
@@ -3471,6 +3571,14 @@ class CompanyGateway:
                     (company_id, str(dispatched_connector_id)),
                 ).fetchone()
             if conn_row is None:
+                continue
+            connector = self._resolve_connector_instance(
+                company_id=company_id,
+                connector_id=str(conn_row["connector_id"]),
+                plugin_name=spec.connector_plugin,
+                environment=str(conn_row["environment"]),
+            )
+            if connector is None:
                 continue
             vault_ref = conn_row["vault_key_ref"]
             try:

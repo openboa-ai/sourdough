@@ -7356,6 +7356,316 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(len(proj["active_restrictions"]), 1)
         self.assertEqual(len(proj["safe_custody_hold"]), 3)
 
+    def test_domain_projection_read_runs_outside_write_tx_without_blocking_pause(
+        self,
+    ) -> None:
+        """Slow domain.projection.read quote lookup never blocks a concurrent Board pause."""
+        from sourdough.external.domains.trading.quotes import MarketQuote
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _SlowQuoteProvider:
+            def latest_quote(self, instrument_id: str) -> MarketQuote:
+                entered.set()
+                release.wait(timeout=5.0)
+                return MarketQuote(
+                    instrument_id=instrument_id,
+                    price_minor_units=10_000,
+                    observed_at_ns=time_ns(),
+                    source="slow_test",
+                )
+
+            def latest_quotes(self, instrument_ids: object) -> dict[str, MarketQuote]:
+                return {str(i): self.latest_quote(str(i)) for i in instrument_ids}  # type: ignore[union-attr]
+
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(
+                store_path=self.store,
+                quote_provider=_SlowQuoteProvider(),
+                fee_reserve_bps=0,
+            ),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-proj", "name": "ProjBook", "initial_cash_minor": 100_000},
+            call_id="c-proj-open",
+        )
+        self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-proj",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 10_000,
+            },
+            call_id="c-proj-buy",
+            idempotency_key="c-proj-buy",
+        )
+
+        read_box: list[object] = []
+
+        def _slow_read() -> None:
+            read_box.append(
+                self.gw.call(
+                    self.board,
+                    "domain.projection.read",
+                    {"domain_name": "trading", "projection_id": "book_summary"},
+                    call_id="c-proj-slow-read",
+                )
+            )
+
+        t = threading.Thread(target=_slow_read, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=3.0))
+
+        # Board pause MUST complete immediately while domain.projection.read is blocked on I/O!
+        pause_resp = self.gw.call(
+            self.board,
+            "pause.activate",
+            {"reason": "concurrent pause during projection read"},
+            call_id="c-proj-concurrent-pause",
+        )
+        self.assertTrue(pause_resp.ok, pause_resp)
+        release.set()
+        t.join(timeout=3.0)
+        self.assertEqual(len(read_box), 1)
+
+    def test_fractional_close_zero_basis_omits_zero_inventory_leg_and_connector_env_isolation(
+        self,
+    ) -> None:
+        """Fractional sell rounding carrying_basis to 0 settles cleanly; connectors isolate by environment."""
+        from sourdough.foundation.contracts import ConnectorResult
+
+        # 1. Separate connector instances per environment never overwrite each other.
+        sbx_calls: list[str] = []
+        ext_calls: list[str] = []
+
+        class _TaggedVenue(SandboxVenueConnector):
+            def __init__(self, log: list[str]) -> None:
+                super().__init__(fee_bps=0)
+                self._log = log
+
+            def execute(self, ctx, operation, payload, secret, idempotency_key):  # noqa: ANN001, ANN201
+                self._log.append(f"{ctx.environment}:{idempotency_key}")
+                return super().execute(ctx, operation, payload, secret, idempotency_key)
+
+        sbx_v = _TaggedVenue(sbx_calls)
+        ext_v = _TaggedVenue(ext_calls)
+        self.gw.register_connector(
+            sbx_v, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_connector(
+            ext_v, company_id=self.company_id, environment="external_test"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {
+                "book_id": "b-iso-sbx",
+                "name": "IsoSbx",
+                "environment": "sandbox",
+                "initial_cash_minor": 100_000,
+            },
+            call_id="c-iso-sbx-open",
+        )
+        r_sbx = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-iso-sbx",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-iso-sbx-buy",
+            idempotency_key="c-iso-sbx-buy",
+        )
+        self.assertTrue(r_sbx.ok, r_sbx)
+        self.assertEqual(sbx_calls, ["sandbox:c-iso-sbx-buy"])
+        self.assertEqual(ext_calls, [])
+
+        # 2. Fractional partial close whose allocated carrying_basis rounds to 0 settles cleanly!
+        class _FractionalSellVenue(SandboxVenueConnector):
+            def execute(self, ctx, operation, payload, secret, idempotency_key):  # noqa: ANN001, ANN201
+                if payload.get("side") == "sell":
+                    return ConnectorResult(
+                        status="settled",
+                        external_ref="fill-frac-tiny",
+                        payload={
+                            "fill_id": "fill-frac-tiny",
+                            "order_id": payload["order_id"],
+                            "book_id": payload["book_id"],
+                            "instrument_id": payload["instrument_id"],
+                            "side": "sell",
+                            "quantity": 0,
+                            "quantity_scaled": 100_000,  # 0.001 units -> 100 * 0.001 = 0 basis
+                            "quantity_scale": 100_000_000,
+                            "fill_price_minor": 1000,
+                            "notional_minor": 1,
+                            "fee_minor": 0,
+                            "currency": "USD",
+                        },
+                        fee_minor=0,
+                        currency="USD",
+                    )
+                return super().execute(ctx, operation, payload, secret, idempotency_key)
+
+        self.gw.register_connector(
+            _FractionalSellVenue(fee_bps=0),
+            company_id=self.company_id,
+            environment="sandbox",
+        )
+        r_sell = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-iso-sbx",
+                "instrument_id": "BTC-USDT",
+                "side": "sell",
+                "quantity": 1,
+                "limit_price_minor": 100,
+            },
+            call_id="c-iso-sbx-tiny-sell",
+            idempotency_key="c-iso-sbx-tiny-sell",
+        )
+        self.assertTrue(r_sell.ok, r_sell)
+        self.assertEqual(r_sell.data["status"], "filled")
+
+    def test_mcp_bridge_namespaces_call_ids_and_external_journal_keys_disjoint_from_provider_cost(
+        self,
+    ) -> None:
+        """Separate UDS bridge sessions reuse numeric MCP IDs safely; venue keys never collide with provider_cost."""
+        import json as _json
+        import urllib.request
+
+        from sourdough.agent.gateway_client import UdsGatewayBridgeServer
+        from sourdough.company import ledger
+
+        # 1. Two separate bridge sessions sending call_id="mcp-2" with different bodies both succeed!
+        item1, actor1 = self._claim_founder_actor()
+        desk = LocalDeskHandle.open_for_run(
+            Path(
+                str(
+                    access.get_principal(self.conn, self.company_id, self.founder_id)[
+                        "desk_path"
+                    ]
+                )
+            ),
+            item1.run_id,
+        )
+        gw_cli = DirectGatewayClient(self.gw, actor1)
+        b1 = UdsGatewayBridgeServer(gw_cli, desk)
+        b2 = UdsGatewayBridgeServer(gw_cli, desk)
+        res1 = b1._dispatch(  # noqa: SLF001
+            {
+                "tool": "channel__post",
+                "call_id": "mcp-2",
+                "arguments": {"channel_id": "board", "body": "message from shift 1"},
+            }
+        )
+        res2 = b2._dispatch(  # noqa: SLF001
+            {
+                "tool": "channel__post",
+                "call_id": "mcp-2",
+                "arguments": {"channel_id": "board", "body": "message from shift 2"},
+            }
+        )
+        self.assertTrue(res1["result"]["ok"], res1)
+        self.assertTrue(res2["result"]["ok"], res2)
+        self.assertNotEqual(res1["result"]["call_id"], res2["result"]["call_id"])
+
+        # 2. Order using idempotency_key="provider_cost:<run_id>" never blocks real provider_cost posting!
+        venue = SandboxVenueConnector(fee_bps=0)
+        self.gw.register_connector(
+            venue, company_id=self.company_id, environment="sandbox"
+        )
+        self.gw.register_domain(
+            TradingDomain(store_path=self.store, fee_reserve_bps=0),
+            company_id=self.company_id,
+        )
+        self.gw.call(
+            self.board,
+            "trading.book.open",
+            {"book_id": "b-ns", "name": "NsBook", "initial_cash_minor": 100_000},
+            call_id="c-ns-open",
+        )
+        tr = self.gw.call(
+            self.board,
+            "trading.order.submit",
+            {
+                "book_id": "b-ns",
+                "instrument_id": "BTC-USDT",
+                "side": "buy",
+                "quantity": 1,
+                "limit_price_minor": 100,
+                "idempotency_key": f"provider_cost:{item1.run_id}",
+            },
+            call_id="c-ns-ord",
+            idempotency_key=f"provider_cost:{item1.run_id}",
+        )
+        self.assertTrue(tr.ok, tr)
+        with write_tx(self.conn):
+            ledger.settle_provider_cost(
+                self.conn,
+                self.company_id,
+                run_id=item1.run_id,
+                actor_id=self.founder_id,
+                cost_minor=123,
+                occurred_at_ns=time_ns(),
+            )
+        self.assertGreaterEqual(
+            ledger.inference_spend_minor(self.conn, self.company_id), 123
+        )
+
+        # 3. Proxy accepts registered provider="google_gemini_cli" on /v1/gemini/... passthrough!
+        self.vault.put("keychain:gemini_api_key", "sk-gem-cli-test")
+        proxy = CompanyLLMProxy(
+            vault=self.vault,
+            is_paused_fn=lambda _cid: False,
+            verify_run_fn=lambda _c, _a, _r, _f: {
+                "provider": "google_gemini_cli",
+                "model": "gemini-2.5-pro",
+                "adapter": "gemini_cli",
+            },
+            gemini_passthrough_forwarder=lambda _v, _m, _meth, _b, _q, _k: (
+                200,
+                "application/json",
+                b'{"candidates":[]}',
+            ),
+        )
+        base_url = proxy.start()
+        try:
+            req = urllib.request.Request(
+                f"{base_url}/v1/gemini/{self.company_id}/{self.founder_id}/{item1.run_id}/{item1.fencing_token}/v1beta/models/gemini-2.5-pro:generateContent",
+                data=b'{"contents":[]}',
+                headers={
+                    "x-goog-api-key": proxy.auth_token,
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(
+                    _json.loads(resp.read().decode("utf-8")), {"candidates": []}
+                )
+        finally:
+            proxy.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

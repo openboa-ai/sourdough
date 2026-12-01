@@ -126,6 +126,7 @@ class UdsGatewayBridgeServer:
         if len(os.fsencode(self._sock_path)) > _SOCKET_PATH_LIMIT:
             raise DomainRefused("Gateway UDS path exceeds platform 103-byte limit")
         self._manifest_path = self._dir / f"{uuid4().hex[:12]}.tools.json"
+        self._session_id = uuid4().hex[:12]
         self._server_sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -309,7 +310,12 @@ class UdsGatewayBridgeServer:
             }
         raw_tool = str(request.get("tool") or "").strip()
         tool = self._mcp_to_action.get(raw_tool, raw_tool.replace("__", "."))
-        call_id = str(request.get("call_id") or f"uds-{uuid4().hex}")
+        raw_call_id = str(request.get("call_id") or "").strip()
+        call_id = (
+            f"uds:{self._session_id}:{raw_call_id}"
+            if raw_call_id
+            else f"uds:{self._session_id}:{uuid4().hex[:12]}"
+        )
         raw_args = request.get("arguments")
         args = raw_args if isinstance(raw_args, dict) else {}
         if not tool:
