@@ -161,14 +161,80 @@ class SessionRouteDecision:
     compacted_through_seq: int = 0
 
 
-def _truncate_text_preserving_trailers(text: str, max_chars: int) -> str:
+def _extract_receipt_trailer_from_tool_content(content: str) -> str | None:
+    """Extract a compact durable receipt trailer from a non-offloaded JSON tool message, if it contains data.approval."""
+    if not content:
+        return None
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    data = parsed.get("data")
+    if not isinstance(data, Mapping) or not isinstance(data.get("approval"), Mapping):
+        return None
+    apr = data["approval"]
+    aid = str(apr.get("approval_id") or "").strip()
+    if not aid:
+        return None
+    status = str(apr.get("status") or "open")
+    if status != "open":
+        payload = json.dumps(
+            {"approval_id": aid}, sort_keys=True, ensure_ascii=False
+        ).replace("-->", "--\\u003e")
+        return f"<!-- sourdough:closed_receipt {payload} -->"
+    pl = apr.get("payload") if isinstance(apr.get("payload"), Mapping) else {}
+    raw_entry: dict[str, Any] = {"approval_id": aid}
+    if pl.get("deferred_action"):
+        raw_entry["deferred_action"] = pl["deferred_action"]
+    if pl.get("deferred_args") is not None:
+        raw_entry["deferred_args"] = pl["deferred_args"]
+    if pl.get("action_pattern"):
+        raw_entry["action_pattern"] = pl["action_pattern"]
+    compact = _compact_receipt_entry(raw_entry, arg_char_limit=128)
+    payload = json.dumps(compact, sort_keys=True, ensure_ascii=False).replace(
+        "-->", "--\\u003e"
+    )
+    if len(payload.encode("utf-8")) > 512:
+        compact = _compact_receipt_entry(raw_entry, arg_char_limit=None)
+        payload = json.dumps(compact, sort_keys=True, ensure_ascii=False).replace(
+            "-->", "--\\u003e"
+        )
+    return f"<!-- sourdough:open_receipt {payload} -->"
+
+
+def _collect_trailers_from_messages(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+    trailers: list[str] = []
+    for m in messages:
+        content = str(m.get("content") or "")
+        for line in content.splitlines():
+            s = line.strip()
+            if s.startswith("<!-- sourdough:") and s.endswith("-->"):
+                trailers.append(s)
+        if m.get("role") == "tool":
+            extracted = _extract_receipt_trailer_from_tool_content(content)
+            if extracted:
+                trailers.append(extracted)
+    return list(dict.fromkeys(trailers))
+
+
+def _truncate_text_preserving_trailers(
+    text: str,
+    max_chars: int,
+    *,
+    extra_trailers: Sequence[str] = (),
+) -> str:
     if len(text) <= max_chars:
         return text
     trailers = [
-        line
+        line.strip()
         for line in text.splitlines()
         if line.strip().startswith("<!-- sourdough:") and line.strip().endswith("-->")
     ]
+    for tr in extra_trailers:
+        if tr and tr not in trailers:
+            trailers.append(tr)
     suffix = "\n" + _SESSION_RECORD_TRUNC_SUFFIX
     if trailers:
         suffix += "\n" + "\n".join(trailers)
@@ -284,6 +350,19 @@ def _bound_record_bytes(
 
     bounded: dict[str, Any] = dict(entry)
 
+    # Pre-extract durable receipt trailers from non-offloaded JSON tool results BEFORE any truncation
+    # so shrinking tool JSON can never drop pending/closed approval metadata.
+    orig_msgs = entry.get("messages")
+    tool_trailers_by_idx: dict[int, tuple[str, ...]] = {}
+    if isinstance(orig_msgs, list):
+        for idx, m in enumerate(orig_msgs):
+            if isinstance(m, Mapping) and m.get("role") == "tool":
+                tr = _extract_receipt_trailer_from_tool_content(
+                    str(m.get("content") or "")
+                )
+                if tr:
+                    tool_trailers_by_idx[idx] = (tr,)
+
     # Pass 1: shrink free-text payloads and tool_call argument blobs WITHOUT dropping any tool_call IDs
     # or dropping any pending approval receipts.
     for char_limit in (32_768, 8_192, 2_048, 512, 128):
@@ -298,13 +377,15 @@ def _bound_record_bytes(
         msgs = bounded.get("messages")
         if isinstance(msgs, list):
             new_msgs: list[dict[str, Any]] = []
-            for m in msgs:
+            for idx, m in enumerate(msgs):
                 if not isinstance(m, Mapping):
                     continue
                 m_copy = dict(m)
                 if isinstance(m_copy.get("content"), str):
                     m_copy["content"] = _truncate_text_preserving_trailers(
-                        m_copy["content"], char_limit
+                        m_copy["content"],
+                        char_limit,
+                        extra_trailers=tool_trailers_by_idx.get(idx, ()),
                     )
                 tcs = m_copy.get("tool_calls")
                 if isinstance(tcs, list):
@@ -355,13 +436,30 @@ def _bound_record_bytes(
             if len(raw) <= max_bytes:
                 return raw
 
-    # Pass 3: drop/collapse whole atomic interaction groups so assistant(tool_calls) and tool results NEVER split.
+    # Pass 3: drop/collapse whole atomic interaction groups so assistant(tool_calls) and tool results NEVER split,
+    # while carrying forward every receipt trailer from dropped or collapsed groups.
     if isinstance(bounded.get("messages"), list):
         groups = _partition_atomic_message_groups(bounded["messages"])
+        dropped_trailers: list[str] = []
         # Drop oldest whole groups until the record fits.
         while len(groups) > 1:
-            groups = groups[1:]
-            bounded["messages"] = [m for grp in groups for m in grp]
+            dropped = groups.pop(0)
+            for tr in _collect_trailers_from_messages(dropped):
+                if tr not in dropped_trailers:
+                    dropped_trailers.append(tr)
+            prefix_msgs: list[dict[str, Any]] = (
+                [
+                    {
+                        "role": "assistant",
+                        "content": _SESSION_RECORD_TRUNC_SUFFIX
+                        + "\n"
+                        + "\n".join(dropped_trailers),
+                    }
+                ]
+                if dropped_trailers
+                else []
+            )
+            bounded["messages"] = [*prefix_msgs, *(m for grp in groups for m in grp)]
             raw = (
                 json.dumps(
                     bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -372,7 +470,15 @@ def _bound_record_bytes(
                 return raw
         # If the single remaining group itself exceeds max_bytes, collapse the entire group cleanly.
         if groups:
-            bounded["messages"] = [_collapse_group_to_summary_msg(groups[-1])]
+            collapsed = _collapse_group_to_summary_msg(groups[-1])
+            if dropped_trailers:
+                existing_lines = set(str(collapsed["content"]).splitlines())
+                extra = [t for t in dropped_trailers if t not in existing_lines]
+                if extra:
+                    collapsed["content"] = (
+                        str(collapsed["content"]) + "\n" + "\n".join(extra)
+                    )
+            bounded["messages"] = [collapsed]
             raw = (
                 json.dumps(
                     bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -381,9 +487,10 @@ def _bound_record_bytes(
             ).encode("utf-8")
             if len(raw) <= max_bytes:
                 return raw
-        bounded["messages"] = [
-            {"role": "assistant", "content": _SESSION_RECORD_TRUNC_SUFFIX}
-        ]
+        fallback_content = _SESSION_RECORD_TRUNC_SUFFIX
+        if dropped_trailers:
+            fallback_content += "\n" + "\n".join(dropped_trailers)
+        bounded["messages"] = [{"role": "assistant", "content": fallback_content}]
         raw = (
             json.dumps(
                 bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False

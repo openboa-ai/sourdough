@@ -4156,6 +4156,118 @@ class Phase1HardeningTests(unittest.TestCase):
             "# Tenant B Skill\n",
         )
 
+    def test_pr213_r7_bound_turn_preserves_non_offloaded_tool_approval_receipts(
+        self,
+    ) -> None:
+        """PR #213 R7: bounding a turn with 40 x ~7 KiB non-offloaded approval results preserves all 40 pending receipts across reload."""
+        from sourdough.agent.compaction import extract_open_receipts
+        from sourdough.agent.sessions import (
+            SESSION_RECORD_MAX_BYTES,
+            load_session,
+            record_session_turn,
+            resolve_session_route,
+        )
+
+        desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-40-approvals")
+        caps = CapabilityCatalog(authorized=(), requestable_actions=())
+        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy", "default")
+        item = InboxItem(
+            item_id="inb-40a-1",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="ev-40a-1",
+            topic="message:posted",
+            priority_tier=1,
+            resource_ref="channel:forty-approvals",
+            payload={"body": "create 40 approvals"},
+            correlation_id="corr-40a-1",
+            causation_id=None,
+            loop_depth=0,
+            run_id="run-40-approvals",
+            fencing_token=1,
+        )
+        route = resolve_session_route(item, caps, binding, "prefix-40a", desk.desk_root)
+
+        # Build 40 x ~7 KiB non-offloaded approval.create tool results (each < 8 KiB offload threshold,
+        # total ~285 KiB > 256 KiB SESSION_RECORD_MAX_BYTES!).
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": "Create 40 board approvals"}
+        ]
+        for idx in range(40):
+            call_id = f"call_apr_{idx:02d}"
+            aid = f"apr-nonoffload-{idx:02d}"
+            tool_payload = {
+                "ok": True,
+                "code": "ok",
+                "data": {
+                    "approval": {
+                        "approval_id": aid,
+                        "status": "open",
+                        "payload": {
+                            "deferred_action": "channel.post",
+                            "deferred_args": {
+                                "channel_id": "board",
+                                "body": f"Memo {idx:02d} " + ("R" * 6_700),
+                            },
+                        },
+                    }
+                },
+            }
+            raw_json = json.dumps(tool_payload, sort_keys=True)
+            self.assertLess(len(raw_json.encode("utf-8")), 8_192)
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "name": "approval.create",
+                            "arguments": {"approval_kind": "board_approval"},
+                        }
+                    ],
+                }
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": "approval.create",
+                    "content": raw_json,
+                }
+            )
+        messages.append({"role": "assistant", "content": "Submitted all 40 approvals."})
+
+        record_session_turn(
+            desk_root=desk.desk_root,
+            route=route,
+            item=item,
+            capabilities=caps,
+            binding=binding,
+            stable_prefix_sha256="prefix-40a",
+            user_prompt="Create 40 board approvals",
+            final_text="Submitted all 40 approvals.",
+            messages=tuple(messages),
+            compaction_events=(),
+            input_tokens=500,
+            cached_input_tokens=0,
+            output_tokens=100,
+            cost_minor=1,
+        )
+
+        for line in route.session_path.read_bytes().splitlines(keepends=True):
+            self.assertLessEqual(len(line), SESSION_RECORD_MAX_BYTES)
+        loaded = load_session(desk.desk_root, route.session_path)
+        assert loaded is not None
+        recovered = extract_open_receipts(loaded.prior_messages)
+        self.assertEqual(len(recovered), 40)
+        self.assertEqual(
+            [r["approval_id"] for r in recovered],
+            [f"apr-nonoffload-{idx:02d}" for idx in range(40)],
+        )
+        for r in recovered:
+            self.assertEqual(r["deferred_action"], "channel.post")
+
 
 if __name__ == "__main__":
     unittest.main()
