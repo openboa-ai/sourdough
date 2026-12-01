@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from ...errors import DomainRefused
 from ...foundation.contracts import (
@@ -43,8 +44,23 @@ class ScriptedAdapter:
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput:
-        _ = (system_prompt, user_prompt)
+        _ = (
+            system_prompt,
+            user_prompt,
+            prior_messages,
+            stable_prefix,
+            dynamic_suffix,
+            stable_prefix_sha256,
+            resumed_uncompacted_turns,
+            latest_persisted_seq,
+        )
         if cancel_event.is_set():
             return AdapterTurnOutput(status="interrupted", error_code="paused")
         return self._handler(item, gateway, desk, binding, capabilities)
@@ -77,12 +93,16 @@ def build_default_adapter_registry(
     *,
     proxy_base_url: str | None = None,
     proxy_auth_token: str | None = None,
+    proxy_max_turns: int | None = None,
 ) -> AdapterRegistry:
     registry = AdapterRegistry()
-    proxy = CompanyProxyAdapter(
-        proxy_base_url=proxy_base_url,
-        proxy_auth_token=proxy_auth_token,
-    )
+    proxy_kwargs: dict[str, Any] = {
+        "proxy_base_url": proxy_base_url,
+        "proxy_auth_token": proxy_auth_token,
+    }
+    if proxy_max_turns is not None:
+        proxy_kwargs["max_turns"] = int(proxy_max_turns)
+    proxy = CompanyProxyAdapter(**proxy_kwargs)
     registry.register(proxy, name="company_proxy")
     registry.register(proxy, name="openai_api")
     registry.register(proxy, name="anthropic_api")

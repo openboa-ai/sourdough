@@ -8,20 +8,28 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import re
 import secrets
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from uuid import uuid4
 
 from ..errors import AuthorizationRefused, DomainRefused
+from ..foundation.logging_utils import get_logger, log_scrubbed
+from ..foundation.patterns import (
+    normalize_adapter_name as _normalize_proxy_adapter,
+    normalize_provider_name as _normalize_proxy_provider,
+)
 from .vault import CompanyVault
+
+_LOGGER = get_logger("company.llm_proxy")
 
 ProviderForwarder = Callable[[dict[str, Any], str], dict[str, Any]]
 GeminiPassthroughForwarder = Callable[
@@ -43,18 +51,29 @@ _PROVIDER_VAULT_REFS: dict[str, tuple[str, ...]] = {
     "gemini": ("keychain:gemini_api_key", "envref:GEMINI_API_KEY"),
 }
 
-_PROVIDER_ALIASES: dict[str, str] = {
-    "google_gemini_cli": "gemini",
-    "gemini_cli": "gemini",
-    "google": "gemini",
-    "openai_codex_cli": "openai",
-    "codex_cli": "openai",
-}
+normalize_proxy_provider = _normalize_proxy_provider
+normalize_proxy_adapter = _normalize_proxy_adapter
 
 
-def _normalize_proxy_provider(raw: str) -> str:
-    clean = (raw or "").strip().lower()
-    return _PROVIDER_ALIASES.get(clean, clean)
+def vault_has_provider_key(vault: CompanyVault, provider: str) -> bool:
+    """Return True if CompanyVault has an API key configured for the normalized provider."""
+    norm = _normalize_proxy_provider(provider)
+    refs = _PROVIDER_VAULT_REFS.get(norm, ())
+    has_secret_fn = getattr(vault, "has_secret", None)
+    for ref in refs:
+        if callable(has_secret_fn):
+            try:
+                if has_secret_fn(ref):
+                    return True
+                continue
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            vault.resolve_secret(ref).reveal_once()
+            return True
+        except (AuthorizationRefused, DomainRefused):
+            continue
+    return False
 
 
 class _LoopbackProxyServer(ThreadingHTTPServer):
@@ -164,15 +183,23 @@ def _serialize_openai_messages(
 
 
 def _default_openai_forward(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-    raw_tools = list(payload.get("tools") or [])
+    raw_tools = sorted(
+        list(payload.get("tools") or []), key=lambda t: str(t.get("name") or "")
+    )
     orig_to_wire, wire_to_orig = _wire_tool_maps(raw_tools)
     wire_messages = _serialize_openai_messages(
         list(payload.get("messages") or []), orig_to_wire
     )
+    stable_prefix = str(payload.get("stable_prefix") or "")
+    if stable_prefix:
+        wire_messages = [{"role": "system", "content": stable_prefix}, *wire_messages]
     req_body: dict[str, Any] = {
         "model": payload["model"],
         "messages": wire_messages,
     }
+    cache_scope_key = str(payload.get("cache_scope_key") or "").strip()
+    if cache_scope_key:
+        req_body["prompt_cache_key"] = cache_scope_key
     if raw_tools:
         req_body["tools"] = [
             {
@@ -225,6 +252,13 @@ def _default_openai_forward(payload: dict[str, Any], api_key: str) -> dict[str, 
     }
 
 
+def _anthropic_blocks_from_content(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, list):
+        return [dict(b) for b in content if isinstance(b, Mapping)]
+    text = str(content or "")
+    return [{"type": "text", "text": text}] if text else []
+
+
 def _serialize_anthropic_messages(
     messages: list[dict[str, Any]],
     orig_to_wire: dict[str, str],
@@ -234,11 +268,18 @@ def _serialize_anthropic_messages(
     wire_messages: list[dict[str, Any]] = []
     pending_tool_results: list[dict[str, Any]] = []
 
+    def _append_wire(role: str, content: Any) -> None:
+        if wire_messages and wire_messages[-1]["role"] == role:
+            merged = _anthropic_blocks_from_content(wire_messages[-1]["content"])
+            merged.extend(_anthropic_blocks_from_content(content))
+            if merged:
+                wire_messages[-1] = {"role": role, "content": merged}
+            return
+        wire_messages.append({"role": role, "content": content})
+
     def _flush_tool_results() -> None:
         if pending_tool_results:
-            wire_messages.append(
-                {"role": "user", "content": list(pending_tool_results)}
-            )
+            _append_wire("user", list(pending_tool_results))
             pending_tool_results.clear()
 
     for msg in messages:
@@ -276,32 +317,50 @@ def _serialize_anthropic_messages(
                     }
                 )
             if blocks:
-                wire_messages.append({"role": "assistant", "content": blocks})
-            else:
-                wire_messages.append({"role": "assistant", "content": ""})
+                _append_wire("assistant", blocks)
         elif role == "user":
-            wire_messages.append(
-                {"role": "user", "content": str(msg.get("content") or "")}
-            )
+            _append_wire("user", str(msg.get("content") or ""))
 
     _flush_tool_results()
     return "\n\n".join(system_parts), wire_messages
 
 
 def _default_anthropic_forward(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-    raw_tools = list(payload.get("tools") or [])
+    raw_tools = sorted(
+        list(payload.get("tools") or []), key=lambda t: str(t.get("name") or "")
+    )
     orig_to_wire, wire_to_orig = _wire_tool_maps(raw_tools)
-    system_prompt, wire_messages = _serialize_anthropic_messages(
+    dynamic_system_text, wire_messages = _serialize_anthropic_messages(
         list(payload.get("messages") or []), orig_to_wire
+    )
+    stable_prefix = str(payload.get("stable_prefix") or "")
+    if stable_prefix:
+        system_value: Any = [
+            {
+                "type": "text",
+                "text": stable_prefix,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        if dynamic_system_text:
+            system_value.append({"type": "text", "text": dynamic_system_text})
+    else:
+        system_value = dynamic_system_text
+
+    raw_max_tokens = payload.get("max_tokens")
+    max_tokens = (
+        max(1, min(16_384, int(raw_max_tokens)))
+        if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool)
+        else 4096
     )
     req_body: dict[str, Any] = {
         "model": payload["model"],
-        "max_tokens": 2048,
-        "system": system_prompt,
+        "max_tokens": max_tokens,
+        "system": system_value,
         "messages": wire_messages,
     }
     if raw_tools:
-        req_body["tools"] = [
+        anthropic_tools = [
             {
                 "name": _to_wire_name(str(t["name"]), orig_to_wire),
                 "description": t.get("description", ""),
@@ -309,6 +368,8 @@ def _default_anthropic_forward(payload: dict[str, Any], api_key: str) -> dict[st
             }
             for t in raw_tools
         ]
+        anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
+        req_body["tools"] = anthropic_tools
     body = json.dumps(req_body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
@@ -341,13 +402,17 @@ def _default_anthropic_forward(payload: dict[str, Any], api_key: str) -> dict[st
                 }
             )
     usage = raw.get("usage") or {}
+    uncached_in = max(0, int(usage.get("input_tokens") or 0))
+    cache_creation_in = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+    cache_read_in = max(0, int(usage.get("cache_read_input_tokens") or 0))
     return {
         "content": "\n".join(text_parts),
         "tool_calls": tool_calls,
         "usage": {
-            "input_tokens": int(usage.get("input_tokens") or 0),
-            "cached_input_tokens": int(usage.get("cache_read_input_tokens") or 0),
-            "output_tokens": int(usage.get("output_tokens") or 0),
+            "input_tokens": uncached_in + cache_creation_in + cache_read_in,
+            "cached_input_tokens": cache_read_in,
+            "cache_creation_input_tokens": cache_creation_in,
+            "output_tokens": max(0, int(usage.get("output_tokens") or 0)),
         },
     }
 
@@ -361,9 +426,17 @@ def _serialize_gemini_contents(
     contents: list[dict[str, Any]] = []
     pending_tool_parts: list[dict[str, Any]] = []
 
+    def _append_content(role: str, parts: list[dict[str, Any]]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+            return
+        contents.append({"role": role, "parts": list(parts)})
+
     def _flush_tool_parts() -> None:
         if pending_tool_parts:
-            contents.append({"role": "user", "parts": list(pending_tool_parts)})
+            _append_content("user", list(pending_tool_parts))
             pending_tool_parts.clear()
 
     for msg in messages:
@@ -410,25 +483,43 @@ def _serialize_gemini_contents(
                     fc_part["thoughtSignature"] = thought_sig
                 parts.append(fc_part)
             if parts:
-                contents.append({"role": "model", "parts": parts})
+                _append_content("model", parts)
         elif role == "user":
-            contents.append(
-                {"role": "user", "parts": [{"text": str(msg.get("content") or "")}]}
-            )
+            _append_content("user", [{"text": str(msg.get("content") or "")}])
 
     _flush_tool_parts()
     return "\n\n".join(system_parts), contents
 
 
 def _default_gemini_forward(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-    raw_tools = list(payload.get("tools") or [])
+    raw_tools = sorted(
+        list(payload.get("tools") or []), key=lambda t: str(t.get("name") or "")
+    )
     orig_to_wire, wire_to_orig = _wire_tool_maps(raw_tools)
-    system_prompt, contents = _serialize_gemini_contents(
+    dynamic_system_text, contents = _serialize_gemini_contents(
         list(payload.get("messages") or []), orig_to_wire
     )
-    req_body: dict[str, Any] = {"contents": contents}
-    if system_prompt:
-        req_body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    stable_prefix = str(payload.get("stable_prefix") or "")
+    if stable_prefix:
+        if dynamic_system_text:
+            if contents and contents[0]["role"] == "user":
+                contents[0] = {
+                    "role": "user",
+                    "parts": [{"text": dynamic_system_text}, *contents[0]["parts"]],
+                }
+            else:
+                contents = [
+                    {"role": "user", "parts": [{"text": dynamic_system_text}]},
+                    *contents,
+                ]
+        req_body: dict[str, Any] = {
+            "contents": contents,
+            "systemInstruction": {"parts": [{"text": stable_prefix}]},
+        }
+    else:
+        req_body = {"contents": contents}
+        if dynamic_system_text:
+            req_body["systemInstruction"] = {"parts": [{"text": dynamic_system_text}]}
     if raw_tools:
         req_body["tools"] = [
             {
@@ -532,6 +623,7 @@ class CompanyLLMProxy:
         *,
         vault: CompanyVault,
         is_paused_fn: Callable[[str], bool],
+        is_agent_paused_fn: Callable[[str, str], bool] | None = None,
         verify_run_fn: RunVerifier | None = None,
         check_budget_fn: Callable[[str, str], str | None] | None = None,
         auth_token: str | None = None,
@@ -545,13 +637,15 @@ class CompanyLLMProxy:
             raise DomainRefused("CompanyLLMProxy must bind strictly to loopback")
         self._vault = vault
         self._is_paused_fn = is_paused_fn
+        self._is_agent_paused_fn = is_agent_paused_fn
         self._verify_run_fn = verify_run_fn
         self._check_budget_fn = check_budget_fn
         self._auth_token = (auth_token or secrets.token_urlsafe(32)).strip()
         if not self._auth_token:
             raise DomainRefused("CompanyLLMProxy auth_token must be non-empty")
         self._max_requests_per_run = max(1, int(max_requests_per_run))
-        self._run_counts: dict[tuple[str, str], int] = defaultdict(int)
+        self._run_counts: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._max_tracked_runs = 4_096
         self._count_lock = threading.Lock()
         self._host = host
         self._port = port
@@ -580,15 +674,20 @@ class CompanyLLMProxy:
         return f"http://{host}:{port}"
 
     def _resolve_provider_key(self, provider: str) -> str:
-        refs = _PROVIDER_VAULT_REFS.get(provider.lower(), ())
+        norm = _normalize_proxy_provider(provider)
+        refs = _PROVIDER_VAULT_REFS.get(norm, ())
         for ref in refs:
             try:
                 return self._vault.resolve_secret(ref).reveal_once()
             except (AuthorizationRefused, DomainRefused):
                 continue
         raise AuthorizationRefused(
-            f"No API key configured in CompanyVault for provider '{provider}'"
+            f"No API key configured in CompanyVault for provider '{norm}'"
         )
+
+    def has_provider_key(self, provider: str) -> bool:
+        """Return True if the proxy's Vault has a configured key for provider."""
+        return vault_has_provider_key(self._vault, provider)
 
     def start(self) -> str:
         proxy = self
@@ -653,6 +752,11 @@ class CompanyLLMProxy:
                 if proxy._is_paused_fn(company_id):
                     self._send_json(423, {"error": "company_paused"})
                     return False
+                if proxy._is_agent_paused_fn is not None and proxy._is_agent_paused_fn(
+                    company_id, agent_id
+                ):
+                    self._send_json(423, {"error": "agent_paused"})
+                    return False
                 if proxy._check_budget_fn is not None:
                     try:
                         budget_err = proxy._check_budget_fn(company_id, agent_id)
@@ -676,13 +780,20 @@ class CompanyLLMProxy:
                             str(verified.get("provider") or "")
                         )
                         pinned_model = str(verified.get("model") or "").strip()
-                        pinned_adapter = (
-                            str(verified.get("adapter") or "").strip().lower()
+                        pinned_adapter = _normalize_proxy_adapter(
+                            str(verified.get("adapter") or "")
+                        )
+                        dream_adapter = _normalize_proxy_adapter(
+                            str(verified.get("dream_adapter") or "")
                         )
                         if not pinned_provider or not pinned_model:
                             self._send_json(403, {"error": "invalid_runtime_binding"})
                             return False
-                        if pinned_adapter and pinned_adapter != expected_adapter:
+                        expected_norm = _normalize_proxy_adapter(expected_adapter)
+                        allowed_adapters = {
+                            a for a in (pinned_adapter, dream_adapter) if a
+                        }
+                        if allowed_adapters and expected_norm not in allowed_adapters:
                             self._send_json(403, {"error": "binding_adapter_mismatch"})
                             return False
                         if pinned_provider != _normalize_proxy_provider(
@@ -690,15 +801,19 @@ class CompanyLLMProxy:
                         ):
                             self._send_json(403, {"error": "binding_provider_mismatch"})
                             return False
-                        if pinned_model != requested_model.strip():
+                        if requested_model.strip() != pinned_model:
                             self._send_json(403, {"error": "binding_model_mismatch"})
                             return False
                 with proxy._count_lock:
                     key = (company_id, run_id)
-                    if proxy._run_counts[key] >= proxy._max_requests_per_run:
+                    count = proxy._run_counts.get(key, 0)
+                    if count >= proxy._max_requests_per_run:
                         self._send_json(429, {"error": "rate_limited"})
                         return False
-                    proxy._run_counts[key] += 1
+                    proxy._run_counts[key] = count + 1
+                    proxy._run_counts.move_to_end(key)
+                    while len(proxy._run_counts) > proxy._max_tracked_runs:
+                        proxy._run_counts.popitem(last=False)
                 return True
 
             def _handle_gemini_passthrough(
@@ -761,6 +876,28 @@ class CompanyLLMProxy:
                         api_key,
                     )
                 except urllib.error.HTTPError as exc:
+                    snippet = ""
+                    try:
+                        raw_err = exc.read(512)
+                        if isinstance(raw_err, (bytes, bytearray)):
+                            snippet = raw_err.decode("utf-8", errors="replace")
+                    except Exception:  # noqa: BLE001
+                        snippet = ""
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "upstream_gemini_passthrough_http_error",
+                        company_id=company_id,
+                        agent_id=agent_id,
+                        model=model,
+                        status=exc.code,
+                        snippet=proxy._vault.scrub_text(snippet)[:200],
+                    )
                     self._send_json(
                         exc.code if 400 <= exc.code < 600 else 502,
                         {"error": f"upstream_http_{exc.code}"},
@@ -825,7 +962,7 @@ class CompanyLLMProxy:
                         },
                     )
                     return
-                provider = str(payload.get("provider") or "").strip().lower()
+                provider = _normalize_proxy_provider(str(payload.get("provider") or ""))
                 model = str(payload.get("model") or "").strip()
                 if not self._enforce_run_guards(
                     company_id,
@@ -850,6 +987,29 @@ class CompanyLLMProxy:
                 try:
                     result = forwarder(payload, api_key)
                 except urllib.error.HTTPError as exc:
+                    snippet = ""
+                    try:
+                        raw_err = exc.read(512)
+                        if isinstance(raw_err, (bytes, bytearray)):
+                            snippet = raw_err.decode("utf-8", errors="replace")
+                    except Exception:  # noqa: BLE001
+                        snippet = ""
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "upstream_inference_http_error",
+                        company_id=company_id,
+                        agent_id=agent_id,
+                        provider=provider,
+                        model=model,
+                        status=exc.code,
+                        snippet=proxy._vault.scrub_text(snippet)[:200],
+                    )
                     self._send_json(
                         exc.code if 400 <= exc.code < 600 else 502,
                         {"error": f"upstream_http_{exc.code}"},
@@ -900,4 +1060,7 @@ __all__ = [
     "_default_gemini_forward",
     "_default_gemini_passthrough_forward",
     "_default_openai_forward",
+    "normalize_proxy_adapter",
+    "normalize_proxy_provider",
+    "vault_has_provider_key",
 ]

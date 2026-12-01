@@ -6,32 +6,123 @@ import os
 import pwd
 import shutil
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from ...errors import DomainRefused
+from ...foundation import fs_guard
+
+_O_NOFOLLOW = fs_guard.O_NOFOLLOW
+_CLI_AUTH_FILES: dict[str, tuple[str, ...]] = {
+    "codex": ("auth.json", "credentials.json"),
+    "gemini": ("oauth_creds.json", ".gemini/oauth_creds.json", "credentials.json"),
+}
 
 
 def _user_home() -> Path:
     return Path(pwd.getpwuid(os.geteuid()).pw_dir)
 
 
+def _sourdough_data_root() -> Path:
+    if sys.platform == "darwin":
+        return _user_home() / "Library/Application Support/Sourdough"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else (_user_home() / ".local/share")
+    return base / "sourdough"
+
+
 def default_codex_home() -> Path:
-    return _user_home() / "Library/Application Support/Sourdough/Codex"
+    return _sourdough_data_root() / "Codex"
 
 
 def default_gemini_home() -> Path:
-    return _user_home() / "Library/Application Support/Sourdough/Gemini"
+    return _sourdough_data_root() / "Gemini"
 
 
 def ensure_isolated_cli_home(path: Path) -> Path:
     """Create and verify a private 0o700 host CLI home directory (never following symlinks)."""
-    target = path.absolute()
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = os.lstat(target)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"CLI home must be a non-symlink directory: {target}")
-    os.chmod(target, 0o700)
-    return target
+    try:
+        return fs_guard.ensure_private_dir(path)
+    except DomainRefused as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def agent_cli_runtime_dir(
+    desk_root: Path, adapter_kind: Literal["codex", "gemini"]
+) -> Path:
+    """Return per-agent isolated 0o700 CLI runtime dir under <desk_root>/.harness/runtime/<adapter>."""
+    if adapter_kind not in ("codex", "gemini"):
+        raise ValueError(f"Unsupported CLI adapter kind: {adapter_kind!r}")
+    root = ensure_isolated_cli_home(desk_root)
+    harness = ensure_isolated_cli_home(root / ".harness")
+    runtime = ensure_isolated_cli_home(harness / "runtime")
+    return ensure_isolated_cli_home(runtime / adapter_kind)
+
+
+def seed_cli_auth_readonly(
+    host_auth_dir: Path,
+    agent_runtime_dir: Path,
+    *,
+    adapter_kind: Literal["codex", "gemini"],
+) -> list[str]:
+    """Safely copy allowlisted host CLI auth files into an agent's runtime dir (0o600, O_NOFOLLOW).
+
+    Rejects symlinks and hardlinks (st_nlink > 1); never copies settings.json, logs, or foreign sessions.
+    """
+    candidates = _CLI_AUTH_FILES.get(adapter_kind, ())
+    if (
+        not host_auth_dir.exists()
+        or host_auth_dir.is_symlink()
+        or not host_auth_dir.is_dir()
+    ):
+        return []
+    target_root = ensure_isolated_cli_home(agent_runtime_dir)
+    copied: list[str] = []
+    for rel in candidates:
+        src = host_auth_dir / rel
+        if not src.exists():
+            continue
+        try:
+            src_info = os.lstat(src)
+        except OSError:
+            continue
+        if (
+            stat.S_ISLNK(src_info.st_mode)
+            or not stat.S_ISREG(src_info.st_mode)
+            or src_info.st_nlink > 1
+            or src_info.st_size <= 0
+            or src_info.st_size > 1_048_576
+        ):
+            continue
+        try:
+            sfd = os.open(src, os.O_RDONLY | _O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            sfinfo = os.fstat(sfd)
+            if not stat.S_ISREG(sfinfo.st_mode) or sfinfo.st_nlink > 1:
+                continue
+            chunks: list[bytes] = []
+            while True:
+                buf = os.read(sfd, 65_536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            raw = b"".join(chunks)
+        finally:
+            os.close(sfd)
+        if not raw:
+            continue
+
+        dst = target_root / rel
+        ensure_isolated_cli_home(dst.parent)
+        if dst.is_symlink():
+            dst.unlink(missing_ok=True)
+        fs_guard.atomic_write_bytes_nolock(dst, raw, root_boundary=target_root)
+        copied.append(rel)
+    return copied
 
 
 def find_cli_executable(
@@ -135,9 +226,11 @@ def probe_host_cli_runtimes(
 
 __all__ = [
     "HostCliStatus",
+    "agent_cli_runtime_dir",
     "default_codex_home",
     "default_gemini_home",
     "ensure_isolated_cli_home",
     "find_cli_executable",
     "probe_host_cli_runtimes",
+    "seed_cli_auth_readonly",
 ]

@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import threading
 import urllib.parse
@@ -22,13 +21,21 @@ from ...foundation.contracts import (
     InboxItem,
     RuntimeBinding,
 )
+from ...foundation.desk_fs import ensure_private_dir
 from ..gateway_client import UdsGatewayBridgeServer
+from .cli_process import run_sandboxed_cli_process
 from .host_config import (
+    agent_cli_runtime_dir,
     default_gemini_home,
     ensure_isolated_cli_home,
     find_cli_executable,
+    seed_cli_auth_readonly,
 )
-from .protocol import AdapterTurnOutput, estimate_model_cost_minor
+from .protocol import (
+    AdapterTurnOutput,
+    estimate_model_cost_minor,
+    format_resumed_prompt,
+)
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
 _ALLOWLISTED_PASSTHROUGH_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
@@ -46,6 +53,103 @@ _DISABLED_BUILTIN_TOOLS = (
 )
 _SEATBELT_BIN = Path("/usr/bin/sandbox-exec")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_MAX_CLI_PROMPT_BYTES = 100_000
+
+
+def _bound_cli_prompt_bytes(
+    prompt: str, *, max_bytes: int = _MAX_CLI_PROMPT_BYTES
+) -> str:
+    """Bound a standalone prompt string below max_bytes without splitting UTF-8 characters."""
+    encoded = prompt.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return prompt
+    marker = "\n[PROMPT_TRUNCATED_FOR_CLI_ARG_LIMIT]\n"
+    marker_bytes = marker.encode("utf-8")
+    keep = max(0, max_bytes - len(marker_bytes))
+    head_len = keep // 2
+    tail_len = keep - head_len
+    head = encoded[:head_len].decode("utf-8", errors="ignore")
+    tail = (
+        encoded[len(encoded) - tail_len :].decode("utf-8", errors="ignore")
+        if tail_len > 0
+        else ""
+    )
+    return f"{head}{marker}{tail}"
+
+
+def _build_bounded_cli_prompt(
+    *,
+    system_prompt: str,
+    prior_messages: tuple[dict[str, Any], ...],
+    user_prompt: str,
+    max_bytes: int = _MAX_CLI_PROMPT_BYTES,
+) -> str:
+    """Assemble a CLI -p prompt <= max_bytes that ALWAYS preserves the full system_prompt and current request.
+
+    Trims or omits older resumed history first; explicitly raises DomainRefused if the system prompt
+    plus complete current request alone exceed max_bytes rather than silently dropping instructions.
+    """
+    full_resumed = format_resumed_prompt(prior_messages, user_prompt)
+    candidate_full = f"{system_prompt}\n\n{full_resumed}"
+    if len(candidate_full.encode("utf-8")) <= max_bytes:
+        return candidate_full
+
+    current_section = (
+        f"## Current Turn\n{user_prompt}" if prior_messages else user_prompt
+    )
+    mandatory = f"{system_prompt}\n\n{current_section}"
+    if len(mandatory.encode("utf-8")) > max_bytes:
+        raise DomainRefused("prompt_exceeds_cli_arg_limit")
+
+    if not prior_messages:
+        return mandatory
+
+    ref_msgs: list[dict[str, Any]] = []
+    hist_msgs: list[dict[str, Any]] = []
+    for msg in prior_messages:
+        content = str(msg.get("content") or "").strip()
+        if msg.get("_sourdough_memory_reference") is True or content.startswith(
+            "<!-- sourdough:memory_index_reference -->"
+        ):
+            ref_msgs.append(msg)
+        else:
+            hist_msgs.append(msg)
+
+    trim_notice = {
+        "role": "system",
+        "content": "[PRIOR_HISTORY_TRIMMED_FOR_CLI_ARG_LIMIT]",
+    }
+
+    # Try keeping reference blocks + as many newest transcript messages as fit (chronological order).
+    for include_refs in (True, False):
+        base_refs = ref_msgs if include_refs else []
+        kept_tail: list[dict[str, Any]] = []
+        for msg in reversed(hist_msgs):
+            trial_prior = (*base_refs, trim_notice, *reversed(kept_tail), msg)
+            trial_prompt = (
+                f"{system_prompt}\n\n{format_resumed_prompt(trial_prior, user_prompt)}"
+            )
+            if len(trial_prompt.encode("utf-8")) <= max_bytes:
+                kept_tail.append(msg)
+            else:
+                break
+        if kept_tail:
+            kept_tail.reverse()
+            final_prior = (*base_refs, trim_notice, *kept_tail)
+            return (
+                f"{system_prompt}\n\n{format_resumed_prompt(final_prior, user_prompt)}"
+            )
+        if include_refs and base_refs:
+            trial_refs_only = (*base_refs, trim_notice)
+            trial_prompt = f"{system_prompt}\n\n{format_resumed_prompt(trial_refs_only, user_prompt)}"
+            if len(trial_prompt.encode("utf-8")) <= max_bytes:
+                return trial_prompt
+
+    # Only mandatory current turn + trim notice (if notice fits); never alter system_prompt or user_prompt.
+    notice_only = f"{system_prompt}\n\n[PRIOR_HISTORY_TRIMMED_FOR_CLI_ARG_LIMIT]\n\n{current_section}"
+    if len(notice_only.encode("utf-8")) <= max_bytes:
+        return notice_only
+    return mandatory
 
 
 def _parse_loopback_proxy_url(url: str) -> tuple[str, int, str]:
@@ -108,11 +212,7 @@ class _UdsToTcpRelayServer:
         if self.uds_path.exists() or self.uds_path.is_symlink():
             self.uds_path.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old_umask = os.umask(0o177)
-        try:
-            srv.bind(str(self.uds_path))
-        finally:
-            os.umask(old_umask)
+        srv.bind(str(self.uds_path))
         os.chmod(self.uds_path, 0o600)
         srv.listen(32)
         srv.settimeout(0.25)
@@ -309,7 +409,19 @@ def build_seatbelt_profile(
 ) -> str:
     """Build a fail-closed macOS Seatbelt SBPL profile confining filesystem and network access."""
     resolved_desk = desk_root.resolve()
-    resolved_drafts = (resolved_desk / ".desk" / "drafts").resolve()
+    resolved_memory_md = (resolved_desk / "MEMORY.md").resolve()
+    resolved_memory_dir = (resolved_desk / "memory").resolve()
+    resolved_agents_md = (resolved_desk / "AGENTS.md").resolve()
+    resolved_skills_dir = (resolved_desk / "skills").resolve()
+    resolved_harness_sessions = (resolved_desk / ".harness" / "sessions").resolve()
+    resolved_harness_logs = (resolved_desk / ".harness" / "logs").resolve()
+    resolved_harness_versions = (resolved_desk / ".harness" / "versions").resolve()
+    resolved_scope_manifest = (
+        resolved_desk / ".harness" / "scope_manifest.json"
+    ).resolve()
+    resolved_other_cli_runtime = (
+        resolved_desk / ".harness" / "runtime" / "codex"
+    ).resolve()
     resolved_scratch = scratch_dir.resolve()
     resolved_home = gemini_home.resolve()
     resolved_socket = bridge_socket.resolve()
@@ -363,8 +475,19 @@ def build_seatbelt_profile(
     (literal "/dev/null")
     (literal "/dev/tty")
 )
+(deny file-write*
+    (literal "{_escape_sbpl_path(resolved_memory_md)}")
+    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
+    (literal "{_escape_sbpl_path(resolved_agents_md)}")
+    (subpath "{_escape_sbpl_path(resolved_skills_dir)}")
+)
 (deny file-read* file-write*
-    (subpath "{_escape_sbpl_path(resolved_drafts)}")
+    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
+    (literal "{_escape_sbpl_path(resolved_scope_manifest)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_sessions)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_logs)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_versions)}")
+    (subpath "{_escape_sbpl_path(resolved_other_cli_runtime)}")
 )
 (deny network*)
 (allow network-outbound (literal "{_escape_sbpl_path(resolved_socket)}")){proxy_net_rule}
@@ -458,7 +581,8 @@ def _wrap_sandboxed_command(
         if not bwrap:
             return None
         resolved_desk = desk_root.resolve()
-        resolved_drafts = (resolved_desk / ".desk" / "drafts").resolve()
+        resolved_memory = ensure_private_dir(resolved_desk / "memory").resolve()
+        resolved_harness = ensure_private_dir(resolved_desk / ".harness").resolve()
         resolved_scratch = scratch_dir.resolve()
         resolved_home = gemini_home.resolve()
         resolved_sock_dir = bridge_socket.resolve().parent
@@ -499,7 +623,9 @@ def _wrap_sandboxed_command(
             str(resolved_desk),
             str(resolved_desk),
             "--tmpfs",
-            str(resolved_drafts),
+            str(resolved_harness),
+            "--tmpfs",
+            str(resolved_memory),
             "--bind",
             str(resolved_scratch),
             str(resolved_scratch),
@@ -577,8 +703,21 @@ class GeminiCliAdapter:
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput:
-        _ = capabilities
+        _ = (
+            capabilities,
+            stable_prefix,
+            dynamic_suffix,
+            stable_prefix_sha256,
+            resumed_uncompacted_turns,
+            latest_persisted_seq,
+        )
         exe = self._resolve_executable()
         if not exe:
             return AdapterTurnOutput(
@@ -595,14 +734,28 @@ class GeminiCliAdapter:
                 status="fatal_error",
                 error_code="llm_proxy_not_configured",
             )
-        home = ensure_isolated_cli_home(self._gemini_home or default_gemini_home())
+        if self._gemini_home is not None:
+            home = ensure_isolated_cli_home(self._gemini_home)
+        else:
+            home = agent_cli_runtime_dir(desk.desk_root, "gemini")
+            seed_cli_auth_readonly(default_gemini_home(), home, adapter_kind="gemini")
         raw_scratch = getattr(desk, "scratch_dir", None)
         scratch_dir = ensure_isolated_cli_home(
             raw_scratch
             if isinstance(raw_scratch, Path)
-            else (desk.desk_root / ".desk" / "scratch" / item.run_id)
+            else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        try:
+            full_prompt = _build_bounded_cli_prompt(
+                system_prompt=system_prompt,
+                prior_messages=prior_messages,
+                user_prompt=user_prompt,
+            )
+        except DomainRefused as exc:
+            return AdapterTurnOutput(
+                status="fatal_error",
+                error_code=str(exc) or "prompt_exceeds_cli_arg_limit",
+            )
         scoped_prefix = (
             f"/v1/gemini/{urllib.parse.quote(item.company_id, safe='')}"
             f"/{urllib.parse.quote(item.agent_id, safe='')}"
@@ -665,60 +818,21 @@ class GeminiCliAdapter:
                         status="fatal_error",
                         error_code="agent_sandbox_unavailable",
                     )
-                proc = subprocess.Popen(
+                proc_res = run_sandboxed_cli_process(
                     sandboxed_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(desk.desk_root.resolve()),
+                    cwd=desk.desk_root.resolve(),
                     env=env,
-                    text=True,
-                    encoding="utf-8",
+                    cancel_event=cancel_event,
+                    timeout_seconds=self._timeout_seconds,
                 )
-                stdout_chunks: list[str] = []
-                stderr_chunks: list[str] = []
+                if proc_res.spawn_error is not None:
+                    return AdapterTurnOutput(
+                        status="fatal_error",
+                        error_code=proc_res.spawn_error,
+                        tool_calls_made=bridge.tool_calls_made,
+                    )
 
-                def _drain_out() -> None:
-                    if proc.stdout is not None:
-                        stdout_chunks.append(proc.stdout.read())
-
-                def _drain_err() -> None:
-                    if proc.stderr is not None:
-                        stderr_chunks.append(proc.stderr.read())
-
-                t_out = threading.Thread(target=_drain_out, daemon=True)
-                t_err = threading.Thread(target=_drain_err, daemon=True)
-                t_out.start()
-                t_err.start()
-
-                elapsed = 0.0
-                step = 0.05
-                interrupted = False
-                timed_out = False
-                while proc.poll() is None:
-                    if cancel_event.is_set():
-                        interrupted = True
-                        proc.terminate()
-                        break
-                    if elapsed >= self._timeout_seconds:
-                        timed_out = True
-                        proc.terminate()
-                        break
-                    cancel_event.wait(step)
-                    elapsed += step
-
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                t_out.join(timeout=2.0)
-                t_err.join(timeout=2.0)
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if proc.stderr is not None:
-                    proc.stderr.close()
-
-            raw_out = "".join(stdout_chunks).strip()
+            raw_out = proc_res.stdout_text.strip()
             in_tok = cached_tok = out_tok = cost_minor = 0
             final_text = raw_out
             if raw_out:
@@ -733,7 +847,7 @@ class GeminiCliAdapter:
                         )
                 except json.JSONDecodeError:
                     pass
-            if interrupted:
+            if proc_res.interrupted:
                 return AdapterTurnOutput(
                     status="interrupted",
                     final_text=final_text,
@@ -744,7 +858,7 @@ class GeminiCliAdapter:
                     error_code="paused",
                     tool_calls_made=bridge.tool_calls_made,
                 )
-            if timed_out:
+            if proc_res.timed_out:
                 return AdapterTurnOutput(
                     status="transient_error",
                     final_text=final_text,
@@ -755,8 +869,8 @@ class GeminiCliAdapter:
                     error_code="cli_timeout",
                     tool_calls_made=bridge.tool_calls_made,
                 )
-            if proc.returncode != 0:
-                err = ("".join(stderr_chunks).strip() or f"exit_{proc.returncode}")[
+            if proc_res.returncode != 0:
+                err = (proc_res.stderr_text.strip() or f"exit_{proc_res.returncode}")[
                     :200
                 ]
                 return AdapterTurnOutput(

@@ -1,4 +1,4 @@
-"""Single stateless AgentRunner implementing foundation.contracts.Runner.
+"""Single AgentRunner implementing foundation.contracts.Runner with canonical JSONL sessions.
 
 Zero SQLite access, zero CompanyVault/secrets, zero direct external tool egress.
 """
@@ -6,8 +6,9 @@ Zero SQLite access, zero CompanyVault/secrets, zero direct external tool egress.
 from __future__ import annotations
 
 import json
+import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..errors import DomainRefused
@@ -19,8 +20,22 @@ from ..foundation.contracts import (
     RunOutcome,
     RuntimeBinding,
 )
+from ..foundation.logging_utils import get_logger, log_scrubbed
+from .adapters.protocol import (
+    ShiftRequest,
+    compute_stable_prefix_sha256,
+    invoke_adapter_shift,
+)
 from .adapters.registry import AdapterRegistry, build_default_adapter_registry
 from .desk import LocalDeskHandle
+from .dreamer import DreamRunner
+from .sessions import (
+    make_memory_reference_message,
+    record_session_turn,
+    resolve_session_route,
+)
+
+_LOGGER = get_logger("agent.runner")
 
 
 def build_shift_user_prompt(
@@ -90,8 +105,28 @@ def build_shift_user_prompt(
     return "\n".join(lines)
 
 
+_compute_stable_prefix_sha256 = compute_stable_prefix_sha256
+
+
+def _build_dynamic_suffix(
+    item: InboxItem,
+    capabilities: CapabilityCatalog,
+    *,
+    thread_key: str,
+    route_mode: str,
+) -> str:
+    parts = [
+        f"Active Shift Context: run_id={item.run_id} · thread={thread_key} · session_mode={route_mode}"
+    ]
+    if capabilities.requestable_actions:
+        parts.append(
+            "Requestable Actions: " + ", ".join(capabilities.requestable_actions)
+        )
+    return "\n".join(parts)
+
+
 class AgentRunner:
-    """Stateless shift runner executing one InboxItem against a GatewayClient and DeskHandle."""
+    """Shift runner executing one InboxItem against a GatewayClient, DeskHandle, and canonical JSONL session."""
 
     def __init__(
         self,
@@ -127,15 +162,52 @@ class AgentRunner:
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
+        *,
+        preempt_check: Callable[[], bool] | None = None,
     ) -> RunOutcome:
         cancel_event = threading.Event()
         with self._lock:
             self._active_cancels[item.run_id] = cancel_event
 
         try:
-            system_prompt, _prefix_hash = desk.materialize_prefix()
+            if item.topic == "system:dream_due":
+                return DreamRunner().run_dream_shift(
+                    item=item,
+                    desk=desk,
+                    binding=binding,
+                    adapter_registry=self._registry,
+                    cancel_event=cancel_event,
+                    preempt_check=preempt_check,
+                )
+
+            stable_prefix, _raw_prefix_hash = desk.materialize_prefix()
+            mem_ctx_fn = getattr(desk, "materialize_memory_context", None)
+            memory_context = str(mem_ctx_fn() or "") if callable(mem_ctx_fn) else ""
             capabilities = gateway.list_capabilities()
+            stable_prefix_sha256 = _compute_stable_prefix_sha256(
+                stable_prefix, capabilities
+            )
             user_prompt = build_shift_user_prompt(item, capabilities)
+
+            route = resolve_session_route(
+                item,
+                capabilities,
+                binding,
+                stable_prefix_sha256,
+                desk.desk_root,
+            )
+            effective_prior_messages = (
+                (make_memory_reference_message(memory_context), *route.prior_messages)
+                if memory_context.strip()
+                else route.prior_messages
+            )
+            dynamic_suffix = _build_dynamic_suffix(
+                item,
+                capabilities,
+                thread_key=route.thread_key,
+                route_mode=route.mode,
+            )
+
             try:
                 adapter = self._registry.resolve(binding.adapter)
             except DomainRefused as exc:
@@ -146,18 +218,61 @@ class AgentRunner:
                     output_tokens=0,
                     cost_minor=0,
                     error_code=str(exc),
+                    stable_prefix_sha256=stable_prefix_sha256,
                 )
 
-            turn = adapter.run_shift(
-                item=item,
-                gateway=gateway,
-                desk=desk,
-                binding=binding,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                capabilities=capabilities,
-                cancel_event=cancel_event,
+            turn = invoke_adapter_shift(
+                adapter,
+                ShiftRequest(
+                    item=item,
+                    gateway=gateway,
+                    desk=desk,
+                    binding=binding,
+                    system_prompt=stable_prefix,
+                    user_prompt=user_prompt,
+                    capabilities=capabilities,
+                    cancel_event=cancel_event,
+                    prior_messages=effective_prior_messages,
+                    stable_prefix=stable_prefix,
+                    dynamic_suffix=dynamic_suffix,
+                    stable_prefix_sha256=stable_prefix_sha256,
+                    resumed_uncompacted_turns=route.uncompacted_turns,
+                    latest_persisted_seq=route.latest_persisted_seq,
+                ),
             )
+
+            if turn.status in ("completed", "waiting"):
+                try:
+                    record_session_turn(
+                        desk_root=desk.desk_root,
+                        route=route,
+                        item=item,
+                        capabilities=capabilities,
+                        binding=binding,
+                        stable_prefix_sha256=stable_prefix_sha256,
+                        user_prompt=user_prompt,
+                        final_text=turn.final_text,
+                        messages=tuple(getattr(turn, "messages", ()) or ()),
+                        compaction_events=tuple(
+                            getattr(turn, "compaction_events", ()) or ()
+                        ),
+                        input_tokens=max(0, int(turn.input_tokens)),
+                        cached_input_tokens=max(0, int(turn.cached_input_tokens)),
+                        output_tokens=max(0, int(turn.output_tokens)),
+                        cost_minor=max(0, int(turn.cost_minor)),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "session_turn_persist_failed",
+                        company_id=item.company_id,
+                        agent_id=item.agent_id,
+                        run_id=item.run_id,
+                        thread_key=route.thread_key,
+                        error=str(exc),
+                    )
+
             return RunOutcome(
                 status=turn.status,
                 input_tokens=max(0, int(turn.input_tokens)),
@@ -166,6 +281,9 @@ class AgentRunner:
                 cost_minor=max(0, int(turn.cost_minor)),
                 currency=turn.currency,
                 error_code=turn.error_code,
+                final_text=turn.final_text,
+                tool_calls_made=max(0, int(turn.tool_calls_made)),
+                stable_prefix_sha256=stable_prefix_sha256,
             )
         finally:
             with self._lock:

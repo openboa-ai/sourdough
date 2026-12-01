@@ -152,6 +152,20 @@ def write_uow(
             conn.close()
 
 
+def store_dir_from_connection(conn: sqlite3.Connection) -> Path | None:
+    """Return the parent directory of the main SQLite database file, or None for in-memory DBs."""
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        name = str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+        db_file = str(row["file"] if isinstance(row, sqlite3.Row) else row[2]).strip()
+        if name == "main" and db_file and db_file != ":memory:":
+            return Path(db_file).absolute().parent
+    return None
+
+
 def checkpoint_wal(store: Path, *, mode: str = "PASSIVE") -> tuple[int, int, int]:
     """Run a bounded WAL checkpoint (PASSIVE or TRUNCATE)."""
     if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
@@ -176,6 +190,7 @@ __all__ = [
     "open_reader",
     "open_writer",
     "scoped_reader",
+    "store_dir_from_connection",
     "write_tx",
     "write_uow",
 ]

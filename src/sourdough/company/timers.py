@@ -26,7 +26,6 @@ MIN_SCHEDULE_INTERVAL_NS = 60 * 1_000_000_000
 DEFAULT_MAX_AGENT_WAKES_PER_HOUR = 60
 DEFAULT_MAX_COMPANY_WAKES_PER_HOUR = 300
 _WAKE_WINDOW_NS = 3_600 * 1_000_000_000
-PRIVATE_DESK_TAINT_KEY = "_private_desk_tainted"
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -49,7 +48,6 @@ def create_timer(
     payload: Mapping[str, Any] | None = None,
     note: str | None = None,
     timer_id: str | None = None,
-    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Create a follow_up timer or upsert an active recurring schedule timer."""
@@ -71,11 +69,8 @@ def create_timer(
     ts = now_ns if now_ns is not None else time_ns()
 
     merged_payload = dict(payload or {})
-    merged_payload.pop(PRIVATE_DESK_TAINT_KEY, None)
     if note is not None and str(note).strip():
         merged_payload["note"] = str(note).strip()
-    if tainted:
-        merged_payload[PRIVATE_DESK_TAINT_KEY] = True
     payload_json = json.dumps(merged_payload, sort_keys=True, separators=(",", ":"))
 
     if clean_kind == "follow_up":
@@ -373,9 +368,10 @@ class TimerScheduler:
                 company_wakes >= self._max_company_wakes_per_hour
                 or agent_wakes.get(owner_id, 0) >= self._max_agent_wakes_per_hour
             )
-            if quota_exhausted:
+            agent_paused = is_paused(conn, company_id, f"agent:{owner_id}")
+            if quota_exhausted or agent_paused:
                 if kind == "schedule":
-                    # Advance schedule cadence past now without firing so throttled schedules do not spin.
+                    # Advance schedule cadence past now without firing so throttled/paused schedules do not spin or flood Inbox.
                     assert iv is not None and iv > 0
                     steps_missed = max(0, (ts - scheduled_ns) // iv)
                     next_due = scheduled_ns + (steps_missed + 1) * iv
@@ -386,7 +382,7 @@ class TimerScheduler:
                             WHERE timer_id = ?""",
                         (next_due, ts, tid),
                     )
-                # Defer follow_up reminders untouched (still 'active') until wake quota recovers.
+                # Defer follow_up reminders untouched (still 'active') until wake quota/pause recovers.
                 continue
 
             if kind == "follow_up":
@@ -425,8 +421,6 @@ class TimerScheduler:
                 ev_payload["context"] = extra_payload
                 if "note" in extra_payload:
                     ev_payload["note"] = extra_payload["note"]
-                if extra_payload.get(PRIVATE_DESK_TAINT_KEY) is True:
-                    ev_payload[PRIVATE_DESK_TAINT_KEY] = True
 
             ev = publish_event(
                 conn,

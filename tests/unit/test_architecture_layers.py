@@ -65,7 +65,7 @@ def _referenced_identifiers(py_file: Path) -> set[str]:
 
 class TestArchitectureLayers(unittest.TestCase):
     def test_foundation_never_imports_zones_or_composition(self) -> None:
-        forbidden = {"agent", "company", "external", "resident", "cli"}
+        forbidden = {"agent", "company", "external", "resident", "cli", "smoke"}
         for py in sorted((SRC_ROOT / "foundation").rglob("*.py")):
             mods = _imported_sourdough_top_modules(py)
             leaks = mods & forbidden
@@ -76,7 +76,14 @@ class TestArchitectureLayers(unittest.TestCase):
             )
 
     def test_agent_zone_has_zero_db_company_external_or_vault(self) -> None:
-        forbidden = {"company", "external", "resident", "cli", "sqlite3"}
+        forbidden = {
+            "company",
+            "external",
+            "resident",
+            "cli",
+            "smoke",
+            "sqlite3",
+        }
         for py in sorted((SRC_ROOT / "agent").rglob("*.py")):
             mods = _imported_sourdough_top_modules(py)
             leaks = mods & forbidden
@@ -93,7 +100,7 @@ class TestArchitectureLayers(unittest.TestCase):
             )
 
     def test_company_zone_has_zero_agent_external_or_hardcoded_domain(self) -> None:
-        forbidden = {"agent", "external", "resident", "cli"}
+        forbidden = {"agent", "external", "resident", "cli", "smoke"}
         for py in sorted((SRC_ROOT / "company").rglob("*.py")):
             mods = _imported_sourdough_top_modules(py)
             leaks = mods & forbidden
@@ -111,7 +118,7 @@ class TestArchitectureLayers(unittest.TestCase):
                 )
 
     def test_external_zone_has_zero_agent_company_vault_or_rbac(self) -> None:
-        forbidden = {"agent", "company", "resident", "cli"}
+        forbidden = {"agent", "company", "resident", "cli", "smoke"}
         for py in sorted((SRC_ROOT / "external").rglob("*.py")):
             mods = _imported_sourdough_top_modules(py)
             leaks = mods & forbidden

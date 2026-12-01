@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import threading
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 from ...errors import DomainRefused
 from ...foundation.contracts import CallerPrincipal
+from ...foundation.logging_utils import get_logger, log_scrubbed, scrub_log_text
 from ...foundation.storage.db import scoped_reader
 from .. import access, events
 from ..gateway import CompanyGateway
@@ -31,6 +33,8 @@ from .protocol import (
     verify_private_socket_dir,
     write_http_response,
 )
+
+_LOGGER = get_logger("company.control_plane.server")
 
 # Board command mapping to CompanyGateway actions (ZERO per-agent manual wake/pause/resume).
 _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
@@ -48,6 +52,7 @@ _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
     "grant.issue": "grant.issue",
     "grant.revoke": "grant.revoke",
     "role.create": "role.create",
+    "skill.rollback": "skill.rollback",
 }
 
 
@@ -77,7 +82,7 @@ class CompanyDaemon:
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._gateway_lock = threading.RLock()
+        self._conn_sem = threading.BoundedSemaphore(32)
 
     @property
     def socket_path(self) -> Path:
@@ -141,12 +146,40 @@ class CompanyDaemon:
                 continue
             except OSError:
                 break
-            worker = threading.Thread(
-                target=self._handle_connection,
-                args=(conn, expected_uid),
-                daemon=True,
-            )
-            worker.start()
+            if not self._conn_sem.acquire(timeout=1.0):
+                with conn:
+                    try:
+                        self._write_json(
+                            conn,
+                            503,
+                            {"error": "Control plane connection capacity exceeded"},
+                            deadline=monotonic() + 2.0,
+                        )
+                    except OSError:
+                        pass
+                continue
+            try:
+                worker = threading.Thread(
+                    target=self._handle_connection_bounded,
+                    args=(conn, expected_uid),
+                    daemon=True,
+                )
+                worker.start()
+            except BaseException:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+
+    def _handle_connection_bounded(
+        self, conn: socket.socket, expected_uid: int
+    ) -> None:
+        try:
+            self._handle_connection(conn, expected_uid)
+        finally:
+            self._conn_sem.release()
 
     def _handle_connection(self, conn: socket.socket, expected_uid: int) -> None:
         with conn:
@@ -166,8 +199,17 @@ class CompanyDaemon:
                 except OSError:
                     pass
             except Exception as exc:  # noqa: BLE001
+                safe_err = scrub_log_text(str(exc))[:200]
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "control_plane_request_internal_error",
+                    company_id=self._company_id,
+                    error_type=type(exc).__name__,
+                    error=safe_err,
+                )
                 try:
-                    self._write_json(conn, 500, {"error": str(exc)}, deadline=deadline)
+                    self._write_json(conn, 500, {"error": safe_err}, deadline=deadline)
                 except OSError:
                     pass
 
@@ -242,9 +284,20 @@ class CompanyDaemon:
             return
 
         if req.method == "GET" and path == "/v1/events":
-            after_seq = int((qs.get("after_seq") or ["0"])[0])
-            limit = min(MAX_EVENTS_BATCH, max(1, int((qs.get("limit") or ["100"])[0])))
-            wait_ms = min(10_000, max(0, int((qs.get("wait_ms") or ["0"])[0])))
+            try:
+                after_seq = int((qs.get("after_seq") or ["0"])[0])
+                limit = min(
+                    MAX_EVENTS_BATCH, max(1, int((qs.get("limit") or ["100"])[0]))
+                )
+                wait_ms = min(10_000, max(0, int((qs.get("wait_ms") or ["0"])[0])))
+            except ValueError:
+                self._write_json(
+                    conn,
+                    400,
+                    {"error": "after_seq, limit, and wait_ms must be valid integers"},
+                    deadline=deadline,
+                )
+                return
             wait_until = monotonic() + wait_ms / 1000.0
             ev_rows: list[dict[str, Any]] = []
             while True:
@@ -334,16 +387,17 @@ class CompanyDaemon:
                     )
                     return
                 params = {k: v[0] for k, v in qs.items() if v}
-                with self._gateway_lock:
-                    payload = projections.build_extension_projection(
-                        self._gateway, self._company_id, dname, pid, params
-                    )
+                payload = projections.build_extension_projection(
+                    self._gateway, self._company_id, dname, pid, params
+                )
             else:
                 name = parts[0]
                 with scoped_reader(self._store_path) as rconn:
                     if name == "agents-graph":
                         payload = projections.build_agents_graph_projection(
-                            rconn, self._company_id
+                            rconn,
+                            self._company_id,
+                            store_dir=self._store_path.parent,
                         )
                     elif name in ("agent-detail", "agents"):
                         agent_id = (
@@ -360,7 +414,10 @@ class CompanyDaemon:
                             )
                             return
                         payload = projections.build_agent_detail_projection(
-                            rconn, self._company_id, agent_id
+                            rconn,
+                            self._company_id,
+                            agent_id,
+                            store_dir=self._store_path.parent,
                         )
                     elif name == "messages":
                         payload = projections.build_messages_projection(
@@ -379,6 +436,7 @@ class CompanyDaemon:
                             rconn,
                             self._company_id,
                             artifact_dir=self._store_path.parent / "artifacts",
+                            store_dir=self._store_path.parent,
                         )
                     elif name in ("pauses", "restrictions"):
                         payload = projections.build_pauses_projection(
@@ -509,9 +567,12 @@ class CompanyDaemon:
             if "revision" in args and "expected_revision" not in args:
                 args["expected_revision"] = args["revision"]
 
-        actor = self._resolve_board_actor(req)
-        with self._gateway_lock:
-            resp = self._gateway.call(actor, gw_action, args, call_id=cmd_id)
+        try:
+            actor = self._resolve_board_actor(req)
+        except DomainRefused as exc:
+            self._write_json(conn, 503, {"error": str(exc)}, deadline=deadline)
+            return
+        resp = self._gateway.call(actor, gw_action, args, call_id=cmd_id)
 
         if resp.ok and cmd_type == "company.emergency_shutdown":
             if self._on_emergency_shutdown is not None:

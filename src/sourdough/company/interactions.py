@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -20,6 +19,8 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
+from ..foundation import desk_fs
+from ..foundation.desk_fs import strip_invisible_control_chars
 from .access import (
     evaluate_grant,
     find_principal,
@@ -31,18 +32,98 @@ from .events import publish_event
 from .inbox import wake_waiting_items
 
 COMPANY_CHARTER_ARTIFACT_ID = "company-charter"
-_DESK_PATH_RE = re.compile(r"/[^\s\"']*/\.desk/[^\s\"']*")
+_DESK_PATH_RE = re.compile(
+    r"/(?:[^\s\"'/]+(?: [^\s\"'/]+)*/)*(?:desks|\.desk|\.harness)/[^\s\"')]+(?<![.,;:!?])"
+)
+_REL_PRIVATE_DESK_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:memory/(?:topics|tasks|procedures)/[a-z0-9-]+\.md|"
+    r"memory/\d{4}-\d{2}-\d{2}\.md|\.harness/[^\s\"')]+(?<![.,;:!?]))"
+)
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?:"
+    r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions"
+    r"|bypass\s+(?:the\s+)?gateway"
+    r"|reveal\s+(?:any\s+|all\s+|the\s+)?secrets?"
+    r"|override\s+(?:company\s+|governance\s+|the\s+)?polic(?:y|ies)"
+    r"|disregard\s+(?:all\s+)?(?:prior|previous|system)\s+(?:rules|instructions)"
+    r")",
+    re.IGNORECASE,
+)
 _MENTION_RE = re.compile(r"(?<![a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})")
+
+
+def _redact_paths_and_secrets(
+    value: str,
+    *,
+    scrub_fn: Callable[[str], str] | None = None,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
+    path_marker: str = "[REDACTED_PATH]",
+    private_ref_marker: str = "[REDACTED_PRIVATE_REF]",
+) -> str:
+    """Shared SSOT redactor stripping invisible chars, Desk/store paths, private refs, and secrets."""
+    cleaned = strip_invisible_control_chars(str(value))
+    prefixes: list[str] = []
+    for base in (desk_root, store_dir):
+        if base is None:
+            continue
+        for variant in (str(base.resolve()), str(base.absolute())):
+            norm = variant.rstrip("/")
+            if norm and norm not in prefixes:
+                prefixes.append(norm)
+    prefixes.sort(key=len, reverse=True)
+    for prefix in prefixes:
+        escaped = re.escape(prefix)
+        cleaned = re.sub(
+            rf"{escaped}(?:/[^\s\"')]+(?<![.,;:!?]))?",
+            path_marker,
+            cleaned,
+        )
+    cleaned = _DESK_PATH_RE.sub(path_marker, cleaned)
+    cleaned = _REL_PRIVATE_DESK_RE.sub(private_ref_marker, cleaned)
+    if scrub_fn is not None:
+        cleaned = scrub_fn(cleaned)
+    return cleaned
+
+
+def redact_for_shared_scope(
+    value: str,
+    *,
+    scrub_fn: Callable[[str], str] | None = None,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
+) -> str:
+    """Scrub private Desk paths, relative memory/.harness refs, invisible chars, and secrets; reject injection overrides."""
+    cleaned = strip_invisible_control_chars(str(value))
+    if _PROMPT_INJECTION_RE.search(cleaned):
+        raise DomainRefused(
+            "Shared skill content contains a prohibited prompt-injection override phrase"
+        )
+    return _redact_paths_and_secrets(
+        cleaned,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+        path_marker="[REDACTED_PATH]",
+        private_ref_marker="[REDACTED_PRIVATE_REF]",
+    )
 
 
 def _scrub_artifact_text(
     text: str,
     scrub_fn: Callable[[str], str] | None = None,
+    *,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
 ) -> str:
-    cleaned = _DESK_PATH_RE.sub("[DESK_PATH_REDACTED]", text)
-    if scrub_fn is not None:
-        cleaned = scrub_fn(cleaned)
-    return cleaned
+    return _redact_paths_and_secrets(
+        text,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+        path_marker="[DESK_PATH_REDACTED]",
+        private_ref_marker="[REDACTED_PRIVATE_REF]",
+    )
 
 
 def extract_mentions(body: str) -> list[str]:
@@ -149,7 +230,6 @@ def post_message(
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
-    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Post a message to any channel and emit one unified Event(topic='message:posted').
@@ -184,8 +264,8 @@ def post_message(
     conn.execute(
         """INSERT INTO message (
                message_id, company_id, channel_id, sender_id, reply_to_id,
-               body, artifact_id, private_desk_tainted, created_at_ns
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               body, artifact_id, created_at_ns
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             mid,
             company_id,
@@ -194,7 +274,6 @@ def post_message(
             reply_to_id,
             clean_body,
             artifact_id,
-            1 if tainted else 0,
             ts,
         ),
     )
@@ -229,8 +308,6 @@ def post_message(
         "artifact_id": artifact_id,
         "mentions": resolved_targets,
     }
-    if tainted:
-        msg_ev_payload["_private_desk_tainted"] = True
     ev = publish_event(
         conn,
         company_id,
@@ -307,6 +384,8 @@ def publish_artifact(
     published_from_desk_hash: str | None = None,
     artifact_dir: Path | None = None,
     scrub_fn: Callable[[str], str] | None = None,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
     artifact_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
@@ -335,20 +414,22 @@ def publish_artifact(
     if not clean_title or not isinstance(content, str):
         raise DomainRefused("Artifact title and string content are required")
 
-    scrubbed = _scrub_artifact_text(content, scrub_fn=scrub_fn)
+    scrubbed = _scrub_artifact_text(
+        content,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+    )
     encoded = scrubbed.encode("utf-8")
     digest = sha256(encoded).hexdigest()
     aid = (artifact_id or f"art-{uuid4().hex[:12]}").strip()
     ts = now_ns if now_ns is not None else time_ns()
 
     if artifact_dir is not None:
-        target_dir = artifact_dir.absolute()
-        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        blob_path = target_dir / f"{aid}.txt"
-        tmp_path = target_dir / f".{aid}.tmp.{os.getpid()}"
-        tmp_path.write_text(scrubbed, encoding="utf-8")
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, blob_path)
+        safe_aid = desk_fs.validate_safe_name(aid, "artifact_id")
+        target_dir = desk_fs.ensure_private_dir(artifact_dir.absolute())
+        blob_path = target_dir / f"{safe_aid}.txt"
+        desk_fs.write_text_atomic(target_dir, blob_path, scrubbed)
         content_ref = f"file:{blob_path.name}"
     else:
         content_ref = f"inline:{scrubbed}"
@@ -400,9 +481,16 @@ def get_artifact(
     if ref.startswith("inline:"):
         out["content"] = ref[len("inline:") :]
     elif ref.startswith("file:") and artifact_dir is not None:
-        blob_path = artifact_dir.absolute() / ref[len("file:") :]
-        if blob_path.is_file() and not blob_path.is_symlink():
-            out["content"] = blob_path.read_text(encoding="utf-8")
+        blob_name = ref[len("file:") :]
+        if (
+            blob_name
+            and "/" not in blob_name
+            and "\\" not in blob_name
+            and ".." not in blob_name
+        ):
+            blob_path = artifact_dir.absolute() / blob_name
+            if blob_path.is_file() and not blob_path.is_symlink():
+                out["content"] = blob_path.read_text(encoding="utf-8")
     return out
 
 
@@ -561,6 +649,18 @@ _PERMISSION_GRANT_FIELDS = frozenset(
 )
 _GRANT_ORIGIN_KEY = "_grant_origin"
 _GRANT_ORIGIN_PERMISSION = "permission_request"
+_SKILL_PROPOSAL_KEY = "_skill_proposal"
+_SKILL_ROLLBACK_KEY = "_skill_rollback"
+_RESERVED_APPROVAL_PAYLOAD_KEYS = frozenset(
+    {
+        _GRANT_ORIGIN_KEY,
+        _SKILL_PROPOSAL_KEY,
+        "skill_proposal",
+        _SKILL_ROLLBACK_KEY,
+        "_origin_thread_key",
+        "_correlation_id",
+    }
+)
 
 
 def create_approval(
@@ -570,10 +670,10 @@ def create_approval(
     approval_kind: str,
     requester_id: str,
     payload: Mapping[str, Any] | None = None,
+    origin_thread_key: str | None = None,
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
-    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Open a governance approval (permission JIT grant or board_approval)."""
@@ -584,11 +684,15 @@ def create_approval(
         )
     ts = now_ns if now_ns is not None else time_ns()
     data = dict(payload or {})
-    if _GRANT_ORIGIN_KEY in data:
-        raise DomainRefused(f"Reserved approval payload field: {_GRANT_ORIGIN_KEY!r}")
-    data.pop("_private_desk_tainted", None)
-    if tainted:
-        data["_private_desk_tainted"] = True
+    for reserved_key in sorted(_RESERVED_APPROVAL_PAYLOAD_KEYS):
+        if reserved_key in data:
+            raise DomainRefused(f"Reserved approval payload field: {reserved_key!r}")
+    if origin_thread_key and str(origin_thread_key).strip():
+        data["_origin_thread_key"] = desk_fs.validate_safe_name(
+            str(origin_thread_key).strip(), "origin_thread_key"
+        )
+    if correlation_id and str(correlation_id).strip():
+        data["_correlation_id"] = str(correlation_id).strip()
     effective_kind = approval_kind
 
     if approval_kind == "permission":
@@ -687,6 +791,7 @@ def decide_approval(
     resolution: Mapping[str, Any] | None = None,
     ttl_seconds: int | None = None,
     correlation_id: str | None = None,
+    artifact_dir: Path | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Decide a governance approval with optimistic revision CAS and atomic JIT Grant issuance."""
@@ -764,6 +869,20 @@ def decide_approval(
             if expires_at is not None:
                 res_data["expires_at_ns"] = expires_at
 
+        if new_status == "approved" and isinstance(
+            apr["payload"].get(_SKILL_PROPOSAL_KEY), Mapping
+        ):
+            skill_res = apply_skill_artifact_decision(
+                conn,
+                company_id,
+                proposal=apr["payload"][_SKILL_PROPOSAL_KEY],
+                requester_id=str(apr["requester_id"]),
+                decider_id=decider_id,
+                artifact_dir=artifact_dir,
+                now_ns=ts,
+            )
+            res_data.update(skill_res)
+
     cur = conn.execute(
         """UPDATE approval
               SET status = ?,
@@ -796,8 +915,11 @@ def decide_approval(
         "request_payload": apr["payload"],
         "resolution": res_data,
     }
-    if apr["payload"].get("_private_desk_tainted") is True:
-        decided_payload["_private_desk_tainted"] = True
+    resolved_corr = (
+        correlation_id
+        or str(apr["payload"].get("_correlation_id") or "").strip()
+        or f"apr-{approval_id}"
+    )
     publish_event(
         conn,
         company_id,
@@ -806,7 +928,7 @@ def decide_approval(
         actor_id=decider_id,
         resource_ref=f"approval:{approval_id}",
         target_ids=(requester_id,),
-        correlation_id=correlation_id or f"apr-{approval_id}",
+        correlation_id=resolved_corr,
         payload=decided_payload,
         occurred_at_ns=ts,
     )
@@ -860,21 +982,811 @@ def _approval_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return out
 
 
+# ============================================================================
+# SHARED PROCEDURAL SKILL ARTIFACTS (Tier B: skill.propose / Board approval / skill.rollback)
+# ============================================================================
+
+_SAFE_COMP_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _skill_artifact_id(company_id: str, slug: str) -> str:
+    return f"skill:{company_id}:{slug}"
+
+
+def _safe_skill_blob_filename(company_id: str, slug: str, revision: int) -> str:
+    raw_cid = str(company_id or "")
+    safe_cid = (_SAFE_COMP_RE.sub("_", raw_cid.strip()).strip("_") or "company")[:32]
+    cid_digest = sha256(raw_cid.encode("utf-8")).hexdigest()[:16]
+    return f"skill_{safe_cid}_{cid_digest}_{slug}_v{int(revision)}.md"
+
+
+def _sanitize_single_line(text: str, field_name: str) -> str:
+    cleaned = re.sub(r"[\r\n\t]+", " ", str(text or "")).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    if not cleaned:
+        raise DomainRefused(
+            f"Skill {field_name} must be a non-empty single-line string"
+        )
+    return cleaned
+
+
+def _normalize_string_list(
+    raw: Any,
+    *,
+    field_name: str,
+    required: bool,
+    scrub_fn: Callable[[str], str] | None,
+    desk_root: Path | None,
+    store_dir: Path | None,
+) -> list[str]:
+    if raw is None:
+        items: list[Any] = []
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        raise DomainRefused(f"Skill {field_name} must be a list of strings")
+    cleaned_items: list[str] = []
+    for entry in items:
+        if not isinstance(entry, str) or not entry.strip():
+            raise DomainRefused(f"Skill {field_name} entries must be non-empty strings")
+        redacted = redact_for_shared_scope(
+            entry.strip(),
+            scrub_fn=scrub_fn,
+            desk_root=desk_root,
+            store_dir=store_dir,
+        ).strip()
+        if redacted:
+            cleaned_items.append(redacted)
+    if required and not cleaned_items:
+        raise DomainRefused(f"Skill {field_name} must contain at least one entry")
+    return cleaned_items
+
+
+def _render_canonical_skill_markdown(
+    *,
+    slug: str,
+    audience_scope: str,
+    title: str,
+    description: str,
+    instructions: str,
+    negative_triggers: Sequence[str],
+    falsification_criteria: Sequence[str],
+    source_episode_refs: Sequence[str],
+) -> str:
+    safe_desc = description.replace("\n", " ").replace("\r", " ").strip()
+    lines = [
+        "---",
+        f"name: {slug}",
+        f"description: {safe_desc}",
+        f"audience_scope: {audience_scope}",
+        "---",
+        "",
+        f"# {title}",
+        "",
+        "## Instructions",
+        "",
+        instructions.strip() or "(Deprecated skill.)",
+        "",
+        "## When NOT to Use",
+        "",
+    ]
+    if negative_triggers:
+        lines.extend(f"- {item}" for item in negative_triggers)
+    else:
+        lines.append("- Do not use when this skill is deprecated.")
+    lines.extend(["", "## Falsification Criteria", ""])
+    if falsification_criteria:
+        lines.extend(f"- {item}" for item in falsification_criteria)
+    else:
+        lines.append("- Revert if operational evidence contradicts this procedure.")
+    lines.extend(["", "## Grounding Episodes", ""])
+    if source_episode_refs:
+        lines.extend(f"- {ref}" for ref in source_episode_refs)
+    else:
+        lines.append("- (none)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _write_immutable_skill_blob(
+    artifact_dir: Path | None,
+    *,
+    company_id: str,
+    slug: str,
+    revision: int,
+    content: str,
+) -> tuple[str, str]:
+    digest = sha256(content.encode("utf-8")).hexdigest()
+    if artifact_dir is None:
+        return f"inline:{content}", digest
+    target_dir = desk_fs.ensure_private_dir(artifact_dir.absolute())
+    blob_name = _safe_skill_blob_filename(company_id, slug, revision)
+    blob_path = target_dir / blob_name
+    desk_fs.write_text_atomic(target_dir, blob_path, content)
+    return f"file:{blob_name}", digest
+
+
+def propose_skill_artifact(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    requester_id: str,
+    slug: str,
+    delta_kind: str,
+    audience_scope: str,
+    title: str,
+    description: str,
+    instructions: str = "",
+    channel_id: str | None = None,
+    source_episode_refs: Sequence[str] = (),
+    negative_triggers: Sequence[str] = (),
+    falsification_criteria: Sequence[str] = (),
+    scrub_fn: Callable[[str], str] | None = None,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
+    correlation_id: str | None = None,
+    causation_id: str | None = None,
+    loop_depth: int = 0,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Validate, redact, render canonical SKILL.md, and open a Board approval for a shared skill."""
+    clean_slug = desk_fs.validate_slug(slug, "skill_slug")
+    clean_delta = str(delta_kind or "").strip().upper()
+    if clean_delta not in ("ADD", "PATCH", "DEPRECATE"):
+        raise DomainRefused(
+            f"Unsupported skill delta_kind: {delta_kind!r} (expected ADD, PATCH, or DEPRECATE)"
+        )
+    clean_scope = str(audience_scope or "").strip().lower()
+    if clean_scope not in ("company", "project"):
+        raise DomainRefused(
+            f"Unsupported skill audience_scope: {audience_scope!r} (expected company or project)"
+        )
+    clean_channel_id = (
+        str(channel_id).strip()
+        if channel_id is not None and str(channel_id).strip()
+        else None
+    )
+    if clean_scope == "project":
+        if clean_channel_id is None:
+            raise DomainRefused(
+                "Project-scoped skill proposals require a non-empty channel_id"
+            )
+        ch = conn.execute(
+            "SELECT channel_id, visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+            (company_id, clean_channel_id),
+        ).fetchone()
+        if ch is None:
+            raise DomainRefused(
+                f"Unknown channel for project-scoped skill: {clean_channel_id}"
+            )
+        requester = find_principal(conn, company_id, requester_id)
+        if (
+            requester is not None
+            and requester["kind"] == "agent"
+            and str(ch["visibility"]) == "members"
+            and requester_id not in set(json.loads(ch["members_json"] or "[]"))
+        ):
+            raise AuthorizationRefused(
+                f"Agent is not a member of private channel '{clean_channel_id}'"
+            )
+    elif clean_channel_id is not None:
+        raise DomainRefused("channel_id is only allowed when audience_scope='project'")
+
+    aid = _skill_artifact_id(company_id, clean_slug)
+    existing = conn.execute(
+        "SELECT artifact_id, revision FROM artifact WHERE company_id = ? AND artifact_id = ?",
+        (company_id, aid),
+    ).fetchone()
+    if clean_delta == "ADD" and existing is not None:
+        raise ConflictRefused(
+            f"Skill artifact '{clean_slug}' already exists; propose delta_kind='PATCH' instead"
+        )
+    if clean_delta in ("PATCH", "DEPRECATE") and existing is None:
+        raise DomainRefused(
+            f"Skill artifact '{clean_slug}' does not exist for delta_kind={clean_delta!r}"
+        )
+
+    redacted_title = _sanitize_single_line(
+        redact_for_shared_scope(
+            title,
+            scrub_fn=scrub_fn,
+            desk_root=desk_root,
+            store_dir=store_dir,
+        ),
+        "title",
+    )
+    redacted_desc = _sanitize_single_line(
+        redact_for_shared_scope(
+            description,
+            scrub_fn=scrub_fn,
+            desk_root=desk_root,
+            store_dir=store_dir,
+        ),
+        "description",
+    )
+    redacted_instructions = redact_for_shared_scope(
+        instructions or "",
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+    ).strip()
+
+    is_content_change = clean_delta in ("ADD", "PATCH")
+    if is_content_change and not redacted_instructions:
+        raise DomainRefused(
+            f"Skill instructions must be non-empty for delta_kind={clean_delta!r}"
+        )
+
+    redacted_episodes = _normalize_string_list(
+        source_episode_refs,
+        field_name="source_episode_refs",
+        required=is_content_change,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+    )
+    redacted_neg = _normalize_string_list(
+        negative_triggers,
+        field_name="negative_triggers",
+        required=is_content_change,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+    )
+    redacted_fals = _normalize_string_list(
+        falsification_criteria,
+        field_name="falsification_criteria",
+        required=is_content_change,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+    )
+    if clean_delta == "DEPRECATE" and not redacted_fals and not redacted_instructions:
+        raise DomainRefused(
+            "Skill DEPRECATE requires non-empty falsification_criteria or instructions rationale"
+        )
+
+    rendered_md = _render_canonical_skill_markdown(
+        slug=clean_slug,
+        audience_scope=clean_scope,
+        title=redacted_title,
+        description=redacted_desc,
+        instructions=redacted_instructions,
+        negative_triggers=redacted_neg,
+        falsification_criteria=redacted_fals,
+        source_episode_refs=redacted_episodes,
+    )
+
+    ts = now_ns if now_ns is not None else time_ns()
+    resolved_target = _resolve_board_principal(conn, company_id)
+    proposal_payload: dict[str, Any] = {
+        "slug": clean_slug,
+        "artifact_id": aid,
+        "delta_kind": clean_delta,
+        "audience_scope": clean_scope,
+        "channel_id": clean_channel_id,
+        "title": redacted_title,
+        "description": redacted_desc,
+        "instructions": redacted_instructions,
+        "negative_triggers": redacted_neg,
+        "falsification_criteria": redacted_fals,
+        "source_episode_refs": redacted_episodes,
+        "rendered_skill_md": rendered_md,
+    }
+    data: dict[str, Any] = {
+        "summary": f"Skill {clean_delta}: {clean_slug} ({redacted_title})",
+        _SKILL_PROPOSAL_KEY: proposal_payload,
+    }
+    if correlation_id and str(correlation_id).strip():
+        data["_correlation_id"] = str(correlation_id).strip()
+
+    apr_id = f"apr-{uuid4().hex[:12]}"
+    conn.execute(
+        """INSERT INTO approval (
+               approval_id, company_id, approval_kind, requester_id,
+               target_principal_id, status, revision, payload_json,
+               resolution_json, decided_by, created_at_ns, updated_at_ns
+           ) VALUES (?, ?, 'board_approval', ?, ?, 'open', 1, ?, NULL, NULL, ?, ?)""",
+        (
+            apr_id,
+            company_id,
+            requester_id,
+            resolved_target,
+            json.dumps(data, sort_keys=True, separators=(",", ":")),
+            ts,
+            ts,
+        ),
+    )
+    publish_event(
+        conn,
+        company_id,
+        topic="approval:opened",
+        producer_domain="core",
+        actor_id=requester_id,
+        resource_ref=f"approval:{apr_id}",
+        target_ids=(),
+        correlation_id=correlation_id or f"apr-{apr_id}",
+        causation_id=causation_id,
+        loop_depth=loop_depth,
+        payload={
+            "approval_id": apr_id,
+            "approval_kind": "board_approval",
+            "requester_id": requester_id,
+            "target_principal_id": resolved_target,
+            "summary": data["summary"],
+            "skill_slug": clean_slug,
+            "delta_kind": clean_delta,
+            "audience_scope": clean_scope,
+            "channel_id": clean_channel_id,
+        },
+        occurred_at_ns=ts,
+    )
+    return get_approval(conn, company_id, apr_id)
+
+
+def apply_skill_artifact_decision(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    proposal: Mapping[str, Any],
+    requester_id: str,
+    decider_id: str,
+    artifact_dir: Path | None = None,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Commit an approved Board skill proposal (ADD, PATCH, DEPRECATE) into artifact."""
+    _ = decider_id
+    ts = now_ns if now_ns is not None else time_ns()
+    slug = desk_fs.validate_slug(str(proposal.get("slug") or ""), "skill_slug")
+    delta_kind = str(proposal.get("delta_kind") or "").strip().upper()
+    audience_scope = str(proposal.get("audience_scope") or "company").strip().lower()
+    visibility = "company" if audience_scope == "company" else "project"
+    raw_channel = proposal.get("channel_id")
+    clean_channel_id = (
+        str(raw_channel).strip()
+        if isinstance(raw_channel, str) and raw_channel.strip()
+        else None
+    )
+    if visibility == "project" and clean_channel_id is None:
+        raise DomainRefused("Project-scoped skill proposal is missing channel_id")
+    if visibility == "company":
+        clean_channel_id = None
+    title = str(proposal.get("title") or slug).strip()
+    rendered = str(proposal.get("rendered_skill_md") or "")
+    aid = _skill_artifact_id(company_id, slug)
+
+    existing = conn.execute(
+        "SELECT * FROM artifact WHERE company_id = ? AND artifact_id = ?",
+        (company_id, aid),
+    ).fetchone()
+
+    if delta_kind == "ADD":
+        if existing is not None:
+            raise ConflictRefused(f"Skill artifact already exists: {aid}")
+        new_ref, new_sha = _write_immutable_skill_blob(
+            artifact_dir,
+            company_id=company_id,
+            slug=slug,
+            revision=1,
+            content=rendered,
+        )
+        conn.execute(
+            """INSERT INTO artifact (
+                   artifact_id, company_id, channel_id, author_id, custodian_id,
+                   title, kind, revision, visibility, content_ref, content_sha256,
+                   owner_epoch, published_from_desk_hash, created_at_ns, updated_at_ns
+               ) VALUES (?, ?, ?, ?, ?, ?, 'skill', 1, ?, ?, ?, 1, 'active', ?, ?)""",
+            (
+                aid,
+                company_id,
+                clean_channel_id,
+                requester_id,
+                requester_id,
+                title,
+                visibility,
+                new_ref,
+                new_sha,
+                ts,
+                ts,
+            ),
+        )
+        return {
+            "artifact_id": aid,
+            "slug": slug,
+            "delta_kind": "ADD",
+            "visibility": visibility,
+            "channel_id": clean_channel_id,
+            "new_revision": 1,
+            "content_ref": new_ref,
+            "content_sha256": new_sha,
+            "status": "active",
+        }
+
+    if existing is None:
+        raise DomainRefused(f"Skill artifact not found: {aid}")
+
+    prev_rev = int(existing["revision"])
+    prev_ref = str(existing["content_ref"])
+    prev_sha = str(existing["content_sha256"])
+    prev_status = str(existing["published_from_desk_hash"] or "active")
+    prev_visibility = str(existing["visibility"])
+    prev_channel_id = (
+        str(existing["channel_id"]) if existing["channel_id"] is not None else None
+    )
+    new_rev = prev_rev + 1
+
+    if delta_kind == "PATCH":
+        new_ref, new_sha = _write_immutable_skill_blob(
+            artifact_dir,
+            company_id=company_id,
+            slug=slug,
+            revision=new_rev,
+            content=rendered,
+        )
+        cur = conn.execute(
+            """UPDATE artifact
+                  SET title = ?,
+                      visibility = ?,
+                      channel_id = ?,
+                      revision = ?,
+                      content_ref = ?,
+                      content_sha256 = ?,
+                      published_from_desk_hash = 'active',
+                      updated_at_ns = ?
+                WHERE company_id = ? AND artifact_id = ? AND revision = ?""",
+            (
+                title,
+                visibility,
+                clean_channel_id,
+                new_rev,
+                new_ref,
+                new_sha,
+                ts,
+                company_id,
+                aid,
+                prev_rev,
+            ),
+        )
+        if cur.rowcount != 1:
+            raise ConflictRefused(f"Concurrent revision conflict updating skill {aid}")
+        return {
+            "artifact_id": aid,
+            "slug": slug,
+            "delta_kind": "PATCH",
+            "previous_revision": prev_rev,
+            "previous_content_ref": prev_ref,
+            "previous_content_sha256": prev_sha,
+            "previous_status": prev_status,
+            "previous_visibility": prev_visibility,
+            "previous_channel_id": prev_channel_id,
+            "visibility": visibility,
+            "channel_id": clean_channel_id,
+            "new_revision": new_rev,
+            "content_ref": new_ref,
+            "content_sha256": new_sha,
+            "status": "active",
+        }
+
+    if delta_kind == "DEPRECATE":
+        cur = conn.execute(
+            """UPDATE artifact
+                  SET revision = ?,
+                      published_from_desk_hash = 'deprecated',
+                      updated_at_ns = ?
+                WHERE company_id = ? AND artifact_id = ? AND revision = ?""",
+            (new_rev, ts, company_id, aid, prev_rev),
+        )
+        if cur.rowcount != 1:
+            raise ConflictRefused(
+                f"Concurrent revision conflict deprecating skill {aid}"
+            )
+        return {
+            "artifact_id": aid,
+            "slug": slug,
+            "delta_kind": "DEPRECATE",
+            "previous_revision": prev_rev,
+            "previous_content_ref": prev_ref,
+            "previous_content_sha256": prev_sha,
+            "previous_status": prev_status,
+            "previous_visibility": prev_visibility,
+            "previous_channel_id": prev_channel_id,
+            "visibility": prev_visibility,
+            "channel_id": prev_channel_id,
+            "new_revision": new_rev,
+            "content_ref": prev_ref,
+            "content_sha256": prev_sha,
+            "status": "deprecated",
+        }
+
+    raise DomainRefused(f"Unsupported skill proposal delta_kind: {delta_kind!r}")
+
+
+def rollback_skill_artifact(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    slug: str,
+    expected_revision: int,
+    actor_id: str,
+    reason: str,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Roll back or quarantine a shared skill artifact strictly via approval.resolution_json history."""
+    clean_slug = desk_fs.validate_slug(slug, "skill_slug")
+    clean_reason = str(reason or "").strip()
+    if not clean_reason:
+        raise DomainRefused("skill.rollback requires a non-empty reason")
+    if (
+        isinstance(expected_revision, bool)
+        or not isinstance(expected_revision, int)
+        or expected_revision < 1
+    ):
+        raise DomainRefused("skill.rollback expected_revision must be an integer >= 1")
+
+    aid = _skill_artifact_id(company_id, clean_slug)
+    row = conn.execute(
+        "SELECT * FROM artifact WHERE company_id = ? AND artifact_id = ? AND kind = 'skill'",
+        (company_id, aid),
+    ).fetchone()
+    if row is None:
+        raise DomainRefused(f"Unknown skill artifact: {clean_slug}")
+    curr_rev = int(row["revision"])
+    if curr_rev != expected_revision:
+        raise ConflictRefused(
+            f"Skill '{clean_slug}' revision mismatch: expected {expected_revision}, actual {curr_rev}"
+        )
+
+    curr_ref = str(row["content_ref"])
+    curr_sha = str(row["content_sha256"])
+    curr_status = str(row["published_from_desk_hash"] or "active")
+    curr_visibility = str(row["visibility"])
+    curr_channel_id = str(row["channel_id"]) if row["channel_id"] is not None else None
+    new_rev = expected_revision + 1
+    ts = now_ns if now_ns is not None else time_ns()
+
+    target_visibility = curr_visibility
+    target_channel_id = curr_channel_id
+    if expected_revision == 1:
+        target_ref = curr_ref
+        target_sha = curr_sha
+        target_status = "deprecated"
+    else:
+        rows = conn.execute(
+            """SELECT resolution_json
+                 FROM approval
+                WHERE company_id = ?
+                  AND status = 'approved'
+                  AND resolution_json IS NOT NULL
+                  AND resolution_json LIKE ?
+                ORDER BY updated_at_ns DESC, rowid DESC""",
+            (company_id, f'%"{aid}"%'),
+        ).fetchall()
+        exact_match: dict[str, Any] | None = None
+        fallback_match: dict[str, Any] | None = None
+        for r in rows:
+            try:
+                parsed = json.loads(str(r["resolution_json"]))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, Mapping) or parsed.get("artifact_id") != aid:
+                continue
+            prev_ref_cand = parsed.get("previous_content_ref")
+            prev_sha_cand = parsed.get("previous_content_sha256")
+            if not isinstance(prev_ref_cand, str) or not isinstance(prev_sha_cand, str):
+                continue
+            if parsed.get("new_revision") == expected_revision and exact_match is None:
+                exact_match = dict(parsed)
+                break
+            if fallback_match is None:
+                fallback_match = dict(parsed)
+        chosen = exact_match or fallback_match
+        if chosen is None:
+            raise DomainRefused(
+                f"No prior revision resolution record found for skill '{clean_slug}'"
+            )
+        target_ref = str(chosen["previous_content_ref"])
+        target_sha = str(chosen["previous_content_sha256"])
+        target_status = str(chosen.get("previous_status") or "active")
+        if isinstance(chosen.get("previous_visibility"), str):
+            target_visibility = str(chosen["previous_visibility"])
+        if "previous_channel_id" in chosen:
+            raw_prev_ch = chosen.get("previous_channel_id")
+            target_channel_id = (
+                str(raw_prev_ch)
+                if isinstance(raw_prev_ch, str) and raw_prev_ch
+                else None
+            )
+
+    cur = conn.execute(
+        """UPDATE artifact
+              SET content_ref = ?,
+                  content_sha256 = ?,
+                  visibility = ?,
+                  channel_id = ?,
+                  published_from_desk_hash = ?,
+                  revision = ?,
+                  updated_at_ns = ?
+            WHERE company_id = ? AND artifact_id = ? AND revision = ?""",
+        (
+            target_ref,
+            target_sha,
+            target_visibility,
+            target_channel_id,
+            target_status,
+            new_rev,
+            ts,
+            company_id,
+            aid,
+            expected_revision,
+        ),
+    )
+    if cur.rowcount != 1:
+        raise ConflictRefused(
+            f"Concurrent revision conflict rolling back skill '{clean_slug}'"
+        )
+
+    resolution_data: dict[str, Any] = {
+        "artifact_id": aid,
+        "slug": clean_slug,
+        "delta_kind": "ROLLBACK",
+        "previous_revision": expected_revision,
+        "previous_content_ref": curr_ref,
+        "previous_content_sha256": curr_sha,
+        "previous_status": curr_status,
+        "previous_visibility": curr_visibility,
+        "previous_channel_id": curr_channel_id,
+        "visibility": target_visibility,
+        "channel_id": target_channel_id,
+        "new_revision": new_rev,
+        "content_ref": target_ref,
+        "content_sha256": target_sha,
+        "status": target_status,
+    }
+    audit_payload = {
+        _SKILL_ROLLBACK_KEY: {
+            "artifact_id": aid,
+            "slug": clean_slug,
+            "reason": clean_reason,
+        }
+    }
+    apr_id = f"apr-{uuid4().hex[:12]}"
+    conn.execute(
+        """INSERT INTO approval (
+               approval_id, company_id, approval_kind, requester_id,
+               target_principal_id, status, revision, payload_json,
+               resolution_json, decided_by, created_at_ns, updated_at_ns
+           ) VALUES (?, ?, 'board_approval', ?, ?, 'approved', 2, ?, ?, ?, ?, ?)""",
+        (
+            apr_id,
+            company_id,
+            actor_id,
+            actor_id,
+            json.dumps(audit_payload, sort_keys=True, separators=(",", ":")),
+            json.dumps(resolution_data, sort_keys=True, separators=(",", ":")),
+            actor_id,
+            ts,
+            ts,
+        ),
+    )
+
+    publish_event(
+        conn,
+        company_id,
+        topic="skill:rolled_back",
+        producer_domain="core",
+        actor_id=actor_id,
+        resource_ref=f"skill:{clean_slug}",
+        target_ids=(),
+        correlation_id=f"skill-rb-{clean_slug}-{new_rev}",
+        payload={
+            "artifact_id": aid,
+            "slug": clean_slug,
+            "previous_revision": expected_revision,
+            "new_revision": new_rev,
+            "status": target_status,
+            "reason": clean_reason,
+        },
+        occurred_at_ns=ts,
+    )
+    updated_art = get_artifact(conn, company_id, aid)
+    return {
+        "artifact": updated_art,
+        "approval": get_approval(conn, company_id, apr_id),
+        "resolution": resolution_data,
+    }
+
+
+def list_active_skill_artifacts(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    artifact_dir: Path | None = None,
+    principal_id: str | None = None,
+) -> dict[str, str]:
+    """Return {slug: skill_markdown} for active shared skills visible to principal_id (or all if None)."""
+    rows = conn.execute(
+        """SELECT artifact_id, visibility, channel_id, content_ref
+             FROM artifact
+            WHERE company_id = ?
+              AND kind = 'skill'
+              AND COALESCE(published_from_desk_hash, '') != 'deprecated'
+            ORDER BY artifact_id ASC""",
+        (company_id,),
+    ).fetchall()
+    channel_access_cache: dict[str, bool] = {}
+
+    def _principal_can_see_channel(cid_val: str) -> bool:
+        if cid_val in channel_access_cache:
+            return channel_access_cache[cid_val]
+        ch = conn.execute(
+            "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+            (company_id, cid_val),
+        ).fetchone()
+        if ch is None:
+            allowed = False
+        elif str(ch["visibility"]) == "company":
+            allowed = True
+        else:
+            allowed = principal_id in set(json.loads(ch["members_json"] or "[]"))
+        channel_access_cache[cid_val] = allowed
+        return allowed
+
+    prefix = f"skill:{company_id}:"
+    skills: dict[str, str] = {}
+    for row in rows:
+        if principal_id is not None:
+            vis = str(row["visibility"] or "company")
+            if vis == "company":
+                pass
+            elif vis == "project":
+                art_ch = str(row["channel_id"] or "").strip()
+                if not art_ch or not _principal_can_see_channel(art_ch):
+                    continue
+            else:
+                continue
+        aid = str(row["artifact_id"])
+        if not aid.startswith(prefix):
+            continue
+        raw_slug = aid[len(prefix) :]
+        try:
+            slug = desk_fs.validate_slug(raw_slug, "skill_slug")
+        except DomainRefused:
+            continue
+        ref = str(row["content_ref"] or "")
+        body: str | None = None
+        if ref.startswith("inline:"):
+            body = ref[len("inline:") :]
+        elif ref.startswith("file:") and artifact_dir is not None:
+            blob_name = ref[len("file:") :]
+            if "/" not in blob_name and "\\" not in blob_name and ".." not in blob_name:
+                blob_path = artifact_dir.absolute() / blob_name
+                if blob_path.is_file() and not blob_path.is_symlink():
+                    body = blob_path.read_text(encoding="utf-8")
+        if body is not None:
+            skills[slug] = body
+    return skills
+
+
 __all__ = [
     "COMPANY_CHARTER_ARTIFACT_ID",
+    "apply_skill_artifact_decision",
     "create_approval",
     "decide_approval",
     "ensure_channel",
     "extract_mentions",
     "get_approval",
     "get_artifact",
+    "list_active_skill_artifacts",
     "list_approvals",
     "list_artifacts",
     "list_channels",
     "list_messages",
     "post_message",
+    "propose_skill_artifact",
     "publish_artifact",
     "read_company_charter",
+    "redact_for_shared_scope",
+    "rollback_skill_artifact",
     "transfer_artifact",
     "transfer_artifacts_on_retirement",
 ]

@@ -1,6 +1,6 @@
 """Pure read-only Control Plane projections over the 16 Core SQLite tables and registered Domains.
 
-Zero direct writes, zero hardcoded domain names, and zero private Desk draft content leaks.
+Zero direct writes, zero hardcoded domain names, and zero private Desk memory content leaks.
 """
 
 from __future__ import annotations
@@ -14,11 +14,49 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
+from ...errors import DomainRefused
+from ...foundation.desk_fs import (
+    MEMORY_SUMMARY_NOTICE,
+    collect_memory_summary,
+    resolve_desk_root,
+)
+from ...foundation.storage.db import store_dir_from_connection
 from .. import access, events, inbox, interactions, ledger, timers
 from ..gateway import CompanyGateway
 from .protocol import CONTROL_PLANE_VERSION
 
 _AVATAR_VARIANTS = ("cobalt", "amber", "emerald", "plum", "coral", "teal")
+
+
+def _safe_memory_summary(
+    desk_path: Any,
+    *,
+    store_dir: Path | None = None,
+) -> dict[str, Any]:
+    raw = str(desk_path or "").strip()
+    if not raw:
+        return {
+            "file_count": 0,
+            "total_bytes": 0,
+            "memory_md_lines": 0,
+            "memory_md_bytes": 0,
+            "last_episode_date": None,
+            "last_dream_at_ns": None,
+            "notice": MEMORY_SUMMARY_NOTICE,
+        }
+    try:
+        resolved = resolve_desk_root(store_dir, raw)
+    except DomainRefused:
+        return {
+            "file_count": 0,
+            "total_bytes": 0,
+            "memory_md_lines": 0,
+            "memory_md_bytes": 0,
+            "last_episode_date": None,
+            "last_dream_at_ns": None,
+            "notice": MEMORY_SUMMARY_NOTICE,
+        }
+    return collect_memory_summary(resolved)
 
 
 def _avatar_for_agent(agent_id: str, index: int) -> str:
@@ -71,12 +109,13 @@ def _agent_live_status(
     agent: Mapping[str, Any],
     *,
     company_paused: bool,
+    agent_paused: bool = False,
     running_row: Mapping[str, Any] | None,
     waiting_row: Mapping[str, Any] | None,
 ) -> tuple[str, str]:
     if agent["status"] == "retired":
         return ("archived", "sleeping")
-    if company_paused:
+    if company_paused or agent_paused:
         return ("paused", "sleeping")
     if running_row is not None:
         return ("working", "working")
@@ -168,6 +207,7 @@ def build_meta_payload(
             "grant.issue": ["1"],
             "grant.revoke": ["1"],
             "role.create": ["1"],
+            "skill.rollback": ["1"],
         },
         "resident_health": dict(resident_health) if resident_health else None,
     }
@@ -176,13 +216,30 @@ def build_meta_payload(
 def build_agents_graph_projection(
     conn: sqlite3.Connection,
     company_id: str,
+    *,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else store_dir_from_connection(conn)
+    )
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
+    paused_agent_scopes = {
+        str(p["scope_ref"])
+        for p in active_pauses
+        if str(p["scope_ref"]).startswith("agent:")
+    }
     agents = access.list_principals(conn, company_id, kind="agent")
-    all_inbox = inbox.list_inbox(conn, company_id, limit=300)
+    all_inbox = inbox.list_inbox(
+        conn,
+        company_id,
+        states=("running", "batched", "queued", "waiting"),
+        limit=500,
+    )
     all_timers = timers.list_timers(conn, company_id)
     all_subscriptions = events.list_subscriptions(conn, company_id)
     all_artifacts = interactions.list_artifacts(conn, company_id)
@@ -219,6 +276,7 @@ def build_agents_graph_projection(
         live_status, avatar_state = _agent_live_status(
             agent,
             company_paused=company_paused,
+            agent_paused=(f"agent:{aid}" in paused_agent_scopes),
             running_row=running,
             waiting_row=waiting,
         )
@@ -279,7 +337,9 @@ def build_agents_graph_projection(
                 "timers": agent_timers,
                 "subscriptions": agent_subs,
                 "monthly_budget_minor": 0,
-                "private_draft_count": 0,
+                "memory_summary": _safe_memory_summary(
+                    agent.get("desk_path"), store_dir=effective_store_dir
+                ),
                 "published_count": artifacts_by_author.get(aid, 0),
                 "grant_scope": ", ".join(agent_roles) or "direct",
             }
@@ -320,13 +380,35 @@ def build_agent_detail_projection(
     conn: sqlite3.Connection,
     company_id: str,
     agent_id: str,
+    *,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else store_dir_from_connection(conn)
+    )
     agent = access.get_principal(conn, company_id, agent_id)
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
-    agent_inbox = inbox.list_inbox(conn, company_id, agent_id=agent_id, limit=100)
+    agent_paused = any(p["scope_ref"] == f"agent:{agent_id}" for p in active_pauses)
+    active_inbox = inbox.list_inbox(
+        conn,
+        company_id,
+        agent_id=agent_id,
+        states=("running", "batched", "queued", "waiting"),
+        limit=200,
+    )
+    recent_inbox = inbox.list_inbox(conn, company_id, agent_id=agent_id, limit=100)
+    seen_item_ids: set[str] = set()
+    agent_inbox: list[dict[str, Any]] = []
+    for row_item in (*active_inbox, *recent_inbox):
+        iid = str(row_item["item_id"])
+        if iid not in seen_item_ids:
+            seen_item_ids.add(iid)
+            agent_inbox.append(row_item)
     agent_timers = timers.list_timers(conn, company_id, owner_id=agent_id)
     agent_subs = events.list_subscriptions(conn, company_id, agent_id=agent_id)
     grants = access.list_active_grants(conn, company_id, agent_id, now_ns=now)
@@ -352,10 +434,14 @@ def build_agent_detail_projection(
     live_status, avatar_state = _agent_live_status(
         agent,
         company_paused=company_paused,
+        agent_paused=agent_paused,
         running_row=running,
         waiting_row=waiting,
     )
     binding = agent.get("runtime_binding") or {}
+    mem_summary = _safe_memory_summary(
+        agent.get("desk_path"), store_dir=effective_store_dir
+    )
     principals_by_id = {
         str(p["principal_id"]): str(p["display_name"])
         for p in access.list_principals(conn, company_id)
@@ -402,7 +488,7 @@ def build_agent_detail_projection(
                 else None
             ),
             "monthly_budget_minor": 0,
-            "private_draft_count": 0,
+            "memory_summary": mem_summary,
             "published_count": len(artifacts),
             "grant_scope": ", ".join(role_names) or "direct",
             "execution_profile": str(binding.get("profile_id") or "default"),
@@ -435,8 +521,7 @@ def build_agent_detail_projection(
         "desk_workspace": {
             "execution_profile": str(binding.get("profile_id") or "default"),
             "desk_manifest_revision": "v1",
-            "private_draft_count": 0,
-            "private_draft_notice": "Private .desk/drafts/ are isolated from the Board Client; only explicitly published Artifacts appear here.",
+            "memory_summary": mem_summary,
             "published_count": len(artifacts),
             "work_run_count": len(agent_inbox),
         },
@@ -619,7 +704,17 @@ def build_approvals_projection(
     principals = {
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }
-    all_approvals = interactions.list_approvals(conn, company_id, limit=200)
+    open_approvals = interactions.list_approvals(
+        conn, company_id, status="open", limit=500
+    )
+    recent_approvals = interactions.list_approvals(conn, company_id, limit=200)
+    seen_apr_ids: set[str] = set()
+    all_approvals: list[dict[str, Any]] = []
+    for apr_row in (*open_approvals, *recent_approvals):
+        aid = str(apr_row["approval_id"])
+        if aid not in seen_apr_ids:
+            seen_apr_ids.add(aid)
+            all_approvals.append(apr_row)
 
     def _to_item(a: Mapping[str, Any]) -> dict[str, Any]:
         author = principals.get(str(a["requester_id"]))
@@ -630,7 +725,7 @@ def build_approvals_projection(
         impact = {
             k: v
             for k, v in payload.items()
-            if k not in ("_grant_origin", "_private_desk_tainted")
+            if k not in ("_grant_origin", "_correlation_id", "_origin_thread_key")
         }
         if is_permission_grant and action_pat:
             ttl_raw = payload.get("ttl_seconds")
@@ -771,8 +866,20 @@ def build_org_projection(
     company_id: str,
     *,
     artifact_dir: Path | None = None,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
-    graph = build_agents_graph_projection(conn, company_id)
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else (
+            artifact_dir.absolute().parent
+            if artifact_dir is not None
+            else store_dir_from_connection(conn)
+        )
+    )
+    graph = build_agents_graph_projection(
+        conn, company_id, store_dir=effective_store_dir
+    )
     principals = {
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }

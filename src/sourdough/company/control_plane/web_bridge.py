@@ -14,6 +14,7 @@ import os
 import pwd
 import secrets
 import stat
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
+from ...errors import AuthorizationRefused, DomainRefused
 from ..vault import CompanyVault
 from .client import ControlPlaneClient
 from .protocol import MAX_BODY_BYTES, IpcRefused
@@ -108,12 +110,20 @@ class WebBridgeInfo:
 
 def default_pending_dir() -> Path:
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    return home / "Library/Caches/Sourdough/board-pending"
+    if sys.platform == "darwin":
+        return home / "Library/Caches/Sourdough/board-pending"
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache) if xdg_cache else (home / ".cache")
+    return base / "sourdough/board-pending"
 
 
 def default_preferences_dir() -> Path:
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    return home / "Library/Application Support/Sourdough/preferences"
+    if sys.platform == "darwin":
+        return home / "Library/Application Support/Sourdough/preferences"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg) if xdg_cfg else (home / ".config")
+    return base / "sourdough/preferences"
 
 
 def default_static_dir() -> Path:
@@ -226,7 +236,10 @@ def write_pending_intent(
         )
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, data)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -589,6 +602,9 @@ class ClientWebBridge:
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         self._send_json(400, {"error": "Expected JSON object"})
                         return
+                    if not isinstance(parsed, dict):
+                        self._send_json(400, {"error": "Expected JSON object"})
+                        return
                     provider = str(parsed.get("provider") or "").strip().lower()
                     account = _API_KEY_ACCOUNTS.get(provider)
                     if not account:
@@ -596,17 +612,24 @@ class ClientWebBridge:
                             400, {"error": f"Unsupported provider: {provider}"}
                         )
                         return
-                    if method == "POST":
-                        api_key = str(parsed.get("api_key") or "").strip()
-                        if not api_key:
-                            self._send_json(400, {"error": "api_key is required"})
+                    try:
+                        if method == "POST":
+                            api_key = str(parsed.get("api_key") or "").strip()
+                            if not api_key:
+                                self._send_json(400, {"error": "api_key is required"})
+                                return
+                            ref = bridge._vault.store_keychain_secret(account, api_key)
+                            self._send_json(200, {"stored": True, "vault_key_ref": ref})
                             return
-                        ref = bridge._vault.store_keychain_secret(account, api_key)
-                        self._send_json(200, {"stored": True, "vault_key_ref": ref})
+                        if method == "DELETE":
+                            removed = bridge._vault.delete_keychain_secret(account)
+                            self._send_json(200, {"deleted": removed})
+                            return
+                    except (DomainRefused, AuthorizationRefused) as exc:
+                        self._send_json(400, {"error": str(exc)})
                         return
-                    if method == "DELETE":
-                        removed = bridge._vault.delete_keychain_secret(account)
-                        self._send_json(200, {"deleted": removed})
+                    except OSError:
+                        self._send_json(503, {"error": "Keychain unavailable"})
                         return
                 self._send_json(405, {"error": "Method not allowed"})
 
@@ -628,14 +651,25 @@ class ClientWebBridge:
                     body = self._read_body()
                     if body is None:
                         return
-                    parsed = json.loads(body.decode("utf-8"))
-                    write_pending_intent(
-                        bridge._pending_dir,
-                        company_id=company_id,
-                        principal_id=principal_id,
-                        intent=parsed
-                        | {"company_id": company_id, "principal_id": principal_id},
-                    )
+                    try:
+                        parsed = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"error": "Expected JSON object"})
+                        return
+                    if not isinstance(parsed, dict):
+                        self._send_json(400, {"error": "Expected JSON object"})
+                        return
+                    try:
+                        write_pending_intent(
+                            bridge._pending_dir,
+                            company_id=company_id,
+                            principal_id=principal_id,
+                            intent=parsed
+                            | {"company_id": company_id, "principal_id": principal_id},
+                        )
+                    except IpcRefused as error:
+                        self._send_json(400, {"error": str(error)})
+                        return
                     self._send_json(200, {"stored": True, "pending": parsed})
                     return
                 if method == "DELETE":
@@ -875,7 +909,7 @@ class ClientWebBridge:
                         return
                     self._proxy_uds(method)
                     return
-                if method != "GET":
+                if method not in ("GET", "HEAD"):
                     self._send_json(405, {"error": "Method not allowed"})
                     return
                 self._serve_static()

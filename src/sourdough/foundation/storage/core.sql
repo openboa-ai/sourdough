@@ -94,6 +94,8 @@ CREATE INDEX idx_approval_target
     ON approval(company_id, target_principal_id, status, approval_kind);
 CREATE INDEX idx_approval_requester
     ON approval(company_id, requester_id, status);
+CREATE INDEX IF NOT EXISTS idx_approval_company_status_updated
+    ON approval(company_id, status, updated_at_ns DESC);
 
 -- Single unified message path across board, project, and direct channels.
 CREATE TABLE message (
@@ -104,7 +106,6 @@ CREATE TABLE message (
     reply_to_id          TEXT REFERENCES message(message_id),
     body                 TEXT NOT NULL,
     artifact_id          TEXT REFERENCES artifact(artifact_id),
-    private_desk_tainted INTEGER NOT NULL DEFAULT 0 CHECK (private_desk_tainted IN (0, 1)),
     created_at_ns        INTEGER NOT NULL
 ) STRICT;
 
@@ -212,6 +213,8 @@ CREATE UNIQUE INDEX idx_event_source_dedupe
     WHERE source_event_id IS NOT NULL;
 CREATE INDEX idx_event_topic_seq
     ON event(company_id, topic, seq);
+CREATE INDEX IF NOT EXISTS idx_event_company_topic_time
+    ON event(company_id, topic, occurred_at_ns);
 
 -- Durable timer store separate from Inbox (Inbox holds only immediately actionable events).
 -- Supports one-shot follow_ups (status -> 'done' on fire) and recurring schedules
@@ -288,7 +291,6 @@ CREATE TABLE inbox (
     run_id               TEXT,
     fencing_token        INTEGER,
     lease_expires_at_ns  INTEGER,
-    private_desk_tainted INTEGER NOT NULL DEFAULT 0 CHECK (private_desk_tainted IN (0, 1)),
     last_error           TEXT,
     created_at_ns        INTEGER NOT NULL,
     updated_at_ns        INTEGER NOT NULL,
@@ -304,6 +306,10 @@ CREATE INDEX idx_inbox_claim
 CREATE INDEX idx_inbox_run
     ON inbox(company_id, run_id)
     WHERE run_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_inbox_company_state_priority
+    ON inbox(company_id, state, priority_tier);
+CREATE INDEX IF NOT EXISTS idx_inbox_company_topic_created
+    ON inbox(company_id, topic, created_at_ns);
 
 -- ============================================================================
 -- 6. LEDGER (journal)

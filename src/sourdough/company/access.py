@@ -17,19 +17,11 @@ from uuid import uuid4
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
 from ..foundation.contracts import PrincipalKind
-
-
-def match_pattern(pattern: str, value: str) -> bool:
-    """Match an action or resource pattern (exact, '*', or trailing '*' prefix glob)."""
-    pat = (pattern or "").strip()
-    val = (value or "").strip()
-    if not pat:
-        return False
-    if pat == "*":
-        return True
-    if pat.endswith("*"):
-        return val.startswith(pat[:-1])
-    return pat == val
+from ..foundation.patterns import (
+    is_pattern_subset as _is_pattern_subset,
+    match_pattern,
+    patterns_overlap,
+)
 
 
 def _normalize_role_entries(
@@ -55,31 +47,6 @@ def _normalize_role_entries(
     if not entries:
         raise DomainRefused("Role requires at least one action pattern")
     return entries
-
-
-def _is_pattern_subset(child: str, parent: str) -> bool:
-    """Return True iff every value matching child also matches parent."""
-    c = (child or "").strip()
-    p = (parent or "").strip()
-    if not c or not p:
-        return False
-    if p == "*":
-        return True
-    if p.endswith("*"):
-        prefix = p[:-1]
-        if c == "*":
-            return False
-        if c.endswith("*"):
-            return c[:-1].startswith(prefix)
-        return c.startswith(prefix)
-    return not c.endswith("*") and c == p
-
-
-def patterns_overlap(pattern_a: str, pattern_b: str) -> bool:
-    """Return True iff there exists at least one non-empty string matching both patterns."""
-    return _is_pattern_subset(pattern_a, pattern_b) or _is_pattern_subset(
-        pattern_b, pattern_a
-    )
 
 
 # ============================================================================

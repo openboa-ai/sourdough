@@ -1,8 +1,9 @@
-"""Agent Inbox (single Actor Mailbox per agent): fenced leases, retries, taint, and cost settlement."""
+"""Agent Inbox (single Actor Mailbox per agent): fenced leases, retries, cost settlement, and shift memory finalization."""
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
@@ -12,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import DomainRefused, RunFenced
+from ..foundation import desk_fs
 from ..foundation.contracts import (
     CallerPrincipal,
     CapabilityCatalog,
@@ -24,9 +26,19 @@ from ..foundation.contracts import (
     RunOutcome,
     RuntimeBinding,
 )
-from ..foundation.storage.db import write_tx
+from ..foundation.logging_utils import get_logger, log_scrubbed
+from ..foundation.patterns import session_batch_thread_key
+from ..foundation.storage.db import store_dir_from_connection, write_tx
 from .access import activate_pause, get_principal, is_paused
 from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
+from .memory_index import (
+    MemoryIndexStore,
+    append_shift_episode,
+    resolve_item_channel_scope,
+)
+from .vault import CompanyVault
+
+_LOGGER = get_logger("company.inbox")
 
 DEFAULT_LEASE_DURATION_NS = 120 * 1_000_000_000
 DEFAULT_MAX_ATTEMPTS = 3
@@ -73,9 +85,9 @@ def enqueue_inbox_item(
             """INSERT INTO inbox (
                    item_id, company_id, agent_id, event_id, topic, priority_tier,
                    state, resource_ref, payload_json, correlation_id, causation_id,
-                   loop_depth, attempt_count, next_attempt_at_ns, private_desk_tainted,
+                   loop_depth, attempt_count, next_attempt_at_ns,
                    created_at_ns, updated_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
             (
                 item_id,
                 company_id,
@@ -183,27 +195,7 @@ def claim_next_inbox_item(
         (company_id, target_agent),
     )
 
-    def _payload_has_private_taint(raw_json: Any) -> bool:
-        try:
-            obj = json.loads(raw_json or "{}")
-        except (TypeError, json.JSONDecodeError):
-            return False
-
-        def _walk(node: Any) -> bool:
-            if not isinstance(node, dict):
-                return False
-            if node.get("_private_desk_tainted") is True:
-                return True
-            for key in ("event_payload", "context", "request_payload"):
-                child = node.get(key)
-                if isinstance(child, dict) and _walk(child):
-                    return True
-            return False
-
-        return _walk(obj)
-
-    initial_tainted = 1 if _payload_has_private_taint(candidate["payload_json"]) else 0
-
+    primary_tier = int(candidate["priority_tier"])
     cur = conn.execute(
         """UPDATE inbox
               SET state = 'running',
@@ -211,31 +203,48 @@ def claim_next_inbox_item(
                   fencing_token = ?,
                   lease_expires_at_ns = ?,
                   attempt_count = attempt_count + 1,
-                  private_desk_tainted = ?,
                   updated_at_ns = ?
             WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
-        (run_id, fencing_token, lease_until, initial_tainted, ts, company_id, item_id),
+        (run_id, fencing_token, lease_until, ts, company_id, item_id),
     )
     if cur.rowcount != 1:
         return None
 
-    batch_limit = max(1, int(max_batch_size))
+    # Tier 4 background work (e.g. Dreaming) never co-batches with Tier 0-3 items.
+    # Sibling items with a distinct resumable session thread (different channel or
+    # approval origin) stay queued for their own shift so session transcripts never mix.
+    batch_limit = 1 if primary_tier == 4 else max(1, int(max_batch_size))
+    primary_payload = json.loads(str(candidate["payload_json"] or "{}"))
+    primary_thread_key = session_batch_thread_key(
+        topic=str(candidate["topic"]),
+        resource_ref=str(candidate["resource_ref"]),
+        payload=primary_payload if isinstance(primary_payload, Mapping) else {},
+    )
     sibling_dicts: list[dict[str, Any]] = []
     if batch_limit > 1:
+        scan_limit = max(64, (batch_limit - 1) * 8)
         siblings = conn.execute(
             """SELECT * FROM inbox
                 WHERE company_id = ?
                   AND agent_id = ?
                   AND state = 'queued'
+                  AND priority_tier < 4
                   AND next_attempt_at_ns <= ?
                 ORDER BY priority_tier ASC, next_attempt_at_ns ASC, created_at_ns ASC
                 LIMIT ?""",
-            (company_id, target_agent, ts, batch_limit - 1),
+            (company_id, target_agent, ts, scan_limit),
         ).fetchall()
         for sib in siblings:
-            if _payload_has_private_taint(sib["payload_json"]):
-                initial_tainted = 1
-        for sib in siblings:
+            if len(sibling_dicts) >= batch_limit - 1:
+                break
+            sib_payload = json.loads(str(sib["payload_json"] or "{}"))
+            sib_thread_key = session_batch_thread_key(
+                topic=str(sib["topic"]),
+                resource_ref=str(sib["resource_ref"]),
+                payload=sib_payload if isinstance(sib_payload, Mapping) else {},
+            )
+            if sib_thread_key is not None and sib_thread_key != primary_thread_key:
+                continue
             sib_id = str(sib["item_id"])
             upd = conn.execute(
                 """UPDATE inbox
@@ -244,14 +253,12 @@ def claim_next_inbox_item(
                           fencing_token = ?,
                           lease_expires_at_ns = ?,
                           attempt_count = attempt_count + 1,
-                          private_desk_tainted = ?,
                           updated_at_ns = ?
                     WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
                 (
                     run_id,
                     fencing_token,
                     lease_until,
-                    initial_tainted,
                     ts,
                     company_id,
                     sib_id,
@@ -264,14 +271,6 @@ def claim_next_inbox_item(
                 ).fetchone()
                 if sib_row is not None:
                     sibling_dicts.append(_row_to_dict(sib_row))
-        if initial_tainted:
-            # Ensure primary running row is also marked tainted if a co-batched sibling carried taint.
-            conn.execute(
-                """UPDATE inbox
-                      SET private_desk_tainted = 1, updated_at_ns = ?
-                    WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
-                (ts, company_id, run_id),
-            )
 
     updated = conn.execute(
         "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",
@@ -394,37 +393,6 @@ def renew_active_run_lease(
     return True
 
 
-def mark_run_private_desk_tainted(
-    conn: sqlite3.Connection,
-    company_id: str,
-    run_id: str | None,
-) -> None:
-    if not run_id:
-        return
-    conn.execute(
-        """UPDATE inbox
-              SET private_desk_tainted = 1
-            WHERE company_id = ? AND run_id = ? AND state = 'running'""",
-        (company_id, run_id),
-    )
-
-
-def is_run_private_desk_tainted(
-    conn: sqlite3.Connection,
-    company_id: str,
-    run_id: str | None,
-) -> bool:
-    if not run_id:
-        return False
-    row = conn.execute(
-        """SELECT private_desk_tainted
-             FROM inbox
-            WHERE company_id = ? AND run_id = ? AND state = 'running'""",
-        (company_id, run_id),
-    ).fetchone()
-    return bool(row is not None and int(row["private_desk_tainted"]) == 1)
-
-
 def complete_inbox_item(
     conn: sqlite3.Connection,
     company_id: str,
@@ -483,17 +451,27 @@ def complete_inbox_item(
             next_attempt = ts
             last_err = outcome.error_code or "fatal_error"
 
+        clear_run = new_state == "queued"
         conn.execute(
             """UPDATE inbox
                   SET state = ?,
-                      run_id = NULL,
+                      run_id = CASE WHEN ? THEN NULL ELSE run_id END,
                       fencing_token = NULL,
                       lease_expires_at_ns = NULL,
                       next_attempt_at_ns = ?,
                       last_error = ?,
                       updated_at_ns = ?
                 WHERE company_id = ? AND item_id = ? AND run_id = ?""",
-            (new_state, next_attempt, last_err, ts, company_id, rid_item, run_id),
+            (
+                new_state,
+                1 if clear_run else 0,
+                next_attempt,
+                last_err,
+                ts,
+                company_id,
+                rid_item,
+                run_id,
+            ),
         )
 
     updated = conn.execute(
@@ -541,17 +519,25 @@ def reclaim_expired_runs(
             else:
                 new_state = "queued"
                 next_attempt = ts + int(base_backoff_ns) * (2 ** max(0, attempts - 1))
+            clear_run = new_state == "queued"
             conn.execute(
                 """UPDATE inbox
                       SET state = ?,
-                          run_id = NULL,
+                          run_id = CASE WHEN ? THEN NULL ELSE run_id END,
                           fencing_token = NULL,
                           lease_expires_at_ns = NULL,
                           next_attempt_at_ns = ?,
                           last_error = 'lease_expired',
                           updated_at_ns = ?
                     WHERE company_id = ? AND item_id = ? AND state IN ('running', 'batched')""",
-                (new_state, next_attempt, ts, company_id, item_id),
+                (
+                    new_state,
+                    1 if clear_run else 0,
+                    next_attempt,
+                    ts,
+                    company_id,
+                    item_id,
+                ),
             )
             reclaimed += 1
     return reclaimed
@@ -656,7 +642,12 @@ def wake_waiting_items(
     ts = now_ns if now_ns is not None else time_ns()
     cur = conn.execute(
         """UPDATE inbox
-              SET state = 'queued', next_attempt_at_ns = ?, updated_at_ns = ?
+              SET state = 'queued',
+                  run_id = NULL,
+                  fencing_token = NULL,
+                  lease_expires_at_ns = NULL,
+                  next_attempt_at_ns = ?,
+                  updated_at_ns = ?
             WHERE company_id = ? AND agent_id = ? AND state = 'waiting'""",
         (ts, ts, company_id, agent_id),
     )
@@ -668,11 +659,11 @@ def get_active_run_context(
     company_id: str,
     run_id: str | None,
 ) -> dict[str, Any] | None:
-    """Return event propagation metadata (loop_depth, correlation_id, event_id) for an active run."""
+    """Return event propagation & routing metadata for an active run."""
     if not run_id:
         return None
     row = conn.execute(
-        """SELECT event_id, correlation_id, loop_depth
+        """SELECT event_id, correlation_id, loop_depth, topic, resource_ref, payload_json
              FROM inbox
             WHERE company_id = ? AND run_id = ? AND state = 'running'
             LIMIT 1""",
@@ -684,6 +675,9 @@ def get_active_run_context(
         "event_id": str(row["event_id"]),
         "correlation_id": str(row["correlation_id"]),
         "loop_depth": int(row["loop_depth"]),
+        "topic": str(row["topic"]),
+        "resource_ref": str(row["resource_ref"]),
+        "payload": json.loads(row["payload_json"] or "{}"),
     }
 
 
@@ -765,6 +759,8 @@ class CompanyDispatcher:
         max_company_daily_inference_minor: int
         | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
         db_lock: threading.RLock | None = None,
+        vault: CompanyVault | None = None,
+        store_dir: Path | None = None,
     ) -> None:
         self._conn = conn
         self._company_id = company_id
@@ -783,6 +779,117 @@ class CompanyDispatcher:
         self._max_agent_daily_inference_minor = max_agent_daily_inference_minor
         self._max_company_daily_inference_minor = max_company_daily_inference_minor
         self._db_lock = db_lock or threading.RLock()
+        self._vault = vault
+        self._store_dir = store_dir.absolute() if store_dir is not None else None
+        self._memory_finalizer_error_count = 0
+
+    @property
+    def memory_finalizer_error_count(self) -> int:
+        return self._memory_finalizer_error_count
+
+    def _finalize_shift_memory_best_effort(
+        self,
+        *,
+        item: InboxItem,
+        outcome: RunOutcome,
+        raw_desk_path: str,
+        desk_path: Path,
+        occurred_at_ns: int,
+        restricted_scope_thread_key: str | None = None,
+    ) -> None:
+        """Fault-isolated Zone 2 post-shift finalizer: (1) episode append, (2) FTS5 sync, (3) Dream counter."""
+        if not raw_desk_path:
+            return
+        resolved_store_dir = (
+            self._store_dir
+            or store_dir_from_connection(self._conn)
+            or desk_path.parent.parent
+        )
+        vault = self._vault
+        if vault is None:
+            gw_vault = getattr(self._gateway, "vault", None)
+            vault = (
+                gw_vault
+                if isinstance(gw_vault, CompanyVault)
+                else CompanyVault(use_keychain=False)
+            )
+
+        if item.topic == "system:dream_due":
+            if outcome.status == "completed":
+                try:
+                    MemoryIndexStore(resolved_store_dir).rebuild_agent_index(
+                        self._company_id, item.agent_id, desk_path
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._memory_finalizer_error_count += 1
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "dream_post_commit_fts_rebuild_failed",
+                        company_id=self._company_id,
+                        agent_id=item.agent_id,
+                        run_id=item.run_id,
+                        error=str(exc),
+                    )
+            return
+
+        # Step 1: Deterministic $0 daily episodic log append.
+        episode_relpath: str | None = None
+        try:
+            episode_relpath, _res = append_shift_episode(
+                desk_root=desk_path,
+                item=item,
+                outcome=outcome,
+                vault=vault,
+                occurred_at_ns=occurred_at_ns,
+                restricted_scope_thread_key=restricted_scope_thread_key,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._memory_finalizer_error_count += 1
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "shift_episode_append_failed",
+                company_id=self._company_id,
+                agent_id=item.agent_id,
+                run_id=item.run_id,
+                error=str(exc),
+            )
+
+        # Step 2: Sidecar FTS5 incremental sync (isolated so FTS5 errors never block Dream counter).
+        if episode_relpath is not None:
+            try:
+                MemoryIndexStore(resolved_store_dir).sync_file(
+                    self._company_id, item.agent_id, desk_path, episode_relpath
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._memory_finalizer_error_count += 1
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "shift_episode_fts_sync_failed",
+                    company_id=self._company_id,
+                    agent_id=item.agent_id,
+                    run_id=item.run_id,
+                    relpath=episode_relpath,
+                    error=str(exc),
+                )
+
+        # Step 3: Increment completed_shifts_since_dream independently of FTS5 health.
+        if outcome.status == "completed":
+            try:
+                desk_fs.increment_completed_shifts_since_dream(desk_path)
+            except Exception as exc:  # noqa: BLE001
+                self._memory_finalizer_error_count += 1
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "shift_dream_counter_increment_failed",
+                    company_id=self._company_id,
+                    agent_id=item.agent_id,
+                    run_id=item.run_id,
+                    error=str(exc),
+                )
 
     def _check_budget_violation_locked(
         self,
@@ -888,8 +995,18 @@ class CompanyDispatcher:
                     )
                 return None
 
-        desk_path = Path(str(principal.get("desk_path") or "")).absolute()
-        desk = self._desk_opener(desk_path, item.run_id)
+        raw_desk_path = str(principal.get("desk_path") or "").strip()
+        effective_store_dir = self._store_dir or store_dir_from_connection(self._conn)
+        desk_path: Path | None = None
+        if raw_desk_path:
+            try:
+                desk_path = desk_fs.resolve_desk_root(
+                    effective_store_dir,
+                    raw_desk_path,
+                    principal_id=item.agent_id,
+                )
+            except DomainRefused:
+                desk_path = None
         actor = CallerPrincipal(
             company_id=self._company_id,
             principal_id=item.agent_id,
@@ -918,7 +1035,16 @@ class CompanyDispatcher:
                             )
                         if not renewed:
                             return
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        log_scrubbed(
+                            _LOGGER,
+                            logging.WARNING,
+                            "run_lease_renewal_failed",
+                            company_id=self._company_id,
+                            agent_id=item.agent_id,
+                            run_id=item.run_id,
+                            error=str(exc),
+                        )
                         return
 
             renew_thread = threading.Thread(
@@ -928,10 +1054,85 @@ class CompanyDispatcher:
             )
             renew_thread.start()
 
+        dream_preempt_thread: threading.Thread | None = None
+        dream_preempt_check: Callable[[], bool] | None = None
+        if item.topic == "system:dream_due":
+
+            def _has_dream_preemption() -> bool:
+                with self._db_lock:
+                    if is_paused(self._conn, self._company_id, "company:all"):
+                        return True
+                    if is_paused(
+                        self._conn, self._company_id, f"agent:{item.agent_id}"
+                    ):
+                        return True
+                    hi_row = self._conn.execute(
+                        """SELECT 1
+                             FROM inbox
+                            WHERE company_id = ?
+                              AND state IN ('queued', 'running', 'batched')
+                              AND priority_tier IN (0, 1, 2, 3)
+                            LIMIT 1""",
+                        (self._company_id,),
+                    ).fetchone()
+                    return hi_row is not None
+
+            dream_preempt_check = _has_dream_preemption
+
+            def _dream_preempt_watch_loop() -> None:
+                while not renew_stop.wait(0.1):
+                    if renew_stop.is_set():
+                        return
+                    try:
+                        if _has_dream_preemption():
+                            cancel_fn = getattr(self._runner, "cancel_run", None)
+                            if callable(cancel_fn):
+                                cancel_fn(item.run_id)
+                            return
+                    except Exception:  # noqa: BLE001
+                        return
+
+            dream_preempt_thread = threading.Thread(
+                target=_dream_preempt_watch_loop,
+                name=f"sourdough-dream-preempt-{item.run_id}",
+                daemon=True,
+            )
+            dream_preempt_thread.start()
+
         outcome: RunOutcome | None = None
         try:
-            outcome = self._runner.run_item(item, gw_client, desk, binding)
+            if desk_path is None:
+                outcome = RunOutcome(
+                    status="fatal_error",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                    error_code="missing_desk_path",
+                )
+            else:
+                desk = self._desk_opener(desk_path, item.run_id)
+                if dream_preempt_check is not None:
+                    outcome = self._runner.run_item(
+                        item,
+                        gw_client,
+                        desk,
+                        binding,
+                        preempt_check=dream_preempt_check,
+                    )
+                else:
+                    outcome = self._runner.run_item(item, gw_client, desk, binding)
         except Exception as exc:  # noqa: BLE001
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "shift_runner_exception",
+                company_id=self._company_id,
+                agent_id=item.agent_id,
+                run_id=item.run_id,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             outcome = RunOutcome(
                 status="transient_error",
                 input_tokens=0,
@@ -944,6 +1145,8 @@ class CompanyDispatcher:
             renew_stop.set()
             if renew_thread is not None:
                 renew_thread.join(timeout=2.0)
+            if dream_preempt_thread is not None:
+                dream_preempt_thread.join(timeout=2.0)
             if outcome is None:
                 outcome = RunOutcome(
                     status="interrupted",
@@ -965,8 +1168,8 @@ class CompanyDispatcher:
                     input_tokens=outcome.input_tokens,
                     cached_input_tokens=outcome.cached_input_tokens,
                     output_tokens=outcome.output_tokens,
-                    model=binding.model,
-                    provider=binding.provider,
+                    model=outcome.actual_model or binding.model,
+                    provider=outcome.actual_provider or binding.provider,
                     occurred_at_ns=settle_ts,
                 )
                 complete_inbox_item(
@@ -997,6 +1200,28 @@ class CompanyDispatcher:
                                 cause_category="safety_hold",
                                 now_ns=settle_ts,
                             )
+                shift_scope_kind, shift_scope_tk, _shift_ch_ref = (
+                    resolve_item_channel_scope(
+                        self._conn,
+                        self._company_id,
+                        topic=item.topic,
+                        resource_ref=item.resource_ref,
+                        payload=item.payload,
+                        bundled_events=item.bundled_events,
+                    )
+                )
+                restricted_scope_tk = (
+                    shift_scope_tk if shift_scope_kind == "members" else None
+                )
+            if desk_path is not None:
+                self._finalize_shift_memory_best_effort(
+                    item=item,
+                    outcome=outcome,
+                    raw_desk_path=raw_desk_path,
+                    desk_path=desk_path,
+                    occurred_at_ns=settle_ts,
+                    restricted_scope_thread_key=restricted_scope_tk,
+                )
         return item, outcome
 
 
@@ -1011,9 +1236,7 @@ __all__ = [
     "enqueue_inbox_item",
     "get_active_run_context",
     "interrupt_running_items",
-    "is_run_private_desk_tainted",
     "list_inbox",
-    "mark_run_private_desk_tainted",
     "reclaim_expired_runs",
     "renew_active_run_lease",
     "verify_active_run",

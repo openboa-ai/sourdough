@@ -461,7 +461,16 @@ describe("UX/UI overhaul regression contracts", () => {
           current_task: "Reviewing paper risk posture",
           active_run: null,
           monthly_budget_minor: 120_000,
-          private_draft_count: 0,
+          memory_summary: {
+            file_count: 0,
+            total_bytes: 0,
+            memory_md_lines: 0,
+            memory_md_bytes: 0,
+            last_episode_date: null,
+            last_dream_at_ns: null,
+            notice:
+              "Operational memory stays isolated inside the employee Desk; only published Artifacts and Messages are shared.",
+          },
           published_count: 1,
           grant_scope: "executive.all",
         },

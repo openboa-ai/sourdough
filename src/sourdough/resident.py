@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -28,9 +29,11 @@ from .company import (
     WebBridgeInfo,
     access,
     default_socket_path,
+    dreaming,
     events,
     inbox,
     ledger,
+    llm_proxy,
     timers,
     workplace,
 )
@@ -43,6 +46,7 @@ from .external import (
     build_quote_provider_from_spec,
 )
 from .foundation.contracts import Connector, Domain
+from .foundation.logging_utils import get_logger, log_scrubbed, scrub_log_text
 from .foundation.storage import (
     WriterLease,
     configure_writer_connection,
@@ -52,6 +56,9 @@ from .foundation.storage import (
     store_identity_key,
     write_tx,
 )
+
+
+_LOGGER = get_logger("resident")
 
 
 @dataclass
@@ -87,6 +94,7 @@ class ResidentCompanyService:
         tick_interval_seconds: float = 1.0,
         start_control_plane: bool = True,
         start_llm_proxy: bool = True,
+        proxy_max_turns: int | None = None,
     ) -> None:
         self._store_path = store_path.absolute()
         self._store_dir = self._store_path.parent
@@ -100,6 +108,7 @@ class ResidentCompanyService:
         self._tick_interval = max(0.05, float(tick_interval_seconds))
         self._start_control_plane = start_control_plane
         self._start_llm_proxy = start_llm_proxy
+        self._proxy_max_turns = proxy_max_turns
         self._enable_trading_domain = enable_trading_domain
         self._quote_provider = quote_provider
         self._extra_domains = tuple(domains)
@@ -131,6 +140,7 @@ class ResidentCompanyService:
         self._last_error: str | None = None
         self._wake_count = 0
         self._last_wake_reason: str | None = None
+        self._last_dream_skip_reason: str | None = None
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -173,7 +183,14 @@ class ResidentCompanyService:
         if self._gateway is not None:
             try:
                 paused = self._gateway.is_paused(self._company_id, "company:all")
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "health_snapshot_pause_check_failed",
+                    company_id=self._company_id,
+                    error=str(exc),
+                )
                 paused = False
         return {
             "running": not self._stop.is_set() and self._conn is not None,
@@ -188,6 +205,12 @@ class ResidentCompanyService:
             "last_wake_reason": self._last_wake_reason,
             "last_good_tick_at_ns": self._last_good_tick_at_ns,
             "recovered_runs_count": self._recovered_runs_count,
+            "last_dream_skip_reason": self._last_dream_skip_reason,
+            "memory_finalizer_error_count": (
+                self._dispatcher.memory_finalizer_error_count
+                if self._dispatcher is not None
+                else 0
+            ),
         }
 
     def sync_agent_desk(self, company_id: str, principal_id: str) -> Path:
@@ -201,6 +224,7 @@ class ResidentCompanyService:
                 principal_id,
                 installed_domains=installed_domains,
                 domain_skills=domain_skills,
+                store_dir=self._store_dir,
             )
         return project_desk_files(
             spec["desk_root"],
@@ -215,9 +239,10 @@ class ResidentCompanyService:
         )
 
     def sync_all_agent_desks(self) -> None:
-        agents = access.list_principals(
-            self.conn, self._company_id, kind="agent", status="active"
-        )
+        with self._lock:
+            agents = access.list_principals(
+                self.conn, self._company_id, kind="agent", status="active"
+            )
         for agent in agents:
             if agent.get("desk_path"):
                 self.sync_agent_desk(self._company_id, str(agent["principal_id"]))
@@ -235,6 +260,31 @@ class ResidentCompanyService:
             self._runner.request_interrupt(None)
 
     def start(self, *, run_background_loop: bool = True) -> ResidentRuntimeInfo:
+        try:
+            return self._start_internal(run_background_loop=run_background_loop)
+        except BaseException as exc:
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "resident_start_failed_cleaning_up",
+                company_id=self._company_id,
+                error=str(exc),
+            )
+            try:
+                self.stop()
+            except Exception as stop_exc:  # noqa: BLE001
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "resident_start_cleanup_stop_failed",
+                    company_id=self._company_id,
+                    error=str(stop_exc),
+                )
+            raise
+
+    def _start_internal(
+        self, *, run_background_loop: bool = True
+    ) -> ResidentRuntimeInfo:
         self._store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._lease = WriterLease(
             self._store_path,
@@ -315,7 +365,7 @@ class ResidentCompanyService:
                     return False
                 with self._lock:
                     try:
-                        inbox.verify_active_run(
+                        active_run = inbox.verify_active_run(
                             self._conn,
                             cid,
                             principal_id=agent_id,
@@ -332,8 +382,22 @@ class ResidentCompanyService:
                             or not str(binding_dict.get("model") or "").strip()
                         ):
                             return False
+                        if (
+                            str(active_run.get("topic") or "") == dreaming.DREAM_TOPIC
+                            and int(active_run.get("priority_tier") or 0) == 4
+                        ):
+                            binding_dict["dream_adapter"] = "company_proxy"
                         return binding_dict
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        log_scrubbed(
+                            _LOGGER,
+                            logging.WARNING,
+                            "proxy_run_verification_failed",
+                            company_id=cid,
+                            agent_id=agent_id,
+                            run_id=run_id,
+                            error=str(exc),
+                        )
                         return False
 
             def _check_proxy_budget(cid: str, agent_id: str) -> str | None:
@@ -363,6 +427,8 @@ class ResidentCompanyService:
                 vault=self._vault,
                 is_paused_fn=lambda cid: self._gateway is not None
                 and self._gateway.is_paused(cid, "company:all"),
+                is_agent_paused_fn=lambda cid, aid: self._gateway is not None
+                and self._gateway.is_paused(cid, f"agent:{aid}"),
                 verify_run_fn=_verify_proxy_run,
                 check_budget_fn=_check_proxy_budget,
             )
@@ -372,6 +438,7 @@ class ResidentCompanyService:
         registry = self._provided_registry or build_default_adapter_registry(
             proxy_base_url=proxy_url or None,
             proxy_auth_token=proxy_auth_token,
+            proxy_max_turns=self._proxy_max_turns,
         )
         self._runner = AgentRunner(registry=registry)
         self._dispatcher = inbox.CompanyDispatcher(
@@ -381,6 +448,8 @@ class ResidentCompanyService:
             runner=self._runner,
             desk_opener=LocalDeskHandle.open_for_run,
             db_lock=self._lock,
+            vault=self._vault,
+            store_dir=self._store_dir,
         )
 
         self.sync_all_agent_desks()
@@ -452,9 +521,17 @@ class ResidentCompanyService:
             rec_list = self.gateway.reconcile_outbox(self._company_id)
             reconciled = len(rec_list)
         except Exception as exc:  # noqa: BLE001
-            reconcile_error = str(exc)
+            reconcile_error = scrub_log_text(str(exc))
             self._last_error = reconcile_error
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "tick_outbox_reconcile_failed",
+                company_id=self._company_id,
+                error=reconcile_error,
+            )
 
+        dream_candidates: list[dict[str, Any]] = []
         with self._lock:
             try:
                 with write_tx(self.conn):
@@ -475,15 +552,76 @@ class ResidentCompanyService:
                         now_ns=ts,
                     )
                     self._events_routed += enqueued
+                    dream_candidates, dream_reason = (
+                        dreaming.list_dream_candidate_agents(
+                            self.conn,
+                            self._company_id,
+                            store_dir=self._store_dir,
+                            now_ns=ts,
+                        )
+                    )
+                    if not dream_candidates:
+                        self._last_dream_skip_reason = dream_reason
             except Exception as exc:  # noqa: BLE001
-                self._last_error = str(exc)
+                safe_err = scrub_log_text(str(exc))
+                self._last_error = safe_err
                 self._last_tick_at_ns = ts
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "tick_write_tx_failed",
+                    company_id=self._company_id,
+                    error=safe_err,
+                )
                 return {
                     "timers_fired": 0,
                     "enqueued": 0,
                     "executed": 0,
                     "reconciled": reconciled,
                 }
+
+        # Evaluate Desk FS dream_state.json and Vault key readiness strictly OUTSIDE self._lock,
+        # then commit the top eligible Tier 4 Dream event inside a short write_tx.
+        if dream_candidates:
+            filtered_dream, filter_reason = (
+                dreaming.filter_dream_candidates_outside_lock(
+                    dream_candidates,
+                    now_ns=ts,
+                    has_vault_key_fn=lambda prov: llm_proxy.vault_has_provider_key(
+                        self._vault, prov
+                    ),
+                )
+            )
+            if not filtered_dream:
+                self._last_dream_skip_reason = filter_reason
+            else:
+                with self._lock:
+                    try:
+                        with write_tx(self.conn):
+                            dream_agent, commit_reason = (
+                                dreaming.commit_first_eligible_dream(
+                                    self.conn,
+                                    self._company_id,
+                                    filtered_dream,
+                                    now_ns=ts,
+                                )
+                            )
+                            if dream_agent is not None:
+                                enqueued += 1
+                                self._events_routed += 1
+                                self._last_dream_skip_reason = None
+                            else:
+                                self._last_dream_skip_reason = commit_reason
+                    except Exception as exc:  # noqa: BLE001
+                        safe_err = scrub_log_text(str(exc))
+                        self._last_error = safe_err
+                        log_scrubbed(
+                            _LOGGER,
+                            logging.WARNING,
+                            "tick_dream_commit_failed",
+                            company_id=self._company_id,
+                            error=safe_err,
+                        )
 
         # Run shift OUTSIDE self._lock so Control Plane & Pause commands remain instantly responsive!
         stepped = self.dispatcher.step(now_ns=now_ns)
@@ -510,7 +648,15 @@ class ResidentCompanyService:
             try:
                 self.tick_once()
             except Exception as exc:  # noqa: BLE001
-                self._last_error = str(exc)
+                safe_err = scrub_log_text(str(exc))
+                self._last_error = safe_err
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "resident_loop_tick_exception",
+                    company_id=self._company_id,
+                    error=safe_err,
+                )
             self._stop.wait(self._tick_interval)
 
     def request_stop(self) -> None:
@@ -547,8 +693,14 @@ class ResidentCompanyService:
             with self._lock:
                 try:
                     self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "resident_stop_wal_checkpoint_failed",
+                        company_id=self._company_id,
+                        error=str(exc),
+                    )
                 self._conn.close()
                 self._conn = None
         if self._lease is not None:
@@ -640,6 +792,7 @@ def found_company_store(
                 founder_id,
                 installed_domains=installed_domains,
                 domain_skills=domain_skills,
+                store_dir=resolved.parent,
             )
             project_desk_files(
                 spec["desk_root"],

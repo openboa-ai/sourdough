@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import struct
-import sys
 import tempfile
 import threading
 from collections.abc import Mapping
@@ -24,11 +22,8 @@ from ..foundation.contracts import (
     GatewayClient,
     GatewayResponse,
 )
+from ..foundation.ipc_cred import extract_peer_credentials
 
-_SOL_LOCAL = 0
-_LOCAL_PEERCRED = 0x001
-_XUCRED_SIZE = 76
-_SO_PEERCRED = 17
 _SOCKET_PATH_LIMIT = 103
 _MAX_LINE_BYTES = 1_048_576
 
@@ -65,17 +60,10 @@ class DirectGatewayClient:
 
 
 def _peer_uid(conn: socket.socket) -> int:
-    if sys.platform == "darwin":
-        raw = conn.getsockopt(_SOL_LOCAL, _LOCAL_PEERCRED, _XUCRED_SIZE)
-        version, uid, _ngroups = struct.unpack_from("=IIh", raw, 0)
-        if version != 0:
-            raise OSError("Unsupported Darwin peer credential version")
-        return int(uid)
-    if sys.platform.startswith("linux"):
-        raw = conn.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, 12)
-        _pid, uid, _gid = struct.unpack("=iII", raw)
-        return int(uid)
-    raise OSError(f"Peer credential check unsupported on {sys.platform}")
+    try:
+        return extract_peer_credentials(conn).uid
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _response_to_dict(resp: GatewayResponse) -> dict[str, Any]:
@@ -101,8 +89,8 @@ class UdsGatewayBridgeServer:
     """Per-run private 0o600 UDS tool bridge forwarding CLI MCP calls to GatewayClient.
 
     Never exposes SQLite paths, Vault handles, or direct external network egress.
-    Handles non-tainting ``desk.read_skill`` directly via ``DeskHandle``; all other
-    actions forward exclusively to ``GatewayClient.call(...)``.
+    All tool invocations (including ``desk.read`` for skills and operational memory)
+    forward exclusively to ``GatewayClient.call(...)``.
     """
 
     def __init__(
@@ -112,8 +100,8 @@ class UdsGatewayBridgeServer:
         *,
         socket_dir: Path | None = None,
     ) -> None:
+        _ = desk
         self._gateway_client = gateway_client
-        self._desk = desk
         self._owns_dir = socket_dir is None
         if socket_dir is None:
             tmp_base = "/tmp" if Path("/tmp").is_dir() else None
@@ -134,6 +122,7 @@ class UdsGatewayBridgeServer:
         self._mcp_to_action: dict[str, str] = {}
         self._tool_names: list[str] = []
         self._lock = threading.Lock()
+        self._conn_sem = threading.BoundedSemaphore(16)
 
     @property
     def socket_path(self) -> Path:
@@ -161,24 +150,7 @@ class UdsGatewayBridgeServer:
         catalog = self._gateway_client.list_capabilities()
         self._mcp_to_action.clear()
         self._tool_names.clear()
-        read_skill_mcp = self.mcp_tool_name("desk.read_skill")
-        self._mcp_to_action[read_skill_mcp] = "desk.read_skill"
-        self._tool_names.append(read_skill_mcp)
-        tools: list[dict[str, Any]] = [
-            {
-                "name": read_skill_mcp,
-                "description": (
-                    "Sourdough action desk.read_skill: Read a company-provided workplace skill "
-                    "markdown file from skills/<name>/SKILL.md (non-tainting)."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"skill_name": {"type": "string"}},
-                    "required": ["skill_name"],
-                    "additionalProperties": False,
-                },
-            }
-        ]
+        tools: list[dict[str, Any]] = []
         for cap in catalog.authorized:
             mcp_name = self.mcp_tool_name(cap.action)
             self._mcp_to_action[mcp_name] = cap.action
@@ -257,6 +229,34 @@ class UdsGatewayBridgeServer:
                 continue
             except OSError:
                 break
+            if not self._conn_sem.acquire(timeout=1.0):
+                with conn:
+                    self._send_reply(
+                        conn,
+                        {
+                            "ok": False,
+                            "error_type": "Overloaded",
+                            "error": "Bridge connection capacity exceeded",
+                        },
+                    )
+                continue
+            try:
+                worker = threading.Thread(
+                    target=self._handle_connection,
+                    args=(conn, expected_uid),
+                    daemon=True,
+                )
+                worker.start()
+            except BaseException:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+
+    def _handle_connection(self, conn: socket.socket, expected_uid: int) -> None:
+        try:
             with conn:
                 conn.settimeout(15.0)
                 try:
@@ -269,10 +269,10 @@ class UdsGatewayBridgeServer:
                                 "error": "Peer UID mismatch",
                             },
                         )
-                        continue
+                        return
                     raw = self._read_line(conn)
                     if not raw:
-                        continue
+                        return
                     request = json.loads(raw.decode("utf-8"))
                     reply = self._dispatch(request)
                 except Exception as exc:  # noqa: BLE001
@@ -282,15 +282,29 @@ class UdsGatewayBridgeServer:
                         "error": str(exc),
                     }
                 self._send_reply(conn, reply)
+        finally:
+            self._conn_sem.release()
 
     def _read_line(self, conn: socket.socket) -> bytes:
         buf = bytearray()
-        while b"\n" not in buf and len(buf) < _MAX_LINE_BYTES:
-            chunk = conn.recv(4096)
+        while True:
+            nl_idx = buf.find(b"\n")
+            if nl_idx != -1:
+                if nl_idx > _MAX_LINE_BYTES:
+                    raise ValueError(
+                        f"Bridge frame exceeds {_MAX_LINE_BYTES}-byte limit"
+                    )
+                return bytes(buf[:nl_idx])
+            if len(buf) > _MAX_LINE_BYTES:
+                raise ValueError(f"Bridge frame exceeds {_MAX_LINE_BYTES}-byte limit")
+            remaining = (_MAX_LINE_BYTES + 1) - len(buf)
+            chunk = conn.recv(min(4096, remaining))
             if not chunk:
                 break
             buf.extend(chunk)
-        return bytes(buf).split(b"\n", 1)[0]
+        if len(buf) > _MAX_LINE_BYTES:
+            raise ValueError(f"Bridge frame exceeds {_MAX_LINE_BYTES}-byte limit")
+        return bytes(buf)
 
     def _send_reply(self, conn: socket.socket, payload: Mapping[str, Any]) -> None:
         encoded = (
@@ -326,30 +340,6 @@ class UdsGatewayBridgeServer:
             }
         with self._lock:
             self._tool_calls_made += 1
-
-        if tool == "desk.read_skill":
-            skill_name = str(args.get("skill_name") or "").strip()
-            try:
-                content = self._desk.read_skill(skill_name)
-                return {
-                    "ok": True,
-                    "result": {
-                        "ok": True,
-                        "call_id": call_id,
-                        "code": "ok",
-                        "data": {"skill_name": skill_name, "content": content},
-                    },
-                }
-            except DomainRefused as exc:
-                return {
-                    "ok": True,
-                    "result": {
-                        "ok": False,
-                        "call_id": call_id,
-                        "code": "invalid_args",
-                        "error_message": str(exc),
-                    },
-                }
 
         if tool == "gateway.list_capabilities":
             catalog = self._gateway_client.list_capabilities()

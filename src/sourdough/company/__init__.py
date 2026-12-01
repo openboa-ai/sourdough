@@ -2,10 +2,12 @@
 
 from . import (
     access,
+    dreaming,
     events,
     inbox,
     interactions,
     ledger,
+    llm_proxy,
     timers,
     workplace,
 )
@@ -31,10 +33,12 @@ __all__ = [
     "WebBridgeInfo",
     "access",
     "default_socket_path",
+    "dreaming",
     "events",
     "inbox",
     "interactions",
     "ledger",
+    "llm_proxy",
     "timers",
     "workplace",
 ]

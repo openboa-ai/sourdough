@@ -60,12 +60,15 @@ export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionPro
         ),
       },
       {
-        id: "drafts",
-        label: "Private Drafts",
+        id: "memory",
+        label: "Desk Memory",
         value: (
           <Badge tone="neutral" variant="soft" dot={false}>
-            {deskWorkspace.private_draft_count}{" "}
-            {deskWorkspace.private_draft_count === 1 ? "private draft" : "private drafts"}
+            {deskWorkspace.memory_summary.file_count}{" "}
+            {deskWorkspace.memory_summary.file_count === 1 ? "memory file" : "memory files"}
+            {deskWorkspace.memory_summary.memory_md_lines > 0
+              ? ` · ${deskWorkspace.memory_summary.memory_md_lines}L index`
+              : ""}
           </Badge>
         ),
       },
@@ -193,7 +196,7 @@ export function AgentDeskAuthoritySection({ data }: AgentDeskAuthoritySectionPro
         description={
           profile.archived
             ? profile.archive_reason ?? "Archived (no reason recorded)"
-            : deskWorkspace.private_draft_notice
+            : deskWorkspace.memory_summary.notice
         }
         headerAction={<Status tone={deskStatusTone}>{deskStatusLabel}</Status>}
       >

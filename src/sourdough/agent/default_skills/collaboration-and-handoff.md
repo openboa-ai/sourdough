@@ -13,6 +13,6 @@ All agent-to-agent and Board communication flows through **`Message`s** (`channe
 - Keep every message concrete, citing exact `artifact_id`s, figures, and desired outcomes.
 
 ## Publishing & Transferring Shared Artifacts
-- Private Desk drafts remain private by default.
+- Operational Desk memory (`MEMORY.md` and `memory/`) remains private by default.
 - Use `artifact.publish` to explicitly copy-on-publish selected work into a shared company `Artifact` that outlives any individual employee.
 - Use `artifact.transfer` (with exact `expected_owner_epoch`) to transfer stewardship (`custodian_id`) of a shared `Artifact` to another active colleague. Custody transfer never silently grants RBAC or connector permissions.

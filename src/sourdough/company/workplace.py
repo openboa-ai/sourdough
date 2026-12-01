@@ -16,7 +16,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import DomainRefused
+from ..foundation import desk_fs
 from ..foundation.contracts import JournalIntent
+from ..foundation.storage.db import store_dir_from_connection
 from .access import (
     create_principal,
     create_role,
@@ -34,6 +36,7 @@ from .inbox import cancel_agent_queued_items, interrupt_running_items
 from .interactions import (
     COMPANY_CHARTER_ARTIFACT_ID,
     ensure_channel,
+    list_active_skill_artifacts,
     publish_artifact,
     read_company_charter,
     transfer_artifacts_on_retirement,
@@ -80,9 +83,13 @@ FOUNDER_ROLE_ACTIONS: tuple[str, ...] = (
     "subscription.upsert",
     "subscription.disable",
     "subscription.list",
-    "desk.draft.read",
-    "desk.draft.write",
-    "desk.draft.list",
+    "desk.read",
+    "desk.write",
+    "desk.list",
+    "desk.delete",
+    "desk.search",
+    "skill.propose",
+    "skill.rollback",
     "domain.projection.read",
     "ledger.read",
 )
@@ -102,9 +109,12 @@ EMPLOYEE_ROLE_ACTIONS: tuple[str, ...] = (
     "timer.list",
     "subscription.manage.self",
     "subscription.list",
-    "desk.draft.read",
-    "desk.draft.write",
-    "desk.draft.list",
+    "desk.read",
+    "desk.write",
+    "desk.list",
+    "desk.delete",
+    "desk.search",
+    "skill.propose",
     "domain.projection.read",
 )
 
@@ -114,18 +124,20 @@ def _resolve_unique_desk_path(
     store_dir: Path,
     principal_id: str,
 ) -> str:
-    """Validate principal_id as a single safe component and ensure a unique canonical Desk under <store>/desks."""
+    """Validate principal_id as a safe component and return a portable store-relative Desk path."""
     clean_pid = validate_principal_id(principal_id, "principal_id")
     desks_root = (store_dir.resolve() / "desks").resolve()
-    candidate = (desks_root / clean_pid).resolve()
-    if candidate.parent != desks_root or candidate.name != clean_pid:
+    abs_candidate = (desks_root / clean_pid).resolve()
+    if abs_candidate.parent != desks_root or abs_candidate.name != clean_pid:
         raise DomainRefused(
             f"Desk path escapes isolated desks root for principal_id={principal_id!r}"
         )
-    canonical = str(candidate)
+    canonical = f"desks/{clean_pid}"
+    legacy_abs = str(abs_candidate)
+    legacy_raw = str((store_dir.absolute() / "desks" / clean_pid))
     existing = conn.execute(
-        "SELECT principal_id FROM principal WHERE desk_path = ?",
-        (canonical,),
+        "SELECT principal_id FROM principal WHERE desk_path IN (?, ?, ?)",
+        (canonical, legacy_abs, legacy_raw),
     ).fetchone()
     if existing is not None:
         raise DomainRefused(
@@ -561,6 +573,13 @@ def retire_employee(
         raise DomainRefused("Only agent principals may be retired via retire_employee")
 
     fallback_custodian = custodian_fallback_id or target.get("manager_id")
+    if fallback_custodian and fallback_custodian != principal_id:
+        cand = conn.execute(
+            "SELECT status FROM principal WHERE company_id = ? AND principal_id = ?",
+            (company_id, str(fallback_custodian)),
+        ).fetchone()
+        if cand is None or str(cand["status"]) != "active":
+            fallback_custodian = None
     if not fallback_custodian or fallback_custodian == principal_id:
         boards = list_principals(conn, company_id, kind="board", status="active")
         fallback_custodian = str(boards[0]["principal_id"]) if boards else company_id
@@ -610,16 +629,38 @@ def build_desk_projection_spec(
     *,
     installed_domains: Sequence[str] = (),
     domain_skills: Mapping[str, str] | None = None,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Build committed-state Desk projection payload (caller writes filesystem strictly post-commit)."""
     company = get_principal(conn, company_id, company_id)
     agent = get_principal(conn, company_id, principal_id)
     grants = list_active_grants(conn, company_id, principal_id)
     role_names = sorted({str(g["role_name"]) for g in grants if g.get("role_name")})
-    desk_root = Path(str(agent["desk_path"])).absolute()
-    store_dir = desk_root.parent.parent
-    charter_text = read_company_charter(
-        conn, company_id, artifact_dir=store_dir / "artifacts"
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else store_dir_from_connection(conn)
+    )
+    desk_root = desk_fs.resolve_desk_root(
+        effective_store_dir,
+        str(agent.get("desk_path") or ""),
+        principal_id=principal_id,
+    )
+    resolved_store_dir = (
+        effective_store_dir
+        if effective_store_dir is not None
+        else desk_root.parent.parent
+    )
+    artifact_dir = resolved_store_dir / "artifacts"
+    charter_text = read_company_charter(conn, company_id, artifact_dir=artifact_dir)
+    merged_skills = dict(domain_skills or {})
+    merged_skills.update(
+        list_active_skill_artifacts(
+            conn,
+            company_id,
+            artifact_dir=artifact_dir,
+            principal_id=principal_id,
+        )
     )
     return {
         "desk_root": desk_root,
@@ -630,7 +671,7 @@ def build_desk_projection_spec(
         "title": str(agent["title"]),
         "role_names": role_names,
         "installed_domains": list(installed_domains),
-        "domain_skills": dict(domain_skills or {}),
+        "domain_skills": merged_skills,
     }
 
 

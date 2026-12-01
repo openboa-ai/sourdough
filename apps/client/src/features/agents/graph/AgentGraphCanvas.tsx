@@ -539,8 +539,8 @@ export function AgentGraphCanvas({
           <div className="sd-graph-card-footer">
             <Stack gap={2}>
               <Text variant="help" className="sd-tabular">
-                {node.private_draft_count}{" "}
-                {node.private_draft_count === 1 ? "private draft" : "private drafts"}
+                {node.memory_summary.file_count}{" "}
+                {node.memory_summary.file_count === 1 ? "memory file" : "memory files"}
               </Text>
               <Text variant="help" className="sd-tabular">
                 Budget {formatMinorCurrency(node.monthly_budget_minor)}/mo

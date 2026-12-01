@@ -34,7 +34,16 @@ function makeNode(overrides: Partial<AgentNodeItem> & { agent_id: string }): Age
     current_task: "Standing watch",
     active_run: null,
     monthly_budget_minor: 50_000,
-    private_draft_count: 0,
+    memory_summary: {
+      file_count: 0,
+      total_bytes: 0,
+      memory_md_lines: 0,
+      memory_md_bytes: 0,
+      last_episode_date: null,
+      last_dream_at_ns: null,
+      notice:
+        "Operational memory stays isolated inside the employee Desk; only published Artifacts and Messages are shared.",
+    },
     published_count: 0,
     grant_scope: "operations.standard",
     ...overrides,

@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ...foundation.contracts import (
     CapabilityCatalog,
@@ -18,12 +17,19 @@ from ...foundation.contracts import (
     RuntimeBinding,
 )
 from ..gateway_client import UdsGatewayBridgeServer
+from .cli_process import run_sandboxed_cli_process
 from .host_config import (
+    agent_cli_runtime_dir,
     default_codex_home,
     ensure_isolated_cli_home,
     find_cli_executable,
+    seed_cli_auth_readonly,
 )
-from .protocol import AdapterTurnOutput, estimate_model_cost_minor
+from .protocol import (
+    AdapterTurnOutput,
+    estimate_model_cost_minor,
+    format_resumed_prompt,
+)
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
 _ISOLATION_PROFILE = "sourdough-agent"
@@ -67,7 +73,12 @@ def confinement_arguments() -> list[str]:
         "-c",
         f"default_permissions={_toml_str(profile)}",
         "-c",
-        f'permissions.{profile}.filesystem={{":root"="deny",":minimal"="read",":workspace_roots"={{"."="read",".desk"="deny"}}}}',
+        (
+            f'permissions.{profile}.filesystem={{":root"="deny",":minimal"="read",'
+            f'":workspace_roots"={{"."="read","memory"="deny",".harness"="deny",'
+            f'".harness/sessions"="deny",".harness/logs"="deny",".harness/versions"="deny",'
+            f'".harness/runtime"="deny",".harness/scratch"="deny"}}}}'
+        ),
         "-c",
         f"permissions.{profile}.network.enabled=false",
         "-c",
@@ -111,23 +122,42 @@ class CodexCliAdapter:
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput:
-        _ = (item, capabilities)
+        _ = (
+            item,
+            capabilities,
+            stable_prefix,
+            dynamic_suffix,
+            stable_prefix_sha256,
+            resumed_uncompacted_turns,
+            latest_persisted_seq,
+        )
         exe = self._resolve_executable()
         if not exe:
             return AdapterTurnOutput(
                 status="fatal_error",
                 error_code="codex_cli_not_found",
             )
-        home = ensure_isolated_cli_home(self._codex_home or default_codex_home())
+        if self._codex_home is not None:
+            home = ensure_isolated_cli_home(self._codex_home)
+        else:
+            home = agent_cli_runtime_dir(desk.desk_root, "codex")
+            seed_cli_auth_readonly(default_codex_home(), home, adapter_kind="codex")
         raw_scratch = getattr(desk, "scratch_dir", None)
         scratch_dir = ensure_isolated_cli_home(
             raw_scratch
             if isinstance(raw_scratch, Path)
-            else (desk.desk_root / ".desk" / "scratch" / item.run_id)
+            else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
         env = _sanitized_cli_env(codex_home=home, scratch_dir=scratch_dir)
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        resumed_user = format_resumed_prompt(prior_messages, user_prompt)
+        full_prompt = f"{system_prompt}\n\n{resumed_user}"
 
         with UdsGatewayBridgeServer(
             gateway, desk, socket_dir=self._socket_dir
@@ -187,73 +217,23 @@ class CodexCliAdapter:
                     ]
                 cmd.append("-")
 
-            proc = subprocess.Popen(
+            proc_res = run_sandboxed_cli_process(
                 cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(desk.desk_root),
+                cwd=desk.desk_root,
                 env=env,
-                text=True,
-                encoding="utf-8",
+                cancel_event=cancel_event,
+                timeout_seconds=self._timeout_seconds,
+                stdin_text=full_prompt,
             )
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.write(full_prompt)
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-            stdout_lines: list[str] = []
-            stderr_chunks: list[str] = []
-
-            def _drain_stdout() -> None:
-                if proc.stdout is None:
-                    return
-                for line in proc.stdout:
-                    stdout_lines.append(line)
-
-            def _drain_stderr() -> None:
-                if proc.stderr is None:
-                    return
-                stderr_chunks.append(proc.stderr.read())
-
-            t_out = threading.Thread(target=_drain_stdout, daemon=True)
-            t_err = threading.Thread(target=_drain_stderr, daemon=True)
-            t_out.start()
-            t_err.start()
-
-            elapsed = 0.0
-            step = 0.05
-            interrupted = False
-            timed_out = False
-            while proc.poll() is None:
-                if cancel_event.is_set():
-                    interrupted = True
-                    proc.terminate()
-                    break
-                if elapsed >= self._timeout_seconds:
-                    timed_out = True
-                    proc.terminate()
-                    break
-                cancel_event.wait(step)
-                elapsed += step
-
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=2.0)
-
-            t_out.join(timeout=2.0)
-            t_err.join(timeout=2.0)
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
+            if proc_res.spawn_error is not None:
+                return AdapterTurnOutput(
+                    status="fatal_error",
+                    error_code=proc_res.spawn_error,
+                    tool_calls_made=bridge.tool_calls_made,
+                )
 
             in_tok, cached_tok, out_tok, final_text, explicit_status = (
-                self._parse_ndjson(stdout_lines)
+                self._parse_ndjson(list(proc_res.stdout_lines))
             )
             cost_minor = estimate_model_cost_minor(
                 binding.model,
@@ -261,7 +241,7 @@ class CodexCliAdapter:
                 cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
             )
-            if interrupted:
+            if proc_res.interrupted:
                 return AdapterTurnOutput(
                     status="interrupted",
                     final_text=final_text,
@@ -272,7 +252,7 @@ class CodexCliAdapter:
                     error_code="paused",
                     tool_calls_made=bridge.tool_calls_made,
                 )
-            if timed_out:
+            if proc_res.timed_out:
                 return AdapterTurnOutput(
                     status="transient_error",
                     final_text=final_text,
@@ -283,8 +263,8 @@ class CodexCliAdapter:
                     error_code="cli_timeout",
                     tool_calls_made=bridge.tool_calls_made,
                 )
-            if proc.returncode != 0:
-                err = ("".join(stderr_chunks).strip() or f"exit_{proc.returncode}")[
+            if proc_res.returncode != 0:
+                err = (proc_res.stderr_text.strip() or f"exit_{proc_res.returncode}")[
                     :200
                 ]
                 return AdapterTurnOutput(

@@ -265,7 +265,7 @@ export function OrgReportsView() {
                                     role: `${agent.role_label} · ${derivedStatusLabel}`,
                                     state: derivedAvatarState,
                                     art: normalizeAvatarVariant(agent.avatar_variant),
-                                    preview: `${agent.grant_scope || "No grant"} · ${agent.private_draft_count} private drafts`,
+                                    preview: `${agent.grant_scope || "No grant"} · ${agent.memory_summary.file_count} memory ${agent.memory_summary.file_count === 1 ? "file" : "files"}`,
                                   }}
                                   onSelect={() =>
                                     navigate(`/agents/${encodeURIComponent(agent.agent_id)}`, {

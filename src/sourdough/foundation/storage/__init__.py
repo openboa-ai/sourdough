@@ -12,6 +12,7 @@ from .db import (
     open_reader,
     open_writer,
     scoped_reader,
+    store_dir_from_connection,
     write_tx,
     write_uow,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "open_reader",
     "open_writer",
     "scoped_reader",
+    "store_dir_from_connection",
     "store_identity_key",
     "verify_all_tables_strict",
     "verify_core_schema",

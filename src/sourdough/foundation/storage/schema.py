@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from ...errors import DomainRefused, FatalSystemError
 from .db import open_writer, write_tx
 
 CORE_SQL_PATH = Path(__file__).resolve().parent / "core.sql"
+MEMORY_FTS_SQL_PATH = Path(__file__).resolve().parent / "memory_fts.sql"
 
 CORE_TABLES: frozenset[str] = frozenset(
     {
@@ -33,8 +35,14 @@ CORE_TABLES: frozenset[str] = frozenset(
 )
 
 
+@lru_cache(maxsize=1)
 def load_core_schema_sql() -> str:
     return CORE_SQL_PATH.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=1)
+def load_memory_fts_schema_sql() -> str:
+    return MEMORY_FTS_SQL_PATH.read_text(encoding="utf-8")
 
 
 def initialize_core_schema(conn: sqlite3.Connection) -> None:
@@ -107,7 +115,7 @@ def verify_all_tables_strict(conn: sqlite3.Connection) -> None:
 
 
 def verify_core_schema(conn: sqlite3.Connection) -> None:
-    """Verify all 15 Core tables exist, are STRICT, and pass FK + integrity checks."""
+    """Verify all 16 Core tables exist, are STRICT, and pass FK + integrity checks."""
     rows = conn.execute(
         """SELECT name, strict
            FROM pragma_table_list
@@ -138,10 +146,12 @@ def initialize_store(store: Path) -> None:
 __all__ = [
     "CORE_SQL_PATH",
     "CORE_TABLES",
+    "MEMORY_FTS_SQL_PATH",
     "initialize_core_schema",
     "initialize_store",
     "install_domain_schema_pack",
     "load_core_schema_sql",
+    "load_memory_fts_schema_sql",
     "verify_all_tables_strict",
     "verify_core_schema",
 ]
