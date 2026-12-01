@@ -379,10 +379,10 @@ class DreamingAndProceduresTests(unittest.TestCase):
     # 2. Tier 4 Proxy Model & Adapter Allowance vs Tier 0-3 403 Rejection
     # ------------------------------------------------------------------
 
-    def test_proxy_allows_tier4_dream_gpt6_luna_and_rejects_tier0_to_3_mismatch(
+    def test_proxy_allows_tier4_dream_adapter_and_rejects_tier0_to_3_mismatch(
         self,
     ) -> None:
-        """CLI-bound agent (codex_cli / gpt-6.2-sol) dreams on gpt-6-luna via company_proxy; Tier 0-3 rejects mismatch with 403."""
+        """CLI-bound agent (codex_cli / gpt-6.2-sol) dreams on its own configured model via company_proxy; Tier 0-3 rejects mismatch with 403."""
         proxy_root = self.root / "proxy_co"
         proxy_root.mkdir(parents=True, exist_ok=True)
         proxy_store = proxy_root / "company.sqlite"
@@ -563,12 +563,12 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 )
 
             # 2) Now tick_once when idle -> enqueues system:dream_due (Tier 4) and executes
-            #    using CompanyProxyAdapter with model="gpt-6-luna" despite pinned codex_cli / gpt-6.2-sol!
+            #    using CompanyProxyAdapter with the employee's own pinned model ("gpt-6.2-sol")!
             tick_res = svc.tick_once(now_ns=base_ts + 100)
             self.assertEqual(tick_res["executed"], 1)
             self.assertGreaterEqual(len(proxy_calls), 2)
             self.assertEqual(proxy_calls[0]["provider"], "openai")
-            self.assertEqual(proxy_calls[0]["model"], "gpt-6-luna")
+            self.assertEqual(proxy_calls[0]["model"], "gpt-6.2-sol")
             # Live Desk now contains the staged procedure + version snapshot + reset counter!
             self.assertTrue(
                 (founder_desk / "memory" / "procedures" / "daily-check.md").is_file()

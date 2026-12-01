@@ -792,7 +792,7 @@ class ConnectedFlow(unittest.TestCase):
                     gen_entries,
                 )
 
-                # 4. Company is now idle and Founder has completed >= 3 shifts -> Tier 4 Dreaming runs on gpt-6-luna!
+                # 4. Company is now idle and Founder has completed >= 3 shifts -> Tier 4 Dreaming runs on employee's own configured model!
                 self.assertGreaterEqual(
                     desk_fs.read_dream_state(founder_desk)[
                         "completed_shifts_since_dream"
@@ -801,7 +801,7 @@ class ConnectedFlow(unittest.TestCase):
                 )
                 r4 = svc.tick_once(now_ns=t0 + 6_000_000_000)
                 self.assertEqual(r4["executed"], 1)
-                self.assertEqual(seen_dream_models, ["gpt-6-luna", "gpt-6-luna"])
+                self.assertEqual(seen_dream_models, ["gpt-6.2-sol", "gpt-6.2-sol"])
                 self.assertIn("2026-11-30", (founder_desk / "MEMORY.md").read_text())
                 self.assertFalse(
                     (founder_desk / "memory" / "tasks" / "initial-setup.md").exists()

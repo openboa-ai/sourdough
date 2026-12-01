@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..foundation import desk_fs
-from .sessions import is_summary_checkpoint_message
+from .sessions import is_memory_reference_message, is_summary_checkpoint_message
 
 TOOL_OFFLOAD_THRESHOLD_BYTES = 8_192
 TOOL_OFFLOAD_PREVIEW_BYTES = 1_024
@@ -102,7 +102,9 @@ def find_user_cycle_cut(
     user_cycle_indices = [
         idx
         for idx, msg in enumerate(messages)
-        if msg.get("role") == "user" and not is_summary_checkpoint_message(msg)
+        if msg.get("role") == "user"
+        and not is_summary_checkpoint_message(msg)
+        and not is_memory_reference_message(msg)
     ]
     if len(user_cycle_indices) <= keep:
         return 0, 0
@@ -110,7 +112,9 @@ def find_user_cycle_cut(
     non_summary_before = sum(
         1
         for msg in messages[:cut_idx]
-        if msg.get("role") != "system" and not is_summary_checkpoint_message(msg)
+        if msg.get("role") != "system"
+        and not is_summary_checkpoint_message(msg)
+        and not is_memory_reference_message(msg)
     )
     if non_summary_before <= 0:
         return 0, 0

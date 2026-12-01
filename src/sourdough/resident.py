@@ -387,9 +387,6 @@ class ResidentCompanyService:
                             and int(active_run.get("priority_tier") or 0) == 4
                         ):
                             binding_dict["dream_adapter"] = "company_proxy"
-                            binding_dict["dream_model"] = llm_proxy.resolve_dream_model(
-                                str(binding_dict.get("provider") or "")
-                            )
                         return binding_dict
                     except Exception as exc:  # noqa: BLE001
                         log_scrubbed(

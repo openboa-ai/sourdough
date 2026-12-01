@@ -37,6 +37,7 @@ from ..compaction import (
     summarize_turns_deterministic,
 )
 from ..sessions import (
+    is_memory_reference_message,
     is_summary_checkpoint_message,
     make_summary_checkpoint_message,
     strip_internal_message_fields,
@@ -176,13 +177,13 @@ class CompanyProxyAdapter:
         dynamic_messages: list[dict[str, Any]],
         all_tools: list[dict[str, Any]],
         cancel_event: threading.Event,
-    ) -> tuple[int, int, int, int]:
+    ) -> tuple[int, int, int, int, int]:
         """Step 2A: execute 1 bounded flush turn with ONLY desk.{write,read,list} tools (max 2 calls)."""
         flush_tools = [t for t in all_tools if t.get("name") in _FLUSH_ALLOWED_TOOLS]
         if not any(t.get("name") == "desk.write" for t in flush_tools):
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, 0
         if cancel_event.is_set():
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, 0
 
         flush_messages = [
             *dynamic_messages,
@@ -202,14 +203,15 @@ class CompanyProxyAdapter:
             )
         except urllib.error.HTTPError as exc:
             if exc.code == 423:
-                return 0, 0, 0, -423
-            return 0, 0, 0, 0
+                return 0, 0, 0, 0, -423
+            return 0, 0, 0, 0, 0
         except Exception:  # noqa: BLE001
-            return 0, 0, 0, 0
+            return 0, 0, 0, 0, 0
 
         usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else {}
         in_tok = int(usage.get("input_tokens") or 0)
         cached_tok = int(usage.get("cached_input_tokens") or 0)
+        cache_create_tok = int(usage.get("cache_creation_input_tokens") or 0)
         out_tok = int(usage.get("output_tokens") or 0)
         calls_made = 0
         raw_calls = reply.get("tool_calls")
@@ -227,8 +229,8 @@ class CompanyProxyAdapter:
                 resp = gateway.call(action, args, call_id=call_id)
                 calls_made += 1
                 if not resp.ok and resp.code in ("paused", "run_fenced"):
-                    return in_tok, cached_tok, out_tok, -423
-        return in_tok, cached_tok, out_tok, calls_made
+                    return in_tok, cached_tok, cache_create_tok, out_tok, -423
+        return in_tok, cached_tok, cache_create_tok, out_tok, calls_made
 
     def run_shift(
         self,
@@ -269,6 +271,7 @@ class CompanyProxyAdapter:
 
         total_in = 0
         total_cached = 0
+        total_cache_create = 0
         total_out = 0
         tool_calls_made = 0
         final_text = ""
@@ -281,6 +284,7 @@ class CompanyProxyAdapter:
                 for m in dynamic_messages
                 if m.get("_sourdough_current_shift") is True
                 and not is_summary_checkpoint_message(m)
+                and not is_memory_reference_message(m)
             )
 
         def _build_turn_output(
@@ -301,6 +305,7 @@ class CompanyProxyAdapter:
                     binding.model,
                     input_tokens=total_in,
                     cached_input_tokens=total_cached,
+                    cache_creation_input_tokens=total_cache_create,
                     output_tokens=total_out,
                 ),
                 error_code=error_code,
@@ -331,19 +336,22 @@ class CompanyProxyAdapter:
                 compacted_this_turn=compacted_this_turn,
                 non_summary_before_boundary=non_summary_before,
             ):
-                f_in, f_cached, f_out, f_calls = self._run_pre_compaction_flush(
-                    item=item,
-                    gateway=gateway,
-                    binding=binding,
-                    stable_prefix=effective_stable_prefix,
-                    stable_prefix_sha256=effective_prefix_hash,
-                    dynamic_suffix=dynamic_suffix,
-                    dynamic_messages=dynamic_messages,
-                    all_tools=tools,
-                    cancel_event=cancel_event,
+                f_in, f_cached, f_cache_create, f_out, f_calls = (
+                    self._run_pre_compaction_flush(
+                        item=item,
+                        gateway=gateway,
+                        binding=binding,
+                        stable_prefix=effective_stable_prefix,
+                        stable_prefix_sha256=effective_prefix_hash,
+                        dynamic_suffix=dynamic_suffix,
+                        dynamic_messages=dynamic_messages,
+                        all_tools=tools,
+                        cancel_event=cancel_event,
+                    )
                 )
                 total_in += f_in
                 total_cached += f_cached
+                total_cache_create += f_cache_create
                 total_out += f_out
                 if f_calls == -423:
                     return _build_turn_output("interrupted", error_code="paused")
@@ -372,8 +380,14 @@ class CompanyProxyAdapter:
                         default=0,
                     ),
                 )
+                pinned_memory_refs = [
+                    m for m in older_slice if is_memory_reference_message(m)
+                ]
+                compactable_older = [
+                    m for m in older_slice if not is_memory_reference_message(m)
+                ]
                 summary_md = summarize_turns_deterministic(
-                    older_slice,
+                    compactable_older,
                     open_receipts=open_receipts,
                     active_tasks=active_tasks,
                 )
@@ -382,7 +396,11 @@ class CompanyProxyAdapter:
                     compacted_through_seq=compacted_through,
                     open_receipts=open_receipts,
                 )
-                dynamic_messages = [checkpoint_msg, *retained_slice]
+                dynamic_messages = [
+                    *pinned_memory_refs,
+                    checkpoint_msg,
+                    *retained_slice,
+                ]
                 tokens_after = estimate_context_tokens(
                     dynamic_messages,
                     tools,
@@ -435,6 +453,7 @@ class CompanyProxyAdapter:
             if isinstance(usage, dict):
                 total_in += int(usage.get("input_tokens") or 0)
                 total_cached += int(usage.get("cached_input_tokens") or 0)
+                total_cache_create += int(usage.get("cache_creation_input_tokens") or 0)
                 total_out += int(usage.get("output_tokens") or 0)
 
             final_text = str(reply.get("content") or "")

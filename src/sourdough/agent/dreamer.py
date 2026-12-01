@@ -35,7 +35,6 @@ from ..foundation.contracts import (
 from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.patterns import (
     normalize_provider_name as _normalize_dream_provider,
-    resolve_dream_model,
 )
 from .adapters.protocol import ShiftRequest, invoke_adapter_shift
 from .adapters.registry import AdapterRegistry
@@ -120,15 +119,15 @@ _STAGING_CAPABILITIES = CapabilityCatalog(
 
 
 def _resolve_dream_binding(binding: RuntimeBinding) -> RuntimeBinding:
+    """Use the employee's own configured model for Dreaming, routing via company_proxy for staging isolation."""
     if binding.adapter.strip().lower() == "scripted" or (
         binding.provider.strip().lower() == "scripted"
     ):
         return binding
     norm_provider = _normalize_dream_provider(binding.provider)
-    dream_model = resolve_dream_model(norm_provider)
     return RuntimeBinding(
         provider=norm_provider,
-        model=dream_model,
+        model=binding.model,
         adapter="company_proxy",
         profile_id=binding.profile_id,
     )

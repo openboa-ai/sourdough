@@ -97,13 +97,19 @@ def run_sandboxed_cli_process(
     def _drain_stdout() -> None:
         if proc.stdout is None:
             return
-        for line in proc.stdout:
-            stdout_lines.append(line)
+        try:
+            for line in proc.stdout:
+                stdout_lines.append(line)
+        except (OSError, ValueError):
+            pass
 
     def _drain_stderr() -> None:
         if proc.stderr is None:
             return
-        stderr_chunks.append(proc.stderr.read())
+        try:
+            stderr_chunks.append(proc.stderr.read())
+        except (OSError, ValueError):
+            pass
 
     t_in: threading.Thread | None = None
     if stdin_text is not None and proc.stdin is not None:
@@ -135,13 +141,34 @@ def run_sandboxed_cli_process(
         _signal_process_group(proc, signal.SIGKILL)
         proc.wait(timeout=2.0)
 
+    # Keep deadline & cancel enforcement active while draining pipes in case surviving
+    # descendants inherited stdout/stderr after the direct CLI parent exited.
+    if not interrupted and not timed_out:
+        while t_out.is_alive() or t_err.is_alive():
+            if cancel_event.is_set():
+                interrupted = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                timed_out = True
+                break
+            cancel_event.wait(min(step, remaining))
+
+    if interrupted or timed_out or t_out.is_alive() or t_err.is_alive():
+        _signal_process_group(proc, signal.SIGTERM)
+        grace_until = time.monotonic() + 0.25
+        while (t_out.is_alive() or t_err.is_alive()) and time.monotonic() < grace_until:
+            time.sleep(0.02)
+        if t_out.is_alive() or t_err.is_alive():
+            _signal_process_group(proc, signal.SIGKILL)
+
     if t_in is not None:
-        t_in.join(timeout=2.0)
-    t_out.join(timeout=2.0)
-    t_err.join(timeout=2.0)
-    if proc.stdout is not None:
+        t_in.join(timeout=1.0)
+    t_out.join(timeout=1.0)
+    t_err.join(timeout=1.0)
+    if proc.stdout is not None and not t_out.is_alive():
         proc.stdout.close()
-    if proc.stderr is not None:
+    if proc.stderr is not None and not t_err.is_alive():
         proc.stderr.close()
 
     return CliProcessResult(

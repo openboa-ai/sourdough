@@ -26,7 +26,6 @@ from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.patterns import (
     normalize_adapter_name as _normalize_proxy_adapter,
     normalize_provider_name as _normalize_proxy_provider,
-    resolve_dream_model,
 )
 from .vault import CompanyVault
 
@@ -402,13 +401,17 @@ def _default_anthropic_forward(payload: dict[str, Any], api_key: str) -> dict[st
                 }
             )
     usage = raw.get("usage") or {}
+    uncached_in = max(0, int(usage.get("input_tokens") or 0))
+    cache_creation_in = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+    cache_read_in = max(0, int(usage.get("cache_read_input_tokens") or 0))
     return {
         "content": "\n".join(text_parts),
         "tool_calls": tool_calls,
         "usage": {
-            "input_tokens": int(usage.get("input_tokens") or 0),
-            "cached_input_tokens": int(usage.get("cache_read_input_tokens") or 0),
-            "output_tokens": int(usage.get("output_tokens") or 0),
+            "input_tokens": uncached_in + cache_creation_in + cache_read_in,
+            "cached_input_tokens": cache_read_in,
+            "cache_creation_input_tokens": cache_creation_in,
+            "output_tokens": max(0, int(usage.get("output_tokens") or 0)),
         },
     }
 
@@ -782,7 +785,6 @@ class CompanyLLMProxy:
                         dream_adapter = _normalize_proxy_adapter(
                             str(verified.get("dream_adapter") or "")
                         )
-                        dream_model = str(verified.get("dream_model") or "").strip()
                         if not pinned_provider or not pinned_model:
                             self._send_json(403, {"error": "invalid_runtime_binding"})
                             return False
@@ -798,11 +800,7 @@ class CompanyLLMProxy:
                         ):
                             self._send_json(403, {"error": "binding_provider_mismatch"})
                             return False
-                        # During Tier 4 Dreaming, pin strictly to dream_model so flagship spend is impossible.
-                        allowed_models = (
-                            {dream_model} if dream_model else {pinned_model}
-                        )
-                        if requested_model.strip() not in allowed_models:
+                        if requested_model.strip() != pinned_model:
                             self._send_json(403, {"error": "binding_model_mismatch"})
                             return False
                 with proxy._count_lock:
@@ -1063,6 +1061,5 @@ __all__ = [
     "_default_openai_forward",
     "normalize_proxy_adapter",
     "normalize_proxy_provider",
-    "resolve_dream_model",
     "vault_has_provider_key",
 ]

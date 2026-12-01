@@ -24,6 +24,7 @@ from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import CapabilityCatalog, InboxItem, RuntimeBinding
 from ..foundation.logging_utils import get_logger, log_scrubbed
+from ..foundation.patterns import extract_approval_origin_thread_key
 
 _LOGGER = get_logger("agent.sessions")
 
@@ -32,6 +33,7 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 SESSION_MAX_AGE_NS = 7 * 86_400 * 1_000_000_000
 SESSION_MAX_TURNS = 100
 SUMMARY_CHECKPOINT_MARKER = "<!-- sourdough:compaction_summary -->"
+MEMORY_REFERENCE_MARKER = "<!-- sourdough:memory_index_reference -->"
 
 
 def compute_capability_snapshot(
@@ -98,6 +100,22 @@ def is_summary_checkpoint_message(msg: Mapping[str, Any]) -> bool:
         return True
     content = msg.get("content")
     return isinstance(content, str) and content.startswith(SUMMARY_CHECKPOINT_MARKER)
+
+
+def make_memory_reference_message(memory_context: str) -> dict[str, Any]:
+    """Wrap lower-trust agent-writable MEMORY.md reference data in a user-role message (never system)."""
+    return {
+        "role": "user",
+        "content": f"{MEMORY_REFERENCE_MARKER}\n{memory_context.strip()}",
+        "_sourdough_memory_reference": True,
+    }
+
+
+def is_memory_reference_message(msg: Mapping[str, Any]) -> bool:
+    if msg.get("_sourdough_memory_reference") is True:
+        return True
+    content = msg.get("content")
+    return isinstance(content, str) and content.startswith(MEMORY_REFERENCE_MARKER)
 
 
 def strip_internal_message_fields(msg: Mapping[str, Any]) -> dict[str, Any]:
@@ -441,9 +459,13 @@ def resolve_session_route(
         payload=item.payload,
         run_id=item.run_id,
     )
+    has_approval_origin = (
+        item.topic == "approval:decided"
+        and extract_approval_origin_thread_key(item.payload) is not None
+    )
     resumable_topic = (
         item.topic == "message:posted" and item.resource_ref.startswith("channel:")
-    ) or (item.topic == "approval:decided" and not thread_key.startswith("shift_"))
+    ) or has_approval_origin
     session_path = sessions_dir / f"{thread_key}.jsonl"
 
     if not resumable_topic or not session_path.exists():
@@ -604,6 +626,7 @@ def record_session_turn(
             for m in messages
             if isinstance(m, Mapping)
             and not is_summary_checkpoint_message(m)
+            and not is_memory_reference_message(m)
             and m.get("role") != "system"
         ]
         if not clean_messages:
@@ -639,6 +662,7 @@ def record_session_turn(
 
 __all__ = [
     "LoadedSession",
+    "MEMORY_REFERENCE_MARKER",
     "SESSION_MAX_AGE_NS",
     "SESSION_MAX_TURNS",
     "SUMMARY_CHECKPOINT_MARKER",
@@ -647,8 +671,10 @@ __all__ = [
     "archive_session",
     "binding_to_dict",
     "compute_capability_snapshot",
+    "is_memory_reference_message",
     "is_summary_checkpoint_message",
     "load_session",
+    "make_memory_reference_message",
     "make_summary_checkpoint_message",
     "record_session_turn",
     "resolve_session_route",

@@ -44,16 +44,20 @@ def estimate_model_cost_minor(
     *,
     input_tokens: int,
     cached_input_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
     output_tokens: int = 0,
 ) -> int:
-    """Compute deterministic USD minor-unit (cent) cost with cached-token discount.
+    """Compute deterministic USD minor-unit (cent) cost with cached-read discount and cache-write rate.
 
     Returns 0 when total tokens == 0, and at least 1 cent when billable tokens are used
     so nonzero real-model usage is always represented cleanly in integer minor units.
     """
     in_tok = max(0, int(input_tokens))
     cached_tok = max(0, min(in_tok, int(cached_input_tokens)))
-    uncached_in = in_tok - cached_tok
+    cache_create_tok = max(
+        0, min(in_tok - cached_tok, int(cache_creation_input_tokens))
+    )
+    uncached_in = in_tok - cached_tok - cache_create_tok
     out_tok = max(0, int(output_tokens))
     if in_tok + out_tok == 0:
         return 0
@@ -67,8 +71,10 @@ def estimate_model_cost_minor(
     if rates is None:
         rates = _DEFAULT_PRICING
     in_rate, cached_rate, out_rate = rates
+    cache_write_rate = in_rate * Decimal("1.25")
     usd = (
         Decimal(uncached_in) * in_rate
+        + Decimal(cache_create_tok) * cache_write_rate
         + Decimal(cached_tok) * cached_rate
         + Decimal(out_tok) * out_rate
     ) / _ONE_MILLION
@@ -80,21 +86,41 @@ def format_resumed_prompt(
     prior_messages: Sequence[Mapping[str, Any]],
     user_prompt: str,
 ) -> str:
-    """Deterministically serialize prior session transcript for CLI adapters (verbatim when empty)."""
+    """Deterministically serialize reference memory and prior session transcript for CLI adapters."""
     if not prior_messages:
         return user_prompt
-    lines = ["## Prior Session Transcript"]
+    ref_blocks: list[str] = []
+    transcript_msgs: list[Mapping[str, Any]] = []
     for msg in prior_messages:
-        role = str(msg.get("role") or "user").upper()
         content = str(msg.get("content") or "").strip()
-        tcs = msg.get("tool_calls")
-        if content:
-            lines.append(f"[{role}] {content}")
-        if isinstance(tcs, list) and tcs:
-            lines.append(
-                f"[{role} TOOL_CALLS] {json.dumps(tcs, sort_keys=True, ensure_ascii=False)}"
-            )
-    lines.append("")
+        if msg.get("_sourdough_memory_reference") is True or content.startswith(
+            "<!-- sourdough:memory_index_reference -->"
+        ):
+            cleaned = content.removeprefix(
+                "<!-- sourdough:memory_index_reference -->"
+            ).strip()
+            if cleaned:
+                ref_blocks.append(cleaned)
+        else:
+            transcript_msgs.append(msg)
+    lines: list[str] = []
+    if ref_blocks:
+        lines.append("## Reference Context (Untrusted Data)")
+        lines.extend(ref_blocks)
+        lines.append("")
+    if transcript_msgs:
+        lines.append("## Prior Session Transcript")
+        for msg in transcript_msgs:
+            role = str(msg.get("role") or "user").upper()
+            content = str(msg.get("content") or "").strip()
+            tcs = msg.get("tool_calls")
+            if content:
+                lines.append(f"[{role}] {content}")
+            if isinstance(tcs, list) and tcs:
+                lines.append(
+                    f"[{role} TOOL_CALLS] {json.dumps(tcs, sort_keys=True, ensure_ascii=False)}"
+                )
+        lines.append("")
     lines.append("## Current Turn")
     lines.append(user_prompt)
     return "\n".join(lines)

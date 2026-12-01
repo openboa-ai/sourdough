@@ -29,7 +29,11 @@ from .adapters.protocol import (
 from .adapters.registry import AdapterRegistry, build_default_adapter_registry
 from .desk import LocalDeskHandle
 from .dreamer import DreamRunner
-from .sessions import record_session_turn, resolve_session_route
+from .sessions import (
+    make_memory_reference_message,
+    record_session_turn,
+    resolve_session_route,
+)
 
 _LOGGER = get_logger("agent.runner")
 
@@ -174,6 +178,8 @@ class AgentRunner:
                 )
 
             stable_prefix, _raw_prefix_hash = desk.materialize_prefix()
+            mem_ctx_fn = getattr(desk, "materialize_memory_context", None)
+            memory_context = str(mem_ctx_fn() or "") if callable(mem_ctx_fn) else ""
             capabilities = gateway.list_capabilities()
             stable_prefix_sha256 = _compute_stable_prefix_sha256(
                 stable_prefix, capabilities
@@ -186,6 +192,11 @@ class AgentRunner:
                 binding,
                 stable_prefix_sha256,
                 desk.desk_root,
+            )
+            effective_prior_messages = (
+                (make_memory_reference_message(memory_context), *route.prior_messages)
+                if memory_context.strip()
+                else route.prior_messages
             )
             dynamic_suffix = _build_dynamic_suffix(
                 item,
@@ -218,7 +229,7 @@ class AgentRunner:
                     user_prompt=user_prompt,
                     capabilities=capabilities,
                     cancel_event=cancel_event,
-                    prior_messages=route.prior_messages,
+                    prior_messages=effective_prior_messages,
                     stable_prefix=stable_prefix,
                     dynamic_suffix=dynamic_suffix,
                     stable_prefix_sha256=stable_prefix_sha256,
