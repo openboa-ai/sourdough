@@ -37,6 +37,11 @@ MEMORY_MD_MAX_BYTES = 24_576
 MEMORY_FILE_MAX_BYTES = 65_536
 MEMORY_MAX_FILES = 256
 MEMORY_TOTAL_MAX_BYTES = 4_194_304
+HARNESS_LOG_MAX_FILE_BYTES = 1_048_576
+HARNESS_LOG_MAX_RUN_FILES = 32
+HARNESS_LOG_MAX_RUN_BYTES = 2_097_152
+HARNESS_LOG_MAX_DESK_FILES = 256
+HARNESS_LOG_MAX_DESK_BYTES = 8_388_608
 READ_MAX_LINES = 500
 READ_MAX_CHARS = 4_096
 SEARCH_MAX_LIMIT = 50
@@ -462,6 +467,10 @@ def write_private_file(
             if expected_sha256 is not None and expected_sha256 != existing_sha:
                 raise ConflictRefused(
                     f"CAS conflict on {norm}: expected sha256 {expected_sha256}, actual {existing_sha}"
+                )
+            if _kind == "episode" and mode != "append":
+                raise AuthorizationRefused(
+                    f"Daily episodic logs ({norm}) are append-only; use mode='append' instead of replacing existing entries."
                 )
         else:
             if expected_sha256 is not None and expected_sha256 != "":
@@ -1007,6 +1016,38 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
                     pruned += 1
                 except OSError:
                     pass
+            kept_runs = log_runs[:keep_n]
+            run_stats: list[tuple[Path, int, int]] = []
+            total_files = 0
+            total_bytes = 0
+            for d in kept_runs:
+                d_files = 0
+                d_bytes = 0
+                try:
+                    for fp in d.iterdir():
+                        if fp.is_symlink() or not fp.is_file():
+                            continue
+                        d_files += 1
+                        d_bytes += fp.stat().st_size
+                except OSError:
+                    continue
+                run_stats.append((d, d_files, d_bytes))
+                total_files += d_files
+                total_bytes += d_bytes
+            # Evict oldest remaining run dirs until total offloaded logs fit within Desk byte & file caps.
+            for d, d_files, d_bytes in reversed(run_stats):
+                if (
+                    total_bytes <= HARNESS_LOG_MAX_DESK_BYTES
+                    and total_files <= HARNESS_LOG_MAX_DESK_FILES
+                ):
+                    break
+                try:
+                    shutil.rmtree(d, ignore_errors=False)
+                    total_files -= d_files
+                    total_bytes -= d_bytes
+                    pruned += 1
+                except OSError:
+                    pass
 
     return pruned
 
@@ -1014,6 +1055,11 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
 __all__ = [
     "DAILY_LOG_CAP_MARKER",
     "DAILY_LOG_RE",
+    "HARNESS_LOG_MAX_DESK_BYTES",
+    "HARNESS_LOG_MAX_DESK_FILES",
+    "HARNESS_LOG_MAX_FILE_BYTES",
+    "HARNESS_LOG_MAX_RUN_BYTES",
+    "HARNESS_LOG_MAX_RUN_FILES",
     "MEMORY_FILE_MAX_BYTES",
     "MEMORY_MAX_FILES",
     "MEMORY_MD_CAP_ERROR",

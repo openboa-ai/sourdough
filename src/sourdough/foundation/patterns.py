@@ -129,6 +129,23 @@ def extract_approval_origin_thread_key(
     return None
 
 
+def session_batch_thread_key(
+    *,
+    topic: str,
+    resource_ref: str,
+    payload: Mapping[str, Any] | None,
+) -> str | None:
+    """Return the canonical resumable session thread_key for an item, or None for Fresh-Shift items."""
+    clean_topic = (topic or "").strip()
+    clean_ref = (resource_ref or "").strip()
+    if clean_topic == "message:posted" and clean_ref.startswith("channel:"):
+        channel_id = clean_ref[len("channel:") :]
+        return _hashed_thread_key("ch", channel_id)
+    if clean_topic == "approval:decided":
+        return extract_approval_origin_thread_key(payload)
+    return None
+
+
 def derive_thread_key(
     *,
     topic: str,
@@ -137,15 +154,11 @@ def derive_thread_key(
     run_id: str,
 ) -> str:
     """Derive a canonical SAFE_NAME_RE session thread_key deterministically across Zone 1 & Zone 2."""
-    clean_topic = (topic or "").strip()
-    clean_ref = (resource_ref or "").strip()
-    if clean_topic == "message:posted" and clean_ref.startswith("channel:"):
-        channel_id = clean_ref[len("channel:") :]
-        return _hashed_thread_key("ch", channel_id)
-    if clean_topic == "approval:decided":
-        origin = extract_approval_origin_thread_key(payload)
-        if origin is not None:
-            return origin
+    resumable = session_batch_thread_key(
+        topic=topic, resource_ref=resource_ref, payload=payload
+    )
+    if resumable is not None:
+        return resumable
     return _hashed_thread_key("shift", run_id)
 
 
@@ -173,5 +186,6 @@ __all__ = [
     "normalize_provider_name",
     "pattern_subsumes",
     "patterns_overlap",
+    "session_batch_thread_key",
     "validate_safe_name",
 ]

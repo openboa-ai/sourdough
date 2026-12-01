@@ -499,6 +499,7 @@ CORE_ACTIONS: dict[str, CoreActionDef] = {
             action="desk.write",
             description=(
                 "Write or append to MEMORY.md (<=200 lines / 24576 bytes) or memory/** "
+                "(existing memory/YYYY-MM-DD.md daily logs require mode='append') "
                 "with optional expected_sha256 CAS and automatic secret scrubbing."
             ),
             hints=ActionHints(read_only=False),

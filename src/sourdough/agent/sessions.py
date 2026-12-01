@@ -24,7 +24,7 @@ from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import CapabilityCatalog, InboxItem, RuntimeBinding
 from ..foundation.logging_utils import get_logger, log_scrubbed
-from ..foundation.patterns import extract_approval_origin_thread_key
+from ..foundation.patterns import session_batch_thread_key
 
 _LOGGER = get_logger("agent.sessions")
 
@@ -459,13 +459,14 @@ def resolve_session_route(
         payload=item.payload,
         run_id=item.run_id,
     )
-    has_approval_origin = (
-        item.topic == "approval:decided"
-        and extract_approval_origin_thread_key(item.payload) is not None
-    )
     resumable_topic = (
-        item.topic == "message:posted" and item.resource_ref.startswith("channel:")
-    ) or has_approval_origin
+        session_batch_thread_key(
+            topic=item.topic,
+            resource_ref=item.resource_ref,
+            payload=item.payload,
+        )
+        is not None
+    )
     session_path = sessions_dir / f"{thread_key}.jsonl"
 
     if not resumable_topic or not session_path.exists():

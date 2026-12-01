@@ -1112,12 +1112,40 @@ def desk_rollback_memory(
             raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
 
         _create_version_backup_nolock(root, pre_id)
-        restored = _restore_version_snapshot_nolock(root, clean_ver)
+        desk_fs.write_text_atomic(
+            root,
+            _pending_commit_marker_path(root),
+            json.dumps(
+                {
+                    "version_id": pre_id,
+                    "operation": "rollback",
+                    "target_version_id": clean_ver,
+                    "started_at_ns": int(ts),
+                },
+                sort_keys=True,
+            ),
+        )
+        try:
+            restored = _restore_version_snapshot_nolock(root, clean_ver)
+            state = desk_fs.read_dream_state(root)
+            state["last_version_id"] = clean_ver
+            desk_fs.write_dream_state(root, state)
+            _clear_pending_commit_marker_nolock(root)
+        except BaseException:
+            try:
+                _restore_version_snapshot_nolock(root, pre_id)
+                _clear_pending_commit_marker_nolock(root)
+            except Exception as rb_exc:  # noqa: BLE001
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "dream_rollback_recovery_failed",
+                    version_id=pre_id,
+                    error=str(rb_exc),
+                )
+            raise
 
         _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
-        state = desk_fs.read_dream_state(root)
-        state["last_version_id"] = clean_ver
-        desk_fs.write_dream_state(root, state)
 
     return {
         "version_id": clean_ver,

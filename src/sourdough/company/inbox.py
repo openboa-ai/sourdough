@@ -27,6 +27,7 @@ from ..foundation.contracts import (
     RuntimeBinding,
 )
 from ..foundation.logging_utils import get_logger, log_scrubbed
+from ..foundation.patterns import session_batch_thread_key
 from ..foundation.storage.db import store_dir_from_connection, write_tx
 from .access import activate_pause, get_principal, is_paused
 from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
@@ -206,9 +207,18 @@ def claim_next_inbox_item(
         return None
 
     # Tier 4 background work (e.g. Dreaming) never co-batches with Tier 0-3 items.
+    # Sibling items with a distinct resumable session thread (different channel or
+    # approval origin) stay queued for their own shift so session transcripts never mix.
     batch_limit = 1 if primary_tier == 4 else max(1, int(max_batch_size))
+    primary_payload = json.loads(str(candidate["payload_json"] or "{}"))
+    primary_thread_key = session_batch_thread_key(
+        topic=str(candidate["topic"]),
+        resource_ref=str(candidate["resource_ref"]),
+        payload=primary_payload if isinstance(primary_payload, Mapping) else {},
+    )
     sibling_dicts: list[dict[str, Any]] = []
     if batch_limit > 1:
+        scan_limit = max(64, (batch_limit - 1) * 8)
         siblings = conn.execute(
             """SELECT * FROM inbox
                 WHERE company_id = ?
@@ -218,9 +228,19 @@ def claim_next_inbox_item(
                   AND next_attempt_at_ns <= ?
                 ORDER BY priority_tier ASC, next_attempt_at_ns ASC, created_at_ns ASC
                 LIMIT ?""",
-            (company_id, target_agent, ts, batch_limit - 1),
+            (company_id, target_agent, ts, scan_limit),
         ).fetchall()
         for sib in siblings:
+            if len(sibling_dicts) >= batch_limit - 1:
+                break
+            sib_payload = json.loads(str(sib["payload_json"] or "{}"))
+            sib_thread_key = session_batch_thread_key(
+                topic=str(sib["topic"]),
+                resource_ref=str(sib["resource_ref"]),
+                payload=sib_payload if isinstance(sib_payload, Mapping) else {},
+            )
+            if sib_thread_key is not None and sib_thread_key != primary_thread_key:
+                continue
             sib_id = str(sib["item_id"])
             upd = conn.execute(
                 """UPDATE inbox

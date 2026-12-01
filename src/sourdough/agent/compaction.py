@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,8 @@ COMPACTION_TURN_THRESHOLD = 40
 
 PRE_COMPACTION_FLUSH_PROMPT = (
     "Context compaction imminent. Persist any durable facts, decisions, or multi-shift "
-    "task progress to memory/YYYY-MM-DD.md or memory/tasks/<slug>.md via desk.write "
-    "before older turns are summarized. Reply briefly when done."
+    "task progress to memory/YYYY-MM-DD.md (with mode='append') or memory/tasks/<slug>.md "
+    "via desk.write before older turns are summarized. Reply briefly when done."
 )
 
 _SAFE_LOG_COMPONENT_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -44,6 +45,47 @@ def _safe_log_id(raw: str, fallback: str) -> str:
     return cleaned
 
 
+def _measure_log_dir(
+    run_dir: Path, *, exclude_file: Path | None = None
+) -> tuple[int, int]:
+    """Return (file_count, total_bytes) for regular non-symlink files inside a run log dir."""
+    files = 0
+    total = 0
+    if not run_dir.exists() or run_dir.is_symlink() or not run_dir.is_dir():
+        return 0, 0
+    excl = exclude_file.absolute() if exclude_file is not None else None
+    try:
+        for child in run_dir.iterdir():
+            if child.is_symlink() or not child.is_file():
+                continue
+            if excl is not None and child.absolute() == excl:
+                continue
+            try:
+                total += child.stat().st_size
+                files += 1
+            except OSError:
+                continue
+    except OSError:
+        return files, total
+    return files, total
+
+
+def _cap_offload_payload(raw_content: str, max_file_bytes: int) -> tuple[str, bytes]:
+    raw_bytes = raw_content.encode("utf-8")
+    if len(raw_bytes) <= max_file_bytes:
+        return raw_content, raw_bytes
+    marker = f"\n[OFFLOADED PAYLOAD TRUNCATED AT {max_file_bytes}-BYTE PER-FILE CAP]\n"
+    marker_bytes = marker.encode("utf-8")
+    keep = max(0, max_file_bytes - len(marker_bytes))
+    head = raw_bytes[:keep].decode("utf-8", errors="ignore")
+    capped = head + marker
+    capped_bytes = capped.encode("utf-8")
+    if len(capped_bytes) > max_file_bytes:
+        capped = capped_bytes[:max_file_bytes].decode("utf-8", errors="ignore")
+        capped_bytes = capped.encode("utf-8")
+    return capped, capped_bytes
+
+
 def offload_tool_output(
     desk_root: Path,
     run_id: str,
@@ -51,19 +93,89 @@ def offload_tool_output(
     raw_content: str,
     *,
     reader_tool: str = "desk.read",
+    max_file_bytes: int = desk_fs.HARNESS_LOG_MAX_FILE_BYTES,
+    max_run_bytes: int = desk_fs.HARNESS_LOG_MAX_RUN_BYTES,
+    max_run_files: int = desk_fs.HARNESS_LOG_MAX_RUN_FILES,
+    max_desk_bytes: int = desk_fs.HARNESS_LOG_MAX_DESK_BYTES,
+    max_desk_files: int = desk_fs.HARNESS_LOG_MAX_DESK_FILES,
 ) -> str:
-    """Stage 1: offload >8 KiB tool JSON payloads to .harness/logs/<run_id>/<call_id>.txt (0o600)."""
+    """Stage 1: offload >8 KiB tool JSON payloads to .harness/logs/<run_id>/<call_id>.txt (0o600) within strict quotas."""
     raw_bytes = raw_content.encode("utf-8")
     if len(raw_bytes) <= TOOL_OFFLOAD_THRESHOLD_BYTES:
         return raw_content
 
+    preview = raw_bytes[:TOOL_OFFLOAD_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+    payload_text, payload_bytes = _cap_offload_payload(
+        raw_content, max(TOOL_OFFLOAD_PREVIEW_BYTES, int(max_file_bytes))
+    )
+    payload_len = len(payload_bytes)
+
+    root = desk_root.absolute()
     safe_run = _safe_log_id(run_id, "run")
     safe_call = _safe_log_id(call_id, "call")
     rel_path = f".harness/logs/{safe_run}/{safe_call}.txt"
-    target = desk_root.absolute() / ".harness" / "logs" / safe_run / f"{safe_call}.txt"
-    desk_fs.write_text_atomic(desk_root, target, raw_content)
+    logs_dir = root / ".harness" / "logs"
+    run_dir = logs_dir / safe_run
+    target = run_dir / f"{safe_call}.txt"
 
-    preview = raw_bytes[:TOOL_OFFLOAD_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+    with desk_fs.desk_lock(root):
+        run_files, run_bytes = _measure_log_dir(run_dir, exclude_file=target)
+        if (run_files + 1) > max_run_files or (run_bytes + payload_len) > max_run_bytes:
+            return (
+                f"{preview}\n"
+                f"[OFFLOAD SKIPPED: {len(raw_bytes)} bytes not saved — per-run log quota "
+                f"({max_run_files} files / {max_run_bytes} bytes) reached; refine tool query "
+                f"or inspect earlier logs via {reader_tool}]\n"
+            )
+
+        other_runs: list[tuple[int, str, Path, int, int]] = []
+        total_files = run_files
+        total_bytes = run_bytes
+        if logs_dir.exists() and not logs_dir.is_symlink() and logs_dir.is_dir():
+            for d in logs_dir.iterdir():
+                if (
+                    d.is_symlink()
+                    or not d.is_dir()
+                    or d.name.startswith(".")
+                    or d.name == safe_run
+                ):
+                    continue
+                d_files, d_bytes = _measure_log_dir(d)
+                try:
+                    mtime = int(d.stat().st_mtime_ns)
+                except OSError:
+                    mtime = 0
+                other_runs.append((mtime, d.name, d, d_files, d_bytes))
+                total_files += d_files
+                total_bytes += d_bytes
+
+        if (total_files + 1) > max_desk_files or (
+            total_bytes + payload_len
+        ) > max_desk_bytes:
+            other_runs.sort(key=lambda entry: (entry[0], entry[1]))
+            for _mtime, _name, d_path, d_files, d_bytes in other_runs:
+                if (total_files + 1) <= max_desk_files and (
+                    total_bytes + payload_len
+                ) <= max_desk_bytes:
+                    break
+                try:
+                    shutil.rmtree(d_path, ignore_errors=False)
+                    total_files -= d_files
+                    total_bytes -= d_bytes
+                except OSError:
+                    continue
+
+        if (total_files + 1) > max_desk_files or (
+            total_bytes + payload_len
+        ) > max_desk_bytes:
+            return (
+                f"{preview}\n"
+                f"[OFFLOAD SKIPPED: {len(raw_bytes)} bytes not saved — per-desk log quota "
+                f"({max_desk_files} files / {max_desk_bytes} bytes) reached; refine tool query]\n"
+            )
+
+        desk_fs.write_text_atomic(root, target, payload_text)
+
     return (
         f"{preview}\n"
         f"[OFFLOADED: {len(raw_bytes)} bytes saved to {rel_path}; "

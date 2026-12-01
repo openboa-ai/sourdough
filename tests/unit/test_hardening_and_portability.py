@@ -3244,6 +3244,399 @@ class Phase1HardeningTests(unittest.TestCase):
         finally:
             proxy.stop()
 
+    def test_pr213_r3_inbox_batching_isolates_distinct_session_threads(self) -> None:
+        """PR #213 R3-1: claim_next_inbox_item never co-batches distinct channel or approval session threads."""
+        from sourdough.foundation.contracts import RunOutcome
+
+        now = time_ns()
+        alpha_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:alpha",
+            payload={},
+            run_id="r",
+        )
+        beta_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:beta",
+            payload={},
+            run_id="r",
+        )
+        with write_tx(self.conn):
+            items_spec = [
+                ("message:posted", 1, "channel:alpha", {"body": "a1"}),
+                ("message:posted", 1, "channel:beta", {"body": "b1"}),
+                ("message:posted", 1, "channel:alpha", {"body": "a2"}),
+                (
+                    "approval:decided",
+                    1,
+                    "approval:apr-a",
+                    {
+                        "event_payload": {
+                            "request_payload": {"_origin_thread_key": alpha_key}
+                        }
+                    },
+                ),
+                (
+                    "approval:decided",
+                    1,
+                    "approval:apr-b",
+                    {
+                        "event_payload": {
+                            "request_payload": {"_origin_thread_key": beta_key}
+                        }
+                    },
+                ),
+            ]
+            for idx, (topic, tier, ref, payload) in enumerate(items_spec):
+                ev = events.publish_event(
+                    self.conn,
+                    self.cid,
+                    topic=topic,
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=ref,
+                    target_ids=(self.founder_id,),
+                    correlation_id=f"corr-batch-{idx}",
+                    payload=payload,
+                    occurred_at_ns=now + idx,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.cid,
+                    agent_id=self.founder_id,
+                    event_id=ev["event_id"],
+                    topic=topic,
+                    priority_tier=tier,
+                    resource_ref=ref,
+                    payload=payload,
+                    correlation_id=f"corr-batch-{idx}",
+                    now_ns=now + idx,
+                )
+
+            claimed_1 = inbox.claim_next_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                now_ns=now + 100,
+                max_batch_size=10,
+            )
+            assert claimed_1 is not None
+            item_1, _ = claimed_1
+            refs_1 = [str(ev["resource_ref"]) for ev in item_1.bundled_events]
+            self.assertEqual(
+                refs_1,
+                ["channel:alpha", "channel:alpha", "approval:apr-a"],
+            )
+            inbox.complete_inbox_item(
+                self.conn,
+                self.cid,
+                item_id=item_1.item_id,
+                run_id=item_1.run_id,
+                outcome=RunOutcome("completed", 10, 0, 5, 1),
+                now_ns=now + 110,
+            )
+
+            claimed_2 = inbox.claim_next_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                now_ns=now + 120,
+                max_batch_size=10,
+            )
+            assert claimed_2 is not None
+            item_2, _ = claimed_2
+            refs_2 = [str(ev["resource_ref"]) for ev in item_2.bundled_events]
+            self.assertEqual(refs_2, ["channel:beta", "approval:apr-b"])
+            inbox.complete_inbox_item(
+                self.conn,
+                self.cid,
+                item_id=item_2.item_id,
+                run_id=item_2.run_id,
+                outcome=RunOutcome("completed", 10, 0, 5, 1),
+                now_ns=now + 130,
+            )
+
+            # A stateless timer:due primary MUST NOT swallow a queued resumable channel thread.
+            ev_t = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="timer:due",
+                producer_domain="core",
+                actor_id=self.cid,
+                resource_ref="timer:t-1",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-t-1",
+                payload={"timer_id": "t-1"},
+                occurred_at_ns=now + 200,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev_t["event_id"],
+                topic="timer:due",
+                priority_tier=0,
+                resource_ref="timer:t-1",
+                payload={"timer_id": "t-1"},
+                correlation_id="corr-t-1",
+                now_ns=now + 200,
+            )
+            ev_g = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:gamma",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-g-1",
+                payload={"body": "gamma msg"},
+                occurred_at_ns=now + 201,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev_g["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:gamma",
+                payload={"body": "gamma msg"},
+                correlation_id="corr-g-1",
+                now_ns=now + 201,
+            )
+            claimed_3 = inbox.claim_next_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                now_ns=now + 250,
+                max_batch_size=10,
+            )
+            assert claimed_3 is not None
+            self.assertEqual(
+                [str(ev["resource_ref"]) for ev in claimed_3[0].bundled_events],
+                ["timer:t-1"],
+            )
+
+    def test_pr213_r3_desk_rollback_memory_journals_and_recovers_on_mid_restore_error(
+        self,
+    ) -> None:
+        """PR #213 R3-2: desk_rollback_memory journals pending_commit.json and restores pre-rollback backup on failure."""
+        from unittest.mock import patch
+
+        from sourdough.agent.dreamer import (
+            _create_version_backup_nolock,
+            desk_rollback_memory,
+        )
+
+        desk_dir = self.founder_desk
+        desk_fs.write_private_file(desk_dir, "MEMORY.md", "# V1 Index\n")
+        desk_fs.write_private_file(desk_dir, "memory/topics/alpha.md", "V1_ALPHA\n")
+        desk_fs.write_private_file(desk_dir, "memory/topics/beta.md", "V1_BETA\n")
+        with desk_fs.desk_lock(desk_dir):
+            _create_version_backup_nolock(desk_dir, "100_v1_snap")
+
+        # Advance live memory to V2.
+        desk_fs.write_private_file(desk_dir, "MEMORY.md", "# V2 Index\n")
+        desk_fs.write_private_file(desk_dir, "memory/topics/alpha.md", "V2_ALPHA\n")
+        desk_fs.write_private_file(desk_dir, "memory/topics/beta.md", "V2_BETA\n")
+
+        orig_atomic = desk_fs.write_text_atomic
+        beta_target = (desk_dir / "memory" / "topics" / "beta.md").absolute()
+        failed_once = [False]
+
+        def _fail_on_beta(root_p: Path, target_p: Path, text: str) -> None:
+            if target_p.absolute() == beta_target and not failed_once[0]:
+                failed_once[0] = True
+                raise OSError("Simulated failure mid-rollback")
+            orig_atomic(root_p, target_p, text)
+
+        with patch.object(desk_fs, "write_text_atomic", side_effect=_fail_on_beta):
+            with self.assertRaises(OSError):
+                desk_rollback_memory(desk_dir, "100_v1_snap", now_ns=200)
+
+        # All files MUST be restored cleanly back to V2 (never mixed V1/V2), and marker cleared.
+        self.assertEqual(
+            (desk_dir / "MEMORY.md").read_text(encoding="utf-8"), "# V2 Index\n"
+        )
+        self.assertEqual(
+            (desk_dir / "memory" / "topics" / "alpha.md").read_text(encoding="utf-8"),
+            "V2_ALPHA\n",
+        )
+        self.assertEqual(
+            (desk_dir / "memory" / "topics" / "beta.md").read_text(encoding="utf-8"),
+            "V2_BETA\n",
+        )
+        self.assertFalse(
+            (desk_dir / ".harness" / "versions" / "pending_commit.json").exists()
+        )
+
+        # Simulate SIGKILL mid-rollback leaving pending_commit.json pointing to pre_rollback backup.
+        (desk_dir / "memory" / "topics" / "alpha.md").write_text(
+            "V1_ALPHA\n", encoding="utf-8"
+        )
+        (desk_dir / ".harness" / "versions" / "pending_commit.json").write_text(
+            json.dumps({"version_id": "200_pre_rollback", "operation": "rollback"}),
+            encoding="utf-8",
+        )
+        _ = LocalDeskHandle.open_for_run(desk_dir, "run-rb-reopen")
+        self.assertEqual(
+            (desk_dir / "memory" / "topics" / "alpha.md").read_text(encoding="utf-8"),
+            "V2_ALPHA\n",
+        )
+        self.assertFalse(
+            (desk_dir / ".harness" / "versions" / "pending_commit.json").exists()
+        )
+
+    def test_pr213_r3_daily_episodic_log_is_strictly_append_only_via_gateway(
+        self,
+    ) -> None:
+        """PR #213 R3-3: desk.write rejects replace on existing memory/YYYY-MM-DD.md and allows mode='append'."""
+        now = time_ns()
+        daily_rel = "memory/2026-12-01.md"
+        initial_ep = "## [10:00:00Z] shift-1\n- Automatic shift episode ground truth\n"
+        desk_fs.write_private_file(self.founder_desk, daily_rel, initial_ep)
+
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-ep-append",
+                payload={"body": "check"},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "check"},
+                correlation_id="corr-ep-append",
+                now_ns=now,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=now + 1
+            )
+        assert claimed is not None
+        item, _ = claimed
+        actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+
+        # Default mode (omitted -> replace) and explicit mode="replace" MUST be denied!
+        r_default = self.gateway.call(
+            actor,
+            "desk.write",
+            {"path": daily_rel, "content": "Silent overwrite attempt"},
+            call_id="call-ep-default",
+        )
+        self.assertFalse(r_default.ok)
+        self.assertEqual(r_default.code, "policy_denied")
+        r_replace = self.gateway.call(
+            actor,
+            "desk.write",
+            {"path": daily_rel, "content": "Explicit overwrite", "mode": "replace"},
+            call_id="call-ep-replace",
+        )
+        self.assertFalse(r_replace.ok)
+        self.assertEqual(r_replace.code, "policy_denied")
+        self.assertEqual(
+            (self.founder_desk / daily_rel).read_text(encoding="utf-8"), initial_ep
+        )
+
+        # Explicit mode="append" preserves prior ground truth and appends cleanly.
+        r_append = self.gateway.call(
+            actor,
+            "desk.write",
+            {"path": daily_rel, "content": "- Extra agent note\n", "mode": "append"},
+            call_id="call-ep-append",
+        )
+        self.assertTrue(r_append.ok, r_append)
+        final_ep = (self.founder_desk / daily_rel).read_text(encoding="utf-8")
+        self.assertIn("Automatic shift episode ground truth", final_ep)
+        self.assertIn("- Extra agent note", final_ep)
+
+    def test_pr213_r3_security_tool_log_offload_enforces_run_and_desk_quotas(
+        self,
+    ) -> None:
+        """PR #213 R3-4 (Security): offload_tool_output enforces per-file, per-run, and per-desk byte/file quotas."""
+        from sourdough.agent.compaction import offload_tool_output
+
+        desk_dir = self.founder_desk
+        logs_root = desk_dir / ".harness" / "logs"
+
+        # 1. Repeated >8 KiB payloads inside one run are strictly bounded by per-run byte cap.
+        chunk_12k = "A" * 12_000
+        outputs_run1: list[str] = []
+        for idx in range(10):
+            outputs_run1.append(
+                offload_tool_output(
+                    desk_dir,
+                    "run-quota-1",
+                    f"call-{idx}",
+                    chunk_12k,
+                    max_file_bytes=30_000,
+                    max_run_bytes=36_000,
+                    max_run_files=10,
+                    max_desk_bytes=60_000,
+                    max_desk_files=20,
+                )
+            )
+        saved_run1 = list((logs_root / "run-quota-1").glob("*.txt"))
+        self.assertEqual(len(saved_run1), 3)
+        self.assertLessEqual(sum(p.stat().st_size for p in saved_run1), 36_000)
+        self.assertTrue(any("[OFFLOAD SKIPPED:" in out for out in outputs_run1))
+
+        # 2. A newer run exceeding per-desk byte cap atomically evicts the oldest prior run directory.
+        out_r2 = offload_tool_output(
+            desk_dir,
+            "run-quota-2",
+            "call-0",
+            "B" * 30_000,
+            max_file_bytes=30_000,
+            max_run_bytes=36_000,
+            max_run_files=10,
+            max_desk_bytes=60_000,
+            max_desk_files=20,
+        )
+        self.assertIn("[OFFLOADED:", out_r2)
+        self.assertFalse((logs_root / "run-quota-1").exists())
+        total_desk_bytes = sum(
+            p.stat().st_size for p in logs_root.rglob("*.txt") if p.is_file()
+        )
+        self.assertLessEqual(total_desk_bytes, 60_000)
+
+        # 3. Single oversized payload is truncated to max_file_bytes before writing.
+        out_big = offload_tool_output(
+            desk_dir,
+            "run-quota-3",
+            "call-big",
+            "C" * 80_000,
+            max_file_bytes=20_000,
+            max_run_bytes=36_000,
+            max_run_files=10,
+            max_desk_bytes=60_000,
+            max_desk_files=20,
+        )
+        self.assertIn("[OFFLOADED:", out_big)
+        big_file = logs_root / "run-quota-3" / "call-big.txt"
+        self.assertLessEqual(big_file.stat().st_size, 20_000)
+        self.assertIn(
+            "TRUNCATED AT 20000-BYTE PER-FILE CAP", big_file.read_text("utf-8")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
