@@ -61,12 +61,26 @@ _DREAM_MODELS_BY_PROVIDER: dict[str, str] = {
 }
 
 
+_PROXY_ADAPTER_ALIASES: dict[str, str] = {
+    "company_proxy": "company_proxy",
+    "openai_api": "company_proxy",
+    "anthropic_api": "company_proxy",
+    "gemini_api": "company_proxy",
+}
+
+
 def _normalize_proxy_provider(raw: str) -> str:
     clean = (raw or "").strip().lower()
     return _PROVIDER_ALIASES.get(clean, clean)
 
 
+def _normalize_proxy_adapter(raw: str) -> str:
+    clean = (raw or "").strip().lower()
+    return _PROXY_ADAPTER_ALIASES.get(clean, clean)
+
+
 normalize_proxy_provider = _normalize_proxy_provider
+normalize_proxy_adapter = _normalize_proxy_adapter
 
 
 def resolve_dream_model(provider: str) -> str:
@@ -264,6 +278,13 @@ def _default_openai_forward(payload: dict[str, Any], api_key: str) -> dict[str, 
     }
 
 
+def _anthropic_blocks_from_content(content: Any) -> list[dict[str, Any]]:
+    if isinstance(content, list):
+        return [dict(b) for b in content if isinstance(b, Mapping)]
+    text = str(content or "")
+    return [{"type": "text", "text": text}] if text else []
+
+
 def _serialize_anthropic_messages(
     messages: list[dict[str, Any]],
     orig_to_wire: dict[str, str],
@@ -273,11 +294,18 @@ def _serialize_anthropic_messages(
     wire_messages: list[dict[str, Any]] = []
     pending_tool_results: list[dict[str, Any]] = []
 
+    def _append_wire(role: str, content: Any) -> None:
+        if wire_messages and wire_messages[-1]["role"] == role:
+            merged = _anthropic_blocks_from_content(wire_messages[-1]["content"])
+            merged.extend(_anthropic_blocks_from_content(content))
+            if merged:
+                wire_messages[-1] = {"role": role, "content": merged}
+            return
+        wire_messages.append({"role": role, "content": content})
+
     def _flush_tool_results() -> None:
         if pending_tool_results:
-            wire_messages.append(
-                {"role": "user", "content": list(pending_tool_results)}
-            )
+            _append_wire("user", list(pending_tool_results))
             pending_tool_results.clear()
 
     for msg in messages:
@@ -315,13 +343,9 @@ def _serialize_anthropic_messages(
                     }
                 )
             if blocks:
-                wire_messages.append({"role": "assistant", "content": blocks})
-            else:
-                wire_messages.append({"role": "assistant", "content": ""})
+                _append_wire("assistant", blocks)
         elif role == "user":
-            wire_messages.append(
-                {"role": "user", "content": str(msg.get("content") or "")}
-            )
+            _append_wire("user", str(msg.get("content") or ""))
 
     _flush_tool_results()
     return "\n\n".join(system_parts), wire_messages
@@ -424,9 +448,17 @@ def _serialize_gemini_contents(
     contents: list[dict[str, Any]] = []
     pending_tool_parts: list[dict[str, Any]] = []
 
+    def _append_content(role: str, parts: list[dict[str, Any]]) -> None:
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+            return
+        contents.append({"role": role, "parts": list(parts)})
+
     def _flush_tool_parts() -> None:
         if pending_tool_parts:
-            contents.append({"role": "user", "parts": list(pending_tool_parts)})
+            _append_content("user", list(pending_tool_parts))
             pending_tool_parts.clear()
 
     for msg in messages:
@@ -473,11 +505,9 @@ def _serialize_gemini_contents(
                     fc_part["thoughtSignature"] = thought_sig
                 parts.append(fc_part)
             if parts:
-                contents.append({"role": "model", "parts": parts})
+                _append_content("model", parts)
         elif role == "user":
-            contents.append(
-                {"role": "user", "parts": [{"text": str(msg.get("content") or "")}]}
-            )
+            _append_content("user", [{"text": str(msg.get("content") or "")}])
 
     _flush_tool_parts()
     return "\n\n".join(system_parts), contents
@@ -494,10 +524,16 @@ def _default_gemini_forward(payload: dict[str, Any], api_key: str) -> dict[str, 
     stable_prefix = str(payload.get("stable_prefix") or "")
     if stable_prefix:
         if dynamic_system_text:
-            contents = [
-                {"role": "user", "parts": [{"text": dynamic_system_text}]},
-                *contents,
-            ]
+            if contents and contents[0]["role"] == "user":
+                contents[0] = {
+                    "role": "user",
+                    "parts": [{"text": dynamic_system_text}, *contents[0]["parts"]],
+                }
+            else:
+                contents = [
+                    {"role": "user", "parts": [{"text": dynamic_system_text}]},
+                    *contents,
+                ]
         req_body: dict[str, Any] = {
             "contents": contents,
             "systemInstruction": {"parts": [{"text": stable_prefix}]},
@@ -609,6 +645,7 @@ class CompanyLLMProxy:
         *,
         vault: CompanyVault,
         is_paused_fn: Callable[[str], bool],
+        is_agent_paused_fn: Callable[[str, str], bool] | None = None,
         verify_run_fn: RunVerifier | None = None,
         check_budget_fn: Callable[[str, str], str | None] | None = None,
         auth_token: str | None = None,
@@ -622,6 +659,7 @@ class CompanyLLMProxy:
             raise DomainRefused("CompanyLLMProxy must bind strictly to loopback")
         self._vault = vault
         self._is_paused_fn = is_paused_fn
+        self._is_agent_paused_fn = is_agent_paused_fn
         self._verify_run_fn = verify_run_fn
         self._check_budget_fn = check_budget_fn
         self._auth_token = (auth_token or secrets.token_urlsafe(32)).strip()
@@ -657,14 +695,15 @@ class CompanyLLMProxy:
         return f"http://{host}:{port}"
 
     def _resolve_provider_key(self, provider: str) -> str:
-        refs = _PROVIDER_VAULT_REFS.get(provider.lower(), ())
+        norm = _normalize_proxy_provider(provider)
+        refs = _PROVIDER_VAULT_REFS.get(norm, ())
         for ref in refs:
             try:
                 return self._vault.resolve_secret(ref).reveal_once()
             except (AuthorizationRefused, DomainRefused):
                 continue
         raise AuthorizationRefused(
-            f"No API key configured in CompanyVault for provider '{provider}'"
+            f"No API key configured in CompanyVault for provider '{norm}'"
         )
 
     def has_provider_key(self, provider: str) -> bool:
@@ -734,6 +773,11 @@ class CompanyLLMProxy:
                 if proxy._is_paused_fn(company_id):
                     self._send_json(423, {"error": "company_paused"})
                     return False
+                if proxy._is_agent_paused_fn is not None and proxy._is_agent_paused_fn(
+                    company_id, agent_id
+                ):
+                    self._send_json(423, {"error": "agent_paused"})
+                    return False
                 if proxy._check_budget_fn is not None:
                     try:
                         budget_err = proxy._check_budget_fn(company_id, agent_id)
@@ -757,23 +801,21 @@ class CompanyLLMProxy:
                             str(verified.get("provider") or "")
                         )
                         pinned_model = str(verified.get("model") or "").strip()
-                        pinned_adapter = (
-                            str(verified.get("adapter") or "").strip().lower()
+                        pinned_adapter = _normalize_proxy_adapter(
+                            str(verified.get("adapter") or "")
                         )
-                        dream_adapter = (
-                            str(verified.get("dream_adapter") or "").strip().lower()
+                        dream_adapter = _normalize_proxy_adapter(
+                            str(verified.get("dream_adapter") or "")
                         )
                         dream_model = str(verified.get("dream_model") or "").strip()
                         if not pinned_provider or not pinned_model:
                             self._send_json(403, {"error": "invalid_runtime_binding"})
                             return False
+                        expected_norm = _normalize_proxy_adapter(expected_adapter)
                         allowed_adapters = {
                             a for a in (pinned_adapter, dream_adapter) if a
                         }
-                        if (
-                            allowed_adapters
-                            and expected_adapter not in allowed_adapters
-                        ):
+                        if allowed_adapters and expected_norm not in allowed_adapters:
                             self._send_json(403, {"error": "binding_adapter_mismatch"})
                             return False
                         if pinned_provider != _normalize_proxy_provider(
@@ -781,7 +823,10 @@ class CompanyLLMProxy:
                         ):
                             self._send_json(403, {"error": "binding_provider_mismatch"})
                             return False
-                        allowed_models = {m for m in (pinned_model, dream_model) if m}
+                        # During Tier 4 Dreaming, pin strictly to dream_model so flagship spend is impossible.
+                        allowed_models = (
+                            {dream_model} if dream_model else {pinned_model}
+                        )
                         if requested_model.strip() not in allowed_models:
                             self._send_json(403, {"error": "binding_model_mismatch"})
                             return False
@@ -917,7 +962,7 @@ class CompanyLLMProxy:
                         },
                     )
                     return
-                provider = str(payload.get("provider") or "").strip().lower()
+                provider = _normalize_proxy_provider(str(payload.get("provider") or ""))
                 model = str(payload.get("model") or "").strip()
                 if not self._enforce_run_guards(
                     company_id,
@@ -992,6 +1037,7 @@ __all__ = [
     "_default_gemini_forward",
     "_default_gemini_passthrough_forward",
     "_default_openai_forward",
+    "normalize_proxy_adapter",
     "normalize_proxy_provider",
     "resolve_dream_model",
     "vault_has_provider_key",

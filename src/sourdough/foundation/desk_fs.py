@@ -430,7 +430,12 @@ def read_text_strict(
             label=label or path.name,
             max_bytes=max_bytes,
         )
-    return raw.decode("utf-8")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DomainRefused(
+            f"Desk file is not valid UTF-8: {label or path.name}"
+        ) from exc
 
 
 def file_sha256(desk_root: Path, relpath: str) -> str:
@@ -521,7 +526,10 @@ def read_private_file(
     with desk_lock(desk_root):
         target = resolve_contained_path(desk_root, norm)
         raw, _st = _read_regular_bytes_nolock(target, label=norm, max_bytes=max_read)
-    text = raw.decode("utf-8")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DomainRefused(f"Desk file is not valid UTF-8: {norm}") from exc
     lines = text.splitlines()
     total_lines = len(lines)
     start_idx = offset_line - 1
@@ -606,7 +614,12 @@ def write_private_file(
 
         # (3) Compute candidate content.
         if mode == "append" and existing_bytes:
-            existing_text = existing_bytes.decode("utf-8")
+            try:
+                existing_text = existing_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DomainRefused(
+                    f"Existing Desk file is not valid UTF-8: {norm}"
+                ) from exc
             if existing_text and not existing_text.endswith("\n"):
                 candidate_text = existing_text + "\n" + scrubbed_text
             else:

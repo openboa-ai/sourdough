@@ -1209,6 +1209,9 @@ class CompanyGateway:
 
             # Stage 2: Unconditional fail-closed Pause enforcement.
             company_paused = access.is_paused(self._conn, company_id, "company:all")
+            agent_paused = actor.kind == "agent" and access.is_paused(
+                self._conn, company_id, f"agent:{actor.principal_id}"
+            )
             scope_paused = access.is_paused(
                 self._conn, company_id, f"action:{clean_action}"
             ) or (
@@ -1225,6 +1228,8 @@ class CompanyGateway:
                     "reconcile."
                 ):
                     pause_blocked = True
+            elif agent_paused:
+                pause_blocked = True
             elif scope_paused and actor.kind not in ("board", "company"):
                 pause_blocked = True
 
@@ -1686,6 +1691,9 @@ class CompanyGateway:
                 )
 
         company_paused = access.is_paused(self._conn, company_id, "company:all")
+        agent_paused = actor.kind == "agent" and access.is_paused(
+            self._conn, company_id, f"agent:{actor.principal_id}"
+        )
         scope_paused = access.is_paused(self._conn, company_id, f"action:{action}") or (
             action != "pause.release"
             and bool(resource_ref)
@@ -1697,6 +1705,8 @@ class CompanyGateway:
                 pause_blocked = True
             elif actor.kind == "service" and not action.startswith("reconcile."):
                 pause_blocked = True
+        elif agent_paused:
+            pause_blocked = True
         elif scope_paused and actor.kind not in ("board", "company"):
             pause_blocked = True
         if pause_blocked:
@@ -1984,6 +1994,24 @@ class CompanyGateway:
                             now_ns=now_ns,
                         )
                         pause_interrupt_payload = (company_id, interrupted, cause)
+                    elif scope.startswith("agent:"):
+                        target_agent = scope.split(":", 1)[1].strip()
+                        if target_agent:
+                            interrupted = inbox.interrupt_running_items(
+                                self._conn,
+                                company_id,
+                                cause_category=cause,
+                                agent_id=target_agent,
+                                now_ns=now_ns,
+                            )
+                            # Only signal runner when this specific agent has active run_id(s);
+                            # passing [] would invoke request_interrupt(None) on unrelated agents.
+                            if interrupted:
+                                pause_interrupt_payload = (
+                                    company_id,
+                                    interrupted,
+                                    cause,
+                                )
                     events.publish_event(
                         self._conn,
                         company_id,
@@ -2135,12 +2163,17 @@ class CompanyGateway:
                     )
                     data = {"messages": msgs}
                 elif action == "artifact.publish":
+                    art_kind = str(args["kind"]).strip().lower()
+                    if art_kind == "skill":
+                        raise DomainRefused(
+                            "Shared skills must be proposed via skill.propose rather than artifact.publish"
+                        )
                     art = interactions.publish_artifact(
                         self._conn,
                         company_id,
                         author_id=actor.principal_id,
                         title=str(args["title"]),
-                        kind=str(args["kind"]),
+                        kind=art_kind,
                         content=str(args["content"]),
                         channel_id=args.get("channel_id"),
                         visibility=str(args.get("visibility") or "project"),
@@ -2667,8 +2700,19 @@ class CompanyGateway:
                     message=str(exc),
                     now_ns=now_ns,
                 )
+            except ConflictRefused as exc:
+                return self._fail_and_audit(
+                    actor,
+                    action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="conflict",
+                    decision="error",
+                    message=str(exc),
+                    now_ns=now_ns,
+                )
             except (
-                ConflictRefused,
                 DomainRefused,
                 KeyError,
                 TypeError,
@@ -2914,7 +2958,19 @@ class CompanyGateway:
                 message=str(exc),
                 now_ns=now_ns,
             )
-        except (ConflictRefused, DomainRefused, KeyError, ValueError) as exc:
+        except ConflictRefused as exc:
+            return self._fail_and_audit(
+                actor,
+                spec.action,
+                call_id,
+                resource_ref,
+                args,
+                code="conflict",
+                decision="error",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+        except (DomainRefused, KeyError, ValueError) as exc:
             return self._fail_and_audit(
                 actor,
                 spec.action,
@@ -3153,7 +3209,6 @@ class CompanyGateway:
                     response=None,
                     now_ns=now_ns,
                 )
-                self._in_flight_external_calls.add(call_id)
                 connector_cfg = dict(conn_row)
         except AuthorizationRefused as exc:
             return self._fail_and_audit(
@@ -3200,6 +3255,7 @@ class CompanyGateway:
         # a live in-process connector.execute().
         try:
             with self._write_tx():
+                self._in_flight_external_calls.add(call_id)
                 gate_now = time_ns()
                 gate_denied = self._revalidate_execution_gate_locked(
                     actor=actor,
@@ -3255,7 +3311,27 @@ class CompanyGateway:
                     )
 
             vault_ref = connector_cfg.get("vault_key_ref")
-            secret = self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+            try:
+                secret = (
+                    self._vault.resolve_secret(str(vault_ref)) if vault_ref else None
+                )
+            except (AuthorizationRefused, DomainRefused) as exc:
+                ext_result = ConnectorResult(
+                    status="failed",
+                    external_ref=None,
+                    payload={"error": self._vault.scrub_text(str(exc))},
+                    error_code="vault_secret_unavailable",
+                )
+                return self._settle_external_call(
+                    company_id=company_id,
+                    call_id=call_id,
+                    actor=actor,
+                    domain_name=domain_name,
+                    spec=spec,
+                    idempotency_key=eff_idemp,
+                    resource_ref=prepared.resource_ref,
+                    ext_result=ext_result,
+                )
             allowlist = tuple(
                 json.loads(connector_cfg.get("endpoint_allowlist_json") or "[]")
             )

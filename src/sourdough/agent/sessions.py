@@ -69,12 +69,15 @@ def binding_to_dict(binding: RuntimeBinding) -> dict[str, str]:
     }
 
 
-def make_summary_checkpoint_message(summary_markdown: str) -> dict[str, Any]:
+def make_summary_checkpoint_message(
+    summary_markdown: str, *, compacted_through_seq: int = 0
+) -> dict[str, Any]:
     """Build the synthetic user checkpoint message representing a compaction summary."""
     return {
         "role": "user",
         "content": f"{SUMMARY_CHECKPOINT_MARKER}\n{summary_markdown}",
         "_sourdough_compaction_summary": True,
+        "_sourdough_compacted_through_seq": max(0, int(compacted_through_seq)),
     }
 
 
@@ -104,6 +107,7 @@ class LoadedSession:
     latest_authorized_resources: Mapping[str, tuple[str, ...]]
     uncompacted_turns: int
     truncated_corrupt_tail: bool
+    compacted_through_seq: int = 0
 
 
 @dataclass(frozen=True)
@@ -118,6 +122,7 @@ class SessionRouteDecision:
     latest_persisted_seq: int
     uncompacted_turns: int
     existed: bool
+    compacted_through_seq: int = 0
 
 
 def _append_jsonl_nolock(session_path: Path, entry: Mapping[str, Any]) -> None:
@@ -279,10 +284,16 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
     compacted_through = 0
     if compactions:
         latest_comp = compactions[-1]
-        compacted_through = int(latest_comp.get("compacted_through_seq") or 0)
+        compacted_through = max(
+            (int(c.get("compacted_through_seq") or 0) for c in compactions), default=0
+        )
         summary_md = str(latest_comp.get("summary_markdown") or "").strip()
         if summary_md:
-            prior_messages.append(make_summary_checkpoint_message(summary_md))
+            prior_messages.append(
+                make_summary_checkpoint_message(
+                    summary_md, compacted_through_seq=compacted_through
+                )
+            )
 
     uncompacted_turns = 0
     for t in turns:
@@ -311,6 +322,7 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
         latest_authorized_resources=latest_resources,
         uncompacted_turns=uncompacted_turns,
         truncated_corrupt_tail=truncated_tail,
+        compacted_through_seq=compacted_through,
     )
 
 
@@ -422,12 +434,20 @@ def resolve_session_route(
 
     loaded = load_session(desk_root, session_path)
     if loaded is None:
+        if session_path.exists() and not session_path.is_symlink():
+            archive_dir = desk_fs.ensure_private_dir(
+                sessions_dir / ".archive", root_boundary=desk_root
+            )
+            archive_target = archive_dir / f"{thread_key}_corrupt_{ts}.jsonl"
+            with desk_fs.desk_lock(desk_root):
+                if session_path.exists() and not session_path.is_symlink():
+                    os.replace(session_path, archive_target)
         return SessionRouteDecision(
             mode="fresh",
             thread_key=thread_key,
             session_path=session_path,
             resumable_topic=resumable_topic,
-            rollover_reason=None,
+            rollover_reason="corrupt_session_archived",
             prior_messages=(),
             next_seq=1,
             latest_persisted_seq=0,

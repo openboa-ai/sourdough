@@ -176,13 +176,15 @@ def _read_staged_session(
     all_lines = text.splitlines()
     start_idx = offset_line - 1
     selected = all_lines[start_idx : start_idx + max_lines]
+    has_more = (start_idx + len(selected)) < len(all_lines)
     return {
         "path": relpath,
         "kind": "session",
         "offset_line": offset_line,
         "returned_lines": len(selected),
         "total_lines": len(all_lines),
-        "has_more": (start_idx + len(selected)) < len(all_lines),
+        "has_more": has_more,
+        "truncated": has_more,
         "sha256": sha256(text.encode("utf-8")).hexdigest(),
         "content": "\n".join(selected),
     }
@@ -265,7 +267,7 @@ class _StagingGatewayClient:
             if clean_action == "stage.list":
                 prefix = "" if arg_map.get("prefix") is None else str(arg_map["prefix"])
                 tree = desk_fs.list_desk_tree(self._staging_dir, prefix=prefix)
-                files = list(tree.get("files") or [])
+                entries = list(tree.get("entries") or [])
                 sessions_dir = self._staging_dir / ".harness" / "sessions"
                 if sessions_dir.is_dir() and not sessions_dir.is_symlink():
                     for child in sorted(sessions_dir.iterdir()):
@@ -279,20 +281,27 @@ class _StagingGatewayClient:
                         if prefix and not rel.startswith(prefix):
                             continue
                         st = os.lstat(child)
-                        files.append(
+                        entries.append(
                             {
                                 "path": rel,
                                 "kind": "session",
                                 "bytes": int(st.st_size),
-                                "mtime_ns": int(st.st_mtime_ns),
+                                "modified_at_ns": int(st.st_mtime_ns),
                             }
                         )
-                files.sort(key=lambda entry: str(entry["path"]))
+                entries.sort(key=lambda entry: str(entry["path"]))
+                total_bytes = sum(int(e.get("bytes") or 0) for e in entries)
                 return GatewayResponse(
                     ok=True,
                     call_id=call_id,
                     code="ok",
-                    data={"prefix": prefix, "files": files},
+                    data={
+                        "prefix": prefix,
+                        "entries": entries,
+                        "files": entries,
+                        "total_files": len(entries),
+                        "total_bytes": total_bytes,
+                    },
                 )
 
             if clean_action == "stage.delete":

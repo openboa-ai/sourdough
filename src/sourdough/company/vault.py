@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import urllib.parse
 from collections.abc import Mapping
 from typing import Any
@@ -122,10 +123,12 @@ class CompanyVault:
             sys.platform == "darwin" if use_keychain is None else bool(use_keychain)
         )
         self._known_secrets: set[str] = set()
+        self._secrets_lock = threading.Lock()
 
     def _register_for_scrubbing(self, value: str) -> None:
         if len(value) >= 6:
-            self._known_secrets.add(value)
+            with self._secrets_lock:
+                self._known_secrets.add(value)
 
     def resolve_secret(self, vault_key_ref: str) -> MaskedSecret:
         """Resolve an opaque vault_key_ref into an ephemeral one-call MaskedSecret."""
@@ -250,7 +253,9 @@ class CompanyVault:
         cleaned, n = _BEARER_RE.subn(r"\1[REDACTED]", cleaned)
         total += n
 
-        for secret in sorted(self._known_secrets, key=len, reverse=True):
+        with self._secrets_lock:
+            known_snapshot = sorted(self._known_secrets, key=len, reverse=True)
+        for secret in known_snapshot:
             if secret and secret in cleaned:
                 occ = cleaned.count(secret)
                 cleaned = cleaned.replace(secret, "[REDACTED]")

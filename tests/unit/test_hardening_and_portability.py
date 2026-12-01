@@ -1,0 +1,835 @@
+"""Deterministic ($0) regression tests for Hardening Phases 1-5 (B-1..B-12, locks, SSOT, observability, portability)."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from time import time_ns
+from typing import Any
+
+from sourdough.agent import (
+    AdapterRegistry,
+    AdapterTurnOutput,
+    AgentRunner,
+    ScriptedAdapter,
+)
+from sourdough.agent.compaction import extract_open_receipts
+from sourdough.agent.dreamer import _StagingGatewayClient
+from sourdough.agent.sessions import (
+    load_session,
+    make_summary_checkpoint_message,
+    resolve_session_route,
+)
+from sourdough.company import (
+    CompanyGateway,
+    CompanyLLMProxy,
+    InMemoryCompanyVault,
+    access,
+    events,
+    inbox,
+    interactions,
+    llm_proxy,
+    workplace,
+)
+from sourdough.company.control_plane import projections
+from sourdough.company.control_plane.web_bridge import ClientWebBridge
+from sourdough.errors import DomainRefused
+from sourdough.foundation import desk_fs
+from sourdough.foundation.contracts import (
+    ActionHints,
+    CallerPrincipal,
+    CapabilityCatalog,
+    ConnectorResult,
+    DomainActionSpec,
+    DomainSettlement,
+    InboxItem,
+    PreparedExternalCall,
+    RuntimeBinding,
+)
+from sourdough.foundation.storage import (
+    WriterLease,
+    initialize_core_schema,
+    open_writer,
+    write_tx,
+)
+from sourdough.resident import ResidentCompanyService
+
+
+class Phase1HardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store_path = self.root / "company.sqlite"
+        self.conn = open_writer(self.store_path)
+        initialize_core_schema(self.conn)
+        self.vault = InMemoryCompanyVault()
+        self.interrupted_callbacks: list[tuple[str, list[str], str]] = []
+        self.gateway = CompanyGateway(
+            conn=self.conn,
+            store_dir=self.root,
+            vault=self.vault,
+            on_pause_interrupt=lambda cid,
+            runs,
+            cause: self.interrupted_callbacks.append((cid, list(runs), cause)),
+        )
+        with write_tx(self.conn):
+            boot = workplace.found_company(
+                self.conn,
+                company_name="Hardening Co",
+                store_dir=self.root,
+                initial_capital_minor=1_000_000,
+                founder_runtime_binding={
+                    "provider": "openai",
+                    "model": "gpt-6.2-sol",
+                    "adapter": "openai_api",
+                    "profile_id": "default",
+                },
+            )
+            emp = workplace.hire_employee(
+                self.conn,
+                boot["company"]["principal_id"],
+                hired_by=boot["founder"]["principal_id"],
+                display_name="Analyst",
+                title="Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "scripted",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+            )
+        self.cid = str(boot["company"]["principal_id"])
+        self.board_id = str(boot["board"]["principal_id"])
+        self.founder_id = str(boot["founder"]["principal_id"])
+        self.analyst_id = str(emp["principal"]["principal_id"])
+        self.founder_desk = Path(str(boot["founder"]["desk_path"])).absolute()
+        self.analyst_desk = Path(str(emp["principal"]["desk_path"])).absolute()
+        self.board = CallerPrincipal(
+            company_id=self.cid, principal_id=self.board_id, kind="board"
+        )
+
+    def tearDown(self) -> None:
+        self.conn.close()
+        self._tmp.cleanup()
+
+    def test_b1_stage_list_returns_memory_and_session_entries(self) -> None:
+        stage = self.root / "stage_b1"
+        desk_fs.write_private_file(stage, "MEMORY.md", "# Index\n- fact\n")
+        desk_fs.write_private_file(stage, "memory/topics/alpha.md", "# Alpha\n")
+        sess_dir = desk_fs.ensure_private_dir(
+            stage / ".harness" / "sessions", root_boundary=stage
+        )
+        desk_fs.write_text_atomic(stage, sess_dir / "ch_general.jsonl", "{}\n")
+
+        gw = _StagingGatewayClient(stage)
+        resp = gw.call("stage.list", {}, call_id="sl-1")
+        self.assertTrue(resp.ok, resp.error_message)
+        paths = [e["path"] for e in resp.data["entries"]]
+        self.assertIn("MEMORY.md", paths)
+        self.assertIn("memory/topics/alpha.md", paths)
+        self.assertIn(".harness/sessions/ch_general.jsonl", paths)
+        self.assertEqual(resp.data["entries"], resp.data["files"])
+        self.assertEqual(resp.data["total_files"], 3)
+        for entry in resp.data["entries"]:
+            self.assertIn("modified_at_ns", entry)
+
+    def test_b2_anthropic_and_gemini_coalesce_adjacent_same_role_and_drop_empty_assistant(
+        self,
+    ) -> None:
+        msgs = [
+            {"role": "system", "content": "DYN_CTX"},
+            {"role": "user", "content": "first user"},
+            {"role": "assistant", "content": ""},
+            {"role": "user", "content": "second user"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc1",
+                        "name": "desk.read",
+                        "arguments": {"path": "MEMORY.md"},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "tc1",
+                "name": "desk.read",
+                "content": '{"ok":true}',
+            },
+            {"role": "user", "content": "followup after tool"},
+        ]
+        orig_to_wire = {"desk.read": "desk__read"}
+        sys_txt, anth_msgs = llm_proxy._serialize_anthropic_messages(  # noqa: SLF001
+            msgs, orig_to_wire
+        )
+        self.assertEqual(sys_txt, "DYN_CTX")
+        # Adjacent user+user (after empty assistant dropped) and tool_result+user MUST coalesce!
+        for idx in range(1, len(anth_msgs)):
+            self.assertNotEqual(anth_msgs[idx - 1]["role"], anth_msgs[idx]["role"])
+        self.assertEqual(anth_msgs[0]["role"], "user")
+        self.assertEqual(len(anth_msgs[0]["content"]), 2)
+        self.assertEqual(anth_msgs[-1]["role"], "user")
+        self.assertEqual(len(anth_msgs[-1]["content"]), 2)
+
+        gem_sys, gem_contents = llm_proxy._serialize_gemini_contents(  # noqa: SLF001
+            msgs, orig_to_wire
+        )
+        self.assertEqual(gem_sys, "DYN_CTX")
+        for idx in range(1, len(gem_contents)):
+            self.assertNotEqual(
+                gem_contents[idx - 1]["role"], gem_contents[idx]["role"]
+            )
+
+    def test_b3_compacted_through_seq_monotonic_and_corrupt_session_archived(
+        self,
+    ) -> None:
+        sess_dir = desk_fs.ensure_private_dir(
+            self.founder_desk / ".harness" / "sessions",
+            root_boundary=self.founder_desk,
+        )
+        sess_file = sess_dir / "ch_general.jsonl"
+        # Headerless corrupt file MUST be archived cleanly before returning fresh route.
+        sess_file.write_text('{"type":"turn","seq":1}\n', encoding="utf-8")
+        item = InboxItem(
+            item_id="i1",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="e1",
+            topic="message:posted",
+            priority_tier=1,
+            resource_ref="channel:general",
+            payload={},
+            correlation_id="c1",
+            causation_id=None,
+            loop_depth=0,
+            run_id="run-1",
+            fencing_token=1,
+        )
+        route = resolve_session_route(
+            item,
+            CapabilityCatalog(authorized=(), requestable_actions=()),
+            RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            "abc",
+            self.founder_desk,
+        )
+        self.assertEqual(route.mode, "fresh")
+        self.assertEqual(route.rollover_reason, "corrupt_session_archived")
+        archived = list((sess_dir / ".archive").glob("ch_general_corrupt_*.jsonl"))
+        self.assertEqual(len(archived), 1)
+
+        # Monotonic compacted_through_seq even if a later compaction entry has 0.
+        lines = [
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "session_header",
+                    "session_id": "s1",
+                    "thread_key": "ch_general",
+                    "created_at_ns": 10,
+                    "capability_digest": "d",
+                    "authorized_actions": [],
+                    "authorized_resources": {},
+                    "runtime_binding": {
+                        "provider": "scripted",
+                        "model": "scripted",
+                        "adapter": "scripted",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "compaction",
+                    "timestamp_ns": 20,
+                    "compacted_through_seq": 5,
+                    "summary_markdown": "first summary",
+                }
+            ),
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "compaction",
+                    "timestamp_ns": 30,
+                    "compacted_through_seq": 0,
+                    "summary_markdown": "second summary",
+                }
+            ),
+        ]
+        sess_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        loaded = load_session(self.founder_desk, sess_file)
+        assert loaded is not None
+        self.assertEqual(loaded.compacted_through_seq, 5)
+        chk = make_summary_checkpoint_message("sum", compacted_through_seq=5)
+        self.assertEqual(chk["_sourdough_compacted_through_seq"], 5)
+
+    def test_b4_c1_agent_pause_isolates_interrupts_and_blocks_gateway_and_proxy(
+        self,
+    ) -> None:
+        now = time_ns()
+        # Claim active shift ONLY for founder; analyst has NO active shift.
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="c-p",
+                payload={},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={},
+                correlation_id="c-p",
+                now_ns=now,
+            )
+            claimed_pair = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=now
+            )
+        assert claimed_pair is not None
+        founder_item, _row = claimed_pair
+
+        # Pausing idle analyst MUST NOT fire on_pause_interrupt([]) (which would kill founder!).
+        r_pause_analyst = self.gateway.call(
+            self.board,
+            "pause.activate",
+            {"scope_ref": f"agent:{self.analyst_id}", "reason": "pause idle analyst"},
+            call_id="pause-analyst-1",
+        )
+        self.assertTrue(r_pause_analyst.ok, r_pause_analyst.error_message)
+        self.assertEqual(self.interrupted_callbacks, [])
+
+        # Founder can still call Gateway while analyst is paused!
+        founder_caller = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=founder_item.run_id,
+            fencing_token=founder_item.fencing_token,
+        )
+        r_ok = self.gateway.call(founder_caller, "company.status", {}, call_id="st-1")
+        self.assertTrue(r_ok.ok, r_ok.error_message)
+
+        # Pausing founder interrupts ONLY founder's run_id and blocks founder's Gateway calls.
+        r_pause_founder = self.gateway.call(
+            self.board,
+            "pause.activate",
+            {"scope_ref": f"agent:{self.founder_id}", "reason": "pause founder"},
+            call_id="pause-founder-1",
+        )
+        self.assertTrue(r_pause_founder.ok)
+        self.assertEqual(len(self.interrupted_callbacks), 1)
+        self.assertEqual(self.interrupted_callbacks[0][1], [founder_item.run_id])
+
+        # Verify CompanyLLMProxy rejects paused agent with 423.
+        proxy = CompanyLLMProxy(
+            vault=self.vault,
+            is_paused_fn=lambda _c: False,
+            is_agent_paused_fn=lambda _c, aid: aid == self.founder_id,
+            verify_run_fn=lambda *_a: {
+                "provider": "openai",
+                "model": "gpt-6.2-sol",
+                "adapter": "openai_api",
+            },
+            forwarders={"openai": lambda _p, _k: {"content": "ok", "tool_calls": []}},
+        )
+        base_url = proxy.start()
+        try:
+            body = json.dumps(
+                {
+                    "company_id": self.cid,
+                    "agent_id": self.founder_id,
+                    "run_id": "r1",
+                    "fencing_token": 1,
+                    "provider": "openai",
+                    "model": "gpt-6.2-sol",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/v1/inference",
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {proxy.auth_token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5.0)
+            self.assertEqual(ctx.exception.code, 423)
+            ctx.exception.close()
+        finally:
+            proxy.stop()
+
+    def test_b7_proxy_accepts_openai_api_alias_and_pins_tier4_strictly_to_dream_model(
+        self,
+    ) -> None:
+        old_key = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = "test-b7-mock-token"
+        seen: list[str] = []
+        mode = ["normal"]
+
+        def _verify(_c: str, _a: str, _r: str, _f: int) -> dict[str, Any]:
+            base = {
+                "provider": "openai",
+                "model": "gpt-6.2-sol",
+                "adapter": "openai_api",
+            }
+            if mode[0] == "dream":
+                base["dream_adapter"] = "company_proxy"
+                base["dream_model"] = "gpt-6-luna"
+            return base
+
+        proxy = CompanyLLMProxy(
+            vault=self.vault,
+            is_paused_fn=lambda _c: False,
+            verify_run_fn=_verify,
+            forwarders={
+                "openai": lambda p, _k: (
+                    seen.append(str(p["model"])) or {"content": "ok", "tool_calls": []}
+                )
+            },
+        )
+        base_url = proxy.start()
+        try:
+
+            def _post(model_name: str) -> int:
+                req = urllib.request.Request(
+                    f"{base_url}/v1/inference",
+                    data=json.dumps(
+                        {
+                            "company_id": self.cid,
+                            "agent_id": self.founder_id,
+                            "run_id": "r-b7",
+                            "fencing_token": 1,
+                            "provider": "openai",
+                            "model": model_name,
+                            "messages": [{"role": "user", "content": "hi"}],
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {proxy.auth_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return int(resp.status)
+                except urllib.error.HTTPError as exc:
+                    code = int(exc.code)
+                    exc.close()
+                    return code
+
+            # Normal Tier 0-3 run with pinned adapter="openai_api" MUST succeed (200 OK).
+            self.assertEqual(_post("gpt-6.2-sol"), 200)
+            # Active Tier 4 Dream run MUST allow dream_model ("gpt-6-luna") and REJECT flagship ("gpt-6.2-sol")!
+            mode[0] = "dream"
+            self.assertEqual(_post("gpt-6.2-sol"), 403)
+            self.assertEqual(_post("gpt-6-luna"), 200)
+            self.assertEqual(seen, ["gpt-6.2-sol", "gpt-6-luna"])
+        finally:
+            proxy.stop()
+            if old_key is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = old_key
+
+    def test_b5_c5_projections_surface_active_inbox_and_open_approvals_behind_history(
+        self,
+    ) -> None:
+        base_ts = 1_796_000_000_000_000_000
+        with write_tx(self.conn):
+            # Create 1 old open approval + 220 newer approved rows.
+            old_open = interactions.create_approval(
+                self.conn,
+                self.cid,
+                approval_kind="board_approval",
+                requester_id=self.founder_id,
+                payload={"summary": "Old open approval"},
+                now_ns=base_ts,
+            )
+            for i in range(220):
+                apr = interactions.create_approval(
+                    self.conn,
+                    self.cid,
+                    approval_kind="board_approval",
+                    requester_id=self.founder_id,
+                    payload={"summary": f"Closed #{i}"},
+                    now_ns=base_ts + i + 1,
+                )
+                interactions.decide_approval(
+                    self.conn,
+                    self.cid,
+                    approval_id=apr["approval_id"],
+                    decider_id=self.board_id,
+                    expected_revision=1,
+                    decision="approve",
+                    now_ns=base_ts + i + 1,
+                )
+            # Create 1 old waiting inbox item + 320 newer done inbox items.
+            ev0 = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="c-old",
+                payload={},
+                occurred_at_ns=base_ts,
+            )
+            w_item = inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev0["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={},
+                correlation_id="c-old",
+                now_ns=base_ts,
+            )
+            self.conn.execute(
+                "UPDATE inbox SET state = 'waiting' WHERE company_id = ? AND item_id = ?",
+                (self.cid, w_item["item_id"]),
+            )
+            for i in range(320):
+                ev_id = f"ev-done-{i}"
+                self.conn.execute(
+                    """INSERT INTO event (
+                           event_id, company_id, topic, producer_domain, actor_id,
+                           resource_ref, target_ids_json, correlation_id, causation_id,
+                           loop_depth, payload_json, occurred_at_ns
+                       ) VALUES (?, ?, 'timer:due', 'core', ?, 'timer:x', '[]', 'c', NULL, 0, '{}', ?)""",
+                    (ev_id, self.cid, self.board_id, base_ts + i + 10),
+                )
+                self.conn.execute(
+                    """INSERT INTO inbox (
+                           item_id, company_id, agent_id, event_id, topic, priority_tier,
+                           resource_ref, payload_json, correlation_id, causation_id, loop_depth,
+                           state, attempt_count, next_attempt_at_ns, created_at_ns, updated_at_ns
+                       ) VALUES (?, ?, ?, ?, 'timer:due', 1, 'timer:x', '{}', 'c', NULL, 0, 'done', 1, ?, ?, ?)""",
+                    (
+                        f"done-{i}",
+                        self.cid,
+                        self.founder_id,
+                        ev_id,
+                        base_ts + i + 10,
+                        base_ts + i + 10,
+                        base_ts + i + 10,
+                    ),
+                )
+            # Pause analyst individually.
+            access.activate_pause(
+                self.conn,
+                self.cid,
+                triggered_by=self.board_id,
+                reason="individual pause",
+                scope_ref=f"agent:{self.analyst_id}",
+                now_ns=base_ts + 500,
+            )
+
+        apr_proj = projections.build_approvals_projection(self.conn, self.cid)
+        open_ids = {p["approval_id"] for p in apr_proj["pending"]}
+        self.assertIn(old_open["approval_id"], open_ids)
+
+        graph = projections.build_agents_graph_projection(self.conn, self.cid)
+        by_id = {n["agent_id"]: n for n in graph["nodes"]}
+        self.assertEqual(by_id[self.founder_id]["live_status"], "waiting")
+        self.assertEqual(by_id[self.analyst_id]["live_status"], "paused")
+
+        detail = projections.build_agent_detail_projection(
+            self.conn, self.cid, self.founder_id
+        )
+        self.assertEqual(detail["profile"]["live_status"], "waiting")
+
+    def test_b6_b10_c2_and_boundary_hygiene(self) -> None:
+        # B-6: WriterLease.verify_for handles non-canonical symlinked path.
+        link_dir = self.root / "sym_dir"
+        target_dir = self.root / "real_dir"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        link_dir.symlink_to(target_dir)
+        store_real = target_dir / "c.sqlite"
+        store_real.write_text("", encoding="utf-8")
+        lease = WriterLease(
+            store_real, self.cid, lease_directory=self.root / "leases_b6"
+        ).acquire()
+        try:
+            lease.verify_for(link_dir / "c.sqlite", self.cid)
+        finally:
+            lease.release()
+
+        # C-2: _desk_opener exception MUST settle inbox item cleanly (never strand 'running').
+        now = time_ns()
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.analyst_id,),
+                correlation_id="c-c2",
+                payload={},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.analyst_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={},
+                correlation_id="c-c2",
+                now_ns=now,
+            )
+
+        def _failing_opener(_p: Path, _rid: str) -> Any:
+            raise OSError("disk offline")
+
+        reg = AdapterRegistry()
+        reg.register(
+            ScriptedAdapter(lambda *_a: AdapterTurnOutput(status="completed")),
+            name="scripted",
+        )
+        disp = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.cid,
+            gateway=self.gateway,
+            runner=AgentRunner(registry=reg),
+            desk_opener=_failing_opener,
+            vault=self.vault,
+            store_dir=self.root,
+        )
+        stepped = disp.step(now_ns=now)
+        assert stepped is not None
+        _item, out = stepped
+        self.assertEqual(out.status, "transient_error")
+        running_n = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM inbox WHERE company_id = ? AND state = 'running'",
+            (self.cid,),
+        ).fetchone()["n"]
+        self.assertEqual(int(running_n), 0)
+
+        # B-10: Missing Vault key in two-phase Outbox settles 'failed' (never strands 'dispatch_started').
+        class _DummyConn:
+            plugin_name = "dummy_ext"
+
+            def execute(self, *_a: Any) -> ConnectorResult:
+                return ConnectorResult(status="settled", external_ref="ext-1")
+
+            def reconcile(self, *_a: Any) -> ConnectorResult:
+                return ConnectorResult(status="failed", external_ref=None)
+
+        class _DummyDomain:
+            domain_name = "dummy"
+            version = "1.0.0"
+
+            def schema_pack(self) -> tuple[str, ...]:
+                return ()
+
+            def skills(self) -> dict[str, str]:
+                return {}
+
+            def event_topics(self) -> tuple[str, ...]:
+                return ()
+
+            def projections(self) -> tuple[Any, ...]:
+                return ()
+
+            def actions(self) -> tuple[DomainActionSpec, ...]:
+                return (
+                    DomainActionSpec(
+                        action="dummy.send",
+                        description="Send dummy request",
+                        hints=ActionHints(),
+                        is_external_write_sink=True,
+                        input_schema={"type": "object"},
+                        connector_plugin="dummy_ext",
+                        connector_operation="send",
+                        prepare=lambda _ctx, _actor, _args: PreparedExternalCall(
+                            resource_ref="connector:sandbox:dummy_ext",
+                            idempotency_key="idem-1",
+                            connector_payload={},
+                        ),
+                        settle=lambda _ctx, res: DomainSettlement(
+                            output={"settled": res.status},
+                        ),
+                    ),
+                )
+
+        self.gateway.register_connector(
+            _DummyConn(),
+            company_id=self.cid,
+            environment="sandbox",
+            vault_key_ref="envref:NONEXISTENT_MISSING_KEY_XYZ",
+        )
+        self.gateway.register_domain(_DummyDomain(), company_id=self.cid)
+        resp_ext = self.gateway.call(
+            self.board,
+            "dummy.send",
+            {"environment": "sandbox"},
+            call_id="ext-missing-key-1",
+        )
+        self.assertFalse(resp_ext.ok)
+        row_gc = self.conn.execute(
+            "SELECT effect_state FROM gateway_call WHERE company_id = ? AND call_id = ?",
+            (self.cid, "ext-missing-key-1"),
+        ).fetchone()
+        self.assertEqual(str(row_gc["effect_state"]), "failed")
+        self.assertNotIn("ext-missing-key-1", self.gateway._in_flight_external_calls)  # noqa: SLF001
+
+        # P1.9: artifact.publish(kind="skill") rejected cleanly.
+        r_sk = self.gateway.call(
+            self.board,
+            "artifact.publish",
+            {"title": "Rogue", "kind": "skill", "content": "x"},
+            call_id="art-skill-deny",
+        )
+        self.assertFalse(r_sk.ok)
+        self.assertEqual(r_sk.code, "invalid_args")
+
+        # P1.9: desk_fs rejects invalid UTF-8 with DomainRefused (never raw UnicodeDecodeError).
+        bad_file = self.founder_desk / "MEMORY.md"
+        bad_file.parent.mkdir(parents=True, exist_ok=True)
+        bad_file.write_bytes(b"\xff\xfe\xfa")
+        with self.assertRaises(DomainRefused):
+            desk_fs.read_private_file(self.founder_desk, "MEMORY.md")
+
+        # P1.9: extract_open_receipts closes only the structured decided approval_id.
+        receipts = extract_open_receipts(
+            [
+                {
+                    "role": "tool",
+                    "content": json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "approval": {
+                                    "approval_id": "apr-1111",
+                                    "status": "open",
+                                    "payload": {"action_pattern": "a"},
+                                }
+                            },
+                        }
+                    ),
+                },
+                {
+                    "role": "tool",
+                    "content": json.dumps(
+                        {
+                            "ok": True,
+                            "data": {
+                                "approval": {
+                                    "approval_id": "apr-2222",
+                                    "status": "open",
+                                    "payload": {"action_pattern": "b"},
+                                }
+                            },
+                        }
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Inbox Event: `approval:decided`\n"
+                        "- Resource: `approval:apr-1111`\n"
+                        '- Payload: {"approval_id":"apr-1111","note":"still waiting on apr-2222"}'
+                    ),
+                },
+            ]
+        )
+        self.assertEqual([r["approval_id"] for r in receipts], ["apr-2222"])
+
+    def test_b9_web_bridge_handles_malformed_json_and_head_static(self) -> None:
+        svc = ResidentCompanyService(
+            store_path=self.store_path,
+            company_id=self.cid,
+            vault=self.vault,
+            socket_dir=self.root / "wb_sock",
+            lease_dir=self.root / "wb_lease",
+            start_control_plane=True,
+            start_llm_proxy=False,
+        )
+        self.conn.close()
+        try:
+            info = svc.start(run_background_loop=False)
+            bridge = ClientWebBridge(
+                Path(info.socket_path),
+                port=0,
+                static_dir=self.root / "no_dist",
+                principal=self.board_id,
+                vault=self.vault,
+                pending_dir=self.root / "wb_pending",
+                preferences_dir=self.root / "wb_prefs",
+            )
+            b_info = bridge.start()
+            try:
+                # HEAD on static route MUST succeed with 200 (not 405!).
+                req_head = urllib.request.Request(f"{b_info.url}/", method="HEAD")
+                with urllib.request.urlopen(req_head, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # Malformed non-dict JSON on /api/local/pending MUST return 400 (not 500!).
+                req_bad = urllib.request.Request(
+                    f"{b_info.url}/api/local/pending",
+                    data=b'["not-an-object"]',
+                    headers={
+                        "Authorization": f"Bearer {b_info.session_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad, timeout=5.0)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+
+                # Malformed non-dict JSON on /api/host-runtime/providers/api-key MUST return 400!
+                req_bad2 = urllib.request.Request(
+                    f"{b_info.url}/api/host-runtime/providers/api-key",
+                    data=b"123",
+                    headers={
+                        "Authorization": f"Bearer {b_info.session_token}",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req_bad2, timeout=5.0)
+                self.assertEqual(ctx2.exception.code, 400)
+                ctx2.exception.close()
+            finally:
+                bridge.stop()
+        finally:
+            svc.stop()
+            self.conn = open_writer(self.store_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

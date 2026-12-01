@@ -155,8 +155,18 @@ def extract_open_receipts(
                         else:
                             closed_ids.add(aid)
         elif role == "user" and "approval:decided" in content:
-            for m in re.findall(r"\bapr-[A-Za-z0-9_-]{3,40}\b", content):
-                closed_ids.add(m)
+            matched_specific = False
+            for m in re.findall(
+                r'(?:"approval_id"\s*:\s*"(apr-[A-Za-z0-9_-]{3,40})"|approval:(apr-[A-Za-z0-9_-]{3,40}))',
+                content,
+            ):
+                aid = m[0] or m[1]
+                if aid:
+                    closed_ids.add(aid)
+                    matched_specific = True
+            if not matched_specific:
+                for m in re.findall(r"\bapr-[A-Za-z0-9_-]{3,40}\b", content):
+                    closed_ids.add(m)
 
     return [v for k, v in sorted(open_by_id.items()) if k not in closed_ids]
 

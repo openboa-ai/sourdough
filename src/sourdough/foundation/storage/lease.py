@@ -126,7 +126,7 @@ class WriterLease:
                 raise LeaseLost("Company store inode changed underneath active writer")
 
     def verify_for(self, store: Path, company_id: str) -> None:
-        if store.absolute() != self.store or company_id != self.company_id:
+        if _canonical_store_path(store) != self.store or company_id != self.company_id:
             raise LeaseLost("WriterLease does not match target store or company_id")
         self.verify()
 

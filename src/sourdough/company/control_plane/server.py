@@ -242,9 +242,20 @@ class CompanyDaemon:
             return
 
         if req.method == "GET" and path == "/v1/events":
-            after_seq = int((qs.get("after_seq") or ["0"])[0])
-            limit = min(MAX_EVENTS_BATCH, max(1, int((qs.get("limit") or ["100"])[0])))
-            wait_ms = min(10_000, max(0, int((qs.get("wait_ms") or ["0"])[0])))
+            try:
+                after_seq = int((qs.get("after_seq") or ["0"])[0])
+                limit = min(
+                    MAX_EVENTS_BATCH, max(1, int((qs.get("limit") or ["100"])[0]))
+                )
+                wait_ms = min(10_000, max(0, int((qs.get("wait_ms") or ["0"])[0])))
+            except ValueError:
+                self._write_json(
+                    conn,
+                    400,
+                    {"error": "after_seq, limit, and wait_ms must be valid integers"},
+                    deadline=deadline,
+                )
+                return
             wait_until = monotonic() + wait_ms / 1000.0
             ev_rows: list[dict[str, Any]] = []
             while True:
@@ -509,7 +520,11 @@ class CompanyDaemon:
             if "revision" in args and "expected_revision" not in args:
                 args["expected_revision"] = args["revision"]
 
-        actor = self._resolve_board_actor(req)
+        try:
+            actor = self._resolve_board_actor(req)
+        except DomainRefused as exc:
+            self._write_json(conn, 503, {"error": str(exc)}, deadline=deadline)
+            return
         with self._gateway_lock:
             resp = self._gateway.call(actor, gw_action, args, call_id=cmd_id)
 

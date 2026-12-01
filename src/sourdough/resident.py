@@ -373,6 +373,8 @@ class ResidentCompanyService:
                 vault=self._vault,
                 is_paused_fn=lambda cid: self._gateway is not None
                 and self._gateway.is_paused(cid, "company:all"),
+                is_agent_paused_fn=lambda cid, aid: self._gateway is not None
+                and self._gateway.is_paused(cid, f"agent:{aid}"),
                 verify_run_fn=_verify_proxy_run,
                 check_budget_fn=_check_proxy_budget,
             )

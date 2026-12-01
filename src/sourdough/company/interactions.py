@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
@@ -393,13 +392,10 @@ def publish_artifact(
     ts = now_ns if now_ns is not None else time_ns()
 
     if artifact_dir is not None:
-        target_dir = artifact_dir.absolute()
-        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        blob_path = target_dir / f"{aid}.txt"
-        tmp_path = target_dir / f".{aid}.tmp.{os.getpid()}"
-        tmp_path.write_text(scrubbed, encoding="utf-8")
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, blob_path)
+        safe_aid = desk_fs.validate_safe_name(aid, "artifact_id")
+        target_dir = desk_fs.ensure_private_dir(artifact_dir.absolute())
+        blob_path = target_dir / f"{safe_aid}.txt"
+        desk_fs.write_text_atomic(target_dir, blob_path, scrubbed)
         content_ref = f"file:{blob_path.name}"
     else:
         content_ref = f"inline:{scrubbed}"
@@ -451,9 +447,16 @@ def get_artifact(
     if ref.startswith("inline:"):
         out["content"] = ref[len("inline:") :]
     elif ref.startswith("file:") and artifact_dir is not None:
-        blob_path = artifact_dir.absolute() / ref[len("file:") :]
-        if blob_path.is_file() and not blob_path.is_symlink():
-            out["content"] = blob_path.read_text(encoding="utf-8")
+        blob_name = ref[len("file:") :]
+        if (
+            blob_name
+            and "/" not in blob_name
+            and "\\" not in blob_name
+            and ".." not in blob_name
+        ):
+            blob_path = artifact_dir.absolute() / blob_name
+            if blob_path.is_file() and not blob_path.is_symlink():
+                out["content"] = blob_path.read_text(encoding="utf-8")
     return out
 
 

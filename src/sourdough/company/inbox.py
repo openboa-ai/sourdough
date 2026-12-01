@@ -902,10 +902,7 @@ class CompanyDispatcher:
                 return None
 
         raw_desk_path = str(principal.get("desk_path") or "").strip()
-        desk_path = (
-            Path(raw_desk_path).absolute() if raw_desk_path else Path("").absolute()
-        )
-        desk = self._desk_opener(desk_path, item.run_id)
+        desk_path = Path(raw_desk_path).absolute() if raw_desk_path else None
         actor = CallerPrincipal(
             company_id=self._company_id,
             principal_id=item.agent_id,
@@ -946,7 +943,18 @@ class CompanyDispatcher:
 
         outcome: RunOutcome | None = None
         try:
-            outcome = self._runner.run_item(item, gw_client, desk, binding)
+            if desk_path is None:
+                outcome = RunOutcome(
+                    status="fatal_error",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                    error_code="missing_desk_path",
+                )
+            else:
+                desk = self._desk_opener(desk_path, item.run_id)
+                outcome = self._runner.run_item(item, gw_client, desk, binding)
         except Exception as exc:  # noqa: BLE001
             outcome = RunOutcome(
                 status="transient_error",
@@ -1013,13 +1021,14 @@ class CompanyDispatcher:
                                 cause_category="safety_hold",
                                 now_ns=settle_ts,
                             )
-            self._finalize_shift_memory_best_effort(
-                item=item,
-                outcome=outcome,
-                raw_desk_path=raw_desk_path,
-                desk_path=desk_path,
-                occurred_at_ns=settle_ts,
-            )
+            if desk_path is not None:
+                self._finalize_shift_memory_best_effort(
+                    item=item,
+                    outcome=outcome,
+                    raw_desk_path=raw_desk_path,
+                    desk_path=desk_path,
+                    occurred_at_ns=settle_ts,
+                )
         return item, outcome
 
 

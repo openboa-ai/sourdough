@@ -569,6 +569,13 @@ def retire_employee(
         raise DomainRefused("Only agent principals may be retired via retire_employee")
 
     fallback_custodian = custodian_fallback_id or target.get("manager_id")
+    if fallback_custodian and fallback_custodian != principal_id:
+        cand = conn.execute(
+            "SELECT status FROM principal WHERE company_id = ? AND principal_id = ?",
+            (company_id, str(fallback_custodian)),
+        ).fetchone()
+        if cand is None or str(cand["status"]) != "active":
+            fallback_custodian = None
     if not fallback_custodian or fallback_custodian == principal_id:
         boards = list_principals(conn, company_id, kind="board", status="active")
         fallback_custodian = str(boards[0]["principal_id"]) if boards else company_id

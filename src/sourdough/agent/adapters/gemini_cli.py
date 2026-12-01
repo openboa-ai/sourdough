@@ -115,11 +115,7 @@ class _UdsToTcpRelayServer:
         if self.uds_path.exists() or self.uds_path.is_symlink():
             self.uds_path.unlink()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old_umask = os.umask(0o177)
-        try:
-            srv.bind(str(self.uds_path))
-        finally:
-            os.umask(old_umask)
+        srv.bind(str(self.uds_path))
         os.chmod(self.uds_path, 0o600)
         srv.listen(32)
         srv.settimeout(0.25)

@@ -939,14 +939,17 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             oai["prompt_cache_key"], "sd:co-2b:agent-founder:abcdef0123456789"
         )
 
-        # Gemini: stable_prefix in systemInstruction, dynamic kept in contents.
+        # Gemini: stable_prefix in systemInstruction, dynamic coalesced into first user turn.
         gem = captured_bodies[2]["body"]
         self.assertEqual(
             gem["systemInstruction"], {"parts": [{"text": "STABLE_AGENTS_AND_MEMORY"}]}
         )
         self.assertEqual(
             gem["contents"][0],
-            {"role": "user", "parts": [{"text": "DYNAMIC_SHIFT_CONTEXT"}]},
+            {
+                "role": "user",
+                "parts": [{"text": "DYNAMIC_SHIFT_CONTEXT"}, {"text": "Hello"}],
+            },
         )
 
         # Two AgentRunner shifts with unchanged AGENTS.md/MEMORY.md/capabilities produce identical stable_prefix_sha256.

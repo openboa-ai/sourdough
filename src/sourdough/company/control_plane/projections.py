@@ -87,12 +87,13 @@ def _agent_live_status(
     agent: Mapping[str, Any],
     *,
     company_paused: bool,
+    agent_paused: bool = False,
     running_row: Mapping[str, Any] | None,
     waiting_row: Mapping[str, Any] | None,
 ) -> tuple[str, str]:
     if agent["status"] == "retired":
         return ("archived", "sleeping")
-    if company_paused:
+    if company_paused or agent_paused:
         return ("paused", "sleeping")
     if running_row is not None:
         return ("working", "working")
@@ -197,8 +198,18 @@ def build_agents_graph_projection(
     seq = _latest_event_seq(conn, company_id)
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
+    paused_agent_scopes = {
+        str(p["scope_ref"])
+        for p in active_pauses
+        if str(p["scope_ref"]).startswith("agent:")
+    }
     agents = access.list_principals(conn, company_id, kind="agent")
-    all_inbox = inbox.list_inbox(conn, company_id, limit=300)
+    all_inbox = inbox.list_inbox(
+        conn,
+        company_id,
+        states=("running", "batched", "queued", "waiting"),
+        limit=500,
+    )
     all_timers = timers.list_timers(conn, company_id)
     all_subscriptions = events.list_subscriptions(conn, company_id)
     all_artifacts = interactions.list_artifacts(conn, company_id)
@@ -235,6 +246,7 @@ def build_agents_graph_projection(
         live_status, avatar_state = _agent_live_status(
             agent,
             company_paused=company_paused,
+            agent_paused=(f"agent:{aid}" in paused_agent_scopes),
             running_row=running,
             waiting_row=waiting,
         )
@@ -342,7 +354,22 @@ def build_agent_detail_projection(
     agent = access.get_principal(conn, company_id, agent_id)
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
-    agent_inbox = inbox.list_inbox(conn, company_id, agent_id=agent_id, limit=100)
+    agent_paused = any(p["scope_ref"] == f"agent:{agent_id}" for p in active_pauses)
+    active_inbox = inbox.list_inbox(
+        conn,
+        company_id,
+        agent_id=agent_id,
+        states=("running", "batched", "queued", "waiting"),
+        limit=200,
+    )
+    recent_inbox = inbox.list_inbox(conn, company_id, agent_id=agent_id, limit=100)
+    seen_item_ids: set[str] = set()
+    agent_inbox: list[dict[str, Any]] = []
+    for row_item in (*active_inbox, *recent_inbox):
+        iid = str(row_item["item_id"])
+        if iid not in seen_item_ids:
+            seen_item_ids.add(iid)
+            agent_inbox.append(row_item)
     agent_timers = timers.list_timers(conn, company_id, owner_id=agent_id)
     agent_subs = events.list_subscriptions(conn, company_id, agent_id=agent_id)
     grants = access.list_active_grants(conn, company_id, agent_id, now_ns=now)
@@ -368,6 +395,7 @@ def build_agent_detail_projection(
     live_status, avatar_state = _agent_live_status(
         agent,
         company_paused=company_paused,
+        agent_paused=agent_paused,
         running_row=running,
         waiting_row=waiting,
     )
@@ -635,7 +663,17 @@ def build_approvals_projection(
     principals = {
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }
-    all_approvals = interactions.list_approvals(conn, company_id, limit=200)
+    open_approvals = interactions.list_approvals(
+        conn, company_id, status="open", limit=500
+    )
+    recent_approvals = interactions.list_approvals(conn, company_id, limit=200)
+    seen_apr_ids: set[str] = set()
+    all_approvals: list[dict[str, Any]] = []
+    for apr_row in (*open_approvals, *recent_approvals):
+        aid = str(apr_row["approval_id"])
+        if aid not in seen_apr_ids:
+            seen_apr_ids.add(aid)
+            all_approvals.append(apr_row)
 
     def _to_item(a: Mapping[str, Any]) -> dict[str, Any]:
         author = principals.get(str(a["requester_id"]))

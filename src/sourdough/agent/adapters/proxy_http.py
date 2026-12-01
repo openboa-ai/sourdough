@@ -201,6 +201,10 @@ class CompanyProxyAdapter:
                     tools=flush_tools,
                 )
             )
+        except urllib.error.HTTPError as exc:
+            if exc.code == 423:
+                return 0, 0, 0, -423
+            return 0, 0, 0, 0
         except Exception:  # noqa: BLE001
             return 0, 0, 0, 0
 
@@ -221,8 +225,10 @@ class CompanyProxyAdapter:
                 if not isinstance(args, dict):
                     args = {}
                 call_id = str(tc.get("id") or f"flush-{uuid4().hex[:10]}")
-                gateway.call(action, args, call_id=call_id)
+                resp = gateway.call(action, args, call_id=call_id)
                 calls_made += 1
+                if not resp.ok and resp.code in ("paused", "run_fenced"):
+                    return in_tok, cached_tok, out_tok, -423
         return in_tok, cached_tok, out_tok, calls_made
 
     def run_shift(
@@ -328,26 +334,56 @@ class CompanyProxyAdapter:
                 total_in += f_in
                 total_cached += f_cached
                 total_out += f_out
+                if f_calls == -423:
+                    return AdapterTurnOutput(
+                        status="interrupted",
+                        input_tokens=total_in,
+                        cached_input_tokens=total_cached,
+                        output_tokens=total_out,
+                        cost_minor=estimate_model_cost_minor(
+                            binding.model,
+                            input_tokens=total_in,
+                            cached_input_tokens=total_cached,
+                            output_tokens=total_out,
+                        ),
+                        error_code="paused",
+                        tool_calls_made=tool_calls_made,
+                        messages=_delta_messages(),
+                        compaction_events=tuple(compaction_events),
+                    )
                 tool_calls_made += f_calls
 
                 older_slice = dynamic_messages[:cut_idx]
                 retained_slice = dynamic_messages[cut_idx:]
                 open_receipts = extract_open_receipts(dynamic_messages)
                 active_tasks = extract_active_task_refs(dynamic_messages)
-                compacted_through = max(
+                prev_compacted_through = max(
                     (
-                        int(m["_sourdough_persisted_seq"])
+                        int(m["_sourdough_compacted_through_seq"])
                         for m in older_slice
-                        if isinstance(m.get("_sourdough_persisted_seq"), int)
+                        if isinstance(m.get("_sourdough_compacted_through_seq"), int)
                     ),
                     default=0,
+                )
+                compacted_through = max(
+                    prev_compacted_through,
+                    max(
+                        (
+                            int(m["_sourdough_persisted_seq"])
+                            for m in older_slice
+                            if isinstance(m.get("_sourdough_persisted_seq"), int)
+                        ),
+                        default=0,
+                    ),
                 )
                 summary_md = summarize_turns_deterministic(
                     older_slice,
                     open_receipts=open_receipts,
                     active_tasks=active_tasks,
                 )
-                checkpoint_msg = make_summary_checkpoint_message(summary_md)
+                checkpoint_msg = make_summary_checkpoint_message(
+                    summary_md, compacted_through_seq=compacted_through
+                )
                 dynamic_messages = [checkpoint_msg, *retained_slice]
                 tokens_after = estimate_context_tokens(
                     dynamic_messages,
@@ -431,6 +467,23 @@ class CompanyProxyAdapter:
                         output_tokens=total_out,
                     ),
                     error_code="proxy_unreachable",
+                    tool_calls_made=tool_calls_made,
+                    messages=_delta_messages(),
+                    compaction_events=tuple(compaction_events),
+                )
+            except (json.JSONDecodeError, ValueError):
+                return AdapterTurnOutput(
+                    status="transient_error",
+                    input_tokens=total_in,
+                    cached_input_tokens=total_cached,
+                    output_tokens=total_out,
+                    cost_minor=estimate_model_cost_minor(
+                        binding.model,
+                        input_tokens=total_in,
+                        cached_input_tokens=total_cached,
+                        output_tokens=total_out,
+                    ),
+                    error_code="invalid_proxy_response",
                     tool_calls_made=tool_calls_made,
                     messages=_delta_messages(),
                     compaction_events=tuple(compaction_events),
@@ -577,6 +630,7 @@ class CompanyProxyAdapter:
                 cached_input_tokens=total_cached,
                 output_tokens=total_out,
             ),
+            error_code="max_turns_reached",
             tool_calls_made=tool_calls_made,
             messages=_delta_messages(),
             compaction_events=tuple(compaction_events),
