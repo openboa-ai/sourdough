@@ -139,6 +139,19 @@ describe("Board Client governance & observability UI", () => {
           author_id: "agent-founder",
           updated_at_ns: 1_796_000_000_000_000_000,
         },
+        {
+          artifact_id: "skill:co-gov:daily-brief",
+          slug: "daily-brief",
+          title: "Daily Brief",
+          scope_kind: "company",
+          visibility: "company",
+          channel_id: null,
+          channel_name: null,
+          revision: 1,
+          status: "active",
+          author_id: "agent-founder",
+          updated_at_ns: 1_796_000_000_000_000_000,
+        },
       ],
       delegated_hr_custody: {
         board_can_retire: false,
@@ -189,18 +202,29 @@ describe("Board Client governance & observability UI", () => {
       </Providers>
     );
 
-    const skillsTab = await screen.findByRole("tab", { name: /Shared Skills \(1\)/i });
+    const skillsTab = await screen.findByRole("tab", { name: /Shared Skills \(2\)/i });
     fireEvent.click(skillsTab);
 
     expect(await screen.findByText("Alpha Check")).toBeTruthy();
     expect(screen.getByText("Project · alpha-ops")).toBeTruthy();
+    expect(screen.getByText("Daily Brief")).toBeTruthy();
 
-    const rbBtn = screen.getByRole("button", { name: "Roll back" });
-    fireEvent.click(rbBtn);
-
+    const rbButtons = screen.getAllByRole("button", { name: "Roll back" });
+    expect(rbButtons.length).toBe(2);
+    fireEvent.click(rbButtons[0]);
     expect(
       await screen.findByText(/Roll back shared skill "alpha-check"\?/i)
     ).toBeTruthy();
+
+    // Switching directly to another active skill must re-latch confirmation cleanly.
+    fireEvent.click(rbButtons[1]);
+    expect(
+      await screen.findByText(/Roll back shared skill "daily-brief"\?/i)
+    ).toBeTruthy();
+    const reasonInput = screen.getByPlaceholderText(/Reason for rolling back/i);
+    fireEvent.change(reasonInput, { target: { value: "Supersede daily brief" } });
+    const confirmBtn = screen.getByRole("button", { name: "Confirm Skill Rollback" });
+    expect((confirmBtn as HTMLButtonElement).disabled).toBe(false);
     expect(fetchMock).toHaveBeenCalled();
   });
 

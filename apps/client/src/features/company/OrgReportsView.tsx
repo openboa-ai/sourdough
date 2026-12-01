@@ -492,6 +492,7 @@ export function OrgReportsView() {
                   />
                   {skillRollbackDecision && rollbackSkill ? (
                     <ControlledInlineConfirm
+                      key={`${rollbackSkill.slug}:${rollbackSkill.revision}`}
                       open={Boolean(rollbackSkill)}
                       decision={skillRollbackDecision}
                       pending={outbox.lifecycle === "submitting"}

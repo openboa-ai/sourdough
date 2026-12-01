@@ -623,6 +623,42 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
         )
         self.assertGreaterEqual(len(fts["matches"]), 1)
 
+    def test_desk_rollback_sanitizes_private_filenames_on_corrupt_snapshot_error(
+        self,
+    ) -> None:
+        """Corrupt snapshot errors must never leak private Desk filenames into Board responses or receipts."""
+        bad_snap = (
+            self.founder_desk
+            / ".harness"
+            / "versions"
+            / "1796000004_corrupt"
+            / "memory"
+            / "topics"
+        )
+        bad_snap.mkdir(parents=True, exist_ok=True)
+        (bad_snap / "confidential-acquisition.md").write_bytes(b"\xff\xfe\x00\x80")
+
+        res = self.gateway.call(
+            self.board,
+            "desk.rollback_memory",
+            {
+                "agent_id": self.founder_id,
+                "version_id": "1796000004_corrupt",
+                "reason": "Test error sanitization",
+            },
+            call_id="cmd-rb-corrupt-snap",
+        )
+        self.assertFalse(res.ok)
+        self.assertNotIn("confidential-acquisition", str(res.error_message or ""))
+        row = self.conn.execute(
+            "SELECT response_redacted_json FROM gateway_call WHERE call_id = ?",
+            ("cmd-rb-corrupt-snap",),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertNotIn(
+            "confidential-acquisition", str(row["response_redacted_json"] or "")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

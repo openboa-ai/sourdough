@@ -1426,12 +1426,26 @@ class CompanyGateway:
                 memory_index_op = ("remove", desk_root, str(desk_data["path"]))
             elif action == "desk.rollback_memory":
                 target_agent_id = str(args["agent_id"]).strip()
-                rb = desk_fs.rollback_memory_snapshot(
-                    desk_root,
-                    str(args["version_id"]).strip(),
-                    call_id=call_id,
-                    now_ns=now_ns,
-                )
+                target_version_id = str(args["version_id"]).strip()
+                try:
+                    rb = desk_fs.rollback_memory_snapshot(
+                        desk_root,
+                        target_version_id,
+                        call_id=call_id,
+                        now_ns=now_ns,
+                    )
+                except DomainRefused as exc:
+                    if str(exc).startswith("Unknown Dream memory snapshot version:"):
+                        raise DomainRefused(
+                            f"Unknown Dream memory snapshot version: {target_version_id!r}"
+                        ) from None
+                    raise DomainRefused(
+                        "Desk memory rollback failed due to an invalid or unreadable snapshot file"
+                    ) from None
+                except OSError:
+                    raise DomainRefused(
+                        "Desk memory rollback failed due to a filesystem error"
+                    ) from None
                 desk_data = {
                     "agent_id": target_agent_id,
                     "version_id": rb["version_id"],
@@ -2631,13 +2645,13 @@ class CompanyGateway:
                 if desk_root is not None:
                     try:
                         recovered_ver = desk_fs.recover_pending_memory_commit(desk_root)
-                    except Exception as exc:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001
                         results.append(
                             {
                                 "call_id": call_id_str,
                                 "action": action,
                                 "status": "still_unknown",
-                                "error": self._vault.scrub_text(str(exc))[:200],
+                                "error": "pending_commit_recovery_failed",
                             }
                         )
                         continue
