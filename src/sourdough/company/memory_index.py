@@ -20,6 +20,7 @@ import re
 import sqlite3
 import threading
 import weakref
+from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic, time_ns
@@ -29,6 +30,7 @@ from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import InboxItem, RunOutcome
 from ..foundation.logging_utils import get_logger, log_scrubbed
+from ..foundation.patterns import session_batch_thread_key
 from ..foundation.storage.db import connect_sqlite, write_tx
 from ..foundation.storage.schema import load_memory_fts_schema_sql
 from .vault import CompanyVault
@@ -108,6 +110,8 @@ def chunk_markdown_lines(
 ) -> list[tuple[int, int, int, str, str]]:
     """Split markdown text into 40-line chunks with 5-line overlap (stride 35).
 
+    Daily episodic logs (memory/YYYY-MM-DD.md) are split on ``## [`` episode boundaries so
+    no chunk or FTS5 snippet ever straddles a restricted members-only episode and a public episode.
     Returns list of (chunk_index, line_start, line_end, title, content) using 1-based line numbers.
     """
     lines = text.splitlines()
@@ -124,8 +128,31 @@ def chunk_markdown_lines(
         heading_at_line.append(active_heading)
 
     chunks: list[tuple[int, int, int, str, str]] = []
-    start = 0
     chunk_index = 0
+
+    if relpath.startswith("memory/") and relpath.count("/") == 1:
+        sections = desk_fs.split_daily_log_sections(text)
+        for sec_start, sec_end, _sec_text in sections:
+            start = sec_start - 1
+            limit_end = min(sec_end, total)
+            while start < limit_end:
+                end = min(start + CHUNK_LINES, limit_end)
+                heading = heading_at_line[start]
+                if not heading:
+                    for idx in range(start, end):
+                        if heading_at_line[idx]:
+                            heading = heading_at_line[idx]
+                            break
+                title = f"{relpath} | {heading}" if heading else relpath
+                chunk_body = "\n".join(lines[start:end])
+                chunks.append((chunk_index, start + 1, end, title, chunk_body))
+                chunk_index += 1
+                if end >= limit_end:
+                    break
+                start += CHUNK_STRIDE
+        return chunks
+
+    start = 0
     while start < total:
         end = min(start + CHUNK_LINES, total)
         heading = heading_at_line[start]
@@ -568,8 +595,13 @@ class MemoryIndexStore:
         prefix: str = "",
         limit: int = 10,
         timeout_seconds: float = SEARCH_EXECUTION_DEADLINE_SECONDS,
+        excluded_paths: frozenset[str] = frozenset(),
+        filter_restricted_daily: bool = False,
+        restricted_daily_refs: frozenset[str] = frozenset(),
+        restricted_daily_thread_keys: frozenset[str] = frozenset(),
+        allowed_daily_thread_key: str | None = None,
     ) -> dict[str, Any]:
-        """Reconcile Desk drift and run BM25 FTS5 search scoped strictly to (company_id, principal_id)."""
+        """Reconcile Desk drift and run BM25 FTS5 search scoped strictly to (company_id, principal_id) and audience."""
         if not isinstance(query, str):
             raise DomainRefused("desk.search query must be a string")
         if len(query.encode("utf-8")) > SEARCH_QUERY_MAX_BYTES:
@@ -602,6 +634,39 @@ class MemoryIndexStore:
         db_path = self.db_path_for(company_id)
         tokens = _extract_fts5_tokens(query)
         and_expr = sanitize_fts5_query(query, operator="AND")
+        daily_filtering = bool(
+            filter_restricted_daily
+            or restricted_daily_refs
+            or restricted_daily_thread_keys
+        )
+        filtering_active = bool(excluded_paths or daily_filtering)
+        fetch_limit = min(200, max(limit, limit * 4)) if filtering_active else limit
+        daily_cache: dict[str, str] = {}
+
+        def _is_match_allowed(item_match: Mapping[str, Any]) -> bool:
+            rel = str(item_match.get("path") or "")
+            if rel in excluded_paths:
+                return False
+            if daily_filtering and rel.startswith("memory/") and rel.count("/") == 1:
+                text = daily_cache.get(rel)
+                if text is None:
+                    try:
+                        text = desk_fs.read_text_strict(
+                            desk_root, desk_root / rel, label=rel
+                        )
+                    except (DomainRefused, OSError):
+                        return False
+                    daily_cache[rel] = text
+                if desk_fs.daily_log_line_range_is_restricted(
+                    text,
+                    line_start=int(item_match.get("line_start") or 1),
+                    line_end=int(item_match.get("line_end") or 1),
+                    restricted_resource_refs=restricted_daily_refs,
+                    restricted_thread_keys=restricted_daily_thread_keys,
+                    allowed_thread_key=allowed_daily_thread_key,
+                ):
+                    return False
+            return True
 
         def _execute(conn: sqlite3.Connection) -> dict[str, Any]:
             indexed_files = self._reconcile_drift_locked(
@@ -610,15 +675,16 @@ class MemoryIndexStore:
             if not and_expr:
                 return {"matches": [], "indexed_files": indexed_files}
             deadline = monotonic() + max(0.0, float(timeout_seconds))
-            matches = self._run_match_query(
+            raw_matches = self._run_match_query(
                 conn,
                 company_id=company_id,
                 principal_id=principal_id,
                 match_expr=and_expr,
                 prefix=clean_prefix,
-                limit=limit,
+                limit=fetch_limit,
                 deadline_monotonic=deadline,
             )
+            matches = [m for m in raw_matches if _is_match_allowed(m)][:limit]
             if len(matches) < limit and len(tokens) > 1:
                 or_expr = sanitize_fts5_query(query, operator="OR")
                 if or_expr and or_expr != and_expr:
@@ -631,10 +697,12 @@ class MemoryIndexStore:
                         principal_id=principal_id,
                         match_expr=or_expr,
                         prefix=clean_prefix,
-                        limit=limit,
+                        limit=fetch_limit,
                         deadline_monotonic=deadline,
                     )
                     for item in fallback:
+                        if not _is_match_allowed(item):
+                            continue
                         key = (item["path"], item["line_start"], item["line_end"])
                         if key not in seen:
                             seen.add(key)
@@ -671,11 +739,122 @@ class MemoryIndexStore:
                     conn.close()
 
 
+def collect_channel_visibility_scope(
+    conn: sqlite3.Connection, company_id: str
+) -> tuple[list[str], list[str], list[str]]:
+    """Return (company_thread_keys, restricted_thread_keys, restricted_resource_refs) for a company."""
+    rows = conn.execute(
+        "SELECT channel_id, visibility FROM channel WHERE company_id = ?",
+        (company_id,),
+    ).fetchall()
+    allowed_keys: set[str] = set()
+    restricted_keys: set[str] = set()
+    restricted_refs: set[str] = set()
+    for row in rows:
+        ch_id = str(row["channel_id"] or "").strip()
+        if not ch_id:
+            continue
+        ref = f"channel:{ch_id}"
+        tk = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=ref,
+            payload={},
+            run_id="scope",
+        )
+        vis = str(row["visibility"] or "members").strip()
+        if vis == "company":
+            allowed_keys.add(tk)
+        else:
+            restricted_keys.add(tk)
+            restricted_refs.add(ref)
+    return sorted(allowed_keys), sorted(restricted_keys), sorted(restricted_refs)
+
+
+def resolve_item_channel_scope(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    topic: str,
+    resource_ref: str,
+    payload: Mapping[str, Any] | None,
+    bundled_events: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, str | None, str | None]:
+    """Resolve an item's effective channel audience: ('members'|'company'|'internal', thread_key, channel_ref)."""
+    rows = conn.execute(
+        "SELECT channel_id, visibility FROM channel WHERE company_id = ?",
+        (company_id,),
+    ).fetchall()
+    by_tk: dict[str, tuple[str, str]] = {}
+    by_ref: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        ch_id = str(row["channel_id"] or "").strip()
+        if not ch_id:
+            continue
+        ref = f"channel:{ch_id}"
+        vis = str(row["visibility"] or "members").strip()
+        tk = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=ref,
+            payload={},
+            run_id="scope",
+        )
+        by_tk[tk] = (vis, ref)
+        by_ref[ref] = (vis, tk)
+
+    candidates: list[tuple[str, str, Mapping[str, Any] | None]] = [
+        (topic, resource_ref, payload)
+    ]
+    for ev in bundled_events:
+        if isinstance(ev, Mapping):
+            ev_pl = ev.get("payload")
+            candidates.append(
+                (
+                    str(ev.get("topic") or ""),
+                    str(ev.get("resource_ref") or ""),
+                    ev_pl if isinstance(ev_pl, Mapping) else None,
+                )
+            )
+
+    matched_company: tuple[str, str] | None = None
+    for c_topic, c_ref, c_payload in candidates:
+        tk = session_batch_thread_key(
+            topic=c_topic, resource_ref=c_ref, payload=c_payload
+        )
+        if tk and tk in by_tk:
+            vis, ref = by_tk[tk]
+            if vis != "company":
+                return "members", tk, ref
+            if matched_company is None:
+                matched_company = (tk, ref)
+        elif c_ref in by_ref:
+            vis, ref_tk = by_ref[c_ref]
+            if vis != "company":
+                return "members", ref_tk, c_ref
+            if matched_company is None:
+                matched_company = (ref_tk, c_ref)
+        elif tk and tk.startswith("ch_"):
+            # Fail-closed: unknown or deleted channel thread key is never treated as company-wide.
+            return "members", tk, c_ref if c_ref.startswith("channel:") else None
+        elif c_ref.startswith("channel:"):
+            unknown_tk = desk_fs.derive_thread_key(
+                topic="message:posted",
+                resource_ref=c_ref,
+                payload={},
+                run_id="scope",
+            )
+            return "members", unknown_tk, c_ref
+
+    if matched_company is not None:
+        return "company", matched_company[0], matched_company[1]
+    return "internal", None, None
+
+
 def format_shift_episode(
     item: InboxItem,
     outcome: RunOutcome,
     *,
     occurred_at_ns: int,
+    restricted_scope_thread_key: str | None = None,
 ) -> tuple[str, str]:
     """Return (utc_date_iso, markdown_entry) for one completed/terminal shift at zero LLM cost."""
     dt = datetime.datetime.fromtimestamp(
@@ -684,17 +863,22 @@ def format_shift_episode(
     utc_date = dt.strftime("%Y-%m-%d")
     utc_time = dt.strftime("%H:%M:%SZ")
 
-    raw_text = (outcome.final_text or "").strip()
-    if raw_text:
-        collapsed = " ".join(raw_text.split())
-        outcome_line = collapsed[:600]
-    else:
-        outcome_line = "(no text output)"
-
     resource = item.resource_ref or "company"
+    if restricted_scope_thread_key:
+        outcome_line = "(omitted: members-only channel shift; retained in channel session transcript)"
+        scope_meta = f" · Scope: members-only · Origin: `{restricted_scope_thread_key}`"
+    else:
+        raw_text = (outcome.final_text or "").strip()
+        if raw_text:
+            collapsed = " ".join(raw_text.split())
+            outcome_line = collapsed[:600]
+        else:
+            outcome_line = "(no text output)"
+        scope_meta = ""
+
     entry = (
         f"## [{utc_time}] {item.topic} (run:{item.run_id}, status:{outcome.status})\n"
-        f"- Event: `{item.event_id}` · Correlation: `{item.correlation_id}` · Resource: `{resource}`\n"
+        f"- Event: `{item.event_id}` · Correlation: `{item.correlation_id}` · Resource: `{resource}`{scope_meta}\n"
         f"- Tool calls: {int(outcome.tool_calls_made)} · "
         f"Tokens: in={int(outcome.input_tokens)}/cached={int(outcome.cached_input_tokens)}/out={int(outcome.output_tokens)} · "
         f"Cost: {int(outcome.cost_minor)} {outcome.currency}\n"
@@ -710,10 +894,16 @@ def append_shift_episode(
     outcome: RunOutcome,
     vault: CompanyVault,
     occurred_at_ns: int | None = None,
+    restricted_scope_thread_key: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Scrub and append a deterministic $0 shift episode to memory/YYYY-MM-DD.md (without FTS5 sync)."""
     ts = occurred_at_ns if occurred_at_ns is not None else time_ns()
-    utc_date, raw_entry = format_shift_episode(item, outcome, occurred_at_ns=ts)
+    utc_date, raw_entry = format_shift_episode(
+        item,
+        outcome,
+        occurred_at_ns=ts,
+        restricted_scope_thread_key=restricted_scope_thread_key,
+    )
     scrubbed_entry = vault.scrub_text(desk_fs.strip_invisible_control_chars(raw_entry))
     relpath = f"memory/{utc_date}.md"
     result = desk_fs.append_private_file(desk_root, relpath, scrubbed_entry)
@@ -760,10 +950,16 @@ __all__ = [
     "CHUNK_LINES",
     "CHUNK_OVERLAP",
     "CHUNK_STRIDE",
+    "SEARCH_EXECUTION_DEADLINE_SECONDS",
+    "SEARCH_MAX_TERMS",
+    "SEARCH_PREFIX_MAX_BYTES",
+    "SEARCH_QUERY_MAX_BYTES",
     "MemoryIndexStore",
     "append_shift_episode",
     "chunk_markdown_lines",
+    "collect_channel_visibility_scope",
     "format_shift_episode",
     "record_shift_episode",
+    "resolve_item_channel_scope",
     "sanitize_fts5_query",
 ]

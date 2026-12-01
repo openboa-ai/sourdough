@@ -4637,11 +4637,12 @@ class Phase1HardeningTests(unittest.TestCase):
             self.founder_desk, "MEMORY.md", "# Index\n- Baseline note\n"
         )
 
-        allowed_keys, restricted_refs = dreaming._collect_dream_channel_scope(  # noqa: SLF001
-            self.conn, self.cid
+        allowed_keys, restricted_keys, restricted_refs = (
+            dreaming._collect_dream_channel_scope(self.conn, self.cid)  # noqa: SLF001
         )
         self.assertIn(gen_key, allowed_keys)
         self.assertNotIn(priv_key, allowed_keys)
+        self.assertIn(priv_key, restricted_keys)
         self.assertIn(f"channel:{priv_cid}", restricted_refs)
         self.assertNotIn(f"channel:{gen_cid}", restricted_refs)
 
@@ -4746,6 +4747,368 @@ class Phase1HardeningTests(unittest.TestCase):
         self.assertFalse(
             any(p.startswith(".harness/sessions/ch_") for p in staged_fail_closed),
             staged_fail_closed,
+        )
+
+    def test_pr213_r12_members_only_approval_episodes_and_gateway_desk_retrieval_isolation(
+        self,
+    ) -> None:
+        """PR #213 R12 (P1 + Security): members-only shift & approval episodes omit confidential outcomes and desk.search/read/list enforce channel audience."""
+        from sourdough.company import dreaming, interactions
+
+        with write_tx(self.conn):
+            priv_ch = interactions.ensure_channel(
+                self.conn,
+                self.cid,
+                kind="project",
+                name="members-secret",
+                visibility="members",
+                members=(self.board_id, self.founder_id),
+                created_by=self.board_id,
+            )
+        priv_cid = str(priv_ch["channel_id"])
+        gen_ch = self.conn.execute(
+            "SELECT channel_id FROM channel WHERE company_id = ? AND visibility = 'company' ORDER BY channel_id LIMIT 1",
+            (self.cid,),
+        ).fetchone()
+        assert gen_ch is not None
+        gen_cid = str(gen_ch["channel_id"])
+        priv_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=f"channel:{priv_cid}",
+            payload={},
+            run_id="r",
+        )
+        t0 = time_ns()
+
+        # 1. Execute a members-only channel shift AND a members-only-origin approval:decided shift via CompanyDispatcher.
+        #    Inside the members-only shift, write memory/topics/priv-note.md (allowed & tagged) and attempt MEMORY.md + daily log (denied!).
+        mem_write_res: list[Any] = []
+        daily_write_res: list[Any] = []
+        topic_write_res: list[Any] = []
+
+        def _shift_script(
+            item: InboxItem, gw: Any, _d: Any, _b: Any, _c: Any
+        ) -> AdapterTurnOutput:
+            if item.resource_ref == f"channel:{priv_cid}":
+                mem_write_res.append(
+                    gw.call(
+                        "desk.write",
+                        {"path": "MEMORY.md", "content": "LEAK_GLOBAL"},
+                        call_id="c-priv-mem",
+                    )
+                )
+                daily_write_res.append(
+                    gw.call(
+                        "desk.write",
+                        {
+                            "path": "memory/2026-12-01.md",
+                            "content": "LEAK_DAILY_DIRECT",
+                            "mode": "append",
+                        },
+                        call_id="c-priv-daily",
+                    )
+                )
+                topic_write_res.append(
+                    gw.call(
+                        "desk.write",
+                        {
+                            "path": "memory/topics/priv-note.md",
+                            "content": "# Private Plan\nPRIVATE_TOPIC_MARKER_777\n",
+                        },
+                        call_id="c-priv-topic",
+                    )
+                )
+                return AdapterTurnOutput(
+                    status="completed",
+                    final_text="CONFIDENTIAL_CHANNEL_OUTCOME_888",
+                )
+            if item.topic == "approval:decided":
+                return AdapterTurnOutput(
+                    status="completed",
+                    final_text="CONFIDENTIAL_APPROVAL_OUTCOME_999",
+                )
+            return AdapterTurnOutput(
+                status="completed", final_text="PUBLIC_SHIFT_OK_111"
+            )
+
+        reg = AdapterRegistry()
+        reg.register(ScriptedAdapter(_shift_script), name="openai_api")
+        disp = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.cid,
+            gateway=self.gateway,
+            runner=AgentRunner(registry=reg),
+            desk_opener=LocalDeskHandle.open_for_run,
+            vault=self.vault,
+            store_dir=self.root,
+        )
+
+        with write_tx(self.conn):
+            ev1 = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref=f"channel:{priv_cid}",
+                target_ids=(self.founder_id,),
+                correlation_id="c-priv-1",
+                payload={"body": "secret work"},
+                occurred_at_ns=t0,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev1["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref=f"channel:{priv_cid}",
+                payload={"body": "secret work"},
+                correlation_id="c-priv-1",
+                now_ns=t0,
+            )
+        disp.step(agent_id=self.founder_id, now_ns=t0 + 1)
+
+        # Writing global MEMORY.md or shared daily log from a members-only shift MUST be denied; topic note succeeds & is scoped!
+        self.assertEqual(len(mem_write_res), 1)
+        self.assertFalse(mem_write_res[0].ok)
+        self.assertEqual(mem_write_res[0].code, "policy_denied")
+        self.assertEqual(len(daily_write_res), 1)
+        self.assertFalse(daily_write_res[0].ok)
+        self.assertEqual(daily_write_res[0].code, "policy_denied")
+        self.assertEqual(len(topic_write_res), 1)
+        self.assertTrue(topic_write_res[0].ok, topic_write_res[0])
+
+        # Approval originating in priv_ch runs with Resource: approval:apr-priv-1.
+        with write_tx(self.conn):
+            ev2 = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="approval:decided",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="approval:apr-priv-1",
+                target_ids=(self.founder_id,),
+                correlation_id="c-priv-1",
+                payload={
+                    "approval_id": "apr-priv-1",
+                    "decision": "approve",
+                    "request_payload": {"_origin_thread_key": priv_key},
+                },
+                occurred_at_ns=t0 + 10,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev2["event_id"],
+                topic="approval:decided",
+                priority_tier=1,
+                resource_ref="approval:apr-priv-1",
+                payload={
+                    "event_payload": {
+                        "approval_id": "apr-priv-1",
+                        "decision": "approve",
+                        "request_payload": {"_origin_thread_key": priv_key},
+                    }
+                },
+                correlation_id="c-priv-1",
+                now_ns=t0 + 10,
+            )
+        disp.step(agent_id=self.founder_id, now_ns=t0 + 11)
+
+        # Public shift runs on company-visible channel.
+        with write_tx(self.conn):
+            ev3 = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref=f"channel:{gen_cid}",
+                target_ids=(self.founder_id,),
+                correlation_id="c-pub-1",
+                payload={"body": "public work"},
+                occurred_at_ns=t0 + 20,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev3["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref=f"channel:{gen_cid}",
+                payload={"body": "public work"},
+                correlation_id="c-pub-1",
+                now_ns=t0 + 20,
+            )
+        disp.step(agent_id=self.founder_id, now_ns=t0 + 21)
+
+        # Verify daily log omitted BOTH confidential outcomes while preserving public outcome!
+        ep_files = sorted((self.founder_desk / "memory").glob("20*.md"))
+        self.assertEqual(len(ep_files), 1)
+        daily_rel = f"memory/{ep_files[0].name}"
+        daily_text = ep_files[0].read_text(encoding="utf-8")
+        self.assertNotIn("CONFIDENTIAL_CHANNEL_OUTCOME_888", daily_text)
+        self.assertNotIn("CONFIDENTIAL_APPROVAL_OUTCOME_999", daily_text)
+        self.assertIn("Scope: members-only", daily_text)
+        self.assertIn("PUBLIC_SHIFT_OK_111", daily_text)
+
+        # Also inject a pre-existing legacy private daily log line to prove defense-in-depth redaction on desk.search/read!
+        desk_fs.append_private_file(
+            self.founder_desk,
+            daily_rel,
+            f"## [10:15:00Z] approval:decided (run:run-legacy, status:completed)\n"
+            f"- Event: `ev-leg` · Correlation: `c-leg` · Resource: `approval:apr-leg` · Origin: `{priv_key}`\n"
+            f"- Outcome: LEGACY_APPROVAL_SECRET_555\n",
+        )
+
+        # 2. Active PUBLIC shift calls desk.search / desk.read / desk.list -> ZERO private leakage!
+        with write_tx(self.conn):
+            ev_pub_q = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref=f"channel:{gen_cid}",
+                target_ids=(self.founder_id,),
+                correlation_id="c-pub-q",
+                payload={"body": "search desk"},
+                occurred_at_ns=t0 + 30,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev_pub_q["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref=f"channel:{gen_cid}",
+                payload={"body": "search desk"},
+                correlation_id="c-pub-q",
+                now_ns=t0 + 30,
+            )
+            pub_claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=t0 + 31
+            )
+        assert pub_claimed is not None
+        pub_item, _ = pub_claimed
+        pub_actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=pub_item.run_id,
+            fencing_token=pub_item.fencing_token,
+        )
+
+        s_priv_topic = self.gateway.call(
+            pub_actor,
+            "desk.search",
+            {"query": "PRIVATE_TOPIC_MARKER_777"},
+            call_id="c-pub-s1",
+        )
+        self.assertTrue(s_priv_topic.ok)
+        self.assertEqual(s_priv_topic.data["matches"], [])
+
+        s_leg_apr = self.gateway.call(
+            pub_actor,
+            "desk.search",
+            {"query": "LEGACY_APPROVAL_SECRET_555"},
+            call_id="c-pub-s2",
+        )
+        self.assertTrue(s_leg_apr.ok)
+        self.assertEqual(s_leg_apr.data["matches"], [])
+
+        s_pub_ok = self.gateway.call(
+            pub_actor,
+            "desk.search",
+            {"query": "PUBLIC_SHIFT_OK_111"},
+            call_id="c-pub-s3",
+        )
+        self.assertTrue(s_pub_ok.ok)
+        self.assertGreaterEqual(len(s_pub_ok.data["matches"]), 1)
+
+        r_priv_topic = self.gateway.call(
+            pub_actor,
+            "desk.read",
+            {"path": "memory/topics/priv-note.md"},
+            call_id="c-pub-r1",
+        )
+        self.assertFalse(r_priv_topic.ok)
+        self.assertEqual(r_priv_topic.code, "policy_denied")
+
+        r_daily_pub = self.gateway.call(
+            pub_actor, "desk.read", {"path": daily_rel}, call_id="c-pub-r2"
+        )
+        self.assertTrue(r_daily_pub.ok)
+        self.assertIn("PUBLIC_SHIFT_OK_111", r_daily_pub.data["content"])
+        self.assertNotIn("LEGACY_APPROVAL_SECRET_555", r_daily_pub.data["content"])
+
+        l_pub = self.gateway.call(pub_actor, "desk.list", {}, call_id="c-pub-l1")
+        self.assertTrue(l_pub.ok)
+        self.assertNotIn(
+            "memory/topics/priv-note.md",
+            [e["path"] for e in l_pub.data["entries"]],
+        )
+
+        # 3. Dream staging omits BOTH the legacy approval-origin secret AND priv-note.md,
+        #    and leaves priv-note.md intact on live Desk after Dream commit!
+        allowed_k, restricted_k, restricted_r = dreaming._collect_dream_channel_scope(  # noqa: SLF001
+            self.conn, self.cid
+        )
+        staged_daily_r12: list[str] = []
+        staged_list_r12: list[str] = []
+
+        def _dream_r12(
+            _it: Any, gw: Any, _d: Any, _b: Any, _c: Any
+        ) -> AdapterTurnOutput:
+            lst = gw.call("stage.list", {}, call_id="sl-r12")
+            assert lst.ok
+            staged_list_r12.extend(e["path"] for e in lst.data["entries"])
+            rd = gw.call("stage.read", {"path": daily_rel}, call_id="sr-r12")
+            assert rd.ok
+            staged_daily_r12.append(str(rd.data["content"]))
+            return AdapterTurnOutput(status="completed", final_text="Dream r12 ok")
+
+        d_reg = AdapterRegistry()
+        d_reg.register(ScriptedAdapter(_dream_r12), name="scripted")
+        d_desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-dream-r12")
+        d_out = DreamRunner().run_dream_shift(
+            item=InboxItem(
+                item_id="inb-dr12",
+                company_id=self.cid,
+                agent_id=self.founder_id,
+                event_id="ev-dr12",
+                topic="system:dream_due",
+                priority_tier=4,
+                resource_ref=f"desk:{self.founder_id}",
+                payload={
+                    "event_payload": {
+                        "agent_id": self.founder_id,
+                        "allowed_session_thread_keys": allowed_k,
+                        "restricted_session_thread_keys": restricted_k,
+                        "restricted_resource_refs": restricted_r,
+                    }
+                },
+                correlation_id="corr-dr12",
+                causation_id=None,
+                loop_depth=0,
+                run_id="run-dream-r12",
+                fencing_token=9,
+            ),
+            desk=d_desk,
+            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            adapter_registry=d_reg,
+            cancel_event=threading.Event(),
+        )
+        self.assertEqual(d_out.status, "completed")
+        self.assertNotIn("memory/topics/priv-note.md", staged_list_r12)
+        self.assertNotIn("LEGACY_APPROVAL_SECRET_555", staged_daily_r12[0])
+        self.assertTrue(
+            (self.founder_desk / "memory" / "topics" / "priv-note.md").is_file()
         )
 
 

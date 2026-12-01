@@ -422,10 +422,13 @@ def _iter_daily_episode_files(root: Path) -> list[tuple[str, Path]]:
 def _capture_live_baseline_nolock(
     desk_root: Path,
 ) -> tuple[dict[str, str], int, dict[str, int]]:
-    """Compute (baseline_hashes, pre_non_task_bytes, pre_daily_sizes) for live Desk memory."""
+    """Compute (baseline_hashes, pre_non_task_bytes, pre_daily_sizes) for company-scoped live Desk memory."""
+    scoped_paths = frozenset(desk_fs.read_scope_manifest(desk_root).keys())
     hashes: dict[str, str] = {}
     non_task_bytes = 0
     for rel, path in _iter_mutable_memory_files(desk_root):
+        if rel in scoped_paths:
+            continue
         text = desk_fs.read_text_strict(desk_root, path, label=rel)
         raw = text.encode("utf-8")
         hashes[rel] = sha256(raw).hexdigest()
@@ -442,17 +445,18 @@ def _capture_live_baseline_nolock(
 
 def _extract_dream_scope_from_payload(
     payload: Mapping[str, Any] | None,
-) -> tuple[frozenset[str], frozenset[str]]:
-    """Extract (allowed_session_thread_keys, restricted_resource_refs) from system:dream_due payload."""
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Extract (allowed_session_keys, restricted_session_keys, restricted_resource_refs) from system:dream_due payload."""
     if not isinstance(payload, Mapping):
-        return frozenset(), frozenset()
+        return frozenset(), frozenset(), frozenset()
     inner = (
         payload.get("event_payload")
         if isinstance(payload.get("event_payload"), Mapping)
         else payload
     )
     raw_allowed = inner.get("allowed_session_thread_keys")
-    raw_restricted = inner.get("restricted_resource_refs")
+    raw_restricted_keys = inner.get("restricted_session_thread_keys")
+    raw_restricted_refs = inner.get("restricted_resource_refs")
     allowed = (
         frozenset(
             str(k).strip() for k in raw_allowed if isinstance(k, str) and k.strip()
@@ -460,47 +464,25 @@ def _extract_dream_scope_from_payload(
         if isinstance(raw_allowed, (list, tuple, set, frozenset))
         else frozenset()
     )
-    restricted = (
+    restricted_keys = (
         frozenset(
-            str(r).strip() for r in raw_restricted if isinstance(r, str) and r.strip()
+            str(k).strip()
+            for k in raw_restricted_keys
+            if isinstance(k, str) and k.strip()
         )
-        if isinstance(raw_restricted, (list, tuple, set, frozenset))
+        if isinstance(raw_restricted_keys, (list, tuple, set, frozenset))
         else frozenset()
     )
-    return allowed, restricted
-
-
-def _redact_restricted_daily_episodes(
-    text: str, restricted_resource_refs: frozenset[str]
-) -> str:
-    """Omit members-only channel episode blocks from the read-only Dream staging copy of a daily log."""
-    if not restricted_resource_refs or not text:
-        return text
-    lines = text.splitlines(keepends=True)
-    sections: list[list[str]] = []
-    current: list[str] = []
-    for line in lines:
-        if line.startswith("## [") and current:
-            sections.append(current)
-            current = [line]
-        else:
-            current.append(line)
-    if current:
-        sections.append(current)
-
-    out_parts: list[str] = []
-    for sec in sections:
-        sec_text = "".join(sec)
-        is_restricted = any(
-            f"Resource: `{ref}`" in sec_text for ref in restricted_resource_refs
+    restricted_refs = (
+        frozenset(
+            str(r).strip()
+            for r in raw_restricted_refs
+            if isinstance(r, str) and r.strip()
         )
-        if is_restricted:
-            out_parts.append(
-                "## [REDACTED] restricted members-only channel episode omitted from company-wide Dream consolidation\n"
-            )
-        else:
-            out_parts.append(sec_text)
-    return "".join(out_parts)
+        if isinstance(raw_restricted_refs, (list, tuple, set, frozenset))
+        else frozenset()
+    )
+    return allowed, restricted_keys, restricted_refs
 
 
 def _prepare_staging_snapshot(
@@ -509,9 +491,10 @@ def _prepare_staging_snapshot(
     *,
     last_dream_at_ns: int,
     allowed_session_thread_keys: frozenset[str] = frozenset(),
+    restricted_session_thread_keys: frozenset[str] = frozenset(),
     restricted_resource_refs: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, str], int, dict[str, int], list[str], list[str]]:
-    """Copy live memory and audience-scoped recent sessions into isolated dream_staging without lock nesting."""
+    """Copy company-scoped live memory and audience-scoped recent sessions into isolated dream_staging."""
     root = desk_root.absolute()
     stage = desk_fs.ensure_private_dir(staging_dir, root_boundary=root)
     mem_stage = desk_fs.ensure_private_dir(stage / "memory", root_boundary=stage)
@@ -529,18 +512,23 @@ def _prepare_staging_snapshot(
 
     with desk_fs.desk_lock(root):
         _recover_incomplete_dream_commit_nolock(root)
+        scoped_paths = frozenset(desk_fs.read_scope_manifest(root).keys())
         baseline_hashes, pre_non_task_bytes, pre_daily_sizes = (
             _capture_live_baseline_nolock(root)
         )
         for rel, path in _iter_mutable_memory_files(root):
+            if rel in scoped_paths:
+                continue
             text = desk_fs.read_text_strict(root, path, label=rel)
             mutable_snapshot.append((rel, text))
 
         for rel, path in _iter_daily_episode_files(root):
             st = os.lstat(path)
             raw_text = desk_fs.read_text_strict(root, path, label=rel)
-            staged_text = _redact_restricted_daily_episodes(
-                raw_text, restricted_resource_refs
+            staged_text = desk_fs.redact_restricted_daily_episodes(
+                raw_text,
+                restricted_resource_refs=restricted_resource_refs,
+                restricted_thread_keys=restricted_session_thread_keys,
             )
             daily_snapshot.append((rel, staged_text))
             pre_daily_sizes[rel] = len(staged_text.encode("utf-8"))
@@ -733,7 +721,10 @@ def _create_version_backup_nolock(desk_root: Path, version_id: str) -> Path:
     for sub in _MUTABLE_MEMORY_SUBDIRS:
         desk_fs.ensure_private_dir(mem_backup / sub, root_boundary=desk_root)
 
+    scoped_paths = frozenset(desk_fs.read_scope_manifest(desk_root).keys())
     for rel, path in _iter_mutable_memory_files(desk_root):
+        if rel in scoped_paths:
+            continue
         text = desk_fs.read_text_strict(desk_root, path, label=rel)
         # Re-enter desk_lock(desk_root) rather than nesting a distinct lock on backup_dir.
         desk_fs.write_text_atomic(desk_root, backup_dir / rel, text)
@@ -770,8 +761,11 @@ def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
     ):
         raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
 
+    scoped_paths = frozenset(desk_fs.read_scope_manifest(root).keys())
     backup_files: dict[str, str] = {}
     for rel, path in _iter_mutable_memory_files(target_ver_dir):
+        if rel in scoped_paths:
+            continue
         backup_files[rel] = desk_fs.read_text_strict(root, path, label=rel)
 
     live_before = {rel for rel, _p in _iter_mutable_memory_files(root)}
@@ -780,9 +774,9 @@ def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
         desk_fs.ensure_private_dir(dest.parent, root_boundary=root)
         desk_fs.write_text_atomic(root, dest, content)
 
-    # Remove mutable files created after the target snapshot (never touch daily logs).
+    # Remove mutable files created after the target snapshot (never touch daily logs or members-scoped notes).
     for rel in sorted(live_before):
-        if rel == "MEMORY.md" or rel in backup_files:
+        if rel == "MEMORY.md" or rel in backup_files or rel in scoped_paths:
             continue
         if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
             dest = desk_fs.resolve_contained_path(root, rel)
@@ -909,18 +903,20 @@ def _atomic_commit_staging(
         )
 
         try:
+            scoped_paths = frozenset(desk_fs.read_scope_manifest(root).keys())
             staged_mutable = {
                 rel: desk_fs.read_text_strict(root, path, label=rel)
                 for rel, path in _iter_mutable_memory_files(stage)
+                if rel not in scoped_paths
             }
             for rel, content in sorted(staged_mutable.items()):
                 target = desk_fs.resolve_contained_path(root, rel)
                 desk_fs.ensure_private_dir(target.parent, root_boundary=root)
                 desk_fs.write_text_atomic(root, target, content)
 
-            # Remove mutable files deleted during Dreaming (never delete MEMORY.md or daily logs).
+            # Remove mutable files deleted during Dreaming (never delete MEMORY.md, daily logs, or members-scoped notes).
             for rel in sorted(baseline_hashes):
-                if rel == "MEMORY.md" or rel in staged_mutable:
+                if rel == "MEMORY.md" or rel in staged_mutable or rel in scoped_paths:
                     continue
                 if any(
                     rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
@@ -1040,8 +1036,8 @@ class DreamRunner:
         try:
             state = desk_fs.read_dream_state(desk_root)
             last_dream_at_ns = int(state.get("last_dream_at_ns") or 0)
-            allowed_session_keys, restricted_refs = _extract_dream_scope_from_payload(
-                item.payload
+            allowed_session_keys, restricted_session_keys, restricted_refs = (
+                _extract_dream_scope_from_payload(item.payload)
             )
             (
                 baseline_hashes,
@@ -1054,6 +1050,7 @@ class DreamRunner:
                 staging_dir,
                 last_dream_at_ns=last_dream_at_ns,
                 allowed_session_thread_keys=allowed_session_keys,
+                restricted_session_thread_keys=restricted_session_keys,
                 restricted_resource_refs=restricted_refs,
             )
 

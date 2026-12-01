@@ -31,7 +31,11 @@ from ..foundation.patterns import session_batch_thread_key
 from ..foundation.storage.db import store_dir_from_connection, write_tx
 from .access import activate_pause, get_principal, is_paused
 from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
-from .memory_index import MemoryIndexStore, append_shift_episode
+from .memory_index import (
+    MemoryIndexStore,
+    append_shift_episode,
+    resolve_item_channel_scope,
+)
 from .vault import CompanyVault
 
 _LOGGER = get_logger("company.inbox")
@@ -791,6 +795,7 @@ class CompanyDispatcher:
         raw_desk_path: str,
         desk_path: Path,
         occurred_at_ns: int,
+        restricted_scope_thread_key: str | None = None,
     ) -> None:
         """Fault-isolated Zone 2 post-shift finalizer: (1) episode append, (2) FTS5 sync, (3) Dream counter."""
         if not raw_desk_path:
@@ -837,6 +842,7 @@ class CompanyDispatcher:
                 outcome=outcome,
                 vault=vault,
                 occurred_at_ns=occurred_at_ns,
+                restricted_scope_thread_key=restricted_scope_thread_key,
             )
         except Exception as exc:  # noqa: BLE001
             self._memory_finalizer_error_count += 1
@@ -1138,6 +1144,19 @@ class CompanyDispatcher:
                                 cause_category="safety_hold",
                                 now_ns=settle_ts,
                             )
+                shift_scope_kind, shift_scope_tk, _shift_ch_ref = (
+                    resolve_item_channel_scope(
+                        self._conn,
+                        self._company_id,
+                        topic=item.topic,
+                        resource_ref=item.resource_ref,
+                        payload=item.payload,
+                        bundled_events=item.bundled_events,
+                    )
+                )
+                restricted_scope_tk = (
+                    shift_scope_tk if shift_scope_kind == "members" else None
+                )
             if desk_path is not None:
                 self._finalize_shift_memory_best_effort(
                     item=item,
@@ -1145,6 +1164,7 @@ class CompanyDispatcher:
                     raw_desk_path=raw_desk_path,
                     desk_path=desk_path,
                     occurred_at_ns=settle_ts,
+                    restricted_scope_thread_key=restricted_scope_tk,
                 )
         return item, outcome
 

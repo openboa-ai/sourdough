@@ -406,6 +406,10 @@ def read_private_file(
     max_lines: int = 200,
     offset_char: int | None = None,
     max_chars: int | None = None,
+    redact_restricted_episodes: bool = False,
+    restricted_resource_refs: frozenset[str] = frozenset(),
+    restricted_thread_keys: frozenset[str] = frozenset(),
+    allowed_thread_key: str | None = None,
 ) -> dict[str, Any]:
     """Read a Desk file with line-based or bounded character-window pagination and full-file SHA-256."""
     norm, _kind = validate_memory_relpath(relpath, mode="read")
@@ -453,6 +457,15 @@ def read_private_file(
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise DomainRefused(f"Desk file is not valid UTF-8: {norm}") from exc
+    if _kind == "episode" and (
+        redact_restricted_episodes or restricted_resource_refs or restricted_thread_keys
+    ):
+        text = redact_restricted_daily_episodes(
+            text,
+            restricted_resource_refs=restricted_resource_refs,
+            restricted_thread_keys=restricted_thread_keys,
+            allowed_thread_key=allowed_thread_key,
+        )
     if use_char_window:
         total_chars = len(text)
         chunk = text[start_char : start_char + limit_chars]
@@ -932,6 +945,161 @@ def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
 _DREAM_STATE_RELPATH = ".harness/versions/dream_state.json"
 
 
+_SCOPE_MANIFEST_FILENAME = "scope_manifest.json"
+_RESTRICTED_EPISODE_STUB = (
+    "## [REDACTED] restricted members-only channel episode omitted from this scope\n"
+)
+
+
+def split_daily_log_sections(text: str) -> list[tuple[int, int, str]]:
+    """Return 1-based (start_line, end_line, section_text) tuples for a daily episodic log."""
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return []
+    sections: list[tuple[int, int, str]] = []
+    start = 1
+    buf: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        if line.startswith("## [") and buf:
+            sections.append((start, idx - 1, "".join(buf)))
+            start = idx
+            buf = [line]
+        else:
+            buf.append(line)
+    if buf:
+        sections.append((start, len(lines), "".join(buf)))
+    return sections
+
+
+def is_restricted_daily_section(
+    section_text: str,
+    *,
+    restricted_resource_refs: frozenset[str] = frozenset(),
+    restricted_thread_keys: frozenset[str] = frozenset(),
+    allowed_thread_key: str | None = None,
+) -> bool:
+    """Return True if a daily episode section belongs to a restricted members-only channel outside allowed_thread_key."""
+    if allowed_thread_key:
+        origin_marker = f"Origin: `{allowed_thread_key}`"
+        if any(
+            line.startswith("- Event: ") and origin_marker in line
+            for line in section_text.splitlines()
+        ):
+            return False
+    if "Scope: members-only" in section_text:
+        return True
+    if any(f"Resource: `{ref}`" in section_text for ref in restricted_resource_refs):
+        return True
+    if any(f"Origin: `{tk}`" in section_text for tk in restricted_thread_keys):
+        return True
+    return False
+
+
+def redact_restricted_daily_episodes(
+    text: str,
+    *,
+    restricted_resource_refs: frozenset[str] = frozenset(),
+    restricted_thread_keys: frozenset[str] = frozenset(),
+    allowed_thread_key: str | None = None,
+) -> str:
+    """Replace restricted members-only channel episode sections with a non-sensitive stub."""
+    if not text:
+        return text
+    out_parts: list[str] = []
+    for _start, _end, sec_text in split_daily_log_sections(text):
+        if is_restricted_daily_section(
+            sec_text,
+            restricted_resource_refs=restricted_resource_refs,
+            restricted_thread_keys=restricted_thread_keys,
+            allowed_thread_key=allowed_thread_key,
+        ):
+            out_parts.append(_RESTRICTED_EPISODE_STUB)
+        else:
+            out_parts.append(sec_text)
+    return "".join(out_parts)
+
+
+def daily_log_line_range_is_restricted(
+    text: str,
+    *,
+    line_start: int,
+    line_end: int,
+    restricted_resource_refs: frozenset[str] = frozenset(),
+    restricted_thread_keys: frozenset[str] = frozenset(),
+    allowed_thread_key: str | None = None,
+) -> bool:
+    """Return True if any daily episode section overlapping [line_start, line_end] is restricted."""
+    for sec_start, sec_end, sec_text in split_daily_log_sections(text):
+        if sec_end < line_start or sec_start > line_end:
+            continue
+        if is_restricted_daily_section(
+            sec_text,
+            restricted_resource_refs=restricted_resource_refs,
+            restricted_thread_keys=restricted_thread_keys,
+            allowed_thread_key=allowed_thread_key,
+        ):
+            return True
+    return False
+
+
+def read_scope_manifest(desk_root: Path) -> dict[str, str]:
+    """Read per-Desk members-only file provenance manifest (.harness/scope_manifest.json)."""
+    root = desk_root.absolute()
+    manifest_path = root / ".harness" / _SCOPE_MANIFEST_FILENAME
+    with desk_lock(root):
+        if (
+            not manifest_path.exists()
+            or manifest_path.is_symlink()
+            or not manifest_path.is_file()
+        ):
+            return {}
+        try:
+            raw = read_text_strict(
+                root, manifest_path, label=f".harness/{_SCOPE_MANIFEST_FILENAME}"
+            )
+            parsed = json.loads(raw)
+        except (DomainRefused, OSError, json.JSONDecodeError):
+            return {}
+        if not isinstance(parsed, Mapping):
+            return {}
+        return {
+            str(k): str(v)
+            for k, v in parsed.items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+        }
+
+
+def record_file_scope(desk_root: Path, relpath: str, scope_thread_key: str) -> None:
+    """Persist restricted members-only channel provenance for a Desk file under desk_lock."""
+    clean_tk = validate_safe_name(scope_thread_key, "scope_thread_key")
+    root = desk_root.absolute()
+    manifest_path = root / ".harness" / _SCOPE_MANIFEST_FILENAME
+    with desk_lock(root):
+        manifest = read_scope_manifest(root)
+        manifest[str(relpath)] = clean_tk
+        _atomic_write_bytes_nolock(
+            manifest_path,
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            desk_root=root,
+        )
+
+
+def remove_file_scope(desk_root: Path, relpath: str) -> None:
+    """Remove a deleted Desk file from .harness/scope_manifest.json if present."""
+    root = desk_root.absolute()
+    manifest_path = root / ".harness" / _SCOPE_MANIFEST_FILENAME
+    with desk_lock(root):
+        manifest = read_scope_manifest(root)
+        if relpath not in manifest:
+            return
+        manifest.pop(relpath, None)
+        _atomic_write_bytes_nolock(
+            manifest_path,
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            desk_root=root,
+        )
+
+
 def read_dream_state(desk_root: Path) -> dict[str, Any]:
     """Read per-agent Dream state JSON from .harness/versions/dream_state.json safely."""
     root = desk_root.absolute()
@@ -1282,6 +1450,7 @@ __all__ = [
     "append_private_file",
     "collect_memory_summary",
     "count_lines",
+    "daily_log_line_range_is_restricted",
     "delete_private_file",
     "derive_thread_key",
     "desk_lock",
@@ -1289,6 +1458,7 @@ __all__ = [
     "ensure_private_dir",
     "file_sha256",
     "increment_completed_shifts_since_dream",
+    "is_restricted_daily_section",
     "iter_episode_files",
     "iter_memory_files",
     "iter_mutable_memory_files",
@@ -1297,9 +1467,14 @@ __all__ = [
     "prune_harness_artifacts",
     "read_dream_state",
     "read_private_file",
+    "read_scope_manifest",
     "read_text_strict",
+    "record_file_scope",
+    "redact_restricted_daily_episodes",
+    "remove_file_scope",
     "resolve_contained_path",
     "scrub_secret_patterns_with_count",
+    "split_daily_log_sections",
     "strip_invisible_control_chars",
     "validate_daily_log_filename",
     "validate_memory_relpath",

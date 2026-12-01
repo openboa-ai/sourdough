@@ -1247,6 +1247,43 @@ class CompanyGateway:
                     )
         return resp
 
+    def _resolve_desk_channel_scope_in_tx(
+        self, company_id: str, actor: CallerPrincipal
+    ) -> tuple[str, str | None, frozenset[str], frozenset[str]]:
+        """Resolve active shift channel audience and restricted channel markers inside an active DB transaction."""
+        from .memory_index import (
+            collect_channel_visibility_scope,
+            resolve_item_channel_scope,
+        )
+
+        _allowed_tks, restricted_tks, restricted_refs = (
+            collect_channel_visibility_scope(self._conn, company_id)
+        )
+        caller_scope = "internal"
+        caller_tk: str | None = None
+        caller_ref: str | None = None
+        if actor.kind == "agent" and actor.run_id:
+            run_ctx = inbox.get_active_run_context(self._conn, company_id, actor.run_id)
+            if run_ctx is not None:
+                caller_scope, caller_tk, caller_ref = resolve_item_channel_scope(
+                    self._conn,
+                    company_id,
+                    topic=str(run_ctx["topic"]),
+                    resource_ref=str(run_ctx["resource_ref"]),
+                    payload=run_ctx["payload"],
+                )
+        filtered_tks = frozenset(
+            tk
+            for tk in restricted_tks
+            if not (caller_scope == "members" and tk == caller_tk)
+        )
+        filtered_refs = frozenset(
+            ref
+            for ref in restricted_refs
+            if not (caller_scope == "members" and ref == caller_ref)
+        )
+        return caller_scope, caller_tk, filtered_tks, filtered_refs
+
     def _execute_desk_outside_tx(
         self,
         *,
@@ -1258,12 +1295,35 @@ class CompanyGateway:
         resource_ref: str,
         now_ns: int,
         reserved: bool = False,
+        caller_scope: str = "internal",
+        caller_thread_key: str | None = None,
+        restricted_thread_keys: frozenset[str] = frozenset(),
+        restricted_resource_refs: frozenset[str] = frozenset(),
     ) -> GatewayResponse:
         _ = now_ns
         company_id = actor.company_id
         memory_index_op: tuple[str, Path, str] | None = None
+        scope_manifest = desk_fs.read_scope_manifest(desk_root)
+        excluded_scoped_paths = frozenset(
+            p
+            for p, tk in scope_manifest.items()
+            if not (caller_scope == "members" and caller_thread_key == tk)
+        )
+        allowed_daily_tk = caller_thread_key if caller_scope == "members" else None
+        redact_daily = bool(
+            caller_scope != "members"
+            or restricted_thread_keys
+            or restricted_resource_refs
+        )
         try:
             if action == "desk.read":
+                norm_read, _rk = desk_fs.validate_memory_relpath(
+                    args["path"], mode="read"
+                )
+                if norm_read in excluded_scoped_paths:
+                    raise AuthorizationRefused(
+                        f"Desk file {norm_read} is scoped to a members-only channel and cannot be read in this scope"
+                    )
                 offset_line = (
                     1 if args.get("offset_line") is None else args["offset_line"]
                 )
@@ -1275,23 +1335,78 @@ class CompanyGateway:
                     max_lines=max_lines,
                     offset_char=args.get("offset_char"),
                     max_chars=args.get("max_chars"),
+                    redact_restricted_episodes=redact_daily,
+                    restricted_resource_refs=restricted_resource_refs,
+                    restricted_thread_keys=restricted_thread_keys,
+                    allowed_thread_key=allowed_daily_tk,
                 )
             elif action == "desk.write":
-                mode = "replace" if args.get("mode") is None else str(args["mode"])
-                desk_data = desk_fs.write_private_file(
-                    desk_root,
-                    args["path"],
-                    args["content"],
-                    mode=mode,
-                    expected_sha256=args.get("expected_sha256"),
-                    scrub_fn=self._vault.scrub_text_with_count,
+                norm_write, write_kind = desk_fs.validate_memory_relpath(
+                    args["path"], mode="write"
                 )
+                if caller_scope == "members" and write_kind in ("index", "episode"):
+                    raise AuthorizationRefused(
+                        f"Cannot write shared Desk file {norm_write} from a members-only channel shift; "
+                        "store private channel notes under memory/topics/<slug>.md or memory/tasks/<slug>.md"
+                    )
+                mode = "replace" if args.get("mode") is None else str(args["mode"])
+                with desk_fs.desk_lock(desk_root):
+                    live_manifest = desk_fs.read_scope_manifest(desk_root)
+                    owner_tk = live_manifest.get(norm_write)
+                    if owner_tk is not None and not (
+                        caller_scope == "members" and caller_thread_key == owner_tk
+                    ):
+                        raise AuthorizationRefused(
+                            f"Desk file {norm_write} is scoped to a different members-only channel"
+                        )
+                    desk_data = desk_fs.write_private_file(
+                        desk_root,
+                        args["path"],
+                        args["content"],
+                        mode=mode,
+                        expected_sha256=args.get("expected_sha256"),
+                        scrub_fn=self._vault.scrub_text_with_count,
+                    )
+                    if (
+                        caller_scope == "members"
+                        and caller_thread_key
+                        and write_kind in ("topic", "task", "procedure")
+                    ):
+                        desk_fs.record_file_scope(
+                            desk_root, str(desk_data["path"]), caller_thread_key
+                        )
                 memory_index_op = ("sync", desk_root, str(desk_data["path"]))
             elif action == "desk.list":
                 prefix = "" if args.get("prefix") is None else args["prefix"]
                 desk_data = desk_fs.list_desk_tree(desk_root, prefix=prefix)
+                if excluded_scoped_paths:
+                    kept_entries = [
+                        e
+                        for e in desk_data["entries"]
+                        if str(e.get("path") or "") not in excluded_scoped_paths
+                    ]
+                    desk_data = {
+                        "entries": kept_entries,
+                        "total_files": len(kept_entries),
+                        "total_bytes": sum(
+                            int(e.get("bytes") or 0) for e in kept_entries
+                        ),
+                    }
             elif action == "desk.delete":
-                desk_data = desk_fs.delete_private_file(desk_root, args["path"])
+                norm_del, _dk = desk_fs.validate_memory_relpath(
+                    args["path"], mode="delete"
+                )
+                with desk_fs.desk_lock(desk_root):
+                    live_manifest = desk_fs.read_scope_manifest(desk_root)
+                    owner_tk = live_manifest.get(norm_del)
+                    if owner_tk is not None and not (
+                        caller_scope == "members" and caller_thread_key == owner_tk
+                    ):
+                        raise AuthorizationRefused(
+                            f"Desk file {norm_del} is scoped to a members-only channel and cannot be deleted in this scope"
+                        )
+                    desk_data = desk_fs.delete_private_file(desk_root, args["path"])
+                    desk_fs.remove_file_scope(desk_root, str(desk_data["path"]))
                 memory_index_op = ("remove", desk_root, str(desk_data["path"]))
             else:
                 prefix = "" if args.get("prefix") is None else args["prefix"]
@@ -1303,6 +1418,11 @@ class CompanyGateway:
                     args["query"],
                     prefix=prefix,
                     limit=limit,
+                    excluded_paths=excluded_scoped_paths,
+                    filter_restricted_daily=redact_daily,
+                    restricted_daily_refs=restricted_resource_refs,
+                    restricted_daily_thread_keys=restricted_thread_keys,
+                    allowed_daily_thread_key=allowed_daily_tk,
                 )
         except AuthorizationRefused as exc:
             err_resp = GatewayResponse(
@@ -1453,6 +1573,12 @@ class CompanyGateway:
             )
 
         desk_reserved = False
+        desk_scope_info: tuple[str, str | None, frozenset[str], frozenset[str]] = (
+            "internal",
+            None,
+            frozenset(),
+            frozenset(),
+        )
         try:
             with self._write_tx():
                 gate_now = time_ns()
@@ -1515,25 +1641,26 @@ class CompanyGateway:
                         response=resp,
                         now_ns=now_ns,
                     )
-                elif result.deferred_kind == "desk" and action in (
-                    "desk.write",
-                    "desk.delete",
-                ):
-                    self._insert_gateway_call_row(
-                        company_id=company_id,
-                        call_id=call_id,
-                        actor=actor,
-                        action=action,
-                        resource_ref=resource_ref,
-                        decision="allow",
-                        effect_state="prepared",
-                        dispatch_count=0,
-                        idempotency_key=None,
-                        args=args,
-                        response=None,
-                        now_ns=gate_now,
+                elif result.deferred_kind == "desk":
+                    desk_scope_info = self._resolve_desk_channel_scope_in_tx(
+                        company_id, actor
                     )
-                    desk_reserved = True
+                    if action in ("desk.write", "desk.delete"):
+                        self._insert_gateway_call_row(
+                            company_id=company_id,
+                            call_id=call_id,
+                            actor=actor,
+                            action=action,
+                            resource_ref=resource_ref,
+                            decision="allow",
+                            effect_state="prepared",
+                            dispatch_count=0,
+                            idempotency_key=None,
+                            args=args,
+                            response=None,
+                            now_ns=gate_now,
+                        )
+                        desk_reserved = True
         except AuthorizationRefused as exc:
             return self._fail_and_audit(
                 actor,
@@ -1573,6 +1700,7 @@ class CompanyGateway:
 
         if result.deferred_kind == "desk":
             assert result.desk_root is not None
+            c_scope, c_tk, r_tks, r_refs = desk_scope_info
             return self._execute_desk_outside_tx(
                 actor=actor,
                 action=action,
@@ -1582,6 +1710,10 @@ class CompanyGateway:
                 resource_ref=resource_ref,
                 now_ns=now_ns,
                 reserved=desk_reserved,
+                caller_scope=c_scope,
+                caller_thread_key=c_tk,
+                restricted_thread_keys=r_tks,
+                restricted_resource_refs=r_refs,
             )
 
         if result.deferred_kind == "domain_projection":
