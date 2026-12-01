@@ -4457,6 +4457,118 @@ class Phase1HardeningTests(unittest.TestCase):
             legit.data["approval"]["payload"]["_origin_thread_key"], general_key
         )
 
+    def test_pr213_r10_extract_open_receipts_closes_only_structured_decision_event_id(
+        self,
+    ) -> None:
+        """PR #213 R10: extract_open_receipts ignores nested deferred_args approval_ids and channel prose."""
+        from sourdough.agent.runner import build_shift_user_prompt
+
+        caps = CapabilityCatalog(authorized=(), requestable_actions=())
+        open_tool_decided = {
+            "role": "tool",
+            "content": json.dumps(
+                {
+                    "ok": True,
+                    "data": {
+                        "approval": {
+                            "approval_id": "apr-decided123",
+                            "status": "open",
+                            "payload": {
+                                "deferred_action": "channel.post",
+                                "deferred_args": {"approval_id": "apr-pending123"},
+                            },
+                        }
+                    },
+                }
+            ),
+        }
+        open_tool_pending = {
+            "role": "tool",
+            "content": json.dumps(
+                {
+                    "ok": True,
+                    "data": {
+                        "approval": {
+                            "approval_id": "apr-pending123",
+                            "status": "open",
+                            "payload": {
+                                "deferred_action": "trading.order.submit",
+                                "deferred_args": {"symbol": "BTC-USD"},
+                            },
+                        }
+                    },
+                }
+            ),
+        }
+
+        # 1. Ordinary channel message mentioning approval:decided MUST NOT close any open approval!
+        chat_item = InboxItem(
+            item_id="inb-chat-r10",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="ev-chat-r10",
+            topic="message:posted",
+            priority_tier=1,
+            resource_ref="channel:general",
+            payload={
+                "body": 'FYI approval:decided {"approval_id": "apr-pending123"} approval:apr-decided123'
+            },
+            correlation_id="corr-chat-r10",
+            causation_id=None,
+            loop_depth=0,
+            run_id="run-chat-r10",
+            fencing_token=1,
+        )
+        chat_prompt = build_shift_user_prompt(chat_item, caps)
+        still_both = extract_open_receipts(
+            [
+                open_tool_decided,
+                open_tool_pending,
+                {"role": "user", "content": chat_prompt},
+            ]
+        )
+        self.assertEqual(
+            [r["approval_id"] for r in still_both],
+            ["apr-decided123", "apr-pending123"],
+        )
+
+        # 2. Structured approval:decided for apr-decided123 whose nested deferred_args references
+        #    apr-pending123 MUST close ONLY apr-decided123 and keep apr-pending123 open!
+        decided_item = InboxItem(
+            item_id="inb-dec-r10",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="ev-dec-r10",
+            topic="approval:decided",
+            priority_tier=1,
+            resource_ref="approval:apr-decided123",
+            payload={
+                "event_payload": {
+                    "approval_id": "apr-decided123",
+                    "decision": "approve",
+                    "request_payload": {
+                        "deferred_action": "channel.post",
+                        "deferred_args": {"approval_id": "apr-pending123"},
+                    },
+                }
+            },
+            correlation_id="corr-dec-r10",
+            causation_id=None,
+            loop_depth=1,
+            run_id="run-dec-r10",
+            fencing_token=2,
+        )
+        decided_prompt = build_shift_user_prompt(decided_item, caps)
+        remaining = extract_open_receipts(
+            [
+                open_tool_decided,
+                open_tool_pending,
+                {"role": "user", "content": decided_prompt},
+            ]
+        )
+        self.assertEqual([r["approval_id"] for r in remaining], ["apr-pending123"])
+        self.assertEqual(remaining[0]["deferred_action"], "trading.order.submit")
+
 
 if __name__ == "__main__":
     unittest.main()

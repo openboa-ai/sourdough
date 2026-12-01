@@ -361,6 +361,83 @@ def _parse_receipt_trailers(
                     closed_ids.add(aid)
 
 
+_BUNDLED_APPROVAL_DECIDED_RE = re.compile(
+    r"^\d+\.\s+`approval:decided`\s+\([^)]*resource\s+`([^`]*)`[^)]*\)\s+—\s+(\{.*\})\s*$"
+)
+_RESOURCE_APPROVAL_LINE_RE = re.compile(
+    r"^-\s+Resource:\s+`approval:([A-Za-z0-9_-]{3,64})`\s*$"
+)
+
+
+def _approval_id_from_decision_json(raw_json: str) -> str | None:
+    """Extract ONLY the top-level decided approval_id from an approval:decided JSON payload."""
+    try:
+        obj = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    ev_payload = obj.get("event_payload")
+    if isinstance(ev_payload, Mapping):
+        raw_aid = ev_payload.get("approval_id")
+        if isinstance(raw_aid, str) and raw_aid.strip():
+            return raw_aid.strip()
+    raw_top = obj.get("approval_id")
+    if isinstance(raw_top, str) and raw_top.strip():
+        return raw_top.strip()
+    return None
+
+
+def _extract_decided_approval_ids_from_user_message(content: str) -> list[str]:
+    """Extract approval IDs strictly from structured approval:decided event headers/payloads."""
+    stripped = (content or "").strip()
+    if not stripped:
+        return []
+    found: list[str] = []
+
+    if stripped.startswith("Inbox Event: `approval:decided`"):
+        payload_aid: str | None = None
+        resource_aid: str | None = None
+        for line in stripped.splitlines():
+            s = line.strip()
+            if s.startswith("- Payload:"):
+                payload_aid = _approval_id_from_decision_json(
+                    s[len("- Payload:") :].strip()
+                )
+            else:
+                m_res = _RESOURCE_APPROVAL_LINE_RE.match(s)
+                if m_res:
+                    resource_aid = m_res.group(1).strip()
+        chosen = payload_aid or resource_aid
+        if chosen:
+            found.append(chosen)
+        return found
+
+    if stripped.startswith("Inbox Batch:"):
+        for line in stripped.splitlines():
+            m = _BUNDLED_APPROVAL_DECIDED_RE.match(line.strip())
+            if not m:
+                continue
+            res_ref, raw_json = m.group(1).strip(), m.group(2).strip()
+            aid = _approval_id_from_decision_json(raw_json)
+            if not aid and res_ref.startswith("approval:"):
+                cand = res_ref[len("approval:") :].strip()
+                if cand:
+                    aid = cand
+            if aid:
+                found.append(aid)
+        return found
+
+    if stripped.startswith("approval:decided "):
+        tail = stripped[len("approval:decided ") :].strip()
+        if tail.startswith("{"):
+            aid = _approval_id_from_decision_json(tail)
+            if aid:
+                found.append(aid)
+
+    return found
+
+
 def extract_open_receipts(
     messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -431,19 +508,9 @@ def extract_open_receipts(
                 _parse_receipt_trailers(content, open_by_id, closed_ids)
         elif role == "assistant" and "<!-- sourdough:" in content:
             _parse_receipt_trailers(content, open_by_id, closed_ids)
-        elif role == "user" and "approval:decided" in content:
-            matched_specific = False
-            for m in re.findall(
-                r'(?:"approval_id"\s*:\s*"(apr-[A-Za-z0-9_-]{3,40})"|approval:(apr-[A-Za-z0-9_-]{3,40}))',
-                content,
-            ):
-                aid = m[0] or m[1]
-                if aid:
-                    closed_ids.add(aid)
-                    matched_specific = True
-            if not matched_specific:
-                for m in re.findall(r"\bapr-[A-Za-z0-9_-]{3,40}\b", content):
-                    closed_ids.add(m)
+        elif role == "user":
+            for aid in _extract_decided_approval_ids_from_user_message(content):
+                closed_ids.add(aid)
 
     return [v for k, v in sorted(open_by_id.items()) if k not in closed_ids]
 
