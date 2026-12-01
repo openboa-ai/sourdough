@@ -748,15 +748,17 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                 )
             self.assertFalse((root / "widened.zip").exists())
 
-            # 2) Pre-existing empty desks/ and artifacts/ stay empty if import fails mid-way (e.g. oversized MEMORY.md),
-            #    allowing an immediate retry with a valid bundle into the same directory!
+            # 2) Pre-existing empty desks/ and artifacts/ stay empty and .sourdough-indexes is removed
+            #    when import fails on a later employee's oversized MEMORY.md or mid-way during FTS indexing!
+            from unittest.mock import patch
+
             manifest, decoded = portability.read_and_verify_portable_bundle_zip(
                 good_zip
             )
             bad_decoded = dict(decoded)
-            bad_decoded["agents/agent-founder/MEMORY.md"] = (
+            bad_decoded["agents/agent-analyst/MEMORY.md"] = (
                 "x\n" * 400
-            )  # exceeds 200-line Desk cap
+            )  # exceeds 200-line Desk cap on 2nd employee
             bad_zip = root / "oversized_memory.zip"
             portability.write_portable_bundle_zip(
                 bad_zip,
@@ -774,13 +776,43 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                 import_company_bundle_store(
                     bundle_path=bad_zip,
                     store_path=dst_store,
+                    company_id="co-fail-mem",
                     lease_dir=lease_dir,
                 )
             self.assertFalse(dst_store.exists())
+            self.assertFalse((dst_dir / ".sourdough-indexes").exists())
             self.assertTrue((dst_dir / "desks").is_dir())
             self.assertEqual(list((dst_dir / "desks").iterdir()), [])
             self.assertTrue((dst_dir / "artifacts").is_dir())
             self.assertEqual(list((dst_dir / "artifacts").iterdir()), [])
+
+            # Also verify cleanup removes .sourdough-indexes/<cid>/memory_fts.sqlite if rebuild fails on 2nd agent!
+            orig_rebuild = MemoryIndexStore.rebuild_agent_index
+            calls = {"n": 0}
+
+            def _fail_second_rebuild(
+                self_idx: MemoryIndexStore, *args: object, **kwargs: object
+            ) -> int:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("simulated index disk failure")
+                return orig_rebuild(self_idx, *args, **kwargs)  # type: ignore[arg-type]
+
+            with patch.object(
+                MemoryIndexStore,
+                "rebuild_agent_index",
+                autospec=True,
+                side_effect=_fail_second_rebuild,
+            ):
+                with self.assertRaises(OSError):
+                    import_company_bundle_store(
+                        bundle_path=good_zip,
+                        store_path=dst_store,
+                        company_id="co-fail-idx",
+                        lease_dir=lease_dir,
+                    )
+            self.assertFalse(dst_store.exists())
+            self.assertFalse((dst_dir / ".sourdough-indexes").exists())
 
             # Retry with valid bundle succeeds immediately!
             retried = import_company_bundle_store(

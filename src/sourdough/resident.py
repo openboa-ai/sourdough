@@ -918,8 +918,13 @@ def import_company_bundle_store(
 
         had_desks = (store_dir / "desks").exists()
         had_artifacts = (store_dir / "artifacts").exists()
-        mem_idx_path = store_dir / "memory_index.sqlite"
-        had_mem_idx = mem_idx_path.exists()
+        indexes_root = store_dir / ".sourdough-indexes"
+        had_indexes_root = indexes_root.exists()
+        index_cleanup: dict[str, Any] = {
+            "db_path": None,
+            "had_company_dir": True,
+            "had_db_file": True,
+        }
 
         def _cleanup_partial() -> None:
             for suffix in ("", "-wal", "-shm"):
@@ -929,12 +934,30 @@ def import_company_bundle_store(
                         p.unlink()
                 except OSError:
                     pass
-            if not had_mem_idx:
+            idx_db = index_cleanup["db_path"]
+            if idx_db is not None and not index_cleanup["had_db_file"]:
                 for suffix in ("", "-wal", "-shm"):
-                    p = Path(f"{mem_idx_path}{suffix}")
+                    p = Path(f"{idx_db}{suffix}")
                     try:
                         if p.exists() and not p.is_symlink():
                             p.unlink()
+                    except OSError:
+                        pass
+                company_dir = idx_db.parent
+                if (
+                    not index_cleanup["had_company_dir"]
+                    and company_dir.exists()
+                    and not company_dir.is_symlink()
+                ):
+                    shutil.rmtree(company_dir, ignore_errors=True)
+                if (
+                    not had_indexes_root
+                    and indexes_root.exists()
+                    and not indexes_root.is_symlink()
+                ):
+                    try:
+                        if not any(indexes_root.iterdir()):
+                            indexes_root.rmdir()
                     except OSError:
                         pass
             for subdir_name, existed_empty in (
@@ -979,6 +1002,7 @@ def import_company_bundle_store(
             curated_map = hydrated["curated_memory_by_agent"]
             imported_memory_files = 0
             mem_store = MemoryIndexStore(store_dir)
+            projected_desks: list[tuple[str, Path]] = []
 
             for pid in hydrated["agent_ids"]:
                 spec = workplace.build_desk_projection_spec(
@@ -1012,6 +1036,15 @@ def import_company_bundle_store(
                             scrub_fn=effective_vault.scrub_text_with_count,
                         )
                         imported_memory_files += 1
+                projected_desks.append((pid, desk_root))
+
+            clean_cid = desk_fs.validate_safe_name(cid, "company_id")
+            company_idx_dir = indexes_root / clean_cid
+            company_idx_db = company_idx_dir / "memory_fts.sqlite"
+            index_cleanup["had_company_dir"] = company_idx_dir.exists()
+            index_cleanup["had_db_file"] = company_idx_db.exists()
+            index_cleanup["db_path"] = company_idx_db
+            for pid, desk_root in projected_desks:
                 mem_store.rebuild_agent_index(cid, pid, desk_root)
 
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
