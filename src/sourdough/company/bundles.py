@@ -354,7 +354,7 @@ def export_company_bundle(
     now = time_ns()
     active_agent_ids_for_grants = {str(a["principal_id"]) for a in agents}
     grant_rows = conn.execute(
-        """SELECT g.principal_id, r.name AS role_name, g.resource_pattern
+        """SELECT g.principal_id, r.name AS role_name, g.resource_pattern, g.expires_at_ns
              FROM "grant" g
              JOIN role r
                ON r.company_id = g.company_id AND r.role_id = g.role_id
@@ -395,6 +395,10 @@ def export_company_bundle(
         if res_pat != "*":
             raise DomainRefused(
                 f"Active role grant {rname!r} for {pid!r} uses non-portable resource_pattern {res_pat!r}"
+            )
+        if grow["expires_at_ns"] is not None:
+            raise DomainRefused(
+                f"Active role grant {rname!r} for {pid!r} is time-limited and non-portable"
             )
         if rname in ("founder", "employee") or rname in exported_custom_role_names:
             roles_by_principal.setdefault(pid, [])

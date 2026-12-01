@@ -845,6 +845,42 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                 )
             self.assertFalse((root / "revoked_widened.zip").exists())
 
+            # 4) Active employee with a time-limited role grant MUST fail closed (never turn temporary grant permanent)!
+            expiring_dir = root / "expiring_src"
+            expiring_dir.mkdir()
+            expiring_seed = _seed_source_company(expiring_dir)
+            expiring_store = Path(str(expiring_seed["store_path"]))
+            expiring_cid = str(expiring_seed["company_id"])
+            econn = open_writer(expiring_store)
+            try:
+                now_val = time_ns()
+                with write_tx(econn):
+                    emp_role = access.find_role_by_name(econn, expiring_cid, "employee")
+                    assert emp_role is not None
+                    access.revoke_all_principal_grants(
+                        econn, expiring_cid, "agent-analyst", now_ns=now_val
+                    )
+                    access.issue_grant(
+                        econn,
+                        expiring_cid,
+                        principal_id="agent-analyst",
+                        granted_by="board-owner",
+                        role_id=str(emp_role["role_id"]),
+                        expires_at_ns=now_val + 3_600 * 1_000_000_000,
+                        enforce_attenuation=False,
+                        now_ns=now_val + 1,
+                    )
+                econn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                econn.close()
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=expiring_store,
+                    company_id=expiring_cid,
+                    output_path=root / "expiring_widened.zip",
+                )
+            self.assertFalse((root / "expiring_widened.zip").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
