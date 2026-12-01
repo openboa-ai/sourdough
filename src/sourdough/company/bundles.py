@@ -24,7 +24,11 @@ from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.fs_guard import read_regular_bytes_nolock
 from ..foundation.portability import (
+    MAX_BUNDLE_AGENTS,
+    MAX_BUNDLE_PROJECTED_BYTES,
+    MAX_BUNDLE_ROLES,
     MAX_BUNDLE_SINGLE_FILE_BYTES,
+    MAX_BUNDLE_SKILLS,
     validate_bundle_member_path,
     validate_portable_text,
     write_portable_bundle_zip,
@@ -519,6 +523,34 @@ def export_company_bundle(
             }
         )
 
+    if len(exported_roles) > MAX_BUNDLE_ROLES:
+        raise DomainRefused(
+            f"Exported custom role count ({len(exported_roles)}) exceeds maximum ({MAX_BUNDLE_ROLES})"
+        )
+    if len(exported_skills) > MAX_BUNDLE_SKILLS:
+        raise DomainRefused(
+            f"Exported shared skill count ({len(exported_skills)}) exceeds maximum ({MAX_BUNDLE_SKILLS})"
+        )
+    if len(exported_agents) > MAX_BUNDLE_AGENTS:
+        raise DomainRefused(
+            f"Exported active agent count ({len(exported_agents)}) exceeds maximum ({MAX_BUNDLE_AGENTS})"
+        )
+    per_agent_shared_bytes = (
+        len(files["charter.md"])
+        + sum(len(files[s["path"]]) for s in exported_skills)
+        + 4096
+    )
+    total_curated_bytes = sum(
+        len(v) for k, v in files.items() if k.startswith("agents/")
+    )
+    if (
+        len(exported_agents) * per_agent_shared_bytes + total_curated_bytes
+        > MAX_BUNDLE_PROJECTED_BYTES
+    ):
+        raise DomainRefused(
+            f"Projected Desk footprint exceeds maximum ({MAX_BUNDLE_PROJECTED_BYTES} bytes)"
+        )
+
     manifest: dict[str, Any] = {
         "company": {
             "name": company_name,
@@ -616,6 +648,10 @@ def hydrate_company_from_bundle(
     raw_roles = manifest.get("roles")
     if not isinstance(raw_roles, list):
         raise DomainRefused("Bundle manifest 'roles' must be a list")
+    if len(raw_roles) > MAX_BUNDLE_ROLES:
+        raise DomainRefused(
+            f"Bundle declares {len(raw_roles)} roles, exceeding maximum ({MAX_BUNDLE_ROLES})"
+        )
     validated_roles: list[tuple[str, list[str]]] = []
     custom_role_names: set[str] = set()
     for ritem in raw_roles:
@@ -649,6 +685,10 @@ def hydrate_company_from_bundle(
     raw_skills = manifest.get("skills")
     if not isinstance(raw_skills, list):
         raise DomainRefused("Bundle manifest 'skills' must be a list")
+    if len(raw_skills) > MAX_BUNDLE_SKILLS:
+        raise DomainRefused(
+            f"Bundle declares {len(raw_skills)} skills, exceeding maximum ({MAX_BUNDLE_SKILLS})"
+        )
     validated_skills: list[tuple[str, str, str]] = []
     declared_skill_paths: set[str] = set()
     seen_slugs: set[str] = set()
@@ -686,6 +726,25 @@ def hydrate_company_from_bundle(
     raw_agents = manifest.get("agents")
     if not isinstance(raw_agents, list) or not raw_agents:
         raise DomainRefused("Bundle manifest 'agents' must be a non-empty list")
+    if len(raw_agents) > MAX_BUNDLE_AGENTS:
+        raise DomainRefused(
+            f"Bundle declares {len(raw_agents)} agents, exceeding maximum ({MAX_BUNDLE_AGENTS})"
+        )
+    per_agent_shared_bytes = (
+        len(charter_text.encode("utf-8"))
+        + sum(len(md.encode("utf-8")) for _slug, _title, md in validated_skills)
+        + 4096
+    )
+    total_curated_bytes = sum(
+        len(v.encode("utf-8"))
+        for k, v in decoded_files.items()
+        if k.startswith("agents/")
+    )
+    projected_footprint = len(raw_agents) * per_agent_shared_bytes + total_curated_bytes
+    if projected_footprint > MAX_BUNDLE_PROJECTED_BYTES:
+        raise DomainRefused(
+            f"Bundle projected Desk footprint ({projected_footprint} bytes) exceeds maximum ({MAX_BUNDLE_PROJECTED_BYTES} bytes)"
+        )
 
     binding_override = (
         _sanitize_runtime_binding(runtime_binding_override, label="override")

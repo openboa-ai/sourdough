@@ -588,6 +588,80 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                 cyc_dst.exists(), "Cyclic import must leave zero partial store"
             )
 
+            # 8) Projection amplification DoS defense: > MAX_BUNDLE_AGENTS and > MAX_BUNDLE_PROJECTED_BYTES rejected!
+            many_manifest = json.loads(json.dumps(manifest))
+            for idx in range(portability.MAX_BUNDLE_AGENTS + 1):
+                many_manifest["agents"].append(
+                    {
+                        "principal_id": f"agent-spam-{idx}",
+                        "display_name": f"Spam {idx}",
+                        "title": "Staff",
+                        "is_founder": False,
+                        "manager_id": "agent-founder",
+                        "role_names": ["employee"],
+                        "runtime_binding": {
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                            "profile_id": "default",
+                        },
+                        "curated_memory_paths": [],
+                    }
+                )
+            many_zip = root / "too_many_agents.zip"
+            portability.write_portable_bundle_zip(
+                many_zip,
+                manifest=many_manifest,
+                files={k: v.encode("utf-8") for k, v in decoded.items()},
+            )
+            many_dst = root / "many_dst" / "company.sqlite"
+            with self.assertRaises(DomainRefused):
+                import_company_bundle_store(
+                    bundle_path=many_zip,
+                    store_path=many_dst,
+                    lease_dir=root / "leases_many",
+                )
+            self.assertFalse(many_dst.exists())
+
+            amp_manifest = json.loads(json.dumps(manifest))
+            for idx in range(38):
+                amp_manifest["agents"].append(
+                    {
+                        "principal_id": f"agent-amp-{idx}",
+                        "display_name": f"Amp {idx}",
+                        "title": "Staff",
+                        "is_founder": False,
+                        "manager_id": "agent-founder",
+                        "role_names": ["employee"],
+                        "runtime_binding": {
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                            "profile_id": "default",
+                        },
+                        "curated_memory_paths": [],
+                    }
+                )
+            amp_files = {k: v.encode("utf-8") for k, v in decoded.items()}
+            # 40 agents * 512 KiB skill = 20 MiB > 16 MiB MAX_BUNDLE_PROJECTED_BYTES!
+            amp_files["skills/weekly-review/SKILL.md"] = (
+                "# Large Skill\n" + ("x" * 512_000) + "\n"
+            ).encode("utf-8")
+            amp_zip = root / "amp_bomb.zip"
+            portability.write_portable_bundle_zip(
+                amp_zip,
+                manifest=amp_manifest,
+                files=amp_files,
+            )
+            amp_dst = root / "amp_dst" / "company.sqlite"
+            with self.assertRaises(DomainRefused):
+                import_company_bundle_store(
+                    bundle_path=amp_zip,
+                    store_path=amp_dst,
+                    lease_dir=root / "leases_amp",
+                )
+            self.assertFalse(amp_dst.exists())
+
     def test_corrupt_scope_manifest_store_overwrite_lease_cleanup_and_archive_size_cap(
         self,
     ) -> None:
