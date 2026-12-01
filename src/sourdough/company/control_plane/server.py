@@ -53,6 +53,7 @@ _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
     "grant.revoke": "grant.revoke",
     "role.create": "role.create",
     "skill.rollback": "skill.rollback",
+    "desk.rollback_memory": "desk.rollback_memory",
 }
 
 
@@ -613,7 +614,10 @@ class CompanyDaemon:
                     WHERE g.company_id = ?
                       AND g.call_id = ?
                       AND p.kind = 'board'
-                      AND g.action NOT LIKE 'desk.%'""",
+                      AND (
+                          g.action NOT LIKE 'desk.%'
+                          OR g.action = 'desk.rollback_memory'
+                      )""",
                 (self._company_id, command_id),
             ).fetchone()
         if row is None:
@@ -624,6 +628,25 @@ class CompanyDaemon:
                     "status": "not_found",
                     "company_id": self._company_id,
                     "command_id": command_id,
+                },
+                deadline=deadline,
+            )
+            return
+        effect_state = str(row["effect_state"] or "none")
+        if effect_state in ("prepared", "dispatch_started", "outcome_unknown"):
+            self._write_json(
+                conn,
+                200,
+                {
+                    "status": "found",
+                    "company_id": self._company_id,
+                    "command_id": command_id,
+                    "command_type": str(row["action"]),
+                    "state": "accepted",
+                    "disposition": effect_state,
+                    "denial_code": row["error_code"],
+                    "recorded_at_ns": int(row["updated_at_ns"]),
+                    "result": {},
                 },
                 deadline=deadline,
             )

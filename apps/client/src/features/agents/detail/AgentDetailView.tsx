@@ -250,7 +250,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
 
       <ContextualApprovalList questions={agentApprovals} />
 
-      <AgentDeskAuthoritySection data={activeData} />
+      <AgentDeskAuthoritySection data={activeData} onRefetch={refetch} />
 
       <Tabs
         label="Agent individual activity"

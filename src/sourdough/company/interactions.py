@@ -1767,6 +1767,58 @@ def list_active_skill_artifacts(
     return skills
 
 
+def list_shared_skills_summary(
+    conn: sqlite3.Connection,
+    company_id: str,
+) -> list[dict[str, Any]]:
+    """Return Board-safe governance summaries for all shared company and project skills."""
+    rows = conn.execute(
+        """SELECT a.artifact_id, a.title, a.visibility, a.channel_id,
+                  a.published_from_desk_hash, a.revision, a.author_id,
+                  a.updated_at_ns, c.name AS channel_name
+             FROM artifact a
+             LEFT JOIN channel c
+               ON c.company_id = a.company_id
+              AND c.channel_id = a.channel_id
+            WHERE a.company_id = ?
+              AND a.kind = 'skill'
+            ORDER BY a.artifact_id ASC""",
+        (company_id,),
+    ).fetchall()
+    prefix = f"skill:{company_id}:"
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        aid = str(row["artifact_id"])
+        if not aid.startswith(prefix):
+            continue
+        raw_slug = aid[len(prefix) :]
+        try:
+            slug = desk_fs.validate_slug(raw_slug, "skill_slug")
+        except DomainRefused:
+            continue
+        vis = str(row["visibility"] or "company")
+        status_flag = str(row["published_from_desk_hash"] or "active")
+        status = "deprecated" if status_flag == "deprecated" else "active"
+        ch_id = str(row["channel_id"]) if row["channel_id"] is not None else None
+        ch_name = str(row["channel_name"]) if row["channel_name"] is not None else None
+        out.append(
+            {
+                "artifact_id": aid,
+                "slug": slug,
+                "title": str(row["title"] or slug),
+                "scope_kind": "project" if vis == "project" else "company",
+                "visibility": vis,
+                "channel_id": ch_id,
+                "channel_name": ch_name,
+                "revision": int(row["revision"] or 1),
+                "status": status,
+                "author_id": str(row["author_id"] or ""),
+                "updated_at_ns": int(row["updated_at_ns"] or 0),
+            }
+        )
+    return out
+
+
 __all__ = [
     "COMPANY_CHARTER_ARTIFACT_ID",
     "apply_skill_artifact_decision",
@@ -1777,6 +1829,7 @@ __all__ = [
     "get_approval",
     "get_artifact",
     "list_active_skill_artifacts",
+    "list_shared_skills_summary",
     "list_approvals",
     "list_artifacts",
     "list_channels",

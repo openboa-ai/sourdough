@@ -1252,66 +1252,7 @@ def desk_rollback_memory(
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Atomically restore MEMORY.md and memory/{topics,tasks,procedures}/ from .harness/versions/<version_id>/."""
-    clean_ver = desk_fs.validate_safe_name(version_id, "version_id")
-    root = desk_root.absolute()
-    ts = now_ns if now_ns is not None else time_ns()
-    pre_id = desk_fs.validate_safe_name(f"{ts}_pre_rollback"[:64], "version_id")
-
-    with desk_fs.desk_lock(root):
-        _recover_incomplete_dream_commit_nolock(root)
-        versions_root = root / ".harness" / "versions"
-        target_ver_dir = desk_fs.resolve_contained_path(
-            root, f".harness/versions/{clean_ver}"
-        )
-        if (
-            not versions_root.is_dir()
-            or versions_root.is_symlink()
-            or not target_ver_dir.is_dir()
-            or target_ver_dir.is_symlink()
-        ):
-            raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
-
-        _create_version_backup_nolock(root, pre_id)
-        desk_fs.write_text_atomic(
-            root,
-            _pending_commit_marker_path(root),
-            json.dumps(
-                {
-                    "version_id": pre_id,
-                    "operation": "rollback",
-                    "target_version_id": clean_ver,
-                    "started_at_ns": int(ts),
-                },
-                sort_keys=True,
-            ),
-        )
-        try:
-            restored = _restore_version_snapshot_nolock(root, clean_ver)
-            state = desk_fs.read_dream_state(root)
-            state["last_version_id"] = clean_ver
-            desk_fs.write_dream_state(root, state)
-            _clear_pending_commit_marker_nolock(root)
-        except BaseException:
-            try:
-                _restore_version_snapshot_nolock(root, pre_id)
-                _clear_pending_commit_marker_nolock(root)
-            except Exception as rb_exc:  # noqa: BLE001
-                log_scrubbed(
-                    _LOGGER,
-                    logging.WARNING,
-                    "dream_rollback_recovery_failed",
-                    version_id=pre_id,
-                    error=str(rb_exc),
-                )
-            raise
-
-        _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
-
-    return {
-        "version_id": clean_ver,
-        "pre_rollback_version_id": pre_id,
-        "restored_files": restored,
-    }
+    return desk_fs.rollback_memory_snapshot(desk_root, version_id, now_ns=now_ns)
 
 
 __all__ = [

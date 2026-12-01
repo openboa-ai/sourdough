@@ -24,24 +24,44 @@ import {
   type DataRow,
 } from "@openboa/yogurt";
 import { normalizeAvatarVariant } from "../../api/avatar";
-import type { AgentsGraphProjection, OrgProjection } from "../../api/types";
+import type {
+  AgentsGraphProjection,
+  OrgProjection,
+  SharedSkillGovernanceItem,
+} from "../../api/types";
 import { useProjection } from "../../api/useProjection";
-import { formatLiveStatusLabel, formatMinorCurrency } from "../../lib/format";
-import { useControlPlane, useRouter } from "../../state/store";
+import {
+  ControlledInlineConfirm,
+  type InlineConfirmDecision,
+} from "../../components/ControlledInlineConfirm";
+import {
+  formatLiveStatusLabel,
+  formatMinorCurrency,
+  formatNsWithClock,
+  newCommandId,
+} from "../../lib/format";
+import { useControlPlane, useOutbox, useRouter } from "../../state/store";
 
 export function OrgReportsView() {
   const { navigate, askCeo, routeSearchParams } = useRouter();
   const { meta } = useControlPlane();
+  const { dispatchCommand, canWrite, controlsLocked, outbox } = useOutbox();
   const { data, loading, error, refetch } = useProjection<OrgProjection>("org");
   const { data: graph, refetch: refetchGraph } =
     useProjection<AgentsGraphProjection>("agents-graph");
 
-  const [tab, setTab] = useState(() =>
-    routeSearchParams.get("tab") === "roster" ? "roster" : "reports"
-  );
+  const [tab, setTab] = useState(() => {
+    const param = routeSearchParams.get("tab");
+    if (param === "roster" || param === "skills" || param === "custody") return param;
+    return "reports";
+  });
   const [rosterQuery, setRosterQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
   const [reportsQuery, setReportsQuery] = useState("");
+  const [skillsQuery, setSkillsQuery] = useState("");
+  const [rollbackSkill, setRollbackSkill] = useState<SharedSkillGovernanceItem | null>(
+    null
+  );
   const [expandedPubs, setExpandedPubs] = useState<Set<string>>(() => new Set());
 
   const graphById = useMemo(
@@ -96,6 +116,53 @@ export function OrgReportsView() {
         .includes(q);
     });
   }, [data?.publications, reportsQuery, displayNameFor]);
+
+  const sharedSkills = useMemo(() => data?.shared_skills ?? [], [data?.shared_skills]);
+
+  const filteredSkills = useMemo(() => {
+    const q = skillsQuery.trim().toLowerCase();
+    return sharedSkills.filter((sk) => {
+      if (!q) return true;
+      return `${sk.slug} ${sk.title} ${sk.scope_kind} ${sk.channel_name ?? ""} ${sk.channel_id ?? ""} ${sk.status} ${displayNameFor(sk.author_id)}`
+        .toLowerCase()
+        .includes(q);
+    });
+  }, [sharedSkills, skillsQuery, displayNameFor]);
+
+  const skillRollbackDecision = useMemo<InlineConfirmDecision | null>(() => {
+    if (!rollbackSkill) return null;
+    const scopeLabel =
+      rollbackSkill.scope_kind === "project"
+        ? `Project (${rollbackSkill.channel_name ?? rollbackSkill.channel_id ?? "scoped"})`
+        : "Company-wide";
+    return {
+      id: rollbackSkill.slug,
+      revision: String(rollbackSkill.revision),
+      title: `Roll back shared skill "${rollbackSkill.slug}"?`,
+      consequence:
+        rollbackSkill.revision === 1
+          ? "Revision 1 skills are deprecated and removed from active employee Desks upon rollback."
+          : `Reverts "${rollbackSkill.slug}" from v${rollbackSkill.revision} to its previous approved revision and re-syncs employee Desks.`,
+      confirmLabel: "Confirm Skill Rollback",
+      destructive: true,
+      available: canWrite && !controlsLocked && Boolean(meta?.company_id),
+      whatChanges: [
+        { label: "Skill", value: `${rollbackSkill.slug} (v${rollbackSkill.revision})` },
+        { label: "Audience Scope", value: scopeLabel },
+      ],
+      whatStaysUntouched: [
+        { label: "Private Desk Memory", value: "Employee MEMORY.md and private notes stay untouched" },
+        { label: "Audit Trail", value: "Rollback receipt and prior revisions remain preserved" },
+      ],
+      technicalDetails: [
+        { label: "Command", value: "skill.rollback" },
+        { label: "Expected Revision", value: String(rollbackSkill.revision) },
+        { label: "Artifact ID", value: rollbackSkill.artifact_id },
+      ],
+      requireReason: true,
+      reasonPlaceholder: "Reason for rolling back this shared skill...",
+    };
+  }, [rollbackSkill, canWrite, controlsLocked, meta?.company_id]);
 
   if (loading && !data) return <Skeleton label="Loading organization and reports" lines={5} />;
   if (!data) {
@@ -394,6 +461,125 @@ export function OrgReportsView() {
                                     </Button>
                                   ) : null}
                                 </Inline>
+                              </Stack>
+                            </Surface>
+                          </li>
+                        );
+                      })}
+                    </List>
+                  )}
+                </Stack>
+              </Card>
+            ) : null,
+          },
+          {
+            id: "skills",
+            label: `Shared Skills (${sharedSkills.length})`,
+            panel: tab === "skills" ? (
+              <Card
+                title="Shared Procedural Skills Governance"
+                description="Company-wide and project-scoped skills projected into employee Desks"
+                variant="raised"
+              >
+                <Stack gap={12}>
+                  <FilterBar
+                    label="Filter shared skills"
+                    hiddenLabel
+                    placeholder="Filter by slug, title, company/project scope, status, or author..."
+                    size="compact"
+                    query={skillsQuery}
+                    onQueryChange={setSkillsQuery}
+                  />
+                  {skillRollbackDecision && rollbackSkill ? (
+                    <ControlledInlineConfirm
+                      key={`${rollbackSkill.slug}:${rollbackSkill.revision}`}
+                      open={Boolean(rollbackSkill)}
+                      decision={skillRollbackDecision}
+                      pending={outbox.lifecycle === "submitting"}
+                      onCancel={() => setRollbackSkill(null)}
+                      onConfirm={async ({ id, revision, reason }) => {
+                        if (!meta?.company_id) return;
+                        const lifecycle = await dispatchCommand({
+                          company_id: meta.company_id,
+                          command_id: newCommandId("skill-rb"),
+                          command_type: "skill.rollback",
+                          contract_version: "1",
+                          preconditions: { expected_revision: Number(revision) },
+                          payload: {
+                            slug: id,
+                            expected_revision: Number(revision),
+                            reason,
+                          },
+                          label: `Roll back shared skill ${id} (v${revision})`,
+                          sent_ns: Date.now() * 1_000_000,
+                        });
+                        if (
+                          lifecycle === "applied" ||
+                          lifecycle === "accepted" ||
+                          lifecycle === "unknown"
+                        ) {
+                          setRollbackSkill(null);
+                          refetch();
+                        }
+                      }}
+                    />
+                  ) : null}
+                  {sharedSkills.length === 0 ? (
+                    <Text variant="help">No shared procedural skills approved yet.</Text>
+                  ) : filteredSkills.length === 0 ? (
+                    <EmptyResult
+                      query={skillsQuery}
+                      onClear={() => setSkillsQuery("")}
+                    />
+                  ) : (
+                    <List label="Shared procedural skills" divided>
+                      {filteredSkills.map((sk) => {
+                        const isProject = sk.scope_kind === "project";
+                        const scopeText = isProject
+                          ? `Project · ${sk.channel_name ?? sk.channel_id ?? "scoped"}`
+                          : "Company-wide";
+                        return (
+                          <li key={sk.artifact_id} className="yg-list-item sd-list-row-padded">
+                            <Surface variant="surface" density="compact">
+                              <Stack gap={8}>
+                                <Inline justify="between" align="center" gap={8} wrap>
+                                  <Inline gap={8} align="center" wrap>
+                                    <Heading level={4}>{sk.title}</Heading>
+                                    <Text variant="meta" className="sd-mono">
+                                      {sk.slug} · v{sk.revision}
+                                    </Text>
+                                    <Badge
+                                      tone={
+                                        sk.status === "deprecated"
+                                          ? "neutral"
+                                          : isProject
+                                            ? "brand"
+                                            : "success"
+                                      }
+                                      variant="soft"
+                                      dot={false}
+                                    >
+                                      {sk.status === "deprecated"
+                                        ? "Deprecated"
+                                        : scopeText}
+                                    </Badge>
+                                  </Inline>
+                                  {sk.status === "active" && canWrite ? (
+                                    <Button
+                                      emphasis="soft"
+                                      size="compact"
+                                      shape="pill"
+                                      disabled={controlsLocked}
+                                      onClick={() => setRollbackSkill(sk)}
+                                    >
+                                      Roll back
+                                    </Button>
+                                  ) : null}
+                                </Inline>
+                                <Text variant="meta">
+                                  Scope: {scopeText} · Author: {displayNameFor(sk.author_id)} ·
+                                  Updated: {formatNsWithClock(sk.updated_at_ns, "Unknown")}
+                                </Text>
                               </Stack>
                             </Surface>
                           </li>

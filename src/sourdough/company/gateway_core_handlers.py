@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..errors import AuthorizationRefused, DomainRefused
+from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import CallerPrincipal
 from . import access, events, inbox, interactions, ledger, timers, workplace
@@ -740,6 +740,53 @@ def _handle_desk_deferred(ctx: CoreDispatchContext) -> CoreDispatchResult:
     return CoreDispatchResult(deferred_kind="desk", desk_root=desk_root)
 
 
+def _handle_desk_rollback_memory(ctx: CoreDispatchContext) -> CoreDispatchResult:
+    if ctx.actor.kind != "board":
+        raise AuthorizationRefused(
+            "Only Board principals may execute desk.rollback_memory"
+        )
+    target_agent_id = str(ctx.args.get("agent_id") or "").strip()
+    if not target_agent_id:
+        raise DomainRefused("desk.rollback_memory requires non-empty agent_id")
+    version_id = desk_fs.validate_safe_name(
+        str(ctx.args.get("version_id") or "").strip(), "version_id"
+    )
+    _ = version_id
+    reason = str(ctx.args.get("reason") or "").strip()
+    if not reason:
+        raise DomainRefused("desk.rollback_memory requires a non-empty reason")
+    target = access.get_principal(ctx.conn, ctx.company_id, target_agent_id)
+    if target["kind"] != "agent":
+        raise DomainRefused(f"Target principal '{target_agent_id}' is not an agent")
+    desk_raw = str(target.get("desk_path") or "").strip()
+    if not desk_raw:
+        raise DomainRefused(f"Agent '{target_agent_id}' has no assigned private Desk")
+    running = inbox.list_inbox(
+        ctx.conn, ctx.company_id, agent_id=target_agent_id, states=("running",)
+    )
+    if running:
+        raise ConflictRefused(
+            f"Cannot roll back Desk memory for '{target_agent_id}' while a shift is actively running"
+        )
+    in_flight_rb = ctx.conn.execute(
+        """SELECT 1 FROM gateway_call
+            WHERE company_id = ?
+              AND action = 'desk.rollback_memory'
+              AND resource_ref = ?
+              AND effect_state = 'prepared'
+            LIMIT 1""",
+        (ctx.company_id, f"desk:{target_agent_id}"),
+    ).fetchone()
+    if in_flight_rb is not None:
+        raise ConflictRefused(
+            f"A Desk memory rollback is already in progress for '{target_agent_id}'"
+        )
+    desk_root = desk_fs.resolve_desk_root(
+        ctx.store_dir, desk_raw, principal_id=target_agent_id
+    )
+    return CoreDispatchResult(deferred_kind="desk", desk_root=desk_root)
+
+
 def _handle_skill_propose(ctx: CoreDispatchContext) -> CoreDispatchResult:
     desk_raw = ctx.principal.get("desk_path")
     desk_root = (
@@ -853,6 +900,7 @@ CORE_ACTION_HANDLERS: dict[str, CoreHandler] = {
     "desk.list": _handle_desk_deferred,
     "desk.delete": _handle_desk_deferred,
     "desk.search": _handle_desk_deferred,
+    "desk.rollback_memory": _handle_desk_rollback_memory,
     "skill.propose": _handle_skill_propose,
     "skill.rollback": _handle_skill_rollback,
     "domain.projection.read": _handle_domain_projection_deferred,

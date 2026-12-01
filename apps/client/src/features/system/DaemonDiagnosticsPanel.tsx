@@ -107,7 +107,34 @@ export function DaemonDiagnosticsPanel({
       label: "Last Healthy Tick",
       value: formatNsWithClock(health.last_good_tick_at_ns, "No tick yet"),
     },
+    {
+      id: "dream-gate",
+      label: "Last Dream Gate",
+      value: health.last_dream_skip_reason ? (
+        <Badge tone="neutral" variant="soft" dot={false}>
+          {health.last_dream_skip_reason}
+        </Badge>
+      ) : (
+        <Badge tone="success" variant="soft" dot={false}>
+          Eligible / Ready
+        </Badge>
+      ),
+    },
+    {
+      id: "memory-finalizer-errors",
+      label: "Memory Finalizer Errors",
+      value:
+        (health.memory_finalizer_error_count ?? 0) > 0 ? (
+          <Badge tone="danger" variant="soft" dot={false}>
+            {String(health.memory_finalizer_error_count)}
+          </Badge>
+        ) : (
+          "0"
+        ),
+    },
   ];
+
+  const finalizerErrorCount = health.memory_finalizer_error_count ?? 0;
 
   return (
     <Card
@@ -124,6 +151,13 @@ export function DaemonDiagnosticsPanel({
         {health.last_error ? (
           <Notice title="Last Scheduler Error" tone="danger">
             {health.last_error}
+          </Notice>
+        ) : null}
+        {finalizerErrorCount > 0 ? (
+          <Notice title="Post-Shift Memory Finalizer Errors Detected" tone="danger">
+            {finalizerErrorCount}{" "}
+            {finalizerErrorCount === 1 ? "shift finalization error" : "shift finalization errors"}{" "}
+            recorded while updating episodic logs or the sidecar memory index.
           </Notice>
         ) : null}
         <div className="sd-facts-wrap">

@@ -168,6 +168,13 @@ def claim_next_inbox_item(
                       AND ps.status = 'active'
                       AND ps.scope_ref = ('agent:' || i.agent_id)
                )
+               AND NOT EXISTS (
+                   SELECT 1 FROM gateway_call gc
+                    WHERE gc.company_id = i.company_id
+                      AND gc.action = 'desk.rollback_memory'
+                      AND gc.resource_ref = ('desk:' || i.agent_id)
+                      AND gc.effect_state = 'prepared'
+               )
                {agent_filter}
              ORDER BY i.priority_tier ASC, i.next_attempt_at_ns ASC, i.created_at_ns ASC
              LIMIT 1""",

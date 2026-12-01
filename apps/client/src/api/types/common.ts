@@ -24,6 +24,8 @@ export interface ResidentHealth {
   last_wake_reason: string | null;
   last_good_tick_at_ns: number | null;
   recovered_runs_count: number;
+  last_dream_skip_reason?: string | null;
+  memory_finalizer_error_count?: number;
 }
 
 export interface ControlPlaneMeta {

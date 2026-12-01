@@ -554,6 +554,25 @@ CORE_ACTIONS: dict[str, CoreActionDef] = {
             },
         )
     ),
+    "desk.rollback_memory": CoreActionDef(
+        CapabilitySpec(
+            action="desk.rollback_memory",
+            description=(
+                "Board-only: atomically roll back an idle employee's company-scoped curated "
+                "Desk memory to a prior Dream snapshot version without touching private scoped notes."
+            ),
+            hints=ActionHints(read_only=False, destructive=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "version_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["agent_id", "version_id", "reason"],
+            },
+        )
+    ),
     "skill.propose": CoreActionDef(
         CapabilitySpec(
             action="skill.propose",
@@ -690,6 +709,8 @@ def capability_resource_patterns(
         return ("timer:*", "domain:timer")
     if action.startswith("subscription."):
         return ("subscription:*", "domain:subscription")
+    if action == "desk.rollback_memory":
+        return ("desk:*",)
     if action.startswith("desk."):
         return (f"desk:{actor.principal_id}",)
     if action.startswith("skill."):
@@ -819,6 +840,8 @@ def resolve_resource_ref(
             )
     elif action.startswith("pause."):
         derived = str(args.get("scope_ref") or "company:all")
+    elif action == "desk.rollback_memory" and args.get("agent_id"):
+        derived = f"desk:{str(args['agent_id']).strip()}"
     elif action.startswith("desk."):
         derived = f"desk:{actor.principal_id}"
     elif action.startswith("skill.") and args.get("slug"):
