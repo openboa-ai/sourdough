@@ -844,13 +844,39 @@ def export_company_bundle_store(
     resolved = store_path.absolute()
     if not resolved.exists() or resolved.is_symlink() or not resolved.is_file():
         raise DomainRefused(f"Company store SQLite file not found: {resolved}")
+    out_target = output_path.absolute()
+    if out_target.is_symlink():
+        raise DomainRefused(
+            f"Refusing to write portable bundle to symlink: {out_target}"
+        )
+    store_real = resolved.resolve()
+    store_dir_real = store_real.parent
+    out_real = out_target.parent.resolve() / out_target.name
+    protected_files = {
+        store_real,
+        Path(f"{store_real}-wal"),
+        Path(f"{store_real}-shm"),
+        Path(f"{store_real}-journal"),
+        store_dir_real / "memory_index.sqlite",
+        store_dir_real / "memory_index.sqlite-wal",
+        store_dir_real / "memory_index.sqlite-shm",
+    }
+    if out_real in protected_files:
+        raise DomainRefused(
+            f"Bundle output path must not overwrite source store files: {out_target}"
+        )
+    for protected_dir in (store_dir_real / "desks", store_dir_real / "artifacts"):
+        if out_real == protected_dir or protected_dir in out_real.parents:
+            raise DomainRefused(
+                f"Bundle output path must not target source store internals: {out_target}"
+            )
     effective_vault = vault or CompanyVault(use_keychain=False)
     with scoped_reader(resolved) as conn:
         return bundles.export_company_bundle(
             conn,
             company_id,
             store_dir=resolved.parent,
-            output_path=output_path,
+            output_path=out_target,
             include_curated_memory=include_curated_memory,
             vault=effective_vault,
         )
@@ -886,126 +912,140 @@ def import_company_bundle_store(
         raise DomainRefused(
             f"Target store directory must not be a symlink: {store_dir}"
         )
-    for sub in ("desks", "artifacts"):
-        sub_path = store_dir / sub
-        if sub_path.is_symlink() or (sub_path.exists() and any(sub_path.iterdir())):
-            raise DomainRefused(
-                f"Target store directory already contains non-empty {sub}/; use a clean directory"
-            )
-
     store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    had_desks = (store_dir / "desks").exists()
-    had_artifacts = (store_dir / "artifacts").exists()
-    mem_idx_path = store_dir / "memory_index.sqlite"
-    had_mem_idx = mem_idx_path.exists()
 
-    def _cleanup_partial() -> None:
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(f"{resolved}{suffix}")
-            try:
-                if p.exists() and not p.is_symlink():
-                    p.unlink()
-            except OSError:
-                pass
-        if not had_mem_idx:
+    with hold_company_writer(
+        resolved, company_id or "bundle-import", lease_directory=lease_dir
+    ):
+        # Recheck destination store state strictly under the acquired writer lease so
+        # concurrent invocations never clean up or overwrite another owner's store.
+        if resolved.exists() or resolved.is_symlink():
+            raise DomainRefused(
+                f"Target store already exists; refusing to overwrite: {resolved}"
+            )
+        for sub in ("desks", "artifacts"):
+            sub_path = store_dir / sub
+            if sub_path.is_symlink() or (sub_path.exists() and any(sub_path.iterdir())):
+                raise DomainRefused(
+                    f"Target store directory already contains non-empty {sub}/; use a clean directory"
+                )
+
+        had_desks = (store_dir / "desks").exists()
+        had_artifacts = (store_dir / "artifacts").exists()
+        mem_idx_path = store_dir / "memory_index.sqlite"
+        had_mem_idx = mem_idx_path.exists()
+
+        def _cleanup_partial() -> None:
             for suffix in ("", "-wal", "-shm"):
-                p = Path(f"{mem_idx_path}{suffix}")
+                p = Path(f"{resolved}{suffix}")
                 try:
                     if p.exists() and not p.is_symlink():
                         p.unlink()
                 except OSError:
                     pass
-        if (
-            not had_desks
-            and (store_dir / "desks").exists()
-            and not (store_dir / "desks").is_symlink()
-        ):
-            shutil.rmtree(store_dir / "desks", ignore_errors=True)
-        if (
-            not had_artifacts
-            and (store_dir / "artifacts").exists()
-            and not (store_dir / "artifacts").is_symlink()
-        ):
-            shutil.rmtree(store_dir / "artifacts", ignore_errors=True)
+            if not had_mem_idx:
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(f"{mem_idx_path}{suffix}")
+                    try:
+                        if p.exists() and not p.is_symlink():
+                            p.unlink()
+                    except OSError:
+                        pass
+            if (
+                not had_desks
+                and (store_dir / "desks").exists()
+                and not (store_dir / "desks").is_symlink()
+            ):
+                shutil.rmtree(store_dir / "desks", ignore_errors=True)
+            if (
+                not had_artifacts
+                and (store_dir / "artifacts").exists()
+                and not (store_dir / "artifacts").is_symlink()
+            ):
+                shutil.rmtree(store_dir / "artifacts", ignore_errors=True)
 
-    try:
-        with hold_company_writer(
-            resolved, company_id or "bundle-import", lease_directory=lease_dir
-        ):
+        conn: sqlite3.Connection | None = None
+        try:
             conn = connect_sqlite(resolved)
             configure_writer_connection(conn)
-            try:
-                initialize_core_schema(conn)
-                with write_tx(conn):
-                    hydrated = bundles.hydrate_company_from_bundle(
-                        conn,
-                        manifest=manifest,
-                        decoded_files=decoded_files,
-                        store_dir=store_dir,
-                        company_name_override=company_name,
-                        company_id=company_id,
-                        initial_capital_minor=initial_capital_minor,
-                        runtime_binding_override=runtime_binding_override,
-                        timer_interval_seconds=timer_interval_seconds,
-                        now_ns=now_ns,
-                    )
+            initialize_core_schema(conn)
+            with write_tx(conn):
+                hydrated = bundles.hydrate_company_from_bundle(
+                    conn,
+                    manifest=manifest,
+                    decoded_files=decoded_files,
+                    store_dir=store_dir,
+                    company_name_override=company_name,
+                    company_id=company_id,
+                    initial_capital_minor=initial_capital_minor,
+                    runtime_binding_override=runtime_binding_override,
+                    timer_interval_seconds=timer_interval_seconds,
+                    now_ns=now_ns,
+                )
 
-                cid = str(hydrated["company_id"])
-                curated_map = hydrated["curated_memory_by_agent"]
-                imported_memory_files = 0
-                mem_store = MemoryIndexStore(store_dir)
+            cid = str(hydrated["company_id"])
+            curated_map = hydrated["curated_memory_by_agent"]
+            imported_memory_files = 0
+            mem_store = MemoryIndexStore(store_dir)
 
-                for pid in hydrated["agent_ids"]:
-                    spec = workplace.build_desk_projection_spec(
-                        conn,
-                        cid,
-                        pid,
-                        installed_domains=(),
-                        domain_skills={},
-                        store_dir=store_dir,
-                    )
-                    desk_root = spec["desk_root"]
-                    project_desk_files(
-                        desk_root,
-                        company_name=spec["company_name"],
-                        agent_id=spec["agent_id"],
-                        display_name=spec["display_name"],
-                        title=spec["title"],
-                        role_names=spec["role_names"],
-                        installed_domains=spec["installed_domains"],
-                        domain_skills=spec["domain_skills"],
-                        company_charter=spec["company_charter"],
-                    )
-                    if import_curated_memory:
-                        agent_files = curated_map.get(pid) or {}
-                        for relpath, content in sorted(agent_files.items()):
-                            desk_fs.write_private_file(
-                                desk_root,
-                                relpath,
-                                content,
-                                mode="replace",
-                                scrub_fn=effective_vault.scrub_text_with_count,
-                            )
-                            imported_memory_files += 1
-                    mem_store.rebuild_agent_index(cid, pid, desk_root)
+            for pid in hydrated["agent_ids"]:
+                spec = workplace.build_desk_projection_spec(
+                    conn,
+                    cid,
+                    pid,
+                    installed_domains=(),
+                    domain_skills={},
+                    store_dir=store_dir,
+                )
+                desk_root = spec["desk_root"]
+                project_desk_files(
+                    desk_root,
+                    company_name=spec["company_name"],
+                    agent_id=spec["agent_id"],
+                    display_name=spec["display_name"],
+                    title=spec["title"],
+                    role_names=spec["role_names"],
+                    installed_domains=spec["installed_domains"],
+                    domain_skills=spec["domain_skills"],
+                    company_charter=spec["company_charter"],
+                )
+                if import_curated_memory:
+                    agent_files = curated_map.get(pid) or {}
+                    for relpath, content in sorted(agent_files.items()):
+                        desk_fs.write_private_file(
+                            desk_root,
+                            relpath,
+                            content,
+                            mode="replace",
+                            scrub_fn=effective_vault.scrub_text_with_count,
+                        )
+                        imported_memory_files += 1
+                mem_store.rebuild_agent_index(cid, pid, desk_root)
 
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                return {
-                    "company_id": cid,
-                    "company_name": hydrated["company_name"],
-                    "board_id": hydrated["board_id"],
-                    "founder_id": hydrated["founder_id"],
-                    "agent_ids": list(hydrated["agent_ids"]),
-                    "custom_roles": list(hydrated["custom_roles"]),
-                    "installed_skills": list(hydrated["installed_skills"]),
-                    "imported_curated_memory_files": imported_memory_files,
-                    "store": str(resolved),
-                }
-            finally:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return {
+                "company_id": cid,
+                "company_name": hydrated["company_name"],
+                "board_id": hydrated["board_id"],
+                "founder_id": hydrated["founder_id"],
+                "agent_ids": list(hydrated["agent_ids"]),
+                "custom_roles": list(hydrated["custom_roles"]),
+                "installed_skills": list(hydrated["installed_skills"]),
+                "imported_curated_memory_files": imported_memory_files,
+                "store": str(resolved),
+            }
+        except BaseException:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                conn = None
+            _cleanup_partial()
+            raise
+        finally:
+            if conn is not None:
                 conn.close()
-    except BaseException:
-        _cleanup_partial()
-        raise
 
 
 __all__ = [

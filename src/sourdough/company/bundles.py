@@ -95,6 +95,52 @@ def _collect_host_prefixes(*paths: Path | None) -> tuple[str, ...]:
     return tuple(prefixes)
 
 
+def _read_scope_manifest_strict(abs_root: Path) -> dict[str, str]:
+    """Fail-closed read of .harness/scope_manifest.json under an already-held desk_lock."""
+    harness_dir = abs_root / ".harness"
+    if harness_dir.is_symlink():
+        raise DomainRefused(
+            "Symlinked .harness directory cannot be audited for curated memory export"
+        )
+    manifest_path = harness_dir / "scope_manifest.json"
+    if manifest_path.is_symlink():
+        raise DomainRefused(
+            "Symlinked .harness/scope_manifest.json cannot be trusted for curated memory export"
+        )
+    if not manifest_path.exists():
+        return {}
+    if not manifest_path.is_file():
+        raise DomainRefused(
+            ".harness/scope_manifest.json must be a regular file for curated memory export"
+        )
+    try:
+        raw = desk_fs.read_text_strict(
+            abs_root, manifest_path, label=".harness/scope_manifest.json"
+        )
+        parsed = json.loads(raw)
+    except (DomainRefused, OSError, json.JSONDecodeError) as exc:
+        raise DomainRefused(
+            "Malformed or unreadable .harness/scope_manifest.json; refusing curated memory export"
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise DomainRefused(
+            "Invalid .harness/scope_manifest.json structure; refusing curated memory export"
+        )
+    out: dict[str, str] = {}
+    for k, v in parsed.items():
+        if (
+            not isinstance(k, str)
+            or not isinstance(v, str)
+            or not k.strip()
+            or not v.strip()
+        ):
+            raise DomainRefused(
+                "Invalid entry in .harness/scope_manifest.json; refusing curated memory export"
+            )
+        out[k] = v
+    return out
+
+
 def _collect_agent_curated_memory(
     desk_root: Path,
     *,
@@ -116,7 +162,7 @@ def _collect_agent_curated_memory(
     exported: dict[str, bytes] = {}
 
     with desk_fs.desk_lock(abs_root):
-        scope_manifest = desk_fs.read_scope_manifest(abs_root)
+        scope_manifest = _read_scope_manifest_strict(abs_root)
         candidates: list[tuple[str, Path]] = []
 
         memory_md = abs_root / "MEMORY.md"

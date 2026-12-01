@@ -17,9 +17,9 @@ from sourdough.company import (
     workplace,
 )
 from sourdough.company.memory_index import MemoryIndexStore
-from sourdough.errors import DomainRefused
+from sourdough.errors import DomainRefused, LeaseLost
 from sourdough.foundation import desk_fs, portability
-from sourdough.foundation.storage import scoped_reader, write_tx
+from sourdough.foundation.storage import hold_company_writer, scoped_reader, write_tx
 from sourdough.resident import (
     export_company_bundle_store,
     found_company_store,
@@ -587,6 +587,105 @@ class PortableCompanyBundlesTests(unittest.TestCase):
             self.assertFalse(
                 cyc_dst.exists(), "Cyclic import must leave zero partial store"
             )
+
+    def test_corrupt_scope_manifest_store_overwrite_lease_cleanup_and_archive_size_cap(
+        self,
+    ) -> None:
+        """Regressions: malformed scope_manifest fails closed, export guards store, import cleanup respects lease, and writer enforces compressed archive cap."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "src"
+            src_dir.mkdir()
+            seeded = _seed_source_company(src_dir)
+            src_store = Path(str(seeded["store_path"]))
+            cid = str(seeded["company_id"])
+            founder_desk = Path(str(seeded["founder_desk"]))
+
+            # 1) Export refuses to overwrite source SQLite DB, WAL, or internal desks/artifacts!
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=src_store,
+                    company_id=cid,
+                    output_path=src_store,
+                )
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=src_store,
+                    company_id=cid,
+                    output_path=Path(f"{src_store}-wal"),
+                )
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=src_store,
+                    company_id=cid,
+                    output_path=src_dir / "desks" / "bundle.zip",
+                )
+            # Source DB header must still be intact SQLite!
+            self.assertEqual(src_store.read_bytes()[:16], b"SQLite format 3\x00")
+
+            # Produce a valid bundle first for import lease test.
+            good_zip = root / "good.zip"
+            export_company_bundle_store(
+                store_path=src_store,
+                company_id=cid,
+                output_path=good_zip,
+                include_curated_memory=True,
+            )
+
+            # 2) Corrupt .harness/scope_manifest.json MUST fail closed (never leak members-only private-deal.md).
+            manifest_file = founder_desk / ".harness" / "scope_manifest.json"
+            manifest_file.write_text("{corrupt-json", encoding="utf-8")
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=src_store,
+                    company_id=cid,
+                    output_path=root / "leaked.zip",
+                    include_curated_memory=True,
+                )
+            self.assertFalse((root / "leaked.zip").exists())
+
+            # 3) Concurrent import failing to acquire writer lease must NOT delete existing/owned store files!
+            race_dir = root / "race_dst"
+            race_dir.mkdir()
+            race_store = race_dir / "company.sqlite"
+            lease_dir = root / "race_leases"
+            with hold_company_writer(
+                race_store, "co-winner", lease_directory=lease_dir
+            ):
+                # Winner owns lease and has already created desks/artifacts; loser must raise LeaseLost without deleting them!
+                (race_dir / "desks" / "agent-founder").mkdir(parents=True)
+                marker_file = race_dir / "desks" / "agent-founder" / "WINNER.txt"
+                marker_file.write_text("KEEP", encoding="utf-8")
+                with self.assertRaises(LeaseLost):
+                    import_company_bundle_store(
+                        bundle_path=good_zip,
+                        store_path=race_store,
+                        lease_dir=lease_dir,
+                    )
+                self.assertTrue(
+                    marker_file.exists(),
+                    "Loser import must not delete winner's Desk files without owning the lease",
+                )
+
+            # 4) Writer enforces MAX_BUNDLE_ARCHIVE_BYTES before publishing!
+            capped_zip = root / "too_big.zip"
+            with patch.object(portability, "MAX_BUNDLE_ARCHIVE_BYTES", 64):
+                with self.assertRaises(DomainRefused):
+                    portability.write_portable_bundle_zip(
+                        capped_zip,
+                        manifest={
+                            "company": {"name": "Cap Co", "charter_path": "charter.md"},
+                            "curated_memory_included": False,
+                            "roles": [],
+                            "skills": [],
+                            "agents": [],
+                        },
+                        files={"charter.md": b"A" * 512},
+                    )
+            self.assertFalse(capped_zip.exists())
+            self.assertEqual(list(root.glob(".too_big.zip.*.tmp")), [])
 
 
 if __name__ == "__main__":

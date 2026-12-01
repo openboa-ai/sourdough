@@ -494,6 +494,11 @@ def write_portable_bundle_zip(
                     _write_entry(relpath, bytes(files[relpath]))
             fp.flush()
             os.fsync(fp.fileno())
+        archive_size = tmp_path.stat().st_size
+        if archive_size > MAX_BUNDLE_ARCHIVE_BYTES:
+            raise DomainRefused(
+                f"Compressed portable bundle exceeds maximum archive size ({MAX_BUNDLE_ARCHIVE_BYTES} bytes)"
+            )
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, target)
     except BaseException:
