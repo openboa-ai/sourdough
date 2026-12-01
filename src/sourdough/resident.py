@@ -64,6 +64,7 @@ from .foundation.storage import (
 
 
 _LOGGER = get_logger("resident")
+DEFAULT_RESIDENT_MAX_PARALLEL_AGENTS = 4
 
 
 @dataclass
@@ -100,6 +101,7 @@ class ResidentCompanyService:
         start_control_plane: bool = True,
         start_llm_proxy: bool = True,
         proxy_max_turns: int | None = None,
+        max_parallel_agents: int = DEFAULT_RESIDENT_MAX_PARALLEL_AGENTS,
     ) -> None:
         self._store_path = store_path.absolute()
         self._store_dir = self._store_path.parent
@@ -114,6 +116,9 @@ class ResidentCompanyService:
         self._start_control_plane = start_control_plane
         self._start_llm_proxy = start_llm_proxy
         self._proxy_max_turns = proxy_max_turns
+        self._max_parallel_agents = inbox.validate_max_parallel_agents(
+            max_parallel_agents
+        )
         self._enable_trading_domain = enable_trading_domain
         self._quote_provider = quote_provider
         self._extra_domains = tuple(domains)
@@ -217,6 +222,7 @@ class ResidentCompanyService:
                 if self._dispatcher is not None
                 else 0
             ),
+            "max_parallel_agents": self._max_parallel_agents,
         }
 
     def sync_agent_desk(self, company_id: str, principal_id: str) -> Path:
@@ -454,6 +460,7 @@ class ResidentCompanyService:
             gateway=self._gateway,
             runner=self._runner,
             desk_opener=LocalDeskHandle.open_for_run,
+            max_parallel_agents=self._max_parallel_agents,
             db_lock=self._lock,
             vault=self._vault,
             store_dir=self._store_dir,
@@ -644,14 +651,14 @@ class ResidentCompanyService:
                             error=safe_err,
                         )
 
-        # Run shift OUTSIDE self._lock so Control Plane & Pause commands remain instantly responsive!
-        stepped = self.dispatcher.step(now_ns=now_ns)
-        if stepped is not None:
-            item, _outcome = stepped
-            executed = 1
-            self._runs_executed += 1
-            self._wake_count += 1
-            self._last_wake_reason = item.topic
+        # Run shifts OUTSIDE self._lock (bounded parallel across distinct active agents)
+        # so Control Plane & Pause commands remain instantly responsive!
+        stepped_list = self.dispatcher.step_parallel(now_ns=now_ns)
+        if stepped_list:
+            executed = len(stepped_list)
+            self._runs_executed += executed
+            self._wake_count += executed
+            self._last_wake_reason = stepped_list[-1][0].topic
 
         self._ticks_completed += 1
         self._last_tick_at_ns = ts

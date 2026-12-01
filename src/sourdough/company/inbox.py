@@ -7,6 +7,8 @@ import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from time import time_ns
 from typing import Any
@@ -46,7 +48,18 @@ DEFAULT_BASE_BACKOFF_NS = 5 * 1_000_000_000
 DEFAULT_MAX_BATCH_SIZE = 10
 DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR = 2_500_000
 DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR = 10_000_000
+DEFAULT_MAX_PARALLEL_AGENTS = 1
+MAX_PARALLEL_AGENTS_CAP = 8
 _INFERENCE_QUOTA_WINDOW_NS = 86_400 * 1_000_000_000
+
+
+def validate_max_parallel_agents(value: int) -> int:
+    """Validate bounded parallel worker count (strict int in 1..MAX_PARALLEL_AGENTS_CAP)."""
+    if type(value) is not int or value < 1 or value > MAX_PARALLEL_AGENTS_CAP:
+        raise DomainRefused(
+            f"max_parallel_agents must be an integer between 1 and {MAX_PARALLEL_AGENTS_CAP}, got {value!r}"
+        )
+    return value
 
 
 def enqueue_inbox_item(
@@ -126,6 +139,7 @@ def claim_next_inbox_item(
     company_id: str,
     *,
     agent_id: str | None = None,
+    max_priority_tier: int | None = None,
     lease_duration_ns: int = DEFAULT_LEASE_DURATION_NS,
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
     now_ns: int | None = None,
@@ -135,16 +149,21 @@ def claim_next_inbox_item(
     Enforces strictly 1 active worker per agent via idx_inbox_one_running: the highest-priority
     item transitions to 'running', while up to (max_batch_size - 1) sibling due items for the
     same agent transition to 'batched' under the same (run_id, fencing_token) lease.
+    Tier 4 background work (e.g. Dreaming) is never admitted while any other shift is active.
     """
     if is_paused(conn, company_id, "company:all"):
         return None
     ts = now_ns if now_ns is not None else time_ns()
 
-    agent_filter = ""
+    extra_filters: list[str] = []
     params: list[Any] = [company_id, ts]
     if agent_id is not None:
-        agent_filter = "AND i.agent_id = ?"
+        extra_filters.append("AND i.agent_id = ?")
         params.append(agent_id)
+    if max_priority_tier is not None:
+        extra_filters.append("AND i.priority_tier <= ?")
+        params.append(int(max_priority_tier))
+    extra_sql = "\n               ".join(extra_filters)
 
     candidate = conn.execute(
         f"""SELECT i.*
@@ -162,6 +181,14 @@ def claim_next_inbox_item(
                       AND r.agent_id = i.agent_id
                       AND r.state = 'running'
                )
+               AND NOT (
+                   i.priority_tier = 4
+                   AND EXISTS (
+                       SELECT 1 FROM inbox r2
+                        WHERE r2.company_id = i.company_id
+                          AND r2.state IN ('running', 'batched')
+                   )
+               )
                AND NOT EXISTS (
                    SELECT 1 FROM pause ps
                     WHERE ps.company_id = i.company_id
@@ -175,7 +202,7 @@ def claim_next_inbox_item(
                       AND gc.resource_ref = ('desk:' || i.agent_id)
                       AND gc.effect_state = 'prepared'
                )
-               {agent_filter}
+               {extra_sql}
              ORDER BY i.priority_tier ASC, i.next_attempt_at_ns ASC, i.created_at_ns ASC
              LIMIT 1""",
         params,
@@ -746,8 +773,18 @@ class _BoundGatewayClient:
 DeskOpener = Callable[[Path, str], DeskHandle]
 
 
+@dataclass(frozen=True)
+class _ClaimedShiftContext:
+    item: InboxItem
+    binding: RuntimeBinding
+    is_paid_binding: bool
+    raw_desk_path: str
+    desk_path: Path | None
+    resolved_store_dir: Path | None
+
+
 class CompanyDispatcher:
-    """Claims due Inbox items, executes stateless Runner shifts, and settles Ledger in try/finally."""
+    """Claims due Inbox items, executes stateless Runner shifts (single or bounded parallel), and settles Ledger in try/finally."""
 
     def __init__(
         self,
@@ -765,6 +802,7 @@ class CompanyDispatcher:
         | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
         max_company_daily_inference_minor: int
         | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
+        max_parallel_agents: int = DEFAULT_MAX_PARALLEL_AGENTS,
         db_lock: threading.RLock | None = None,
         vault: CompanyVault | None = None,
         store_dir: Path | None = None,
@@ -785,33 +823,52 @@ class CompanyDispatcher:
         self._base_backoff_ns = base_backoff_ns
         self._max_agent_daily_inference_minor = max_agent_daily_inference_minor
         self._max_company_daily_inference_minor = max_company_daily_inference_minor
+        self._max_parallel_agents = validate_max_parallel_agents(max_parallel_agents)
         self._db_lock = db_lock or threading.RLock()
         self._vault = vault
         self._store_dir = store_dir.absolute() if store_dir is not None else None
+        self._stats_lock = threading.Lock()
         self._memory_finalizer_error_count = 0
 
     @property
+    def max_parallel_agents(self) -> int:
+        return self._max_parallel_agents
+
+    @property
     def memory_finalizer_error_count(self) -> int:
-        return self._memory_finalizer_error_count
+        with self._stats_lock:
+            return self._memory_finalizer_error_count
+
+    def _inc_finalizer_errors(self) -> None:
+        with self._stats_lock:
+            self._memory_finalizer_error_count += 1
+
+    def _signal_runner_interrupt(self, run_id: str) -> None:
+        cancel_fn = getattr(self._runner, "cancel_run", None) or getattr(
+            self._runner, "request_interrupt", None
+        )
+        if callable(cancel_fn):
+            try:
+                cancel_fn(run_id)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _finalize_shift_memory_best_effort(
         self,
         *,
         item: InboxItem,
         outcome: RunOutcome,
+        committed_done: bool,
         raw_desk_path: str,
         desk_path: Path,
+        resolved_store_dir: Path | None,
         occurred_at_ns: int,
         restricted_scope_thread_key: str | None = None,
     ) -> None:
         """Fault-isolated Zone 2 post-shift finalizer: (1) episode append, (2) FTS5 sync, (3) Dream counter."""
         if not raw_desk_path:
             return
-        resolved_store_dir = (
-            self._store_dir
-            or store_dir_from_connection(self._conn)
-            or desk_path.parent.parent
-        )
+        effective_store_dir = resolved_store_dir or desk_path.parent.parent
         vault = self._vault
         if vault is None:
             gw_vault = getattr(self._gateway, "vault", None)
@@ -822,13 +879,13 @@ class CompanyDispatcher:
             )
 
         if item.topic == "system:dream_due":
-            if outcome.status == "completed":
+            if outcome.status == "completed" and committed_done:
                 try:
-                    MemoryIndexStore(resolved_store_dir).rebuild_agent_index(
+                    MemoryIndexStore(effective_store_dir).rebuild_agent_index(
                         self._company_id, item.agent_id, desk_path
                     )
                 except Exception as exc:  # noqa: BLE001
-                    self._memory_finalizer_error_count += 1
+                    self._inc_finalizer_errors()
                     log_scrubbed(
                         _LOGGER,
                         logging.WARNING,
@@ -852,7 +909,7 @@ class CompanyDispatcher:
                 restricted_scope_thread_key=restricted_scope_thread_key,
             )
         except Exception as exc:  # noqa: BLE001
-            self._memory_finalizer_error_count += 1
+            self._inc_finalizer_errors()
             log_scrubbed(
                 _LOGGER,
                 logging.WARNING,
@@ -866,11 +923,11 @@ class CompanyDispatcher:
         # Step 2: Sidecar FTS5 incremental sync (isolated so FTS5 errors never block Dream counter).
         if episode_relpath is not None:
             try:
-                MemoryIndexStore(resolved_store_dir).sync_file(
+                MemoryIndexStore(effective_store_dir).sync_file(
                     self._company_id, item.agent_id, desk_path, episode_relpath
                 )
             except Exception as exc:  # noqa: BLE001
-                self._memory_finalizer_error_count += 1
+                self._inc_finalizer_errors()
                 log_scrubbed(
                     _LOGGER,
                     logging.WARNING,
@@ -882,12 +939,12 @@ class CompanyDispatcher:
                     error=str(exc),
                 )
 
-        # Step 3: Increment completed_shifts_since_dream independently of FTS5 health.
-        if outcome.status == "completed":
+        # Step 3: Increment completed_shifts_since_dream independently of FTS5 health (only for committed completions).
+        if outcome.status == "completed" and committed_done:
             try:
                 desk_fs.increment_completed_shifts_since_dream(desk_path)
             except Exception as exc:  # noqa: BLE001
-                self._memory_finalizer_error_count += 1
+                self._inc_finalizer_errors()
                 log_scrubbed(
                     _LOGGER,
                     logging.WARNING,
@@ -930,33 +987,54 @@ class CompanyDispatcher:
                 return (f"agent:{agent_id}", "agent_inference_quota_exceeded")
         return None
 
-    def step(
+    def _revert_claimed_run_locked(self, run_id: str, *, reason: str, ts: int) -> None:
+        self._conn.execute(
+            """UPDATE inbox
+                  SET state = 'queued',
+                      run_id = NULL,
+                      fencing_token = NULL,
+                      lease_expires_at_ns = NULL,
+                      attempt_count = MAX(0, attempt_count - 1),
+                      last_error = ?,
+                      updated_at_ns = ?
+                WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
+            (reason, ts, self._company_id, run_id),
+        )
+
+    def _claim_shifts_locked(
         self,
         *,
-        agent_id: str | None = None,
-        now_ns: int | None = None,
-    ) -> tuple[InboxItem, RunOutcome] | None:
-        """Reclaim expired leases, then claim and run at most one eligible Inbox shift."""
-        ts = now_ns if now_ns is not None else time_ns()
-        with self._db_lock, write_tx(self._conn):
-            reclaim_expired_runs(
-                self._conn,
-                self._company_id,
-                max_attempts=self._max_attempts,
-                base_backoff_ns=self._base_backoff_ns,
-                now_ns=ts,
-            )
-            if is_paused(self._conn, self._company_id, "company:all"):
-                return None
+        max_workers: int,
+        agent_id: str | None,
+        ts: int,
+    ) -> list[_ClaimedShiftContext]:
+        """Claim up to max_workers due shifts for distinct active agents inside the caller's write_tx."""
+        reclaim_expired_runs(
+            self._conn,
+            self._company_id,
+            max_attempts=self._max_attempts,
+            base_backoff_ns=self._base_backoff_ns,
+            now_ns=ts,
+        )
+        if is_paused(self._conn, self._company_id, "company:all"):
+            return []
+
+        effective_store_dir = self._store_dir or store_dir_from_connection(self._conn)
+        claimed_contexts: list[_ClaimedShiftContext] = []
+
+        while len(claimed_contexts) < max_workers:
+            # Never co-schedule Tier 4 background Dreaming alongside any Tier 0-3 shift.
+            tier_cap = 3 if claimed_contexts else None
             claimed = claim_next_inbox_item(
                 self._conn,
                 self._company_id,
                 agent_id=agent_id,
+                max_priority_tier=tier_cap,
                 lease_duration_ns=self._lease_duration_ns,
                 now_ns=ts,
             )
             if claimed is None:
-                return None
+                break
             item, _row = claimed
             principal = get_principal(self._conn, self._company_id, item.agent_id)
             raw_binding = principal.get("runtime_binding") or {}
@@ -976,20 +1054,7 @@ class CompanyDispatcher:
             )
             if violation is not None:
                 pause_scope, reason = violation
-                # Keep budget-blocked items queued behind the safety_hold pause (without burning
-                # retry attempts) so releasing the pause once capacity recovers resumes delivery.
-                self._conn.execute(
-                    """UPDATE inbox
-                          SET state = 'queued',
-                              run_id = NULL,
-                              fencing_token = NULL,
-                              lease_expires_at_ns = NULL,
-                              attempt_count = MAX(0, attempt_count - 1),
-                              last_error = ?,
-                              updated_at_ns = ?
-                        WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
-                    (reason, ts, self._company_id, item.run_id),
-                )
+                self._revert_claimed_run_locked(item.run_id, reason=reason, ts=ts)
                 if not is_paused(self._conn, self._company_id, pause_scope):
                     activate_pause(
                         self._conn,
@@ -1000,20 +1065,59 @@ class CompanyDispatcher:
                         cause_category="safety_hold",
                         now_ns=ts,
                     )
-                return None
+                if pause_scope == "company:all":
+                    # Revert any earlier items claimed in this same wave so zero shifts run under company pause.
+                    for prev in claimed_contexts:
+                        self._revert_claimed_run_locked(
+                            prev.item.run_id, reason=reason, ts=ts
+                        )
+                    return []
+                # Single-agent quota violation: keep searching for other unpaused agents.
+                if agent_id is not None:
+                    break
+                continue
 
-        raw_desk_path = str(principal.get("desk_path") or "").strip()
-        effective_store_dir = self._store_dir or store_dir_from_connection(self._conn)
-        desk_path: Path | None = None
-        if raw_desk_path:
-            try:
-                desk_path = desk_fs.resolve_desk_root(
-                    effective_store_dir,
-                    raw_desk_path,
-                    principal_id=item.agent_id,
+            raw_desk_path = str(principal.get("desk_path") or "").strip()
+            desk_path: Path | None = None
+            if raw_desk_path:
+                try:
+                    desk_path = desk_fs.resolve_desk_root(
+                        effective_store_dir,
+                        raw_desk_path,
+                        principal_id=item.agent_id,
+                    )
+                except DomainRefused:
+                    desk_path = None
+
+            claimed_contexts.append(
+                _ClaimedShiftContext(
+                    item=item,
+                    binding=binding,
+                    is_paid_binding=is_paid_binding,
+                    raw_desk_path=raw_desk_path,
+                    desk_path=desk_path,
+                    resolved_store_dir=effective_store_dir,
                 )
-            except DomainRefused:
-                desk_path = None
+            )
+            # Tier 4 background work always runs alone with preemption enabled.
+            if item.priority_tier == 4:
+                break
+
+        return claimed_contexts
+
+    def _execute_claimed_shift(
+        self,
+        ctx: _ClaimedShiftContext,
+        *,
+        now_ns: int | None = None,
+    ) -> tuple[InboxItem, RunOutcome]:
+        """Execute one already-claimed shift strictly outside db_lock, then settle Ledger & memory."""
+        item = ctx.item
+        binding = ctx.binding
+        is_paid_binding = ctx.is_paid_binding
+        raw_desk_path = ctx.raw_desk_path
+        desk_path = ctx.desk_path
+
         actor = CallerPrincipal(
             company_id=self._company_id,
             principal_id=item.agent_id,
@@ -1092,9 +1196,7 @@ class CompanyDispatcher:
                         return
                     try:
                         if _has_dream_preemption():
-                            cancel_fn = getattr(self._runner, "cancel_run", None)
-                            if callable(cancel_fn):
-                                cancel_fn(item.run_id)
+                            self._signal_runner_interrupt(item.run_id)
                             return
                     except Exception:  # noqa: BLE001
                         return
@@ -1118,17 +1220,45 @@ class CompanyDispatcher:
                     error_code="missing_desk_path",
                 )
             else:
-                desk = self._desk_opener(desk_path, item.run_id)
-                if dream_preempt_check is not None:
-                    outcome = self._runner.run_item(
-                        item,
-                        gw_client,
-                        desk,
-                        binding,
-                        preempt_check=dream_preempt_check,
+                with self._db_lock:
+                    still_active = not is_paused(
+                        self._conn, self._company_id, "company:all"
+                    ) and not is_paused(
+                        self._conn, self._company_id, f"agent:{item.agent_id}"
+                    )
+                    if still_active:
+                        try:
+                            verify_active_run(
+                                self._conn,
+                                self._company_id,
+                                principal_id=item.agent_id,
+                                run_id=item.run_id,
+                                fencing_token=item.fencing_token,
+                                now_ns=now_ns,
+                            )
+                        except RunFenced:
+                            still_active = False
+                if not still_active:
+                    outcome = RunOutcome(
+                        status="interrupted",
+                        input_tokens=0,
+                        cached_input_tokens=0,
+                        output_tokens=0,
+                        cost_minor=0,
+                        error_code="paused",
                     )
                 else:
-                    outcome = self._runner.run_item(item, gw_client, desk, binding)
+                    desk = self._desk_opener(desk_path, item.run_id)
+                    if dream_preempt_check is not None:
+                        outcome = self._runner.run_item(
+                            item,
+                            gw_client,
+                            desk,
+                            binding,
+                            preempt_check=dream_preempt_check,
+                        )
+                    else:
+                        outcome = self._runner.run_item(item, gw_client, desk, binding)
         except Exception as exc:  # noqa: BLE001
             log_scrubbed(
                 _LOGGER,
@@ -1164,6 +1294,7 @@ class CompanyDispatcher:
                     error_code="interrupted",
                 )
             settle_ts = now_ns if now_ns is not None else time_ns()
+            sibling_interrupted_runs: list[str] = []
             with self._db_lock, write_tx(self._conn):
                 settle_provider_cost(
                     self._conn,
@@ -1179,7 +1310,7 @@ class CompanyDispatcher:
                     provider=outcome.actual_provider or binding.provider,
                     occurred_at_ns=settle_ts,
                 )
-                complete_inbox_item(
+                settled_row = complete_inbox_item(
                     self._conn,
                     self._company_id,
                     item_id=item.item_id,
@@ -1189,6 +1320,7 @@ class CompanyDispatcher:
                     base_backoff_ns=self._base_backoff_ns,
                     now_ns=settle_ts,
                 )
+                committed_done = str(settled_row.get("state") or "") == "done"
                 if outcome.cost_minor > 0:
                     post_violation = self._check_budget_violation_locked(
                         agent_id=item.agent_id,
@@ -1207,6 +1339,14 @@ class CompanyDispatcher:
                                 cause_category="safety_hold",
                                 now_ns=settle_ts,
                             )
+                        if pause_scope == "company:all":
+                            sibling_interrupted_runs = interrupt_running_items(
+                                self._conn,
+                                self._company_id,
+                                cause_category="safety_hold",
+                                agent_id=None,
+                                now_ns=settle_ts,
+                            )
                 shift_scope_kind, shift_scope_tk, _shift_ch_ref = (
                     resolve_item_channel_scope(
                         self._conn,
@@ -1220,16 +1360,75 @@ class CompanyDispatcher:
                 restricted_scope_tk = (
                     shift_scope_tk if shift_scope_kind == "members" else None
                 )
+            for sibling_rid in sibling_interrupted_runs:
+                self._signal_runner_interrupt(sibling_rid)
             if desk_path is not None:
                 self._finalize_shift_memory_best_effort(
                     item=item,
                     outcome=outcome,
+                    committed_done=committed_done,
                     raw_desk_path=raw_desk_path,
                     desk_path=desk_path,
+                    resolved_store_dir=ctx.resolved_store_dir,
                     occurred_at_ns=settle_ts,
                     restricted_scope_thread_key=restricted_scope_tk,
                 )
         return item, outcome
+
+    def step_parallel(
+        self,
+        *,
+        max_workers: int | None = None,
+        agent_id: str | None = None,
+        now_ns: int | None = None,
+    ) -> list[tuple[InboxItem, RunOutcome]]:
+        """Reclaim expired leases, claim up to max_workers distinct agents, and execute them concurrently."""
+        workers = (
+            self._max_parallel_agents
+            if max_workers is None
+            else validate_max_parallel_agents(max_workers)
+        )
+        ts = now_ns if now_ns is not None else time_ns()
+        with self._db_lock, write_tx(self._conn):
+            claimed = self._claim_shifts_locked(
+                max_workers=workers,
+                agent_id=agent_id,
+                ts=ts,
+            )
+        if not claimed:
+            return []
+        if len(claimed) == 1:
+            return [self._execute_claimed_shift(claimed[0], now_ns=now_ns)]
+
+        results: list[tuple[InboxItem, RunOutcome]] = []
+        with ThreadPoolExecutor(
+            max_workers=len(claimed),
+            thread_name_prefix="sourdough-shift",
+        ) as pool:
+            futures = [
+                pool.submit(self._execute_claimed_shift, ctx, now_ns=now_ns)
+                for ctx in claimed
+            ]
+            first_exc: BaseException | None = None
+            for fut in futures:
+                try:
+                    results.append(fut.result())
+                except BaseException as exc:  # noqa: BLE001
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+        return results
+
+    def step(
+        self,
+        *,
+        agent_id: str | None = None,
+        now_ns: int | None = None,
+    ) -> tuple[InboxItem, RunOutcome] | None:
+        """Reclaim expired leases, then claim and run at most one eligible Inbox shift."""
+        results = self.step_parallel(max_workers=1, agent_id=agent_id, now_ns=now_ns)
+        return results[0] if results else None
 
 
 __all__ = [
@@ -1237,6 +1436,8 @@ __all__ = [
     "DEFAULT_BASE_BACKOFF_NS",
     "DEFAULT_LEASE_DURATION_NS",
     "DEFAULT_MAX_ATTEMPTS",
+    "DEFAULT_MAX_PARALLEL_AGENTS",
+    "MAX_PARALLEL_AGENTS_CAP",
     "cancel_agent_queued_items",
     "claim_next_inbox_item",
     "complete_inbox_item",
@@ -1246,6 +1447,7 @@ __all__ = [
     "list_inbox",
     "reclaim_expired_runs",
     "renew_active_run_lease",
+    "validate_max_parallel_agents",
     "verify_active_run",
     "wake_waiting_items",
 ]

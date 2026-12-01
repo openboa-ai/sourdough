@@ -128,6 +128,8 @@ def _build_dynamic_suffix(
 class AgentRunner:
     """Shift runner executing one InboxItem against a GatewayClient, DeskHandle, and canonical JSONL session."""
 
+    _MAX_EARLY_INTERRUPTS = 256
+
     def __init__(
         self,
         *,
@@ -135,6 +137,7 @@ class AgentRunner:
     ) -> None:
         self._registry = registry or build_default_adapter_registry()
         self._active_cancels: dict[str, threading.Event] = {}
+        self._early_interrupts: dict[str, None] = {}
         self._lock = threading.Lock()
 
     @property
@@ -149,6 +152,10 @@ class AgentRunner:
                 if ev is not None:
                     ev.set()
                     return 1
+                self._early_interrupts[run_id] = None
+                while len(self._early_interrupts) > self._MAX_EARLY_INTERRUPTS:
+                    oldest = next(iter(self._early_interrupts))
+                    self._early_interrupts.pop(oldest, None)
                 return 0
             count = 0
             for ev in self._active_cancels.values():
@@ -168,8 +175,20 @@ class AgentRunner:
         cancel_event = threading.Event()
         with self._lock:
             self._active_cancels[item.run_id] = cancel_event
+            if item.run_id in self._early_interrupts:
+                self._early_interrupts.pop(item.run_id, None)
+                cancel_event.set()
 
         try:
+            if cancel_event.is_set():
+                return RunOutcome(
+                    status="interrupted",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                    error_code="paused",
+                )
             if item.topic == "system:dream_due":
                 return DreamRunner().run_dream_shift(
                     item=item,
@@ -288,6 +307,7 @@ class AgentRunner:
         finally:
             with self._lock:
                 self._active_cancels.pop(item.run_id, None)
+                self._early_interrupts.pop(item.run_id, None)
             if isinstance(desk, LocalDeskHandle):
                 desk.cleanup_scratch()
 
