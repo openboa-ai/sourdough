@@ -687,6 +687,103 @@ class PortableCompanyBundlesTests(unittest.TestCase):
             self.assertFalse(capped_zip.exists())
             self.assertEqual(list(root.glob(".too_big.zip.*.tmp")), [])
 
+    def test_scoped_role_grant_fails_closed_and_preexisting_empty_dirs_cleaned_on_failed_import(
+        self,
+    ) -> None:
+        """Resource-scoped role grants are rejected instead of widened, and pre-existing empty desks/artifacts stay clean on failed import."""
+        from sourdough.foundation.storage import open_writer
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_dir = root / "src"
+            src_dir.mkdir()
+            seeded = _seed_source_company(src_dir)
+            src_store = Path(str(seeded["store_path"]))
+            cid = str(seeded["company_id"])
+
+            # Produce a valid bundle before modifying source grants.
+            good_zip = root / "good.zip"
+            export_company_bundle_store(
+                store_path=src_store,
+                company_id=cid,
+                output_path=good_zip,
+                include_curated_memory=True,
+            )
+
+            # 1) Add a resource-scoped role grant on an active employee -> export MUST fail closed!
+            conn = open_writer(src_store)
+            try:
+                with write_tx(conn):
+                    role = access.create_role(
+                        conn,
+                        cid,
+                        name="scoped_hirer",
+                        action_patterns=("principal.hire",),
+                        created_by="board-owner",
+                    )
+                    access.issue_grant(
+                        conn,
+                        cid,
+                        principal_id="agent-analyst",
+                        granted_by="board-owner",
+                        role_id=str(role["role_id"]),
+                        resource_pattern="dept:restricted",
+                        enforce_attenuation=False,
+                    )
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                conn.close()
+
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=src_store,
+                    company_id=cid,
+                    output_path=root / "widened.zip",
+                )
+            self.assertFalse((root / "widened.zip").exists())
+
+            # 2) Pre-existing empty desks/ and artifacts/ stay empty if import fails mid-way (e.g. oversized MEMORY.md),
+            #    allowing an immediate retry with a valid bundle into the same directory!
+            manifest, decoded = portability.read_and_verify_portable_bundle_zip(
+                good_zip
+            )
+            bad_decoded = dict(decoded)
+            bad_decoded["agents/agent-founder/MEMORY.md"] = (
+                "x\n" * 400
+            )  # exceeds 200-line Desk cap
+            bad_zip = root / "oversized_memory.zip"
+            portability.write_portable_bundle_zip(
+                bad_zip,
+                manifest=manifest,
+                files={k: v.encode("utf-8") for k, v in bad_decoded.items()},
+            )
+
+            dst_dir = root / "precreated_dst"
+            (dst_dir / "desks").mkdir(parents=True)
+            (dst_dir / "artifacts").mkdir(parents=True)
+            dst_store = dst_dir / "company.sqlite"
+            lease_dir = root / "retry_leases"
+
+            with self.assertRaises(DomainRefused):
+                import_company_bundle_store(
+                    bundle_path=bad_zip,
+                    store_path=dst_store,
+                    lease_dir=lease_dir,
+                )
+            self.assertFalse(dst_store.exists())
+            self.assertTrue((dst_dir / "desks").is_dir())
+            self.assertEqual(list((dst_dir / "desks").iterdir()), [])
+            self.assertTrue((dst_dir / "artifacts").is_dir())
+            self.assertEqual(list((dst_dir / "artifacts").iterdir()), [])
+
+            # Retry with valid bundle succeeds immediately!
+            retried = import_company_bundle_store(
+                bundle_path=good_zip,
+                store_path=dst_store,
+                lease_dir=lease_dir,
+            )
+            self.assertEqual(retried["installed_skills"], ["weekly-review"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -951,18 +951,24 @@ def import_company_bundle_store(
                             p.unlink()
                     except OSError:
                         pass
-            if (
-                not had_desks
-                and (store_dir / "desks").exists()
-                and not (store_dir / "desks").is_symlink()
+            for subdir_name, existed_empty in (
+                ("desks", had_desks),
+                ("artifacts", had_artifacts),
             ):
-                shutil.rmtree(store_dir / "desks", ignore_errors=True)
-            if (
-                not had_artifacts
-                and (store_dir / "artifacts").exists()
-                and not (store_dir / "artifacts").is_symlink()
-            ):
-                shutil.rmtree(store_dir / "artifacts", ignore_errors=True)
+                sub_dir = store_dir / subdir_name
+                if not sub_dir.exists() or sub_dir.is_symlink():
+                    continue
+                if not existed_empty:
+                    shutil.rmtree(sub_dir, ignore_errors=True)
+                else:
+                    for child in list(sub_dir.iterdir()):
+                        try:
+                            if child.is_symlink() or child.is_file():
+                                child.unlink()
+                            elif child.is_dir():
+                                shutil.rmtree(child, ignore_errors=True)
+                        except OSError:
+                            pass
 
         conn: sqlite3.Connection | None = None
         try:

@@ -352,8 +352,9 @@ def export_company_bundle(
         raise DomainRefused("Company has no active employees to export")
 
     now = time_ns()
+    active_agent_ids_for_grants = {str(a["principal_id"]) for a in agents}
     grant_rows = conn.execute(
-        """SELECT g.principal_id, r.name AS role_name
+        """SELECT g.principal_id, r.name AS role_name, g.resource_pattern
              FROM "grant" g
              JOIN role r
                ON r.company_id = g.company_id AND r.role_id = g.role_id
@@ -369,6 +370,11 @@ def export_company_bundle(
         rname = str(grow["role_name"]).strip()
         if rname == "board":
             continue
+        res_pat = str(grow["resource_pattern"] or "*").strip() or "*"
+        if pid in active_agent_ids_for_grants and res_pat != "*":
+            raise DomainRefused(
+                f"Active role grant {rname!r} for {pid!r} uses non-portable resource_pattern {res_pat!r}"
+            )
         if rname in ("founder", "employee") or rname in exported_custom_role_names:
             roles_by_principal.setdefault(pid, [])
             if rname not in roles_by_principal[pid]:
