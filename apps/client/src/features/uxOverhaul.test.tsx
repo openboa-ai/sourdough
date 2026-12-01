@@ -439,7 +439,7 @@ describe("UX/UI overhaul regression contracts", () => {
 
     // Cold render hits loading skeleton first.
     await waitFor(() => {
-      expect(screen.getByText(/Loading live team interaction graph/i)).toBeTruthy();
+      expect(screen.getByText(/Loading live team roster/i)).toBeTruthy();
     });
 
     const graphPayload: AgentsGraphProjection = {

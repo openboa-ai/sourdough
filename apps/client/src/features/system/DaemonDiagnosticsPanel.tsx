@@ -73,9 +73,14 @@ export function DaemonDiagnosticsPanel({
       value: String(health.runs_executed),
     },
     {
-      id: "triggers",
-      label: "Triggers Enqueued",
-      value: String(health.triggers_enqueued),
+      id: "timers-fired",
+      label: "Timers Fired",
+      value: String(health.timers_fired ?? 0),
+    },
+    {
+      id: "events-routed",
+      label: "Events Routed",
+      value: String(health.events_routed ?? health.triggers_enqueued ?? 0),
     },
     {
       id: "wakes",

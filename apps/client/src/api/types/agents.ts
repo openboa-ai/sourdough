@@ -24,6 +24,66 @@ export type AgentWaitingOn =
       title: string;
     };
 
+export interface InboxItemSummary {
+  item_id: string;
+  agent_id: string;
+  event_id: string;
+  topic: string;
+  priority_tier: number;
+  state: string;
+  resource_ref: string;
+  attempt_count: number;
+  next_attempt_at_ns: number;
+  run_id?: string | null;
+  fencing_token?: number | null;
+  last_error?: string | null;
+  payload?: Record<string, unknown>;
+  created_at_ns: number;
+  updated_at_ns: number;
+}
+
+export interface TimerItem {
+  timer_id: string;
+  company_id?: string;
+  owner_id: string;
+  timer_kind: "follow_up" | "schedule" | string;
+  label: string;
+  status: "active" | "done" | "cancelled" | string;
+  due_at_ns: number;
+  interval_ns?: number | null;
+  payload?: Record<string, unknown>;
+  fire_count: number;
+  created_by?: string;
+  created_at_ns?: number;
+  updated_at_ns?: number;
+}
+
+export interface SubscriptionItem {
+  subscription_id: string;
+  company_id?: string;
+  agent_id: string;
+  label: string;
+  enabled: number;
+  topic_pattern: string;
+  resource_filter?: string | null;
+  created_by?: string;
+  created_at_ns?: number;
+  updated_at_ns?: number;
+}
+
+export interface AgentApprovalItem {
+  approval_id: string;
+  approval_kind: string;
+  requester_id: string;
+  status: string;
+  revision: number;
+  payload: Record<string, unknown>;
+  resolution?: Record<string, unknown> | null;
+  decided_by?: string | null;
+  created_at_ns: number;
+  updated_at_ns: number;
+}
+
 export interface AgentNodeItem {
   agent_id: string;
   display_name: string;
@@ -35,10 +95,14 @@ export interface AgentNodeItem {
   waiting_on?: AgentWaitingOn | null;
   archived: boolean;
   current_task: string;
+  last_event_seq?: number;
   active_run: {
     run_id: string;
-    work_item_id: string;
-    duty_kind: string;
+    item_id?: string;
+    event_id?: string;
+    topic?: string;
+    work_item_id?: string;
+    duty_kind?: string;
     status: string;
     fencing_token: number;
     budget_ceiling_minor: number;
@@ -67,12 +131,32 @@ export interface AgentEdgeItem {
   updated_at_ns: number;
 }
 
+export interface CompanyControlSummary {
+  operational_status: "live" | "paused";
+  active_pauses: Array<{
+    pause_id?: string;
+    restriction_id: string;
+    cause_category: string;
+    scope_ref: string;
+    revision?: number;
+    restriction_revision: number;
+    reason: string;
+    active: boolean;
+  }>;
+  per_agent_controls_allowed: false;
+}
+
 export interface AgentsGraphProjection {
   projection: string;
   company_id: string;
   as_of_ns: number;
   event_seq: number;
   default_view_mode: "graph" | "list";
+  company_control?: CompanyControlSummary;
+  roles_summary?: Array<{ role_id: string; name: string; action_count: number }>;
+  inbox?: InboxItemSummary[];
+  timers?: TimerItem[];
+  subscriptions?: SubscriptionItem[];
   nodes: AgentNodeItem[];
   edges: AgentEdgeItem[];
 }
@@ -80,6 +164,7 @@ export interface AgentsGraphProjection {
 export interface AgentRuntimeBindingItem {
   provider: string;
   model: string;
+  adapter?: string;
   revision: string;
   sandbox_backend: string;
   profile_id: string;
@@ -166,13 +251,21 @@ export interface AgentDetailProjection {
   company_id: string;
   as_of_ns: number;
   event_seq: number;
+  company_control?: CompanyControlSummary;
+  inbox?: InboxItemSummary[];
+  timers?: TimerItem[];
+  subscriptions?: SubscriptionItem[];
+  active_grants?: Array<{
+    grant_id: string;
+    role_name?: string | null;
+    action_pattern?: string | null;
+    resource_pattern: string;
+    expires_at_ns?: number | null;
+  }>;
   profile: AgentNodeItem & {
     execution_profile: string;
     grant_id: string | null;
     archive_reason: string | null;
-    onboarding_state: string | null;
-    onboarding_purpose: string | null;
-    onboarding_attempts: number;
     allocated_turns: number | null;
   };
   sandbox_authorized?: boolean;
@@ -182,19 +275,6 @@ export interface AgentDetailProjection {
   dreaming_summary?: AgentDreamingSummary | null;
   active_methods?: AgentActiveMethodItem[];
   active_snapshot_id?: string | null;
-  armed_conditions?: Array<{
-    condition_id: string;
-    trigger_kind: string;
-    due_at_ns: number | null;
-    source_identity: string | null;
-    status: string;
-    condition_revision?: number;
-    responsibility_id?: string | null;
-    work_item_id?: string | null;
-    cooldown_ns?: number;
-    max_fires?: number | null;
-    fire_count?: number;
-  }>;
   desk_workspace: {
     execution_profile: string;
     runtime_binding?: AgentRuntimeBindingItem | null;
@@ -215,55 +295,10 @@ export interface AgentDetailProjection {
     prohibitions: string[];
   };
   tabs: {
-    work_activity: Array<{
-      run_id: string;
-      work_item_id: string;
-      duty_kind: string;
-      status: string;
-      fencing_token: number;
-      budget_ceiling_minor: number;
-      outcome: Record<string, unknown> | null;
-      created_at_ns: number;
-      updated_at_ns: number;
-    }>;
-    work_items: Array<{
-      work_item_id: string;
-      duty_kind: string;
-      state: string;
-      source_kind: string;
-      source_id: string;
-      payload: Record<string, unknown>;
-      attempt_count?: number;
-      next_retry_at_ns?: number | null;
-      updated_at_ns: number;
-    }>;
-    conditions: Array<{
-      condition_id: string;
-      trigger_kind: string;
-      due_at_ns: number | null;
-      source_identity: string | null;
-      status: string;
-      condition_revision?: number;
-      responsibility_id?: string | null;
-      work_item_id?: string | null;
-      cooldown_ns?: number;
-      max_fires?: number | null;
-      fire_count?: number;
-    }>;
-    armed_conditions?: Array<{
-      condition_id: string;
-      trigger_kind: string;
-      due_at_ns: number | null;
-      source_identity: string | null;
-      status: string;
-      condition_revision?: number;
-      responsibility_id?: string | null;
-      work_item_id?: string | null;
-      cooldown_ns?: number;
-      max_fires?: number | null;
-      fire_count?: number;
-    }>;
-    responsibilities?: AgentResponsibilityItem[];
+    inbox_items?: InboxItemSummary[];
+    timers?: TimerItem[];
+    subscriptions?: SubscriptionItem[];
+    approvals?: AgentApprovalItem[];
     work_decisions?: AgentWorkDecisionItem[];
     agent_episodes?: AgentEpisodeItem[];
     interactions_and_talks: Array<{
@@ -282,38 +317,6 @@ export interface AgentDetailProjection {
       work_item_id: string;
       audience: string[];
       content: string;
-    }>;
-    peer_requests: Array<{
-      request_id: string;
-      direction: string;
-      requester_agent_id: string;
-      requester_name: string;
-      recipient_agent_id: string;
-      recipient_name: string;
-      project_id: string | null;
-      question: string;
-      expected_decision: string;
-      state: string;
-      response: Record<string, unknown> | null;
-      created_at_ns: number;
-      hop_count?: number;
-      chain_depth?: number;
-      root_work_item_id?: string | null;
-      delegation_path_length?: number;
-    }>;
-    handoffs: Array<{
-      offer_id: string;
-      direction: string;
-      sender_id: string;
-      sender_name: string;
-      recipient_id: string;
-      recipient_name: string;
-      asset_id: string;
-      expected_result: string;
-      state: "offered" | "accepted" | "declined" | "expired" | "withdrawn" | string;
-      accepted: boolean;
-      expires_at: number;
-      successor_work_item_id: string | null;
     }>;
   };
 }

@@ -1,307 +1,665 @@
-"""ResidentCompanyService unifying CompanyDaemon (UDS) and CompanyRuntime under one WriterLease."""
+"""Tier 2 Composition Root: wires Zone 1 (Agent), Zone 2 (Company), and Zone 3 (External)."""
 
 from __future__ import annotations
 
+import os
+import sqlite3
 import threading
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic, time_ns
+from time import time_ns
+from typing import Any
 
-from .company.governance import AuthorizeBoard
-from .ipc.server import CompanyDaemon, DaemonInfo
-from .runtime.domains import DomainPlugin
-from .runtime.engine import CompanyRuntime, RuntimeStepSummary
-from .runtime.handlers import sync_board_triggers
-from .runtime.registry import DutyRegistry, RuntimeRefused
+from .agent import (
+    AdapterRegistry,
+    AgentRunner,
+    LocalDeskHandle,
+    build_default_adapter_registry,
+    probe_host_cli_runtimes,
+    project_desk_files,
+)
+from .company import (
+    ClientWebBridge,
+    CompanyDaemon,
+    CompanyGateway,
+    CompanyLLMProxy,
+    CompanyVault,
+    WebBridgeInfo,
+    access,
+    default_socket_path,
+    events,
+    inbox,
+    ledger,
+    timers,
+    workplace,
+)
+from .errors import DomainRefused
+from .external import (
+    HttpConnector,
+    MarketQuoteProvider,
+    SandboxVenueConnector,
+    TradingDomain,
+    build_quote_provider_from_spec,
+)
+from .foundation.contracts import Connector, Domain
+from .foundation.storage import (
+    WriterLease,
+    configure_writer_connection,
+    connect_sqlite,
+    hold_company_writer,
+    initialize_core_schema,
+    store_identity_key,
+    write_tx,
+)
 
 
-@dataclass(frozen=True)
-class ResidentHealth:
-    running: bool
-    ticks_completed: int
-    runs_executed: int
-    triggers_enqueued: int
-    last_tick_at_ns: int | None
-    last_error: str | None
-    sleep_state: str = "sleeping"
-    wake_count: int = 0
-    last_wake_reason: str | None = None
-    last_good_tick_at_ns: int | None = None
-    recovered_runs_count: int = 0
+@dataclass
+class ResidentRuntimeInfo:
+    company_id: str
+    store_path: str
+    socket_path: str
+    web_url: str | None
+    proxy_url: str
+    operational_status: str
+    active_domains: tuple[str, ...]
 
 
 class ResidentCompanyService:
-    """Single-process resident Sourdough company: UDS control plane + autonomous Work scheduler."""
+    """Single-writer resident Company OS service owning DB lease, Gateway, TimerScheduler, EventBus, Inbox Dispatcher, and Control Plane."""
 
     def __init__(
         self,
-        store: Path,
-        company_id: str,
-        duty_registry: DutyRegistry,
         *,
+        store_path: Path,
+        company_id: str,
+        vault: CompanyVault | None = None,
+        adapter_registry: AdapterRegistry | None = None,
+        domains: Sequence[Domain] = (),
+        connectors: Sequence[tuple[Connector, str, Sequence[str], str | None]] = (),
+        enable_trading_domain: bool = False,
+        quote_provider: MarketQuoteProvider | None = None,
         socket_dir: Path | None = None,
-        socket_path: Path | None = None,
-        lease_directory: Path | None = None,
-        expected_store_key: tuple[int, int] | None = None,
-        authorize_board: AuthorizeBoard | None = None,
-        engine_directory: Path | None = None,
-        evaluator_store: Path | None = None,
-        bootstrap_challenge: str | None = None,
-        request_timeout: float = 10.0,
+        lease_dir: Path | None = None,
+        static_dir: Path | None = None,
+        principal: str | None = None,
+        web_port: int | None = None,
         tick_interval_seconds: float = 1.0,
-        max_dispatches_per_tick: int = 8,
-        enable_board_trigger_intake: bool = True,
-        lease_ttl_ns: int = 300_000_000_000,
-        clock: Callable[[], int] | None = None,
-        domain_plugins: Sequence[DomainPlugin] = (),
+        start_control_plane: bool = True,
+        start_llm_proxy: bool = True,
     ) -> None:
-        if tick_interval_seconds <= 0:
-            raise RuntimeRefused("tick_interval_seconds must be positive")
-        self._store = store.absolute()
+        self._store_path = store_path.absolute()
+        self._store_dir = self._store_path.parent
         self._company_id = company_id
-        self._tick_interval_seconds = float(tick_interval_seconds)
-        self._max_dispatches_per_tick = int(max_dispatches_per_tick)
-        self._enable_board_trigger_intake = bool(enable_board_trigger_intake)
-        self._clock = clock or time_ns
+        self._vault = vault or CompanyVault()
+        self._lease_dir = lease_dir
+        self._socket_dir = socket_dir
+        self._static_dir = static_dir
+        self._principal = principal
+        self._web_port = web_port
+        self._tick_interval = max(0.05, float(tick_interval_seconds))
+        self._start_control_plane = start_control_plane
+        self._start_llm_proxy = start_llm_proxy
+        self._enable_trading_domain = enable_trading_domain
+        self._quote_provider = quote_provider
+        self._extra_domains = tuple(domains)
+        self._extra_connectors = tuple(connectors)
+        self._provided_registry = adapter_registry
 
-        self._stop_event = threading.Event()
-        self._wake_event = threading.Event()
-        self._state_cond = threading.Condition()
-        self._started = False
+        self._lease: WriterLease | None = None
+        self._conn: sqlite3.Connection | None = None
+        self._gateway: CompanyGateway | None = None
+        self._llm_proxy: CompanyLLMProxy | None = None
+        self._runner: AgentRunner | None = None
+        self._scheduler = timers.TimerScheduler()
+        self._event_bus = events.EventBus()
+        self._dispatcher: inbox.CompanyDispatcher | None = None
+        self._daemon: CompanyDaemon | None = None
+        self._web_bridge: ClientWebBridge | None = None
+        self._web_info: WebBridgeInfo | None = None
+        self._stop = threading.Event()
+        self._loop_thread: threading.Thread | None = None
+        self._lock = threading.RLock()
+
         self._ticks_completed = 0
         self._runs_executed = 0
-        self._triggers_enqueued = 0
+        self._timers_fired = 0
+        self._events_routed = 0
+        self._recovered_runs_count = 0
         self._last_tick_at_ns: int | None = None
         self._last_good_tick_at_ns: int | None = None
         self._last_error: str | None = None
-        self._sleep_state = "sleeping"
         self._wake_count = 0
         self._last_wake_reason: str | None = None
-        self._pending_wake_reason: str | None = None
-        self._recovered_runs_count = 0
-        self._last_summary: RuntimeStepSummary | None = None
-        self._thread: threading.Thread | None = None
-
-        self._daemon = CompanyDaemon(
-            self._store,
-            self._company_id,
-            socket_dir=socket_dir,
-            socket_path=socket_path,
-            lease_directory=lease_directory,
-            expected_store_key=expected_store_key,
-            authorize_board=authorize_board,
-            engine_directory=engine_directory,
-            evaluator_store=evaluator_store,
-            bootstrap_challenge=bootstrap_challenge,
-            request_timeout=request_timeout,
-            on_commit=lambda: self.trigger_now("ipc_commit"),
-            domain_plugins=domain_plugins,
-            health_provider=lambda: asdict(self.health),
-        )
-        self._runtime = CompanyRuntime(
-            self._store,
-            self._company_id,
-            duty_registry,
-            lease_ttl_ns=lease_ttl_ns,
-            lease_directory=lease_directory,
-            expected_store_key=expected_store_key,
-            clock=self._clock,
-        )
 
     @property
-    def daemon(self) -> CompanyDaemon:
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise DomainRefused("ResidentCompanyService is not started")
+        return self._conn
+
+    @property
+    def gateway(self) -> CompanyGateway:
+        if self._gateway is None:
+            raise DomainRefused("ResidentCompanyService is not started")
+        return self._gateway
+
+    @property
+    def runner(self) -> AgentRunner:
+        if self._runner is None:
+            raise DomainRefused("ResidentCompanyService is not started")
+        return self._runner
+
+    @property
+    def dispatcher(self) -> inbox.CompanyDispatcher:
+        if self._dispatcher is None:
+            raise DomainRefused("ResidentCompanyService is not started")
+        return self._dispatcher
+
+    @property
+    def daemon(self) -> CompanyDaemon | None:
         return self._daemon
 
     @property
-    def socket_path(self) -> Path:
-        return self._daemon.socket_path
+    def web_info(self) -> WebBridgeInfo | None:
+        return self._web_info
 
     @property
-    def info(self) -> DaemonInfo:
-        return self._daemon.info
+    def stop_event(self) -> threading.Event:
+        return self._stop
 
-    def _snapshot_health_locked(self) -> ResidentHealth:
-        return ResidentHealth(
-            running=self._started,
-            ticks_completed=self._ticks_completed,
-            runs_executed=self._runs_executed,
-            triggers_enqueued=self._triggers_enqueued,
-            last_tick_at_ns=self._last_tick_at_ns,
-            last_error=self._last_error,
-            sleep_state=self._sleep_state,
-            wake_count=self._wake_count,
-            last_wake_reason=self._last_wake_reason,
-            last_good_tick_at_ns=self._last_good_tick_at_ns,
-            recovered_runs_count=self._recovered_runs_count,
+    def health_snapshot(self) -> dict[str, Any]:
+        paused = False
+        if self._gateway is not None:
+            try:
+                paused = self._gateway.is_paused(self._company_id, "company:all")
+            except Exception:  # noqa: BLE001
+                paused = False
+        return {
+            "running": not self._stop.is_set() and self._conn is not None,
+            "ticks_completed": self._ticks_completed,
+            "runs_executed": self._runs_executed,
+            "timers_fired": self._timers_fired,
+            "events_routed": self._events_routed,
+            "last_tick_at_ns": self._last_tick_at_ns,
+            "last_error": self._last_error,
+            "sleep_state": "paused" if paused else "awake",
+            "wake_count": self._wake_count,
+            "last_wake_reason": self._last_wake_reason,
+            "last_good_tick_at_ns": self._last_good_tick_at_ns,
+            "recovered_runs_count": self._recovered_runs_count,
+        }
+
+    def sync_agent_desk(self, company_id: str, principal_id: str) -> Path:
+        """Post-commit projection of read-only AGENTS.md and skills/ into an Agent Desk."""
+        with self._lock:
+            installed_domains = sorted(self.gateway.domains.keys())
+            domain_skills = self.gateway.collect_domain_skills()
+            spec = workplace.build_desk_projection_spec(
+                self.conn,
+                company_id,
+                principal_id,
+                installed_domains=installed_domains,
+                domain_skills=domain_skills,
+            )
+        return project_desk_files(
+            spec["desk_root"],
+            company_name=spec["company_name"],
+            agent_id=spec["agent_id"],
+            display_name=spec["display_name"],
+            title=spec["title"],
+            role_names=spec["role_names"],
+            installed_domains=spec["installed_domains"],
+            domain_skills=spec["domain_skills"],
+            company_charter=spec["company_charter"],
         )
 
-    @property
-    def health(self) -> ResidentHealth:
-        with self._state_cond:
-            return self._snapshot_health_locked()
+    def sync_all_agent_desks(self) -> None:
+        agents = access.list_principals(
+            self.conn, self._company_id, kind="agent", status="active"
+        )
+        for agent in agents:
+            if agent.get("desk_path"):
+                self.sync_agent_desk(self._company_id, str(agent["principal_id"]))
 
-    def trigger_now(self, reason: str = "trigger") -> None:
-        """Wake the autonomous scheduler immediately."""
-        with self._state_cond:
-            self._pending_wake_reason = reason
-        self._wake_event.set()
+    def _on_pause_interrupt(
+        self, company_id: str, interrupted_run_ids: list[str], cause: str
+    ) -> None:
+        _ = (company_id, cause)
+        if self._runner is None:
+            return
+        if interrupted_run_ids:
+            for rid in interrupted_run_ids:
+                self._runner.request_interrupt(rid)
+        else:
+            self._runner.request_interrupt(None)
 
-    def _run_company_tick(
-        self,
-        *,
-        max_dispatches: int,
-        stop_event: threading.Event | None = None,
-    ) -> tuple[int, RuntimeStepSummary]:
-        writer = self._daemon.writer_lease
-        lock = self._daemon.write_lock
-        created = 0
-        if self._enable_board_trigger_intake:
-            with lock:
-                created = sync_board_triggers(
-                    writer, self._company_id, now_ns=self._clock()
+    def start(self, *, run_background_loop: bool = True) -> ResidentRuntimeInfo:
+        self._store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lease = WriterLease(
+            self._store_path,
+            self._company_id,
+            lease_directory=self._lease_dir,
+        ).acquire()
+        conn = connect_sqlite(self._store_path)
+        configure_writer_connection(conn)
+        initialize_core_schema(conn)
+        self._conn = conn
+
+        self._gateway = CompanyGateway(
+            conn=conn,
+            store_dir=self._store_dir,
+            vault=self._vault,
+            on_pause_interrupt=self._on_pause_interrupt,
+            on_desk_sync=self.sync_agent_desk,
+            db_lock=self._lock,
+        )
+
+        # Register built-in secret-less generic HTTP connector.
+        self._gateway.register_connector(
+            HttpConnector(),
+            company_id=self._company_id,
+            environment="sandbox",
+            endpoint_allowlist=("127.0.0.1", "localhost"),
+        )
+
+        # Auto-enable Trading domain if requested or already persisted in domain_plugin.
+        persisted_domains = {
+            str(r["domain_name"])
+            for r in conn.execute(
+                "SELECT domain_name FROM domain_plugin WHERE company_id = ? AND status = 'active'",
+                (self._company_id,),
+            ).fetchall()
+        }
+        if self._enable_trading_domain or "trading" in persisted_domains:
+            q_spec = os.environ.get("SOURDOUGH_TRADING_QUOTE_SOURCE", "")
+            q_provider = self._quote_provider or build_quote_provider_from_spec(q_spec)
+
+            def _lookup_price(inst: str) -> int:
+                quote = q_provider.latest_quote(inst)
+                return quote.price_minor_units if quote is not None else 5_000_000
+
+            self._gateway.register_connector(
+                SandboxVenueConnector(
+                    price_lookup=_lookup_price,
+                    receipts_path=self._store_dir
+                    / f"sandbox_venue_receipts_{self._company_id}.json",
+                ),
+                company_id=self._company_id,
+                environment="sandbox",
+            )
+            self._gateway.register_domain(
+                TradingDomain(store_path=self._store_path, quote_provider=q_provider),
+                company_id=self._company_id,
+            )
+
+        for connector, env, allowlist, vault_ref in self._extra_connectors:
+            self._gateway.register_connector(
+                connector,
+                company_id=self._company_id,
+                environment=env,
+                endpoint_allowlist=allowlist,
+                vault_key_ref=vault_ref,
+            )
+        for domain in self._extra_domains:
+            self._gateway.register_domain(domain, company_id=self._company_id)
+
+        proxy_url = ""
+        proxy_auth_token: str | None = None
+        if self._start_llm_proxy:
+
+            def _verify_proxy_run(
+                cid: str, agent_id: str, run_id: str, fencing_token: int
+            ) -> dict[str, Any] | bool:
+                if cid != self._company_id or self._conn is None:
+                    return False
+                with self._lock:
+                    try:
+                        inbox.verify_active_run(
+                            self._conn,
+                            cid,
+                            principal_id=agent_id,
+                            run_id=run_id,
+                            fencing_token=fencing_token,
+                        )
+                        principal = access.get_principal(self._conn, cid, agent_id)
+                        raw_binding = principal.get("runtime_binding")
+                        if not isinstance(raw_binding, Mapping):
+                            return False
+                        binding_dict = dict(raw_binding)
+                        if (
+                            not str(binding_dict.get("provider") or "").strip()
+                            or not str(binding_dict.get("model") or "").strip()
+                        ):
+                            return False
+                        return binding_dict
+                    except Exception:  # noqa: BLE001
+                        return False
+
+            def _check_proxy_budget(cid: str, agent_id: str) -> str | None:
+                if cid != self._company_id or self._conn is None:
+                    return "unknown_company"
+                with self._lock:
+                    if ledger.company_cash_balance(self._conn, cid) <= 0:
+                        return "company_cash_exhausted"
+                    window_start = time_ns() - 86_400 * 1_000_000_000
+                    if (
+                        ledger.inference_spend_minor(
+                            self._conn, cid, since_ns=window_start
+                        )
+                        >= inbox.DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR
+                    ):
+                        return "company_inference_quota_exceeded"
+                    if (
+                        ledger.inference_spend_minor(
+                            self._conn, cid, actor_id=agent_id, since_ns=window_start
+                        )
+                        >= inbox.DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR
+                    ):
+                        return "agent_inference_quota_exceeded"
+                    return None
+
+            self._llm_proxy = CompanyLLMProxy(
+                vault=self._vault,
+                is_paused_fn=lambda cid: self._gateway is not None
+                and self._gateway.is_paused(cid, "company:all"),
+                verify_run_fn=_verify_proxy_run,
+                check_budget_fn=_check_proxy_budget,
+            )
+            proxy_url = self._llm_proxy.start()
+            proxy_auth_token = self._llm_proxy.auth_token
+
+        registry = self._provided_registry or build_default_adapter_registry(
+            proxy_base_url=proxy_url or None,
+            proxy_auth_token=proxy_auth_token,
+        )
+        self._runner = AgentRunner(registry=registry)
+        self._dispatcher = inbox.CompanyDispatcher(
+            conn=conn,
+            company_id=self._company_id,
+            gateway=self._gateway,
+            runner=self._runner,
+            desk_opener=LocalDeskHandle.open_for_run,
+            db_lock=self._lock,
+        )
+
+        self.sync_all_agent_desks()
+
+        store_key_tuple = store_identity_key(self._store_path)
+        store_key_str = f"{store_key_tuple[0]}:{store_key_tuple[1]}"
+        sock_path = default_socket_path(
+            self._company_id, store_key_tuple, socket_dir=self._socket_dir
+        )
+
+        if self._start_control_plane:
+            self._daemon = CompanyDaemon(
+                store_path=self._store_path,
+                company_id=self._company_id,
+                socket_path=sock_path,
+                gateway=self._gateway,
+                store_key=store_key_str,
+                health_provider=self.health_snapshot,
+                on_emergency_shutdown=self.request_stop,
+            )
+            self._daemon.start()
+            if self._web_port is not None:
+                self._web_bridge = ClientWebBridge(
+                    sock_path,
+                    port=self._web_port,
+                    static_dir=self._static_dir,
+                    principal=self._principal,
+                    vault=self._vault,
+                    host_runtime_probe=lambda: [
+                        s.to_dict() for s in probe_host_cli_runtimes()
+                    ],
                 )
-            if created > 0:
-                self._daemon.notify_commit(invoke_hook=False)
-        summary = self._runtime.step_with_writer(
-            writer,
-            max_dispatches=max_dispatches,
-            tx_lock=lock,
-            on_commit=lambda: self._daemon.notify_commit(invoke_hook=False),
-            stop_event=stop_event,
-        )
-        return created, summary
+                self._web_info = self._web_bridge.start()
 
-    def start(self) -> DaemonInfo:
-        if self._started:
-            return self._daemon.info
-        info = self._daemon.start()
-        try:
-            created, sweep_summary = self._run_company_tick(max_dispatches=0)
-            with self._state_cond:
-                self._triggers_enqueued += created
-                self._recovered_runs_count += len(sweep_summary.fenced_runs)
-                self._last_summary = sweep_summary
-                self._pending_wake_reason = "startup"
-            self._stop_event.clear()
-            self._wake_event.set()
-            with self._state_cond:
-                self._started = True
-            self._thread = threading.Thread(
-                target=self._scheduler_loop,
-                name=f"sourdough-resident-{self._company_id[:8]}",
+        self._stop.clear()
+        if run_background_loop:
+            self._loop_thread = threading.Thread(
+                target=self._run_loop,
+                name="sourdough-resident-loop",
                 daemon=True,
             )
-            self._thread.start()
-            return info
-        except BaseException:
-            with self._state_cond:
-                self._started = False
-            self._daemon.stop()
-            raise
+            self._loop_thread.start()
 
-    def stop(self) -> None:
-        if not self._started:
-            return
-        self._stop_event.set()
-        self._wake_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=10.0)
-            self._thread = None
-        self._daemon.stop()
-        with self._state_cond:
-            self._started = False
-            self._sleep_state = "sleeping"
-            self._state_cond.notify_all()
+        paused = self._gateway.is_paused(self._company_id, "company:all")
+        return ResidentRuntimeInfo(
+            company_id=self._company_id,
+            store_path=str(self._store_path),
+            socket_path=str(sock_path),
+            web_url=self._web_info.bootstrap_url
+            if self._web_info is not None
+            else None,
+            proxy_url=proxy_url,
+            operational_status="paused" if paused else "live",
+            active_domains=tuple(sorted(self._gateway.domains.keys())),
+        )
+
+    def tick_once(self, *, now_ns: int | None = None) -> dict[str, int]:
+        """Execute one deterministic resident tick: reconcile outbox, fire Timers, route Events, run up to one shift."""
+        ts = now_ns if now_ns is not None else time_ns()
+        timers_fired = 0
+        enqueued = 0
+        executed = 0
+        reconciled = 0
+        # Reconcile pending external outbox calls OUTSIDE self._lock so slow or hung
+        # connector I/O never blocks Board Pause or emergency-shutdown commands, and isolate
+        # per-connector failures so unrelated timers, events, and agents keep running.
+        reconcile_error: str | None = None
+        try:
+            rec_list = self.gateway.reconcile_outbox(self._company_id)
+            reconciled = len(rec_list)
+        except Exception as exc:  # noqa: BLE001
+            reconcile_error = str(exc)
+            self._last_error = reconcile_error
+
+        with self._lock:
+            try:
+                with write_tx(self.conn):
+                    reclaimed = inbox.reclaim_expired_runs(
+                        self.conn, self._company_id, now_ns=ts
+                    )
+                    self._recovered_runs_count += reclaimed
+                    timers_fired = self._scheduler.tick(
+                        self.conn,
+                        self._company_id,
+                        now_ns=ts,
+                    )
+                    self._timers_fired += timers_fired
+                    enqueued = self._event_bus.route(
+                        self.conn,
+                        self._company_id,
+                        enqueue_fn=inbox.enqueue_inbox_item,
+                        now_ns=ts,
+                    )
+                    self._events_routed += enqueued
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = str(exc)
+                self._last_tick_at_ns = ts
+                return {
+                    "timers_fired": 0,
+                    "enqueued": 0,
+                    "executed": 0,
+                    "reconciled": reconciled,
+                }
+
+        # Run shift OUTSIDE self._lock so Control Plane & Pause commands remain instantly responsive!
+        stepped = self.dispatcher.step(now_ns=now_ns)
+        if stepped is not None:
+            item, _outcome = stepped
+            executed = 1
+            self._runs_executed += 1
+            self._wake_count += 1
+            self._last_wake_reason = item.topic
+
+        self._ticks_completed += 1
+        self._last_tick_at_ns = ts
+        self._last_good_tick_at_ns = ts
+        self._last_error = reconcile_error
+        return {
+            "timers_fired": timers_fired,
+            "enqueued": enqueued,
+            "executed": executed,
+            "reconciled": reconciled,
+        }
+
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.tick_once()
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = str(exc)
+            self._stop.wait(self._tick_interval)
+
+    def request_stop(self) -> None:
+        self._stop.set()
+        if self._runner is not None:
+            self._runner.request_interrupt(None)
+
+    def stop(self, *, join_timeout_seconds: float | None = None) -> None:
+        self.request_stop()
+        # Shut down external ingress and the loopback LLM proxy first so any active shift
+        # waiting on local proxy I/O unwinds promptly, while keeping SQLite and WriterLease
+        # open until the worker loop finishes settling provider cost and Inbox state.
+        if self._web_bridge is not None:
+            self._web_bridge.stop()
+            self._web_bridge = None
+            self._web_info = None
+        if self._daemon is not None:
+            self._daemon.stop()
+            self._daemon = None
+        if self._llm_proxy is not None:
+            self._llm_proxy.stop()
+            self._llm_proxy = None
+        if self._loop_thread is not None:
+            if join_timeout_seconds is None:
+                self._loop_thread.join()
+            else:
+                self._loop_thread.join(timeout=max(0.0, float(join_timeout_seconds)))
+            if self._loop_thread.is_alive():
+                raise RuntimeError(
+                    "Resident worker loop is still executing; refusing to close SQLite connection or release writer lease"
+                )
+            self._loop_thread = None
+        if self._conn is not None:
+            with self._lock:
+                try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:  # noqa: BLE001
+                    pass
+                self._conn.close()
+                self._conn = None
+        if self._lease is not None:
+            self._lease.release()
+            self._lease = None
 
     def __enter__(self) -> ResidentCompanyService:
         self.start()
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.stop()
 
-    def wait_for(
-        self,
-        predicate: Callable[[ResidentHealth], bool],
-        *,
-        timeout_seconds: float = 10.0,
-    ) -> ResidentHealth:
-        """Block cleanly until predicate(self.health) is True or timeout elapses."""
-        deadline = monotonic() + timeout_seconds
-        with self._state_cond:
-            while True:
-                current = self._snapshot_health_locked()
-                if predicate(current):
-                    return current
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"ResidentCompanyService wait timed out (health={current})"
-                    )
-                self._state_cond.wait(timeout=min(remaining, 0.25))
 
-    def _run_one_tick(self) -> RuntimeStepSummary:
-        created, summary = self._run_company_tick(
-            max_dispatches=self._max_dispatches_per_tick,
-            stop_event=self._stop_event,
-        )
-        tick_ts = self._clock()
-        with self._state_cond:
-            self._ticks_completed += 1
-            self._runs_executed += len(summary.executed_runs)
-            self._triggers_enqueued += created
-            self._recovered_runs_count += len(summary.fenced_runs)
-            self._last_tick_at_ns = tick_ts
-            self._last_good_tick_at_ns = tick_ts
-            self._last_error = None
-            self._last_summary = summary
-            self._state_cond.notify_all()
-        return summary
-
-    def _scheduler_loop(self) -> None:
-        with self._state_cond:
-            self._sleep_state = "awake"
-            self._wake_count += 1
-            self._last_wake_reason = self._pending_wake_reason or "startup"
-            self._pending_wake_reason = None
-            self._state_cond.notify_all()
-        while not self._stop_event.is_set():
-            self._wake_event.clear()
-            had_error = False
-            summary: RuntimeStepSummary | None = None
-            try:
-                summary = self._run_one_tick()
-            except Exception as error:
-                had_error = True
-                with self._state_cond:
-                    self._ticks_completed += 1
-                    self._last_tick_at_ns = self._clock()
-                    self._last_error = f"{type(error).__name__}: {error}"
-                    self._state_cond.notify_all()
-            if (
-                not had_error
-                and summary is not None
-                and (summary.executed_runs or summary.has_more_events)
-                and not self._stop_event.is_set()
-            ):
-                # Drain queued follow-up items promptly before sleeping.
-                continue
-            with self._state_cond:
-                if not self._wake_event.is_set():
-                    self._sleep_state = "sleeping"
-                    self._state_cond.notify_all()
-            woken = self._wake_event.wait(timeout=self._tick_interval_seconds)
-            if self._stop_event.is_set():
-                with self._state_cond:
-                    self._sleep_state = "sleeping"
-                    self._state_cond.notify_all()
-                break
-            with self._state_cond:
-                self._sleep_state = "awake"
-                self._wake_count += 1
-                self._last_wake_reason = (
-                    (self._pending_wake_reason or "trigger") if woken else "timer"
+def found_company_store(
+    *,
+    store_path: Path,
+    company_name: str,
+    founder_runtime_binding: Mapping[str, Any],
+    board_display_name: str = "Board",
+    founder_display_name: str = "Founder",
+    founder_title: str = "Founder & CEO",
+    company_id: str | None = None,
+    initial_capital_minor: int = 0,
+    company_mandate: str | None = None,
+    timer_interval_seconds: int = workplace.DEFAULT_TIMER_INTERVAL_SECONDS,
+    enable_trading_domain: bool = False,
+    grant_founder_trading: bool = False,
+    lease_dir: Path | None = None,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Initialize a brand-new 16-table company store, found the company, and project Founder's Desk."""
+    resolved = store_path.absolute()
+    resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with hold_company_writer(
+        resolved, company_id or "founding", lease_directory=lease_dir
+    ):
+        conn = connect_sqlite(resolved)
+        configure_writer_connection(conn)
+        try:
+            initialize_core_schema(conn)
+            with write_tx(conn):
+                founded = workplace.found_company(
+                    conn,
+                    company_name=company_name,
+                    store_dir=resolved.parent,
+                    founder_runtime_binding=founder_runtime_binding,
+                    board_display_name=board_display_name,
+                    founder_display_name=founder_display_name,
+                    founder_title=founder_title,
+                    company_id=company_id,
+                    initial_capital_minor=initial_capital_minor,
+                    company_mandate=company_mandate,
+                    timer_interval_seconds=timer_interval_seconds,
+                    now_ns=now_ns,
                 )
-                self._pending_wake_reason = None
-                self._state_cond.notify_all()
+            cid = str(founded["company"]["principal_id"])
+            founder_id = str(founded["founder"]["principal_id"])
+            board_id = str(founded["board"]["principal_id"])
+
+            installed_domains: list[str] = []
+            domain_skills: dict[str, str] = {}
+            if enable_trading_domain:
+                gw = CompanyGateway(
+                    conn=conn, store_dir=resolved.parent, vault=CompanyVault()
+                )
+                trading = TradingDomain(store_path=resolved)
+                gw.register_domain(
+                    trading, company_id=cid, emit_event=False, now_ns=now_ns
+                )
+                installed_domains.append("trading")
+                domain_skills.update(trading.skills())
+                if grant_founder_trading:
+                    with write_tx(conn):
+                        access.issue_grant(
+                            conn,
+                            cid,
+                            principal_id=founder_id,
+                            granted_by=board_id,
+                            action_pattern="trading.*",
+                            resource_pattern="*",
+                            enforce_attenuation=False,
+                            now_ns=now_ns,
+                        )
+
+            spec = workplace.build_desk_projection_spec(
+                conn,
+                cid,
+                founder_id,
+                installed_domains=installed_domains,
+                domain_skills=domain_skills,
+            )
+            project_desk_files(
+                spec["desk_root"],
+                company_name=spec["company_name"],
+                agent_id=spec["agent_id"],
+                display_name=spec["display_name"],
+                title=spec["title"],
+                role_names=spec["role_names"],
+                installed_domains=spec["installed_domains"],
+                domain_skills=spec["domain_skills"],
+                company_charter=spec["company_charter"],
+            )
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return founded
+        finally:
+            conn.close()
+
+
+__all__ = [
+    "ResidentCompanyService",
+    "ResidentRuntimeInfo",
+    "found_company_store",
+]

@@ -170,27 +170,28 @@ export function ContextualApprovalCard({
               whatChanges,
               whatStaysUntouched,
               technicalDetails: [
-                { label: "command_type", value: "submit_decision_answer" },
-                { label: "question_id", value: question.question_id },
-                { label: "choice", value: expandedChoice },
+                { label: "command_type", value: "approval.decide" },
+                { label: "approval_id", value: question.approval_id ?? question.question_id },
+                { label: "decision", value: expandedChoice },
                 { label: "expected_revision", value: String(question.revision) },
-                { label: "expected_payload_hash", value: question.payload_hash },
               ],
             }}
             onConfirm={async ({ reason }) => {
+              const approvalId = question.approval_id ?? question.question_id;
               const lifecycle = await dispatchCommand({
                 company_id: meta.company_id,
-                command_id: newCommandId("decision"),
-                command_type: "submit_decision_answer",
-                contract_version: "decision-command-v1",
+                command_id: newCommandId("apr-decide"),
+                command_type: "approval.decide",
+                contract_version: "1",
                 preconditions: {
-                  question_id: question.question_id,
+                  approval_id: approvalId,
                   expected_revision: question.revision,
-                  expected_payload_hash: question.payload_hash,
                 },
                 payload: {
-                  choice: expandedChoice,
-                  reason,
+                  approval_id: approvalId,
+                  expected_revision: question.revision,
+                  decision: expandedChoice === "accept" ? "approve" : expandedChoice,
+                  resolution: { reason },
                 },
                 label: `${expandedChoice === "decline" ? "Decline" : "Approve"}: ${question.title}`,
                 sent_ns: Date.now() * 1_000_000,

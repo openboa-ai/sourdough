@@ -209,35 +209,58 @@ export function SystemAuditView({
     },
   }));
 
-  const condById = new Map(data.conditions.map((c) => [c.condition_id, c]));
+  const timers = data.timers ?? [];
+  const subscriptions = data.subscriptions ?? [];
+  const schedItems = [
+    ...timers.map((t) => ({
+      id: t.timer_id,
+      owner: t.owner_id,
+      kind: `timer:${t.timer_kind}`,
+      source:
+        t.timer_kind === "schedule" && typeof t.interval_ns === "number"
+          ? `${t.label} (${Math.round(t.interval_ns / 1_000_000_000)}s)`
+          : `${t.label} (one-shot)`,
+      due_at_ns: t.status === "active" ? t.due_at_ns : null,
+      status: t.status,
+    })),
+    ...subscriptions.map((s) => ({
+      id: s.subscription_id,
+      owner: s.agent_id,
+      kind: "subscription",
+      source: `${s.topic_pattern}${s.resource_filter ? ` (${s.resource_filter})` : ""}`,
+      due_at_ns: null as number | null,
+      status: s.enabled === 1 ? "active" : "disabled",
+    })),
+  ];
+  const condById = new Map(schedItems.map((c) => [c.id, c]));
   const condCols: DataColumn[] = [
     {
       id: "condition",
-      label: "Condition",
+      label: "ID",
       kind: "identity",
-      sortValue: (row) => condById.get(row.id)?.condition_id,
+      sortValue: (row) => condById.get(row.id)?.id,
     },
     {
       id: "owner",
       label: "Owner",
       kind: "text",
-      sortValue: (row) => condById.get(row.id)?.owner_agent_id,
+      sortValue: (row) => condById.get(row.id)?.owner,
     },
     {
       id: "trigger",
-      label: "Trigger",
+      label: "Kind",
       kind: "role",
-      sortValue: (row) => condById.get(row.id)?.trigger_kind,
+      sortValue: (row) => condById.get(row.id)?.kind,
     },
     {
       id: "source",
-      label: "Source Identity",
+      label: "Schedule / Topic",
       kind: "text",
-      sortValue: (row) => condById.get(row.id)?.source_identity ?? "",
+      sortValue: (row) => condById.get(row.id)?.source ?? "",
     },
     {
       id: "due",
-      label: "Due",
+      label: "Next Fire",
       kind: "numeric",
       align: "end",
       sortValue: (row) => condById.get(row.id)?.due_at_ns ?? null,
@@ -249,24 +272,24 @@ export function SystemAuditView({
       sortValue: (row) => condById.get(row.id)?.status,
     },
   ];
-  const condRows: DataRow[] = data.conditions.map((c) => ({
-    id: c.condition_id,
+  const condRows: DataRow[] = schedItems.map((c) => ({
+    id: c.id,
     cells: {
-      condition: <Text className="sd-mono">{c.condition_id}</Text>,
-      owner: <Text className="sd-mono">{c.owner_agent_id}</Text>,
+      condition: <Text className="sd-mono">{c.id}</Text>,
+      owner: <Text className="sd-mono">{c.owner}</Text>,
       trigger: (
         <Badge tone="neutral" variant="outline" dot={false}>
-          {c.trigger_kind}
+          {c.kind}
         </Badge>
       ),
-      source: <Text className="sd-mono">{c.source_identity ?? "None"}</Text>,
+      source: <Text className="sd-mono">{c.source}</Text>,
       due: (
         <Text className="sd-tabular">
-          {c.due_at_ns === null ? "Not scheduled" : formatFutureNsWithClock(c.due_at_ns)}
+          {c.due_at_ns === null ? "Event Bus" : formatFutureNsWithClock(c.due_at_ns)}
         </Text>
       ),
       status: (
-        <Badge tone={c.status === "armed" ? "brand" : "neutral"} dot={false}>
+        <Badge tone={c.status === "active" ? "brand" : "neutral"} dot={false}>
           {c.status}
         </Badge>
       ),
@@ -323,7 +346,7 @@ export function SystemAuditView({
                 event={{
                   id: f.run_id,
                   kind: f.status === "done" || f.status === "completed" ? "task" : "routine",
-                  title: `${f.duty_kind} · ${f.agent_id}`,
+                  title: `${f.topic ?? f.duty_kind ?? "shift"} · ${f.agent_id}`,
                   detail: `Fence #${f.fencing_token} · Lease: ${f.lease_owner ?? "Unassigned"} · Expires: ${f.lease_expires_at_ns === null ? "No expiry" : `${formatNsClock(f.lease_expires_at_ns)} (${formatDeadlineNs(f.lease_expires_at_ns)})`}`,
                   time: f.status,
                   state: f.status === "running" ? "running" : "waiting",
@@ -336,18 +359,18 @@ export function SystemAuditView({
     </Card>
   );
 
-  const armedConditionsCount = data.conditions.filter((c) => c.status === "armed").length;
+  const activeCount = schedItems.filter((c) => c.status === "active").length;
   const conditionsCard = (
     <Card
-      title={`Work Conditions (${armedConditionsCount} armed / ${data.conditions.length} total)`}
+      title={`Timers & Subscriptions (${activeCount} active / ${schedItems.length} total)`}
       variant="raised"
       density="compact"
       className="sd-ledger-card"
     >
       {condRows.length === 0 ? (
-        <Text variant="help">No work conditions registered.</Text>
+        <Text variant="help">No Timers or Subscriptions registered.</Text>
       ) : (
-        <DataTable caption="Work conditions" columns={condCols} rows={condRows} />
+        <DataTable caption="Timers and subscriptions" columns={condCols} rows={condRows} />
       )}
     </Card>
   );

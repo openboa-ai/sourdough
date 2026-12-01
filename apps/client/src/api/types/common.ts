@@ -14,7 +14,9 @@ export interface ResidentHealth {
   running: boolean;
   ticks_completed: number;
   runs_executed: number;
-  triggers_enqueued: number;
+  timers_fired?: number;
+  events_routed?: number;
+  triggers_enqueued?: number;
   last_tick_at_ns: number | null;
   last_error: string | null;
   sleep_state: "awake" | "sleeping" | string;
@@ -33,6 +35,8 @@ export interface ControlPlaneMeta {
   store_key: string;
   service_incarnation_id: string;
   schema_version: number;
+  operational_status?: "live" | "paused";
+  active_pauses?: RestrictionItem[];
   active_domains: string[];
   daemon_pid: number;
   event_seq: number;
@@ -61,6 +65,7 @@ export interface AuditEventItem {
   entity_id: string;
   event_type: string;
   recorded_at_ns: number;
+  payload?: Record<string, unknown>;
 }
 
 export interface RestrictionItem {

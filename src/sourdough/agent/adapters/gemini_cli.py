@@ -1,0 +1,787 @@
+"""OS-sandboxed local Gemini CLI adapter routing all tools exclusively through UdsGatewayBridgeServer."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import urllib.parse
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
+
+from ...errors import DomainRefused
+from ...foundation.contracts import (
+    CapabilityCatalog,
+    DeskHandle,
+    GatewayClient,
+    InboxItem,
+    RuntimeBinding,
+)
+from ..gateway_client import UdsGatewayBridgeServer
+from .host_config import (
+    default_gemini_home,
+    ensure_isolated_cli_home,
+    find_cli_executable,
+)
+from .protocol import AdapterTurnOutput, estimate_model_cost_minor
+
+_MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
+_ALLOWLISTED_PASSTHROUGH_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
+_DISABLED_BUILTIN_TOOLS = (
+    "run_shell_command",
+    "write_file",
+    "replace",
+    "read_file",
+    "read_many_files",
+    "list_directory",
+    "glob",
+    "search_file_content",
+    "web_fetch",
+    "google_web_search",
+)
+_SEATBELT_BIN = Path("/usr/bin/sandbox-exec")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+
+def _parse_loopback_proxy_url(url: str) -> tuple[str, int, str]:
+    parsed = urllib.parse.urlparse(url)
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in _LOOPBACK_HOSTS
+        or parsed.port is None
+        or not (1 <= int(parsed.port) <= 65535)
+    ):
+        raise DomainRefused(
+            "GeminiCliAdapter proxy_base_url must target loopback http://127.0.0.1:<port> or http://localhost:<port>"
+        )
+    host = "127.0.0.1" if parsed.hostname == "localhost" else str(parsed.hostname)
+    port = int(parsed.port)
+    return (host, port, f"http://{host}:{port}")
+
+
+class _UdsToTcpRelayServer:
+    """Host-side 0o600 Unix socket forwarding exclusively to the loopback CompanyLLMProxy TCP port."""
+
+    def __init__(self, uds_path: Path, target_host: str, target_port: int) -> None:
+        self.uds_path = uds_path
+        self._target_host = target_host
+        self._target_port = int(target_port)
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _pump(a: socket.socket, b: socket.socket) -> None:
+        def _pipe(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while True:
+                    chunk = src.recv(16384)
+                    if not chunk:
+                        break
+                    dst.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=_pipe, args=(a, b), daemon=True)
+        t2 = threading.Thread(target=_pipe, args=(b, a), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> _UdsToTcpRelayServer:
+        if self.uds_path.exists() or self.uds_path.is_symlink():
+            self.uds_path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old_umask = os.umask(0o177)
+        try:
+            srv.bind(str(self.uds_path))
+        finally:
+            os.umask(old_umask)
+        os.chmod(self.uds_path, 0o600)
+        srv.listen(32)
+        srv.settimeout(0.25)
+        self._sock = srv
+
+        def _serve() -> None:
+            while not self._stop.is_set():
+                try:
+                    client, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                try:
+                    upstream = socket.create_connection(
+                        (self._target_host, self._target_port), timeout=10.0
+                    )
+                except OSError:
+                    client.close()
+                    continue
+                threading.Thread(
+                    target=self._pump, args=(client, upstream), daemon=True
+                ).start()
+
+        self._thread = threading.Thread(
+            target=_serve, name="sourdough-gemini-llm-uds-relay", daemon=True
+        )
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+        try:
+            if self.uds_path.exists() or self.uds_path.is_symlink():
+                self.uds_path.unlink()
+        except OSError:
+            pass
+
+
+def _extract_gemini_cli_usage(
+    parsed: dict[str, Any], default_model: str
+) -> tuple[int, int, int, int]:
+    """Aggregate real Gemini CLI telemetry (stats.models[model].tokens) and compute cost_minor."""
+    stats = parsed.get("stats") or parsed.get("usage")
+    if not isinstance(stats, dict):
+        return (0, 0, 0, 0)
+
+    models_obj = stats.get("models")
+    if isinstance(models_obj, dict) and models_obj:
+        total_in = 0
+        total_cached = 0
+        total_out = 0
+        total_cost = 0
+        for model_name, entry in models_obj.items():
+            if not isinstance(entry, dict):
+                continue
+            tokens = entry.get("tokens")
+            if not isinstance(tokens, dict):
+                continue
+            m_in = max(
+                0,
+                int(
+                    tokens.get("prompt")
+                    or tokens.get("input")
+                    or tokens.get("input_tokens")
+                    or 0
+                ),
+            )
+            m_cached = max(
+                0,
+                int(tokens.get("cached") or tokens.get("cached_input_tokens") or 0),
+            )
+            m_cand = max(
+                0,
+                int(
+                    tokens.get("candidates")
+                    or tokens.get("output")
+                    or tokens.get("output_tokens")
+                    or 0
+                ),
+            )
+            m_thoughts = max(
+                0,
+                int(tokens.get("thoughts") or tokens.get("thinking") or 0),
+            )
+            m_out = m_cand + m_thoughts
+            total_in += m_in
+            total_cached += m_cached
+            total_out += m_out
+            total_cost += estimate_model_cost_minor(
+                str(model_name or default_model),
+                input_tokens=m_in,
+                cached_input_tokens=m_cached,
+                output_tokens=m_out,
+            )
+        return (total_in, total_cached, total_out, total_cost)
+
+    in_tok = max(
+        0,
+        int(
+            stats.get("input_tokens") or stats.get("prompt") or stats.get("input") or 0
+        ),
+    )
+    cached_tok = max(
+        0,
+        int(stats.get("cached_input_tokens") or stats.get("cached") or 0),
+    )
+    cand_tok = max(
+        0,
+        int(
+            stats.get("output_tokens")
+            or stats.get("candidates")
+            or stats.get("output")
+            or 0
+        ),
+    )
+    thoughts_tok = max(0, int(stats.get("thoughts") or stats.get("thinking") or 0))
+    out_tok = cand_tok + thoughts_tok
+    cost_minor = estimate_model_cost_minor(
+        default_model,
+        input_tokens=in_tok,
+        cached_input_tokens=cached_tok,
+        output_tokens=out_tok,
+    )
+    return (in_tok, cached_tok, out_tok, cost_minor)
+
+
+def _resolve_cli_path() -> str:
+    parts = [
+        str(Path(sys.executable).parent),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    return os.pathsep.join(dict.fromkeys(p for p in parts if p))
+
+
+def build_sanitized_gemini_env(
+    *,
+    gemini_home: Path,
+    scratch_dir: Path,
+    socket_path: Path,
+    manifest_path: Path,
+    gemini_base_url: str | None = None,
+    proxy_auth_token: str | None = None,
+) -> dict[str, str]:
+    """Construct a strict allowlisted environment (zero inherited host secrets or credentials)."""
+    env: dict[str, str] = {
+        "PATH": _resolve_cli_path(),
+        "HOME": str(gemini_home.resolve()),
+        "GEMINI_CLI_HOME": str(gemini_home.resolve()),
+        "TMPDIR": str(scratch_dir.resolve()),
+        "SOURDOUGH_GATEWAY_SOCKET": str(socket_path.resolve()),
+        "SOURDOUGH_GATEWAY_MANIFEST": str(manifest_path.resolve()),
+    }
+    if gemini_base_url:
+        env["GOOGLE_GEMINI_BASE_URL"] = gemini_base_url
+        env["GEMINI_API_BASE_URL"] = gemini_base_url
+    if proxy_auth_token:
+        # Ephemeral per-process CompanyLLMProxy token only; real Vault API keys never enter Zone 1.
+        env["GEMINI_API_KEY"] = proxy_auth_token
+    for key in _ALLOWLISTED_PASSTHROUGH_ENV:
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
+def _escape_sbpl_path(path: Path) -> str:
+    raw = str(path)
+    if "\n" in raw or "\r" in raw or "\x00" in raw:
+        raise ValueError(f"Invalid control character in sandbox path: {raw!r}")
+    return raw.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def build_seatbelt_profile(
+    *,
+    executable: str,
+    desk_root: Path,
+    scratch_dir: Path,
+    gemini_home: Path,
+    bridge_socket: Path,
+    proxy_port: int | None = None,
+) -> str:
+    """Build a fail-closed macOS Seatbelt SBPL profile confining filesystem and network access."""
+    resolved_desk = desk_root.resolve()
+    resolved_drafts = (resolved_desk / ".desk" / "drafts").resolve()
+    resolved_scratch = scratch_dir.resolve()
+    resolved_home = gemini_home.resolve()
+    resolved_socket = bridge_socket.resolve()
+    resolved_socket_dir = resolved_socket.parent.resolve()
+    resolved_exe = Path(executable).resolve()
+    resolved_py_base = Path(sys.base_prefix).resolve()
+    resolved_py_prefix = Path(sys.prefix).resolve()
+    resolved_bridge_script = _MCP_BRIDGE_SCRIPT.resolve()
+
+    exe_literals = {resolved_exe, Path(executable).absolute()}
+    exe_literal_rules = "\n".join(
+        f'    (literal "{_escape_sbpl_path(p)}")' for p in sorted(exe_literals)
+    )
+    proxy_net_rule = ""
+    if proxy_port is not None:
+        port_int = int(proxy_port)
+        if not (1 <= port_int <= 65535):
+            raise ValueError(f"Invalid proxy port for Seatbelt profile: {proxy_port!r}")
+        proxy_net_rule = (
+            f'\n(allow network-outbound (remote tcp "localhost:{port_int}"))'
+        )
+
+    return f"""(version 1)
+(deny default)
+(allow process-exec* process-fork process-info* sysctl-read mach-lookup file-ioctl file-read-metadata)
+(allow signal (target self))
+(allow file-read-data (literal "/"))
+(allow file-read* file-map-executable
+    (subpath "/System")
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/Library/Frameworks")
+    (subpath "/Library/Apple")
+    (subpath "/opt/homebrew")
+    (subpath "/usr/local")
+    (subpath "/private/var/db")
+    (subpath "/private/etc")
+    (subpath "/dev")
+    (subpath "{_escape_sbpl_path(resolved_py_base)}")
+    (subpath "{_escape_sbpl_path(resolved_py_prefix)}")
+    (literal "{_escape_sbpl_path(resolved_bridge_script)}")
+{exe_literal_rules}
+)
+(allow file-read*
+    (subpath "{_escape_sbpl_path(resolved_desk)}")
+    (subpath "{_escape_sbpl_path(resolved_socket_dir)}")
+)
+(allow file-read* file-write*
+    (subpath "{_escape_sbpl_path(resolved_scratch)}")
+    (subpath "{_escape_sbpl_path(resolved_home)}")
+    (literal "/dev/null")
+    (literal "/dev/tty")
+)
+(deny file-read* file-write*
+    (subpath "{_escape_sbpl_path(resolved_drafts)}")
+)
+(deny network*)
+(allow network-outbound (literal "{_escape_sbpl_path(resolved_socket)}")){proxy_net_rule}
+"""
+
+
+def _write_isolated_gemini_settings(
+    *,
+    gemini_home: Path,
+    socket_path: Path,
+    manifest_path: Path,
+) -> None:
+    """Restrict Gemini CLI inside its isolated home to the Sourdough MCP bridge only."""
+    settings = {
+        "tools": {
+            "core": [],
+            "exclude": list(_DISABLED_BUILTIN_TOOLS),
+        },
+        "mcpServers": {
+            "sourdough": {
+                "command": sys.executable,
+                "args": [
+                    "-I",
+                    str(_MCP_BRIDGE_SCRIPT.resolve()),
+                    "--mcp-bridge",
+                    str(socket_path.resolve()),
+                    str(manifest_path.resolve()),
+                ],
+            }
+        },
+    }
+    encoded = json.dumps(settings, sort_keys=True, indent=2) + "\n"
+    dot_gemini = ensure_isolated_cli_home(gemini_home / ".gemini")
+    for target in (gemini_home / "settings.json", dot_gemini / "settings.json"):
+        if target.is_symlink():
+            raise ValueError(
+                f"Refused to write Gemini settings through symlink: {target}"
+            )
+        fd = os.open(
+            target,
+            os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, encoded.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(target, 0o600)
+
+
+def _wrap_sandboxed_command(
+    *,
+    raw_cmd: list[str],
+    executable: str,
+    desk_root: Path,
+    scratch_dir: Path,
+    gemini_home: Path,
+    bridge_socket: Path,
+    proxy_port: int | None = None,
+    llm_uds_socket: Path | None = None,
+    llm_path_prefix: str | None = None,
+) -> list[str] | None:
+    """Wrap command in a fail-closed OS sandbox (macOS Seatbelt or Linux bubblewrap)."""
+    if sys.platform == "darwin":
+        if not _SEATBELT_BIN.is_file():
+            return None
+        profile = build_seatbelt_profile(
+            executable=executable,
+            desk_root=desk_root,
+            scratch_dir=scratch_dir,
+            gemini_home=gemini_home,
+            bridge_socket=bridge_socket,
+            proxy_port=proxy_port,
+        )
+        profile_path = scratch_dir.resolve() / "gemini-sandbox.sb"
+        fd = os.open(
+            profile_path,
+            os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, profile.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return [str(_SEATBELT_BIN), "-f", str(profile_path), *raw_cmd]
+
+    if sys.platform.startswith("linux"):
+        bwrap = shutil.which("bwrap")
+        if not bwrap:
+            return None
+        resolved_desk = desk_root.resolve()
+        resolved_drafts = (resolved_desk / ".desk" / "drafts").resolve()
+        resolved_scratch = scratch_dir.resolve()
+        resolved_home = gemini_home.resolve()
+        resolved_sock_dir = bridge_socket.resolve().parent
+        inner_cmd = list(raw_cmd)
+        if llm_uds_socket is not None and llm_path_prefix is not None:
+            # Keep --unshare-net intact: relay in-namespace loopback HTTP solely over host llm.sock.
+            inner_cmd = [
+                sys.executable,
+                "-I",
+                str(_MCP_BRIDGE_SCRIPT.resolve()),
+                "--uds-http-relay",
+                str(llm_uds_socket.resolve()),
+                llm_path_prefix,
+                "--",
+                *raw_cmd,
+            ]
+        wrapped: list[str] = [
+            bwrap,
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-net",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/bin",
+            "/bin",
+        ]
+        for sys_dir in ("/lib", "/lib64", "/etc"):
+            if Path(sys_dir).exists():
+                wrapped += ["--ro-bind", sys_dir, sys_dir]
+        wrapped += [
+            "--ro-bind",
+            str(resolved_desk),
+            str(resolved_desk),
+            "--tmpfs",
+            str(resolved_drafts),
+            "--bind",
+            str(resolved_scratch),
+            str(resolved_scratch),
+            "--bind",
+            str(resolved_home),
+            str(resolved_home),
+            "--ro-bind",
+            str(resolved_sock_dir),
+            str(resolved_sock_dir),
+            "--ro-bind",
+            str(_MCP_BRIDGE_SCRIPT.resolve()),
+            str(_MCP_BRIDGE_SCRIPT.resolve()),
+            "--chdir",
+            str(resolved_desk),
+            "--",
+            *inner_cmd,
+        ]
+        return wrapped
+
+    return None
+
+
+class GeminiCliAdapter:
+    """Stateless local Gemini CLI adapter confined inside an OS filesystem/network sandbox and allowlisted env."""
+
+    adapter_name = "gemini_cli"
+
+    def __init__(
+        self,
+        *,
+        executable: str | None = None,
+        gemini_home: Path | None = None,
+        timeout_seconds: float = 180.0,
+        socket_dir: Path | None = None,
+        proxy_base_url: str | None = None,
+        proxy_auth_token: str | None = None,
+    ) -> None:
+        self._executable = executable
+        self._gemini_home = gemini_home
+        self._timeout_seconds = timeout_seconds
+        self._socket_dir = socket_dir
+        self._proxy_host: str | None = None
+        self._proxy_port: int | None = None
+        self._proxy_base_url: str | None = None
+        if proxy_base_url is not None:
+            host, port, normalized = _parse_loopback_proxy_url(proxy_base_url)
+            self._proxy_host = host
+            self._proxy_port = port
+            self._proxy_base_url = normalized
+        self._proxy_auth_token = (proxy_auth_token or "").strip() or None
+
+    def set_proxy_base_url(
+        self, proxy_base_url: str, *, auth_token: str | None = None
+    ) -> None:
+        host, port, normalized = _parse_loopback_proxy_url(proxy_base_url)
+        self._proxy_host = host
+        self._proxy_port = port
+        self._proxy_base_url = normalized
+        if auth_token is not None:
+            self._proxy_auth_token = auth_token.strip() or None
+
+    def _resolve_executable(self) -> str | None:
+        if self._executable:
+            return self._executable
+        return find_cli_executable("gemini", env_override="SOURDOUGH_GEMINI_EXECUTABLE")
+
+    def run_shift(
+        self,
+        *,
+        item: InboxItem,
+        gateway: GatewayClient,
+        desk: DeskHandle,
+        binding: RuntimeBinding,
+        system_prompt: str,
+        user_prompt: str,
+        capabilities: CapabilityCatalog,
+        cancel_event: threading.Event,
+    ) -> AdapterTurnOutput:
+        _ = capabilities
+        exe = self._resolve_executable()
+        if not exe:
+            return AdapterTurnOutput(
+                status="fatal_error",
+                error_code="gemini_cli_not_found",
+            )
+        if (
+            not self._proxy_base_url
+            or self._proxy_host is None
+            or self._proxy_port is None
+            or not self._proxy_auth_token
+        ):
+            return AdapterTurnOutput(
+                status="fatal_error",
+                error_code="llm_proxy_not_configured",
+            )
+        home = ensure_isolated_cli_home(self._gemini_home or default_gemini_home())
+        raw_scratch = getattr(desk, "scratch_dir", None)
+        scratch_dir = ensure_isolated_cli_home(
+            raw_scratch
+            if isinstance(raw_scratch, Path)
+            else (desk.desk_root / ".desk" / "scratch" / item.run_id)
+        )
+        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        scoped_prefix = (
+            f"/v1/gemini/{urllib.parse.quote(item.company_id, safe='')}"
+            f"/{urllib.parse.quote(item.agent_id, safe='')}"
+            f"/{urllib.parse.quote(item.run_id, safe='')}"
+            f"/{int(item.fencing_token)}"
+        )
+
+        with UdsGatewayBridgeServer(
+            gateway, desk, socket_dir=self._socket_dir
+        ) as bridge:
+            _write_isolated_gemini_settings(
+                gemini_home=home,
+                socket_path=bridge.socket_path,
+                manifest_path=bridge.manifest_path,
+            )
+            use_linux_uds_relay = sys.platform.startswith("linux")
+            llm_uds_path = (
+                bridge.socket_path.parent / "llm.sock" if use_linux_uds_relay else None
+            )
+            relay_cm = (
+                _UdsToTcpRelayServer(llm_uds_path, self._proxy_host, self._proxy_port)
+                if llm_uds_path is not None
+                else nullcontext()
+            )
+            with relay_cm:
+                env = build_sanitized_gemini_env(
+                    gemini_home=home,
+                    scratch_dir=scratch_dir,
+                    socket_path=bridge.socket_path,
+                    manifest_path=bridge.manifest_path,
+                    gemini_base_url=(
+                        None
+                        if use_linux_uds_relay
+                        else f"{self._proxy_base_url}{scoped_prefix}"
+                    ),
+                    proxy_auth_token=self._proxy_auth_token,
+                )
+                raw_cmd = [
+                    exe,
+                    "--model",
+                    binding.model,
+                    "--output-format",
+                    "json",
+                    "-p",
+                    full_prompt,
+                ]
+                sandboxed_cmd = _wrap_sandboxed_command(
+                    raw_cmd=raw_cmd,
+                    executable=exe,
+                    desk_root=desk.desk_root,
+                    scratch_dir=scratch_dir,
+                    gemini_home=home,
+                    bridge_socket=bridge.socket_path,
+                    proxy_port=self._proxy_port,
+                    llm_uds_socket=llm_uds_path,
+                    llm_path_prefix=scoped_prefix if use_linux_uds_relay else None,
+                )
+                if sandboxed_cmd is None:
+                    return AdapterTurnOutput(
+                        status="fatal_error",
+                        error_code="agent_sandbox_unavailable",
+                    )
+                proc = subprocess.Popen(
+                    sandboxed_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(desk.desk_root.resolve()),
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                )
+                stdout_chunks: list[str] = []
+                stderr_chunks: list[str] = []
+
+                def _drain_out() -> None:
+                    if proc.stdout is not None:
+                        stdout_chunks.append(proc.stdout.read())
+
+                def _drain_err() -> None:
+                    if proc.stderr is not None:
+                        stderr_chunks.append(proc.stderr.read())
+
+                t_out = threading.Thread(target=_drain_out, daemon=True)
+                t_err = threading.Thread(target=_drain_err, daemon=True)
+                t_out.start()
+                t_err.start()
+
+                elapsed = 0.0
+                step = 0.05
+                interrupted = False
+                timed_out = False
+                while proc.poll() is None:
+                    if cancel_event.is_set():
+                        interrupted = True
+                        proc.terminate()
+                        break
+                    if elapsed >= self._timeout_seconds:
+                        timed_out = True
+                        proc.terminate()
+                        break
+                    cancel_event.wait(step)
+                    elapsed += step
+
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+
+            raw_out = "".join(stdout_chunks).strip()
+            in_tok = cached_tok = out_tok = cost_minor = 0
+            final_text = raw_out
+            if raw_out:
+                try:
+                    parsed = json.loads(raw_out)
+                    if isinstance(parsed, dict):
+                        final_text = str(
+                            parsed.get("response") or parsed.get("final_text") or ""
+                        )
+                        in_tok, cached_tok, out_tok, cost_minor = (
+                            _extract_gemini_cli_usage(parsed, binding.model)
+                        )
+                except json.JSONDecodeError:
+                    pass
+            if interrupted:
+                return AdapterTurnOutput(
+                    status="interrupted",
+                    final_text=final_text,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    cost_minor=cost_minor,
+                    error_code="paused",
+                    tool_calls_made=bridge.tool_calls_made,
+                )
+            if timed_out:
+                return AdapterTurnOutput(
+                    status="transient_error",
+                    final_text=final_text,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    cost_minor=cost_minor,
+                    error_code="cli_timeout",
+                    tool_calls_made=bridge.tool_calls_made,
+                )
+            if proc.returncode != 0:
+                err = ("".join(stderr_chunks).strip() or f"exit_{proc.returncode}")[
+                    :200
+                ]
+                return AdapterTurnOutput(
+                    status="transient_error",
+                    final_text=final_text,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    cost_minor=cost_minor,
+                    error_code=err,
+                    tool_calls_made=bridge.tool_calls_made,
+                )
+            return AdapterTurnOutput(
+                status="completed",
+                final_text=final_text,
+                input_tokens=in_tok,
+                cached_input_tokens=cached_tok,
+                output_tokens=out_tok,
+                cost_minor=cost_minor,
+                tool_calls_made=bridge.tool_calls_made,
+            )
+
+
+__all__ = [
+    "GeminiCliAdapter",
+    "build_sanitized_gemini_env",
+    "build_seatbelt_profile",
+]

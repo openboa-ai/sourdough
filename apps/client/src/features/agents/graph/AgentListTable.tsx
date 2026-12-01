@@ -73,7 +73,8 @@ export function AgentListTable({
   const listRows = useMemo<DataRow[]>(
     () =>
       filteredNodes.map((node) => {
-        const dutyLabel = node.active_run?.duty_kind ?? "Running work turn";
+        const dutyLabel =
+          node.active_run?.topic ?? node.active_run?.duty_kind ?? "Running shift";
         return {
           id: node.agent_id,
           cells: {

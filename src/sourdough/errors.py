@@ -1,60 +1,47 @@
-"""Unified L0 exception taxonomy for Sourdough.
-
-All Sourdough exceptions inherit from ``SourdoughError`` and classify cleanly into:
-- ``FatalSystemError``: integrity, storage, lease, fencing, or runtime invariants violated;
-  aborts the active shift or runtime turn immediately.
-- ``TransientTransportError``: interrupted transport or indeterminate external reply;
-  aborts the active tool turn so the outer runtime can retry with backoff or reconcile.
-- ``DomainRefused``: recoverable domain, authorization, conflict, or limit refusal.
-"""
+"""Core exception hierarchy shared across foundation, agent, company, and external zones."""
 
 from __future__ import annotations
 
 
 class SourdoughError(Exception):
-    """Root base class for all domain, storage, runtime, and transport errors."""
-
-
-class FatalSystemError(SourdoughError):
-    """Integrity, storage, lease, fencing, or runtime failure that aborts the active turn."""
-
-
-class TransientTransportError(SourdoughError):
-    """Retryable transport interruption or indeterminate external action reply."""
+    """Base exception for all Sourdough runtime and domain errors."""
 
 
 class DomainRefused(SourdoughError):
-    """Recoverable domain, validation, authorization, conflict, or policy refusal."""
+    """A request violated domain, schema, or contract invariants."""
 
 
 class AuthorizationRefused(DomainRefused):
-    """Caller lacks required authority, role, or standing grant."""
+    """A caller lacked required RBAC authority or hit a pause/policy boundary."""
 
 
 class ConflictRefused(DomainRefused):
-    """Idempotency, precondition, revision, or state conflict."""
+    """An idempotency key or compare-and-swap revision conflicted with durable state."""
 
 
-class LimitExceededRefused(DomainRefused):
-    """Rate, turn, budget, or resource capacity ceiling exceeded."""
+class RunFenced(AuthorizationRefused):
+    """An execution run presented a stale or expired fencing token."""
 
 
-class CommandInProgressError(ConflictRefused):
-    """A two-phase command receipt is still in the 'accepted' state and awaiting settlement."""
+class LeaseLost(SourdoughError):
+    """The exclusive single-writer company store lock was lost or unavailable."""
 
 
-class DutyRefused(DomainRefused):
-    """No eligible duty, private Desk precondition, or required authority exists."""
+class TransientTransportError(SourdoughError):
+    """A transient network, CLI, or provider transport failure occurred."""
+
+
+class FatalSystemError(SourdoughError):
+    """An unrecoverable system or integrity error requiring immediate abort."""
 
 
 __all__ = [
     "AuthorizationRefused",
-    "CommandInProgressError",
     "ConflictRefused",
     "DomainRefused",
-    "DutyRefused",
     "FatalSystemError",
-    "LimitExceededRefused",
+    "LeaseLost",
+    "RunFenced",
     "SourdoughError",
     "TransientTransportError",
 ]

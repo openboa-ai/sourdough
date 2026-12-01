@@ -286,10 +286,8 @@ export function FinanceView() {
     });
   };
 
-  const showRetainedStatements =
-    data.trading_enabled || data.retained_statements.length > 0;
-  const showFundingSettlements =
-    data.trading_enabled || data.funding_settlements.length > 0;
+  const showRetainedStatements = data.retained_statements.length > 0;
+  const showFundingSettlements = data.funding_settlements.length > 0;
   const financeDetail =
     showRetainedStatements && showFundingSettlements
       ? "Double-entry general ledger, period accounting closes, retained statements, and funding settlements"
@@ -603,7 +601,7 @@ export function FinanceView() {
         </Stack>
       </Card>
 
-      {data.trading_enabled || data.funding_settlements.length > 0 ? (
+      {data.funding_settlements.length > 0 ? (
         <DisclosureRow
           label={`8h Funding Settlements (${data.funding_settlements.length})`}
           initiallyOpen={false}
