@@ -622,6 +622,12 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                     company_id=cid,
                     output_path=src_dir / "desks" / "bundle.zip",
                 )
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=src_store,
+                    company_id=cid,
+                    output_path=src_dir / "company.lock",
+                )
             # Source DB header must still be intact SQLite!
             self.assertEqual(src_store.read_bytes()[:16], b"SQLite format 3\x00")
 
@@ -783,6 +789,29 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                 lease_dir=lease_dir,
             )
             self.assertEqual(retried["installed_skills"], ["weekly-review"])
+
+            # 3) Active employee with all role grants revoked MUST fail closed (never silently widen to 'employee')!
+            revoked_dir = root / "revoked_src"
+            revoked_dir.mkdir()
+            revoked_seed = _seed_source_company(revoked_dir)
+            revoked_store = Path(str(revoked_seed["store_path"]))
+            revoked_cid = str(revoked_seed["company_id"])
+            rconn = open_writer(revoked_store)
+            try:
+                with write_tx(rconn):
+                    access.revoke_all_principal_grants(
+                        rconn, revoked_cid, "agent-analyst", now_ns=time_ns()
+                    )
+                rconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                rconn.close()
+            with self.assertRaises(DomainRefused):
+                export_company_bundle_store(
+                    store_path=revoked_store,
+                    company_id=revoked_cid,
+                    output_path=root / "revoked_widened.zip",
+                )
+            self.assertFalse((root / "revoked_widened.zip").exists())
 
 
 if __name__ == "__main__":

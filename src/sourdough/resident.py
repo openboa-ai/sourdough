@@ -852,24 +852,10 @@ def export_company_bundle_store(
     store_real = resolved.resolve()
     store_dir_real = store_real.parent
     out_real = out_target.parent.resolve() / out_target.name
-    protected_files = {
-        store_real,
-        Path(f"{store_real}-wal"),
-        Path(f"{store_real}-shm"),
-        Path(f"{store_real}-journal"),
-        store_dir_real / "memory_index.sqlite",
-        store_dir_real / "memory_index.sqlite-wal",
-        store_dir_real / "memory_index.sqlite-shm",
-    }
-    if out_real in protected_files:
+    if out_real == store_dir_real or store_dir_real in out_real.parents:
         raise DomainRefused(
-            f"Bundle output path must not overwrite source store files: {out_target}"
+            f"Bundle output path must lie outside the source store directory: {out_target}"
         )
-    for protected_dir in (store_dir_real / "desks", store_dir_real / "artifacts"):
-        if out_real == protected_dir or protected_dir in out_real.parents:
-            raise DomainRefused(
-                f"Bundle output path must not target source store internals: {out_target}"
-            )
     effective_vault = vault or CompanyVault(use_keychain=False)
     with scoped_reader(resolved) as conn:
         return bundles.export_company_bundle(

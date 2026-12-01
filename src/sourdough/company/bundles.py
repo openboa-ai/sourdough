@@ -364,14 +364,35 @@ def export_company_bundle(
             ORDER BY g.principal_id ASC, r.name ASC""",
         (company_id, now),
     ).fetchall()
+    direct_grant_rows = conn.execute(
+        """SELECT principal_id, action_pattern
+             FROM "grant"
+            WHERE company_id = ?
+              AND role_id IS NULL
+              AND action_pattern IS NOT NULL
+              AND revoked_at_ns IS NULL
+              AND (expires_at_ns IS NULL OR expires_at_ns > ?)""",
+        (company_id, now),
+    ).fetchall()
+    for dgrow in direct_grant_rows:
+        dg_pid = str(dgrow["principal_id"])
+        if dg_pid in active_agent_ids_for_grants:
+            raise DomainRefused(
+                f"Active employee {dg_pid!r} holds non-portable direct grant {dgrow['action_pattern']!r}"
+            )
+
     roles_by_principal: dict[str, list[str]] = {}
     for grow in grant_rows:
         pid = str(grow["principal_id"])
         rname = str(grow["role_name"]).strip()
-        if rname == "board":
+        if pid not in active_agent_ids_for_grants:
             continue
+        if rname == "board":
+            raise DomainRefused(
+                f"Active employee {pid!r} holds non-portable 'board' role grant"
+            )
         res_pat = str(grow["resource_pattern"] or "*").strip() or "*"
-        if pid in active_agent_ids_for_grants and res_pat != "*":
+        if res_pat != "*":
             raise DomainRefused(
                 f"Active role grant {rname!r} for {pid!r} uses non-portable resource_pattern {res_pat!r}"
             )
@@ -434,11 +455,15 @@ def export_company_bundle(
         raw_roles = list(roles_by_principal.get(pid, []))
         if is_founder:
             if "founder" not in raw_roles:
-                raw_roles.insert(0, "founder")
+                raise DomainRefused(
+                    f"Founder agent {pid!r} is missing required 'founder' role grant"
+                )
         else:
             raw_roles = [r for r in raw_roles if r != "founder"]
             if not raw_roles:
-                raw_roles = ["employee"]
+                raise DomainRefused(
+                    f"Active employee {pid!r} has no portable role grants to export"
+                )
 
         raw_mgr = str(agent.get("manager_id") or "").strip()
         if (
