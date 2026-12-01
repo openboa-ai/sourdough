@@ -546,8 +546,8 @@ CORE_ACTIONS: dict[str, CoreActionDef] = {
             input_schema={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string"},
-                    "prefix": {"type": "string"},
+                    "query": {"type": "string", "maxLength": 1024},
+                    "prefix": {"type": "string", "maxLength": 256},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                 },
                 "required": ["query"],

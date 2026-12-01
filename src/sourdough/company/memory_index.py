@@ -22,7 +22,7 @@ import threading
 import weakref
 from hashlib import sha256
 from pathlib import Path
-from time import time_ns
+from time import monotonic, time_ns
 from typing import Any
 
 from ..errors import DomainRefused
@@ -38,6 +38,12 @@ _LOGGER = get_logger("company.memory_index")
 CHUNK_LINES = 40
 CHUNK_OVERLAP = 5
 CHUNK_STRIDE = CHUNK_LINES - CHUNK_OVERLAP
+
+SEARCH_QUERY_MAX_BYTES = 1_024
+SEARCH_PREFIX_MAX_BYTES = 256
+SEARCH_MAX_TERMS = 16
+SEARCH_MAX_TERM_CHARS = 64
+SEARCH_EXECUTION_DEADLINE_SECONDS = 1.5
 
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
 _FTS_RESERVED_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
@@ -62,13 +68,27 @@ def _index_lock(db_path: Path) -> threading.RLock:
 def _extract_fts5_tokens(query: str) -> list[str]:
     if not isinstance(query, str) or not query.strip():
         return []
+    raw_bytes = query.encode("utf-8")
+    bounded_query = (
+        raw_bytes[:SEARCH_QUERY_MAX_BYTES].decode("utf-8", errors="ignore")
+        if len(raw_bytes) > SEARCH_QUERY_MAX_BYTES
+        else query
+    )
     out: list[str] = []
-    for tok in _FTS_TOKEN_RE.findall(query):
+    seen: set[str] = set()
+    for tok in _FTS_TOKEN_RE.findall(bounded_query):
         if tok.upper() in _FTS_RESERVED_OPERATORS:
             continue
-        cleaned = tok.replace('"', "")
-        if cleaned:
-            out.append(cleaned)
+        cleaned = tok.replace('"', "")[:SEARCH_MAX_TERM_CHARS]
+        if not cleaned:
+            continue
+        norm_key = cleaned.casefold()
+        if norm_key in seen:
+            continue
+        seen.add(norm_key)
+        out.append(cleaned)
+        if len(out) >= SEARCH_MAX_TERMS:
+            break
     return out
 
 
@@ -476,6 +496,7 @@ class MemoryIndexStore:
         match_expr: str,
         prefix: str,
         limit: int,
+        deadline_monotonic: float | None = None,
     ) -> list[dict[str, Any]]:
         clauses = [
             "memory_fts MATCH ?",
@@ -503,7 +524,28 @@ class MemoryIndexStore:
              ORDER BY rank ASC, memory_fts.path ASC, memory_fts.line_start ASC
              LIMIT ?
         """
-        rows = conn.execute(sql, params).fetchall()
+        deadline = (
+            deadline_monotonic
+            if deadline_monotonic is not None
+            else (monotonic() + SEARCH_EXECUTION_DEADLINE_SECONDS)
+        )
+        if monotonic() >= deadline:
+            raise DomainRefused("desk.search query execution deadline exceeded")
+
+        def _progress_check() -> int:
+            return 1 if monotonic() >= deadline else 0
+
+        conn.set_progress_handler(_progress_check, 1000)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                raise DomainRefused(
+                    "desk.search query execution deadline exceeded"
+                ) from exc
+            raise
+        finally:
+            conn.set_progress_handler(None, 0)
         return [
             {
                 "path": str(r["path"]),
@@ -525,13 +567,22 @@ class MemoryIndexStore:
         *,
         prefix: str = "",
         limit: int = 10,
+        timeout_seconds: float = SEARCH_EXECUTION_DEADLINE_SECONDS,
     ) -> dict[str, Any]:
         """Reconcile Desk drift and run BM25 FTS5 search scoped strictly to (company_id, principal_id)."""
         if not isinstance(query, str):
             raise DomainRefused("desk.search query must be a string")
+        if len(query.encode("utf-8")) > SEARCH_QUERY_MAX_BYTES:
+            raise DomainRefused(
+                f"desk.search query exceeds {SEARCH_QUERY_MAX_BYTES}-byte limit"
+            )
         if not isinstance(prefix, str):
             raise DomainRefused("desk.search prefix must be a string")
         clean_prefix = prefix.strip()
+        if len(clean_prefix.encode("utf-8")) > SEARCH_PREFIX_MAX_BYTES:
+            raise DomainRefused(
+                f"desk.search prefix exceeds {SEARCH_PREFIX_MAX_BYTES}-byte limit"
+            )
         if clean_prefix and (
             "\x00" in clean_prefix
             or "\\" in clean_prefix
@@ -558,6 +609,7 @@ class MemoryIndexStore:
             )
             if not and_expr:
                 return {"matches": [], "indexed_files": indexed_files}
+            deadline = monotonic() + max(0.0, float(timeout_seconds))
             matches = self._run_match_query(
                 conn,
                 company_id=company_id,
@@ -565,6 +617,7 @@ class MemoryIndexStore:
                 match_expr=and_expr,
                 prefix=clean_prefix,
                 limit=limit,
+                deadline_monotonic=deadline,
             )
             if len(matches) < limit and len(tokens) > 1:
                 or_expr = sanitize_fts5_query(query, operator="OR")
@@ -579,6 +632,7 @@ class MemoryIndexStore:
                         match_expr=or_expr,
                         prefix=clean_prefix,
                         limit=limit,
+                        deadline_monotonic=deadline,
                     )
                     for item in fallback:
                         key = (item["path"], item["line_start"], item["line_end"])

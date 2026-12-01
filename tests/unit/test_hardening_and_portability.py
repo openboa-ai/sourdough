@@ -4268,6 +4268,94 @@ class Phase1HardeningTests(unittest.TestCase):
         for r in recovered:
             self.assertEqual(r["deferred_action"], "channel.post")
 
+    def test_pr213_r8_security_fts_search_query_bounds_dedup_and_deadline(
+        self,
+    ) -> None:
+        """PR #213 R8 (Security): desk.search caps query bytes/terms, deduplicates tokens, and enforces execution deadline."""
+        import time
+
+        from sourdough.company.memory_index import (
+            SEARCH_MAX_TERMS,
+            MemoryIndexStore,
+            sanitize_fts5_query,
+        )
+
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Index\n- alpha beta gamma\n"
+        )
+        now = time_ns()
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-fts-dos",
+                payload={"body": "search"},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "search"},
+                correlation_id="corr-fts-dos",
+                now_ns=now,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=now + 1
+            )
+        assert claimed is not None
+        item, _ = claimed
+        actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+
+        # 1. Repro: 60 KB & 96 KB repeated-term queries via Gateway MUST be rejected immediately!
+        for giant_q in ("alpha " * 10_000, "beta " * 19_200):
+            started = time.monotonic()
+            resp = self.gateway.call(
+                actor,
+                "desk.search",
+                {"query": giant_q},
+                call_id=f"call-fts-{len(giant_q)}",
+            )
+            elapsed = time.monotonic() - started
+            self.assertFalse(resp.ok)
+            self.assertEqual(resp.code, "invalid_args")
+            self.assertLess(elapsed, 0.5)
+
+        # 2. Deduplication and max-term cap in sanitize_fts5_query.
+        deduped = sanitize_fts5_query("alpha ALPHA Alpha beta beta")
+        self.assertEqual(deduped, '"alpha" "beta"')
+        many_terms = " ".join(f"term{i}" for i in range(40))
+        capped_expr = sanitize_fts5_query(many_terms)
+        self.assertEqual(len(capped_expr.split()), SEARCH_MAX_TERMS)
+
+        # 3. Expired execution deadline raises DomainRefused cleanly without deleting sidecar DB.
+        idx_store = MemoryIndexStore(self.root)
+        ok_res = idx_store.search(self.cid, self.founder_id, self.founder_desk, "alpha")
+        self.assertGreaterEqual(len(ok_res["matches"]), 1)
+        with self.assertRaises(DomainRefused):
+            idx_store.search(
+                self.cid,
+                self.founder_id,
+                self.founder_desk,
+                "alpha",
+                timeout_seconds=0.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
