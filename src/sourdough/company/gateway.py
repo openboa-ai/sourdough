@@ -4,22 +4,19 @@ Owns gateway_call, connector, and domain_plugin tables. Enforces:
 1. Authentication, principal active status, active run fencing, and (company_id, call_id) idempotency.
 2. Unconditional fail-closed Pause (FORBID for ALL AgentPrincipal calls under company:all).
 3. Default-deny single-Grant RBAC (zero cross-grant splicing).
-4. Confidentiality taint write-sink guard (private_desk_tainted) & connector budget checks.
+4. Vault secret scrubbing, Desk memory quotas/CAS, and connector budget checks.
 5. Atomic Core / local Domain / two-phase Boundary A-B-C External Connector + Vault dispatch.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
-import stat
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from hashlib import sha256
 from pathlib import Path
 from time import time_ns
 from typing import Any
@@ -31,6 +28,7 @@ from ..errors import (
     DomainRefused,
     RunFenced,
 )
+from ..foundation import desk_fs
 from ..foundation.contracts import (
     ActionHints,
     CallerPrincipal,
@@ -48,137 +46,13 @@ from ..foundation.contracts import (
 from ..foundation.storage.db import write_tx
 from ..foundation.storage.schema import install_domain_schema_pack
 from . import access, events, inbox, interactions, ledger, timers, workplace
+from .memory_index import MemoryIndexStore
 from .vault import CompanyVault
 
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-_MAX_DRAFT_BYTES = 256 * 1024
 _SQL_IDENT_RE = re.compile(
     r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
     re.I,
 )
-
-
-def _validate_safe_draft_name(name: str) -> str:
-    if (
-        not isinstance(name, str)
-        or _SAFE_NAME_RE.fullmatch(name) is None
-        or ".." in name
-    ):
-        raise DomainRefused(f"Invalid draft_name: {name!r}")
-    return name
-
-
-def _private_drafts_dir(desk_root: Path) -> Path:
-    d = (desk_root.absolute() / ".desk" / "drafts").absolute()
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = os.lstat(d)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise DomainRefused("Desk drafts path must be a non-symlink directory")
-    os.chmod(d, 0o700)
-    return d
-
-
-def _read_private_draft(desk_root: Path, draft_name: str) -> str:
-    clean = _validate_safe_draft_name(draft_name)
-    target = _private_drafts_dir(desk_root) / clean
-    if not target.exists():
-        raise DomainRefused(f"Draft not found: {clean}")
-    info = os.lstat(target)
-    if (
-        stat.S_ISLNK(info.st_mode)
-        or not stat.S_ISREG(info.st_mode)
-        or info.st_nlink != 1
-    ):
-        raise DomainRefused(f"Draft must be a non-symlink regular file: {clean}")
-    if info.st_size > _MAX_DRAFT_BYTES:
-        raise DomainRefused(f"Draft exceeds {_MAX_DRAFT_BYTES}-byte limit")
-    fd = os.open(target, os.O_RDONLY | _O_NOFOLLOW)
-    try:
-        raw = os.read(fd, _MAX_DRAFT_BYTES + 1)
-    finally:
-        os.close(fd)
-    if len(raw) > _MAX_DRAFT_BYTES:
-        raise DomainRefused(f"Draft exceeds {_MAX_DRAFT_BYTES}-byte limit")
-    return raw.decode("utf-8")
-
-
-def _write_private_draft(
-    desk_root: Path, draft_name: str, content: str
-) -> dict[str, Any]:
-    clean = _validate_safe_draft_name(draft_name)
-    if not isinstance(content, str):
-        raise DomainRefused("Draft content must be a string")
-    encoded = content.encode("utf-8")
-    if len(encoded) > _MAX_DRAFT_BYTES:
-        raise DomainRefused(f"Draft exceeds {_MAX_DRAFT_BYTES}-byte limit")
-    target = _private_drafts_dir(desk_root) / clean
-    if target.is_symlink():
-        raise DomainRefused(f"Refused to write draft through symlink: {clean}")
-    tmp = target.parent / f".{clean}.tmp.{os.getpid()}"
-    if tmp.is_symlink():
-        tmp.unlink()
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
-    try:
-        os.write(fd, encoded)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, target)
-    os.chmod(target, 0o600)
-    return {
-        "draft_name": clean,
-        "bytes": len(encoded),
-        "sha256": sha256(encoded).hexdigest(),
-    }
-
-
-def _list_private_drafts(desk_root: Path) -> list[str]:
-    d = _private_drafts_dir(desk_root)
-    return sorted(
-        p.name
-        for p in d.iterdir()
-        if not p.name.startswith(".") and p.is_file() and not p.is_symlink()
-    )
-
-
-# Non-read-only actions whose persistent outputs carry authoritative private-desk taint
-# provenance across wakeups, list/read queries, and cached replays. Every other write
-# action (external sinks and shared metadata writes like channel.create, subscription.upsert,
-# artifact.publish, principal.hire, domain writes, etc.) plus any external network
-# observation is blocked fail-closed with write_sink_blocked while private_desk_tainted.
-_TAINT_PRESERVING_WRITE_ACTIONS = frozenset(
-    {
-        "desk.draft.write",
-        "channel.post",
-        "approval.create",
-        "timer.create",
-    }
-)
-
-
-def _is_taint_blocked_action(
-    action: str,
-    *,
-    is_core: bool,
-    domain_spec: DomainActionSpec | None,
-) -> bool:
-    """Return True if action must be blocked while an agent run is private_desk_tainted."""
-    if is_core:
-        action_def = _CORE_ACTIONS[action]
-        if action_def.is_external_write_sink:
-            return True
-        if action_def.spec.hints.read_only:
-            return False
-        return action not in _TAINT_PRESERVING_WRITE_ACTIONS
-    assert domain_spec is not None
-    if domain_spec.is_external_write_sink or domain_spec.connector_plugin is not None:
-        return True
-    if domain_spec.observe is not None:
-        return True
-    if domain_spec.hints.read_only:
-        return False
-    return action not in _TAINT_PRESERVING_WRITE_ACTIONS
 
 
 def _filter_approvals_for_actor(
@@ -193,40 +67,6 @@ def _filter_approvals_for_actor(
         if str(a.get("requester_id") or "") == actor.principal_id
         or str(a.get("target_principal_id") or "") == actor.principal_id
     ]
-
-
-def _response_carries_private_taint(
-    action: str, data: Mapping[str, Any] | None
-) -> bool:
-    """Return True if an action result exposes private-desk-tainted content."""
-    if action in ("desk.draft.read", "desk.draft.write"):
-        return True
-    if not isinstance(data, Mapping):
-        return False
-    if action == "desk.draft.list":
-        return bool(data.get("drafts"))
-    if action == "channel.read":
-        for msg in data.get("messages") or ():
-            if (
-                isinstance(msg, Mapping)
-                and int(msg.get("private_desk_tainted") or 0) == 1
-            ):
-                return True
-    elif action == "approval.list":
-        for apr in data.get("approvals") or ():
-            if not isinstance(apr, Mapping):
-                continue
-            pl = apr.get("payload")
-            if isinstance(pl, Mapping) and pl.get("_private_desk_tainted") is True:
-                return True
-    elif action == "timer.list":
-        for tmr in data.get("timers") or ():
-            if not isinstance(tmr, Mapping):
-                continue
-            pl = tmr.get("payload")
-            if isinstance(pl, Mapping) and pl.get("_private_desk_tainted") is True:
-                return True
-    return False
 
 
 class _ScopedDomainContext:
@@ -742,39 +582,82 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
             },
         )
     ),
-    "desk.draft.read": _CoreActionDef(
+    "desk.read": _CoreActionDef(
         CapabilitySpec(
-            action="desk.draft.read",
-            description="Read a private draft from .desk/drafts/ (marks active run private_desk_tainted).",
-            hints=ActionHints(read_only=True),
+            action="desk.read",
+            description=(
+                "Read MEMORY.md, AGENTS.md, skills/<slug>/SKILL.md, memory/**, or "
+                ".harness/logs/<run_id>/<call_id>.txt with line pagination."
+            ),
+            hints=ActionHints(read_only=True, idempotent=True),
             input_schema={
                 "type": "object",
-                "properties": {"draft_name": {"type": "string"}},
-                "required": ["draft_name"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset_line": {"type": "integer", "minimum": 1},
+                    "max_lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                },
+                "required": ["path"],
             },
         )
     ),
-    "desk.draft.write": _CoreActionDef(
+    "desk.write": _CoreActionDef(
         CapabilitySpec(
-            action="desk.draft.write",
-            description="Write a private draft to .desk/drafts/ (marks active run private_desk_tainted).",
+            action="desk.write",
+            description=(
+                "Write or append to MEMORY.md (<=200 lines / 24576 bytes) or memory/** "
+                "with optional expected_sha256 CAS and automatic secret scrubbing."
+            ),
             hints=ActionHints(read_only=False),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "draft_name": {"type": "string"},
+                    "path": {"type": "string"},
                     "content": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["replace", "append"]},
+                    "expected_sha256": {"type": ["string", "null"]},
                 },
-                "required": ["draft_name", "content"],
+                "required": ["path", "content"],
             },
         )
     ),
-    "desk.draft.list": _CoreActionDef(
+    "desk.list": _CoreActionDef(
         CapabilitySpec(
-            action="desk.draft.list",
-            description="List private draft filenames in your .desk/drafts/ directory.",
+            action="desk.list",
+            description="List Desk memory files, projected skills, and offloaded logs filtered by prefix.",
             hints=ActionHints(read_only=True, idempotent=True),
-            input_schema={"type": "object", "properties": {}},
+            input_schema={
+                "type": "object",
+                "properties": {"prefix": {"type": "string"}},
+            },
+        )
+    ),
+    "desk.delete": _CoreActionDef(
+        CapabilitySpec(
+            action="desk.delete",
+            description="Delete a mutable Desk memory file under memory/{topics,tasks,procedures}/<slug>.md.",
+            hints=ActionHints(read_only=False, destructive=True),
+            input_schema={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        )
+    ),
+    "desk.search": _CoreActionDef(
+        CapabilitySpec(
+            action="desk.search",
+            description="Search your Desk operational memory (MEMORY.md and memory/**) via BM25 full-text search.",
+            hints=ActionHints(read_only=True, idempotent=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "prefix": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                },
+                "required": ["query"],
+            },
         )
     ),
     "domain.projection.read": _CoreActionDef(
@@ -816,7 +699,7 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
 
 
 class CompanyGateway:
-    """Single Company choke point mediating all internal, Desk-draft, Domain, and Connector calls."""
+    """Single Company choke point mediating all internal, Desk memory, Domain, and Connector calls."""
 
     def __init__(
         self,
@@ -832,6 +715,7 @@ class CompanyGateway:
         self._store_dir = store_dir.absolute()
         self._artifact_dir = self._store_dir / "artifacts"
         self._vault = vault
+        self._memory_index = MemoryIndexStore(self._store_dir)
         self._on_pause_interrupt = on_pause_interrupt
         self._on_desk_sync = on_desk_sync
         self._db_lock = db_lock or threading.RLock()
@@ -1110,13 +994,16 @@ class CompanyGateway:
                 )
 
             for act_name, cap_spec, domain_name in all_specs:
-                if self._is_capability_authorized(
+                matched_patterns = self._matched_capability_resource_patterns(
                     act_name,
                     actor,
                     effective_pairs,
                     domain_name=domain_name,
-                ):
-                    authorized.append(cap_spec)
+                )
+                if matched_patterns:
+                    authorized.append(
+                        replace(cap_spec, resource_patterns=matched_patterns)
+                    )
                 elif act_name not in (
                     "pause.activate",
                     "pause.release",
@@ -1634,16 +1521,6 @@ class CompanyGateway:
                             actor, scoped_data["approvals"]
                         )
                         cached = replace(cached, data=scoped_data)
-                    if (
-                        cached.ok
-                        and actor.kind == "agent"
-                        and actor.run_id
-                        and _response_carries_private_taint(clean_action, cached.data)
-                    ):
-                        with write_tx(self._conn):
-                            inbox.mark_run_private_desk_tainted(
-                                self._conn, company_id, actor.run_id
-                            )
                     return cached
                 return GatewayResponse(
                     ok=False,
@@ -1654,44 +1531,6 @@ class CompanyGateway:
                     error_message="Call with this call_id is already in progress",
                 )
 
-            # Stage 4: Confidentiality taint write-sink & metadata-laundering guard.
-            is_write_sink = _is_taint_blocked_action(
-                clean_action,
-                is_core=is_core,
-                domain_spec=None if is_core else domain_entry[1],  # type: ignore[index]
-            )
-            if (
-                is_write_sink
-                and actor.kind == "agent"
-                and inbox.is_run_private_desk_tainted(
-                    self._conn, company_id, actor.run_id
-                )
-            ):
-                resp = GatewayResponse(
-                    ok=False,
-                    call_id=clean_call_id,
-                    code="write_sink_blocked",
-                    resource_ref=resource_ref,
-                    error_message=(
-                        "Active run accessed private .desk/drafts/ and is blocked from external write sinks; "
-                        "publish explicitly via artifact.publish in a clean shift"
-                    ),
-                )
-                self._record_audit(
-                    company_id=company_id,
-                    call_id=clean_call_id,
-                    actor=actor,
-                    action=clean_action,
-                    resource_ref=resource_ref,
-                    decision="forbid",
-                    effect_state="none",
-                    idempotency_key=None,
-                    args=arg_map,
-                    response=resp,
-                    now_ns=now,
-                )
-                return resp
-
         # Stage 5: Dispatch (Core / Local Domain / Two-Phase External Domain).
         if is_core:
             return self._dispatch_core(
@@ -1699,7 +1538,6 @@ class CompanyGateway:
                 principal=principal,
                 action=clean_action,
                 rbac_action=rbac_action,
-                is_write_sink=is_write_sink,
                 args=arg_map,
                 call_id=clean_call_id,
                 resource_ref=resource_ref,
@@ -1714,7 +1552,6 @@ class CompanyGateway:
                 domain_name=dname,
                 spec=dspec,
                 rbac_action=rbac_action,
-                is_write_sink=is_write_sink,
                 args=arg_map,
                 call_id=clean_call_id,
                 idempotency_key=idempotency_key,
@@ -1726,7 +1563,6 @@ class CompanyGateway:
             domain_name=dname,
             spec=dspec,
             rbac_action=rbac_action,
-            is_write_sink=is_write_sink,
             args=arg_map,
             call_id=clean_call_id,
             idempotency_key=idempotency_key,
@@ -1740,12 +1576,11 @@ class CompanyGateway:
         actor: CallerPrincipal,
         action: str,
         rbac_action: str,
-        is_write_sink: bool,
         call_id: str,
         resource_ref: str,
         now_ns: int,
     ) -> tuple[GatewayResponse, str] | None:
-        """Atomically revalidate principal status, run fencing, pause state, Grant, and taint inside a write tx."""
+        """Atomically revalidate principal status, run fencing, pause state, and Grant inside a write tx."""
         company_id = actor.company_id
         principal = access.find_principal(self._conn, company_id, actor.principal_id)
         if (
@@ -1845,25 +1680,6 @@ class CompanyGateway:
                 "deny",
             )
 
-        if (
-            is_write_sink
-            and actor.kind == "agent"
-            and inbox.is_run_private_desk_tainted(self._conn, company_id, actor.run_id)
-        ):
-            return (
-                GatewayResponse(
-                    ok=False,
-                    call_id=call_id,
-                    code="write_sink_blocked",
-                    resource_ref=resource_ref,
-                    error_message=(
-                        "Active run accessed private .desk/drafts/ and is blocked from external write sinks; "
-                        "publish explicitly via artifact.publish in a clean shift"
-                    ),
-                ),
-                "forbid",
-            )
-
         return None
 
     # ------------------------------------------------------------------
@@ -1922,7 +1738,6 @@ class CompanyGateway:
         principal: Mapping[str, Any],
         action: str,
         rbac_action: str,
-        is_write_sink: bool,
         args: dict[str, Any],
         call_id: str,
         resource_ref: str,
@@ -1931,6 +1746,7 @@ class CompanyGateway:
         company_id = actor.company_id
         sync_principals: list[str] = []
         pause_interrupt_payload: tuple[str, list[str], str] | None = None
+        memory_index_op: tuple[str, Path, str] | None = None
 
         try:
             with self._write_tx():
@@ -1939,7 +1755,6 @@ class CompanyGateway:
                     actor=actor,
                     action=action,
                     rbac_action=rbac_action,
-                    is_write_sink=is_write_sink,
                     call_id=call_id,
                     resource_ref=resource_ref,
                     now_ns=gate_now,
@@ -2200,13 +2015,6 @@ class CompanyGateway:
                         if actor.kind == "agent" and actor.run_id
                         else None
                     )
-                    actor_run_tainted = (
-                        actor.kind == "agent"
-                        and bool(actor.run_id)
-                        and inbox.is_run_private_desk_tainted(
-                            self._conn, company_id, actor.run_id
-                        )
-                    )
                     msg = interactions.post_message(
                         self._conn,
                         company_id,
@@ -2227,7 +2035,6 @@ class CompanyGateway:
                         loop_depth=(
                             int(run_ctx["loop_depth"]) if run_ctx is not None else 0
                         ),
-                        tainted=actor_run_tainted,
                         now_ns=now_ns,
                     )
                     data = {"message": msg}
@@ -2263,14 +2070,6 @@ class CompanyGateway:
                         limit=int(args.get("limit") or 50),
                     )
                     data = {"messages": msgs}
-                    if (
-                        actor.kind == "agent"
-                        and actor.run_id
-                        and _response_carries_private_taint("channel.read", data)
-                    ):
-                        inbox.mark_run_private_desk_tainted(
-                            self._conn, company_id, actor.run_id
-                        )
                 elif action == "artifact.publish":
                     art = interactions.publish_artifact(
                         self._conn,
@@ -2331,20 +2130,41 @@ class CompanyGateway:
                     ):
                         if key in args and key not in payload:
                             payload[key] = args[key]
-                    actor_run_tainted = (
-                        actor.kind == "agent"
-                        and bool(actor.run_id)
-                        and inbox.is_run_private_desk_tainted(
+                    run_ctx = (
+                        inbox.get_active_run_context(
                             self._conn, company_id, actor.run_id
                         )
+                        if actor.kind == "agent" and actor.run_id
+                        else None
                     )
+                    if (
+                        run_ctx is not None
+                        and actor.run_id
+                        and "_origin_thread_key" not in payload
+                    ):
+                        payload["_origin_thread_key"] = desk_fs.derive_thread_key(
+                            topic=str(run_ctx["topic"]),
+                            resource_ref=str(run_ctx["resource_ref"]),
+                            payload=run_ctx["payload"],
+                            run_id=actor.run_id,
+                        )
                     apr = interactions.create_approval(
                         self._conn,
                         company_id,
                         approval_kind=str(args["approval_kind"]),
                         requester_id=actor.principal_id,
                         payload=payload,
-                        tainted=actor_run_tainted,
+                        correlation_id=(
+                            str(run_ctx["correlation_id"])
+                            if run_ctx is not None
+                            else None
+                        ),
+                        causation_id=(
+                            str(run_ctx["event_id"]) if run_ctx is not None else None
+                        ),
+                        loop_depth=(
+                            int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                        ),
                         now_ns=now_ns,
                     )
                     data = {"approval": apr}
@@ -2373,14 +2193,6 @@ class CompanyGateway:
                     data = {
                         "approvals": _filter_approvals_for_actor(actor, all_approvals)
                     }
-                    if (
-                        actor.kind == "agent"
-                        and actor.run_id
-                        and _response_carries_private_taint("approval.list", data)
-                    ):
-                        inbox.mark_run_private_desk_tainted(
-                            self._conn, company_id, actor.run_id
-                        )
                 elif action == "timer.create":
                     owner_id = (
                         str(args["owner_id"]).strip()
@@ -2398,13 +2210,6 @@ class CompanyGateway:
                     inferred_kind = str(
                         args.get("timer_kind")
                         or ("schedule" if resolved_iv is not None else "follow_up")
-                    )
-                    actor_run_tainted = (
-                        actor.kind == "agent"
-                        and bool(actor.run_id)
-                        and inbox.is_run_private_desk_tainted(
-                            self._conn, company_id, actor.run_id
-                        )
                     )
                     tmr = timers.create_timer(
                         self._conn,
@@ -2427,7 +2232,6 @@ class CompanyGateway:
                         payload=args.get("payload"),
                         note=args.get("note"),
                         timer_id=args.get("timer_id"),
-                        tainted=actor_run_tainted,
                         now_ns=now_ns,
                     )
                     data = {"timer": tmr}
@@ -2483,14 +2287,6 @@ class CompanyGateway:
                             timer_kind=args.get("timer_kind"),
                         )
                     }
-                    if (
-                        actor.kind == "agent"
-                        and actor.run_id
-                        and _response_carries_private_taint("timer.list", data)
-                    ):
-                        inbox.mark_run_private_desk_tainted(
-                            self._conn, company_id, actor.run_id
-                        )
                 elif action == "subscription.upsert":
                     sub_agent = (
                         str(args["agent_id"]).strip()
@@ -2562,9 +2358,11 @@ class CompanyGateway:
                         )
                     }
                 elif action in (
-                    "desk.draft.read",
-                    "desk.draft.write",
-                    "desk.draft.list",
+                    "desk.read",
+                    "desk.write",
+                    "desk.list",
+                    "desk.delete",
+                    "desk.search",
                 ):
                     desk_raw = principal.get("desk_path")
                     if not desk_raw:
@@ -2572,34 +2370,64 @@ class CompanyGateway:
                             "Caller principal has no assigned private Desk"
                         )
                     desk_root = Path(str(desk_raw)).absolute()
-                    if action == "desk.draft.read":
-                        content = _read_private_draft(
-                            desk_root, str(args["draft_name"])
+                    if action == "desk.read":
+                        if "path" not in args or not isinstance(args["path"], str):
+                            raise DomainRefused("desk.read requires string path")
+                        offset_line = (
+                            1
+                            if args.get("offset_line") is None
+                            else args["offset_line"]
                         )
-                        if actor.run_id:
-                            inbox.mark_run_private_desk_tainted(
-                                self._conn, company_id, actor.run_id
-                            )
-                        data = {
-                            "draft_name": str(args["draft_name"]),
-                            "content": content,
-                        }
-                    elif action == "desk.draft.write":
-                        meta = _write_private_draft(
-                            desk_root, str(args["draft_name"]), str(args["content"])
+                        max_lines = (
+                            200 if args.get("max_lines") is None else args["max_lines"]
                         )
-                        if actor.run_id:
-                            inbox.mark_run_private_desk_tainted(
-                                self._conn, company_id, actor.run_id
-                            )
-                        data = meta
+                        data = desk_fs.read_private_file(
+                            desk_root,
+                            args["path"],
+                            offset_line=offset_line,
+                            max_lines=max_lines,
+                        )
+                    elif action == "desk.write":
+                        if "path" not in args or not isinstance(args["path"], str):
+                            raise DomainRefused("desk.write requires string path")
+                        if "content" not in args or not isinstance(
+                            args["content"], str
+                        ):
+                            raise DomainRefused("desk.write requires string content")
+                        mode = (
+                            "replace" if args.get("mode") is None else str(args["mode"])
+                        )
+                        expected_sha = args.get("expected_sha256")
+                        data = desk_fs.write_private_file(
+                            desk_root,
+                            args["path"],
+                            args["content"],
+                            mode=mode,
+                            expected_sha256=expected_sha,
+                            scrub_fn=self._vault.scrub_text_with_count,
+                        )
+                        memory_index_op = ("sync", desk_root, str(data["path"]))
+                    elif action == "desk.list":
+                        prefix = "" if args.get("prefix") is None else args["prefix"]
+                        data = desk_fs.list_desk_tree(desk_root, prefix=prefix)
+                    elif action == "desk.delete":
+                        if "path" not in args or not isinstance(args["path"], str):
+                            raise DomainRefused("desk.delete requires string path")
+                        data = desk_fs.delete_private_file(desk_root, args["path"])
+                        memory_index_op = ("remove", desk_root, str(data["path"]))
                     else:
-                        drafts = _list_private_drafts(desk_root)
-                        if drafts and actor.kind == "agent" and actor.run_id:
-                            inbox.mark_run_private_desk_tainted(
-                                self._conn, company_id, actor.run_id
-                            )
-                        data = {"drafts": drafts}
+                        if "query" not in args or not isinstance(args["query"], str):
+                            raise DomainRefused("desk.search requires string query")
+                        prefix = "" if args.get("prefix") is None else args["prefix"]
+                        limit = 10 if args.get("limit") is None else args["limit"]
+                        data = self._memory_index.search(
+                            company_id,
+                            actor.principal_id,
+                            desk_root,
+                            args["query"],
+                            prefix=prefix,
+                            limit=limit,
+                        )
                 elif action == "domain.projection.read":
                     # Validate required arguments inside tx; execute projection reader strictly
                     # outside _write_tx() / _db_lock below so outbound quote I/O never blocks Pause.
@@ -2652,7 +2480,19 @@ class CompanyGateway:
                 message=str(exc),
                 now_ns=now_ns,
             )
-        except (ConflictRefused, DomainRefused, KeyError, TypeError, ValueError) as exc:
+        except ConflictRefused as exc:
+            return self._fail_and_audit(
+                actor,
+                action,
+                call_id,
+                resource_ref,
+                args,
+                code="conflict",
+                decision="error",
+                message=str(exc),
+                now_ns=now_ns,
+            )
+        except (DomainRefused, KeyError, TypeError, ValueError) as exc:
             return self._fail_and_audit(
                 actor,
                 action,
@@ -2664,6 +2504,17 @@ class CompanyGateway:
                 message=str(exc),
                 now_ns=now_ns,
             )
+
+        if memory_index_op is not None:
+            op_kind, op_desk_root, op_relpath = memory_index_op
+            if op_kind == "sync":
+                self._memory_index.sync_file(
+                    company_id, actor.principal_id, op_desk_root, op_relpath
+                )
+            elif op_kind == "remove":
+                self._memory_index.remove_file(
+                    company_id, actor.principal_id, op_relpath
+                )
 
         if action == "domain.projection.read":
             dname = str(args["domain_name"])
@@ -2714,7 +2565,6 @@ class CompanyGateway:
                     actor=actor,
                     action=action,
                     rbac_action=rbac_action,
-                    is_write_sink=is_write_sink,
                     call_id=call_id,
                     resource_ref=resource_ref,
                     now_ns=gate_now,
@@ -2800,7 +2650,6 @@ class CompanyGateway:
         domain_name: str,
         spec: DomainActionSpec,
         rbac_action: str,
-        is_write_sink: bool,
         args: dict[str, Any],
         call_id: str,
         idempotency_key: str | None,
@@ -2823,7 +2672,6 @@ class CompanyGateway:
                     actor=actor,
                     action=spec.action,
                     rbac_action=rbac_action,
-                    is_write_sink=is_write_sink,
                     call_id=call_id,
                     resource_ref=resource_ref,
                     now_ns=gate_now,
@@ -2971,7 +2819,6 @@ class CompanyGateway:
         domain_name: str,
         spec: DomainActionSpec,
         rbac_action: str,
-        is_write_sink: bool,
         args: dict[str, Any],
         call_id: str,
         idempotency_key: str | None,
@@ -3045,7 +2892,6 @@ class CompanyGateway:
                     actor=actor,
                     action=spec.action,
                     rbac_action=rbac_action,
-                    is_write_sink=is_write_sink,
                     call_id=call_id,
                     resource_ref=resource_ref,
                     now_ns=gate_now,
@@ -3226,7 +3072,6 @@ class CompanyGateway:
                     actor=actor,
                     action=spec.action,
                     rbac_action=rbac_action,
-                    is_write_sink=is_write_sink,
                     call_id=call_id,
                     resource_ref=prepared.resource_ref,
                     now_ns=gate_now,
@@ -3771,33 +3616,32 @@ class CompanyGateway:
         return ("*",)
 
     @classmethod
-    def _is_capability_authorized(
+    def _matched_capability_resource_patterns(
         cls,
         action: str,
         actor: CallerPrincipal,
         effective_pairs: Sequence[tuple[str, str]],
         *,
         domain_name: str | None = None,
-    ) -> bool:
+    ) -> tuple[str, ...]:
         if not effective_pairs:
-            return False
+            return ()
+        matched: set[str] = set()
         if actor.kind == "agent":
             if action in ("timer.create", "timer.cancel"):
                 self_res = f"timer:{actor.principal_id}"
-                if any(
-                    access.match_pattern(ap, "timer.manage.self")
-                    and access.match_pattern(rp, self_res)
-                    for ap, rp in effective_pairs
-                ):
-                    return True
+                for ap, rp in effective_pairs:
+                    if access.match_pattern(
+                        ap, "timer.manage.self"
+                    ) and access.match_pattern(rp, self_res):
+                        matched.add(rp)
             elif action in ("subscription.upsert", "subscription.disable"):
                 self_res = f"subscription:{actor.principal_id}"
-                if any(
-                    access.match_pattern(ap, "subscription.manage.self")
-                    and access.match_pattern(rp, self_res)
-                    for ap, rp in effective_pairs
-                ):
-                    return True
+                for ap, rp in effective_pairs:
+                    if access.match_pattern(
+                        ap, "subscription.manage.self"
+                    ) and access.match_pattern(rp, self_res):
+                        matched.add(rp)
 
         res_patterns = cls._capability_resource_patterns(
             action, actor, domain_name=domain_name
@@ -3807,17 +3651,36 @@ class CompanyGateway:
                 continue
             if action.startswith("desk."):
                 if access.match_pattern(res_pat, f"desk:{actor.principal_id}"):
-                    return True
+                    matched.add(res_pat)
                 continue
             if any(access.patterns_overlap(res_pat, target) for target in res_patterns):
-                return True
+                matched.add(res_pat)
+                continue
             if (
                 (action.startswith("pause.") or domain_name is not None)
                 and act_pat == action
                 and bool(res_pat.strip())
             ):
-                return True
-        return False
+                matched.add(res_pat)
+        return tuple(sorted(matched))
+
+    @classmethod
+    def _is_capability_authorized(
+        cls,
+        action: str,
+        actor: CallerPrincipal,
+        effective_pairs: Sequence[tuple[str, str]],
+        *,
+        domain_name: str | None = None,
+    ) -> bool:
+        return bool(
+            cls._matched_capability_resource_patterns(
+                action,
+                actor,
+                effective_pairs,
+                domain_name=domain_name,
+            )
+        )
 
     def _resolve_resource_ref(
         self,

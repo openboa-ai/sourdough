@@ -491,6 +491,7 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
             self.conn, self.company_id, agent_id=self.founder_id
         )
         self.assertEqual([r["state"] for r in rows_after], ["done"] * 4)
+        self.assertEqual([r["run_id"] for r in rows_after], [item.run_id] * 4)
 
     def test_inbox_batching_pause_interrupt_and_lease_reclaim_restore_batched_siblings(
         self,
@@ -578,8 +579,8 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
             )
             assert claimed is not None
             item1, _ = claimed
-            # Yield waiting -> clears run_id/fencing_token/lease so another shift can run!
-            inbox.complete_inbox_item(
+            # Yield waiting -> preserves run_id while clearing fencing_token/lease so another shift can run!
+            waited = inbox.complete_inbox_item(
                 self.conn,
                 self.company_id,
                 item_id=item1.item_id,
@@ -587,6 +588,9 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
                 outcome=RunOutcome("waiting", 10, 0, 5, 1),
                 now_ns=self.t0 + 1,
             )
+            self.assertEqual(waited["state"], "waiting")
+            self.assertEqual(waited["run_id"], item1.run_id)
+            self.assertIsNone(waited["fencing_token"])
             ev2 = events.publish_event(
                 self.conn,
                 self.company_id,
@@ -608,7 +612,7 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
             self.assertIsNotNone(claimed2)
             item2, _ = claimed2
             self.assertEqual(item2.event_id, ev2["event_id"])
-            # Transient error reaching max_attempts=1 transitions directly to dead_letter.
+            # Transient error reaching max_attempts=1 transitions directly to dead_letter (preserving run_id).
             done = inbox.complete_inbox_item(
                 self.conn,
                 self.company_id,
@@ -619,6 +623,19 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
                 now_ns=self.t0 + 4,
             )
             self.assertEqual(done["state"], "dead_letter")
+            self.assertEqual(done["run_id"], item2.run_id)
+
+            # Waking waiting items back to 'queued' clears run_id = NULL.
+            woken = inbox.wake_waiting_items(
+                self.conn, self.company_id, agent_id=self.founder_id, now_ns=self.t0 + 5
+            )
+            self.assertEqual(woken, 1)
+            row_woken = self.conn.execute(
+                "SELECT state, run_id FROM inbox WHERE item_id = ?",
+                (item1.item_id,),
+            ).fetchone()
+            self.assertEqual(row_woken["state"], "queued")
+            self.assertIsNone(row_woken["run_id"])
 
     def test_unconditional_company_all_pause_stacked_causes_and_emergency_shutdown(
         self,

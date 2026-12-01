@@ -197,20 +197,32 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                 )
                 w_d = service.gateway.call(
                     f_actor,
-                    "desk.draft.write",
-                    {"draft_name": "private.md", "content": "eyes-only-secret"},
-                    call_id="c-agent-draft-w",
+                    "desk.write",
+                    {
+                        "path": "memory/topics/private-notes.md",
+                        "content": "eyes-only-secret",
+                    },
+                    call_id="c-agent-mem-w",
                 )
                 self.assertTrue(w_d.ok, w_d)
                 r_d = service.gateway.call(
                     f_actor,
-                    "desk.draft.read",
-                    {"draft_name": "private.md"},
-                    call_id="c-agent-draft-r",
+                    "desk.read",
+                    {"path": "memory/topics/private-notes.md"},
+                    call_id="c-agent-mem-r",
                 )
                 self.assertTrue(r_d.ok, r_d)
-                draft_rcpt = client.command_receipt("c-agent-draft-r")
+                draft_rcpt = client.command_receipt("c-agent-mem-r")
                 self.assertEqual(draft_rcpt["status"], "not_found")
+                s_det, _, agent_detail = client.projection(f"agents/{founder_id}")
+                self.assertEqual(s_det, 200)
+                assert agent_detail is not None
+                mem_sum = agent_detail["desk_workspace"]["memory_summary"]
+                self.assertGreaterEqual(mem_sum["file_count"], 1)
+                self.assertGreater(mem_sum["total_bytes"], 0)
+                detail_blob = json.dumps(agent_detail)
+                self.assertNotIn("eyes-only-secret", detail_blob)
+                self.assertNotIn("private-notes.md", detail_blob)
 
                 # WebBridge security: unauthenticated GET / NEVER issues session cookie,
                 # bootstrap_url works strictly once, and POST /api/v1/session requires Bearer auth.
@@ -350,9 +362,9 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                                         "id": 3,
                                         "method": "tools/call",
                                         "params": {
-                                            "name": "desk__read_skill",
+                                            "name": "desk__read",
                                             "arguments": {
-                                                "skill_name": "work-and-wakeups"
+                                                "path": "skills/work-and-wakeups/SKILL.md"
                                             },
                                         },
                                     }
@@ -396,7 +408,8 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                         lines[0]["result"]["serverInfo"]["name"], "sourdough-gateway"
                     )
                     tool_names = {t["name"] for t in lines[1]["result"]["tools"]}
-                    self.assertIn("desk__read_skill", tool_names)
+                    self.assertIn("desk__read", tool_names)
+                    self.assertNotIn("desk__read_skill", tool_names)
                     self.assertIn("company__status", tool_names)
                     self.assertTrue(
                         all("." not in name for name in tool_names),

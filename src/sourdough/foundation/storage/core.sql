@@ -104,7 +104,6 @@ CREATE TABLE message (
     reply_to_id          TEXT REFERENCES message(message_id),
     body                 TEXT NOT NULL,
     artifact_id          TEXT REFERENCES artifact(artifact_id),
-    private_desk_tainted INTEGER NOT NULL DEFAULT 0 CHECK (private_desk_tainted IN (0, 1)),
     created_at_ns        INTEGER NOT NULL
 ) STRICT;
 
@@ -288,7 +287,6 @@ CREATE TABLE inbox (
     run_id               TEXT,
     fencing_token        INTEGER,
     lease_expires_at_ns  INTEGER,
-    private_desk_tainted INTEGER NOT NULL DEFAULT 0 CHECK (private_desk_tainted IN (0, 1)),
     last_error           TEXT,
     created_at_ns        INTEGER NOT NULL,
     updated_at_ns        INTEGER NOT NULL,

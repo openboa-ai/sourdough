@@ -6,11 +6,13 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
 from ..errors import AuthorizationRefused, DomainRefused
 from ..foundation.contracts import MaskedSecret
+from ..foundation.desk_fs import strip_invisible_control_chars
 
 _KEYCHAIN_SERVICE = "ai.openboa.sourdough.vault"
 _SECRET_KEY_RE = re.compile(
@@ -18,6 +20,86 @@ _SECRET_KEY_RE = re.compile(
     re.I,
 )
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I)
+_URL_BASIC_AUTH_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@")
+_URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "password",
+        "access_token",
+        "auth",
+        "sig",
+        "signature",
+    }
+)
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_CREDENTIAL_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_-])ASIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"),
+)
+
+
+def _scrub_url_query_secrets(text: str) -> tuple[str, int]:
+    """Redact sensitive percent-decoded query parameters (>= 8 chars) inside HTTP(S) URLs."""
+    redacted_total = 0
+
+    def _replace_url(match: re.Match[str]) -> str:
+        nonlocal redacted_total
+        raw_url = match.group(0)
+        trailing = ""
+        while raw_url and raw_url[-1] in ".,;:!?":
+            trailing = raw_url[-1] + trailing
+            raw_url = raw_url[:-1]
+        try:
+            parsed = urllib.parse.urlsplit(raw_url)
+        except ValueError:
+            return match.group(0)
+        if not parsed.query:
+            return match.group(0)
+        changed = False
+        rebuilt_parts: list[str] = []
+        for segment in parsed.query.split("&"):
+            if "=" not in segment:
+                rebuilt_parts.append(segment)
+                continue
+            raw_k, raw_v = segment.split("=", 1)
+            decoded_k = urllib.parse.unquote_plus(raw_k).strip().lower()
+            decoded_v = urllib.parse.unquote_plus(raw_v)
+            if (
+                decoded_k in _SENSITIVE_QUERY_KEYS
+                and decoded_v != "[REDACTED]"
+                and len(decoded_v) >= 8
+            ):
+                rebuilt_parts.append(f"{raw_k}=[REDACTED]")
+                redacted_total += 1
+                changed = True
+            else:
+                rebuilt_parts.append(segment)
+        if not changed:
+            return match.group(0)
+        rebuilt = urllib.parse.urlunsplit(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                "&".join(rebuilt_parts),
+                parsed.fragment,
+            )
+        )
+        return rebuilt + trailing
+
+    return _URL_RE.sub(_replace_url, text), redacted_total
 
 
 class CompanyVault:
@@ -160,11 +242,37 @@ class CompanyVault:
             return ""
         return proc.stdout.rstrip("\r\n")
 
-    def scrub_text(self, text: str) -> str:
-        cleaned = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    def scrub_text_with_count(self, text: str) -> tuple[str, int]:
+        """Strip invisible control chars and redact secrets; return (scrubbed_text, redacted_count)."""
+        cleaned = strip_invisible_control_chars(text)
+        total = 0
+
+        cleaned, n = _BEARER_RE.subn(r"\1[REDACTED]", cleaned)
+        total += n
+
         for secret in sorted(self._known_secrets, key=len, reverse=True):
             if secret and secret in cleaned:
+                occ = cleaned.count(secret)
                 cleaned = cleaned.replace(secret, "[REDACTED]")
+                total += occ
+
+        cleaned, n = _URL_BASIC_AUTH_RE.subn(r"\1[REDACTED]:[REDACTED]@", cleaned)
+        total += n
+
+        cleaned, n = _scrub_url_query_secrets(cleaned)
+        total += n
+
+        cleaned, n = _PEM_PRIVATE_KEY_RE.subn("[REDACTED]", cleaned)
+        total += n
+
+        for pattern in _CREDENTIAL_TOKEN_PATTERNS:
+            cleaned, n = pattern.subn("[REDACTED]", cleaned)
+            total += n
+
+        return cleaned, total
+
+    def scrub_text(self, text: str) -> str:
+        cleaned, _count = self.scrub_text_with_count(text)
         return cleaned
 
     def scrub_value(self, value: Any) -> Any:

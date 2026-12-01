@@ -67,7 +67,12 @@ def confinement_arguments() -> list[str]:
         "-c",
         f"default_permissions={_toml_str(profile)}",
         "-c",
-        f'permissions.{profile}.filesystem={{":root"="deny",":minimal"="read",":workspace_roots"={{"."="read",".desk"="deny"}}}}',
+        (
+            f'permissions.{profile}.filesystem={{":root"="deny",":minimal"="read",'
+            f'":workspace_roots"={{"."="read",".harness/sessions"="deny",'
+            f'".harness/logs"="deny",".harness/versions"="deny",'
+            f'".harness/runtime"="deny",".harness/scratch"="deny"}}}}'
+        ),
         "-c",
         f"permissions.{profile}.network.enabled=false",
         "-c",
@@ -124,7 +129,7 @@ class CodexCliAdapter:
         scratch_dir = ensure_isolated_cli_home(
             raw_scratch
             if isinstance(raw_scratch, Path)
-            else (desk.desk_root / ".desk" / "scratch" / item.run_id)
+            else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
         env = _sanitized_cli_env(codex_home=home, scratch_dir=scratch_dir)
         full_prompt = f"{system_prompt}\n\n{user_prompt}"

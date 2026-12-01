@@ -20,6 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
+from ..foundation.desk_fs import strip_invisible_control_chars
 from .access import (
     evaluate_grant,
     find_principal,
@@ -31,7 +32,9 @@ from .events import publish_event
 from .inbox import wake_waiting_items
 
 COMPANY_CHARTER_ARTIFACT_ID = "company-charter"
-_DESK_PATH_RE = re.compile(r"/[^\s\"']*/\.desk/[^\s\"']*")
+_DESK_PATH_RE = re.compile(
+    r"/(?:[^\s\"'/]+(?: [^\s\"'/]+)*/)*(?:desks|\.desk|\.harness)/[^\s\"')]+(?<![.,;:!?])"
+)
 _MENTION_RE = re.compile(r"(?<![a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})")
 
 
@@ -39,7 +42,8 @@ def _scrub_artifact_text(
     text: str,
     scrub_fn: Callable[[str], str] | None = None,
 ) -> str:
-    cleaned = _DESK_PATH_RE.sub("[DESK_PATH_REDACTED]", text)
+    cleaned = strip_invisible_control_chars(text)
+    cleaned = _DESK_PATH_RE.sub("[DESK_PATH_REDACTED]", cleaned)
     if scrub_fn is not None:
         cleaned = scrub_fn(cleaned)
     return cleaned
@@ -149,7 +153,6 @@ def post_message(
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
-    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Post a message to any channel and emit one unified Event(topic='message:posted').
@@ -184,8 +187,8 @@ def post_message(
     conn.execute(
         """INSERT INTO message (
                message_id, company_id, channel_id, sender_id, reply_to_id,
-               body, artifact_id, private_desk_tainted, created_at_ns
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               body, artifact_id, created_at_ns
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             mid,
             company_id,
@@ -194,7 +197,6 @@ def post_message(
             reply_to_id,
             clean_body,
             artifact_id,
-            1 if tainted else 0,
             ts,
         ),
     )
@@ -229,8 +231,6 @@ def post_message(
         "artifact_id": artifact_id,
         "mentions": resolved_targets,
     }
-    if tainted:
-        msg_ev_payload["_private_desk_tainted"] = True
     ev = publish_event(
         conn,
         company_id,
@@ -573,7 +573,6 @@ def create_approval(
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
-    tainted: bool = False,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Open a governance approval (permission JIT grant or board_approval)."""
@@ -586,9 +585,8 @@ def create_approval(
     data = dict(payload or {})
     if _GRANT_ORIGIN_KEY in data:
         raise DomainRefused(f"Reserved approval payload field: {_GRANT_ORIGIN_KEY!r}")
-    data.pop("_private_desk_tainted", None)
-    if tainted:
-        data["_private_desk_tainted"] = True
+    if correlation_id and str(correlation_id).strip():
+        data["_correlation_id"] = str(correlation_id).strip()
     effective_kind = approval_kind
 
     if approval_kind == "permission":
@@ -796,8 +794,11 @@ def decide_approval(
         "request_payload": apr["payload"],
         "resolution": res_data,
     }
-    if apr["payload"].get("_private_desk_tainted") is True:
-        decided_payload["_private_desk_tainted"] = True
+    resolved_corr = (
+        correlation_id
+        or str(apr["payload"].get("_correlation_id") or "").strip()
+        or f"apr-{approval_id}"
+    )
     publish_event(
         conn,
         company_id,
@@ -806,7 +807,7 @@ def decide_approval(
         actor_id=decider_id,
         resource_ref=f"approval:{approval_id}",
         target_ids=(requester_id,),
-        correlation_id=correlation_id or f"apr-{approval_id}",
+        correlation_id=resolved_corr,
         payload=decided_payload,
         occurred_at_ns=ts,
     )

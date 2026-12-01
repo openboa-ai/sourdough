@@ -10,6 +10,7 @@ from ...errors import DomainRefused, FatalSystemError
 from .db import open_writer, write_tx
 
 CORE_SQL_PATH = Path(__file__).resolve().parent / "core.sql"
+MEMORY_FTS_SQL_PATH = Path(__file__).resolve().parent / "memory_fts.sql"
 
 CORE_TABLES: frozenset[str] = frozenset(
     {
@@ -35,6 +36,10 @@ CORE_TABLES: frozenset[str] = frozenset(
 
 def load_core_schema_sql() -> str:
     return CORE_SQL_PATH.read_text(encoding="utf-8")
+
+
+def load_memory_fts_schema_sql() -> str:
+    return MEMORY_FTS_SQL_PATH.read_text(encoding="utf-8")
 
 
 def initialize_core_schema(conn: sqlite3.Connection) -> None:
@@ -138,10 +143,12 @@ def initialize_store(store: Path) -> None:
 __all__ = [
     "CORE_SQL_PATH",
     "CORE_TABLES",
+    "MEMORY_FTS_SQL_PATH",
     "initialize_core_schema",
     "initialize_store",
     "install_domain_schema_pack",
     "load_core_schema_sql",
+    "load_memory_fts_schema_sql",
     "verify_all_tables_strict",
     "verify_core_schema",
 ]

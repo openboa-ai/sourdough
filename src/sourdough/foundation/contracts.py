@@ -21,7 +21,7 @@ GatewayErrorCode = Literal[
     "run_fenced",
     "paused",
     "policy_denied",
-    "write_sink_blocked",
+    "conflict",
     "budget_exceeded",
     "invalid_args",
     "internal_error",
@@ -53,6 +53,7 @@ class CapabilitySpec:
     description: str
     hints: ActionHints
     input_schema: Mapping[str, Any]
+    resource_patterns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -375,6 +376,9 @@ class RunOutcome:
     cost_minor: int
     currency: str = "USD"
     error_code: str | None = None
+    final_text: str = ""
+    tool_calls_made: int = 0
+    stable_prefix_sha256: str = ""
 
 
 class GatewayClient(Protocol):

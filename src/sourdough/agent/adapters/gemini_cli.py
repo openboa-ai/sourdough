@@ -22,6 +22,7 @@ from ...foundation.contracts import (
     InboxItem,
     RuntimeBinding,
 )
+from ...foundation.desk_fs import ensure_private_dir
 from ..gateway_client import UdsGatewayBridgeServer
 from .host_config import (
     default_gemini_home,
@@ -309,7 +310,16 @@ def build_seatbelt_profile(
 ) -> str:
     """Build a fail-closed macOS Seatbelt SBPL profile confining filesystem and network access."""
     resolved_desk = desk_root.resolve()
-    resolved_drafts = (resolved_desk / ".desk" / "drafts").resolve()
+    resolved_memory_md = (resolved_desk / "MEMORY.md").resolve()
+    resolved_memory_dir = (resolved_desk / "memory").resolve()
+    resolved_agents_md = (resolved_desk / "AGENTS.md").resolve()
+    resolved_skills_dir = (resolved_desk / "skills").resolve()
+    resolved_harness_sessions = (resolved_desk / ".harness" / "sessions").resolve()
+    resolved_harness_logs = (resolved_desk / ".harness" / "logs").resolve()
+    resolved_harness_versions = (resolved_desk / ".harness" / "versions").resolve()
+    resolved_other_cli_runtime = (
+        resolved_desk / ".harness" / "runtime" / "codex"
+    ).resolve()
     resolved_scratch = scratch_dir.resolve()
     resolved_home = gemini_home.resolve()
     resolved_socket = bridge_socket.resolve()
@@ -363,8 +373,17 @@ def build_seatbelt_profile(
     (literal "/dev/null")
     (literal "/dev/tty")
 )
+(deny file-write*
+    (literal "{_escape_sbpl_path(resolved_memory_md)}")
+    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
+    (literal "{_escape_sbpl_path(resolved_agents_md)}")
+    (subpath "{_escape_sbpl_path(resolved_skills_dir)}")
+)
 (deny file-read* file-write*
-    (subpath "{_escape_sbpl_path(resolved_drafts)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_sessions)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_logs)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_versions)}")
+    (subpath "{_escape_sbpl_path(resolved_other_cli_runtime)}")
 )
 (deny network*)
 (allow network-outbound (literal "{_escape_sbpl_path(resolved_socket)}")){proxy_net_rule}
@@ -458,7 +477,7 @@ def _wrap_sandboxed_command(
         if not bwrap:
             return None
         resolved_desk = desk_root.resolve()
-        resolved_drafts = (resolved_desk / ".desk" / "drafts").resolve()
+        resolved_harness = ensure_private_dir(resolved_desk / ".harness").resolve()
         resolved_scratch = scratch_dir.resolve()
         resolved_home = gemini_home.resolve()
         resolved_sock_dir = bridge_socket.resolve().parent
@@ -499,7 +518,7 @@ def _wrap_sandboxed_command(
             str(resolved_desk),
             str(resolved_desk),
             "--tmpfs",
-            str(resolved_drafts),
+            str(resolved_harness),
             "--bind",
             str(resolved_scratch),
             str(resolved_scratch),
@@ -600,7 +619,7 @@ class GeminiCliAdapter:
         scratch_dir = ensure_isolated_cli_home(
             raw_scratch
             if isinstance(raw_scratch, Path)
-            else (desk.desk_root / ".desk" / "scratch" / item.run_id)
+            else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
         full_prompt = f"{system_prompt}\n\n{user_prompt}"
         scoped_prefix = (

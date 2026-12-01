@@ -1,6 +1,6 @@
 """Pure read-only Control Plane projections over the 16 Core SQLite tables and registered Domains.
 
-Zero direct writes, zero hardcoded domain names, and zero private Desk draft content leaks.
+Zero direct writes, zero hardcoded domain names, and zero private Desk memory content leaks.
 """
 
 from __future__ import annotations
@@ -14,11 +14,27 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
+from ...foundation.desk_fs import MEMORY_SUMMARY_NOTICE, collect_memory_summary
 from .. import access, events, inbox, interactions, ledger, timers
 from ..gateway import CompanyGateway
 from .protocol import CONTROL_PLANE_VERSION
 
 _AVATAR_VARIANTS = ("cobalt", "amber", "emerald", "plum", "coral", "teal")
+
+
+def _safe_memory_summary(desk_path: Any) -> dict[str, Any]:
+    raw = str(desk_path or "").strip()
+    if not raw:
+        return {
+            "file_count": 0,
+            "total_bytes": 0,
+            "memory_md_lines": 0,
+            "memory_md_bytes": 0,
+            "last_episode_date": None,
+            "last_dream_at_ns": None,
+            "notice": MEMORY_SUMMARY_NOTICE,
+        }
+    return collect_memory_summary(Path(raw))
 
 
 def _avatar_for_agent(agent_id: str, index: int) -> str:
@@ -279,7 +295,7 @@ def build_agents_graph_projection(
                 "timers": agent_timers,
                 "subscriptions": agent_subs,
                 "monthly_budget_minor": 0,
-                "private_draft_count": 0,
+                "memory_summary": _safe_memory_summary(agent.get("desk_path")),
                 "published_count": artifacts_by_author.get(aid, 0),
                 "grant_scope": ", ".join(agent_roles) or "direct",
             }
@@ -356,6 +372,7 @@ def build_agent_detail_projection(
         waiting_row=waiting,
     )
     binding = agent.get("runtime_binding") or {}
+    mem_summary = _safe_memory_summary(agent.get("desk_path"))
     principals_by_id = {
         str(p["principal_id"]): str(p["display_name"])
         for p in access.list_principals(conn, company_id)
@@ -402,7 +419,7 @@ def build_agent_detail_projection(
                 else None
             ),
             "monthly_budget_minor": 0,
-            "private_draft_count": 0,
+            "memory_summary": mem_summary,
             "published_count": len(artifacts),
             "grant_scope": ", ".join(role_names) or "direct",
             "execution_profile": str(binding.get("profile_id") or "default"),
@@ -435,8 +452,7 @@ def build_agent_detail_projection(
         "desk_workspace": {
             "execution_profile": str(binding.get("profile_id") or "default"),
             "desk_manifest_revision": "v1",
-            "private_draft_count": 0,
-            "private_draft_notice": "Private .desk/drafts/ are isolated from the Board Client; only explicitly published Artifacts appear here.",
+            "memory_summary": mem_summary,
             "published_count": len(artifacts),
             "work_run_count": len(agent_inbox),
         },
@@ -630,7 +646,7 @@ def build_approvals_projection(
         impact = {
             k: v
             for k, v in payload.items()
-            if k not in ("_grant_origin", "_private_desk_tainted")
+            if k not in ("_grant_origin", "_correlation_id", "_origin_thread_key")
         }
         if is_permission_grant and action_pat:
             ttl_raw = payload.get("ttl_seconds")

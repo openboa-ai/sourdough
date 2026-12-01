@@ -1,4 +1,4 @@
-"""Agent Inbox (single Actor Mailbox per agent): fenced leases, retries, taint, and cost settlement."""
+"""Agent Inbox (single Actor Mailbox per agent): fenced leases, retries, cost settlement, and shift memory finalization."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ from ..foundation.contracts import (
 from ..foundation.storage.db import write_tx
 from .access import activate_pause, get_principal, is_paused
 from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
+from .memory_index import MemoryIndexStore, record_shift_episode
+from .vault import CompanyVault
 
 DEFAULT_LEASE_DURATION_NS = 120 * 1_000_000_000
 DEFAULT_MAX_ATTEMPTS = 3
@@ -73,9 +75,9 @@ def enqueue_inbox_item(
             """INSERT INTO inbox (
                    item_id, company_id, agent_id, event_id, topic, priority_tier,
                    state, resource_ref, payload_json, correlation_id, causation_id,
-                   loop_depth, attempt_count, next_attempt_at_ns, private_desk_tainted,
+                   loop_depth, attempt_count, next_attempt_at_ns,
                    created_at_ns, updated_at_ns
-               ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
             (
                 item_id,
                 company_id,
@@ -183,27 +185,7 @@ def claim_next_inbox_item(
         (company_id, target_agent),
     )
 
-    def _payload_has_private_taint(raw_json: Any) -> bool:
-        try:
-            obj = json.loads(raw_json or "{}")
-        except (TypeError, json.JSONDecodeError):
-            return False
-
-        def _walk(node: Any) -> bool:
-            if not isinstance(node, dict):
-                return False
-            if node.get("_private_desk_tainted") is True:
-                return True
-            for key in ("event_payload", "context", "request_payload"):
-                child = node.get(key)
-                if isinstance(child, dict) and _walk(child):
-                    return True
-            return False
-
-        return _walk(obj)
-
-    initial_tainted = 1 if _payload_has_private_taint(candidate["payload_json"]) else 0
-
+    primary_tier = int(candidate["priority_tier"])
     cur = conn.execute(
         """UPDATE inbox
               SET state = 'running',
@@ -211,15 +193,15 @@ def claim_next_inbox_item(
                   fencing_token = ?,
                   lease_expires_at_ns = ?,
                   attempt_count = attempt_count + 1,
-                  private_desk_tainted = ?,
                   updated_at_ns = ?
             WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
-        (run_id, fencing_token, lease_until, initial_tainted, ts, company_id, item_id),
+        (run_id, fencing_token, lease_until, ts, company_id, item_id),
     )
     if cur.rowcount != 1:
         return None
 
-    batch_limit = max(1, int(max_batch_size))
+    # Tier 4 background work (e.g. Dreaming) never co-batches with Tier 0-3 items.
+    batch_limit = 1 if primary_tier == 4 else max(1, int(max_batch_size))
     sibling_dicts: list[dict[str, Any]] = []
     if batch_limit > 1:
         siblings = conn.execute(
@@ -227,14 +209,12 @@ def claim_next_inbox_item(
                 WHERE company_id = ?
                   AND agent_id = ?
                   AND state = 'queued'
+                  AND priority_tier < 4
                   AND next_attempt_at_ns <= ?
                 ORDER BY priority_tier ASC, next_attempt_at_ns ASC, created_at_ns ASC
                 LIMIT ?""",
             (company_id, target_agent, ts, batch_limit - 1),
         ).fetchall()
-        for sib in siblings:
-            if _payload_has_private_taint(sib["payload_json"]):
-                initial_tainted = 1
         for sib in siblings:
             sib_id = str(sib["item_id"])
             upd = conn.execute(
@@ -244,14 +224,12 @@ def claim_next_inbox_item(
                           fencing_token = ?,
                           lease_expires_at_ns = ?,
                           attempt_count = attempt_count + 1,
-                          private_desk_tainted = ?,
                           updated_at_ns = ?
                     WHERE company_id = ? AND item_id = ? AND state = 'queued'""",
                 (
                     run_id,
                     fencing_token,
                     lease_until,
-                    initial_tainted,
                     ts,
                     company_id,
                     sib_id,
@@ -264,14 +242,6 @@ def claim_next_inbox_item(
                 ).fetchone()
                 if sib_row is not None:
                     sibling_dicts.append(_row_to_dict(sib_row))
-        if initial_tainted:
-            # Ensure primary running row is also marked tainted if a co-batched sibling carried taint.
-            conn.execute(
-                """UPDATE inbox
-                      SET private_desk_tainted = 1, updated_at_ns = ?
-                    WHERE company_id = ? AND run_id = ? AND state IN ('running', 'batched')""",
-                (ts, company_id, run_id),
-            )
 
     updated = conn.execute(
         "SELECT * FROM inbox WHERE company_id = ? AND item_id = ?",
@@ -394,37 +364,6 @@ def renew_active_run_lease(
     return True
 
 
-def mark_run_private_desk_tainted(
-    conn: sqlite3.Connection,
-    company_id: str,
-    run_id: str | None,
-) -> None:
-    if not run_id:
-        return
-    conn.execute(
-        """UPDATE inbox
-              SET private_desk_tainted = 1
-            WHERE company_id = ? AND run_id = ? AND state = 'running'""",
-        (company_id, run_id),
-    )
-
-
-def is_run_private_desk_tainted(
-    conn: sqlite3.Connection,
-    company_id: str,
-    run_id: str | None,
-) -> bool:
-    if not run_id:
-        return False
-    row = conn.execute(
-        """SELECT private_desk_tainted
-             FROM inbox
-            WHERE company_id = ? AND run_id = ? AND state = 'running'""",
-        (company_id, run_id),
-    ).fetchone()
-    return bool(row is not None and int(row["private_desk_tainted"]) == 1)
-
-
 def complete_inbox_item(
     conn: sqlite3.Connection,
     company_id: str,
@@ -483,17 +422,27 @@ def complete_inbox_item(
             next_attempt = ts
             last_err = outcome.error_code or "fatal_error"
 
+        clear_run = new_state == "queued"
         conn.execute(
             """UPDATE inbox
                   SET state = ?,
-                      run_id = NULL,
+                      run_id = CASE WHEN ? THEN NULL ELSE run_id END,
                       fencing_token = NULL,
                       lease_expires_at_ns = NULL,
                       next_attempt_at_ns = ?,
                       last_error = ?,
                       updated_at_ns = ?
                 WHERE company_id = ? AND item_id = ? AND run_id = ?""",
-            (new_state, next_attempt, last_err, ts, company_id, rid_item, run_id),
+            (
+                new_state,
+                1 if clear_run else 0,
+                next_attempt,
+                last_err,
+                ts,
+                company_id,
+                rid_item,
+                run_id,
+            ),
         )
 
     updated = conn.execute(
@@ -541,17 +490,25 @@ def reclaim_expired_runs(
             else:
                 new_state = "queued"
                 next_attempt = ts + int(base_backoff_ns) * (2 ** max(0, attempts - 1))
+            clear_run = new_state == "queued"
             conn.execute(
                 """UPDATE inbox
                       SET state = ?,
-                          run_id = NULL,
+                          run_id = CASE WHEN ? THEN NULL ELSE run_id END,
                           fencing_token = NULL,
                           lease_expires_at_ns = NULL,
                           next_attempt_at_ns = ?,
                           last_error = 'lease_expired',
                           updated_at_ns = ?
                     WHERE company_id = ? AND item_id = ? AND state IN ('running', 'batched')""",
-                (new_state, next_attempt, ts, company_id, item_id),
+                (
+                    new_state,
+                    1 if clear_run else 0,
+                    next_attempt,
+                    ts,
+                    company_id,
+                    item_id,
+                ),
             )
             reclaimed += 1
     return reclaimed
@@ -656,7 +613,12 @@ def wake_waiting_items(
     ts = now_ns if now_ns is not None else time_ns()
     cur = conn.execute(
         """UPDATE inbox
-              SET state = 'queued', next_attempt_at_ns = ?, updated_at_ns = ?
+              SET state = 'queued',
+                  run_id = NULL,
+                  fencing_token = NULL,
+                  lease_expires_at_ns = NULL,
+                  next_attempt_at_ns = ?,
+                  updated_at_ns = ?
             WHERE company_id = ? AND agent_id = ? AND state = 'waiting'""",
         (ts, ts, company_id, agent_id),
     )
@@ -668,11 +630,11 @@ def get_active_run_context(
     company_id: str,
     run_id: str | None,
 ) -> dict[str, Any] | None:
-    """Return event propagation metadata (loop_depth, correlation_id, event_id) for an active run."""
+    """Return event propagation & routing metadata for an active run."""
     if not run_id:
         return None
     row = conn.execute(
-        """SELECT event_id, correlation_id, loop_depth
+        """SELECT event_id, correlation_id, loop_depth, topic, resource_ref, payload_json
              FROM inbox
             WHERE company_id = ? AND run_id = ? AND state = 'running'
             LIMIT 1""",
@@ -684,6 +646,9 @@ def get_active_run_context(
         "event_id": str(row["event_id"]),
         "correlation_id": str(row["correlation_id"]),
         "loop_depth": int(row["loop_depth"]),
+        "topic": str(row["topic"]),
+        "resource_ref": str(row["resource_ref"]),
+        "payload": json.loads(row["payload_json"] or "{}"),
     }
 
 
@@ -765,6 +730,8 @@ class CompanyDispatcher:
         max_company_daily_inference_minor: int
         | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
         db_lock: threading.RLock | None = None,
+        vault: CompanyVault | None = None,
+        store_dir: Path | None = None,
     ) -> None:
         self._conn = conn
         self._company_id = company_id
@@ -783,6 +750,49 @@ class CompanyDispatcher:
         self._max_agent_daily_inference_minor = max_agent_daily_inference_minor
         self._max_company_daily_inference_minor = max_company_daily_inference_minor
         self._db_lock = db_lock or threading.RLock()
+        self._vault = vault
+        self._store_dir = store_dir.absolute() if store_dir is not None else None
+
+    def _finalize_shift_memory_best_effort(
+        self,
+        *,
+        item: InboxItem,
+        outcome: RunOutcome,
+        raw_desk_path: str,
+        desk_path: Path,
+        occurred_at_ns: int,
+    ) -> None:
+        """Best-effort Zone 2 post-shift episodic log + sidecar FTS5 sync (never mutates RunOutcome)."""
+        if not raw_desk_path:
+            return
+        try:
+            resolved_store_dir = self._store_dir or desk_path.parent.parent
+            vault = self._vault
+            if vault is None:
+                gw_vault = getattr(self._gateway, "vault", None)
+                vault = (
+                    gw_vault
+                    if isinstance(gw_vault, CompanyVault)
+                    else CompanyVault(use_keychain=False)
+                )
+            if item.topic == "system:dream_due":
+                if outcome.status == "completed":
+                    MemoryIndexStore(resolved_store_dir).rebuild_agent_index(
+                        self._company_id, item.agent_id, desk_path
+                    )
+            else:
+                record_shift_episode(
+                    store_dir=resolved_store_dir,
+                    company_id=self._company_id,
+                    agent_id=item.agent_id,
+                    desk_root=desk_path,
+                    item=item,
+                    outcome=outcome,
+                    vault=vault,
+                    occurred_at_ns=occurred_at_ns,
+                )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _check_budget_violation_locked(
         self,
@@ -888,7 +898,10 @@ class CompanyDispatcher:
                     )
                 return None
 
-        desk_path = Path(str(principal.get("desk_path") or "")).absolute()
+        raw_desk_path = str(principal.get("desk_path") or "").strip()
+        desk_path = (
+            Path(raw_desk_path).absolute() if raw_desk_path else Path("").absolute()
+        )
         desk = self._desk_opener(desk_path, item.run_id)
         actor = CallerPrincipal(
             company_id=self._company_id,
@@ -997,6 +1010,13 @@ class CompanyDispatcher:
                                 cause_category="safety_hold",
                                 now_ns=settle_ts,
                             )
+            self._finalize_shift_memory_best_effort(
+                item=item,
+                outcome=outcome,
+                raw_desk_path=raw_desk_path,
+                desk_path=desk_path,
+                occurred_at_ns=settle_ts,
+            )
         return item, outcome
 
 
@@ -1011,9 +1031,7 @@ __all__ = [
     "enqueue_inbox_item",
     "get_active_run_context",
     "interrupt_running_items",
-    "is_run_private_desk_tainted",
     "list_inbox",
-    "mark_run_private_desk_tainted",
     "reclaim_expired_runs",
     "renew_active_run_lease",
     "verify_active_run",

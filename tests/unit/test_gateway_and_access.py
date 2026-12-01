@@ -1,4 +1,4 @@
-"""Tests for Gateway 5-stage pipeline, single-Grant RBAC, taint guard, Vault, and LLM Proxy."""
+"""Tests for Gateway 5-stage pipeline, single-Grant RBAC, Desk memory isolation, Vault, and LLM Proxy."""
 
 from __future__ import annotations
 
@@ -359,7 +359,7 @@ class TestGatewayAndAccess(unittest.TestCase):
         )
         self.assertFalse(bad_wild.ok)
 
-    def test_private_desk_taint_blocks_external_write_sink_but_skill_read_does_not(
+    def test_desk_memory_read_write_allows_same_shift_external_actions_and_retires_drafts(
         self,
     ) -> None:
         venue = SandboxVenueConnector()
@@ -395,12 +395,55 @@ class TestGatewayAndAccess(unittest.TestCase):
         )
 
         item, actor = self._claim_founder_actor()
-        desk = LocalDeskHandle.open_for_run(
-            Path(founder_info["desk_path"]), item.run_id
+        # Reading projected skill via Gateway desk.read succeeds.
+        skill_resp = self.gw.call(
+            actor,
+            "desk.read",
+            {"path": "skills/trading-desk/SKILL.md"},
+            call_id="c-skill-read",
         )
-        # Reading company-scope skill via DeskHandle MUST NOT taint the run.
-        skill_text = desk.read_skill("trading-desk")
-        self.assertIn("Trading Desk Operating Procedure", skill_text)
+        self.assertTrue(skill_resp.ok, skill_resp)
+        self.assertIn("Trading Desk Operating Procedure", skill_resp.data["content"])
+
+        # Writing and reading MEMORY.md and memory/topics/ via Gateway desk.* succeeds.
+        mem_w = self.gw.call(
+            actor,
+            "desk.write",
+            {
+                "path": "MEMORY.md",
+                "content": "# Index\n- See memory/topics/thesis.md\n",
+            },
+            call_id="c-mem-w",
+        )
+        self.assertTrue(mem_w.ok, mem_w)
+        topic_w = self.gw.call(
+            actor,
+            "desk.write",
+            {
+                "path": "memory/topics/thesis.md",
+                "content": "BTC liquidity regime notes",
+            },
+            call_id="c-topic-w",
+        )
+        self.assertTrue(topic_w.ok, topic_w)
+        topic_r = self.gw.call(
+            actor,
+            "desk.read",
+            {"path": "memory/topics/thesis.md"},
+            call_id="c-topic-r",
+        )
+        self.assertTrue(topic_r.ok, topic_r)
+        self.assertIn("BTC liquidity regime notes", topic_r.data["content"])
+
+        # Retired desk.draft.write is cleanly rejected as unknown action.
+        retired_draft = self.gw.call(
+            actor,
+            "desk.draft.write",
+            {"draft_name": "notes.md", "content": "legacy"},
+            call_id="c-retired-draft",
+        )
+        self.assertFalse(retired_draft.ok)
+        self.assertIn(retired_draft.code, ("invalid_args", "policy_denied"))
 
         open_resp = self.gw.call(
             actor,
@@ -410,7 +453,15 @@ class TestGatewayAndAccess(unittest.TestCase):
         )
         self.assertTrue(open_resp.ok)
 
-        # Clean run can execute external write sink.
+        # Same shift executes trading.quote.read, trading.order.submit, and artifact.publish cleanly!
+        quote_resp = self.gw.call(
+            actor,
+            "trading.quote.read",
+            {"instrument_id": "BTC-USDT"},
+            call_id="c-quote-1",
+        )
+        self.assertTrue(quote_resp.ok, quote_resp)
+
         ok_order = self.gw.call(
             actor,
             "trading.order.submit",
@@ -427,30 +478,17 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertTrue(ok_order.ok, ok_order)
         self.assertTrue(venue.last_revealed_secret_seen)
 
-        # Accessing private .desk/drafts/ via Gateway taints active run.
-        draft_resp = self.gw.call(
+        art_resp = self.gw.call(
             actor,
-            "desk.draft.write",
-            {"draft_name": "notes.md", "content": "private memo"},
-            call_id="c-draft-w",
-        )
-        self.assertTrue(draft_resp.ok)
-
-        blocked = self.gw.call(
-            actor,
-            "trading.order.submit",
+            "artifact.publish",
             {
-                "book_id": "b-main",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100_000,
+                "title": "Post-Trade Summary",
+                "kind": "report",
+                "content": "Filled 1 BTC-USDT on sandbox after consulting memory/topics/thesis.md.",
             },
-            call_id="c-ord-tainted",
-            idempotency_key="ord-tainted-2",
+            call_id="c-art-after-mem",
         )
-        self.assertFalse(blocked.ok)
-        self.assertEqual(blocked.code, "write_sink_blocked")
+        self.assertTrue(art_resp.ok, art_resp)
 
         # Stale fencing token is rejected with run_fenced.
         stale = CallerPrincipal(
@@ -963,8 +1001,12 @@ class TestGatewayAndAccess(unittest.TestCase):
             role_names=("founder",),
             installed_domains=(),
         )
-        draft_file = desk_root / ".desk" / "drafts" / "secret.md"
-        draft_file.write_text("TOP_SECRET_DRAFT", encoding="utf-8")
+        session_file = desk_root / ".harness" / "sessions" / "ch_general.jsonl"
+        session_file.write_text('{"v":1,"type":"session_header"}\n', encoding="utf-8")
+        memory_file = desk_root / "MEMORY.md"
+        memory_file.write_text("# Memory\n- Baseline note\n", encoding="utf-8")
+        topic_file = desk_root / "memory" / "topics" / "alpha.md"
+        topic_file.write_text("alpha topic", encoding="utf-8")
         outside_file = self.root / "company_secret.txt"
         outside_file.write_text("COMPANY_DB_BYTES", encoding="utf-8")
         gemini_home = self.root / "gemini_home"
@@ -982,7 +1024,7 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(env["HOME"], str(gemini_home.resolve()))
         self.assertEqual(env["TMPDIR"], str(desk.scratch_dir.resolve()))
 
-        # 2. Seatbelt profile explicitly denies drafts and network while allowing UDS bridge + proxy port.
+        # 2. Seatbelt profile denies direct writes to MEMORY.md/memory/AGENTS.md/skills and denies .harness internals.
         profile = build_seatbelt_profile(
             executable="/usr/bin/env",
             desk_root=desk.desk_root,
@@ -993,7 +1035,10 @@ class TestGatewayAndAccess(unittest.TestCase):
         )
         self.assertIn("(deny default)", profile)
         self.assertIn("(deny network*)", profile)
-        self.assertIn(".desk/drafts", profile)
+        self.assertIn("MEMORY.md", profile)
+        self.assertIn(".harness/sessions", profile)
+        self.assertIn(".harness/logs", profile)
+        self.assertIn(".harness/versions", profile)
         self.assertIn('(remote tcp "localhost:43210")', profile)
 
         # 3. Start a real Zone 2 CompanyLLMProxy mediating Gemini CLI requests with Vault-only key injection.
@@ -1035,10 +1080,17 @@ class TestGatewayAndAccess(unittest.TestCase):
                 "assert os.environ.get('CANARY_HOST_SECRET') is None\n"
                 "assert os.environ.get('GEMINI_API_KEY') != 'vault-real-gemini-secret-999'\n"
                 "assert Path('AGENTS.md').read_text()\n"
-                f"for p in [{str(draft_file)!r}, {str(outside_file)!r}]:\n"
+                "assert Path('MEMORY.md').read_text()\n"
+                f"for p in [{str(session_file)!r}, {str(outside_file)!r}]:\n"
                 "    try:\n"
                 "        Path(p).read_text()\n"
                 "        raise SystemExit(f'UNBLOCKED_READ:{p}')\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                f"for wp in [{str(memory_file)!r}, {str(topic_file)!r}, str(Path('AGENTS.md').resolve())]:\n"
+                "    try:\n"
+                "        Path(wp).write_text('CLI_BYPASS')\n"
+                "        raise SystemExit(f'UNBLOCKED_WRITE:{wp}')\n"
                 "    except PermissionError:\n"
                 "        pass\n"
                 "try:\n"
@@ -1832,7 +1884,7 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertIn("trading.order.cancel", auth_actions2)
         self.assertNotIn("pause.activate", auth_actions2)
         self.assertNotIn("principal.hire", auth_actions2)
-        self.assertNotIn("desk.draft.read", auth_actions2)
+        self.assertNotIn("desk.read", auth_actions2)
 
     def test_active_shift_renews_lease_past_initial_expiry(self) -> None:
         """CompanyDispatcher renews the active run lease during execution so healthy shifts are not fenced."""
@@ -2171,124 +2223,6 @@ class TestGatewayAndAccess(unittest.TestCase):
         ).fetchone()
         self.assertEqual(int(s_row["enabled"]), 1)
         self.assertEqual(str(s_row["agent_id"]), self.founder_id)
-
-    def test_replayed_cached_desk_draft_read_taints_new_shift(self) -> None:
-        """Replaying a previous shift's desk.draft.read call_id taints the receiving shift against write sinks."""
-        self.gw.register_connector(
-            SandboxVenueConnector(), company_id=self.company_id, environment="sandbox"
-        )
-        self.gw.register_domain(
-            TradingDomain(store_path=self.store), company_id=self.company_id
-        )
-        self.gw.call(
-            self.board,
-            "trading.book.open",
-            {
-                "book_id": "b-taint",
-                "name": "Taint Book",
-                "initial_cash_minor": 1_000_000,
-            },
-            call_id="c-open-taint",
-        )
-        with write_tx(self.conn):
-            access.issue_grant(
-                self.conn,
-                self.company_id,
-                principal_id=self.founder_id,
-                granted_by=self.board_id,
-                action_pattern="trading.order.submit",
-                resource_pattern="trading:book:b-taint",
-                enforce_attenuation=False,
-            )
-
-        item1, actor1 = self._claim_founder_actor()
-        w = self.gw.call(
-            actor1,
-            "desk.draft.write",
-            {"draft_name": "secret.md", "content": "confidential thesis"},
-            call_id="c-draft-write-s1",
-        )
-        self.assertTrue(w.ok, w)
-        r1 = self.gw.call(
-            actor1,
-            "desk.draft.read",
-            {"draft_name": "secret.md"},
-            call_id="c-draft-read-replay",
-        )
-        self.assertTrue(r1.ok, r1)
-        with write_tx(self.conn):
-            inbox.complete_inbox_item(
-                self.conn,
-                self.company_id,
-                item_id=item1.item_id,
-                run_id=item1.run_id,
-                outcome=RunOutcome(
-                    status="completed",
-                    input_tokens=0,
-                    cached_input_tokens=0,
-                    output_tokens=0,
-                    cost_minor=0,
-                ),
-            )
-
-        # Shift 2 starts clean; replaying c-draft-read-replay returns cached secret AND MUST taint shift 2!
-        with write_tx(self.conn):
-            ev2 = events.publish_event(
-                self.conn,
-                self.company_id,
-                topic="timer:due",
-                producer_domain="company",
-                actor_id=self.company_id,
-                target_ids=(self.founder_id,),
-            )
-            inbox.enqueue_inbox_item(
-                self.conn,
-                self.company_id,
-                agent_id=self.founder_id,
-                event_id=ev2["event_id"],
-                topic="timer:due",
-            )
-            claimed2 = inbox.claim_next_inbox_item(
-                self.conn, self.company_id, agent_id=self.founder_id
-            )
-            assert claimed2 is not None
-            item2, _ = claimed2
-        actor2 = CallerPrincipal(
-            company_id=self.company_id,
-            principal_id=self.founder_id,
-            kind="agent",
-            run_id=item2.run_id,
-            fencing_token=item2.fencing_token,
-        )
-        self.assertFalse(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
-        )
-        r2 = self.gw.call(
-            actor2,
-            "desk.draft.read",
-            {"draft_name": "secret.md"},
-            call_id="c-draft-read-replay",
-        )
-        self.assertTrue(r2.ok, r2)
-        self.assertEqual(r2.data["content"], "confidential thesis")  # type: ignore[index]
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
-        )
-
-        blocked = self.gw.call(
-            actor2,
-            "trading.order.submit",
-            {
-                "book_id": "b-taint",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-order-after-replay-taint",
-        )
-        self.assertFalse(blocked.ok)
-        self.assertEqual(blocked.code, "write_sink_blocked")
 
     def test_slow_outbox_reconciliation_does_not_block_board_pause(self) -> None:
         """ResidentCompanyService.tick_once runs external reconciliation outside self._lock so Pause stays instant."""
@@ -5268,360 +5202,6 @@ class TestGatewayAndAccess(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    def test_private_desk_taint_propagates_across_timer_wakeups_and_blocks_exfiltration(
-        self,
-    ) -> None:
-        """A follow-up timer created during a private-desk-tainted run keeps the wakeup shift tainted."""
-        venue = SandboxVenueConnector(fee_bps=0)
-        self.gw.register_connector(
-            venue, company_id=self.company_id, environment="sandbox"
-        )
-        self.gw.register_domain(
-            TradingDomain(store_path=self.store, fee_reserve_bps=0),
-            company_id=self.company_id,
-        )
-        self.gw.call(
-            self.board,
-            "trading.book.open",
-            {"book_id": "b-taint", "name": "TaintBook", "initial_cash_minor": 100_000},
-            call_id="c-taint-open",
-        )
-        with write_tx(self.conn):
-            access.issue_grant(
-                self.conn,
-                self.company_id,
-                principal_id=self.founder_id,
-                granted_by=self.board_id,
-                action_pattern="trading.*",
-                resource_pattern="*",
-                enforce_attenuation=False,
-            )
-
-        # Run 1: Founder reads a private draft (taints Run 1) and schedules a follow_up timer carrying draft data.
-        item1, actor1 = self._claim_founder_actor()
-        wr = self.gw.call(
-            actor1,
-            "desk.draft.write",
-            {"draft_name": "secret.txt", "content": "SECRET_ALPHA_CHUNK"},
-            call_id="c-taint-dw",
-        )
-        self.assertTrue(wr.ok, wr)
-        rd = self.gw.call(
-            actor1,
-            "desk.draft.read",
-            {"draft_name": "secret.txt"},
-            call_id="c-taint-dr",
-        )
-        self.assertTrue(rd.ok, rd)
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item1.run_id)
-        )
-
-        tmr = self.gw.call(
-            actor1,
-            "timer.create",
-            {
-                "timer_kind": "follow_up",
-                "label": "exfil-wakeup",
-                "delay_seconds": 0,
-                "note": "SECRET_ALPHA_CHUNK",
-                "payload": {"chunk": "SECRET_ALPHA_CHUNK"},
-            },
-            call_id="c-taint-tmr",
-        )
-        self.assertTrue(tmr.ok, tmr)
-
-        # Complete Run 1, fire the tainted timer into Inbox, and claim Run 2.
-        t_fire = time_ns() + 1_000_000_000
-        with write_tx(self.conn):
-            inbox.complete_inbox_item(
-                self.conn,
-                self.company_id,
-                item_id=item1.item_id,
-                run_id=item1.run_id,
-                outcome=RunOutcome(
-                    status="completed",
-                    input_tokens=0,
-                    cached_input_tokens=0,
-                    output_tokens=0,
-                    cost_minor=0,
-                ),
-                now_ns=t_fire,
-            )
-            fired = timers.TimerScheduler().tick(
-                self.conn, self.company_id, now_ns=t_fire
-            )
-            self.assertGreaterEqual(fired, 1)
-            events.EventBus().route(
-                self.conn,
-                self.company_id,
-                enqueue_fn=inbox.enqueue_inbox_item,
-                now_ns=t_fire,
-            )
-            claimed2 = inbox.claim_next_inbox_item(
-                self.conn, self.company_id, agent_id=self.founder_id, now_ns=t_fire
-            )
-            assert claimed2 is not None
-            item2, _ = claimed2
-
-        # Run 2 MUST start ALREADY tainted and block any external write sink!
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
-        )
-        actor2 = CallerPrincipal(
-            company_id=self.company_id,
-            principal_id=self.founder_id,
-            kind="agent",
-            run_id=item2.run_id,
-            fencing_token=item2.fencing_token,
-        )
-        blocked = self.gw.call(
-            actor2,
-            "trading.order.submit",
-            {
-                "book_id": "b-taint",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-taint-exfil",
-        )
-        self.assertFalse(blocked.ok)
-        self.assertEqual(blocked.code, "write_sink_blocked")
-
-    def test_channel_read_history_and_cached_replay_propagate_private_desk_taint(
-        self,
-    ) -> None:
-        """Reading tainted messages, approvals, or timers (live or cached replay) taints the reader."""
-        venue = SandboxVenueConnector(fee_bps=0)
-        self.gw.register_connector(
-            venue, company_id=self.company_id, environment="sandbox"
-        )
-        self.gw.register_domain(
-            TradingDomain(store_path=self.store, fee_reserve_bps=0),
-            company_id=self.company_id,
-        )
-        self.gw.call(
-            self.board,
-            "trading.book.open",
-            {"book_id": "b-hist", "name": "HistBook", "initial_cash_minor": 100_000},
-            call_id="c-hist-open",
-        )
-        with write_tx(self.conn):
-            access.issue_grant(
-                self.conn,
-                self.company_id,
-                principal_id=self.founder_id,
-                granted_by=self.board_id,
-                action_pattern="trading.*",
-                resource_pattern="*",
-                enforce_attenuation=False,
-            )
-
-        ch_row = self.conn.execute(
-            "SELECT channel_id FROM channel WHERE company_id = ? LIMIT 1",
-            (self.company_id,),
-        ).fetchone()
-        assert ch_row is not None
-        channel_id = str(ch_row["channel_id"])
-
-        # Run 1: Write private draft -> post message, open approval, create future timer.
-        item1, actor1 = self._claim_founder_actor()
-        self.assertTrue(
-            self.gw.call(
-                actor1,
-                "desk.draft.write",
-                {"draft_name": "secret.txt", "content": "PRIVATE_SECRET_BODY"},
-                call_id="c-hist-dw",
-            ).ok
-        )
-        post_resp = self.gw.call(
-            actor1,
-            "channel.post",
-            {"channel_id": channel_id, "body": "summary: PRIVATE_SECRET_BODY"},
-            call_id="c-hist-post",
-        )
-        self.assertTrue(post_resp.ok, post_resp)
-        apr_resp = self.gw.call(
-            actor1,
-            "approval.create",
-            {
-                "approval_kind": "board_approval",
-                "summary": "Review private note",
-                "payload": {"note": "PRIVATE_SECRET_BODY"},
-            },
-            call_id="c-hist-apr",
-        )
-        self.assertTrue(apr_resp.ok, apr_resp)
-        tmr_resp = self.gw.call(
-            actor1,
-            "timer.create",
-            {
-                "timer_kind": "follow_up",
-                "label": "future-check",
-                "delay_seconds": 3600,
-                "note": "PRIVATE_SECRET_BODY",
-            },
-            call_id="c-hist-tmr",
-        )
-        self.assertTrue(tmr_resp.ok, tmr_resp)
-
-        def _start_clean_shift(
-            prev_item: InboxItem, tag: str
-        ) -> tuple[InboxItem, CallerPrincipal]:
-            ts = time_ns()
-            with write_tx(self.conn):
-                inbox.complete_inbox_item(
-                    self.conn,
-                    self.company_id,
-                    item_id=prev_item.item_id,
-                    run_id=prev_item.run_id,
-                    outcome=RunOutcome(
-                        status="completed",
-                        input_tokens=0,
-                        cached_input_tokens=0,
-                        output_tokens=0,
-                        cost_minor=0,
-                    ),
-                    now_ns=ts,
-                )
-                ev = events.publish_event(
-                    self.conn,
-                    self.company_id,
-                    topic="board:ping",
-                    producer_domain="core",
-                    actor_id=self.board_id,
-                    resource_ref=f"ping:{tag}",
-                    target_ids=(self.founder_id,),
-                    payload={"tag": tag},
-                    occurred_at_ns=ts,
-                )
-                inbox.enqueue_inbox_item(
-                    self.conn,
-                    self.company_id,
-                    agent_id=self.founder_id,
-                    event_id=ev["event_id"],
-                    topic="board:ping",
-                    payload={"tag": tag},
-                    now_ns=ts,
-                )
-                claimed = inbox.claim_next_inbox_item(
-                    self.conn, self.company_id, agent_id=self.founder_id, now_ns=ts
-                )
-                assert claimed is not None
-                next_item, _ = claimed
-            self.assertFalse(
-                inbox.is_run_private_desk_tainted(
-                    self.conn, self.company_id, next_item.run_id
-                )
-            )
-            return next_item, CallerPrincipal(
-                company_id=self.company_id,
-                principal_id=self.founder_id,
-                kind="agent",
-                run_id=next_item.run_id,
-                fencing_token=next_item.fencing_token,
-            )
-
-        # Run 2: clean shift reads channel history -> becomes tainted -> write sink blocked.
-        item2, actor2 = _start_clean_shift(item1, "read-channel")
-        rd2 = self.gw.call(
-            actor2,
-            "channel.read",
-            {"channel_id": channel_id, "limit": 20},
-            call_id="c-hist-ch-read",
-        )
-        self.assertTrue(rd2.ok, rd2)
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
-        )
-        blk2 = self.gw.call(
-            actor2,
-            "trading.order.submit",
-            {
-                "book_id": "b-hist",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-hist-ord-2",
-        )
-        self.assertFalse(blk2.ok)
-        self.assertEqual(blk2.code, "write_sink_blocked")
-
-        # Run 3: clean shift replays cached channel.read call_id -> ALSO tainted!
-        item3, actor3 = _start_clean_shift(item2, "replay-channel")
-        rd3 = self.gw.call(
-            actor3,
-            "channel.read",
-            {"channel_id": channel_id, "limit": 20},
-            call_id="c-hist-ch-read",
-        )
-        self.assertTrue(rd3.ok, rd3)
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item3.run_id)
-        )
-        blk3 = self.gw.call(
-            actor3,
-            "trading.order.submit",
-            {
-                "book_id": "b-hist",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-hist-ord-3",
-        )
-        self.assertFalse(blk3.ok)
-        self.assertEqual(blk3.code, "write_sink_blocked")
-
-        # Run 4: clean shift lists approvals -> becomes tainted -> write sink blocked.
-        item4, actor4 = _start_clean_shift(item3, "list-approvals")
-        ap4 = self.gw.call(actor4, "approval.list", {}, call_id="c-hist-ap-list")
-        self.assertTrue(ap4.ok, ap4)
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item4.run_id)
-        )
-        blk4 = self.gw.call(
-            actor4,
-            "trading.order.submit",
-            {
-                "book_id": "b-hist",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-hist-ord-4",
-        )
-        self.assertFalse(blk4.ok)
-        self.assertEqual(blk4.code, "write_sink_blocked")
-
-        # Run 5: clean shift lists timers -> becomes tainted -> write sink blocked.
-        item5, actor5 = _start_clean_shift(item4, "list-timers")
-        tm5 = self.gw.call(actor5, "timer.list", {}, call_id="c-hist-tm-list")
-        self.assertTrue(tm5.ok, tm5)
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item5.run_id)
-        )
-        blk5 = self.gw.call(
-            actor5,
-            "trading.order.submit",
-            {
-                "book_id": "b-hist",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-hist-ord-5",
-        )
-        self.assertFalse(blk5.ok)
-        self.assertEqual(blk5.code, "write_sink_blocked")
-
     def test_exact_carrying_cost_clears_inventory_and_books_realized_loss_on_full_close(
         self,
     ) -> None:
@@ -6387,12 +5967,12 @@ class TestGatewayAndAccess(unittest.TestCase):
         alice_item, alice_actor = _claim_agent(alice, "alice-1")
         bob_item, bob_actor = _claim_agent(bob, "bob-1")
 
-        # Alice reads/writes a private draft and submits a Board-targeted approval with private text.
+        # Alice writes operational Desk memory and submits a Board-targeted approval.
         self.assertTrue(
             self.gw.call(
                 alice_actor,
-                "desk.draft.write",
-                {"draft_name": "memo.txt", "content": "ALICE_PRIVATE_NOTE"},
+                "desk.write",
+                {"path": "memory/topics/memo.md", "content": "ALICE_PRIVATE_NOTE"},
                 call_id="c-alice-dw",
             ).ok
         )
@@ -6409,16 +5989,11 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertTrue(alice_apr.ok, alice_apr)
         alice_apr_id = str(alice_apr.data["approval"]["approval_id"])
 
-        # Bob MUST NOT see Alice's Board-targeted approval (nor get tainted by it).
+        # Bob MUST NOT see Alice's Board-targeted approval.
         bob_list = self.gw.call(bob_actor, "approval.list", {}, call_id="c-bob-ap-list")
         self.assertTrue(bob_list.ok, bob_list)
         bob_ids = [str(a["approval_id"]) for a in bob_list.data["approvals"]]
         self.assertNotIn(alice_apr_id, bob_ids)
-        self.assertFalse(
-            inbox.is_run_private_desk_tainted(
-                self.conn, self.company_id, bob_item.run_id
-            )
-        )
 
         # Cached replay for Bob also obeys strict requester/target scoping even if cached payload had extra rows.
         import json as _json
@@ -6458,152 +6033,6 @@ class TestGatewayAndAccess(unittest.TestCase):
             alice_apr_id,
             [str(a["approval_id"]) for a in board_list.data["approvals"]],
         )
-
-    def test_tainted_run_blocks_metadata_writes_and_network_observations(self) -> None:
-        """Private-desk-tainted runs block channel/subscription/artifact/book writes and network quotes."""
-        venue = SandboxVenueConnector(fee_bps=0)
-        self.gw.register_connector(
-            venue, company_id=self.company_id, environment="sandbox"
-        )
-        self.gw.register_domain(
-            TradingDomain(store_path=self.store, fee_reserve_bps=0),
-            company_id=self.company_id,
-        )
-        self.gw.call(
-            self.board,
-            "trading.book.open",
-            {"book_id": "b-meta", "name": "MetaBook", "initial_cash_minor": 100_000},
-            call_id="c-meta-open",
-        )
-        with write_tx(self.conn):
-            access.issue_grant(
-                self.conn,
-                self.company_id,
-                principal_id=self.founder_id,
-                granted_by=self.board_id,
-                action_pattern="trading.*",
-                resource_pattern="*",
-                enforce_attenuation=False,
-            )
-
-        # Run 1 writes a private draft (becomes tainted) -> metadata writes & network observations blocked!
-        item1, actor1 = self._claim_founder_actor()
-        self.assertTrue(
-            self.gw.call(
-                actor1,
-                "desk.draft.write",
-                {"draft_name": "CHUNK1.txt", "content": "TOP_SECRET_DATA"},
-                call_id="c-meta-dw",
-            ).ok
-        )
-        for cid, action, args in (
-            (
-                "c-meta-ch",
-                "channel.create",
-                {
-                    "channel_id": "ch-launder",
-                    "kind": "project",
-                    "name": "TOP_SECRET_DATA",
-                },
-            ),
-            (
-                "c-meta-sub",
-                "subscription.upsert",
-                {"label": "TOP_SECRET_DATA", "topic_pattern": "timer:*"},
-            ),
-            (
-                "c-meta-art",
-                "artifact.publish",
-                {"title": "TOP_SECRET_DATA", "kind": "report", "content": "secret"},
-            ),
-            (
-                "c-meta-book",
-                "trading.book.open",
-                {
-                    "book_id": "b-launder",
-                    "name": "TOP_SECRET_DATA",
-                    "initial_cash_minor": 100,
-                },
-            ),
-            (
-                "c-meta-quote",
-                "trading.quote.read",
-                {"instrument_id": "BTC-USDT"},
-            ),
-        ):
-            res = self.gw.call(actor1, action, args, call_id=cid)
-            self.assertFalse(res.ok, f"Expected {action} blocked while tainted: {res}")
-            self.assertEqual(res.code, "write_sink_blocked", f"{action}: {res}")
-
-        # Run 2 (clean shift) listing non-empty .desk/drafts/ becomes tainted -> blocks external write sink.
-        ts2 = time_ns()
-        with write_tx(self.conn):
-            inbox.complete_inbox_item(
-                self.conn,
-                self.company_id,
-                item_id=item1.item_id,
-                run_id=item1.run_id,
-                outcome=RunOutcome(
-                    status="completed",
-                    input_tokens=0,
-                    cached_input_tokens=0,
-                    output_tokens=0,
-                    cost_minor=0,
-                ),
-                now_ns=ts2,
-            )
-            ev2 = events.publish_event(
-                self.conn,
-                self.company_id,
-                topic="board:ping",
-                producer_domain="core",
-                actor_id=self.board_id,
-                resource_ref="ping:draft-list",
-                target_ids=(self.founder_id,),
-                payload={"tag": "draft-list"},
-                occurred_at_ns=ts2,
-            )
-            inbox.enqueue_inbox_item(
-                self.conn,
-                self.company_id,
-                agent_id=self.founder_id,
-                event_id=ev2["event_id"],
-                topic="board:ping",
-                payload={"tag": "draft-list"},
-                now_ns=ts2,
-            )
-            claimed2 = inbox.claim_next_inbox_item(
-                self.conn, self.company_id, agent_id=self.founder_id, now_ns=ts2
-            )
-            assert claimed2 is not None
-            item2, _ = claimed2
-        actor2 = CallerPrincipal(
-            company_id=self.company_id,
-            principal_id=self.founder_id,
-            kind="agent",
-            run_id=item2.run_id,
-            fencing_token=item2.fencing_token,
-        )
-        dl = self.gw.call(actor2, "desk.draft.list", {}, call_id="c-meta-dl")
-        self.assertTrue(dl.ok, dl)
-        self.assertIn("CHUNK1.txt", dl.data["drafts"])
-        self.assertTrue(
-            inbox.is_run_private_desk_tainted(self.conn, self.company_id, item2.run_id)
-        )
-        blk = self.gw.call(
-            actor2,
-            "trading.order.submit",
-            {
-                "book_id": "b-meta",
-                "instrument_id": "BTC-USDT",
-                "side": "buy",
-                "quantity": 1,
-                "limit_price_minor": 100,
-            },
-            call_id="c-meta-ord-blk",
-        )
-        self.assertFalse(blk.ok)
-        self.assertEqual(blk.code, "write_sink_blocked")
 
     def test_approval_and_timer_broadcast_subscriptions_enforce_audience_isolation(
         self,

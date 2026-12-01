@@ -101,8 +101,8 @@ class UdsGatewayBridgeServer:
     """Per-run private 0o600 UDS tool bridge forwarding CLI MCP calls to GatewayClient.
 
     Never exposes SQLite paths, Vault handles, or direct external network egress.
-    Handles non-tainting ``desk.read_skill`` directly via ``DeskHandle``; all other
-    actions forward exclusively to ``GatewayClient.call(...)``.
+    All tool invocations (including ``desk.read`` for skills and operational memory)
+    forward exclusively to ``GatewayClient.call(...)``.
     """
 
     def __init__(
@@ -161,24 +161,7 @@ class UdsGatewayBridgeServer:
         catalog = self._gateway_client.list_capabilities()
         self._mcp_to_action.clear()
         self._tool_names.clear()
-        read_skill_mcp = self.mcp_tool_name("desk.read_skill")
-        self._mcp_to_action[read_skill_mcp] = "desk.read_skill"
-        self._tool_names.append(read_skill_mcp)
-        tools: list[dict[str, Any]] = [
-            {
-                "name": read_skill_mcp,
-                "description": (
-                    "Sourdough action desk.read_skill: Read a company-provided workplace skill "
-                    "markdown file from skills/<name>/SKILL.md (non-tainting)."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"skill_name": {"type": "string"}},
-                    "required": ["skill_name"],
-                    "additionalProperties": False,
-                },
-            }
-        ]
+        tools: list[dict[str, Any]] = []
         for cap in catalog.authorized:
             mcp_name = self.mcp_tool_name(cap.action)
             self._mcp_to_action[mcp_name] = cap.action
@@ -326,30 +309,6 @@ class UdsGatewayBridgeServer:
             }
         with self._lock:
             self._tool_calls_made += 1
-
-        if tool == "desk.read_skill":
-            skill_name = str(args.get("skill_name") or "").strip()
-            try:
-                content = self._desk.read_skill(skill_name)
-                return {
-                    "ok": True,
-                    "result": {
-                        "ok": True,
-                        "call_id": call_id,
-                        "code": "ok",
-                        "data": {"skill_name": skill_name, "content": content},
-                    },
-                }
-            except DomainRefused as exc:
-                return {
-                    "ok": True,
-                    "result": {
-                        "ok": False,
-                        "call_id": call_id,
-                        "code": "invalid_args",
-                        "error_message": str(exc),
-                    },
-                }
 
         if tool == "gateway.list_capabilities":
             catalog = self._gateway_client.list_capabilities()

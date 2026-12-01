@@ -47,7 +47,16 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
     archived: false,
     grant_scope: "assessment",
     monthly_budget_minor: 500_000,
-    private_draft_count: 2,
+    memory_summary: {
+      file_count: 2,
+      total_bytes: 1024,
+      memory_md_lines: 14,
+      memory_md_bytes: 420,
+      last_episode_date: "2026-12-01",
+      last_dream_at_ns: null,
+      notice:
+        "Operational memory stays isolated inside the employee Desk; only published Artifacts and Messages are shared.",
+    },
     active_run: null,
     execution_profile: "profile-hash-1",
     grant_id: "grant-1",
@@ -160,9 +169,16 @@ const SAMPLE_DETAIL: AgentDetailProjection = {
       updated_at_ns: 1_700_000_000_000_000_000,
     },
     desk_manifest_revision: "manifest-rev-2",
-    private_draft_count: 2,
-    private_draft_notice:
-      "Private drafts remain physically isolated on the Agent's Desk and are never disclosed to the Board.",
+    memory_summary: {
+      file_count: 2,
+      total_bytes: 1024,
+      memory_md_lines: 14,
+      memory_md_bytes: 420,
+      last_episode_date: "2026-12-01",
+      last_dream_at_ns: null,
+      notice:
+        "Operational memory stays isolated inside the employee Desk; only published Artifacts and Messages are shared.",
+    },
     published_count: 1,
     work_run_count: 4,
   },
@@ -263,6 +279,10 @@ describe("Agent Detail P1 UI rendering and DOM privacy redaction boundaries", ()
     expect(domText).toContain("Schedule · operating");
     expect(domText).toContain("Subscriptions");
     expect(domText).toContain("trading:order_filled");
+    expect(domText).toContain("2 memory files · 14L index");
+    expect(domText).toContain(
+      "Operational memory stays isolated inside the employee Desk; only published Artifacts and Messages are shared."
+    );
     expect(screen.getByText(/1 active \(2 window wakes\)/)).toBeInTheDocument();
 
     // ZERO per-agent manual Wake/Pause/Resume/Cancel buttons

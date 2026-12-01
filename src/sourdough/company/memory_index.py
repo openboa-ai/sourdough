@@ -1,0 +1,601 @@
+"""Physically separate sidecar SQLite FTS5 BM25 memory index and Zone 2 shift-end episodic logger.
+
+Sidecar database location:
+    <store_dir>/.sourdough-indexes/<company_id>/memory_fts.sqlite (0o700 dir, 0o600 file)
+
+Design invariants:
+- Strictly separate from company.sqlite (zero FTS5 virtual/shadow tables in Core DB).
+- Schema loaded exclusively from foundation/storage/memory_fts.sql via schema.load_memory_fts_schema_sql().
+- Strictly read-only on Desk files during sync_file, drift reconciliation, and rebuild_agent_index.
+- Corrupt or missing sidecar files are deleted and lazily rebuilt from {MEMORY.md, memory/} with zero data loss.
+- Zone 2 shift-end episodic logger scrubs text through CompanyVault before atomic Desk write.
+"""
+
+from __future__ import annotations
+
+import datetime
+import os
+import re
+import sqlite3
+import threading
+from hashlib import sha256
+from pathlib import Path
+from time import time_ns
+from typing import Any
+
+from ..errors import DomainRefused
+from ..foundation import desk_fs
+from ..foundation.contracts import InboxItem, RunOutcome
+from ..foundation.storage.schema import load_memory_fts_schema_sql
+from .vault import CompanyVault
+
+CHUNK_LINES = 40
+CHUNK_OVERLAP = 5
+CHUNK_STRIDE = CHUNK_LINES - CHUNK_OVERLAP
+
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
+_FTS_RESERVED_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+
+_INDEX_LOCKS_GUARD = threading.Lock()
+_INDEX_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _index_lock(db_path: Path) -> threading.RLock:
+    key = str(db_path.resolve())
+    with _INDEX_LOCKS_GUARD:
+        lock = _INDEX_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _INDEX_LOCKS[key] = lock
+        return lock
+
+
+def _extract_fts5_tokens(query: str) -> list[str]:
+    if not isinstance(query, str) or not query.strip():
+        return []
+    out: list[str] = []
+    for tok in _FTS_TOKEN_RE.findall(query):
+        if tok.upper() in _FTS_RESERVED_OPERATORS:
+            continue
+        cleaned = tok.replace('"', "")
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def sanitize_fts5_query(query: str, *, operator: str = "AND") -> str:
+    """Sanitize an untrusted search query into a safe FTS5 MATCH expression."""
+    tokens = _extract_fts5_tokens(query)
+    if not tokens:
+        return ""
+    quoted = [f'"{tok}"' for tok in tokens]
+    if operator.upper() == "OR" and len(quoted) > 1:
+        return " OR ".join(quoted)
+    return " ".join(quoted)
+
+
+def chunk_markdown_lines(
+    relpath: str, text: str
+) -> list[tuple[int, int, int, str, str]]:
+    """Split markdown text into 40-line chunks with 5-line overlap (stride 35).
+
+    Returns list of (chunk_index, line_start, line_end, title, content) using 1-based line numbers.
+    """
+    lines = text.splitlines()
+    total = len(lines)
+    if total == 0:
+        return []
+
+    heading_at_line: list[str] = []
+    active_heading = ""
+    for line in lines:
+        m = _HEADING_RE.match(line)
+        if m:
+            active_heading = m.group(1).strip()
+        heading_at_line.append(active_heading)
+
+    chunks: list[tuple[int, int, int, str, str]] = []
+    start = 0
+    chunk_index = 0
+    while start < total:
+        end = min(start + CHUNK_LINES, total)
+        heading = heading_at_line[start]
+        if not heading:
+            for idx in range(start, end):
+                if heading_at_line[idx]:
+                    heading = heading_at_line[idx]
+                    break
+        title = f"{relpath} | {heading}" if heading else relpath
+        chunk_body = "\n".join(lines[start:end])
+        chunks.append((chunk_index, start + 1, end, title, chunk_body))
+        if end >= total:
+            break
+        start += CHUNK_STRIDE
+        chunk_index += 1
+    return chunks
+
+
+def _escape_like_prefix(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+class MemoryIndexStore:
+    """Manages per-company rebuildable sidecar SQLite FTS5 memory indexes."""
+
+    def __init__(self, store_dir: Path) -> None:
+        self._store_dir = store_dir.absolute()
+
+    def db_path_for(self, company_id: str) -> Path:
+        clean_cid = desk_fs.validate_safe_name(company_id, "company_id")
+        indexes_root = desk_fs.ensure_private_dir(
+            self._store_dir / ".sourdough-indexes"
+        )
+        company_dir = desk_fs.ensure_private_dir(
+            indexes_root / clean_cid, root_boundary=indexes_root
+        )
+        return company_dir / "memory_fts.sqlite"
+
+    def _delete_sidecar_files(self, db_path: Path) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            candidate = Path(f"{db_path}{suffix}")
+            try:
+                if candidate.exists() or candidate.is_symlink():
+                    candidate.unlink()
+            except OSError:
+                pass
+
+    def _open_conn(self, db_path: Path) -> sqlite3.Connection:
+        desk_fs.ensure_private_dir(db_path.parent)
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.executescript(load_memory_fts_schema_sql())
+            conn.commit()
+        except BaseException:
+            conn.close()
+            raise
+        if db_path.exists() and not db_path.is_symlink():
+            os.chmod(db_path, 0o600)
+        return conn
+
+    def _sync_file_locked(
+        self,
+        conn: sqlite3.Connection,
+        company_id: str,
+        principal_id: str,
+        desk_root: Path,
+        relpath: str,
+    ) -> bool:
+        norm, _kind = desk_fs.validate_memory_relpath(relpath, mode="index")
+        target = desk_fs.resolve_contained_path(desk_root, norm)
+        with desk_fs.desk_lock(desk_root):
+            try:
+                raw_text = desk_fs.read_text_strict(desk_root, target, label=norm)
+                st = os.lstat(target)
+            except (DomainRefused, FileNotFoundError, OSError):
+                self._remove_file_locked(conn, company_id, principal_id, norm)
+                return False
+
+        raw_bytes = raw_text.encode("utf-8")
+        digest = sha256(raw_bytes).hexdigest()
+        mtime_ns = int(st.st_mtime_ns)
+        size_bytes = len(raw_bytes)
+        chunks = chunk_markdown_lines(norm, raw_text)
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """DELETE FROM memory_fts
+                    WHERE company_id = ? AND principal_id = ? AND path = ?""",
+                (company_id, principal_id, norm),
+            )
+            conn.execute(
+                """INSERT OR REPLACE INTO memory_fts_file (
+                       company_id, principal_id, path, sha256, mtime_ns, bytes
+                   ) VALUES (?, ?, ?, ?, ?, ?)""",
+                (company_id, principal_id, norm, digest, mtime_ns, size_bytes),
+            )
+            if chunks:
+                conn.executemany(
+                    """INSERT INTO memory_fts (
+                           company_id, principal_id, path, chunk_index,
+                           line_start, line_end, title, content
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    [
+                        (
+                            company_id,
+                            principal_id,
+                            norm,
+                            chunk_idx,
+                            line_start,
+                            line_end,
+                            title,
+                            body,
+                        )
+                        for chunk_idx, line_start, line_end, title, body in chunks
+                    ],
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return True
+
+    def _remove_file_locked(
+        self,
+        conn: sqlite3.Connection,
+        company_id: str,
+        principal_id: str,
+        relpath: str,
+    ) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """DELETE FROM memory_fts
+                    WHERE company_id = ? AND principal_id = ? AND path = ?""",
+                (company_id, principal_id, relpath),
+            )
+            conn.execute(
+                """DELETE FROM memory_fts_file
+                    WHERE company_id = ? AND principal_id = ? AND path = ?""",
+                (company_id, principal_id, relpath),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+    def _rebuild_agent_locked(
+        self,
+        conn: sqlite3.Connection,
+        company_id: str,
+        principal_id: str,
+        desk_root: Path,
+    ) -> int:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "DELETE FROM memory_fts WHERE company_id = ? AND principal_id = ?",
+                (company_id, principal_id),
+            )
+            conn.execute(
+                "DELETE FROM memory_fts_file WHERE company_id = ? AND principal_id = ?",
+                (company_id, principal_id),
+            )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+
+        files = desk_fs.iter_memory_files(desk_root)
+        indexed = 0
+        for rel, _path, _st in files:
+            if self._sync_file_locked(conn, company_id, principal_id, desk_root, rel):
+                indexed += 1
+        return indexed
+
+    def _reconcile_drift_locked(
+        self,
+        conn: sqlite3.Connection,
+        company_id: str,
+        principal_id: str,
+        desk_root: Path,
+    ) -> int:
+        disk_files = desk_fs.iter_memory_files(desk_root)
+        disk_meta = {
+            rel: (int(st.st_mtime_ns), int(st.st_size)) for rel, _p, st in disk_files
+        }
+        rows = conn.execute(
+            """SELECT path, mtime_ns, bytes
+                 FROM memory_fts_file
+                WHERE company_id = ? AND principal_id = ?""",
+            (company_id, principal_id),
+        ).fetchall()
+        indexed_meta = {
+            str(r["path"]): (int(r["mtime_ns"]), int(r["bytes"])) for r in rows
+        }
+
+        # Prune deleted files.
+        for stale_path in sorted(set(indexed_meta) - set(disk_meta)):
+            self._remove_file_locked(conn, company_id, principal_id, stale_path)
+
+        # Re-sync added or modified files.
+        for rel, meta in sorted(disk_meta.items()):
+            if indexed_meta.get(rel) != meta:
+                self._sync_file_locked(conn, company_id, principal_id, desk_root, rel)
+
+        count_row = conn.execute(
+            """SELECT COUNT(*) AS cnt
+                 FROM memory_fts_file
+                WHERE company_id = ? AND principal_id = ?""",
+            (company_id, principal_id),
+        ).fetchone()
+        return int(count_row["cnt"]) if count_row is not None else 0
+
+    def sync_file(
+        self,
+        company_id: str,
+        principal_id: str,
+        desk_root: Path,
+        relpath: str,
+    ) -> bool:
+        """Strictly read-only sync of one Desk memory file into the sidecar FTS5 index."""
+        db_path = self.db_path_for(company_id)
+        with _index_lock(db_path):
+            try:
+                conn = self._open_conn(db_path)
+                try:
+                    return self._sync_file_locked(
+                        conn, company_id, principal_id, desk_root, relpath
+                    )
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                self._delete_sidecar_files(db_path)
+                conn = self._open_conn(db_path)
+                try:
+                    self._rebuild_agent_locked(
+                        conn, company_id, principal_id, desk_root
+                    )
+                    return True
+                finally:
+                    conn.close()
+
+    def remove_file(
+        self,
+        company_id: str,
+        principal_id: str,
+        relpath: str,
+    ) -> None:
+        """Remove one deleted Desk memory file from the sidecar FTS5 index."""
+        db_path = self.db_path_for(company_id)
+        if not db_path.exists():
+            return
+        with _index_lock(db_path):
+            try:
+                conn = self._open_conn(db_path)
+                try:
+                    self._remove_file_locked(conn, company_id, principal_id, relpath)
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                self._delete_sidecar_files(db_path)
+
+    def rebuild_agent_index(
+        self,
+        company_id: str,
+        principal_id: str,
+        desk_root: Path,
+    ) -> int:
+        """Rebuild all sidecar FTS5 rows for one agent strictly from {MEMORY.md, memory/}."""
+        db_path = self.db_path_for(company_id)
+        with _index_lock(db_path):
+            try:
+                conn = self._open_conn(db_path)
+                try:
+                    return self._rebuild_agent_locked(
+                        conn, company_id, principal_id, desk_root
+                    )
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                self._delete_sidecar_files(db_path)
+                conn = self._open_conn(db_path)
+                try:
+                    return self._rebuild_agent_locked(
+                        conn, company_id, principal_id, desk_root
+                    )
+                finally:
+                    conn.close()
+
+    def _run_match_query(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        company_id: str,
+        principal_id: str,
+        match_expr: str,
+        prefix: str,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        clauses = [
+            "memory_fts MATCH ?",
+            "memory_fts.company_id = ?",
+            "memory_fts.principal_id = ?",
+        ]
+        params: list[Any] = [match_expr, company_id, principal_id]
+        if prefix:
+            clauses.append("memory_fts.path LIKE ? ESCAPE '\\'")
+            params.append(f"{_escape_like_prefix(prefix)}%")
+        params.append(limit)
+        sql = f"""
+            SELECT memory_fts.path AS path,
+                   memory_fts.line_start AS line_start,
+                   memory_fts.line_end AS line_end,
+                   snippet(memory_fts, 7, '[', ']', '...', 24) AS snippet,
+                   bm25(memory_fts, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank,
+                   COALESCE(f.mtime_ns, 0) AS updated_at_ns
+              FROM memory_fts
+              LEFT JOIN memory_fts_file f
+                ON f.company_id = memory_fts.company_id
+               AND f.principal_id = memory_fts.principal_id
+               AND f.path = memory_fts.path
+             WHERE {" AND ".join(clauses)}
+             ORDER BY rank ASC, memory_fts.path ASC, memory_fts.line_start ASC
+             LIMIT ?
+        """
+        rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "path": str(r["path"]),
+                "line_start": int(r["line_start"]),
+                "line_end": int(r["line_end"]),
+                "snippet": str(r["snippet"] or ""),
+                "rank": float(r["rank"]),
+                "updated_at_ns": int(r["updated_at_ns"]),
+            }
+            for r in rows
+        ]
+
+    def search(
+        self,
+        company_id: str,
+        principal_id: str,
+        desk_root: Path,
+        query: str,
+        *,
+        prefix: str = "",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Reconcile Desk drift and run BM25 FTS5 search scoped strictly to (company_id, principal_id)."""
+        if not isinstance(query, str):
+            raise DomainRefused("desk.search query must be a string")
+        if not isinstance(prefix, str):
+            raise DomainRefused("desk.search prefix must be a string")
+        clean_prefix = prefix.strip()
+        if clean_prefix and (
+            "\x00" in clean_prefix
+            or "\\" in clean_prefix
+            or clean_prefix.startswith("/")
+            or ".." in clean_prefix.split("/")
+        ):
+            raise DomainRefused(f"Invalid desk.search prefix: {prefix!r}")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not (1 <= limit <= desk_fs.SEARCH_MAX_LIMIT)
+        ):
+            raise DomainRefused(
+                f"desk.search limit must be an integer between 1 and {desk_fs.SEARCH_MAX_LIMIT}"
+            )
+
+        db_path = self.db_path_for(company_id)
+        tokens = _extract_fts5_tokens(query)
+        and_expr = sanitize_fts5_query(query, operator="AND")
+
+        def _execute(conn: sqlite3.Connection) -> dict[str, Any]:
+            indexed_files = self._reconcile_drift_locked(
+                conn, company_id, principal_id, desk_root
+            )
+            if not and_expr:
+                return {"matches": [], "indexed_files": indexed_files}
+            matches = self._run_match_query(
+                conn,
+                company_id=company_id,
+                principal_id=principal_id,
+                match_expr=and_expr,
+                prefix=clean_prefix,
+                limit=limit,
+            )
+            if len(matches) < limit and len(tokens) > 1:
+                or_expr = sanitize_fts5_query(query, operator="OR")
+                if or_expr and or_expr != and_expr:
+                    seen = {
+                        (m["path"], m["line_start"], m["line_end"]) for m in matches
+                    }
+                    fallback = self._run_match_query(
+                        conn,
+                        company_id=company_id,
+                        principal_id=principal_id,
+                        match_expr=or_expr,
+                        prefix=clean_prefix,
+                        limit=limit,
+                    )
+                    for item in fallback:
+                        key = (item["path"], item["line_start"], item["line_end"])
+                        if key not in seen:
+                            seen.add(key)
+                            matches.append(item)
+                            if len(matches) >= limit:
+                                break
+            return {"matches": matches, "indexed_files": indexed_files}
+
+        with _index_lock(db_path):
+            try:
+                conn = self._open_conn(db_path)
+                try:
+                    return _execute(conn)
+                finally:
+                    conn.close()
+            except sqlite3.DatabaseError:
+                self._delete_sidecar_files(db_path)
+                conn = self._open_conn(db_path)
+                try:
+                    self._rebuild_agent_locked(
+                        conn, company_id, principal_id, desk_root
+                    )
+                    return _execute(conn)
+                finally:
+                    conn.close()
+
+
+def format_shift_episode(
+    item: InboxItem,
+    outcome: RunOutcome,
+    *,
+    occurred_at_ns: int,
+) -> tuple[str, str]:
+    """Return (utc_date_iso, markdown_entry) for one completed/terminal shift at zero LLM cost."""
+    dt = datetime.datetime.fromtimestamp(
+        occurred_at_ns / 1_000_000_000, tz=datetime.timezone.utc
+    )
+    utc_date = dt.strftime("%Y-%m-%d")
+    utc_time = dt.strftime("%H:%M:%SZ")
+
+    raw_text = (outcome.final_text or "").strip()
+    if raw_text:
+        collapsed = " ".join(raw_text.split())
+        outcome_line = collapsed[:600]
+    else:
+        outcome_line = "(no text output)"
+
+    resource = item.resource_ref or "company"
+    entry = (
+        f"## [{utc_time}] {item.topic} (run:{item.run_id}, status:{outcome.status})\n"
+        f"- Event: `{item.event_id}` · Correlation: `{item.correlation_id}` · Resource: `{resource}`\n"
+        f"- Tool calls: {int(outcome.tool_calls_made)} · "
+        f"Tokens: in={int(outcome.input_tokens)}/cached={int(outcome.cached_input_tokens)}/out={int(outcome.output_tokens)} · "
+        f"Cost: {int(outcome.cost_minor)} {outcome.currency}\n"
+        f"- Outcome: {outcome_line}\n"
+    )
+    return utc_date, entry
+
+
+def record_shift_episode(
+    *,
+    store_dir: Path,
+    company_id: str,
+    agent_id: str,
+    desk_root: Path,
+    item: InboxItem,
+    outcome: RunOutcome,
+    vault: CompanyVault,
+    occurred_at_ns: int | None = None,
+    index_store: MemoryIndexStore | None = None,
+) -> dict[str, Any]:
+    """Scrub and append a deterministic $0 shift episode to memory/YYYY-MM-DD.md and sync FTS5."""
+    ts = occurred_at_ns if occurred_at_ns is not None else time_ns()
+    utc_date, raw_entry = format_shift_episode(item, outcome, occurred_at_ns=ts)
+    scrubbed_entry = vault.scrub_text(desk_fs.strip_invisible_control_chars(raw_entry))
+    relpath = f"memory/{utc_date}.md"
+    result = desk_fs.append_private_file(desk_root, relpath, scrubbed_entry)
+    store = index_store or MemoryIndexStore(store_dir)
+    store.sync_file(company_id, agent_id, desk_root, relpath)
+    return result
+
+
+__all__ = [
+    "CHUNK_LINES",
+    "CHUNK_OVERLAP",
+    "CHUNK_STRIDE",
+    "MemoryIndexStore",
+    "chunk_markdown_lines",
+    "format_shift_episode",
+    "record_shift_episode",
+    "sanitize_fts5_query",
+]

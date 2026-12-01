@@ -66,17 +66,7 @@ class CompanyProxyAdapter:
             self._proxy_auth_token = auth_token.strip() or None
 
     def _build_tools(self, capabilities: CapabilityCatalog) -> list[dict[str, Any]]:
-        tools: list[dict[str, Any]] = [
-            {
-                "name": "desk.read_skill",
-                "description": "Read a company workplace skill from skills/<name>/SKILL.md.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {"skill_name": {"type": "string"}},
-                    "required": ["skill_name"],
-                },
-            }
-        ]
+        tools: list[dict[str, Any]] = []
         for cap in capabilities.authorized:
             tools.append(
                 {
@@ -276,60 +266,46 @@ class CompanyProxyAdapter:
                     args = {}
                 call_id = str(tc.get("id") or f"proxy-{uuid4().hex[:12]}")
                 tool_calls_made += 1
-                if action == "desk.read_skill":
-                    try:
-                        skill_text = desk.read_skill(str(args.get("skill_name") or ""))
-                        tool_result: dict[str, Any] = {
-                            "ok": True,
-                            "data": {"content": skill_text},
-                        }
-                    except DomainRefused as exc:
-                        tool_result = {
-                            "ok": False,
-                            "code": "invalid_args",
-                            "error_message": str(exc),
-                        }
-                else:
-                    resp = gateway.call(action, args, call_id=call_id)
-                    if resp.code == "paused":
-                        return AdapterTurnOutput(
-                            status="interrupted",
+                resp = gateway.call(action, args, call_id=call_id)
+                if resp.code == "paused":
+                    return AdapterTurnOutput(
+                        status="interrupted",
+                        input_tokens=total_in,
+                        cached_input_tokens=total_cached,
+                        output_tokens=total_out,
+                        cost_minor=estimate_model_cost_minor(
+                            binding.model,
                             input_tokens=total_in,
                             cached_input_tokens=total_cached,
                             output_tokens=total_out,
-                            cost_minor=estimate_model_cost_minor(
-                                binding.model,
-                                input_tokens=total_in,
-                                cached_input_tokens=total_cached,
-                                output_tokens=total_out,
-                            ),
-                            error_code="paused",
-                            tool_calls_made=tool_calls_made,
-                        )
-                    if resp.code == "run_fenced":
-                        return AdapterTurnOutput(
-                            status="fatal_error",
+                        ),
+                        error_code="paused",
+                        tool_calls_made=tool_calls_made,
+                    )
+                if resp.code == "run_fenced":
+                    return AdapterTurnOutput(
+                        status="fatal_error",
+                        input_tokens=total_in,
+                        cached_input_tokens=total_cached,
+                        output_tokens=total_out,
+                        cost_minor=estimate_model_cost_minor(
+                            binding.model,
                             input_tokens=total_in,
                             cached_input_tokens=total_cached,
                             output_tokens=total_out,
-                            cost_minor=estimate_model_cost_minor(
-                                binding.model,
-                                input_tokens=total_in,
-                                cached_input_tokens=total_cached,
-                                output_tokens=total_out,
-                            ),
-                            error_code="run_fenced",
-                            tool_calls_made=tool_calls_made,
-                        )
-                    tool_result = {
-                        "ok": resp.ok,
-                        "code": resp.code,
-                        "data": dict(resp.data) if resp.data is not None else None,
-                        "missing_action": resp.missing_action,
-                        "resource_ref": resp.resource_ref,
-                        "requestable": resp.requestable,
-                        "error_message": resp.error_message,
-                    }
+                        ),
+                        error_code="run_fenced",
+                        tool_calls_made=tool_calls_made,
+                    )
+                tool_result = {
+                    "ok": resp.ok,
+                    "code": resp.code,
+                    "data": dict(resp.data) if resp.data is not None else None,
+                    "missing_action": resp.missing_action,
+                    "resource_ref": resp.resource_ref,
+                    "requestable": resp.requestable,
+                    "error_message": resp.error_message,
+                }
                 messages.append(
                     {
                         "role": "tool",

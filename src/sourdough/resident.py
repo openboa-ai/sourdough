@@ -381,6 +381,8 @@ class ResidentCompanyService:
             runner=self._runner,
             desk_opener=LocalDeskHandle.open_for_run,
             db_lock=self._lock,
+            vault=self._vault,
+            store_dir=self._store_dir,
         )
 
         self.sync_all_agent_desks()

@@ -162,7 +162,10 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 author_id=self.alice_id,
                 title="Q1 Memo",
                 kind="report",
-                content="Summary (path /tmp/.desk/drafts/secret.md stripped)",
+                content=(
+                    "Summary (path /tmp/my desk dir/desks/agent-alice/memory/topics/a.md "
+                    "and /tmp/.harness/sessions/s.jsonl stripped)."
+                ),
                 artifact_dir=self.root / "artifacts",
             )
             stored_art = interactions.get_artifact(
@@ -171,7 +174,9 @@ class TestInteractionsWorkplaceAndLedger(unittest.TestCase):
                 art["artifact_id"],
                 artifact_dir=self.root / "artifacts",
             )
-            self.assertNotIn("/.desk/", stored_art["content"])
+            self.assertNotIn("/desks/", stored_art["content"])
+            self.assertNotIn("/.harness/", stored_art["content"])
+            self.assertTrue(stored_art["content"].endswith("stripped)."))
 
             bob_grants_before = len(
                 access.list_active_grants(self.conn, self.company_id, self.bob_id)

@@ -109,11 +109,21 @@ export interface AgentNodeItem {
     updated_at_ns: number;
   } | null;
   monthly_budget_minor: number;
-  private_draft_count: number;
+  memory_summary: AgentMemorySummary;
   published_count: number;
   grant_scope: string;
   sandbox_authorized?: boolean;
   sandbox_activity?: AgentSandboxActivitySummary | null;
+}
+
+export interface AgentMemorySummary {
+  file_count: number;
+  total_bytes: number;
+  memory_md_lines: number;
+  memory_md_bytes: number;
+  last_episode_date: string | null;
+  last_dream_at_ns: number | null;
+  notice: string;
 }
 
 export interface AgentEdgeItem {
@@ -279,8 +289,7 @@ export interface AgentDetailProjection {
     execution_profile: string;
     runtime_binding?: AgentRuntimeBindingItem | null;
     desk_manifest_revision: string | null;
-    private_draft_count: number;
-    private_draft_notice: string;
+    memory_summary: AgentMemorySummary;
     published_count: number;
     work_run_count: number;
   };

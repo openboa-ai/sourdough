@@ -133,7 +133,7 @@ class AgentRunner:
             self._active_cancels[item.run_id] = cancel_event
 
         try:
-            system_prompt, _prefix_hash = desk.materialize_prefix()
+            system_prompt, prefix_hash = desk.materialize_prefix()
             capabilities = gateway.list_capabilities()
             user_prompt = build_shift_user_prompt(item, capabilities)
             try:
@@ -146,6 +146,7 @@ class AgentRunner:
                     output_tokens=0,
                     cost_minor=0,
                     error_code=str(exc),
+                    stable_prefix_sha256=prefix_hash,
                 )
 
             turn = adapter.run_shift(
@@ -166,6 +167,9 @@ class AgentRunner:
                 cost_minor=max(0, int(turn.cost_minor)),
                 currency=turn.currency,
                 error_code=turn.error_code,
+                final_text=turn.final_text,
+                tool_calls_made=max(0, int(turn.tool_calls_made)),
+                stable_prefix_sha256=prefix_hash,
             )
         finally:
             with self._lock:
