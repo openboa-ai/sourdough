@@ -638,6 +638,7 @@ class ConnectedFlow(unittest.TestCase):
                 enable_trading_domain=True,
                 start_control_plane=False,
                 start_llm_proxy=True,
+                max_parallel_agents=1,
             )
             svc.start(run_background_loop=False)
             try:

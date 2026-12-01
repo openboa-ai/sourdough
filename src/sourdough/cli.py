@@ -83,6 +83,7 @@ def _cmd_run_company(args: argparse.Namespace) -> int:
         principal=args.principal,
         web_port=args.web_port,
         tick_interval_seconds=args.tick_interval,
+        max_parallel_agents=args.max_parallel_agents,
     )
 
     def _handle_sig(_signum: int, _frame: Any) -> None:
@@ -475,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--lease-dir", default=None)
     p_run.add_argument("--principal", default="board-owner")
     p_run.add_argument("--tick-interval", type=float, default=1.0)
+    p_run.add_argument("--max-parallel-agents", type=int, default=4)
     p_run.add_argument("--enable-domain", default=None)
     p_run.add_argument(
         "--log-level",
