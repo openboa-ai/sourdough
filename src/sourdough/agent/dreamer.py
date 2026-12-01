@@ -645,20 +645,38 @@ def validate_dream_staging(
         ):
             return False, "memory_md_cap_exceeded"
 
-    # Check 2: Every file in dream_staging/memory/** <= 65_536 B, curated mutable files <= 256 & <= 4 MiB.
+    # Check 2: Every file in dream_staging/memory/** <= 65_536 B, and combined post-commit curated
+    # mutable files (effective staged company files + retained live members-scoped files) <= 256 & <= 4 MiB.
     # Append-only daily logs (memory/YYYY-MM-DD.md) are excluded from the 256-file curated cap.
     staged_files = desk_fs.iter_memory_files(stage)
     for rel, _path, st in staged_files:
         size = int(st.st_size)
         if rel != "MEMORY.md" and size > desk_fs.MEMORY_FILE_MAX_BYTES:
             return False, f"memory_file_size_exceeded:{rel}"
+    with desk_fs.desk_lock(root):
+        scoped_paths = frozenset(
+            p
+            for p in desk_fs.read_scope_manifest(root).keys()
+            if not p.startswith(".harness/")
+        )
+        retained_scoped_files = [
+            (rel, path, st)
+            for rel, path, st in desk_fs.iter_mutable_memory_files(root)
+            if rel in scoped_paths
+        ]
     staged_mutable_files = desk_fs.iter_mutable_memory_files(stage)
-    if len(staged_mutable_files) > desk_fs.MEMORY_MAX_FILES:
+    effective_staged_mutable = [
+        (rel, path, st)
+        for rel, path, st in staged_mutable_files
+        if rel not in scoped_paths
+    ]
+    combined_mutable_count = len(effective_staged_mutable) + len(retained_scoped_files)
+    if combined_mutable_count > desk_fs.MEMORY_MAX_FILES:
         return False, "memory_file_count_exceeded"
-    mutable_total_bytes = sum(
-        int(st.st_size) for _rel, _path, st in staged_mutable_files
-    )
-    if mutable_total_bytes > desk_fs.MEMORY_TOTAL_MAX_BYTES:
+    combined_mutable_bytes = sum(
+        int(st.st_size) for _rel, _path, st in effective_staged_mutable
+    ) + sum(int(st.st_size) for _rel, _path, st in retained_scoped_files)
+    if combined_mutable_bytes > desk_fs.MEMORY_TOTAL_MAX_BYTES:
         return False, "memory_total_bytes_exceeded"
 
     # Check 3: Invisible control char + secret pattern scan across curated memory files.

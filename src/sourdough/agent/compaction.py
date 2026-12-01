@@ -96,6 +96,7 @@ def offload_tool_output(
     raw_content: str,
     *,
     reader_tool: str = "desk.read",
+    scope_thread_key: str | None = None,
     max_file_bytes: int = desk_fs.HARNESS_LOG_MAX_FILE_BYTES,
     max_run_bytes: int = desk_fs.HARNESS_LOG_MAX_RUN_BYTES,
     max_run_files: int = desk_fs.HARNESS_LOG_MAX_RUN_FILES,
@@ -163,6 +164,9 @@ def offload_tool_output(
                     break
                 try:
                     shutil.rmtree(d_path, ignore_errors=False)
+                    desk_fs.remove_file_scope_prefix(
+                        root, f".harness/logs/{d_path.name}/"
+                    )
                     total_files -= d_files
                     total_bytes -= d_bytes
                 except OSError:
@@ -177,6 +181,8 @@ def offload_tool_output(
                 f"({max_desk_files} files / {max_desk_bytes} bytes) reached; refine tool query]\n"
             )
 
+        if scope_thread_key:
+            desk_fs.record_file_scope(root, rel_path, scope_thread_key)
         desk_fs.write_text_atomic(root, target, payload_text)
 
     return (

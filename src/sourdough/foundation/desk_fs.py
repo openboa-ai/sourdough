@@ -777,8 +777,17 @@ def _normalize_list_prefix(prefix: str) -> str:
     return raw
 
 
-def list_desk_tree(desk_root: Path, *, prefix: str = "") -> dict[str, Any]:
-    """List MEMORY.md, memory/**, skills/*/SKILL.md, and .harness/logs/** filtered by prefix."""
+def list_desk_tree(
+    desk_root: Path,
+    *,
+    prefix: str = "",
+    excluded_paths: frozenset[str] = frozenset(),
+    redact_restricted_episodes: bool = False,
+    restricted_resource_refs: frozenset[str] = frozenset(),
+    restricted_thread_keys: frozenset[str] = frozenset(),
+    allowed_thread_key: str | None = None,
+) -> dict[str, Any]:
+    """List MEMORY.md, memory/**, skills/*/SKILL.md, and .harness/logs/** filtered by prefix and audience."""
     clean_prefix = _normalize_list_prefix(prefix)
     root = desk_root.absolute()
     entries: list[dict[str, Any]] = []
@@ -847,6 +856,8 @@ def list_desk_tree(desk_root: Path, *, prefix: str = "") -> dict[str, Any]:
         for rel, kind, path in candidates:
             if clean_prefix and not rel.startswith(clean_prefix):
                 continue
+            if rel in excluded_paths:
+                continue
             try:
                 raw, st = _read_regular_bytes_nolock(
                     path, label=rel, max_bytes=_MAX_NON_MEMORY_READ_BYTES
@@ -861,6 +872,17 @@ def list_desk_tree(desk_root: Path, *, prefix: str = "") -> dict[str, Any]:
                 summary_text = _extract_entry_summary(preview_text)
             else:
                 text = raw.decode("utf-8", errors="replace")
+                if kind == "episode" and (
+                    redact_restricted_episodes
+                    or restricted_resource_refs
+                    or restricted_thread_keys
+                ):
+                    text = redact_restricted_daily_episodes(
+                        text,
+                        restricted_resource_refs=restricted_resource_refs,
+                        restricted_thread_keys=restricted_thread_keys,
+                        allowed_thread_key=allowed_thread_key,
+                    )
                 line_count = count_lines(text)
                 summary_text = _extract_entry_summary(text)
             entries.append(
@@ -1096,6 +1118,24 @@ def remove_file_scope(desk_root: Path, relpath: str) -> None:
         _atomic_write_bytes_nolock(
             manifest_path,
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            desk_root=root,
+        )
+
+
+def remove_file_scope_prefix(desk_root: Path, prefix: str) -> None:
+    """Remove all entries starting with prefix from .harness/scope_manifest.json if present."""
+    if not prefix:
+        return
+    root = desk_root.absolute()
+    manifest_path = root / ".harness" / _SCOPE_MANIFEST_FILENAME
+    with desk_lock(root):
+        manifest = read_scope_manifest(root)
+        kept = {k: v for k, v in manifest.items() if not k.startswith(prefix)}
+        if len(kept) == len(manifest):
+            return
+        _atomic_write_bytes_nolock(
+            manifest_path,
+            json.dumps(kept, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             desk_root=root,
         )
 
@@ -1378,6 +1418,7 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
             for stale_dir in log_runs[keep_n:]:
                 try:
                     shutil.rmtree(stale_dir, ignore_errors=False)
+                    remove_file_scope_prefix(root, f".harness/logs/{stale_dir.name}/")
                     pruned += 1
                 except OSError:
                     pass
@@ -1408,6 +1449,7 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
                     break
                 try:
                     shutil.rmtree(d, ignore_errors=False)
+                    remove_file_scope_prefix(root, f".harness/logs/{d.name}/")
                     total_files -= d_files
                     total_bytes -= d_bytes
                     pruned += 1
@@ -1472,6 +1514,7 @@ __all__ = [
     "record_file_scope",
     "redact_restricted_daily_episodes",
     "remove_file_scope",
+    "remove_file_scope_prefix",
     "resolve_contained_path",
     "scrub_secret_patterns_with_count",
     "split_daily_log_sections",

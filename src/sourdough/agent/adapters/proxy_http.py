@@ -25,6 +25,7 @@ from ...foundation.contracts import (
     InboxItem,
     RuntimeBinding,
 )
+from ...foundation.patterns import session_batch_thread_key
 from ..compaction import (
     DEFAULT_CONTEXT_BUDGET_TOKENS,
     PRE_COMPACTION_FLUSH_PROMPT,
@@ -54,6 +55,33 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _MAX_TURNS = 24
 _FLUSH_ALLOWED_TOOLS = frozenset({"desk.write", "desk.read", "desk.list"})
 _FLUSH_MAX_TOOL_CALLS = 2
+
+
+def _derive_offload_scope_key(item: InboxItem) -> str | None:
+    """Return the channel thread_key for an InboxItem (or its bundled events) when channel-scoped."""
+    candidates: list[tuple[str, str, Any]] = [
+        (item.topic, item.resource_ref, item.payload)
+    ]
+    for ev in item.bundled_events:
+        if isinstance(ev, dict):
+            candidates.append(
+                (
+                    str(ev.get("topic") or ""),
+                    str(ev.get("resource_ref") or ""),
+                    ev.get("payload") if isinstance(ev.get("payload"), dict) else None,
+                )
+            )
+    for topic, ref, payload in candidates:
+        tk = session_batch_thread_key(topic=topic, resource_ref=ref, payload=payload)
+        if tk and tk.startswith("ch_"):
+            return tk
+        if ref.startswith("channel:"):
+            ch_tk = session_batch_thread_key(
+                topic="message:posted", resource_ref=ref, payload={}
+            )
+            if ch_tk:
+                return ch_tk
+    return None
 
 
 def _validate_loopback_proxy_url(url: str) -> str:
@@ -516,12 +544,16 @@ class CompanyProxyAdapter:
                 )
                 offload_root = staging_root if use_staging_offload else desk.desk_root
                 reader_tool = "stage.read" if use_staging_offload else "desk.read"
+                offload_scope_key: str | None = None
+                if not use_staging_offload:
+                    offload_scope_key = _derive_offload_scope_key(item)
                 tool_content = offload_tool_output(
                     offload_root,
                     item.run_id,
                     call_id,
                     raw_tool_json,
                     reader_tool=reader_tool,
+                    scope_thread_key=offload_scope_key,
                 )
                 tool_msg: dict[str, Any] = {
                     "role": "tool",

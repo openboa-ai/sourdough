@@ -523,6 +523,8 @@ class MemoryIndexStore:
         match_expr: str,
         prefix: str,
         limit: int,
+        offset: int = 0,
+        excluded_paths: frozenset[str] = frozenset(),
         deadline_monotonic: float | None = None,
     ) -> list[dict[str, Any]]:
         clauses = [
@@ -534,7 +536,14 @@ class MemoryIndexStore:
         if prefix:
             clauses.append("memory_fts.path LIKE ? ESCAPE '\\'")
             params.append(f"{_escape_like_prefix(prefix)}%")
-        params.append(limit)
+        excluded_mem = sorted(
+            p for p in excluded_paths if p and not p.startswith(".harness/")
+        )
+        if excluded_mem and len(excluded_mem) <= 500:
+            placeholders = ",".join("?" for _ in excluded_mem)
+            clauses.append(f"memory_fts.path NOT IN ({placeholders})")
+            params.extend(excluded_mem)
+        params.extend([limit, max(0, int(offset))])
         sql = f"""
             SELECT memory_fts.path AS path,
                    memory_fts.line_start AS line_start,
@@ -549,7 +558,7 @@ class MemoryIndexStore:
                AND f.path = memory_fts.path
              WHERE {" AND ".join(clauses)}
              ORDER BY rank ASC, memory_fts.path ASC, memory_fts.line_start ASC
-             LIMIT ?
+             LIMIT ? OFFSET ?
         """
         deadline = (
             deadline_monotonic
@@ -640,7 +649,7 @@ class MemoryIndexStore:
             or restricted_daily_thread_keys
         )
         filtering_active = bool(excluded_paths or daily_filtering)
-        fetch_limit = min(200, max(limit, limit * 4)) if filtering_active else limit
+        page_size = min(200, max(limit * 4, 32)) if filtering_active else limit
         daily_cache: dict[str, str] = {}
 
         def _is_match_allowed(item_match: Mapping[str, Any]) -> bool:
@@ -668,6 +677,42 @@ class MemoryIndexStore:
                     return False
             return True
 
+        def _collect_matches(
+            conn: sqlite3.Connection,
+            match_expr: str,
+            *,
+            seen: set[tuple[str, int, int]],
+            target_count: int,
+            deadline: float,
+        ) -> list[dict[str, Any]]:
+            collected: list[dict[str, Any]] = []
+            offset = 0
+            while len(collected) < target_count:
+                page = self._run_match_query(
+                    conn,
+                    company_id=company_id,
+                    principal_id=principal_id,
+                    match_expr=match_expr,
+                    prefix=clean_prefix,
+                    limit=page_size,
+                    offset=offset,
+                    excluded_paths=excluded_paths,
+                    deadline_monotonic=deadline,
+                )
+                for item in page:
+                    if not _is_match_allowed(item):
+                        continue
+                    key = (item["path"], item["line_start"], item["line_end"])
+                    if key not in seen:
+                        seen.add(key)
+                        collected.append(item)
+                        if len(collected) >= target_count:
+                            break
+                if len(page) < page_size or not filtering_active:
+                    break
+                offset += len(page)
+            return collected
+
         def _execute(conn: sqlite3.Connection) -> dict[str, Any]:
             indexed_files = self._reconcile_drift_locked(
                 conn, company_id, principal_id, desk_root
@@ -675,40 +720,26 @@ class MemoryIndexStore:
             if not and_expr:
                 return {"matches": [], "indexed_files": indexed_files}
             deadline = monotonic() + max(0.0, float(timeout_seconds))
-            raw_matches = self._run_match_query(
+            seen: set[tuple[str, int, int]] = set()
+            matches = _collect_matches(
                 conn,
-                company_id=company_id,
-                principal_id=principal_id,
-                match_expr=and_expr,
-                prefix=clean_prefix,
-                limit=fetch_limit,
-                deadline_monotonic=deadline,
+                and_expr,
+                seen=seen,
+                target_count=limit,
+                deadline=deadline,
             )
-            matches = [m for m in raw_matches if _is_match_allowed(m)][:limit]
             if len(matches) < limit and len(tokens) > 1:
                 or_expr = sanitize_fts5_query(query, operator="OR")
                 if or_expr and or_expr != and_expr:
-                    seen = {
-                        (m["path"], m["line_start"], m["line_end"]) for m in matches
-                    }
-                    fallback = self._run_match_query(
-                        conn,
-                        company_id=company_id,
-                        principal_id=principal_id,
-                        match_expr=or_expr,
-                        prefix=clean_prefix,
-                        limit=fetch_limit,
-                        deadline_monotonic=deadline,
+                    matches.extend(
+                        _collect_matches(
+                            conn,
+                            or_expr,
+                            seen=seen,
+                            target_count=limit - len(matches),
+                            deadline=deadline,
+                        )
                     )
-                    for item in fallback:
-                        if not _is_match_allowed(item):
-                            continue
-                        key = (item["path"], item["line_start"], item["line_end"])
-                        if key not in seen:
-                            seen.add(key)
-                            matches.append(item)
-                            if len(matches) >= limit:
-                                break
             return {"matches": matches, "indexed_files": indexed_files}
 
         with _index_lock(db_path):

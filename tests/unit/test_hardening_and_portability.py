@@ -5111,6 +5111,378 @@ class Phase1HardeningTests(unittest.TestCase):
             (self.founder_desk / "memory" / "topics" / "priv-note.md").is_file()
         )
 
+    def test_pr213_r13_offload_audience_search_pagination_and_dream_combined_quota(
+        self,
+    ) -> None:
+        """PR #213 R13 (P1 + 2x P2): preserve channel audience on .harness/logs offloads, filter desk.search before LIMIT, and include retained scoped files in Dream quota checks."""
+        from sourdough.agent.adapters.proxy_http import CompanyProxyAdapter
+        from sourdough.agent.dreamer import validate_dream_staging
+        from sourdough.company import interactions
+        from sourdough.company.llm_proxy import CompanyLLMProxy
+
+        with write_tx(self.conn):
+            priv_ch = interactions.ensure_channel(
+                self.conn,
+                self.cid,
+                kind="project",
+                name="r13-members-secret",
+                visibility="members",
+                members=(self.board_id, self.founder_id),
+                created_by=self.board_id,
+            )
+        priv_cid = str(priv_ch["channel_id"])
+        gen_ch = self.conn.execute(
+            "SELECT channel_id FROM channel WHERE company_id = ? AND visibility = 'company' ORDER BY channel_id LIMIT 1",
+            (self.cid,),
+        ).fetchone()
+        assert gen_ch is not None
+        gen_cid = str(gen_ch["channel_id"])
+        priv_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=f"channel:{priv_cid}",
+            payload={},
+            run_id="r",
+        )
+        t0 = time_ns()
+
+        # Seed a >10 KiB private note scoped to priv_ch so reading it in a members-only shift triggers >8 KiB offload!
+        big_secret_body = (
+            "# Confidential Brief\n"
+            + "\n".join(
+                f"line-{i:03d}: SECRET_OFFLOAD_TOKEN_991 " + ("a" * 70)
+                for i in range(120)
+            )
+            + "\n"
+        )
+        desk_fs.write_private_file(
+            self.founder_desk, "memory/topics/big-priv.md", big_secret_body
+        )
+        desk_fs.record_file_scope(
+            self.founder_desk, "memory/topics/big-priv.md", priv_key
+        )
+
+        # 1. P1: Run an authenticated members-only shift via CompanyProxyAdapter that reads big-priv.md (>8 KiB offload).
+        turn_idx = {"n": 0}
+
+        def _fake_forward(_payload: dict[str, Any], _key: str) -> dict[str, Any]:
+            turn_idx["n"] += 1
+            if turn_idx["n"] == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-priv-big-1",
+                            "name": "desk.read",
+                            "arguments": {
+                                "path": "memory/topics/big-priv.md",
+                                "offset_line": 1,
+                                "max_lines": 200,
+                            },
+                        }
+                    ],
+                    "usage": {"input_tokens": 50, "output_tokens": 10},
+                }
+            return {
+                "content": "Private shift done",
+                "tool_calls": [],
+                "usage": {"input_tokens": 40, "output_tokens": 5},
+            }
+
+        proxy_vault = InMemoryCompanyVault({"keychain:openai_api_key": "test-r13-key"})
+        proxy = CompanyLLMProxy(
+            vault=proxy_vault,
+            is_paused_fn=lambda *_a: False,
+            verify_run_fn=lambda *_a: {
+                "provider": "openai",
+                "model": "gpt-6.2-sol",
+                "adapter": "openai_api",
+            },
+            forwarders={"openai": _fake_forward},
+        )
+        url = proxy.start()
+        try:
+            reg = AdapterRegistry()
+            reg.register(
+                CompanyProxyAdapter(
+                    proxy_base_url=url, proxy_auth_token=proxy.auth_token, max_turns=4
+                ),
+                name="openai_api",
+            )
+            disp = inbox.CompanyDispatcher(
+                conn=self.conn,
+                company_id=self.cid,
+                gateway=self.gateway,
+                runner=AgentRunner(registry=reg),
+                desk_opener=LocalDeskHandle.open_for_run,
+                vault=self.vault,
+                store_dir=self.root,
+            )
+            with write_tx(self.conn):
+                ev_p = events.publish_event(
+                    self.conn,
+                    self.cid,
+                    topic="message:posted",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref=f"channel:{priv_cid}",
+                    target_ids=(self.founder_id,),
+                    correlation_id="c-r13-priv",
+                    payload={"body": "read large private doc"},
+                    occurred_at_ns=t0,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.cid,
+                    agent_id=self.founder_id,
+                    event_id=ev_p["event_id"],
+                    topic="message:posted",
+                    priority_tier=1,
+                    resource_ref=f"channel:{priv_cid}",
+                    payload={"body": "read large private doc"},
+                    correlation_id="c-r13-priv",
+                    now_ns=t0,
+                )
+            step_res = disp.step(agent_id=self.founder_id, now_ns=t0 + 1)
+            assert step_res is not None
+            priv_item, priv_outcome = step_res
+            self.assertEqual(priv_outcome.status, "completed")
+        finally:
+            proxy.stop()
+
+        offload_rel = f".harness/logs/{priv_item.run_id}/call-priv-big-1.txt"
+        self.assertTrue((self.founder_desk / offload_rel).is_file())
+        self.assertEqual(
+            desk_fs.read_scope_manifest(self.founder_desk).get(offload_rel), priv_key
+        )
+
+        # Now start a public (company-visible) shift and verify BOTH desk.read AND desk.list block/hide the offload!
+        with write_tx(self.conn):
+            ev_pub = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref=f"channel:{gen_cid}",
+                target_ids=(self.founder_id,),
+                correlation_id="c-r13-pub",
+                payload={"body": "check desk"},
+                occurred_at_ns=t0 + 10,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev_pub["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref=f"channel:{gen_cid}",
+                payload={"body": "check desk"},
+                correlation_id="c-r13-pub",
+                now_ns=t0 + 10,
+            )
+            pub_claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=t0 + 11
+            )
+        assert pub_claimed is not None
+        pub_item, _ = pub_claimed
+        pub_actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=pub_item.run_id,
+            fencing_token=pub_item.fencing_token,
+        )
+
+        pub_read_offload = self.gateway.call(
+            pub_actor, "desk.read", {"path": offload_rel}, call_id="c-r13-pub-rd"
+        )
+        self.assertFalse(pub_read_offload.ok)
+        self.assertEqual(pub_read_offload.code, "policy_denied")
+
+        pub_list_logs = self.gateway.call(
+            pub_actor,
+            "desk.list",
+            {"prefix": ".harness/logs/"},
+            call_id="c-r13-pub-ls",
+        )
+        self.assertTrue(pub_list_logs.ok)
+        self.assertNotIn(
+            offload_rel, [e["path"] for e in pub_list_logs.data["entries"]]
+        )
+        self.assertNotIn("SECRET_OFFLOAD_TOKEN_991", json.dumps(pub_list_logs.data))
+
+        # 2. P2: desk.search excludes restricted docs BEFORE LIMIT so 6 higher-ranked private notes cannot starve limit=1 public hit!
+        for i in range(6):
+            p_rel = f"memory/topics/priv-rank-{i}.md"
+            desk_fs.write_private_file(
+                self.founder_desk,
+                p_rel,
+                f"# Private {i}\n" + ("uniqueneedle " * 30) + "\n",
+            )
+            desk_fs.record_file_scope(self.founder_desk, p_rel, priv_key)
+        desk_fs.write_private_file(
+            self.founder_desk,
+            "memory/topics/pub-needle-hit.md",
+            "# Public Note\nContains uniqueneedle once.\n",
+        )
+        pub_search = self.gateway.call(
+            pub_actor,
+            "desk.search",
+            {"query": "uniqueneedle", "limit": 1},
+            call_id="c-r13-pub-s1",
+        )
+        self.assertTrue(pub_search.ok)
+        self.assertEqual(len(pub_search.data["matches"]), 1)
+        self.assertEqual(
+            pub_search.data["matches"][0]["path"], "memory/topics/pub-needle-hit.md"
+        )
+
+        # Also test paginated OFFSET filtering when >32 restricted daily episodes precede 1 public daily episode.
+        daily_rel = "memory/2026-12-01.md"
+        for i in range(36):
+            desk_fs.append_private_file(
+                self.founder_desk,
+                daily_rel,
+                f"## [01:{i:02d}:00Z] message:posted (run:run-pr-{i}, status:completed)\n"
+                f"- Event: `ev-pr-{i}` · Correlation: `c-pr-{i}` · Resource: `channel:{priv_cid}` · Scope: members-only · Origin: `{priv_key}`\n"
+                f"- Outcome: dailyneedle dailyneedle secret {i}\n",
+            )
+        desk_fs.append_private_file(
+            self.founder_desk,
+            daily_rel,
+            "## [02:00:00Z] message:posted (run:run-pub-d, status:completed)\n"
+            f"- Event: `ev-pub-d` · Correlation: `c-pub-d` · Resource: `channel:{gen_cid}`\n"
+            "- Outcome: dailyneedle public accessible match\n",
+        )
+        pub_daily_search = self.gateway.call(
+            pub_actor,
+            "desk.search",
+            {"query": "dailyneedle", "limit": 1},
+            call_id="c-r13-pub-s2",
+        )
+        self.assertTrue(pub_daily_search.ok)
+        self.assertEqual(len(pub_daily_search.data["matches"]), 1)
+        self.assertEqual(pub_daily_search.data["matches"][0]["path"], daily_rel)
+        self.assertIn(
+            "public accessible", pub_daily_search.data["matches"][0]["snippet"]
+        )
+
+        # Complete public shift, then start a shift in the SAME members-only channel to verify self-access still works!
+        from sourdough.foundation.contracts import RunOutcome
+
+        with write_tx(self.conn):
+            inbox.complete_inbox_item(
+                self.conn,
+                self.cid,
+                item_id=pub_item.item_id,
+                run_id=pub_item.run_id,
+                outcome=RunOutcome(
+                    status="completed",
+                    input_tokens=0,
+                    cached_input_tokens=0,
+                    output_tokens=0,
+                    cost_minor=0,
+                    final_text="done",
+                ),
+                now_ns=t0 + 20,
+            )
+            ev_p2 = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref=f"channel:{priv_cid}",
+                target_ids=(self.founder_id,),
+                correlation_id="c-r13-priv-2",
+                payload={"body": "re-read offload"},
+                occurred_at_ns=t0 + 25,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev_p2["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref=f"channel:{priv_cid}",
+                payload={"body": "re-read offload"},
+                correlation_id="c-r13-priv-2",
+                now_ns=t0 + 25,
+            )
+            priv_claimed2 = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=t0 + 26
+            )
+        assert priv_claimed2 is not None
+        priv_item2, _ = priv_claimed2
+        priv_actor2 = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=priv_item2.run_id,
+            fencing_token=priv_item2.fencing_token,
+        )
+        priv_read_offload = self.gateway.call(
+            priv_actor2,
+            "desk.read",
+            {"path": offload_rel, "offset_char": 0, "max_chars": 500},
+            call_id="c-r13-priv-rd",
+        )
+        self.assertTrue(priv_read_offload.ok, priv_read_offload)
+        self.assertIn("SECRET_OFFLOAD_TOKEN_991", priv_read_offload.data["content"])
+
+        # 3. P2: validate_dream_staging includes retained live members-scoped files in aggregate byte & file-count quotas!
+        quota_desk = self.root / "quota-desk"
+        (quota_desk / "memory" / "topics").mkdir(parents=True, exist_ok=True)
+        (quota_desk / ".harness").mkdir(parents=True, exist_ok=True)
+        stage_bytes = quota_desk / ".harness" / "dream_staging" / "r13-bytes"
+        (stage_bytes / "memory" / "topics").mkdir(parents=True, exist_ok=True)
+
+        # 63 retained private files * 65,536 B (~3.94 MiB) + 2 staged public files * 65,536 B -> combined > 4 MiB!
+        block_64k = "x" * desk_fs.MEMORY_FILE_MAX_BYTES
+        for i in range(63):
+            rel = f"memory/topics/priv-big-{i:03d}.md"
+            (quota_desk / rel).write_text(block_64k, encoding="utf-8")
+            desk_fs.record_file_scope(quota_desk, rel, priv_key)
+        for i in range(2):
+            (stage_bytes / f"memory/topics/pub-big-{i:03d}.md").write_text(
+                block_64k, encoding="utf-8"
+            )
+        ok_b, reason_b = validate_dream_staging(
+            quota_desk,
+            stage_bytes,
+            baseline_hashes={},
+            pre_non_task_bytes=0,
+            pre_daily_sizes={},
+        )
+        self.assertFalse(ok_b)
+        self.assertEqual(reason_b, "memory_total_bytes_exceeded")
+
+        # Also verify combined file-count quota (> MEMORY_MAX_FILES = 256): 200 retained private + 57 staged public = 257!
+        count_desk = self.root / "count-desk"
+        (count_desk / "memory" / "topics").mkdir(parents=True, exist_ok=True)
+        (count_desk / ".harness").mkdir(parents=True, exist_ok=True)
+        stage_count = count_desk / ".harness" / "dream_staging" / "r13-count"
+        (stage_count / "memory" / "topics").mkdir(parents=True, exist_ok=True)
+        for i in range(200):
+            rel = f"memory/topics/priv-c-{i:03d}.md"
+            (count_desk / rel).write_text("p\n", encoding="utf-8")
+            desk_fs.record_file_scope(count_desk, rel, priv_key)
+        for i in range(57):
+            (stage_count / f"memory/topics/pub-c-{i:03d}.md").write_text(
+                "q\n", encoding="utf-8"
+            )
+        ok_c, reason_c = validate_dream_staging(
+            count_desk,
+            stage_count,
+            baseline_hashes={},
+            pre_non_task_bytes=0,
+            pre_daily_sizes={},
+        )
+        self.assertFalse(ok_c)
+        self.assertEqual(reason_c, "memory_file_count_exceeded")
+
 
 if __name__ == "__main__":
     unittest.main()

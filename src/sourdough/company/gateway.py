@@ -1249,15 +1249,15 @@ class CompanyGateway:
 
     def _resolve_desk_channel_scope_in_tx(
         self, company_id: str, actor: CallerPrincipal
-    ) -> tuple[str, str | None, frozenset[str], frozenset[str]]:
-        """Resolve active shift channel audience and restricted channel markers inside an active DB transaction."""
+    ) -> tuple[str, str | None, frozenset[str], frozenset[str], frozenset[str]]:
+        """Resolve active shift channel audience, allowed company keys, and restricted markers inside a DB tx."""
         from .memory_index import (
             collect_channel_visibility_scope,
             resolve_item_channel_scope,
         )
 
-        _allowed_tks, restricted_tks, restricted_refs = (
-            collect_channel_visibility_scope(self._conn, company_id)
+        allowed_tks, restricted_tks, restricted_refs = collect_channel_visibility_scope(
+            self._conn, company_id
         )
         caller_scope = "internal"
         caller_tk: str | None = None
@@ -1282,7 +1282,13 @@ class CompanyGateway:
             for ref in restricted_refs
             if not (caller_scope == "members" and ref == caller_ref)
         )
-        return caller_scope, caller_tk, filtered_tks, filtered_refs
+        return (
+            caller_scope,
+            caller_tk,
+            frozenset(allowed_tks),
+            filtered_tks,
+            filtered_refs,
+        )
 
     def _execute_desk_outside_tx(
         self,
@@ -1297,6 +1303,7 @@ class CompanyGateway:
         reserved: bool = False,
         caller_scope: str = "internal",
         caller_thread_key: str | None = None,
+        allowed_company_thread_keys: frozenset[str] = frozenset(),
         restricted_thread_keys: frozenset[str] = frozenset(),
         restricted_resource_refs: frozenset[str] = frozenset(),
     ) -> GatewayResponse:
@@ -1304,10 +1311,23 @@ class CompanyGateway:
         company_id = actor.company_id
         memory_index_op: tuple[str, Path, str] | None = None
         scope_manifest = desk_fs.read_scope_manifest(desk_root)
+
+        def _is_scoped_path_excluded(rel: str, owner_tk: str) -> bool:
+            if rel.startswith(".harness/logs/"):
+                parts = rel.split("/")
+                if (
+                    actor.kind == "agent"
+                    and actor.run_id
+                    and len(parts) >= 3
+                    and parts[2] == actor.run_id
+                ):
+                    return False
+                if owner_tk in allowed_company_thread_keys:
+                    return False
+            return not (caller_scope == "members" and caller_thread_key == owner_tk)
+
         excluded_scoped_paths = frozenset(
-            p
-            for p, tk in scope_manifest.items()
-            if not (caller_scope == "members" and caller_thread_key == tk)
+            p for p, tk in scope_manifest.items() if _is_scoped_path_excluded(p, tk)
         )
         allowed_daily_tk = caller_thread_key if caller_scope == "members" else None
         redact_daily = bool(
@@ -1378,20 +1398,15 @@ class CompanyGateway:
                 memory_index_op = ("sync", desk_root, str(desk_data["path"]))
             elif action == "desk.list":
                 prefix = "" if args.get("prefix") is None else args["prefix"]
-                desk_data = desk_fs.list_desk_tree(desk_root, prefix=prefix)
-                if excluded_scoped_paths:
-                    kept_entries = [
-                        e
-                        for e in desk_data["entries"]
-                        if str(e.get("path") or "") not in excluded_scoped_paths
-                    ]
-                    desk_data = {
-                        "entries": kept_entries,
-                        "total_files": len(kept_entries),
-                        "total_bytes": sum(
-                            int(e.get("bytes") or 0) for e in kept_entries
-                        ),
-                    }
+                desk_data = desk_fs.list_desk_tree(
+                    desk_root,
+                    prefix=prefix,
+                    excluded_paths=excluded_scoped_paths,
+                    redact_restricted_episodes=redact_daily,
+                    restricted_resource_refs=restricted_resource_refs,
+                    restricted_thread_keys=restricted_thread_keys,
+                    allowed_thread_key=allowed_daily_tk,
+                )
             elif action == "desk.delete":
                 norm_del, _dk = desk_fs.validate_memory_relpath(
                     args["path"], mode="delete"
@@ -1573,9 +1588,12 @@ class CompanyGateway:
             )
 
         desk_reserved = False
-        desk_scope_info: tuple[str, str | None, frozenset[str], frozenset[str]] = (
+        desk_scope_info: tuple[
+            str, str | None, frozenset[str], frozenset[str], frozenset[str]
+        ] = (
             "internal",
             None,
+            frozenset(),
             frozenset(),
             frozenset(),
         )
@@ -1700,7 +1718,7 @@ class CompanyGateway:
 
         if result.deferred_kind == "desk":
             assert result.desk_root is not None
-            c_scope, c_tk, r_tks, r_refs = desk_scope_info
+            c_scope, c_tk, a_tks, r_tks, r_refs = desk_scope_info
             return self._execute_desk_outside_tx(
                 actor=actor,
                 action=action,
@@ -1712,6 +1730,7 @@ class CompanyGateway:
                 reserved=desk_reserved,
                 caller_scope=c_scope,
                 caller_thread_key=c_tk,
+                allowed_company_thread_keys=a_tks,
                 restricted_thread_keys=r_tks,
                 restricted_resource_refs=r_refs,
             )
