@@ -37,6 +37,8 @@ MEMORY_MD_MAX_BYTES = 24_576
 MEMORY_FILE_MAX_BYTES = 65_536
 MEMORY_MAX_FILES = 256
 MEMORY_TOTAL_MAX_BYTES = 4_194_304
+EPISODE_MAX_FILES = 400
+EPISODE_TOTAL_MAX_BYTES = 4_194_304
 HARNESS_LOG_MAX_FILE_BYTES = 1_048_576
 HARNESS_LOG_MAX_RUN_FILES = 32
 HARNESS_LOG_MAX_RUN_BYTES = 2_097_152
@@ -335,6 +337,63 @@ def iter_mutable_memory_files(
     ]
 
 
+def iter_episode_files(
+    desk_root: Path,
+) -> list[tuple[str, Path, os.stat_result]]:
+    """Return sorted (relpath, path, lstat_result) for append-only daily episodic logs only."""
+    return [
+        (rel, path, st)
+        for rel, path, st in iter_memory_files(desk_root)
+        if rel != "MEMORY.md" and rel.count("/") == 1
+    ]
+
+
+def _prune_episode_logs_nolock(
+    root: Path,
+    *,
+    keep_rel: str | None = None,
+    max_files: int = EPISODE_MAX_FILES,
+    max_bytes: int = EPISODE_TOTAL_MAX_BYTES,
+    reserve_bytes: int = 0,
+    adding_new_file: bool = False,
+) -> tuple[int, int, int]:
+    """Prune oldest (and any future-dated) daily logs outside keep_rel to satisfy episodic retention caps."""
+    episodes = iter_episode_files(root)
+    total_files = len(episodes)
+    total_bytes = sum(st.st_size for _rel, _p, st in episodes)
+    add_n = 1 if adding_new_file else 0
+    if (total_files + add_n) <= max_files and (
+        total_bytes + reserve_bytes
+    ) <= max_bytes:
+        return total_files, total_bytes, 0
+
+    candidates = [e for e in episodes if e[0] != keep_rel]
+    if keep_rel is not None:
+        # Evict any future-dated anomalies first, then oldest chronological episodes.
+        future = [e for e in candidates if e[0] > keep_rel]
+        past = [e for e in candidates if e[0] < keep_rel]
+        eviction_order = [*future, *past]
+    else:
+        eviction_order = candidates
+
+    pruned = 0
+    for _rel, path, st in eviction_order:
+        if (total_files + add_n) <= max_files and (
+            total_bytes + reserve_bytes
+        ) <= max_bytes:
+            break
+        try:
+            linfo = os.lstat(path)
+            if not stat.S_ISLNK(linfo.st_mode) and stat.S_ISREG(linfo.st_mode):
+                os.unlink(path)
+                total_files -= 1
+                total_bytes -= st.st_size
+                pruned += 1
+        except OSError:
+            continue
+    return total_files, total_bytes, pruned
+
+
 def read_private_file(
     desk_root: Path,
     relpath: str,
@@ -539,6 +598,22 @@ def write_private_file(
                 raise DomainRefused(
                     f"Desk memory total size quota exceeded: maximum {MEMORY_TOTAL_MAX_BYTES} curated bytes allowed"
                 )
+        else:
+            episode_files = iter_episode_files(root)
+            ep_file_count = len(episode_files)
+            ep_total_bytes = sum(st.st_size for _rel, _p, st in episode_files)
+            new_ep_file_count = ep_file_count + (0 if file_existed else 1)
+            new_ep_total_bytes = (
+                ep_total_bytes - len(existing_bytes) + len(candidate_bytes)
+            )
+            if not file_existed and new_ep_file_count > EPISODE_MAX_FILES:
+                raise DomainRefused(
+                    f"Daily episodic log file quota exceeded: maximum {EPISODE_MAX_FILES} daily logs allowed"
+                )
+            if new_ep_total_bytes > EPISODE_TOTAL_MAX_BYTES:
+                raise DomainRefused(
+                    f"Daily episodic log total size quota exceeded: maximum {EPISODE_TOTAL_MAX_BYTES} bytes allowed"
+                )
 
         # (6) Atomic 0o600 O_NOFOLLOW swap.
         _atomic_write_bytes_nolock(target, candidate_bytes, desk_root=root)
@@ -592,6 +667,14 @@ def append_private_file(
         candidate_bytes = existing_bytes + sep + entry_bytes
 
         if len(candidate_bytes) <= cap_bytes:
+            if _kind == "episode":
+                delta_bytes = max(0, len(candidate_bytes) - len(existing_bytes))
+                _prune_episode_logs_nolock(
+                    root,
+                    keep_rel=norm,
+                    reserve_bytes=delta_bytes,
+                    adding_new_file=(linfo is None),
+                )
             _atomic_write_bytes_nolock(target, candidate_bytes, desk_root=root)
             return {
                 "path": norm,
@@ -1049,12 +1132,17 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
                 except OSError:
                     pass
 
+        _, _, ep_pruned = _prune_episode_logs_nolock(root)
+        pruned += ep_pruned
+
     return pruned
 
 
 __all__ = [
     "DAILY_LOG_CAP_MARKER",
     "DAILY_LOG_RE",
+    "EPISODE_MAX_FILES",
+    "EPISODE_TOTAL_MAX_BYTES",
     "HARNESS_LOG_MAX_DESK_BYTES",
     "HARNESS_LOG_MAX_DESK_FILES",
     "HARNESS_LOG_MAX_FILE_BYTES",
@@ -1081,6 +1169,7 @@ __all__ = [
     "ensure_private_dir",
     "file_sha256",
     "increment_completed_shifts_since_dream",
+    "iter_episode_files",
     "iter_memory_files",
     "iter_mutable_memory_files",
     "list_desk_tree",

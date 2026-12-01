@@ -3637,6 +3637,258 @@ class Phase1HardeningTests(unittest.TestCase):
             "TRUNCATED AT 20000-BYTE PER-FILE CAP", big_file.read_text("utf-8")
         )
 
+    def test_pr213_r4_offloaded_approval_receipt_preserved_across_compaction_and_reload(
+        self,
+    ) -> None:
+        """PR #213 R4-1: >8 KiB approval.create response preserves receipt across same-shift compaction and JSONL reload."""
+        from sourdough.agent.adapters.proxy_http import CompanyProxyAdapter
+        from sourdough.agent.compaction import extract_open_receipts
+        from sourdough.agent.sessions import strip_internal_message_fields
+        from sourdough.foundation.contracts import CapabilitySpec, GatewayResponse
+
+        huge_body = "Deferred memo " + ("M" * 10_000)
+        call_num = [0]
+
+        def _fake_forward(_payload: dict[str, Any], _key: str) -> dict[str, Any]:
+            call_num[0] += 1
+            if call_num[0] == 1:
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-apr-big-1",
+                            "name": "approval.create",
+                            "arguments": {
+                                "approval_kind": "board_approval",
+                                "payload": {
+                                    "deferred_action": "channel.post",
+                                    "deferred_args": {
+                                        "channel_id": "board",
+                                        "body": huge_body,
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                }
+            return {
+                "content": "Approval submitted and pending.",
+                "tool_calls": [],
+                "usage": {"input_tokens": 120, "output_tokens": 15},
+            }
+
+        class _BigApprovalGateway:
+            def list_capabilities(self) -> CapabilityCatalog:
+                return CapabilityCatalog(
+                    authorized=(
+                        CapabilitySpec(
+                            action="approval.create",
+                            description="create approval",
+                            hints=ActionHints(read_only=False),
+                            input_schema={"type": "object"},
+                            resource_patterns=("*",),
+                        ),
+                    ),
+                    requestable_actions=(),
+                )
+
+            def call(
+                self,
+                action: str,
+                args: dict[str, Any],
+                *,
+                call_id: str,
+                idempotency_key: str | None = None,
+            ) -> Any:
+                _ = (action, args, idempotency_key)
+                return GatewayResponse(
+                    ok=True,
+                    call_id=call_id,
+                    code="ok",
+                    data={
+                        "approval": {
+                            "approval_id": "apr-big-offload-1",
+                            "status": "open",
+                            "payload": {
+                                "deferred_action": "channel.post",
+                                "deferred_args": {
+                                    "channel_id": "board",
+                                    "body": huge_body,
+                                },
+                            },
+                        }
+                    },
+                )
+
+        vault = InMemoryCompanyVault({"keychain:openai_api_key": "test-r4-key"})
+        proxy = CompanyLLMProxy(
+            vault=vault,
+            is_paused_fn=lambda *_a: False,
+            verify_run_fn=lambda *_a: {
+                "provider": "openai",
+                "model": "gpt-6.2-sol",
+                "adapter": "company_proxy",
+            },
+            forwarders={"openai": _fake_forward},
+        )
+        url = proxy.start()
+        try:
+            # Turn 1 starts below 65% of 500 (~325 tokens); after approval.create returns >10 KiB
+            # (offloaded + trailer), Turn 2 exceeds 65% and triggers Stage 2 compaction!
+            adapter = CompanyProxyAdapter(
+                proxy_base_url=url,
+                proxy_auth_token=proxy.auth_token,
+                max_turns=3,
+                context_budget_tokens=500,
+            )
+            desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-r4-offload")
+            item = InboxItem(
+                item_id="inb-r4-1",
+                company_id=self.cid,
+                agent_id=self.founder_id,
+                event_id="ev-r4-1",
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:board",
+                payload={},
+                correlation_id="corr-r4-1",
+                causation_id=None,
+                loop_depth=0,
+                run_id="run-r4-offload",
+                fencing_token=1,
+            )
+            prior = (
+                {"role": "user", "content": "Cycle 1"},
+                {"role": "assistant", "content": "Reply 1"},
+                {"role": "user", "content": "Cycle 2"},
+                {"role": "assistant", "content": "Reply 2"},
+            )
+            gw = _BigApprovalGateway()
+            out = adapter.run_shift(
+                item=item,
+                gateway=gw,
+                desk=desk,
+                binding=RuntimeBinding(
+                    "openai", "gpt-6.2-sol", "company_proxy", "default"
+                ),
+                system_prompt="AGENTS",
+                user_prompt="Submit large approval",
+                capabilities=gw.list_capabilities(),
+                cancel_event=threading.Event(),
+                prior_messages=prior,
+            )
+            self.assertEqual(out.status, "completed")
+            # Same-shift compaction MUST fire after approval.create and preserve the full receipt!
+            self.assertEqual(len(out.compaction_events), 1)
+            snap = out.compaction_events[0]["open_receipts_snapshot"]
+            self.assertEqual(len(snap), 1)
+            self.assertEqual(snap[0]["approval_id"], "apr-big-offload-1")
+            self.assertEqual(snap[0]["deferred_action"], "channel.post")
+            self.assertEqual(snap[0]["deferred_args"]["body"], huge_body)
+
+            # Tool output WAS offloaded AND carries durable receipt trailer.
+            tool_msgs = [m for m in out.messages if m.get("role") == "tool"]
+            self.assertEqual(len(tool_msgs), 1)
+            self.assertIn("[OFFLOADED:", str(tool_msgs[0]["content"]))
+            self.assertIn("<!-- sourdough:open_receipt ", str(tool_msgs[0]["content"]))
+
+            # Simulating JSONL reload (all _sourdough_* internal keys stripped):
+            reloaded = [strip_internal_message_fields(m) for m in out.messages]
+            extracted_after_reload = extract_open_receipts(reloaded)
+            self.assertEqual(len(extracted_after_reload), 1)
+            self.assertEqual(
+                extracted_after_reload[0]["approval_id"], "apr-big-offload-1"
+            )
+            self.assertEqual(
+                extracted_after_reload[0]["deferred_action"], "channel.post"
+            )
+            self.assertEqual(
+                extracted_after_reload[0]["deferred_args"]["channel_id"], "board"
+            )
+        finally:
+            proxy.stop()
+
+    def test_pr213_r4_security_daily_episode_storage_quota_and_bounded_retention(
+        self,
+    ) -> None:
+        """PR #213 R4-2 (Security): desk.write enforces EPISODE_TOTAL_MAX_BYTES and append_private_file prunes excess episodes."""
+        now = time_ns()
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-ep-quota",
+                payload={"body": "check"},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "check"},
+                correlation_id="corr-ep-quota",
+                now_ns=now,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=now + 1
+            )
+        assert claimed is not None
+        item, _ = claimed
+        actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+
+        # Reproduce attacker writing 65 x 65,536-byte future-date daily logs (4,259,840 B > 4 MiB).
+        full_block = "X" * desk_fs.MEMORY_FILE_MAX_BYTES
+        start_future = datetime.date(2099, 1, 1)
+        rejected = 0
+        for idx in range(65):
+            day_str = (start_future + datetime.timedelta(days=idx)).isoformat()
+            resp = self.gateway.call(
+                actor,
+                "desk.write",
+                {
+                    "path": f"memory/{day_str}.md",
+                    "content": full_block,
+                    "mode": "append",
+                },
+                call_id=f"call-ep-fill-{idx}",
+            )
+            if not resp.ok:
+                rejected += 1
+        self.assertGreaterEqual(rejected, 1)
+        ep_total = sum(
+            st.st_size for _r, _p, st in desk_fs.iter_episode_files(self.founder_desk)
+        )
+        self.assertLessEqual(ep_total, desk_fs.EPISODE_TOTAL_MAX_BYTES)
+
+        # Zone 2 automatic shift-end append_private_file prunes future-dated anomalies first to stay bounded!
+        app = desk_fs.append_private_file(
+            self.founder_desk,
+            "memory/2026-12-01.md",
+            "## [12:00:00Z] shift\n- Real episode\n",
+        )
+        self.assertTrue(app["written"])
+        ep_total_after = sum(
+            st.st_size for _r, _p, st in desk_fs.iter_episode_files(self.founder_desk)
+        )
+        self.assertLessEqual(ep_total_after, desk_fs.EPISODE_TOTAL_MAX_BYTES)
+        self.assertTrue((self.founder_desk / "memory" / "2026-12-01.md").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

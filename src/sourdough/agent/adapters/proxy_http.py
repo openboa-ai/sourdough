@@ -31,7 +31,9 @@ from ..compaction import (
     estimate_context_tokens,
     extract_active_task_refs,
     extract_open_receipts,
+    extract_receipt_event_from_tool_result,
     find_user_cycle_cut,
+    format_receipt_trailer,
     offload_tool_output,
     should_trigger_compaction,
     summarize_turns_deterministic,
@@ -505,6 +507,7 @@ class CompanyProxyAdapter:
                     "error_message": resp.error_message,
                 }
                 raw_tool_json = json.dumps(tool_result, sort_keys=True)
+                receipt_ev = extract_receipt_event_from_tool_result(tool_result)
                 # Stage 1 Compaction: offload tool outputs > 8 KiB to .harness/logs/.
                 # During Dreaming (staging gateway), offload inside dream_staging and point to stage.read.
                 staging_root = getattr(gateway, "staging_dir", None)
@@ -520,15 +523,26 @@ class CompanyProxyAdapter:
                     raw_tool_json,
                     reader_tool=reader_tool,
                 )
-                dynamic_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": action,
-                        "content": tool_content,
-                        "_sourdough_current_shift": True,
-                    }
-                )
+                tool_msg: dict[str, Any] = {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "name": action,
+                    "content": tool_content,
+                    "_sourdough_current_shift": True,
+                }
+                if receipt_ev is not None:
+                    ev_kind, ev_payload = receipt_ev
+                    if ev_kind == "open":
+                        tool_msg["_sourdough_open_receipts"] = [ev_payload]
+                    else:
+                        tool_msg["_sourdough_closed_receipt_ids"] = [
+                            str(ev_payload["approval_id"])
+                        ]
+                    if tool_content != raw_tool_json:
+                        tool_msg["content"] = tool_content + format_receipt_trailer(
+                            ev_kind, ev_payload
+                        )
+                dynamic_messages.append(tool_msg)
 
         return _build_turn_output(
             "completed", error_code="max_turns_reached", include_final_text=True

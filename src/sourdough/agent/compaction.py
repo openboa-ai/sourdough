@@ -10,7 +10,7 @@ import re
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..foundation import desk_fs
 from .sessions import is_memory_reference_message, is_summary_checkpoint_message
@@ -32,6 +32,9 @@ _TASK_REF_RE = re.compile(r"memory/tasks/[a-z0-9][a-z0-9-]{0,63}\.md")
 _POINTER_ID_RE = re.compile(
     r"\b(?:apr|art|ch|ev|inb|msg|ord|run|tmr)-[A-Za-z0-9_-]{3,40}\b"
 )
+OPEN_RECEIPT_TRAILER_PREFIX = "<!-- sourdough:open_receipt "
+CLOSED_RECEIPT_TRAILER_PREFIX = "<!-- sourdough:closed_receipt "
+_TRAILER_SUFFIX = " -->"
 
 
 def _safe_log_id(raw: str, fallback: str) -> str:
@@ -233,13 +236,133 @@ def find_user_cycle_cut(
     return cut_idx, non_summary_before
 
 
+def extract_receipt_event_from_tool_result(
+    parsed: Mapping[str, Any],
+) -> tuple[Literal["open", "closed"], dict[str, Any]] | None:
+    """Extract structured open/closed approval receipt metadata from a decoded Gateway tool result."""
+    data = parsed.get("data")
+    if not isinstance(data, Mapping) or not isinstance(data.get("approval"), Mapping):
+        return None
+    apr = data["approval"]
+    aid = str(apr.get("approval_id") or "").strip()
+    if not aid:
+        return None
+    status = str(apr.get("status") or "open")
+    if status != "open":
+        return "closed", {"approval_id": aid}
+    pl = apr.get("payload") if isinstance(apr.get("payload"), Mapping) else {}
+    entry: dict[str, Any] = {"approval_id": aid}
+    if pl.get("deferred_action"):
+        entry["deferred_action"] = pl["deferred_action"]
+    if pl.get("deferred_args") is not None:
+        entry["deferred_args"] = pl["deferred_args"]
+    if pl.get("action_pattern"):
+        entry["action_pattern"] = pl["action_pattern"]
+    return "open", entry
+
+
+def _compact_receipt_for_trailer(
+    entry: Mapping[str, Any], *, max_bytes: int = 2048
+) -> dict[str, Any]:
+    """Return a bounded copy of a receipt entry suitable for durable offloaded tool trailers."""
+    copy_entry = dict(entry)
+    raw = json.dumps(copy_entry, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    if len(raw) <= max_bytes:
+        return copy_entry
+    d_args = copy_entry.get("deferred_args")
+    if isinstance(d_args, Mapping):
+        compact_args: dict[str, Any] = {}
+        for k, v in d_args.items():
+            if isinstance(v, str) and len(v) > 256:
+                compact_args[str(k)] = v[:256] + "...[truncated]"
+            else:
+                compact_args[str(k)] = v
+        copy_entry["deferred_args"] = compact_args
+        copy_entry["_deferred_args_truncated"] = True
+        raw2 = json.dumps(copy_entry, sort_keys=True, ensure_ascii=False).encode(
+            "utf-8"
+        )
+        if len(raw2) <= max_bytes:
+            return copy_entry
+    compact_minimal: dict[str, Any] = {
+        "approval_id": str(copy_entry.get("approval_id") or "")
+    }
+    if copy_entry.get("deferred_action"):
+        compact_minimal["deferred_action"] = copy_entry["deferred_action"]
+    if copy_entry.get("action_pattern"):
+        compact_minimal["action_pattern"] = copy_entry["action_pattern"]
+    if copy_entry.get("deferred_args") is not None:
+        compact_minimal["deferred_args"] = {"_truncated": True}
+    return compact_minimal
+
+
+def format_receipt_trailer(
+    event_kind: Literal["open", "closed"],
+    entry: Mapping[str, Any],
+    *,
+    max_bytes: int = 2048,
+) -> str:
+    """Serialize compact machine-readable receipt metadata appended after offloaded tool previews."""
+    prefix = (
+        OPEN_RECEIPT_TRAILER_PREFIX
+        if event_kind == "open"
+        else CLOSED_RECEIPT_TRAILER_PREFIX
+    )
+    compact = (
+        _compact_receipt_for_trailer(entry, max_bytes=max_bytes)
+        if event_kind == "open"
+        else {"approval_id": str(entry.get("approval_id") or "")}
+    )
+    payload_json = json.dumps(compact, sort_keys=True, ensure_ascii=False).replace(
+        "-->", "--\\u003e"
+    )
+    return f"{prefix}{payload_json}{_TRAILER_SUFFIX}\n"
+
+
+def _parse_receipt_trailers(
+    content: str,
+    open_by_id: dict[str, dict[str, Any]],
+    closed_ids: set[str],
+) -> None:
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(OPEN_RECEIPT_TRAILER_PREFIX) and stripped.endswith(
+            _TRAILER_SUFFIX
+        ):
+            raw = stripped[
+                len(OPEN_RECEIPT_TRAILER_PREFIX) : -len(_TRAILER_SUFFIX)
+            ].strip()
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, Mapping):
+                aid = str(obj.get("approval_id") or "").strip()
+                if aid and aid not in open_by_id:
+                    open_by_id[aid] = dict(obj)
+        elif stripped.startswith(CLOSED_RECEIPT_TRAILER_PREFIX) and stripped.endswith(
+            _TRAILER_SUFFIX
+        ):
+            raw = stripped[
+                len(CLOSED_RECEIPT_TRAILER_PREFIX) : -len(_TRAILER_SUFFIX)
+            ].strip()
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, Mapping):
+                aid = str(obj.get("approval_id") or "").strip()
+                if aid:
+                    closed_ids.add(aid)
+
+
 def extract_open_receipts(
     messages: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     """Extract pending approval receipts (approval_id, deferred_action, deferred_args) from messages.
 
-    Recovers previously compacted open receipts carried on summary checkpoint messages before
-    applying subsequent tool outputs and ``approval:decided`` resolutions.
+    Recovers previously compacted open receipts carried on summary checkpoint messages and
+    offloaded tool results before applying subsequent tool outputs and ``approval:decided`` resolutions.
     """
     open_by_id: dict[str, dict[str, Any]] = {}
     closed_ids: set[str] = set()
@@ -271,35 +394,36 @@ def extract_open_receipts(
                             open_by_id[aid] = dict(parsed_rcpt)
             continue
         if role == "tool":
+            carried_tool = msg.get("_sourdough_open_receipts")
+            if isinstance(carried_tool, list):
+                for raw_entry in carried_tool:
+                    if not isinstance(raw_entry, Mapping):
+                        continue
+                    aid = str(raw_entry.get("approval_id") or "").strip()
+                    if aid:
+                        open_by_id[aid] = dict(raw_entry)
+            closed_tool = msg.get("_sourdough_closed_receipt_ids")
+            if isinstance(closed_tool, list):
+                for raw_aid in closed_tool:
+                    aid = str(raw_aid or "").strip()
+                    if aid:
+                        closed_ids.add(aid)
             try:
                 parsed = json.loads(content)
             except json.JSONDecodeError:
                 parsed = None
             if isinstance(parsed, Mapping):
-                data = parsed.get("data")
-                if isinstance(data, Mapping) and isinstance(
-                    data.get("approval"), Mapping
-                ):
-                    apr = data["approval"]
-                    aid = str(apr.get("approval_id") or "").strip()
-                    status = str(apr.get("status") or "open")
+                ev = extract_receipt_event_from_tool_result(parsed)
+                if ev is not None:
+                    ev_kind, ev_payload = ev
+                    aid = str(ev_payload.get("approval_id") or "").strip()
                     if aid:
-                        if status == "open":
-                            pl = (
-                                apr.get("payload")
-                                if isinstance(apr.get("payload"), Mapping)
-                                else {}
-                            )
-                            entry: dict[str, Any] = {"approval_id": aid}
-                            if pl.get("deferred_action"):
-                                entry["deferred_action"] = pl["deferred_action"]
-                            if pl.get("deferred_args") is not None:
-                                entry["deferred_args"] = pl["deferred_args"]
-                            if pl.get("action_pattern"):
-                                entry["action_pattern"] = pl["action_pattern"]
-                            open_by_id[aid] = entry
+                        if ev_kind == "open":
+                            open_by_id[aid] = dict(ev_payload)
                         else:
                             closed_ids.add(aid)
+            else:
+                _parse_receipt_trailers(content, open_by_id, closed_ids)
         elif role == "user" and "approval:decided" in content:
             matched_specific = False
             for m in re.findall(
@@ -426,16 +550,20 @@ def should_trigger_compaction(
 
 
 __all__ = [
+    "CLOSED_RECEIPT_TRAILER_PREFIX",
     "COMPACTION_TRIGGER_RATIO",
     "COMPACTION_TURN_THRESHOLD",
     "DEFAULT_CONTEXT_BUDGET_TOKENS",
+    "OPEN_RECEIPT_TRAILER_PREFIX",
     "PRE_COMPACTION_FLUSH_PROMPT",
     "TOOL_OFFLOAD_PREVIEW_BYTES",
     "TOOL_OFFLOAD_THRESHOLD_BYTES",
     "estimate_context_tokens",
     "extract_active_task_refs",
     "extract_open_receipts",
+    "extract_receipt_event_from_tool_result",
     "find_user_cycle_cut",
+    "format_receipt_trailer",
     "offload_tool_output",
     "should_trigger_compaction",
     "summarize_turns_deterministic",
