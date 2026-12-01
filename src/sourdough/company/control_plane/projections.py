@@ -101,6 +101,11 @@ def _pause_to_restriction(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+VALID_AVATAR_STATES: frozenset[str] = frozenset(
+    {"ready", "thinking", "working", "waiting", "blocked", "done"}
+)
+
+
 def _agent_live_status(
     agent: Mapping[str, Any],
     *,
@@ -110,14 +115,14 @@ def _agent_live_status(
     waiting_row: Mapping[str, Any] | None,
 ) -> tuple[str, str]:
     if agent["status"] == "retired":
-        return ("archived", "sleeping")
+        return ("archived", "done")
     if company_paused or agent_paused:
-        return ("paused", "sleeping")
+        return ("paused", "blocked")
     if running_row is not None:
         return ("working", "working")
     if waiting_row is not None:
-        return ("waiting", "thinking")
-    return ("ready", "idle")
+        return ("waiting", "waiting")
+    return ("ready", "ready")
 
 
 def _roles_for_agent(
@@ -671,6 +676,29 @@ def build_messages_projection(
             }
         )
 
+    ceo_live_status = "ready"
+    ceo_avatar_state = "ready"
+    if founder is not None:
+        pauses = access.list_active_pauses(conn, company_id)
+        company_paused = any(p["scope_ref"] == "company:all" for p in pauses)
+        founder_paused = any(p["scope_ref"] == f"agent:{founder_id}" for p in pauses)
+        founder_inbox = inbox.list_inbox(
+            conn, company_id, agent_id=founder_id, limit=50
+        )
+        founder_running = next(
+            (q for q in founder_inbox if q["state"] == "running"), None
+        )
+        founder_waiting = next(
+            (q for q in founder_inbox if q["state"] == "waiting"), None
+        )
+        ceo_live_status, ceo_avatar_state = _agent_live_status(
+            founder,
+            company_paused=company_paused,
+            agent_paused=founder_paused,
+            running_row=founder_running,
+            waiting_row=founder_waiting,
+        )
+
     return {
         "projection": "messages-v1",
         "company_id": company_id,
@@ -683,8 +711,8 @@ def build_messages_projection(
             "ceo_display_name": str(founder["display_name"]) if founder else "Founder",
             "ceo_role_label": str(founder["title"]) if founder else "Founder & CEO",
             "ceo_avatar_variant": _avatar_for_agent(founder_id, 0),
-            "ceo_avatar_state": "idle",
-            "ceo_live_status": "ready",
+            "ceo_avatar_state": ceo_avatar_state,
+            "ceo_live_status": ceo_live_status,
             "writable": True,
             "advisory_notice": "Messages to #board wake subscribers with priority tier 0; free-text messages never approve pending Approvals.",
             "messages": board_msgs,

@@ -27,7 +27,7 @@ import {
   Transcript,
   type Tone,
 } from "@openboa/yogurt";
-import { normalizeAvatarVariant } from "../api/avatar";
+import { normalizeAvatarState, normalizeAvatarVariant } from "../api/avatar";
 import type {
   AgentsGraphProjection,
   ApprovalsProjection,
@@ -565,7 +565,7 @@ export function MessagesView() {
   const ceoMsgs = data.ceo_thread.messages;
   const lastCeoMsg = ceoMsgs[ceoMsgs.length - 1];
   const ceoDisplayName = data.ceo_thread.ceo_display_name || "Founder · CEO";
-  const ceoAvatarState = data.ceo_thread.ceo_avatar_state ?? "ready";
+  const ceoAvatarState = normalizeAvatarState(data.ceo_thread.ceo_avatar_state);
   const ceoStatusLabel = formatLiveStatusLabel(
     data.ceo_thread.ceo_live_status,
     data.ceo_thread.ceo_waiting_on

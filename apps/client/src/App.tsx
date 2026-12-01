@@ -3,6 +3,7 @@ import { Badge, Button, Card, Inline, PageHeader, Result, Skeleton, Stack, Text 
 import { Yogurt } from "@openboa/yogurt/yogurt";
 import type { TradingDeskProjection } from "./api/types";
 import { useProjection } from "./api/useProjection";
+import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { AppShell } from "./components/AppShell";
 import {
   resolveActiveDomainModules,
@@ -281,12 +282,15 @@ function RouteSwitch() {
 
 function YogurtStage() {
   const { appearance, material } = usePreferences();
+  const { routePathname } = useRouter();
   return (
     <Yogurt appearance={appearance} material={material} className="sd-stage">
       <AppShell>
-        <Suspense fallback={<Skeleton label="Loading screen" lines={5} />}>
-          <RouteSwitch />
-        </Suspense>
+        <AppErrorBoundary resetKey={routePathname}>
+          <Suspense fallback={<Skeleton label="Loading screen" lines={5} />}>
+            <RouteSwitch />
+          </Suspense>
+        </AppErrorBoundary>
       </AppShell>
     </Yogurt>
   );

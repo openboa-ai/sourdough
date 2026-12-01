@@ -24,7 +24,7 @@ import {
   Surface,
   Text,
 } from "@openboa/yogurt";
-import { normalizeAvatarVariant } from "../../../api/avatar";
+import { normalizeAvatarState, normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentEdgeItem, AgentNodeItem } from "../../../api/types";
 import { formatLiveStatusLabel, formatMinorCurrency } from "../../../lib/format";
 import { useRouter } from "../../../state/store";
@@ -490,7 +490,7 @@ export function AgentGraphCanvas({
               <div className="sd-graph-card-identity">
                 <AgentAvatar
                   agent={normalizeAvatarVariant(node.avatar_variant)}
-                  state={node.avatar_state}
+                  state={normalizeAvatarState(node.avatar_state)}
                   animated={animateAvatars}
                   size={32}
                   label={`${node.display_name} (${statusLabel})`}
