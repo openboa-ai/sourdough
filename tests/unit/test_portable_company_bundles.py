@@ -660,6 +660,40 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                     store_path=amp_dst,
                     lease_dir=root / "leases_amp",
                 )
+            # 9) Case-colliding agent IDs (e.g. 'Agent-Founder' vs 'agent-founder') rejected before hydration!
+            ci_manifest = json.loads(json.dumps(manifest))
+            ci_manifest["agents"].append(
+                {
+                    "principal_id": "Agent-Founder",
+                    "display_name": "Impostor Founder",
+                    "title": "Staff",
+                    "is_founder": False,
+                    "manager_id": "agent-founder",
+                    "role_names": ["employee"],
+                    "runtime_binding": {
+                        "provider": "scripted",
+                        "model": "scripted",
+                        "adapter": "scripted",
+                        "profile_id": "default",
+                    },
+                    "curated_memory_paths": [],
+                }
+            )
+            ci_zip = root / "case_collide.zip"
+            portability.write_portable_bundle_zip(
+                ci_zip,
+                manifest=ci_manifest,
+                files={k: v.encode("utf-8") for k, v in decoded.items()},
+            )
+            ci_dst = root / "ci_dst" / "company.sqlite"
+            with self.assertRaises(DomainRefused):
+                import_company_bundle_store(
+                    bundle_path=ci_zip,
+                    store_path=ci_dst,
+                    lease_dir=root / "leases_ci",
+                )
+            self.assertFalse(ci_dst.exists())
+
             self.assertFalse(amp_dst.exists())
 
     def test_corrupt_scope_manifest_store_overwrite_lease_cleanup_and_archive_size_cap(
@@ -967,6 +1001,64 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                         lease_dir=live_lease_dir,
                     )
             self.assertFalse((root / "raced_export.zip").exists())
+
+            # 6) Cross-process canonical Desk flock prevents private-note export race even with mismatched lease_dir!
+            import os
+            import subprocess
+            import sys
+
+            sync_dir = root / "sync_src"
+            sync_dir.mkdir()
+            sync_seed = _seed_source_company(sync_dir)
+            sync_store = Path(str(sync_seed["store_path"]))
+            sync_cid = str(sync_seed["company_id"])
+            founder_desk = Path(str(sync_seed["founder_desk"]))
+            child_code = (
+                "import sys, time\n"
+                "from pathlib import Path\n"
+                "from sourdough.foundation import desk_fs\n"
+                "desk = Path(sys.argv[1])\n"
+                "with desk_fs.desk_lock(desk):\n"
+                "    desk_fs.write_private_file(desk, 'memory/topics/raced-private.md', '# Secret\\nCROSS_PROC_PRIVATE\\n')\n"
+                "    print('READY', flush=True)\n"
+                "    time.sleep(0.35)\n"
+                "    desk_fs.record_file_scope(desk, 'memory/topics/raced-private.md', 'ch_cross_proc')\n"
+            )
+            env = dict(os.environ)
+            src_pkg = str(Path(__file__).resolve().parents[2] / "src")
+            env["PYTHONPATH"] = (
+                f"{src_pkg}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_pkg
+            )
+            with subprocess.Popen(
+                [sys.executable, "-c", child_code, str(founder_desk)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            ) as proc:
+                try:
+                    assert proc.stdout is not None
+                    ready_line = proc.stdout.readline().strip()
+                    self.assertEqual(ready_line, "READY")
+                    synced_zip = root / "cross_proc_synced.zip"
+                    export_company_bundle_store(
+                        store_path=sync_store,
+                        company_id=sync_cid,
+                        output_path=synced_zip,
+                        include_curated_memory=True,
+                        lease_dir=root / "separate_lease_dir",
+                    )
+                    rc = proc.wait(timeout=10)
+                    self.assertEqual(rc, 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+            with zipfile.ZipFile(synced_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertNotIn(
+                    "agents/agent-founder/memory/topics/raced-private.md", names
+                )
 
 
 if __name__ == "__main__":

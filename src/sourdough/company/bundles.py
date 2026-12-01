@@ -432,9 +432,16 @@ def export_company_bundle(
     )
 
     exported_agents: list[dict[str, Any]] = []
+    exported_pids_ci: set[str] = set()
     curated_memory_count = 0
     for agent in ordered_agents:
         pid = access.validate_principal_id(str(agent["principal_id"]), "principal_id")
+        pid_ci = pid.casefold()
+        if pid_ci in exported_pids_ci:
+            raise DomainRefused(
+                f"Cannot export case-colliding employee principal_id: {pid!r}"
+            )
+        exported_pids_ci.add(pid_ci)
         is_founder = pid == founder_pid
         display_name = _clean_single_line(
             agent["display_name"], field_name=f"agents.{pid}.display_name"
@@ -654,15 +661,20 @@ def hydrate_company_from_bundle(
         )
     validated_roles: list[tuple[str, list[str]]] = []
     custom_role_names: set[str] = set()
+    custom_role_names_ci: set[str] = set()
     for ritem in raw_roles:
         if not isinstance(ritem, Mapping):
             raise DomainRefused("Each bundle role entry must be an object")
         rname = _clean_single_line(
             ritem.get("name"), field_name="role.name", max_len=64
         )
-        if rname in _BUILTIN_ROLE_NAMES or _SAFE_ROLE_NAME_RE.fullmatch(rname) is None:
+        rname_ci = rname.casefold()
+        if (
+            rname_ci in _BUILTIN_ROLE_NAMES
+            or _SAFE_ROLE_NAME_RE.fullmatch(rname) is None
+        ):
             raise DomainRefused(f"Disallowed or invalid custom role name: {rname!r}")
-        if rname in custom_role_names:
+        if rname_ci in custom_role_names_ci:
             raise DomainRefused(f"Duplicate custom role name in bundle: {rname!r}")
         pats = ritem.get("action_patterns")
         if not isinstance(pats, list) or not pats:
@@ -680,6 +692,7 @@ def hydrate_company_from_bundle(
                 clean_pats.append(clean_pat)
         validated_roles.append((rname, clean_pats))
         custom_role_names.add(rname)
+        custom_role_names_ci.add(rname_ci)
 
     # Validate shared skills and exact match with skills/* archive files.
     raw_skills = manifest.get("skills")
@@ -755,6 +768,10 @@ def hydrate_company_from_bundle(
     allowed_founder_roles = {"founder", "employee"} | custom_role_names
 
     seen_pids: set[str] = set()
+    seen_pids_ci: set[str] = set()
+    reserved_pids_ci = {"board", "board-owner", "service-system"}
+    if company_id is not None and company_id.strip():
+        reserved_pids_ci.add(company_id.strip().casefold())
     founder_entry: dict[str, Any] | None = None
     non_founders: list[dict[str, Any]] = []
     declared_agent_files: set[str] = set()
@@ -766,13 +783,15 @@ def hydrate_company_from_bundle(
         pid = access.validate_principal_id(
             str(aitem.get("principal_id") or ""), "principal_id"
         )
-        if pid in ("board", "board-owner", "service-system") or (
-            company_id is not None and pid == company_id.strip()
-        ):
+        pid_ci = pid.casefold()
+        if pid_ci in reserved_pids_ci:
             raise DomainRefused(f"Bundle agent uses reserved principal_id: {pid!r}")
-        if pid in seen_pids:
-            raise DomainRefused(f"Duplicate principal_id in bundle: {pid!r}")
+        if pid in seen_pids or pid_ci in seen_pids_ci:
+            raise DomainRefused(
+                f"Duplicate or case-colliding principal_id in bundle: {pid!r}"
+            )
         seen_pids.add(pid)
+        seen_pids_ci.add(pid_ci)
         is_founder = bool(aitem.get("is_founder"))
         if type(aitem.get("is_founder")) is not bool:
             raise DomainRefused(f"Bundle agent {pid!r} is_founder must be a boolean")
@@ -821,11 +840,18 @@ def hydrate_company_from_bundle(
                 f"Bundle agent {pid!r} declares curated_memory_paths while curated_memory_included is false"
             )
         agent_mem: dict[str, str] = {}
+        seen_agent_rel_ci: set[str] = set()
         for rel in raw_curated:
             if not isinstance(rel, str):
                 raise DomainRefused(
                     f"Bundle agent {pid!r} curated_memory_paths entries must be strings"
                 )
+            rel_ci = rel.casefold()
+            if rel_ci in seen_agent_rel_ci:
+                raise DomainRefused(
+                    f"Bundle agent {pid!r} declares duplicate or case-colliding memory path {rel!r}"
+                )
+            seen_agent_rel_ci.add(rel_ci)
             bundle_rel = f"agents/{pid}/{rel}"
             validate_bundle_member_path(bundle_rel, allow_manifest=False)
             if bundle_rel not in decoded_files:
