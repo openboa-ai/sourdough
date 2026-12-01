@@ -14,6 +14,7 @@ Design invariants:
 from __future__ import annotations
 
 import datetime
+import logging
 import os
 import re
 import sqlite3
@@ -27,9 +28,12 @@ from typing import Any
 from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import InboxItem, RunOutcome
+from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.storage.db import connect_sqlite, write_tx
 from ..foundation.storage.schema import load_memory_fts_schema_sql
 from .vault import CompanyVault
+
+_LOGGER = get_logger("company.memory_index")
 
 CHUNK_LINES = 40
 CHUNK_OVERLAP = 5
@@ -376,7 +380,17 @@ class MemoryIndexStore:
                     )
                 finally:
                     conn.close()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory_fts_corrupt_rebuilding",
+                    op="sync_file",
+                    company_id=company_id,
+                    principal_id=principal_id,
+                    relpath=relpath,
+                    error=str(exc),
+                )
                 self._delete_sidecar_files(db_path)
                 conn = self._open_conn(db_path)
                 try:
@@ -404,7 +418,17 @@ class MemoryIndexStore:
                     self._remove_file_locked(conn, company_id, principal_id, relpath)
                 finally:
                     conn.close()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory_fts_corrupt_deleted",
+                    op="remove_file",
+                    company_id=company_id,
+                    principal_id=principal_id,
+                    relpath=relpath,
+                    error=str(exc),
+                )
                 self._delete_sidecar_files(db_path)
 
     def rebuild_agent_index(
@@ -424,7 +448,16 @@ class MemoryIndexStore:
                     )
                 finally:
                     conn.close()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory_fts_corrupt_rebuilding",
+                    op="rebuild_agent_index",
+                    company_id=company_id,
+                    principal_id=principal_id,
+                    error=str(exc),
+                )
                 self._delete_sidecar_files(db_path)
                 conn = self._open_conn(db_path)
                 try:
@@ -563,7 +596,16 @@ class MemoryIndexStore:
                     return _execute(conn)
                 finally:
                     conn.close()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as exc:
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "memory_fts_corrupt_rebuilding",
+                    op="search",
+                    company_id=company_id,
+                    principal_id=principal_id,
+                    error=str(exc),
+                )
                 self._delete_sidecar_files(db_path)
                 conn = self._open_conn(db_path)
                 try:
@@ -607,6 +649,23 @@ def format_shift_episode(
     return utc_date, entry
 
 
+def append_shift_episode(
+    *,
+    desk_root: Path,
+    item: InboxItem,
+    outcome: RunOutcome,
+    vault: CompanyVault,
+    occurred_at_ns: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Scrub and append a deterministic $0 shift episode to memory/YYYY-MM-DD.md (without FTS5 sync)."""
+    ts = occurred_at_ns if occurred_at_ns is not None else time_ns()
+    utc_date, raw_entry = format_shift_episode(item, outcome, occurred_at_ns=ts)
+    scrubbed_entry = vault.scrub_text(desk_fs.strip_invisible_control_chars(raw_entry))
+    relpath = f"memory/{utc_date}.md"
+    result = desk_fs.append_private_file(desk_root, relpath, scrubbed_entry)
+    return relpath, result
+
+
 def record_shift_episode(
     *,
     store_dir: Path,
@@ -619,14 +678,27 @@ def record_shift_episode(
     occurred_at_ns: int | None = None,
     index_store: MemoryIndexStore | None = None,
 ) -> dict[str, Any]:
-    """Scrub and append a deterministic $0 shift episode to memory/YYYY-MM-DD.md and sync FTS5."""
-    ts = occurred_at_ns if occurred_at_ns is not None else time_ns()
-    utc_date, raw_entry = format_shift_episode(item, outcome, occurred_at_ns=ts)
-    scrubbed_entry = vault.scrub_text(desk_fs.strip_invisible_control_chars(raw_entry))
-    relpath = f"memory/{utc_date}.md"
-    result = desk_fs.append_private_file(desk_root, relpath, scrubbed_entry)
+    """Scrub and append a deterministic $0 shift episode to memory/YYYY-MM-DD.md and best-effort sync FTS5."""
+    relpath, result = append_shift_episode(
+        desk_root=desk_root,
+        item=item,
+        outcome=outcome,
+        vault=vault,
+        occurred_at_ns=occurred_at_ns,
+    )
     store = index_store or MemoryIndexStore(store_dir)
-    store.sync_file(company_id, agent_id, desk_root, relpath)
+    try:
+        store.sync_file(company_id, agent_id, desk_root, relpath)
+    except Exception as exc:  # noqa: BLE001
+        log_scrubbed(
+            _LOGGER,
+            logging.WARNING,
+            "shift_episode_fts_sync_failed",
+            company_id=company_id,
+            agent_id=agent_id,
+            relpath=relpath,
+            error=str(exc),
+        )
     return result
 
 
@@ -635,6 +707,7 @@ __all__ = [
     "CHUNK_OVERLAP",
     "CHUNK_STRIDE",
     "MemoryIndexStore",
+    "append_shift_episode",
     "chunk_markdown_lines",
     "format_shift_episode",
     "record_shift_episode",

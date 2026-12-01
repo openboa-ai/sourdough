@@ -17,6 +17,7 @@ from .company.memory_index import MemoryIndexStore
 from .errors import LeaseLost
 from .external import TradingDomain
 from .foundation.contracts import CallerPrincipal
+from .foundation.logging_utils import configure_logging
 from .foundation.storage import (
     configure_writer_connection,
     connect_sqlite,
@@ -65,6 +66,7 @@ def _cmd_found(args: argparse.Namespace) -> int:
 
 
 def _cmd_run_company(args: argparse.Namespace) -> int:
+    configure_logging(getattr(args, "log_level", "WARNING"))
     service = ResidentCompanyService(
         store_path=Path(args.store),
         company_id=args.company_id,
@@ -418,6 +420,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--principal", default="board-owner")
     p_run.add_argument("--tick-interval", type=float, default=1.0)
     p_run.add_argument("--enable-domain", default=None)
+    p_run.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="WARNING",
+    )
     p_run.set_defaults(func=_cmd_run_company)
 
     p_status = sub.add_parser("status", help="Inspect company operational status")

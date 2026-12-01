@@ -1343,6 +1343,170 @@ class Phase1HardeningTests(unittest.TestCase):
         violations = audit_table_write_ownership(rogue_src)
         self.assertGreaterEqual(len(violations), 4, violations)
 
+    def test_p4_scrubbed_logging_finalizer_isolation_and_health_diagnostics(
+        self,
+    ) -> None:
+        import logging
+        from unittest.mock import patch
+
+        from sourdough.company.memory_index import MemoryIndexStore
+        from sourdough.foundation.logging_utils import get_logger, log_scrubbed
+
+        # 1. Scrubbed logger masks Bearer tokens, URL query/fragment secrets, and sensitive keys.
+        test_logger = get_logger("test.p4")
+        with self.assertLogs("sourdough.test.p4", level="WARNING") as cm:
+            log_scrubbed(
+                test_logger,
+                logging.WARNING,
+                "Bearer test-bearer-token-9999 failed",
+                detail="https://api.test/v1?api_key=test-query-secret-8888#token=test-frag-secret-7777",
+                api_key="raw-secret-value",
+            )
+        joined_logs = "\n".join(cm.output)
+        self.assertNotIn("test-bearer-token-9999", joined_logs)
+        self.assertNotIn("test-query-secret-8888", joined_logs)
+        self.assertNotIn("test-frag-secret-7777", joined_logs)
+        self.assertNotIn("raw-secret-value", joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+        # 2. FTS5 sync failure during shift finalization MUST still append daily log, increment
+        #    completed_shifts_since_dream, bump memory_finalizer_error_count, and emit scrubbed warning.
+        now = time_ns()
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-p4-iso",
+                payload={"body": "check"},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "check"},
+                correlation_id="corr-p4-iso",
+                now_ns=now,
+            )
+
+        reg = AdapterRegistry()
+        scripted = ScriptedAdapter(
+            lambda *_a: AdapterTurnOutput(status="completed", final_text="Done")
+        )
+        reg.register(scripted, name="scripted")
+        reg.register(scripted, name="openai_api")
+        reg.register(scripted, name="company_proxy")
+        disp = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.cid,
+            gateway=self.gateway,
+            runner=AgentRunner(registry=reg),
+            desk_opener=LocalDeskHandle.open_for_run,
+            vault=self.vault,
+            store_dir=self.root,
+        )
+        before_shifts = int(
+            desk_fs.read_dream_state(self.founder_desk).get(
+                "completed_shifts_since_dream"
+            )
+            or 0
+        )
+        with (
+            patch.object(
+                MemoryIndexStore,
+                "sync_file",
+                side_effect=RuntimeError("Bearer test-fts-leak-5555 disk error"),
+            ),
+            self.assertLogs("sourdough.company.inbox", level="WARNING") as fts_logs,
+        ):
+            stepped = disp.step(now_ns=now)
+        assert stepped is not None
+        _item, outcome = stepped
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(disp.memory_finalizer_error_count, 1)
+        after_shifts = int(
+            desk_fs.read_dream_state(self.founder_desk).get(
+                "completed_shifts_since_dream"
+            )
+            or 0
+        )
+        self.assertEqual(after_shifts, before_shifts + 1)
+        fts_log_text = "\n".join(fts_logs.output)
+        self.assertIn("shift_episode_fts_sync_failed", fts_log_text)
+        self.assertNotIn("test-fts-leak-5555", fts_log_text)
+
+        # 3. Corrupt trailing JSONL line truncation emits scrubbed warning.
+        sess_dir = desk_fs.ensure_private_dir(
+            self.founder_desk / ".harness" / "sessions"
+        )
+        sess_file = sess_dir / "ch_p4_trunc.jsonl"
+        sess_file.write_text(
+            json.dumps(
+                {
+                    "v": 1,
+                    "type": "session_header",
+                    "thread_key": "ch_p4_trunc",
+                    "created_at_ns": now,
+                    "binding": {
+                        "provider": "scripted",
+                        "model": "scripted",
+                        "adapter": "scripted",
+                        "profile_id": "default",
+                    },
+                    "capability_digest": "d1",
+                    "authorized_actions": [],
+                    "authorized_resources": {},
+                }
+            )
+            + "\n{corrupt trailing partial json",
+            encoding="utf-8",
+        )
+        with self.assertLogs("sourdough.agent.sessions", level="WARNING") as sess_logs:
+            loaded = load_session(self.founder_desk, sess_file)
+        assert loaded is not None
+        self.assertTrue(loaded.truncated_corrupt_tail)
+        self.assertIn(
+            "session_jsonl_corrupt_tail_truncated", "\n".join(sess_logs.output)
+        )
+
+        # 4. ResidentCompanyService.health_snapshot() exposes diagnostic fields.
+        self.conn.close()
+        svc = ResidentCompanyService(
+            store_path=self.store_path,
+            company_id=self.cid,
+            vault=self.vault,
+            socket_dir=self.root / "p4_sock",
+            lease_dir=self.root / "p4_lease",
+            start_control_plane=False,
+            start_llm_proxy=False,
+        )
+        try:
+            svc.start(run_background_loop=False)
+            with write_tx(svc.conn):
+                timers.cancel_agent_timers(
+                    svc.conn, self.cid, self.founder_id, now_ns=now
+                )
+            svc.tick_once(now_ns=now + 1_000_000_000)
+            snap = svc.health_snapshot()
+            self.assertIn("last_dream_skip_reason", snap)
+            self.assertIn("memory_finalizer_error_count", snap)
+            self.assertEqual(snap["memory_finalizer_error_count"], 0)
+            self.assertEqual(
+                snap["last_dream_skip_reason"], "insufficient_completed_shifts"
+            )
+        finally:
+            svc.stop()
+            self.conn = open_writer(self.store_path)
+
 
 if __name__ == "__main__":
     unittest.main()

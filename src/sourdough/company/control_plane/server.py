@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import threading
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 from ...errors import DomainRefused
 from ...foundation.contracts import CallerPrincipal
+from ...foundation.logging_utils import get_logger, log_scrubbed, scrub_log_text
 from ...foundation.storage.db import scoped_reader
 from .. import access, events
 from ..gateway import CompanyGateway
@@ -31,6 +33,8 @@ from .protocol import (
     verify_private_socket_dir,
     write_http_response,
 )
+
+_LOGGER = get_logger("company.control_plane.server")
 
 # Board command mapping to CompanyGateway actions (ZERO per-agent manual wake/pause/resume).
 _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
@@ -194,8 +198,17 @@ class CompanyDaemon:
                 except OSError:
                     pass
             except Exception as exc:  # noqa: BLE001
+                safe_err = scrub_log_text(str(exc))[:200]
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "control_plane_request_internal_error",
+                    company_id=self._company_id,
+                    error_type=type(exc).__name__,
+                    error=safe_err,
+                )
                 try:
-                    self._write_json(conn, 500, {"error": str(exc)}, deadline=deadline)
+                    self._write_json(conn, 500, {"error": safe_err}, deadline=deadline)
                 except OSError:
                     pass
 

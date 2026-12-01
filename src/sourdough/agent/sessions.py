@@ -9,6 +9,7 @@ Zero SQLite, CompanyVault, or Zone 2 imports.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import stat
 from collections.abc import Mapping, Sequence
@@ -22,6 +23,9 @@ from uuid import uuid4
 from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import CapabilityCatalog, InboxItem, RuntimeBinding
+from ..foundation.logging_utils import get_logger, log_scrubbed
+
+_LOGGER = get_logger("agent.sessions")
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
@@ -241,6 +245,14 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
             if truncated_tail and valid_end_offset < total:
                 os.ftruncate(fd, valid_end_offset)
                 os.fsync(fd)
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "session_jsonl_corrupt_tail_truncated",
+                    session_file=session_path.name,
+                    kept_bytes=valid_end_offset,
+                    dropped_bytes=total - valid_end_offset,
+                )
         finally:
             os.close(fd)
 
@@ -442,6 +454,13 @@ def resolve_session_route(
             with desk_fs.desk_lock(desk_root):
                 if session_path.exists() and not session_path.is_symlink():
                     os.replace(session_path, archive_target)
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "corrupt_session_archived",
+                thread_key=thread_key,
+                archive_file=archive_target.name,
+            )
         return SessionRouteDecision(
             mode="fresh",
             thread_key=thread_key,

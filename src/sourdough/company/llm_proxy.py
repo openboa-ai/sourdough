@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import re
 import secrets
 import threading
@@ -21,12 +22,15 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import AuthorizationRefused, DomainRefused
+from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.patterns import (
     normalize_adapter_name as _normalize_proxy_adapter,
     normalize_provider_name as _normalize_proxy_provider,
     resolve_dream_model,
 )
 from .vault import CompanyVault
+
+_LOGGER = get_logger("company.llm_proxy")
 
 ProviderForwarder = Callable[[dict[str, Any], str], dict[str, Any]]
 GeminiPassthroughForwarder = Callable[
@@ -873,6 +877,28 @@ class CompanyLLMProxy:
                         api_key,
                     )
                 except urllib.error.HTTPError as exc:
+                    snippet = ""
+                    try:
+                        raw_err = exc.read(512)
+                        if isinstance(raw_err, (bytes, bytearray)):
+                            snippet = raw_err.decode("utf-8", errors="replace")
+                    except Exception:  # noqa: BLE001
+                        snippet = ""
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "upstream_gemini_passthrough_http_error",
+                        company_id=company_id,
+                        agent_id=agent_id,
+                        model=model,
+                        status=exc.code,
+                        snippet=proxy._vault.scrub_text(snippet)[:200],
+                    )
                     self._send_json(
                         exc.code if 400 <= exc.code < 600 else 502,
                         {"error": f"upstream_http_{exc.code}"},
@@ -962,6 +988,29 @@ class CompanyLLMProxy:
                 try:
                     result = forwarder(payload, api_key)
                 except urllib.error.HTTPError as exc:
+                    snippet = ""
+                    try:
+                        raw_err = exc.read(512)
+                        if isinstance(raw_err, (bytes, bytearray)):
+                            snippet = raw_err.decode("utf-8", errors="replace")
+                    except Exception:  # noqa: BLE001
+                        snippet = ""
+                    finally:
+                        try:
+                            exc.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "upstream_inference_http_error",
+                        company_id=company_id,
+                        agent_id=agent_id,
+                        provider=provider,
+                        model=model,
+                        status=exc.code,
+                        snippet=proxy._vault.scrub_text(snippet)[:200],
+                    )
                     self._send_json(
                         exc.code if 400 <= exc.code < 600 else 502,
                         {"error": f"upstream_http_{exc.code}"},

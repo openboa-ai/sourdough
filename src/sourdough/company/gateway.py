@@ -11,6 +11,7 @@ Owns gateway_call, connector, and domain_plugin tables. Enforces:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -42,6 +43,7 @@ from ..foundation.contracts import (
     GatewayResponse,
     VerifiedCallContext,
 )
+from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.storage.db import write_tx
 from ..foundation.storage.schema import install_domain_schema_pack
 from . import access, events, inbox, ledger
@@ -56,6 +58,8 @@ from .gateway_catalog import (
 from .gateway_core_handlers import CORE_ACTION_HANDLERS, CoreDispatchContext
 from .memory_index import MemoryIndexStore
 from .vault import CompanyVault
+
+_LOGGER = get_logger("company.gateway")
 
 _SQL_IDENT_RE = re.compile(
     r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
@@ -1267,8 +1271,17 @@ class CompanyGateway:
                     self._memory_index.remove_file(
                         company_id, actor.principal_id, op_relpath
                     )
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "desk_post_commit_fts_sync_failed",
+                    company_id=company_id,
+                    actor_id=actor.principal_id,
+                    op_kind=op_kind,
+                    relpath=op_relpath,
+                    error=str(exc),
+                )
 
         redacted_desk_data = self._vault.scrub_value(desk_data)
         with self._write_tx():

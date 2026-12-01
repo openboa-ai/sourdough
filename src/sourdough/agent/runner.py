@@ -6,6 +6,7 @@ Zero SQLite access, zero CompanyVault/secrets, zero direct external tool egress.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -19,6 +20,7 @@ from ..foundation.contracts import (
     RunOutcome,
     RuntimeBinding,
 )
+from ..foundation.logging_utils import get_logger, log_scrubbed
 from .adapters.protocol import (
     ShiftRequest,
     compute_stable_prefix_sha256,
@@ -28,6 +30,8 @@ from .adapters.registry import AdapterRegistry, build_default_adapter_registry
 from .desk import LocalDeskHandle
 from .dreamer import DreamRunner
 from .sessions import record_session_turn, resolve_session_route
+
+_LOGGER = get_logger("agent.runner")
 
 
 def build_shift_user_prompt(
@@ -224,24 +228,36 @@ class AgentRunner:
             )
 
             if turn.status in ("completed", "waiting"):
-                record_session_turn(
-                    desk_root=desk.desk_root,
-                    route=route,
-                    item=item,
-                    capabilities=capabilities,
-                    binding=binding,
-                    stable_prefix_sha256=stable_prefix_sha256,
-                    user_prompt=user_prompt,
-                    final_text=turn.final_text,
-                    messages=tuple(getattr(turn, "messages", ()) or ()),
-                    compaction_events=tuple(
-                        getattr(turn, "compaction_events", ()) or ()
-                    ),
-                    input_tokens=max(0, int(turn.input_tokens)),
-                    cached_input_tokens=max(0, int(turn.cached_input_tokens)),
-                    output_tokens=max(0, int(turn.output_tokens)),
-                    cost_minor=max(0, int(turn.cost_minor)),
-                )
+                try:
+                    record_session_turn(
+                        desk_root=desk.desk_root,
+                        route=route,
+                        item=item,
+                        capabilities=capabilities,
+                        binding=binding,
+                        stable_prefix_sha256=stable_prefix_sha256,
+                        user_prompt=user_prompt,
+                        final_text=turn.final_text,
+                        messages=tuple(getattr(turn, "messages", ()) or ()),
+                        compaction_events=tuple(
+                            getattr(turn, "compaction_events", ()) or ()
+                        ),
+                        input_tokens=max(0, int(turn.input_tokens)),
+                        cached_input_tokens=max(0, int(turn.cached_input_tokens)),
+                        output_tokens=max(0, int(turn.output_tokens)),
+                        cost_minor=max(0, int(turn.cost_minor)),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "session_turn_persist_failed",
+                        company_id=item.company_id,
+                        agent_id=item.agent_id,
+                        run_id=item.run_id,
+                        thread_key=route.thread_key,
+                        error=str(exc),
+                    )
 
             return RunOutcome(
                 status=turn.status,

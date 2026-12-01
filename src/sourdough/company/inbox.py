@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
@@ -25,11 +26,14 @@ from ..foundation.contracts import (
     RunOutcome,
     RuntimeBinding,
 )
+from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.storage.db import write_tx
 from .access import activate_pause, get_principal, is_paused
 from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
-from .memory_index import MemoryIndexStore, record_shift_episode
+from .memory_index import MemoryIndexStore, append_shift_episode
 from .vault import CompanyVault
+
+_LOGGER = get_logger("company.inbox")
 
 DEFAULT_LEASE_DURATION_NS = 120 * 1_000_000_000
 DEFAULT_MAX_ATTEMPTS = 3
@@ -753,6 +757,11 @@ class CompanyDispatcher:
         self._db_lock = db_lock or threading.RLock()
         self._vault = vault
         self._store_dir = store_dir.absolute() if store_dir is not None else None
+        self._memory_finalizer_error_count = 0
+
+    @property
+    def memory_finalizer_error_count(self) -> int:
+        return self._memory_finalizer_error_count
 
     def _finalize_shift_memory_best_effort(
         self,
@@ -763,39 +772,94 @@ class CompanyDispatcher:
         desk_path: Path,
         occurred_at_ns: int,
     ) -> None:
-        """Best-effort Zone 2 post-shift episodic log + sidecar FTS5 sync (never mutates RunOutcome)."""
+        """Fault-isolated Zone 2 post-shift finalizer: (1) episode append, (2) FTS5 sync, (3) Dream counter."""
         if not raw_desk_path:
             return
-        try:
-            resolved_store_dir = self._store_dir or desk_path.parent.parent
-            vault = self._vault
-            if vault is None:
-                gw_vault = getattr(self._gateway, "vault", None)
-                vault = (
-                    gw_vault
-                    if isinstance(gw_vault, CompanyVault)
-                    else CompanyVault(use_keychain=False)
-                )
-            if item.topic == "system:dream_due":
-                if outcome.status == "completed":
+        resolved_store_dir = self._store_dir or desk_path.parent.parent
+        vault = self._vault
+        if vault is None:
+            gw_vault = getattr(self._gateway, "vault", None)
+            vault = (
+                gw_vault
+                if isinstance(gw_vault, CompanyVault)
+                else CompanyVault(use_keychain=False)
+            )
+
+        if item.topic == "system:dream_due":
+            if outcome.status == "completed":
+                try:
                     MemoryIndexStore(resolved_store_dir).rebuild_agent_index(
                         self._company_id, item.agent_id, desk_path
                     )
-            else:
-                record_shift_episode(
-                    store_dir=resolved_store_dir,
+                except Exception as exc:  # noqa: BLE001
+                    self._memory_finalizer_error_count += 1
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "dream_post_commit_fts_rebuild_failed",
+                        company_id=self._company_id,
+                        agent_id=item.agent_id,
+                        run_id=item.run_id,
+                        error=str(exc),
+                    )
+            return
+
+        # Step 1: Deterministic $0 daily episodic log append.
+        episode_relpath: str | None = None
+        try:
+            episode_relpath, _res = append_shift_episode(
+                desk_root=desk_path,
+                item=item,
+                outcome=outcome,
+                vault=vault,
+                occurred_at_ns=occurred_at_ns,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._memory_finalizer_error_count += 1
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "shift_episode_append_failed",
+                company_id=self._company_id,
+                agent_id=item.agent_id,
+                run_id=item.run_id,
+                error=str(exc),
+            )
+
+        # Step 2: Sidecar FTS5 incremental sync (isolated so FTS5 errors never block Dream counter).
+        if episode_relpath is not None:
+            try:
+                MemoryIndexStore(resolved_store_dir).sync_file(
+                    self._company_id, item.agent_id, desk_path, episode_relpath
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._memory_finalizer_error_count += 1
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "shift_episode_fts_sync_failed",
                     company_id=self._company_id,
                     agent_id=item.agent_id,
-                    desk_root=desk_path,
-                    item=item,
-                    outcome=outcome,
-                    vault=vault,
-                    occurred_at_ns=occurred_at_ns,
+                    run_id=item.run_id,
+                    relpath=episode_relpath,
+                    error=str(exc),
                 )
-                if outcome.status == "completed":
-                    desk_fs.increment_completed_shifts_since_dream(desk_path)
-        except Exception:  # noqa: BLE001
-            pass
+
+        # Step 3: Increment completed_shifts_since_dream independently of FTS5 health.
+        if outcome.status == "completed":
+            try:
+                desk_fs.increment_completed_shifts_since_dream(desk_path)
+            except Exception as exc:  # noqa: BLE001
+                self._memory_finalizer_error_count += 1
+                log_scrubbed(
+                    _LOGGER,
+                    logging.WARNING,
+                    "shift_dream_counter_increment_failed",
+                    company_id=self._company_id,
+                    agent_id=item.agent_id,
+                    run_id=item.run_id,
+                    error=str(exc),
+                )
 
     def _check_budget_violation_locked(
         self,
@@ -931,7 +995,16 @@ class CompanyDispatcher:
                             )
                         if not renewed:
                             return
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        log_scrubbed(
+                            _LOGGER,
+                            logging.WARNING,
+                            "run_lease_renewal_failed",
+                            company_id=self._company_id,
+                            agent_id=item.agent_id,
+                            run_id=item.run_id,
+                            error=str(exc),
+                        )
                         return
 
             renew_thread = threading.Thread(
@@ -956,6 +1029,16 @@ class CompanyDispatcher:
                 desk = self._desk_opener(desk_path, item.run_id)
                 outcome = self._runner.run_item(item, gw_client, desk, binding)
         except Exception as exc:  # noqa: BLE001
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "shift_runner_exception",
+                company_id=self._company_id,
+                agent_id=item.agent_id,
+                run_id=item.run_id,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
             outcome = RunOutcome(
                 status="transient_error",
                 input_tokens=0,
