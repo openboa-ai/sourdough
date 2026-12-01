@@ -53,9 +53,39 @@ _PROVIDER_ALIASES: dict[str, str] = {
 }
 
 
+_DREAM_MODELS_BY_PROVIDER: dict[str, str] = {
+    "openai": "gpt-6-luna",
+    "anthropic": "claude-haiku-4",
+    "gemini": "gemini-2.5-flash",
+    "scripted": "scripted",
+}
+
+
 def _normalize_proxy_provider(raw: str) -> str:
     clean = (raw or "").strip().lower()
     return _PROVIDER_ALIASES.get(clean, clean)
+
+
+normalize_proxy_provider = _normalize_proxy_provider
+
+
+def resolve_dream_model(provider: str) -> str:
+    """Resolve the lightweight Tier 4 Dreaming model for a runtime binding provider."""
+    norm = _normalize_proxy_provider(provider)
+    return _DREAM_MODELS_BY_PROVIDER.get(norm, "gpt-6-luna")
+
+
+def vault_has_provider_key(vault: CompanyVault, provider: str) -> bool:
+    """Return True if CompanyVault has an API key configured for the normalized provider."""
+    norm = _normalize_proxy_provider(provider)
+    refs = _PROVIDER_VAULT_REFS.get(norm, ())
+    for ref in refs:
+        try:
+            vault.resolve_secret(ref).reveal_once()
+            return True
+        except (AuthorizationRefused, DomainRefused):
+            continue
+    return False
 
 
 class _LoopbackProxyServer(ThreadingHTTPServer):
@@ -637,6 +667,10 @@ class CompanyLLMProxy:
             f"No API key configured in CompanyVault for provider '{provider}'"
         )
 
+    def has_provider_key(self, provider: str) -> bool:
+        """Return True if the proxy's Vault has a configured key for provider."""
+        return vault_has_provider_key(self._vault, provider)
+
     def start(self) -> str:
         proxy = self
 
@@ -726,10 +760,20 @@ class CompanyLLMProxy:
                         pinned_adapter = (
                             str(verified.get("adapter") or "").strip().lower()
                         )
+                        dream_adapter = (
+                            str(verified.get("dream_adapter") or "").strip().lower()
+                        )
+                        dream_model = str(verified.get("dream_model") or "").strip()
                         if not pinned_provider or not pinned_model:
                             self._send_json(403, {"error": "invalid_runtime_binding"})
                             return False
-                        if pinned_adapter and pinned_adapter != expected_adapter:
+                        allowed_adapters = {
+                            a for a in (pinned_adapter, dream_adapter) if a
+                        }
+                        if (
+                            allowed_adapters
+                            and expected_adapter not in allowed_adapters
+                        ):
                             self._send_json(403, {"error": "binding_adapter_mismatch"})
                             return False
                         if pinned_provider != _normalize_proxy_provider(
@@ -737,7 +781,8 @@ class CompanyLLMProxy:
                         ):
                             self._send_json(403, {"error": "binding_provider_mismatch"})
                             return False
-                        if pinned_model != requested_model.strip():
+                        allowed_models = {m for m in (pinned_model, dream_model) if m}
+                        if requested_model.strip() not in allowed_models:
                             self._send_json(403, {"error": "binding_model_mismatch"})
                             return False
                 with proxy._count_lock:
@@ -947,4 +992,7 @@ __all__ = [
     "_default_gemini_forward",
     "_default_gemini_passthrough_forward",
     "_default_openai_forward",
+    "normalize_proxy_provider",
+    "resolve_dream_model",
+    "vault_has_provider_key",
 ]

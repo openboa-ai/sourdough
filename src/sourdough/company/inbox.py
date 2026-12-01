@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import DomainRefused, RunFenced
+from ..foundation import desk_fs
 from ..foundation.contracts import (
     CallerPrincipal,
     CapabilityCatalog,
@@ -791,6 +792,8 @@ class CompanyDispatcher:
                     vault=vault,
                     occurred_at_ns=occurred_at_ns,
                 )
+                if outcome.status == "completed":
+                    desk_fs.increment_completed_shifts_since_dream(desk_path)
         except Exception:  # noqa: BLE001
             pass
 

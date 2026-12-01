@@ -34,6 +34,7 @@ from .inbox import cancel_agent_queued_items, interrupt_running_items
 from .interactions import (
     COMPANY_CHARTER_ARTIFACT_ID,
     ensure_channel,
+    list_active_skill_artifacts,
     publish_artifact,
     read_company_charter,
     transfer_artifacts_on_retirement,
@@ -85,6 +86,8 @@ FOUNDER_ROLE_ACTIONS: tuple[str, ...] = (
     "desk.list",
     "desk.delete",
     "desk.search",
+    "skill.propose",
+    "skill.rollback",
     "domain.projection.read",
     "ledger.read",
 )
@@ -109,6 +112,7 @@ EMPLOYEE_ROLE_ACTIONS: tuple[str, ...] = (
     "desk.list",
     "desk.delete",
     "desk.search",
+    "skill.propose",
     "domain.projection.read",
 )
 
@@ -622,8 +626,11 @@ def build_desk_projection_spec(
     role_names = sorted({str(g["role_name"]) for g in grants if g.get("role_name")})
     desk_root = Path(str(agent["desk_path"])).absolute()
     store_dir = desk_root.parent.parent
-    charter_text = read_company_charter(
-        conn, company_id, artifact_dir=store_dir / "artifacts"
+    artifact_dir = store_dir / "artifacts"
+    charter_text = read_company_charter(conn, company_id, artifact_dir=artifact_dir)
+    merged_skills = dict(domain_skills or {})
+    merged_skills.update(
+        list_active_skill_artifacts(conn, company_id, artifact_dir=artifact_dir)
     )
     return {
         "desk_root": desk_root,
@@ -634,7 +641,7 @@ def build_desk_projection_spec(
         "title": str(agent["title"]),
         "role_names": role_names,
         "installed_domains": list(installed_domains),
-        "domain_skills": dict(domain_skills or {}),
+        "domain_skills": merged_skills,
     }
 
 

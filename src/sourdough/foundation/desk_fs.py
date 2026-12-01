@@ -16,6 +16,7 @@ import os
 import re
 import stat
 import threading
+import urllib.parse
 from collections.abc import Callable, Mapping
 from hashlib import sha256
 from pathlib import Path
@@ -993,6 +994,200 @@ def pattern_subsumes(curr_pat: str, prev_pat: str) -> bool:
     return False
 
 
+_DREAM_STATE_RELPATH = ".harness/versions/dream_state.json"
+_STDLIB_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I)
+_STDLIB_URL_BASIC_AUTH_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@")
+_STDLIB_URL_RE = re.compile(r"https?://[^\s<>\"')]+")
+_STDLIB_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "password",
+        "access_token",
+        "auth",
+        "sig",
+        "signature",
+    }
+)
+_STDLIB_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_STDLIB_CREDENTIAL_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_-])ASIA[0-9A-Z]{16}"),
+    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"),
+)
+
+
+def scrub_secret_patterns_with_count(text: str) -> tuple[str, int]:
+    """Pure-stdlib regex secret pattern scrubber shared across Zone 1 & Zone 2."""
+    if not text:
+        return text, 0
+    cleaned = strip_invisible_control_chars(text)
+    redacted = 0
+
+    cleaned, n_pem = _STDLIB_PEM_PRIVATE_KEY_RE.subn("[REDACTED_PRIVATE_KEY]", cleaned)
+    redacted += n_pem
+
+    cleaned, n_bearer = _STDLIB_BEARER_RE.subn(r"\1[REDACTED]", cleaned)
+    redacted += n_bearer
+
+    cleaned, n_basic = _STDLIB_URL_BASIC_AUTH_RE.subn(r"\1[REDACTED]@", cleaned)
+    redacted += n_basic
+
+    def _replace_url(match: re.Match[str]) -> str:
+        nonlocal redacted
+        raw_url = match.group(0)
+        trailing = ""
+        while raw_url and raw_url[-1] in ".,;:!?":
+            trailing = raw_url[-1] + trailing
+            raw_url = raw_url[:-1]
+        try:
+            parsed = urllib.parse.urlsplit(raw_url)
+        except ValueError:
+            return match.group(0)
+        if not parsed.query:
+            return match.group(0)
+        changed = False
+        rebuilt_parts: list[str] = []
+        for segment in parsed.query.split("&"):
+            if "=" not in segment:
+                rebuilt_parts.append(segment)
+                continue
+            raw_k, raw_v = segment.split("=", 1)
+            decoded_k = urllib.parse.unquote_plus(raw_k).strip().lower()
+            decoded_v = urllib.parse.unquote_plus(raw_v)
+            if (
+                decoded_k in _STDLIB_SENSITIVE_QUERY_KEYS
+                and decoded_v != "[REDACTED]"
+                and len(decoded_v) >= 8
+            ):
+                rebuilt_parts.append(f"{raw_k}=[REDACTED]")
+                redacted += 1
+                changed = True
+            else:
+                rebuilt_parts.append(segment)
+        if not changed:
+            return match.group(0)
+        rebuilt = urllib.parse.urlunsplit(
+            (
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                "&".join(rebuilt_parts),
+                parsed.fragment,
+            )
+        )
+        return rebuilt + trailing
+
+    cleaned = _STDLIB_URL_RE.sub(_replace_url, cleaned)
+    for pat in _STDLIB_CREDENTIAL_TOKEN_PATTERNS:
+        cleaned, count = pat.subn("[REDACTED]", cleaned)
+        redacted += count
+    return cleaned, redacted
+
+
+def read_dream_state(desk_root: Path) -> dict[str, Any]:
+    """Read per-agent Dream state JSON from .harness/versions/dream_state.json safely."""
+    root = desk_root.absolute()
+    default: dict[str, Any] = {
+        "last_dream_at_ns": 0,
+        "completed_shifts_since_dream": 0,
+        "last_version_id": None,
+    }
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return default
+    state_path = root / _DREAM_STATE_RELPATH
+    with desk_lock(root):
+        if not state_path.exists() or state_path.is_symlink():
+            return default
+        try:
+            raw, _st = _read_regular_bytes_nolock(
+                state_path, label="dream_state.json", max_bytes=65_536
+            )
+            parsed = json.loads(raw.decode("utf-8"))
+        except (DomainRefused, json.JSONDecodeError, UnicodeDecodeError):
+            return default
+    if not isinstance(parsed, Mapping):
+        return default
+    last_dream = parsed.get("last_dream_at_ns")
+    shifts = parsed.get("completed_shifts_since_dream")
+    last_ver = parsed.get("last_version_id")
+    return {
+        "last_dream_at_ns": (
+            int(last_dream)
+            if isinstance(last_dream, int)
+            and not isinstance(last_dream, bool)
+            and last_dream >= 0
+            else 0
+        ),
+        "completed_shifts_since_dream": (
+            int(shifts)
+            if isinstance(shifts, int) and not isinstance(shifts, bool) and shifts >= 0
+            else 0
+        ),
+        "last_version_id": (
+            str(last_ver) if isinstance(last_ver, str) and last_ver.strip() else None
+        ),
+    }
+
+
+def write_dream_state(desk_root: Path, state: Mapping[str, Any]) -> dict[str, Any]:
+    """Persist per-agent Dream state atomically to .harness/versions/dream_state.json (0o600)."""
+    root = desk_root.absolute()
+    last_dream = state.get("last_dream_at_ns", 0)
+    shifts = state.get("completed_shifts_since_dream", 0)
+    last_ver = state.get("last_version_id")
+    normalized: dict[str, Any] = {
+        "last_dream_at_ns": (
+            int(last_dream)
+            if isinstance(last_dream, int)
+            and not isinstance(last_dream, bool)
+            and last_dream >= 0
+            else 0
+        ),
+        "completed_shifts_since_dream": (
+            int(shifts)
+            if isinstance(shifts, int) and not isinstance(shifts, bool) and shifts >= 0
+            else 0
+        ),
+        "last_version_id": (
+            str(last_ver).strip()
+            if isinstance(last_ver, str) and last_ver.strip()
+            else None
+        ),
+    }
+    with desk_lock(root):
+        versions_dir = ensure_private_dir(
+            root / ".harness" / "versions", root_boundary=root
+        )
+        state_path = versions_dir / "dream_state.json"
+        write_text_atomic(
+            root,
+            state_path,
+            json.dumps(normalized, sort_keys=True, separators=(",", ":")) + "\n",
+        )
+    return normalized
+
+
+def increment_completed_shifts_since_dream(desk_root: Path) -> dict[str, Any]:
+    """Increment completed_shifts_since_dream atomically under desk_lock."""
+    root = desk_root.absolute()
+    with desk_lock(root):
+        current = read_dream_state(root)
+        current["completed_shifts_since_dream"] = (
+            int(current.get("completed_shifts_since_dream") or 0) + 1
+        )
+        return write_dream_state(root, current)
+
+
 __all__ = [
     "DAILY_LOG_CAP_MARKER",
     "DAILY_LOG_RE",
@@ -1016,17 +1211,21 @@ __all__ = [
     "desk_lock",
     "ensure_private_dir",
     "file_sha256",
+    "increment_completed_shifts_since_dream",
     "iter_memory_files",
     "list_desk_tree",
     "pattern_subsumes",
+    "read_dream_state",
     "read_private_file",
     "read_text_strict",
     "resolve_contained_path",
+    "scrub_secret_patterns_with_count",
     "strip_invisible_control_chars",
     "validate_daily_log_filename",
     "validate_memory_relpath",
     "validate_safe_name",
     "validate_slug",
+    "write_dream_state",
     "write_private_file",
     "write_text_atomic",
 ]

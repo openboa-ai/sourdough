@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .agent.dreamer import desk_rollback_memory
 from .company import CompanyGateway, CompanyVault, access
 from .company.control_plane import ControlPlaneClient, IpcRefused, default_socket_path
+from .company.memory_index import MemoryIndexStore
 from .errors import LeaseLost
 from .external import TradingDomain
 from .foundation.contracts import CallerPrincipal
@@ -334,6 +336,54 @@ def _cmd_enable_domain(args: argparse.Namespace) -> int:
             conn.close()
 
 
+def _cmd_memory_rollback(args: argparse.Namespace) -> int:
+    store = Path(args.store).absolute()
+    with hold_company_writer(
+        store,
+        args.company_id,
+        lease_directory=Path(args.lease_dir) if args.lease_dir else None,
+    ):
+        conn = connect_sqlite(store)
+        configure_writer_connection(conn)
+        try:
+            agent = access.get_principal(conn, args.company_id, args.agent_id)
+            raw_desk = str(agent.get("desk_path") or "").strip()
+            if not raw_desk:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"Agent {args.agent_id!r} has no assigned Desk",
+                        },
+                        sort_keys=True,
+                    ),
+                    flush=True,
+                )
+                return 1
+            desk_root = Path(raw_desk).absolute()
+            restored = desk_rollback_memory(desk_root, args.version)
+            indexed_files = MemoryIndexStore(store.parent).rebuild_agent_index(
+                args.company_id, args.agent_id, desk_root
+            )
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "company_id": args.company_id,
+                        "agent_id": args.agent_id,
+                        "indexed_files": indexed_files,
+                        **restored,
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            return 0
+        finally:
+            conn.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sourdough")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -410,6 +460,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_dom.add_argument("--domain", required=True)
     p_dom.add_argument("--lease-dir", default=None)
     p_dom.set_defaults(func=_cmd_enable_domain)
+
+    p_rb = sub.add_parser(
+        "memory-rollback",
+        help="Roll back an employee Desk operational memory to a prior Dream version snapshot",
+    )
+    p_rb.add_argument("store")
+    p_rb.add_argument("--company-id", "--company", dest="company_id", required=True)
+    p_rb.add_argument("--agent-id", "--agent", dest="agent_id", required=True)
+    p_rb.add_argument("--version", required=True)
+    p_rb.add_argument("--lease-dir", default=None)
+    p_rb.set_defaults(func=_cmd_memory_rollback)
 
     return parser
 

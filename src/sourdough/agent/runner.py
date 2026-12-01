@@ -23,6 +23,7 @@ from ..foundation.contracts import (
 )
 from .adapters.registry import AdapterRegistry, build_default_adapter_registry
 from .desk import LocalDeskHandle
+from .dreamer import DreamRunner
 from .sessions import record_session_turn, resolve_session_route
 
 
@@ -170,6 +171,15 @@ class AgentRunner:
             self._active_cancels[item.run_id] = cancel_event
 
         try:
+            if item.topic == "system:dream_due":
+                return DreamRunner().run_dream_shift(
+                    item=item,
+                    desk=desk,
+                    binding=binding,
+                    adapter_registry=self._registry,
+                    cancel_event=cancel_event,
+                )
+
             stable_prefix, _raw_prefix_hash = desk.materialize_prefix()
             capabilities = gateway.list_capabilities()
             stable_prefix_sha256 = _compute_stable_prefix_sha256(

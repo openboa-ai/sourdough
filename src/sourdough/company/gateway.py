@@ -660,6 +660,70 @@ _CORE_ACTIONS: dict[str, _CoreActionDef] = {
             },
         )
     ),
+    "skill.propose": _CoreActionDef(
+        CapabilitySpec(
+            action="skill.propose",
+            description=(
+                "Propose a shared company or project skill (ADD, PATCH, or DEPRECATE) "
+                "for Board approval with redaction and canonical SKILL.md rendering."
+            ),
+            hints=ActionHints(read_only=False),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "delta_kind": {
+                        "type": "string",
+                        "enum": ["ADD", "PATCH", "DEPRECATE"],
+                    },
+                    "audience_scope": {
+                        "type": "string",
+                        "enum": ["company", "project"],
+                    },
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "instructions": {"type": "string"},
+                    "source_episode_refs": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "negative_triggers": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "falsification_criteria": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                },
+                "required": [
+                    "slug",
+                    "delta_kind",
+                    "audience_scope",
+                    "title",
+                    "description",
+                ],
+            },
+        )
+    ),
+    "skill.rollback": _CoreActionDef(
+        CapabilitySpec(
+            action="skill.rollback",
+            description=(
+                "Roll back or quarantine a shared skill artifact using exact expected_revision CAS."
+            ),
+            hints=ActionHints(read_only=False, destructive=True),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "expected_revision": {"type": "integer", "minimum": 1},
+                    "reason": {"type": "string"},
+                },
+                "required": ["slug", "expected_revision", "reason"],
+            },
+        )
+    ),
     "domain.projection.read": _CoreActionDef(
         CapabilitySpec(
             action="domain.projection.read",
@@ -2178,10 +2242,22 @@ class CompanyGateway:
                         decision=str(args["decision"]),
                         resolution=args.get("resolution"),
                         ttl_seconds=args.get("ttl_seconds"),
+                        artifact_dir=self._artifact_dir,
                         now_ns=now_ns,
                     )
                     if apr.get("resolution") and apr["resolution"].get("grant_id"):
                         sync_principals.append(str(apr["requester_id"]))
+                    if (
+                        apr.get("resolution")
+                        and isinstance(apr["resolution"].get("artifact_id"), str)
+                        and str(apr["resolution"]["artifact_id"]).startswith("skill:")
+                    ):
+                        for ag in access.list_principals(
+                            self._conn, company_id, kind="agent", status="active"
+                        ):
+                            pid = str(ag["principal_id"])
+                            if pid not in sync_principals:
+                                sync_principals.append(pid)
                     data = {"approval": apr}
                 elif action == "approval.list":
                     all_approvals = interactions.list_approvals(
@@ -2428,6 +2504,63 @@ class CompanyGateway:
                             prefix=prefix,
                             limit=limit,
                         )
+                elif action == "skill.propose":
+                    desk_raw = principal.get("desk_path")
+                    desk_root = Path(str(desk_raw)).absolute() if desk_raw else None
+                    run_ctx = (
+                        inbox.get_active_run_context(
+                            self._conn, company_id, actor.run_id
+                        )
+                        if actor.kind == "agent" and actor.run_id
+                        else None
+                    )
+                    apr = interactions.propose_skill_artifact(
+                        self._conn,
+                        company_id,
+                        requester_id=actor.principal_id,
+                        slug=str(args["slug"]),
+                        delta_kind=str(args["delta_kind"]),
+                        audience_scope=str(args["audience_scope"]),
+                        title=str(args["title"]),
+                        description=str(args["description"]),
+                        instructions=str(args.get("instructions") or ""),
+                        source_episode_refs=args.get("source_episode_refs") or (),
+                        negative_triggers=args.get("negative_triggers") or (),
+                        falsification_criteria=args.get("falsification_criteria") or (),
+                        scrub_fn=self._vault.scrub_text,
+                        desk_root=desk_root,
+                        store_dir=self._store_dir,
+                        correlation_id=(
+                            str(run_ctx["correlation_id"])
+                            if run_ctx is not None
+                            else None
+                        ),
+                        causation_id=(
+                            str(run_ctx["event_id"]) if run_ctx is not None else None
+                        ),
+                        loop_depth=(
+                            int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                        ),
+                        now_ns=now_ns,
+                    )
+                    data = {"approval": apr}
+                elif action == "skill.rollback":
+                    rb = interactions.rollback_skill_artifact(
+                        self._conn,
+                        company_id,
+                        slug=str(args["slug"]),
+                        expected_revision=int(args["expected_revision"]),
+                        actor_id=actor.principal_id,
+                        reason=str(args["reason"]),
+                        now_ns=now_ns,
+                    )
+                    for ag in access.list_principals(
+                        self._conn, company_id, kind="agent", status="active"
+                    ):
+                        pid = str(ag["principal_id"])
+                        if pid not in sync_principals:
+                            sync_principals.append(pid)
+                    data = rb
                 elif action == "domain.projection.read":
                     # Validate required arguments inside tx; execute projection reader strictly
                     # outside _write_tx() / _db_lock below so outbound quote I/O never blocks Pause.
@@ -3600,6 +3733,8 @@ class CompanyGateway:
             return ("subscription:*", "domain:subscription")
         if action.startswith("desk."):
             return (f"desk:{actor.principal_id}",)
+        if action.startswith("skill."):
+            return ("skill:*", "domain:skill")
         if action.startswith("channel."):
             return ("channel:*", "domain:channel")
         if action.startswith("artifact."):
@@ -3744,6 +3879,8 @@ class CompanyGateway:
             derived = str(args.get("scope_ref") or "company:all")
         elif action.startswith("desk."):
             derived = f"desk:{actor.principal_id}"
+        elif action.startswith("skill.") and args.get("slug"):
+            derived = f"skill:{args['slug']}"
         elif action == "domain.projection.read" and args.get("domain_name"):
             derived = f"domain:{args['domain_name']}"
         elif "." in action:

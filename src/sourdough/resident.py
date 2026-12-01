@@ -28,9 +28,11 @@ from .company import (
     WebBridgeInfo,
     access,
     default_socket_path,
+    dreaming,
     events,
     inbox,
     ledger,
+    llm_proxy,
     timers,
     workplace,
 )
@@ -315,7 +317,7 @@ class ResidentCompanyService:
                     return False
                 with self._lock:
                     try:
-                        inbox.verify_active_run(
+                        active_run = inbox.verify_active_run(
                             self._conn,
                             cid,
                             principal_id=agent_id,
@@ -332,6 +334,14 @@ class ResidentCompanyService:
                             or not str(binding_dict.get("model") or "").strip()
                         ):
                             return False
+                        if (
+                            str(active_run.get("topic") or "") == dreaming.DREAM_TOPIC
+                            and int(active_run.get("priority_tier") or 0) == 4
+                        ):
+                            binding_dict["dream_adapter"] = "company_proxy"
+                            binding_dict["dream_model"] = llm_proxy.resolve_dream_model(
+                                str(binding_dict.get("provider") or "")
+                            )
                         return binding_dict
                     except Exception:  # noqa: BLE001
                         return False
@@ -477,6 +487,17 @@ class ResidentCompanyService:
                         now_ns=ts,
                     )
                     self._events_routed += enqueued
+                    dream_agent = dreaming.maybe_enqueue_dream(
+                        self.conn,
+                        self._company_id,
+                        now_ns=ts,
+                        has_vault_key_fn=lambda prov: llm_proxy.vault_has_provider_key(
+                            self._vault, prov
+                        ),
+                    )
+                    if dream_agent is not None:
+                        enqueued += 1
+                        self._events_routed += 1
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
                 self._last_tick_at_ns = ts

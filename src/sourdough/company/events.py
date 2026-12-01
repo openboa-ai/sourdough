@@ -405,8 +405,11 @@ def _event_priority(
     *,
     actor_id: str | None,
     is_directly_addressed: bool,
+    topic: str = "",
 ) -> int:
-    """0 = Board directive, 1 = directly addressed (DM / @mention / personal timer / approval), 2 = broadcast."""
+    """0 = Board directive, 1 = directly addressed, 2 = broadcast, 4 = idle background Dream."""
+    if topic == "system:dream_due":
+        return 4
     if actor_id:
         actor = find_principal(conn, company_id, actor_id)
         if actor is not None and actor["kind"] == "board":
@@ -544,6 +547,7 @@ class EventBus:
                     company_id,
                     actor_id=str(ev_actor) if ev_actor is not None else None,
                     is_directly_addressed=is_addressed,
+                    topic=ev_topic,
                 )
                 res = enqueue_fn(
                     conn,
