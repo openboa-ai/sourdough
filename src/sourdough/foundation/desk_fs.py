@@ -24,6 +24,11 @@ from pathlib import Path
 from time import time_ns
 from typing import Any, Literal
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
 from . import fs_guard, patterns, scrubbing
 
@@ -68,9 +73,81 @@ MEMORY_SUMMARY_NOTICE = (
 )
 
 _DESK_LOCKS_GUARD = threading.Lock()
-_DESK_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
+_DESK_LOCKS: weakref.WeakValueDictionary[str, _CrossProcessDeskLock] = (
     weakref.WeakValueDictionary()
 )
+
+
+class _CrossProcessDeskLock:
+    """Reentrant thread + canonical cross-process OS flock anchored at <desk_root>/.harness/.desk.lock."""
+
+    def __init__(self, resolved_root: Path) -> None:
+        self._root = resolved_root
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fd: int | None = None
+
+    def acquire(self) -> bool:
+        self._rlock.acquire()
+        if self._depth == 0:
+            try:
+                if (
+                    fcntl is not None
+                    and self._root.exists()
+                    and not self._root.is_symlink()
+                    and self._root.is_dir()
+                ):
+                    harness_dir = self._root / ".harness"
+                    if harness_dir.is_symlink():
+                        raise DomainRefused(
+                            f"Symlinked .harness directory rejected under Desk: {self._root}"
+                        )
+                    ensure_private_dir(harness_dir, root_boundary=self._root)
+                    lock_path = harness_dir / ".desk.lock"
+                    if lock_path.is_symlink():
+                        raise DomainRefused(
+                            f"Symlinked Desk lock file rejected: {lock_path}"
+                        )
+                    flags = os.O_RDWR | os.O_CREAT | _O_NOFOLLOW
+                    fd = os.open(lock_path, flags, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    self._fd = fd
+            except BaseException:
+                self._rlock.release()
+                raise
+        self._depth += 1
+        return True
+
+    def release(self) -> None:
+        if self._depth <= 0:
+            self._rlock.release()
+            return
+        self._depth -= 1
+        fd_to_close: int | None = None
+        if self._depth == 0 and self._fd is not None:
+            fd_to_close = self._fd
+            self._fd = None
+        try:
+            if fd_to_close is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd_to_close)
+        finally:
+            self._rlock.release()
+
+    def __enter__(self) -> _CrossProcessDeskLock:
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
 
 _MEMORY_SUBDIR_KINDS: Mapping[str, str] = {
     "topics": "topic",
@@ -90,13 +167,14 @@ _normalize_relpath_parts = fs_guard.normalize_relpath_parts
 _read_regular_bytes_nolock = fs_guard.read_regular_bytes_nolock
 
 
-def desk_lock(desk_root: Path) -> threading.RLock:
-    """Return the process-local reentrant lock for a resolved desk_root."""
-    key = str(desk_root.resolve())
+def desk_lock(desk_root: Path) -> _CrossProcessDeskLock:
+    """Return the reentrant thread + cross-process lock for a resolved desk_root."""
+    resolved = desk_root.resolve()
+    key = str(resolved)
     with _DESK_LOCKS_GUARD:
         lock = _DESK_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _CrossProcessDeskLock(resolved)
             _DESK_LOCKS[key] = lock
         return lock
 

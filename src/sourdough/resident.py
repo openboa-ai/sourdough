@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import sqlite3
 import threading
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,7 @@ from .company import (
     CompanyVault,
     WebBridgeInfo,
     access,
+    bundles,
     default_socket_path,
     dreaming,
     events,
@@ -37,6 +39,7 @@ from .company import (
     timers,
     workplace,
 )
+from .company.memory_index import MemoryIndexStore
 from .errors import DomainRefused
 from .external import (
     HttpConnector,
@@ -45,6 +48,7 @@ from .external import (
     TradingDomain,
     build_quote_provider_from_spec,
 )
+from .foundation import desk_fs, portability
 from .foundation.contracts import Connector, Domain
 from .foundation.logging_utils import get_logger, log_scrubbed, scrub_log_text
 from .foundation.storage import (
@@ -53,6 +57,7 @@ from .foundation.storage import (
     connect_sqlite,
     hold_company_writer,
     initialize_core_schema,
+    scoped_reader,
     store_identity_key,
     write_tx,
 )
@@ -827,8 +832,255 @@ def found_company_store(
             conn.close()
 
 
+def export_company_bundle_store(
+    *,
+    store_path: Path,
+    company_id: str,
+    output_path: Path,
+    include_curated_memory: bool = False,
+    lease_dir: Path | None = None,
+    vault: CompanyVault | None = None,
+) -> dict[str, Any]:
+    """Cross-process serialized export of a company's portable template bundle from an existing store."""
+    resolved = store_path.absolute()
+    if not resolved.exists() or resolved.is_symlink() or not resolved.is_file():
+        raise DomainRefused(f"Company store SQLite file not found: {resolved}")
+    out_target = output_path.absolute()
+    if out_target.is_symlink():
+        raise DomainRefused(
+            f"Refusing to write portable bundle to symlink: {out_target}"
+        )
+    store_real = resolved.resolve()
+    store_dir_real = store_real.parent
+    out_real = out_target.parent.resolve() / out_target.name
+    if out_real == store_dir_real or store_dir_real in out_real.parents:
+        raise DomainRefused(
+            f"Bundle output path must lie outside the source store directory: {out_target}"
+        )
+    effective_vault = vault or CompanyVault(use_keychain=False)
+    # Acquire the exclusive cross-process WriterLease before snapshotting SQLite, artifacts,
+    # and Desk scope manifests so no concurrent resident writer can interleave private notes.
+    with hold_company_writer(resolved, company_id, lease_directory=lease_dir):
+        with scoped_reader(resolved) as conn:
+            return bundles.export_company_bundle(
+                conn,
+                company_id,
+                store_dir=resolved.parent,
+                output_path=out_target,
+                include_curated_memory=include_curated_memory,
+                vault=effective_vault,
+            )
+
+
+def import_company_bundle_store(
+    *,
+    bundle_path: Path,
+    store_path: Path,
+    company_name: str | None = None,
+    company_id: str | None = None,
+    initial_capital_minor: int = 0,
+    runtime_binding_override: Mapping[str, Any] | None = None,
+    import_curated_memory: bool = True,
+    timer_interval_seconds: int = workplace.DEFAULT_TIMER_INTERVAL_SECONDS,
+    lease_dir: Path | None = None,
+    vault: CompanyVault | None = None,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Verify an untrusted portable bundle ZIP and hydrate a brand-new company store with Desks & FTS5."""
+    effective_vault = vault or CompanyVault(use_keychain=False)
+    manifest, decoded_files = portability.read_and_verify_portable_bundle_zip(
+        bundle_path, scrub_fn=effective_vault.scrub_text
+    )
+
+    resolved = store_path.absolute()
+    if resolved.exists() or resolved.is_symlink():
+        raise DomainRefused(
+            f"Target store already exists; refusing to overwrite: {resolved}"
+        )
+    store_dir = resolved.parent
+    if store_dir.is_symlink():
+        raise DomainRefused(
+            f"Target store directory must not be a symlink: {store_dir}"
+        )
+    store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    with hold_company_writer(
+        resolved, company_id or "bundle-import", lease_directory=lease_dir
+    ):
+        # Recheck destination store state strictly under the acquired writer lease so
+        # concurrent invocations never clean up or overwrite another owner's store.
+        if resolved.exists() or resolved.is_symlink():
+            raise DomainRefused(
+                f"Target store already exists; refusing to overwrite: {resolved}"
+            )
+        for sub in ("desks", "artifacts"):
+            sub_path = store_dir / sub
+            if sub_path.is_symlink() or (sub_path.exists() and any(sub_path.iterdir())):
+                raise DomainRefused(
+                    f"Target store directory already contains non-empty {sub}/; use a clean directory"
+                )
+
+        had_desks = (store_dir / "desks").exists()
+        had_artifacts = (store_dir / "artifacts").exists()
+        indexes_root = store_dir / ".sourdough-indexes"
+        had_indexes_root = indexes_root.exists()
+        index_cleanup: dict[str, Any] = {
+            "db_path": None,
+            "had_company_dir": True,
+            "had_db_file": True,
+        }
+
+        def _cleanup_partial() -> None:
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(f"{resolved}{suffix}")
+                try:
+                    if p.exists() and not p.is_symlink():
+                        p.unlink()
+                except OSError:
+                    pass
+            idx_db = index_cleanup["db_path"]
+            if idx_db is not None and not index_cleanup["had_db_file"]:
+                for suffix in ("", "-wal", "-shm"):
+                    p = Path(f"{idx_db}{suffix}")
+                    try:
+                        if p.exists() and not p.is_symlink():
+                            p.unlink()
+                    except OSError:
+                        pass
+                company_dir = idx_db.parent
+                if (
+                    not index_cleanup["had_company_dir"]
+                    and company_dir.exists()
+                    and not company_dir.is_symlink()
+                ):
+                    shutil.rmtree(company_dir, ignore_errors=True)
+                if (
+                    not had_indexes_root
+                    and indexes_root.exists()
+                    and not indexes_root.is_symlink()
+                ):
+                    try:
+                        if not any(indexes_root.iterdir()):
+                            indexes_root.rmdir()
+                    except OSError:
+                        pass
+            for subdir_name, existed_empty in (
+                ("desks", had_desks),
+                ("artifacts", had_artifacts),
+            ):
+                sub_dir = store_dir / subdir_name
+                if not sub_dir.exists() or sub_dir.is_symlink():
+                    continue
+                if not existed_empty:
+                    shutil.rmtree(sub_dir, ignore_errors=True)
+                else:
+                    for child in list(sub_dir.iterdir()):
+                        try:
+                            if child.is_symlink() or child.is_file():
+                                child.unlink()
+                            elif child.is_dir():
+                                shutil.rmtree(child, ignore_errors=True)
+                        except OSError:
+                            pass
+
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = connect_sqlite(resolved)
+            configure_writer_connection(conn)
+            initialize_core_schema(conn)
+            with write_tx(conn):
+                hydrated = bundles.hydrate_company_from_bundle(
+                    conn,
+                    manifest=manifest,
+                    decoded_files=decoded_files,
+                    store_dir=store_dir,
+                    company_name_override=company_name,
+                    company_id=company_id,
+                    initial_capital_minor=initial_capital_minor,
+                    runtime_binding_override=runtime_binding_override,
+                    timer_interval_seconds=timer_interval_seconds,
+                    now_ns=now_ns,
+                )
+
+            cid = str(hydrated["company_id"])
+            curated_map = hydrated["curated_memory_by_agent"]
+            imported_memory_files = 0
+            mem_store = MemoryIndexStore(store_dir)
+            projected_desks: list[tuple[str, Path]] = []
+
+            for pid in hydrated["agent_ids"]:
+                spec = workplace.build_desk_projection_spec(
+                    conn,
+                    cid,
+                    pid,
+                    installed_domains=(),
+                    domain_skills={},
+                    store_dir=store_dir,
+                )
+                desk_root = spec["desk_root"]
+                project_desk_files(
+                    desk_root,
+                    company_name=spec["company_name"],
+                    agent_id=spec["agent_id"],
+                    display_name=spec["display_name"],
+                    title=spec["title"],
+                    role_names=spec["role_names"],
+                    installed_domains=spec["installed_domains"],
+                    domain_skills=spec["domain_skills"],
+                    company_charter=spec["company_charter"],
+                )
+                if import_curated_memory:
+                    agent_files = curated_map.get(pid) or {}
+                    for relpath, content in sorted(agent_files.items()):
+                        desk_fs.write_private_file(
+                            desk_root,
+                            relpath,
+                            content,
+                            mode="replace",
+                            scrub_fn=effective_vault.scrub_text_with_count,
+                        )
+                        imported_memory_files += 1
+                projected_desks.append((pid, desk_root))
+
+            clean_cid = desk_fs.validate_safe_name(cid, "company_id")
+            company_idx_dir = indexes_root / clean_cid
+            company_idx_db = company_idx_dir / "memory_fts.sqlite"
+            index_cleanup["had_company_dir"] = company_idx_dir.exists()
+            index_cleanup["had_db_file"] = company_idx_db.exists()
+            index_cleanup["db_path"] = company_idx_db
+            for pid, desk_root in projected_desks:
+                mem_store.rebuild_agent_index(cid, pid, desk_root)
+
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return {
+                "company_id": cid,
+                "company_name": hydrated["company_name"],
+                "board_id": hydrated["board_id"],
+                "founder_id": hydrated["founder_id"],
+                "agent_ids": list(hydrated["agent_ids"]),
+                "custom_roles": list(hydrated["custom_roles"]),
+                "installed_skills": list(hydrated["installed_skills"]),
+                "imported_curated_memory_files": imported_memory_files,
+                "store": str(resolved),
+            }
+        except BaseException:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                conn = None
+            _cleanup_partial()
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
+
 __all__ = [
     "ResidentCompanyService",
     "ResidentRuntimeInfo",
+    "export_company_bundle_store",
     "found_company_store",
+    "import_company_bundle_store",
 ]

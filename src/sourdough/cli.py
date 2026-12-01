@@ -26,7 +26,12 @@ from .foundation.storage import (
     scoped_reader,
     store_identity_key,
 )
-from .resident import ResidentCompanyService, found_company_store
+from .resident import (
+    ResidentCompanyService,
+    export_company_bundle_store,
+    found_company_store,
+    import_company_bundle_store,
+)
 
 
 def _cmd_found(args: argparse.Namespace) -> int:
@@ -389,6 +394,54 @@ def _cmd_memory_rollback(args: argparse.Namespace) -> int:
             conn.close()
 
 
+def _cmd_export_bundle(args: argparse.Namespace) -> int:
+    summary = export_company_bundle_store(
+        store_path=Path(args.store),
+        company_id=args.company_id,
+        output_path=Path(args.output),
+        include_curated_memory=bool(args.include_curated_memory),
+        lease_dir=Path(args.lease_dir) if args.lease_dir else None,
+    )
+    print(json.dumps({"ok": True, **summary}, sort_keys=True), flush=True)
+    return 0
+
+
+def _cmd_import_bundle(args: argparse.Namespace) -> int:
+    binding_override: dict[str, str] | None = None
+    if args.provider or args.model or args.adapter:
+        if not (args.provider and args.model and args.adapter):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "Runtime override requires --provider, --model, and --adapter together",
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            return 1
+        binding_override = {
+            "provider": args.provider,
+            "model": args.model,
+            "adapter": args.adapter,
+            "profile_id": args.profile_id,
+        }
+    summary = import_company_bundle_store(
+        bundle_path=Path(args.bundle),
+        store_path=Path(args.store),
+        company_name=args.company_name,
+        company_id=args.company_id,
+        initial_capital_minor=args.initial_capital_minor,
+        runtime_binding_override=binding_override,
+        import_curated_memory=not bool(args.skip_curated_memory),
+        timer_interval_seconds=args.timer_seconds,
+        lease_dir=Path(args.lease_dir) if args.lease_dir else None,
+    )
+    print(json.dumps({"ok": True, **summary}, sort_keys=True), flush=True)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sourdough")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -481,6 +534,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--version", required=True)
     p_rb.add_argument("--lease-dir", default=None)
     p_rb.set_defaults(func=_cmd_memory_rollback)
+
+    p_exp = sub.add_parser(
+        "export-bundle",
+        help="Export a company's portable organizational template into an integrity-checked ZIP bundle",
+    )
+    p_exp.add_argument("store")
+    p_exp.add_argument("--company-id", "--company", dest="company_id", required=True)
+    p_exp.add_argument("--output", "-o", required=True)
+    p_exp.add_argument(
+        "--include-curated-memory",
+        action="store_true",
+        help="Opt in to exporting company-scoped curated memory (MEMORY.md and memory/{topics,procedures}/*.md)",
+    )
+    p_exp.add_argument("--lease-dir", default=None)
+    p_exp.set_defaults(func=_cmd_export_bundle)
+
+    p_imp = sub.add_parser(
+        "import-bundle",
+        help="Verify and import a portable company bundle ZIP into a brand-new company store",
+    )
+    p_imp.add_argument("bundle")
+    p_imp.add_argument("--store", required=True)
+    p_imp.add_argument("--company-name", default=None)
+    p_imp.add_argument("--company-id", default=None)
+    p_imp.add_argument("--initial-capital-minor", type=int, default=0)
+    p_imp.add_argument("--timer-seconds", type=int, default=900)
+    p_imp.add_argument("--provider", default=None)
+    p_imp.add_argument("--model", default=None)
+    p_imp.add_argument("--adapter", default=None)
+    p_imp.add_argument("--profile-id", default="default")
+    p_imp.add_argument("--skip-curated-memory", action="store_true")
+    p_imp.add_argument("--lease-dir", default=None)
+    p_imp.set_defaults(func=_cmd_import_bundle)
 
     return parser
 
