@@ -27,7 +27,7 @@ from ..foundation.contracts import (
     RuntimeBinding,
 )
 from ..foundation.logging_utils import get_logger, log_scrubbed
-from ..foundation.storage.db import write_tx
+from ..foundation.storage.db import store_dir_from_connection, write_tx
 from .access import activate_pause, get_principal, is_paused
 from .ledger import company_cash_balance, inference_spend_minor, settle_provider_cost
 from .memory_index import MemoryIndexStore, append_shift_episode
@@ -775,7 +775,11 @@ class CompanyDispatcher:
         """Fault-isolated Zone 2 post-shift finalizer: (1) episode append, (2) FTS5 sync, (3) Dream counter."""
         if not raw_desk_path:
             return
-        resolved_store_dir = self._store_dir or desk_path.parent.parent
+        resolved_store_dir = (
+            self._store_dir
+            or store_dir_from_connection(self._conn)
+            or desk_path.parent.parent
+        )
         vault = self._vault
         if vault is None:
             gw_vault = getattr(self._gateway, "vault", None)
@@ -966,7 +970,17 @@ class CompanyDispatcher:
                 return None
 
         raw_desk_path = str(principal.get("desk_path") or "").strip()
-        desk_path = Path(raw_desk_path).absolute() if raw_desk_path else None
+        effective_store_dir = self._store_dir or store_dir_from_connection(self._conn)
+        desk_path: Path | None = None
+        if raw_desk_path:
+            try:
+                desk_path = desk_fs.resolve_desk_root(
+                    effective_store_dir,
+                    raw_desk_path,
+                    principal_id=item.agent_id,
+                )
+            except DomainRefused:
+                desk_path = None
         actor = CallerPrincipal(
             company_id=self._company_id,
             principal_id=item.agent_id,

@@ -71,7 +71,9 @@ def run_smoke(
         cid = str(founded["company"]["principal_id"])
         board_id = str(founded["board"]["principal_id"])
         founder_id = str(founded["founder"]["principal_id"])
-        founder_desk = Path(str(founded["founder"]["desk_path"])).absolute()
+        founder_desk = desk_fs.resolve_desk_root(
+            root, str(founded["founder"]["desk_path"]), principal_id=founder_id
+        )
         board = CallerPrincipal(company_id=cid, principal_id=board_id, kind="board")
 
         if dry_run:

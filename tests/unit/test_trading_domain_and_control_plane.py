@@ -25,6 +25,7 @@ from sourdough.company import (
     inbox,
     timers,
 )
+from sourdough.foundation import desk_fs
 from sourdough.foundation.contracts import CallerPrincipal
 from sourdough.foundation.storage import write_tx
 from sourdough.resident import ResidentCompanyService, found_company_store
@@ -321,7 +322,9 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                 assert claimed is not None
                 item, _ = claimed
                 founder = access.get_principal(service.conn, cid, founder_id)
-                desk_root = Path(founder["desk_path"])
+                desk_root = desk_fs.resolve_desk_root(
+                    root, str(founder["desk_path"]), principal_id=founder_id
+                )
                 project_desk_files(
                     desk_root,
                     company_name="MCP Bridge Co",

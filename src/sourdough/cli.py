@@ -16,6 +16,7 @@ from .company.control_plane import ControlPlaneClient, IpcRefused, default_socke
 from .company.memory_index import MemoryIndexStore
 from .errors import LeaseLost
 from .external import TradingDomain
+from .foundation import desk_fs
 from .foundation.contracts import CallerPrincipal
 from .foundation.logging_utils import configure_logging
 from .foundation.storage import (
@@ -362,7 +363,9 @@ def _cmd_memory_rollback(args: argparse.Namespace) -> int:
                     flush=True,
                 )
                 return 1
-            desk_root = Path(raw_desk).absolute()
+            desk_root = desk_fs.resolve_desk_root(
+                store.parent, raw_desk, principal_id=args.agent_id
+            )
             restored = desk_rollback_memory(desk_root, args.version)
             indexed_files = MemoryIndexStore(store.parent).rebuild_agent_index(
                 args.company_id, args.agent_id, desk_root

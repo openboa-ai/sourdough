@@ -52,6 +52,7 @@ _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
     "grant.issue": "grant.issue",
     "grant.revoke": "grant.revoke",
     "role.create": "role.create",
+    "skill.rollback": "skill.rollback",
 }
 
 
@@ -394,7 +395,9 @@ class CompanyDaemon:
                 with scoped_reader(self._store_path) as rconn:
                     if name == "agents-graph":
                         payload = projections.build_agents_graph_projection(
-                            rconn, self._company_id
+                            rconn,
+                            self._company_id,
+                            store_dir=self._store_path.parent,
                         )
                     elif name in ("agent-detail", "agents"):
                         agent_id = (
@@ -411,7 +414,10 @@ class CompanyDaemon:
                             )
                             return
                         payload = projections.build_agent_detail_projection(
-                            rconn, self._company_id, agent_id
+                            rconn,
+                            self._company_id,
+                            agent_id,
+                            store_dir=self._store_path.parent,
                         )
                     elif name == "messages":
                         payload = projections.build_messages_projection(
@@ -430,6 +436,7 @@ class CompanyDaemon:
                             rconn,
                             self._company_id,
                             artifact_dir=self._store_path.parent / "artifacts",
+                            store_dir=self._store_path.parent,
                         )
                     elif name in ("pauses", "restrictions"):
                         payload = projections.build_pauses_projection(

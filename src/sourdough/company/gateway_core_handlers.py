@@ -393,6 +393,10 @@ def _handle_artifact_publish(ctx: CoreDispatchContext) -> CoreDispatchResult:
         raise DomainRefused(
             "Shared skills must be proposed via skill.propose rather than artifact.publish"
         )
+    desk_raw = ctx.principal.get("desk_path")
+    desk_root = (
+        desk_fs.resolve_desk_root(ctx.store_dir, str(desk_raw)) if desk_raw else None
+    )
     art = interactions.publish_artifact(
         ctx.conn,
         ctx.company_id,
@@ -405,6 +409,8 @@ def _handle_artifact_publish(ctx: CoreDispatchContext) -> CoreDispatchResult:
         published_from_desk_hash=ctx.args.get("published_from_desk_hash"),
         artifact_dir=ctx.artifact_dir,
         scrub_fn=ctx.vault.scrub_text,
+        desk_root=desk_root,
+        store_dir=ctx.store_dir,
         now_ns=ctx.now_ns,
     )
     return CoreDispatchResult(data={"artifact": art})
@@ -749,6 +755,7 @@ def _handle_skill_propose(ctx: CoreDispatchContext) -> CoreDispatchResult:
         slug=str(ctx.args["slug"]),
         delta_kind=str(ctx.args["delta_kind"]),
         audience_scope=str(ctx.args["audience_scope"]),
+        channel_id=ctx.args.get("channel_id"),
         title=str(ctx.args["title"]),
         description=str(ctx.args["description"]),
         instructions=str(ctx.args.get("instructions") or ""),

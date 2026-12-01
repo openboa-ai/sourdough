@@ -95,8 +95,14 @@ class DreamingAndProceduresTests(unittest.TestCase):
         self.board_id = boot["board"]["principal_id"]
         self.founder_id = boot["founder"]["principal_id"]
         self.analyst_id = emp["principal"]["principal_id"]
-        self.founder_desk = Path(str(boot["founder"]["desk_path"])).absolute()
-        self.analyst_desk = Path(str(emp["principal"]["desk_path"])).absolute()
+        self.founder_desk = desk_fs.resolve_desk_root(
+            self.root, str(boot["founder"]["desk_path"]), principal_id=self.founder_id
+        )
+        self.analyst_desk = desk_fs.resolve_desk_root(
+            self.root,
+            str(emp["principal"]["desk_path"]),
+            principal_id=self.analyst_id,
+        )
         self.board = CallerPrincipal(
             company_id=self.cid, principal_id=self.board_id, kind="board"
         )
@@ -401,7 +407,9 @@ class DreamingAndProceduresTests(unittest.TestCase):
 
         cid = boot["company"]["principal_id"]
         founder_id = boot["founder"]["principal_id"]
-        founder_desk = Path(str(boot["founder"]["desk_path"])).absolute()
+        founder_desk = desk_fs.resolve_desk_root(
+            proxy_root, str(boot["founder"]["desk_path"]), principal_id=founder_id
+        )
         desk_fs.write_private_file(
             founder_desk, "MEMORY.md", "# Index\n- Keep discipline\n"
         )

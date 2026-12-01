@@ -14,7 +14,13 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
-from ...foundation.desk_fs import MEMORY_SUMMARY_NOTICE, collect_memory_summary
+from ...errors import DomainRefused
+from ...foundation.desk_fs import (
+    MEMORY_SUMMARY_NOTICE,
+    collect_memory_summary,
+    resolve_desk_root,
+)
+from ...foundation.storage.db import store_dir_from_connection
 from .. import access, events, inbox, interactions, ledger, timers
 from ..gateway import CompanyGateway
 from .protocol import CONTROL_PLANE_VERSION
@@ -22,7 +28,11 @@ from .protocol import CONTROL_PLANE_VERSION
 _AVATAR_VARIANTS = ("cobalt", "amber", "emerald", "plum", "coral", "teal")
 
 
-def _safe_memory_summary(desk_path: Any) -> dict[str, Any]:
+def _safe_memory_summary(
+    desk_path: Any,
+    *,
+    store_dir: Path | None = None,
+) -> dict[str, Any]:
     raw = str(desk_path or "").strip()
     if not raw:
         return {
@@ -34,7 +44,19 @@ def _safe_memory_summary(desk_path: Any) -> dict[str, Any]:
             "last_dream_at_ns": None,
             "notice": MEMORY_SUMMARY_NOTICE,
         }
-    return collect_memory_summary(Path(raw))
+    try:
+        resolved = resolve_desk_root(store_dir, raw)
+    except DomainRefused:
+        return {
+            "file_count": 0,
+            "total_bytes": 0,
+            "memory_md_lines": 0,
+            "memory_md_bytes": 0,
+            "last_episode_date": None,
+            "last_dream_at_ns": None,
+            "notice": MEMORY_SUMMARY_NOTICE,
+        }
+    return collect_memory_summary(resolved)
 
 
 def _avatar_for_agent(agent_id: str, index: int) -> str:
@@ -185,6 +207,7 @@ def build_meta_payload(
             "grant.issue": ["1"],
             "grant.revoke": ["1"],
             "role.create": ["1"],
+            "skill.rollback": ["1"],
         },
         "resident_health": dict(resident_health) if resident_health else None,
     }
@@ -193,9 +216,16 @@ def build_meta_payload(
 def build_agents_graph_projection(
     conn: sqlite3.Connection,
     company_id: str,
+    *,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else store_dir_from_connection(conn)
+    )
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
     paused_agent_scopes = {
@@ -307,7 +337,9 @@ def build_agents_graph_projection(
                 "timers": agent_timers,
                 "subscriptions": agent_subs,
                 "monthly_budget_minor": 0,
-                "memory_summary": _safe_memory_summary(agent.get("desk_path")),
+                "memory_summary": _safe_memory_summary(
+                    agent.get("desk_path"), store_dir=effective_store_dir
+                ),
                 "published_count": artifacts_by_author.get(aid, 0),
                 "grant_scope": ", ".join(agent_roles) or "direct",
             }
@@ -348,9 +380,16 @@ def build_agent_detail_projection(
     conn: sqlite3.Connection,
     company_id: str,
     agent_id: str,
+    *,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else store_dir_from_connection(conn)
+    )
     agent = access.get_principal(conn, company_id, agent_id)
     active_pauses = access.list_active_pauses(conn, company_id)
     company_paused = any(p["scope_ref"] == "company:all" for p in active_pauses)
@@ -400,7 +439,9 @@ def build_agent_detail_projection(
         waiting_row=waiting,
     )
     binding = agent.get("runtime_binding") or {}
-    mem_summary = _safe_memory_summary(agent.get("desk_path"))
+    mem_summary = _safe_memory_summary(
+        agent.get("desk_path"), store_dir=effective_store_dir
+    )
     principals_by_id = {
         str(p["principal_id"]): str(p["display_name"])
         for p in access.list_principals(conn, company_id)
@@ -825,8 +866,20 @@ def build_org_projection(
     company_id: str,
     *,
     artifact_dir: Path | None = None,
+    store_dir: Path | None = None,
 ) -> dict[str, Any]:
-    graph = build_agents_graph_projection(conn, company_id)
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else (
+            artifact_dir.absolute().parent
+            if artifact_dir is not None
+            else store_dir_from_connection(conn)
+        )
+    )
+    graph = build_agents_graph_projection(
+        conn, company_id, store_dir=effective_store_dir
+    )
     principals = {
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }

@@ -31,6 +31,7 @@ from sourdough.company import (
 )
 from sourdough.errors import AuthorizationRefused, DomainRefused
 from sourdough.external import SandboxVenueConnector, TradingDomain
+from sourdough.foundation import desk_fs
 from sourdough.foundation.contracts import (
     CallerPrincipal,
     InboxItem,
@@ -384,7 +385,9 @@ class TestGatewayAndAccess(unittest.TestCase):
             )
         founder_info = access.get_principal(self.conn, self.company_id, self.founder_id)
         project_desk_files(
-            Path(founder_info["desk_path"]),
+            desk_fs.resolve_desk_root(
+                self.root, str(founder_info["desk_path"]), principal_id=self.founder_id
+            ),
             company_name="Acme Co",
             agent_id=self.founder_id,
             display_name="Founder",
@@ -637,7 +640,12 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.conn, self.company_id, self.founder_id
             )
             desk = LocalDeskHandle.open_for_run(
-                Path(founder_info["desk_path"]), item.run_id
+                desk_fs.resolve_desk_root(
+                    self.root,
+                    str(founder_info["desk_path"]),
+                    principal_id=self.founder_id,
+                ),
+                item.run_id,
             )
             gw_client = DirectGatewayClient(self.gw, actor)
             binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy", "default")
@@ -6558,12 +6566,14 @@ class TestGatewayAndAccess(unittest.TestCase):
         try:
             item, actor = self._claim_founder_actor()
             desk = LocalDeskHandle.open_for_run(
-                Path(
+                desk_fs.resolve_desk_root(
+                    self.root,
                     str(
                         access.get_principal(
                             self.conn, self.company_id, self.founder_id
                         )["desk_path"]
-                    )
+                    ),
+                    principal_id=self.founder_id,
                 ),
                 item.run_id,
             )
@@ -6987,12 +6997,14 @@ class TestGatewayAndAccess(unittest.TestCase):
         # 1. Two separate bridge sessions sending call_id="mcp-2" with different bodies both succeed!
         item1, actor1 = self._claim_founder_actor()
         desk = LocalDeskHandle.open_for_run(
-            Path(
+            desk_fs.resolve_desk_root(
+                self.root,
                 str(
                     access.get_principal(self.conn, self.company_id, self.founder_id)[
                         "desk_path"
                     ]
-                )
+                ),
+                principal_id=self.founder_id,
             ),
             item1.run_id,
         )

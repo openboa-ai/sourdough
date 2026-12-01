@@ -46,6 +46,7 @@ from sourdough.company.llm_proxy import (
     _default_openai_forward,
 )
 from sourdough.company.vault import InMemoryCompanyVault
+from sourdough.foundation import desk_fs
 from sourdough.foundation.contracts import (
     ActionHints,
     CallerPrincipal,
@@ -135,7 +136,11 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
         self.company_id = str(founded["company"]["principal_id"])
         self.founder_id = str(founded["founder"]["principal_id"])
         self.board = CallerPrincipal(self.company_id, "board-owner", "board")
-        self.founder_desk = Path(str(founded["founder"]["desk_path"]))
+        self.founder_desk = desk_fs.resolve_desk_root(
+            self.root,
+            str(founded["founder"]["desk_path"]),
+            principal_id=self.founder_id,
+        )
         project_desk_files(
             self.founder_desk,
             company_name="Session Co",

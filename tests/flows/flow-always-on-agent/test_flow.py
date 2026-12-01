@@ -58,7 +58,9 @@ class ConnectedFlow(unittest.TestCase):
             cid = str(founded["company"]["principal_id"])
             board_id = str(founded["board"]["principal_id"])
             founder_id = str(founded["founder"]["principal_id"])
-            founder_desk = Path(str(founded["founder"]["desk_path"])).absolute()
+            founder_desk = desk_fs.resolve_desk_root(
+                root, str(founded["founder"]["desk_path"]), principal_id=founder_id
+            )
             board = CallerPrincipal(company_id=cid, principal_id=board_id, kind="board")
 
             # Telemetry captured by deterministic loopback proxy forwarder.
@@ -680,14 +682,16 @@ class ConnectedFlow(unittest.TestCase):
                 self.assertEqual(r2b["executed"], 1)
                 self.assertTrue(seen_analyst_resumed_history[0])
 
-                analyst_desk = Path(
+                analyst_desk = desk_fs.resolve_desk_root(
+                    root,
                     str(
                         svc.conn.execute(
                             "SELECT desk_path FROM principal WHERE company_id = ? AND principal_id = 'agent-analyst'",
                             (cid,),
                         ).fetchone()["desk_path"]
-                    )
-                ).absolute()
+                    ),
+                    principal_id="agent-analyst",
+                )
                 dm_session_file = (
                     analyst_desk / ".harness" / "sessions" / "ch_dm_agent-analyst.jsonl"
                 )

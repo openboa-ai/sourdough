@@ -224,6 +224,7 @@ class ResidentCompanyService:
                 principal_id,
                 installed_domains=installed_domains,
                 domain_skills=domain_skills,
+                store_dir=self._store_dir,
             )
         return project_desk_files(
             spec["desk_root"],
@@ -558,6 +559,7 @@ class ResidentCompanyService:
                         dreaming.list_dream_candidate_agents(
                             self.conn,
                             self._company_id,
+                            store_dir=self._store_dir,
                             now_ns=ts,
                         )
                     )
@@ -793,6 +795,7 @@ def found_company_store(
                 founder_id,
                 installed_domains=installed_domains,
                 domain_skills=domain_skills,
+                store_dir=resolved.parent,
             )
             project_desk_files(
                 spec["desk_root"],

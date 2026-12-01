@@ -12,7 +12,9 @@ from pathlib import Path
 from time import time_ns
 from typing import Any
 
+from ..errors import DomainRefused
 from ..foundation import desk_fs
+from ..foundation.storage.db import store_dir_from_connection
 from .access import get_principal, is_paused, list_principals
 from .events import EventBus, publish_event
 from .inbox import (
@@ -236,6 +238,7 @@ def list_dream_candidate_agents(
     conn: sqlite3.Connection,
     company_id: str,
     *,
+    store_dir: Path | None = None,
     now_ns: int | None = None,
     max_agent_daily_inference_minor: int
     | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
@@ -255,6 +258,11 @@ def list_dream_candidate_agents(
     if not company_ok:
         return [], company_reason
 
+    effective_store_dir = (
+        store_dir.absolute()
+        if store_dir is not None
+        else store_dir_from_connection(conn)
+    )
     candidates: list[dict[str, Any]] = []
     last_reason = "no_active_agents"
     for agent in list_principals(conn, company_id, kind="agent", status="active"):
@@ -262,6 +270,13 @@ def list_dream_candidate_agents(
         raw_desk = str(agent.get("desk_path") or "").strip()
         if not raw_desk:
             last_reason = "missing_desk_path"
+            continue
+        try:
+            desk_root = desk_fs.resolve_desk_root(
+                effective_store_dir, raw_desk, principal_id=agent_id
+            )
+        except DomainRefused:
+            last_reason = "invalid_desk_path"
             continue
         ok, reason, _principal = _check_agent_sql_gates(
             conn,
@@ -276,7 +291,7 @@ def list_dream_candidate_agents(
         candidates.append(
             {
                 "principal_id": agent_id,
-                "desk_root": Path(raw_desk).absolute(),
+                "desk_root": desk_root,
                 "runtime_binding": agent.get("runtime_binding"),
             }
         )
@@ -387,6 +402,7 @@ def maybe_enqueue_dream(
     conn: sqlite3.Connection,
     company_id: str,
     *,
+    store_dir: Path | None = None,
     now_ns: int | None = None,
     has_vault_key_fn: VaultKeyCheckFn | None = None,
     max_agent_daily_inference_minor: int
@@ -399,6 +415,7 @@ def maybe_enqueue_dream(
     sql_candidates, _reason = list_dream_candidate_agents(
         conn,
         company_id,
+        store_dir=store_dir,
         now_ns=ts,
         max_agent_daily_inference_minor=max_agent_daily_inference_minor,
         max_company_daily_inference_minor=max_company_daily_inference_minor,

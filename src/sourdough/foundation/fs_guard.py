@@ -101,7 +101,7 @@ def resolve_contained_path(root: Path, relpath: str) -> Path:
 
 
 def resolve_desk_root(
-    store_dir: Path,
+    store_dir: Path | None,
     desk_path: str | Path,
     *,
     principal_id: str | None = None,
@@ -113,12 +113,16 @@ def resolve_desk_root(
     """
     raw = str(desk_path or "").strip()
     if not raw:
-        if principal_id:
+        if principal_id and store_dir is not None:
             return resolve_contained_path(store_dir.absolute(), f"desks/{principal_id}")
         raise DomainRefused("desk_path must be non-empty")
     candidate = Path(raw)
     if candidate.is_absolute():
         return candidate.absolute()
+    if store_dir is None:
+        raise DomainRefused(
+            f"store_dir is required to resolve relative desk_path: {raw!r}"
+        )
     return resolve_contained_path(store_dir.absolute(), raw)
 
 

@@ -118,8 +118,14 @@ class Phase1HardeningTests(unittest.TestCase):
         self.board_id = str(boot["board"]["principal_id"])
         self.founder_id = str(boot["founder"]["principal_id"])
         self.analyst_id = str(emp["principal"]["principal_id"])
-        self.founder_desk = Path(str(boot["founder"]["desk_path"])).absolute()
-        self.analyst_desk = Path(str(emp["principal"]["desk_path"])).absolute()
+        self.founder_desk = desk_fs.resolve_desk_root(
+            self.root, str(boot["founder"]["desk_path"]), principal_id=self.founder_id
+        )
+        self.analyst_desk = desk_fs.resolve_desk_root(
+            self.root,
+            str(emp["principal"]["desk_path"]),
+            principal_id=self.analyst_id,
+        )
         self.board = CallerPrincipal(
             company_id=self.cid, principal_id=self.board_id, kind="board"
         )
@@ -1506,6 +1512,659 @@ class Phase1HardeningTests(unittest.TestCase):
         finally:
             svc.stop()
             self.conn = open_writer(self.store_path)
+
+    def test_p5_store_relocation_portability_e2e(self) -> None:
+        """Store-relative desk_path survives moving the entire store directory to a new path."""
+        import shutil
+
+        from sourdough.company import dreaming
+        from sourdough.company.control_plane import projections as cp_projections
+        from sourdough.resident import found_company_store
+
+        base_tmp = Path(self._tmp.name)
+        old_dir = base_tmp / "store_v1"
+        new_dir = base_tmp / "store_relocated_v2"
+        old_store = old_dir / "company.sqlite"
+        t0 = time_ns()
+        founded = found_company_store(
+            store_path=old_store,
+            company_name="Portable Co",
+            company_id="co-p5",
+            founder_runtime_binding={
+                "provider": "scripted",
+                "model": "scripted",
+                "adapter": "scripted",
+                "profile_id": "default",
+            },
+            initial_capital_minor=5_000_000,
+            timer_interval_seconds=3600,
+            enable_trading_domain=False,
+            grant_founder_trading=False,
+            lease_dir=base_tmp / "l",
+            now_ns=t0,
+        )
+        cid = str(founded["company"]["principal_id"])
+        founder_id = str(founded["founder"]["principal_id"])
+        # D-1 invariant: persisted principal.desk_path is store-relative, never host-absolute.
+        self.assertEqual(founded["founder"]["desk_path"], f"desks/{founder_id}")
+
+        svc1 = ResidentCompanyService(
+            store_path=old_store,
+            company_id=cid,
+            vault=InMemoryCompanyVault(),
+            socket_dir=base_tmp / "s1",
+            lease_dir=base_tmp / "l",
+            enable_trading_domain=False,
+            start_control_plane=False,
+            start_llm_proxy=False,
+        )
+        try:
+            svc1.start(run_background_loop=False)
+            with write_tx(svc1.conn):
+                timers.TimerScheduler().tick(svc1.conn, cid, now_ns=t0 + 1)
+                events.EventBus().route(
+                    svc1.conn, cid, enqueue_fn=inbox.enqueue_inbox_item, now_ns=t0 + 1
+                )
+                claimed = inbox.claim_next_inbox_item(
+                    svc1.conn, cid, agent_id=founder_id, now_ns=t0 + 1
+                )
+            assert claimed is not None
+            item, _ = claimed
+            f_actor = CallerPrincipal(
+                company_id=cid,
+                principal_id=founder_id,
+                kind="agent",
+                run_id=item.run_id,
+                fencing_token=item.fencing_token,
+            )
+            w_res = svc1.gateway.call(
+                f_actor,
+                "desk.write",
+                {
+                    "path": "memory/topics/relocation.md",
+                    "content": "# Relocation Proof\nPortable store marker alpha-9001\n",
+                    "mode": "replace",
+                },
+                call_id="p5-write-before-move",
+            )
+            self.assertTrue(w_res.ok, w_res.error_message)
+            from sourdough.foundation.contracts import RunOutcome
+
+            with write_tx(svc1.conn):
+                inbox.complete_inbox_item(
+                    svc1.conn,
+                    cid,
+                    item_id=item.item_id,
+                    run_id=item.run_id,
+                    outcome=RunOutcome(
+                        status="completed",
+                        input_tokens=0,
+                        cached_input_tokens=0,
+                        output_tokens=0,
+                        cost_minor=0,
+                    ),
+                    now_ns=t0 + 2,
+                )
+            desk_fs.write_dream_state(
+                old_dir / "desks" / founder_id,
+                {"last_dream_at_ns": 0, "completed_shifts_since_dream": 3},
+            )
+        finally:
+            svc1.stop()
+
+        # Move the entire store directory; old_dir ceases to exist!
+        shutil.move(str(old_dir), str(new_dir))
+        self.assertFalse(old_dir.exists())
+        new_store = new_dir / "company.sqlite"
+
+        svc2 = ResidentCompanyService(
+            store_path=new_store,
+            company_id=cid,
+            vault=InMemoryCompanyVault(),
+            socket_dir=base_tmp / "s2",
+            lease_dir=base_tmp / "l",
+            enable_trading_domain=False,
+            start_control_plane=False,
+            start_llm_proxy=False,
+        )
+        try:
+            svc2.start(run_background_loop=False)
+            # 1. Projections resolve relocated Desk cleanly.
+            graph = cp_projections.build_agents_graph_projection(
+                svc2.conn, cid, store_dir=new_dir
+            )
+            self.assertEqual(len(graph["nodes"]), 1)
+            self.assertGreater(graph["nodes"][0]["memory_summary"]["file_count"], 0)
+            detail = cp_projections.build_agent_detail_projection(
+                svc2.conn, cid, founder_id, store_dir=new_dir
+            )
+            self.assertGreater(detail["profile"]["memory_summary"]["total_bytes"], 0)
+            org = cp_projections.build_org_projection(
+                svc2.conn,
+                cid,
+                artifact_dir=new_dir / "artifacts",
+                store_dir=new_dir,
+            )
+            self.assertGreater(org["roster"][0]["memory_summary"]["file_count"], 0)
+
+            # 2. Dreaming candidate discovery resolves relocated Desk cleanly.
+            cands, _reason = dreaming.list_dream_candidate_agents(
+                svc2.conn,
+                cid,
+                store_dir=new_dir,
+                now_ns=t0 + 10_000_000_000,
+            )
+            self.assertEqual(len(cands), 1)
+            self.assertEqual(
+                Path(cands[0]["desk_root"]).resolve(),
+                (new_dir / "desks" / founder_id).resolve(),
+            )
+            filtered, _freason = dreaming.filter_dream_candidates_outside_lock(
+                cands,
+                now_ns=t0 + 10_000_000_000,
+                has_vault_key_fn=lambda _p: True,
+            )
+            self.assertEqual(len(filtered), 1)
+
+            # 3. Gateway desk.read + desk.search work seamlessly in relocated store.
+            with write_tx(svc2.conn):
+                ev = events.publish_event(
+                    svc2.conn,
+                    cid,
+                    topic="message:posted",
+                    producer_domain="core",
+                    actor_id=str(founded["board"]["principal_id"]),
+                    resource_ref="channel:board",
+                    target_ids=(founder_id,),
+                    correlation_id="corr-p5-reloc",
+                    payload={"body": "verify"},
+                    occurred_at_ns=t0 + 20,
+                )
+                inbox.enqueue_inbox_item(
+                    svc2.conn,
+                    cid,
+                    agent_id=founder_id,
+                    event_id=ev["event_id"],
+                    topic="message:posted",
+                    priority_tier=0,
+                    resource_ref="channel:board",
+                    payload={"body": "verify"},
+                    correlation_id="corr-p5-reloc",
+                    now_ns=t0 + 20,
+                )
+                claimed2 = inbox.claim_next_inbox_item(
+                    svc2.conn, cid, agent_id=founder_id, now_ns=t0 + 20
+                )
+            assert claimed2 is not None
+            item2, _ = claimed2
+            f_actor2 = CallerPrincipal(
+                company_id=cid,
+                principal_id=founder_id,
+                kind="agent",
+                run_id=item2.run_id,
+                fencing_token=item2.fencing_token,
+            )
+            r_res = svc2.gateway.call(
+                f_actor2,
+                "desk.read",
+                {"path": "memory/topics/relocation.md"},
+                call_id="p5-read-after-move",
+            )
+            self.assertTrue(r_res.ok, r_res.error_message)
+            self.assertIn("alpha-9001", r_res.data["content"])
+
+            s_res = svc2.gateway.call(
+                f_actor2,
+                "desk.search",
+                {"query": "alpha-9001"},
+                call_id="p5-search-after-move",
+            )
+            self.assertTrue(s_res.ok, s_res.error_message)
+            self.assertTrue(
+                any(
+                    h["path"] == "memory/topics/relocation.md"
+                    for h in s_res.data["matches"]
+                )
+            )
+        finally:
+            svc2.stop()
+
+    def test_p5_project_scoped_skills_channel_isolation_and_artifact_redaction(
+        self,
+    ) -> None:
+        """Project-scoped skills require channel_id, isolate non-members, and artifacts strip Desk/private refs."""
+        from sourdough.agent.desk import project_desk_files
+
+        now = time_ns()
+        with write_tx(self.conn):
+            outsider_rec = workplace.hire_employee(
+                self.conn,
+                self.cid,
+                hired_by=self.founder_id,
+                display_name="Outsider",
+                title="External Analyst",
+                role_names=("employee",),
+                runtime_binding={
+                    "provider": "scripted",
+                    "model": "scripted",
+                    "adapter": "scripted",
+                    "profile_id": "default",
+                },
+                store_dir=self.root,
+                now_ns=now,
+            )
+            interactions.ensure_channel(
+                self.conn,
+                self.cid,
+                channel_id="proj-alpha",
+                kind="project",
+                name="Project Alpha",
+                created_by=self.founder_id,
+                visibility="members",
+                members=(self.founder_id, self.analyst_id),
+                now_ns=now,
+            )
+        outsider_id = str(outsider_rec["principal"]["principal_id"])
+        outsider_desk = desk_fs.resolve_desk_root(
+            self.root,
+            str(outsider_rec["principal"]["desk_path"]),
+            principal_id=outsider_id,
+        )
+
+        # 1. Missing channel_id for audience_scope='project' is rejected.
+        with self.assertRaises(DomainRefused):
+            interactions.propose_skill_artifact(
+                self.conn,
+                self.cid,
+                requester_id=self.analyst_id,
+                slug="alpha-playbook",
+                delta_kind="ADD",
+                audience_scope="project",
+                title="Alpha Playbook",
+                description="Private project procedure",
+                instructions="Step 1: follow alpha checklist.",
+                source_episode_refs=("episode-alpha-1",),
+                negative_triggers=("non-alpha projects",),
+                falsification_criteria=("alpha checklist deprecated",),
+                now_ns=now,
+            )
+
+        # 2. Non-member proposing to private channel 'proj-alpha' is denied.
+        from sourdough.errors import AuthorizationRefused
+
+        with self.assertRaises(AuthorizationRefused):
+            interactions.propose_skill_artifact(
+                self.conn,
+                self.cid,
+                requester_id=outsider_id,
+                slug="alpha-playbook",
+                delta_kind="ADD",
+                audience_scope="project",
+                channel_id="proj-alpha",
+                title="Alpha Playbook",
+                description="Private project procedure",
+                instructions="Step 1: follow alpha checklist.",
+                source_episode_refs=("episode-alpha-1",),
+                negative_triggers=("non-alpha projects",),
+                falsification_criteria=("alpha checklist deprecated",),
+                now_ns=now,
+            )
+
+        # 3. Member proposes via Gateway -> Board approves -> projected ONLY to proj-alpha members!
+        synced: list[str] = []
+
+        def _sync(cid: str, pid: str) -> None:
+            synced.append(pid)
+            spec = workplace.build_desk_projection_spec(
+                self.conn, cid, pid, store_dir=self.root
+            )
+            project_desk_files(
+                spec["desk_root"],
+                company_name=spec["company_name"],
+                agent_id=spec["agent_id"],
+                display_name=spec["display_name"],
+                title=spec["title"],
+                role_names=spec["role_names"],
+                installed_domains=spec["installed_domains"],
+                domain_skills=spec["domain_skills"],
+                company_charter=spec["company_charter"],
+            )
+
+        gw = CompanyGateway(
+            conn=self.conn,
+            store_dir=self.root,
+            vault=self.vault,
+            on_desk_sync=_sync,
+        )
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.founder_id,
+                resource_ref="channel:proj-alpha",
+                target_ids=(self.analyst_id,),
+                correlation_id="corr-p5-skill",
+                payload={"body": "propose"},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.analyst_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:proj-alpha",
+                payload={"body": "propose"},
+                correlation_id="corr-p5-skill",
+                now_ns=now,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.analyst_id, now_ns=now
+            )
+        assert claimed is not None
+        item, _ = claimed
+        analyst_actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.analyst_id,
+            kind="agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+        prop_res = gw.call(
+            analyst_actor,
+            "skill.propose",
+            {
+                "slug": "alpha-playbook",
+                "delta_kind": "ADD",
+                "audience_scope": "project",
+                "channel_id": "proj-alpha",
+                "title": "Alpha Playbook",
+                "description": "Project Alpha checklist",
+                "instructions": "Run alpha verification before handoff.",
+                "source_episode_refs": ["episode-alpha-1"],
+                "negative_triggers": ["unrelated project"],
+                "falsification_criteria": ["alpha project archived"],
+            },
+            call_id="p5-skill-propose",
+        )
+        self.assertTrue(prop_res.ok, prop_res.error_message)
+        apr_id = str(prop_res.data["approval"]["approval_id"])
+        dec_res = gw.call(
+            self.board,
+            "approval.decide",
+            {
+                "approval_id": apr_id,
+                "expected_revision": 1,
+                "decision": "approve",
+            },
+            call_id="p5-skill-approve",
+        )
+        self.assertTrue(dec_res.ok, dec_res.error_message)
+        self.assertEqual(
+            dec_res.data["approval"]["resolution"]["channel_id"], "proj-alpha"
+        )
+
+        self.assertTrue(
+            (self.founder_desk / "skills" / "alpha-playbook" / "SKILL.md").is_file()
+        )
+        self.assertTrue(
+            (self.analyst_desk / "skills" / "alpha-playbook" / "SKILL.md").is_file()
+        )
+        self.assertFalse(
+            (outsider_desk / "skills" / "alpha-playbook" / "SKILL.md").exists()
+        )
+
+        # 4. artifact.publish redacts store/desk prefixes AND relative memory/.harness refs.
+        pub_res = gw.call(
+            analyst_actor,
+            "artifact.publish",
+            {
+                "title": "Sanitized Report",
+                "kind": "report",
+                "visibility": "project",
+                "channel_id": "proj-alpha",
+                "content": (
+                    f"Source from {self.analyst_desk}/MEMORY.md and {self.root}/company.sqlite "
+                    "plus memory/topics/private-note.md and .harness/sessions/ch_board.jsonl"
+                ),
+            },
+            call_id="p5-art-redact",
+        )
+        self.assertTrue(pub_res.ok, pub_res.error_message)
+        read_res = gw.call(
+            analyst_actor,
+            "artifact.read",
+            {"artifact_id": pub_res.data["artifact"]["artifact_id"]},
+            call_id="p5-art-read",
+        )
+        self.assertTrue(read_res.ok, read_res.error_message)
+        body = str(read_res.data["artifact"]["content"])
+        self.assertNotIn(str(self.root), body)
+        self.assertNotIn("memory/topics/private-note.md", body)
+        self.assertNotIn(".harness/sessions/ch_board.jsonl", body)
+        self.assertIn("[DESK_PATH_REDACTED]", body)
+        self.assertIn("[REDACTED_PRIVATE_REF]", body)
+
+    def test_p5_desk_portability_audit_tiers_and_leak_detection(self) -> None:
+        """audit_desk_portability classifies 3 tiers read-only and detects path/ref/secret/symlink leaks."""
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.foundation.portability import (
+            audit_desk_portability,
+            classify_desk_relpath,
+        )
+
+        # 1. Tier classification table.
+        self.assertEqual(classify_desk_relpath("AGENTS.md"), "PORTABLE")
+        self.assertEqual(classify_desk_relpath("skills/my-skill/SKILL.md"), "PORTABLE")
+        self.assertEqual(classify_desk_relpath("MEMORY.md"), "OPT_IN_CURATED")
+        self.assertEqual(
+            classify_desk_relpath("memory/topics/risk.md"), "OPT_IN_CURATED"
+        )
+        self.assertEqual(classify_desk_relpath("memory/tasks/q1.md"), "OPT_IN_CURATED")
+        self.assertEqual(
+            classify_desk_relpath("memory/procedures/check.md"), "OPT_IN_CURATED"
+        )
+        self.assertEqual(classify_desk_relpath("memory/2026-12-01.md"), "NEVER_EXPORT")
+        self.assertEqual(
+            classify_desk_relpath(".harness/sessions/ch_board.jsonl"), "NEVER_EXPORT"
+        )
+        self.assertEqual(classify_desk_relpath("scratch-untracked.txt"), "NEVER_EXPORT")
+
+        # 2. Clean projected Desk passes audit with zero findings and zero mutation.
+        desk_dir = self.root / "desks" / "audit-clean"
+        project_desk_files(
+            desk_dir,
+            company_name="Audit Co",
+            agent_id="agent-audit",
+            display_name="Auditor",
+            title="Auditor",
+            role_names=("employee",),
+            installed_domains=(),
+        )
+        desk_fs.write_private_file(
+            desk_dir, "MEMORY.md", "# Index\n- Clean curated fact\n"
+        )
+        desk_fs.write_private_file(
+            desk_dir, "memory/topics/ops.md", "# Ops\n- Standard checklist\n"
+        )
+        desk_fs.write_private_file(
+            desk_dir, "memory/2026-12-01.md", "Bearer test-never-export-token-1234\n"
+        )
+        before_entries = sorted(
+            p.relative_to(desk_dir).as_posix() for p in desk_dir.rglob("*")
+        )
+
+        clean_report = audit_desk_portability(desk_dir, store_dir=self.root)
+        after_entries = sorted(
+            p.relative_to(desk_dir).as_posix() for p in desk_dir.rglob("*")
+        )
+        self.assertEqual(before_entries, after_entries)
+        self.assertTrue(clean_report["clean"], clean_report["findings"])
+        self.assertGreaterEqual(clean_report["counts"]["PORTABLE"], 1)
+        self.assertEqual(clean_report["counts"]["OPT_IN_CURATED"], 2)
+        self.assertGreaterEqual(clean_report["counts"]["NEVER_EXPORT"], 1)
+
+        # 3. Inject host path leak, private ref leak, secret leak, and symlink into OPT_IN_CURATED.
+        desk_fs.write_private_file(
+            desk_dir,
+            "memory/topics/leaks.md",
+            (
+                "Host leak: /Users/alice/private/report.md\n"
+                "Private ref: .harness/sessions/ch_board.jsonl and memory/2026-12-01.md\n"
+                "Token: Bearer test-portability-leak-secret-9999\n"
+            ),
+        )
+        outside = self.root / "outside_target.md"
+        outside.write_text("# Outside\n", encoding="utf-8")
+        (desk_dir / "memory" / "tasks" / "linked.md").symlink_to(outside)
+
+        dirty_report = audit_desk_portability(desk_dir, store_dir=self.root)
+        self.assertFalse(dirty_report["clean"])
+        codes = {f["code"] for f in dirty_report["findings"]}
+        self.assertIn("host_path_leak", codes)
+        self.assertIn("private_reference_leak", codes)
+        self.assertIn("secret_leak", codes)
+        self.assertIn("symlink_or_non_regular", codes)
+        # Never echo raw secrets in audit findings.
+        self.assertNotIn("test-portability-leak-secret-9999", json.dumps(dirty_report))
+
+    def test_p5_control_plane_skill_rollback_parity(self) -> None:
+        """Control Plane /v1/meta advertises skill.rollback and /v1/commands executes it end-to-end."""
+        from sourdough.company.control_plane.client import ControlPlaneClient
+        from sourdough.resident import found_company_store
+
+        base_tmp = Path(self._tmp.name)
+        cp_dir = base_tmp / "cp_skill_rb"
+        cp_store = cp_dir / "company.sqlite"
+        t0 = time_ns()
+        founded = found_company_store(
+            store_path=cp_store,
+            company_name="CP Rollback Co",
+            company_id="co-cp",
+            founder_runtime_binding={
+                "provider": "scripted",
+                "model": "scripted",
+                "adapter": "scripted",
+                "profile_id": "default",
+            },
+            enable_trading_domain=False,
+            grant_founder_trading=False,
+            lease_dir=base_tmp / "cl",
+            now_ns=t0,
+        )
+        cid = str(founded["company"]["principal_id"])
+        founder_id = str(founded["founder"]["principal_id"])
+        board_id = str(founded["board"]["principal_id"])
+        founder_desk = desk_fs.resolve_desk_root(
+            cp_dir, str(founded["founder"]["desk_path"]), principal_id=founder_id
+        )
+
+        svc = ResidentCompanyService(
+            store_path=cp_store,
+            company_id=cid,
+            vault=InMemoryCompanyVault(),
+            socket_dir=base_tmp / "sc",
+            lease_dir=base_tmp / "cl",
+            enable_trading_domain=False,
+            start_control_plane=True,
+            start_llm_proxy=False,
+        )
+        try:
+            info = svc.start(run_background_loop=False)
+            assert info.socket_path is not None
+            client = ControlPlaneClient(Path(info.socket_path))
+
+            # 1. /v1/meta advertises skill.rollback.
+            meta = client.meta(principal=board_id)
+            self.assertIn("skill.rollback", meta["supported_commands"])
+
+            # 2. Propose rev 1 -> approve -> patch rev 2 -> approve.
+            board_actor = CallerPrincipal(cid, board_id, "board")
+            add_res = svc.gateway.call(
+                board_actor,
+                "skill.propose",
+                {
+                    "slug": "ops-checklist",
+                    "delta_kind": "ADD",
+                    "audience_scope": "company",
+                    "title": "Ops Checklist",
+                    "description": "Baseline ops v1",
+                    "instructions": "Baseline v1 steps",
+                    "source_episode_refs": ["ep-1"],
+                    "negative_triggers": ["never"],
+                    "falsification_criteria": ["obsolete"],
+                },
+                call_id="cp-rb-add",
+            )
+            self.assertTrue(add_res.ok, add_res.error_message)
+            apr1 = str(add_res.data["approval"]["approval_id"])
+            self.assertTrue(
+                svc.gateway.call(
+                    board_actor,
+                    "approval.decide",
+                    {
+                        "approval_id": apr1,
+                        "expected_revision": 1,
+                        "decision": "approve",
+                    },
+                    call_id="cp-rb-app1",
+                ).ok
+            )
+
+            patch_res = svc.gateway.call(
+                board_actor,
+                "skill.propose",
+                {
+                    "slug": "ops-checklist",
+                    "delta_kind": "PATCH",
+                    "audience_scope": "company",
+                    "title": "Ops Checklist",
+                    "description": "Bad patch v2",
+                    "instructions": "Broken v2 steps",
+                    "source_episode_refs": ["ep-2"],
+                    "negative_triggers": ["never"],
+                    "falsification_criteria": ["obsolete"],
+                },
+                call_id="cp-rb-patch",
+            )
+            self.assertTrue(patch_res.ok, patch_res.error_message)
+            apr2 = str(patch_res.data["approval"]["approval_id"])
+            self.assertTrue(
+                svc.gateway.call(
+                    board_actor,
+                    "approval.decide",
+                    {
+                        "approval_id": apr2,
+                        "expected_revision": 1,
+                        "decision": "approve",
+                    },
+                    call_id="cp-rb-app2",
+                ).ok
+            )
+            skill_file = founder_desk / "skills" / "ops-checklist" / "SKILL.md"
+            self.assertIn("Broken v2 steps", skill_file.read_text(encoding="utf-8"))
+
+            # 3. Roll back via Control Plane UDS /v1/commands!
+            status_code, receipt = client.submit_command(
+                company_id=cid,
+                command_id="cp-cmd-skill-rb-1",
+                command_type="skill.rollback",
+                payload={
+                    "slug": "ops-checklist",
+                    "expected_revision": 2,
+                    "reason": "Revert broken v2 patch",
+                },
+                principal=board_id,
+            )
+            self.assertEqual(status_code, 200, receipt)
+            self.assertEqual(receipt["state"], "applied", receipt)
+            self.assertEqual(receipt["result"]["artifact"]["revision"], 3)
+            self.assertIn("Baseline v1 steps", skill_file.read_text(encoding="utf-8"))
+        finally:
+            svc.stop()
 
 
 if __name__ == "__main__":

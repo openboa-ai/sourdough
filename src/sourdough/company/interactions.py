@@ -52,19 +52,17 @@ _PROMPT_INJECTION_RE = re.compile(
 _MENTION_RE = re.compile(r"(?<![a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9_-]{1,63})")
 
 
-def redact_for_shared_scope(
+def _redact_paths_and_secrets(
     value: str,
     *,
     scrub_fn: Callable[[str], str] | None = None,
     desk_root: Path | None = None,
     store_dir: Path | None = None,
+    path_marker: str = "[REDACTED_PATH]",
+    private_ref_marker: str = "[REDACTED_PRIVATE_REF]",
 ) -> str:
-    """Scrub private Desk paths, relative memory/.harness refs, invisible chars, and secrets; reject injection overrides."""
+    """Shared SSOT redactor stripping invisible chars, Desk/store paths, private refs, and secrets."""
     cleaned = strip_invisible_control_chars(str(value))
-    if _PROMPT_INJECTION_RE.search(cleaned):
-        raise DomainRefused(
-            "Shared skill content contains a prohibited prompt-injection override phrase"
-        )
     prefixes: list[str] = []
     for base in (desk_root, store_dir):
         if base is None:
@@ -78,25 +76,54 @@ def redact_for_shared_scope(
         escaped = re.escape(prefix)
         cleaned = re.sub(
             rf"{escaped}(?:/[^\s\"')]+(?<![.,;:!?]))?",
-            "[REDACTED_PATH]",
+            path_marker,
             cleaned,
         )
-    cleaned = _DESK_PATH_RE.sub("[REDACTED_PATH]", cleaned)
-    cleaned = _REL_PRIVATE_DESK_RE.sub("[REDACTED_PRIVATE_REF]", cleaned)
+    cleaned = _DESK_PATH_RE.sub(path_marker, cleaned)
+    cleaned = _REL_PRIVATE_DESK_RE.sub(private_ref_marker, cleaned)
     if scrub_fn is not None:
         cleaned = scrub_fn(cleaned)
     return cleaned
+
+
+def redact_for_shared_scope(
+    value: str,
+    *,
+    scrub_fn: Callable[[str], str] | None = None,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
+) -> str:
+    """Scrub private Desk paths, relative memory/.harness refs, invisible chars, and secrets; reject injection overrides."""
+    cleaned = strip_invisible_control_chars(str(value))
+    if _PROMPT_INJECTION_RE.search(cleaned):
+        raise DomainRefused(
+            "Shared skill content contains a prohibited prompt-injection override phrase"
+        )
+    return _redact_paths_and_secrets(
+        cleaned,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+        path_marker="[REDACTED_PATH]",
+        private_ref_marker="[REDACTED_PRIVATE_REF]",
+    )
 
 
 def _scrub_artifact_text(
     text: str,
     scrub_fn: Callable[[str], str] | None = None,
+    *,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
 ) -> str:
-    cleaned = strip_invisible_control_chars(text)
-    cleaned = _DESK_PATH_RE.sub("[DESK_PATH_REDACTED]", cleaned)
-    if scrub_fn is not None:
-        cleaned = scrub_fn(cleaned)
-    return cleaned
+    return _redact_paths_and_secrets(
+        text,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+        path_marker="[DESK_PATH_REDACTED]",
+        private_ref_marker="[REDACTED_PRIVATE_REF]",
+    )
 
 
 def extract_mentions(body: str) -> list[str]:
@@ -357,6 +384,8 @@ def publish_artifact(
     published_from_desk_hash: str | None = None,
     artifact_dir: Path | None = None,
     scrub_fn: Callable[[str], str] | None = None,
+    desk_root: Path | None = None,
+    store_dir: Path | None = None,
     artifact_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
@@ -385,7 +414,12 @@ def publish_artifact(
     if not clean_title or not isinstance(content, str):
         raise DomainRefused("Artifact title and string content are required")
 
-    scrubbed = _scrub_artifact_text(content, scrub_fn=scrub_fn)
+    scrubbed = _scrub_artifact_text(
+        content,
+        scrub_fn=scrub_fn,
+        desk_root=desk_root,
+        store_dir=store_dir,
+    )
     encoded = scrubbed.encode("utf-8")
     digest = sha256(encoded).hexdigest()
     aid = (artifact_id or f"art-{uuid4().hex[:12]}").strip()
@@ -1076,6 +1110,7 @@ def propose_skill_artifact(
     title: str,
     description: str,
     instructions: str = "",
+    channel_id: str | None = None,
     source_episode_refs: Sequence[str] = (),
     negative_triggers: Sequence[str] = (),
     falsification_criteria: Sequence[str] = (),
@@ -1099,6 +1134,36 @@ def propose_skill_artifact(
         raise DomainRefused(
             f"Unsupported skill audience_scope: {audience_scope!r} (expected company or project)"
         )
+    clean_channel_id = (
+        str(channel_id).strip()
+        if channel_id is not None and str(channel_id).strip()
+        else None
+    )
+    if clean_scope == "project":
+        if clean_channel_id is None:
+            raise DomainRefused(
+                "Project-scoped skill proposals require a non-empty channel_id"
+            )
+        ch = conn.execute(
+            "SELECT channel_id, visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+            (company_id, clean_channel_id),
+        ).fetchone()
+        if ch is None:
+            raise DomainRefused(
+                f"Unknown channel for project-scoped skill: {clean_channel_id}"
+            )
+        requester = find_principal(conn, company_id, requester_id)
+        if (
+            requester is not None
+            and requester["kind"] == "agent"
+            and str(ch["visibility"]) == "members"
+            and requester_id not in set(json.loads(ch["members_json"] or "[]"))
+        ):
+            raise AuthorizationRefused(
+                f"Agent is not a member of private channel '{clean_channel_id}'"
+            )
+    elif clean_channel_id is not None:
+        raise DomainRefused("channel_id is only allowed when audience_scope='project'")
 
     aid = _skill_artifact_id(company_id, clean_slug)
     existing = conn.execute(
@@ -1192,6 +1257,7 @@ def propose_skill_artifact(
         "artifact_id": aid,
         "delta_kind": clean_delta,
         "audience_scope": clean_scope,
+        "channel_id": clean_channel_id,
         "title": redacted_title,
         "description": redacted_desc,
         "instructions": redacted_instructions,
@@ -1243,6 +1309,8 @@ def propose_skill_artifact(
             "summary": data["summary"],
             "skill_slug": clean_slug,
             "delta_kind": clean_delta,
+            "audience_scope": clean_scope,
+            "channel_id": clean_channel_id,
         },
         occurred_at_ns=ts,
     )
@@ -1266,6 +1334,16 @@ def apply_skill_artifact_decision(
     delta_kind = str(proposal.get("delta_kind") or "").strip().upper()
     audience_scope = str(proposal.get("audience_scope") or "company").strip().lower()
     visibility = "company" if audience_scope == "company" else "project"
+    raw_channel = proposal.get("channel_id")
+    clean_channel_id = (
+        str(raw_channel).strip()
+        if isinstance(raw_channel, str) and raw_channel.strip()
+        else None
+    )
+    if visibility == "project" and clean_channel_id is None:
+        raise DomainRefused("Project-scoped skill proposal is missing channel_id")
+    if visibility == "company":
+        clean_channel_id = None
     title = str(proposal.get("title") or slug).strip()
     rendered = str(proposal.get("rendered_skill_md") or "")
     aid = _skill_artifact_id(company_id, slug)
@@ -1290,10 +1368,11 @@ def apply_skill_artifact_decision(
                    artifact_id, company_id, channel_id, author_id, custodian_id,
                    title, kind, revision, visibility, content_ref, content_sha256,
                    owner_epoch, published_from_desk_hash, created_at_ns, updated_at_ns
-               ) VALUES (?, ?, NULL, ?, ?, ?, 'skill', 1, ?, ?, ?, 1, 'active', ?, ?)""",
+               ) VALUES (?, ?, ?, ?, ?, ?, 'skill', 1, ?, ?, ?, 1, 'active', ?, ?)""",
             (
                 aid,
                 company_id,
+                clean_channel_id,
                 requester_id,
                 requester_id,
                 title,
@@ -1308,6 +1387,8 @@ def apply_skill_artifact_decision(
             "artifact_id": aid,
             "slug": slug,
             "delta_kind": "ADD",
+            "visibility": visibility,
+            "channel_id": clean_channel_id,
             "new_revision": 1,
             "content_ref": new_ref,
             "content_sha256": new_sha,
@@ -1321,6 +1402,10 @@ def apply_skill_artifact_decision(
     prev_ref = str(existing["content_ref"])
     prev_sha = str(existing["content_sha256"])
     prev_status = str(existing["published_from_desk_hash"] or "active")
+    prev_visibility = str(existing["visibility"])
+    prev_channel_id = (
+        str(existing["channel_id"]) if existing["channel_id"] is not None else None
+    )
     new_rev = prev_rev + 1
 
     if delta_kind == "PATCH":
@@ -1335,6 +1420,7 @@ def apply_skill_artifact_decision(
             """UPDATE artifact
                   SET title = ?,
                       visibility = ?,
+                      channel_id = ?,
                       revision = ?,
                       content_ref = ?,
                       content_sha256 = ?,
@@ -1344,6 +1430,7 @@ def apply_skill_artifact_decision(
             (
                 title,
                 visibility,
+                clean_channel_id,
                 new_rev,
                 new_ref,
                 new_sha,
@@ -1363,6 +1450,10 @@ def apply_skill_artifact_decision(
             "previous_content_ref": prev_ref,
             "previous_content_sha256": prev_sha,
             "previous_status": prev_status,
+            "previous_visibility": prev_visibility,
+            "previous_channel_id": prev_channel_id,
+            "visibility": visibility,
+            "channel_id": clean_channel_id,
             "new_revision": new_rev,
             "content_ref": new_ref,
             "content_sha256": new_sha,
@@ -1437,9 +1528,13 @@ def rollback_skill_artifact(
     curr_ref = str(row["content_ref"])
     curr_sha = str(row["content_sha256"])
     curr_status = str(row["published_from_desk_hash"] or "active")
+    curr_visibility = str(row["visibility"])
+    curr_channel_id = str(row["channel_id"]) if row["channel_id"] is not None else None
     new_rev = expected_revision + 1
     ts = now_ns if now_ns is not None else time_ns()
 
+    target_visibility = curr_visibility
+    target_channel_id = curr_channel_id
     if expected_revision == 1:
         target_ref = curr_ref
         target_sha = curr_sha
@@ -1481,11 +1576,22 @@ def rollback_skill_artifact(
         target_ref = str(chosen["previous_content_ref"])
         target_sha = str(chosen["previous_content_sha256"])
         target_status = str(chosen.get("previous_status") or "active")
+        if isinstance(chosen.get("previous_visibility"), str):
+            target_visibility = str(chosen["previous_visibility"])
+        if "previous_channel_id" in chosen:
+            raw_prev_ch = chosen.get("previous_channel_id")
+            target_channel_id = (
+                str(raw_prev_ch)
+                if isinstance(raw_prev_ch, str) and raw_prev_ch
+                else None
+            )
 
     cur = conn.execute(
         """UPDATE artifact
               SET content_ref = ?,
                   content_sha256 = ?,
+                  visibility = ?,
+                  channel_id = ?,
                   published_from_desk_hash = ?,
                   revision = ?,
                   updated_at_ns = ?
@@ -1493,6 +1599,8 @@ def rollback_skill_artifact(
         (
             target_ref,
             target_sha,
+            target_visibility,
+            target_channel_id,
             target_status,
             new_rev,
             ts,
@@ -1578,10 +1686,11 @@ def list_active_skill_artifacts(
     company_id: str,
     *,
     artifact_dir: Path | None = None,
+    principal_id: str | None = None,
 ) -> dict[str, str]:
-    """Return {slug: skill_markdown} for all non-deprecated shared skill artifacts."""
+    """Return {slug: skill_markdown} for active shared skills visible to principal_id (or all if None)."""
     rows = conn.execute(
-        """SELECT artifact_id, content_ref
+        """SELECT artifact_id, visibility, channel_id, content_ref
              FROM artifact
             WHERE company_id = ?
               AND kind = 'skill'
@@ -1589,9 +1698,37 @@ def list_active_skill_artifacts(
             ORDER BY artifact_id ASC""",
         (company_id,),
     ).fetchall()
+    channel_access_cache: dict[str, bool] = {}
+
+    def _principal_can_see_channel(cid_val: str) -> bool:
+        if cid_val in channel_access_cache:
+            return channel_access_cache[cid_val]
+        ch = conn.execute(
+            "SELECT visibility, members_json FROM channel WHERE company_id = ? AND channel_id = ?",
+            (company_id, cid_val),
+        ).fetchone()
+        if ch is None:
+            allowed = False
+        elif str(ch["visibility"]) == "company":
+            allowed = True
+        else:
+            allowed = principal_id in set(json.loads(ch["members_json"] or "[]"))
+        channel_access_cache[cid_val] = allowed
+        return allowed
+
     prefix = f"skill:{company_id}:"
     skills: dict[str, str] = {}
     for row in rows:
+        if principal_id is not None:
+            vis = str(row["visibility"] or "company")
+            if vis == "company":
+                pass
+            elif vis == "project":
+                art_ch = str(row["channel_id"] or "").strip()
+                if not art_ch or not _principal_can_see_channel(art_ch):
+                    continue
+            else:
+                continue
         aid = str(row["artifact_id"])
         if not aid.startswith(prefix):
             continue
