@@ -44,6 +44,10 @@ HARNESS_LOG_MAX_RUN_FILES = 32
 HARNESS_LOG_MAX_RUN_BYTES = 2_097_152
 HARNESS_LOG_MAX_DESK_FILES = 256
 HARNESS_LOG_MAX_DESK_BYTES = 8_388_608
+SESSION_RECORD_MAX_BYTES = 262_144
+SESSION_FILE_MAX_BYTES = 2_097_152
+SESSION_TOTAL_ACTIVE_MAX_BYTES = 8_388_608
+SESSION_TOTAL_ARCHIVE_MAX_BYTES = 8_388_608
 READ_MAX_LINES = 500
 READ_MAX_CHARS = 4_096
 SEARCH_MAX_LIMIT = 50
@@ -1022,6 +1026,116 @@ def increment_completed_shifts_since_dream(desk_root: Path) -> dict[str, Any]:
         return write_dream_state(root, current)
 
 
+def enforce_session_storage_quotas_nolock(
+    root: Path,
+    *,
+    keep_active_path: Path | None = None,
+    keep_archive_path: Path | None = None,
+    reserve_active_bytes: int = 0,
+    reserve_archive_bytes: int = 0,
+    max_active_bytes: int = SESSION_TOTAL_ACTIVE_MAX_BYTES,
+    max_archive_bytes: int = SESSION_TOTAL_ARCHIVE_MAX_BYTES,
+) -> int:
+    """Enforce aggregate byte quotas on .harness/sessions/ and .harness/sessions/.archive/ (caller holds desk_lock)."""
+    pruned = 0
+    sessions_dir = root / ".harness" / "sessions"
+    if (
+        not sessions_dir.exists()
+        or sessions_dir.is_symlink()
+        or not sessions_dir.is_dir()
+    ):
+        return 0
+
+    def _safe_mtime_ns(p: Path) -> int:
+        try:
+            return int(p.stat().st_mtime_ns)
+        except OSError:
+            return 0
+
+    def _safe_size(p: Path) -> int:
+        try:
+            linfo = os.lstat(p)
+            if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
+                return 0
+            return int(linfo.st_size)
+        except OSError:
+            return 0
+
+    # 1. Bound active session files (.harness/sessions/*.jsonl), evicting oldest shift_* first then oldest ch_*.
+    keep_act = keep_active_path.absolute() if keep_active_path is not None else None
+    active_entries: list[tuple[Path, int, int]] = []
+    active_total = 0
+    for p in sessions_dir.iterdir():
+        if p.is_symlink() or not p.is_file() or not p.name.endswith(".jsonl"):
+            continue
+        sz = _safe_size(p)
+        active_entries.append((p, _safe_mtime_ns(p), sz))
+        active_total += sz
+    if active_total + reserve_active_bytes > max_active_bytes:
+        evictable = [
+            entry
+            for entry in active_entries
+            if keep_act is None or entry[0].absolute() != keep_act
+        ]
+        # Prefer evicting ephemeral shift_* sessions before channel threads, oldest first.
+        evictable.sort(
+            key=lambda e: (0 if e[0].name.startswith("shift_") else 1, e[1], e[0].name)
+        )
+        for p, _mtime, sz in evictable:
+            if active_total + reserve_active_bytes <= max_active_bytes:
+                break
+            try:
+                p.unlink()
+                active_total -= sz
+                pruned += 1
+            except OSError:
+                continue
+
+    # 2. Bound archived session files (.harness/sessions/.archive/*.jsonl), evicting oldest first.
+    archive_dir = sessions_dir / ".archive"
+    if archive_dir.exists() and not archive_dir.is_symlink() and archive_dir.is_dir():
+        keep_arch = (
+            keep_archive_path.absolute() if keep_archive_path is not None else None
+        )
+        arch_entries: list[tuple[Path, int, int]] = []
+        arch_total = 0
+        for p in archive_dir.iterdir():
+            if p.is_symlink() or not p.is_file() or not p.name.endswith(".jsonl"):
+                continue
+            sz = _safe_size(p)
+            arch_entries.append((p, _safe_mtime_ns(p), sz))
+            arch_total += sz
+        if arch_total + reserve_archive_bytes > max_archive_bytes:
+            evictable_arch = [
+                entry
+                for entry in arch_entries
+                if keep_arch is None or entry[0].absolute() != keep_arch
+            ]
+            evictable_arch.sort(key=lambda e: (e[1], e[0].name))
+            for p, _mtime, sz in evictable_arch:
+                if arch_total + reserve_archive_bytes <= max_archive_bytes:
+                    break
+                try:
+                    p.unlink()
+                    arch_total -= sz
+                    pruned += 1
+                except OSError:
+                    continue
+            # If the single kept archive itself exceeds max_archive_bytes, drop it too.
+            if (
+                keep_arch is not None
+                and arch_total + reserve_archive_bytes > max_archive_bytes
+            ):
+                try:
+                    if keep_arch.exists() and not keep_arch.is_symlink():
+                        keep_arch.unlink()
+                        pruned += 1
+                except OSError:
+                    pass
+
+    return pruned
+
+
 def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
     """Prune aged one-off shift transcripts, archived sessions, and offloaded tool logs.
 
@@ -1134,6 +1248,7 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
 
         _, _, ep_pruned = _prune_episode_logs_nolock(root)
         pruned += ep_pruned
+        pruned += enforce_session_storage_quotas_nolock(root)
 
     return pruned
 
@@ -1159,6 +1274,10 @@ __all__ = [
     "READ_MAX_LINES",
     "SAFE_NAME_RE",
     "SEARCH_MAX_LIMIT",
+    "SESSION_FILE_MAX_BYTES",
+    "SESSION_RECORD_MAX_BYTES",
+    "SESSION_TOTAL_ACTIVE_MAX_BYTES",
+    "SESSION_TOTAL_ARCHIVE_MAX_BYTES",
     "SLUG_RE",
     "append_private_file",
     "collect_memory_summary",
@@ -1166,6 +1285,7 @@ __all__ = [
     "delete_private_file",
     "derive_thread_key",
     "desk_lock",
+    "enforce_session_storage_quotas_nolock",
     "ensure_private_dir",
     "file_sha256",
     "increment_completed_shifts_since_dream",

@@ -3889,6 +3889,112 @@ class Phase1HardeningTests(unittest.TestCase):
         self.assertLessEqual(ep_total_after, desk_fs.EPISODE_TOTAL_MAX_BYTES)
         self.assertTrue((self.founder_desk / "memory" / "2026-12-01.md").is_file())
 
+    def test_pr213_r5_security_session_transcript_byte_quotas_and_rollover(
+        self,
+    ) -> None:
+        """PR #213 R5 (Security): session JSONL enforces per-record, per-file rollover, and aggregate active/archive byte caps."""
+        from sourdough.agent.sessions import (
+            SESSION_FILE_MAX_BYTES,
+            SESSION_RECORD_MAX_BYTES,
+            load_session,
+            record_session_turn,
+            resolve_session_route,
+        )
+
+        desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-sess-quota")
+        caps = CapabilityCatalog(authorized=(), requestable_actions=())
+        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy", "default")
+        huge_body = "Z" * 900_000  # 900 KiB per turn (matches security repro)
+        t0 = time_ns()
+
+        # 1. Reproduce 12 x 900 KiB turns on one channel thread:
+        #    every line <= 256 KiB, active file <= 2 MiB, and rollover stays bounded!
+        for n in range(12):
+            item = InboxItem(
+                item_id=f"inb-sq-{n}",
+                company_id=self.cid,
+                agent_id=self.founder_id,
+                event_id=f"ev-sq-{n}",
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:flood",
+                payload={"body": huge_body},
+                correlation_id=f"corr-sq-{n}",
+                causation_id=None,
+                loop_depth=0,
+                run_id=f"run-sq-{n}",
+                fencing_token=n + 1,
+            )
+            route = resolve_session_route(
+                item, caps, binding, "prefix-sq", desk.desk_root, now_ns=t0 + n
+            )
+            record_session_turn(
+                desk_root=desk.desk_root,
+                route=route,
+                item=item,
+                capabilities=caps,
+                binding=binding,
+                stable_prefix_sha256="prefix-sq",
+                user_prompt=huge_body,
+                final_text=f"Ack {n}",
+                messages=(
+                    {"role": "user", "content": huge_body},
+                    {"role": "assistant", "content": f"Ack {n}"},
+                ),
+                compaction_events=(),
+                input_tokens=100,
+                cached_input_tokens=0,
+                output_tokens=10,
+                cost_minor=1,
+                now_ns=t0 + n,
+            )
+            self.assertLessEqual(
+                route.session_path.stat().st_size, SESSION_FILE_MAX_BYTES
+            )
+
+        sessions_dir = desk.desk_root / ".harness" / "sessions"
+        active_files = [p for p in sessions_dir.glob("*.jsonl") if p.is_file()]
+        self.assertEqual(len(active_files), 1)
+        active_path = active_files[0]
+        self.assertLessEqual(active_path.stat().st_size, SESSION_FILE_MAX_BYTES)
+        for line in active_path.read_bytes().splitlines(keepends=True):
+            self.assertLessEqual(len(line), SESSION_RECORD_MAX_BYTES)
+        loaded = load_session(desk.desk_root, active_path)
+        assert loaded is not None
+        self.assertGreaterEqual(len(loaded.turns), 1)
+
+        # 2. Aggregate active and archive byte quotas evict oldest files atomically.
+        with desk_fs.desk_lock(desk.desk_root):
+            arch_dir = desk_fs.ensure_private_dir(
+                sessions_dir / ".archive", root_boundary=desk.desk_root
+            )
+            for idx in range(5):
+                (sessions_dir / f"ch_extra_{idx}.jsonl").write_bytes(b"A" * 40_000)
+                (arch_dir / f"ch_old_{idx}.jsonl").write_bytes(b"B" * 40_000)
+            pruned = desk_fs.enforce_session_storage_quotas_nolock(
+                desk.desk_root.absolute(),
+                keep_active_path=active_path,
+                max_active_bytes=active_path.stat().st_size + 80_000,
+                max_archive_bytes=80_000,
+            )
+        self.assertGreaterEqual(pruned, 5)
+        rem_active = sum(
+            p.stat().st_size for p in sessions_dir.glob("*.jsonl") if p.is_file()
+        )
+        rem_arch = sum(
+            p.stat().st_size
+            for p in (sessions_dir / ".archive").glob("*.jsonl")
+            if p.is_file()
+        )
+        self.assertLessEqual(rem_active, active_path.stat().st_size + 80_000)
+        self.assertLessEqual(rem_arch, 80_000)
+
+        # 3. Externally oversized session file (> SESSION_FILE_MAX_BYTES + 4096) is rejected by load_session
+        #    and rolled over cleanly without reading unbounded bytes into memory.
+        oversized_path = sessions_dir / "ch_huge_external.jsonl"
+        oversized_path.write_bytes(b"X" * (SESSION_FILE_MAX_BYTES + 8_192))
+        self.assertIsNone(load_session(desk.desk_root, oversized_path))
+
 
 if __name__ == "__main__":
     unittest.main()

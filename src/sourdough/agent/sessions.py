@@ -32,8 +32,14 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 SESSION_MAX_AGE_NS = 7 * 86_400 * 1_000_000_000
 SESSION_MAX_TURNS = 100
+SESSION_RECORD_MAX_BYTES = desk_fs.SESSION_RECORD_MAX_BYTES
+SESSION_FILE_MAX_BYTES = desk_fs.SESSION_FILE_MAX_BYTES
+SESSION_TOTAL_ACTIVE_MAX_BYTES = desk_fs.SESSION_TOTAL_ACTIVE_MAX_BYTES
+SESSION_TOTAL_ARCHIVE_MAX_BYTES = desk_fs.SESSION_TOTAL_ARCHIVE_MAX_BYTES
 SUMMARY_CHECKPOINT_MARKER = "<!-- sourdough:compaction_summary -->"
 MEMORY_REFERENCE_MARKER = "<!-- sourdough:memory_index_reference -->"
+_SESSION_RECORD_TRUNC_SUFFIX = "...[truncated for session record limit]"
+_ROLLOVER_FOOTER_GRACE_BYTES = 4_096
 
 
 def compute_capability_snapshot(
@@ -155,11 +161,132 @@ class SessionRouteDecision:
     compacted_through_seq: int = 0
 
 
-def _append_jsonl_nolock(session_path: Path, entry: Mapping[str, Any]) -> None:
+def _truncate_text_preserving_trailers(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    trailers = [
+        line
+        for line in text.splitlines()
+        if line.strip().startswith("<!-- sourdough:") and line.strip().endswith("-->")
+    ]
+    suffix = "\n" + _SESSION_RECORD_TRUNC_SUFFIX
+    if trailers:
+        suffix += "\n" + "\n".join(trailers)
+    head_budget = max(0, max_chars - len(suffix))
+    return text[:head_budget] + suffix
+
+
+def _bound_record_bytes(
+    entry: Mapping[str, Any], *, max_bytes: int = SESSION_RECORD_MAX_BYTES
+) -> bytes:
+    """Serialize a JSONL record bounded strictly to <= max_bytes (truncating oversized payloads cleanly)."""
+    raw = (
+        json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    ).encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw
+
+    bounded: dict[str, Any] = dict(entry)
+    for char_limit in (32_768, 8_192, 2_048, 512, 128):
+        if isinstance(bounded.get("final_text"), str):
+            bounded["final_text"] = _truncate_text_preserving_trailers(
+                bounded["final_text"], char_limit
+            )
+        if isinstance(bounded.get("summary_markdown"), str):
+            bounded["summary_markdown"] = _truncate_text_preserving_trailers(
+                bounded["summary_markdown"], char_limit
+            )
+        msgs = bounded.get("messages")
+        if isinstance(msgs, list):
+            new_msgs: list[dict[str, Any]] = []
+            for m in msgs:
+                if not isinstance(m, Mapping):
+                    continue
+                m_copy = dict(m)
+                if isinstance(m_copy.get("content"), str):
+                    m_copy["content"] = _truncate_text_preserving_trailers(
+                        m_copy["content"], char_limit
+                    )
+                tcs = m_copy.get("tool_calls")
+                if isinstance(tcs, list):
+                    trimmed_tcs: list[dict[str, Any]] = []
+                    for tc in tcs[:8]:
+                        if isinstance(tc, Mapping):
+                            tc_copy = {
+                                "id": str(tc.get("id") or "")[:64],
+                                "name": str(tc.get("name") or "")[:64],
+                            }
+                            args_str = json.dumps(
+                                tc.get("arguments"), sort_keys=True, ensure_ascii=False
+                            )
+                            if len(args_str) <= min(char_limit, 1024):
+                                tc_copy["arguments"] = tc.get("arguments")
+                            else:
+                                tc_copy["arguments"] = {"_truncated": True}
+                            trimmed_tcs.append(tc_copy)
+                    m_copy["tool_calls"] = trimmed_tcs
+                new_msgs.append(m_copy)
+            bounded["messages"] = new_msgs
+        raw = (
+            json.dumps(
+                bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            + "\n"
+        ).encode("utf-8")
+        if len(raw) <= max_bytes:
+            return raw
+
+    # Extreme fallback: keep only the last few messages (or drop to compact summary stub) so record <= max_bytes.
+    if isinstance(bounded.get("messages"), list):
+        kept = bounded["messages"][-4:]
+        while kept:
+            bounded["messages"] = kept
+            raw = (
+                json.dumps(
+                    bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                + "\n"
+            ).encode("utf-8")
+            if len(raw) <= max_bytes:
+                return raw
+            kept = kept[1:]
+        bounded["messages"] = [
+            {"role": "assistant", "content": _SESSION_RECORD_TRUNC_SUFFIX}
+        ]
+    if isinstance(bounded.get("open_receipts_snapshot"), list):
+        bounded["open_receipts_snapshot"] = [
+            {
+                "approval_id": str(r.get("approval_id") or "")[:64],
+                "deferred_action": str(r.get("deferred_action") or "")[:64],
+            }
+            for r in bounded["open_receipts_snapshot"][:16]
+            if isinstance(r, Mapping)
+        ]
+    raw = (
+        json.dumps(bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        + "\n"
+    ).encode("utf-8")
+    if len(raw) <= max_bytes:
+        return raw
+    raise DomainRefused(
+        f"Session JSONL record exceeds {max_bytes}-byte limit ({len(raw)} bytes)"
+    )
+
+
+def _append_jsonl_nolock(
+    session_path: Path,
+    entry: Mapping[str, Any],
+    *,
+    max_record_bytes: int = SESSION_RECORD_MAX_BYTES,
+    max_file_bytes: int = SESSION_FILE_MAX_BYTES,
+    allow_rollover_grace: bool = False,
+) -> int:
     if session_path.is_symlink():
         raise DomainRefused(
             f"Refused to append to symlink session: {session_path.name}"
         )
+    existing_size = 0
     try:
         linfo = os.lstat(session_path)
     except FileNotFoundError:
@@ -173,11 +300,16 @@ def _append_jsonl_nolock(session_path: Path, entry: Mapping[str, Any]) -> None:
             raise DomainRefused(
                 f"Session file cannot be hard-linked: {session_path.name}"
             )
+        existing_size = int(linfo.st_size)
 
-    encoded = (
-        json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        + "\n"
-    ).encode("utf-8")
+    encoded = _bound_record_bytes(entry, max_bytes=max_record_bytes)
+    cap_limit = max_file_bytes + (
+        _ROLLOVER_FOOTER_GRACE_BYTES if allow_rollover_grace else 0
+    )
+    if existing_size + len(encoded) > cap_limit:
+        raise DomainRefused(
+            f"Session file {session_path.name} would exceed {max_file_bytes}-byte cap"
+        )
     fd = os.open(
         session_path,
         os.O_CREAT | os.O_WRONLY | os.O_APPEND | _O_NOFOLLOW,
@@ -198,15 +330,22 @@ def _append_jsonl_nolock(session_path: Path, entry: Mapping[str, Any]) -> None:
     finally:
         os.close(fd)
     os.chmod(session_path, 0o600)
+    return len(encoded)
 
 
 def append_jsonl_entry(
     desk_root: Path, session_path: Path, entry: Mapping[str, Any]
 ) -> None:
-    """Atomically append and fsync a single JSONL record (0o600, O_NOFOLLOW)."""
+    """Atomically append and fsync a single bounded JSONL record (0o600, O_NOFOLLOW)."""
     with desk_fs.desk_lock(desk_root):
         desk_fs.ensure_private_dir(session_path.parent, root_boundary=desk_root)
-        _append_jsonl_nolock(session_path, entry)
+        encoded_len = _append_jsonl_nolock(session_path, entry)
+        desk_fs.enforce_session_storage_quotas_nolock(
+            desk_root.absolute(),
+            keep_active_path=session_path,
+            reserve_active_bytes=0,
+        )
+        _ = encoded_len
 
 
 def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
@@ -225,6 +364,18 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
                 f"Session file cannot be hard-linked: {session_path.name}"
             )
 
+        max_read_bytes = SESSION_FILE_MAX_BYTES + _ROLLOVER_FOOTER_GRACE_BYTES
+        if linfo.st_size > max_read_bytes:
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "session_jsonl_oversized_rejected",
+                session_file=session_path.name,
+                file_bytes=int(linfo.st_size),
+                max_bytes=max_read_bytes,
+            )
+            return None
+
         fd = os.open(session_path, os.O_RDWR | _O_NOFOLLOW)
         truncated_tail = False
         records: list[dict[str, Any]] = []
@@ -232,11 +383,17 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
             finfo = os.fstat(fd)
             if not stat.S_ISREG(finfo.st_mode) or finfo.st_nlink > 1:
                 raise DomainRefused(f"Invalid session descriptor: {session_path.name}")
+            if finfo.st_size > max_read_bytes:
+                return None
             chunks: list[bytes] = []
-            while True:
+            bytes_read = 0
+            while bytes_read <= max_read_bytes:
                 chunk = os.read(fd, 65_536)
                 if not chunk:
                     break
+                bytes_read += len(chunk)
+                if bytes_read > max_read_bytes:
+                    return None
                 chunks.append(chunk)
             raw = b"".join(chunks)
 
@@ -372,6 +529,48 @@ def load_session(desk_root: Path, session_path: Path) -> LoadedSession | None:
     )
 
 
+def _archive_session_nolock(
+    desk_root: Path,
+    session_path: Path,
+    *,
+    thread_key: str,
+    reason: str,
+    prev_digest: str,
+    new_digest: str,
+    now_ns: int,
+) -> Path:
+    """Append a rollover entry (if file fits) and move session file into .archive/ within archive byte cap."""
+    try:
+        _append_jsonl_nolock(
+            session_path,
+            {
+                "v": 1,
+                "type": "rollover",
+                "timestamp_ns": int(now_ns),
+                "reason": reason,
+                "previous_capability_digest": prev_digest,
+                "new_capability_digest": new_digest,
+            },
+            allow_rollover_grace=True,
+        )
+    except DomainRefused:
+        pass
+    archive_dir = desk_fs.ensure_private_dir(
+        session_path.parent / ".archive", root_boundary=desk_root
+    )
+    archive_path = archive_dir / f"{thread_key}_{int(now_ns)}.jsonl"
+    if archive_path.exists():
+        archive_path = (
+            archive_dir / f"{thread_key}_{int(now_ns)}_{uuid4().hex[:6]}.jsonl"
+        )
+    os.replace(session_path, archive_path)
+    os.chmod(archive_path, 0o600)
+    desk_fs.enforce_session_storage_quotas_nolock(
+        desk_root.absolute(), keep_archive_path=archive_path
+    )
+    return archive_path
+
+
 def archive_session(
     desk_root: Path,
     session_path: Path,
@@ -384,24 +583,15 @@ def archive_session(
 ) -> Path:
     """Append a rollover entry and atomically move the session file into .harness/sessions/.archive/."""
     with desk_fs.desk_lock(desk_root):
-        _append_jsonl_nolock(
+        return _archive_session_nolock(
+            desk_root,
             session_path,
-            {
-                "v": 1,
-                "type": "rollover",
-                "timestamp_ns": int(now_ns),
-                "reason": reason,
-                "previous_capability_digest": prev_digest,
-                "new_capability_digest": new_digest,
-            },
+            thread_key=thread_key,
+            reason=reason,
+            prev_digest=prev_digest,
+            new_digest=new_digest,
+            now_ns=now_ns,
         )
-        archive_dir = desk_fs.ensure_private_dir(
-            session_path.parent / ".archive", root_boundary=desk_root
-        )
-        archive_path = archive_dir / f"{thread_key}_{int(now_ns)}.jsonl"
-        os.replace(session_path, archive_path)
-        os.chmod(archive_path, 0o600)
-        return archive_path
 
 
 def _check_rollover_reason(
@@ -492,7 +682,17 @@ def resolve_session_route(
             archive_target = archive_dir / f"{thread_key}_corrupt_{ts}.jsonl"
             with desk_fs.desk_lock(desk_root):
                 if session_path.exists() and not session_path.is_symlink():
-                    os.replace(session_path, archive_target)
+                    try:
+                        sz = int(os.lstat(session_path).st_size)
+                    except OSError:
+                        sz = 0
+                    if sz > SESSION_TOTAL_ARCHIVE_MAX_BYTES:
+                        session_path.unlink()
+                    else:
+                        os.replace(session_path, archive_target)
+                        desk_fs.enforce_session_storage_quotas_nolock(
+                            desk_root.absolute(), keep_archive_path=archive_target
+                        )
             log_scrubbed(
                 _LOGGER,
                 logging.WARNING,
@@ -584,44 +784,6 @@ def record_session_turn(
 
     with desk_fs.desk_lock(desk_root):
         desk_fs.ensure_private_dir(route.session_path.parent, root_boundary=desk_root)
-        if not route.existed or not route.session_path.exists():
-            _append_jsonl_nolock(
-                route.session_path,
-                {
-                    "v": 1,
-                    "type": "session_header",
-                    "session_id": f"ses-{uuid4().hex[:12]}",
-                    "thread_key": route.thread_key,
-                    "company_id": item.company_id,
-                    "agent_id": item.agent_id,
-                    "created_at_ns": ts,
-                    "capability_digest": cap_digest,
-                    "authorized_actions": auth_actions,
-                    "authorized_resources": auth_resources,
-                    "binding": binding_to_dict(binding),
-                    "stable_prefix_sha256": stable_prefix_sha256,
-                },
-            )
-
-        seq = route.next_seq
-        for comp in compaction_events:
-            comp_record = {
-                "v": 1,
-                "type": "compaction",
-                "seq": seq,
-                "timestamp_ns": int(comp.get("timestamp_ns") or ts),
-                "compacted_through_seq": int(comp.get("compacted_through_seq") or 0),
-                "summary_markdown": str(comp.get("summary_markdown") or ""),
-                "open_receipts_snapshot": list(
-                    comp.get("open_receipts_snapshot") or ()
-                ),
-                "active_tasks_refs": list(comp.get("active_tasks_refs") or ()),
-                "tokens_before": int(comp.get("tokens_before") or 0),
-                "tokens_after": int(comp.get("tokens_after") or 0),
-            }
-            _append_jsonl_nolock(route.session_path, comp_record)
-            seq += 1
-
         clean_messages = [
             strip_internal_message_fields(m)
             for m in messages
@@ -635,6 +797,43 @@ def record_session_turn(
                 {"role": "user", "content": user_prompt},
                 {"role": "assistant", "content": final_text},
             ]
+
+        header_record = {
+            "v": 1,
+            "type": "session_header",
+            "session_id": f"ses-{uuid4().hex[:12]}",
+            "thread_key": route.thread_key,
+            "company_id": item.company_id,
+            "agent_id": item.agent_id,
+            "created_at_ns": ts,
+            "capability_digest": cap_digest,
+            "authorized_actions": auth_actions,
+            "authorized_resources": auth_resources,
+            "binding": binding_to_dict(binding),
+            "stable_prefix_sha256": stable_prefix_sha256,
+        }
+        seq = route.next_seq
+        comp_records: list[dict[str, Any]] = []
+        for comp in compaction_events:
+            comp_records.append(
+                {
+                    "v": 1,
+                    "type": "compaction",
+                    "seq": seq,
+                    "timestamp_ns": int(comp.get("timestamp_ns") or ts),
+                    "compacted_through_seq": int(
+                        comp.get("compacted_through_seq") or 0
+                    ),
+                    "summary_markdown": str(comp.get("summary_markdown") or ""),
+                    "open_receipts_snapshot": list(
+                        comp.get("open_receipts_snapshot") or ()
+                    ),
+                    "active_tasks_refs": list(comp.get("active_tasks_refs") or ()),
+                    "tokens_before": int(comp.get("tokens_before") or 0),
+                    "tokens_after": int(comp.get("tokens_after") or 0),
+                }
+            )
+            seq += 1
 
         turn_record = {
             "v": 1,
@@ -658,14 +857,65 @@ def record_session_turn(
             "authorized_resources": auth_resources,
             "stable_prefix_sha256": stable_prefix_sha256,
         }
+
+        incoming_bytes = sum(
+            len(_bound_record_bytes(r)) for r in (*comp_records, turn_record)
+        )
+        file_exists = (
+            route.session_path.exists() and not route.session_path.is_symlink()
+        )
+        existing_size = int(os.lstat(route.session_path).st_size) if file_exists else 0
+        needs_header = not route.existed or not file_exists
+
+        # Roll over cleanly when appending would exceed SESSION_FILE_MAX_BYTES (2 MiB).
+        if (
+            not needs_header
+            and (existing_size + incoming_bytes) > SESSION_FILE_MAX_BYTES
+        ):
+            _archive_session_nolock(
+                desk_root,
+                route.session_path,
+                thread_key=route.thread_key,
+                reason="max_bytes_exceeded",
+                prev_digest=cap_digest,
+                new_digest=cap_digest,
+                now_ns=ts,
+            )
+            needs_header = True
+            existing_size = 0
+            # Re-sequence freshly rolled-over file starting at seq=1.
+            new_seq = 1
+            for comp_rec in comp_records:
+                comp_rec["seq"] = new_seq
+                comp_rec["compacted_through_seq"] = 0
+                new_seq += 1
+            turn_record["seq"] = new_seq
+
+        reserve = incoming_bytes + (
+            len(_bound_record_bytes(header_record)) if needs_header else 0
+        )
+        desk_fs.enforce_session_storage_quotas_nolock(
+            desk_root.absolute(),
+            keep_active_path=route.session_path,
+            reserve_active_bytes=reserve,
+        )
+
+        if needs_header:
+            _append_jsonl_nolock(route.session_path, header_record)
+        for comp_rec in comp_records:
+            _append_jsonl_nolock(route.session_path, comp_rec)
         _append_jsonl_nolock(route.session_path, turn_record)
 
 
 __all__ = [
     "LoadedSession",
     "MEMORY_REFERENCE_MARKER",
+    "SESSION_FILE_MAX_BYTES",
     "SESSION_MAX_AGE_NS",
     "SESSION_MAX_TURNS",
+    "SESSION_RECORD_MAX_BYTES",
+    "SESSION_TOTAL_ACTIVE_MAX_BYTES",
+    "SESSION_TOTAL_ARCHIVE_MAX_BYTES",
     "SUMMARY_CHECKPOINT_MARKER",
     "SessionRouteDecision",
     "append_jsonl_entry",
