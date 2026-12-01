@@ -176,10 +176,105 @@ def _truncate_text_preserving_trailers(text: str, max_chars: int) -> str:
     return text[:head_budget] + suffix
 
 
+def _partition_atomic_message_groups(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[list[dict[str, Any]]]:
+    """Group messages into protocol-valid atomic units so assistant(tool_calls) and tool results never split."""
+    groups: list[list[dict[str, Any]]] = []
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        msg = dict(messages[idx])
+        role = str(msg.get("role") or "")
+        tcs = msg.get("tool_calls")
+        if role == "assistant" and isinstance(tcs, list) and tcs:
+            group = [msg]
+            idx += 1
+            while idx < total and str(messages[idx].get("role") or "") == "tool":
+                group.append(dict(messages[idx]))
+                idx += 1
+            groups.append(group)
+        elif role == "tool":
+            # Drop orphaned leading tool result without a preceding assistant tool_call.
+            idx += 1
+        else:
+            groups.append([msg])
+            idx += 1
+    return groups
+
+
+def _compact_receipt_entry(
+    entry: Mapping[str, Any], *, arg_char_limit: int | None
+) -> dict[str, Any]:
+    """Return a bounded copy of a pending approval receipt preserving approval_id and recovery metadata."""
+    out: dict[str, Any] = {"approval_id": str(entry.get("approval_id") or "")[:128]}
+    if entry.get("deferred_action"):
+        out["deferred_action"] = str(entry["deferred_action"])[:128]
+    if entry.get("action_pattern"):
+        out["action_pattern"] = str(entry["action_pattern"])[:128]
+    if arg_char_limit is None:
+        if entry.get("deferred_args") is not None:
+            out["deferred_args"] = {
+                "_truncated": True,
+                "recovery_action": "approval.list",
+            }
+            out["recovery_action"] = "approval.list"
+        return out
+    d_args = entry.get("deferred_args")
+    if isinstance(d_args, Mapping):
+        compact_args: dict[str, Any] = {}
+        truncated_any = False
+        for k, v in d_args.items():
+            if isinstance(v, str) and len(v) > arg_char_limit:
+                compact_args[str(k)] = v[:arg_char_limit] + "...[truncated]"
+                truncated_any = True
+            else:
+                compact_args[str(k)] = v
+        out["deferred_args"] = compact_args
+        if truncated_any:
+            out["_deferred_args_truncated"] = True
+            out["recovery_action"] = "approval.list"
+    elif d_args is not None:
+        raw_arg = str(d_args)
+        if len(raw_arg) > arg_char_limit:
+            out["deferred_args"] = raw_arg[:arg_char_limit] + "...[truncated]"
+            out["_deferred_args_truncated"] = True
+            out["recovery_action"] = "approval.list"
+        else:
+            out["deferred_args"] = d_args
+    return out
+
+
+def _collapse_group_to_summary_msg(
+    group: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Collapse an oversized assistant(tool_calls)+tool group into one protocol-valid assistant summary."""
+    trailers: list[str] = []
+    tool_names: list[str] = []
+    for m in group:
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):
+            for tc in tcs:
+                if isinstance(tc, Mapping) and tc.get("name"):
+                    tool_names.append(str(tc["name"]))
+        content = str(m.get("content") or "")
+        for line in content.splitlines():
+            s = line.strip()
+            if s.startswith("<!-- sourdough:") and s.endswith("-->"):
+                trailers.append(s)
+    label = f"Called {', '.join(tool_names[:12])}" if tool_names else "Tool cycle"
+    if len(tool_names) > 12:
+        label += f" (+{len(tool_names) - 12} more)"
+    body = f"{label} {_SESSION_RECORD_TRUNC_SUFFIX}"
+    if trailers:
+        body += "\n" + "\n".join(dict.fromkeys(trailers))
+    return {"role": "assistant", "content": body}
+
+
 def _bound_record_bytes(
     entry: Mapping[str, Any], *, max_bytes: int = SESSION_RECORD_MAX_BYTES
 ) -> bytes:
-    """Serialize a JSONL record bounded strictly to <= max_bytes (truncating oversized payloads cleanly)."""
+    """Serialize a JSONL record bounded strictly to <= max_bytes while preserving tool-call pairing and all pending approvals."""
     raw = (
         json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         + "\n"
@@ -188,6 +283,9 @@ def _bound_record_bytes(
         return raw
 
     bounded: dict[str, Any] = dict(entry)
+
+    # Pass 1: shrink free-text payloads and tool_call argument blobs WITHOUT dropping any tool_call IDs
+    # or dropping any pending approval receipts.
     for char_limit in (32_768, 8_192, 2_048, 512, 128):
         if isinstance(bounded.get("final_text"), str):
             bounded["final_text"] = _truncate_text_preserving_trailers(
@@ -210,12 +308,13 @@ def _bound_record_bytes(
                     )
                 tcs = m_copy.get("tool_calls")
                 if isinstance(tcs, list):
+                    # Preserve EVERY tool_call entry so tool_call_id pairing with role="tool" stays valid.
                     trimmed_tcs: list[dict[str, Any]] = []
-                    for tc in tcs[:8]:
+                    for tc in tcs:
                         if isinstance(tc, Mapping):
-                            tc_copy = {
-                                "id": str(tc.get("id") or "")[:64],
-                                "name": str(tc.get("name") or "")[:64],
+                            tc_copy: dict[str, Any] = {
+                                "id": str(tc.get("id") or ""),
+                                "name": str(tc.get("name") or ""),
                             }
                             args_str = json.dumps(
                                 tc.get("arguments"), sort_keys=True, ensure_ascii=False
@@ -237,11 +336,16 @@ def _bound_record_bytes(
         if len(raw) <= max_bytes:
             return raw
 
-    # Extreme fallback: keep only the last few messages (or drop to compact summary stub) so record <= max_bytes.
-    if isinstance(bounded.get("messages"), list):
-        kept = bounded["messages"][-4:]
-        while kept:
-            bounded["messages"] = kept
+    # Pass 2: compact deferred_args inside open_receipts_snapshot while preserving EVERY pending approval_id
+    # and pointing explicitly to approval.list for authoritative recovery (never dropping entries).
+    raw_receipts = bounded.get("open_receipts_snapshot")
+    if isinstance(raw_receipts, list) and raw_receipts:
+        for arg_limit in (256, 64, None):
+            bounded["open_receipts_snapshot"] = [
+                _compact_receipt_entry(r, arg_char_limit=arg_limit)
+                for r in raw_receipts
+                if isinstance(r, Mapping) and str(r.get("approval_id") or "").strip()
+            ]
             raw = (
                 json.dumps(
                     bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -250,25 +354,45 @@ def _bound_record_bytes(
             ).encode("utf-8")
             if len(raw) <= max_bytes:
                 return raw
-            kept = kept[1:]
+
+    # Pass 3: drop/collapse whole atomic interaction groups so assistant(tool_calls) and tool results NEVER split.
+    if isinstance(bounded.get("messages"), list):
+        groups = _partition_atomic_message_groups(bounded["messages"])
+        # Drop oldest whole groups until the record fits.
+        while len(groups) > 1:
+            groups = groups[1:]
+            bounded["messages"] = [m for grp in groups for m in grp]
+            raw = (
+                json.dumps(
+                    bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                + "\n"
+            ).encode("utf-8")
+            if len(raw) <= max_bytes:
+                return raw
+        # If the single remaining group itself exceeds max_bytes, collapse the entire group cleanly.
+        if groups:
+            bounded["messages"] = [_collapse_group_to_summary_msg(groups[-1])]
+            raw = (
+                json.dumps(
+                    bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+                )
+                + "\n"
+            ).encode("utf-8")
+            if len(raw) <= max_bytes:
+                return raw
         bounded["messages"] = [
             {"role": "assistant", "content": _SESSION_RECORD_TRUNC_SUFFIX}
         ]
-    if isinstance(bounded.get("open_receipts_snapshot"), list):
-        bounded["open_receipts_snapshot"] = [
-            {
-                "approval_id": str(r.get("approval_id") or "")[:64],
-                "deferred_action": str(r.get("deferred_action") or "")[:64],
-            }
-            for r in bounded["open_receipts_snapshot"][:16]
-            if isinstance(r, Mapping)
-        ]
-    raw = (
-        json.dumps(bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        + "\n"
-    ).encode("utf-8")
-    if len(raw) <= max_bytes:
-        return raw
+        raw = (
+            json.dumps(
+                bounded, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            + "\n"
+        ).encode("utf-8")
+        if len(raw) <= max_bytes:
+            return raw
+
     raise DomainRefused(
         f"Session JSONL record exceeds {max_bytes}-byte limit ({len(raw)} bytes)"
     )

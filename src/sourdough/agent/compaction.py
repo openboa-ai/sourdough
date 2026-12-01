@@ -279,6 +279,7 @@ def _compact_receipt_for_trailer(
                 compact_args[str(k)] = v
         copy_entry["deferred_args"] = compact_args
         copy_entry["_deferred_args_truncated"] = True
+        copy_entry["recovery_action"] = "approval.list"
         raw2 = json.dumps(copy_entry, sort_keys=True, ensure_ascii=False).encode(
             "utf-8"
         )
@@ -292,7 +293,11 @@ def _compact_receipt_for_trailer(
     if copy_entry.get("action_pattern"):
         compact_minimal["action_pattern"] = copy_entry["action_pattern"]
     if copy_entry.get("deferred_args") is not None:
-        compact_minimal["deferred_args"] = {"_truncated": True}
+        compact_minimal["deferred_args"] = {
+            "_truncated": True,
+            "recovery_action": "approval.list",
+        }
+        compact_minimal["recovery_action"] = "approval.list"
     return compact_minimal
 
 
@@ -424,6 +429,8 @@ def extract_open_receipts(
                             closed_ids.add(aid)
             else:
                 _parse_receipt_trailers(content, open_by_id, closed_ids)
+        elif role == "assistant" and "<!-- sourdough:" in content:
+            _parse_receipt_trailers(content, open_by_id, closed_ids)
         elif role == "user" and "approval:decided" in content:
             matched_specific = False
             for m in re.findall(
@@ -519,8 +526,9 @@ def summarize_turns_deterministic(
     lines.append("## Pending Work")
     if open_receipts:
         for rcpt in open_receipts:
+            compact_rcpt = _compact_receipt_for_trailer(rcpt, max_bytes=1024)
             lines.append(
-                f"- Open Approval Receipt: {json.dumps(dict(rcpt), sort_keys=True)}"
+                f"- Open Approval Receipt: {json.dumps(compact_rcpt, sort_keys=True)}"
             )
     if active_tasks:
         for tref in active_tasks:

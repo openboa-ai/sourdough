@@ -3995,6 +3995,167 @@ class Phase1HardeningTests(unittest.TestCase):
         oversized_path.write_bytes(b"X" * (SESSION_FILE_MAX_BYTES + 8_192))
         self.assertIsNone(load_session(desk.desk_root, oversized_path))
 
+    def test_pr213_r6_bound_record_preserves_parallel_tool_call_pairing(self) -> None:
+        """PR #213 R6-1: _bound_record_bytes keeps all assistant tool_calls paired 1:1 with tool results."""
+        from sourdough.agent.sessions import (
+            SESSION_RECORD_MAX_BYTES,
+            _bound_record_bytes,
+        )
+
+        # 1. Exact reproduction: 270k-char user message + 9 parallel tool calls + 9 tool results.
+        tool_calls = [
+            {
+                "id": f"call_par_{i}",
+                "name": "desk.read",
+                "arguments": {"path": f"memory/topics/t{i}.md"},
+            }
+            for i in range(9)
+        ]
+        messages: list[dict[str, Any]] = [
+            {"role": "user", "content": "U" * 270_000},
+            {
+                "role": "assistant",
+                "content": "Checking 9 topics",
+                "tool_calls": tool_calls,
+            },
+            *[
+                {
+                    "role": "tool",
+                    "tool_call_id": f"call_par_{i}",
+                    "name": "desk.read",
+                    "content": json.dumps({"ok": True, "idx": i}),
+                }
+                for i in range(9)
+            ],
+            {"role": "assistant", "content": "Done"},
+        ]
+        raw = _bound_record_bytes(
+            {"v": 1, "type": "turn", "seq": 1, "messages": messages},
+            max_bytes=SESSION_RECORD_MAX_BYTES,
+        )
+        self.assertLessEqual(len(raw), SESSION_RECORD_MAX_BYTES)
+        decoded = json.loads(raw.decode("utf-8"))
+        asst_tc_ids = [
+            tc["id"]
+            for m in decoded["messages"]
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+        ]
+        tool_res_ids = [
+            m["tool_call_id"] for m in decoded["messages"] if m.get("role") == "tool"
+        ]
+        self.assertEqual(len(asst_tc_ids), 9)
+        self.assertEqual(asst_tc_ids, tool_res_ids)
+
+        # 2. Extreme small cap forces whole-group collapse without ever emitting orphan tool results.
+        raw_tiny = _bound_record_bytes(
+            {"v": 1, "type": "turn", "seq": 1, "messages": messages},
+            max_bytes=1024,
+        )
+        self.assertLessEqual(len(raw_tiny), 1024)
+        decoded_tiny = json.loads(raw_tiny.decode("utf-8"))
+        asst_ids_tiny = [
+            tc["id"]
+            for m in decoded_tiny["messages"]
+            if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])
+        ]
+        tool_ids_tiny = [
+            m["tool_call_id"]
+            for m in decoded_tiny["messages"]
+            if m.get("role") == "tool"
+        ]
+        self.assertEqual(asst_ids_tiny, tool_ids_tiny)
+
+    def test_pr213_r6_bound_checkpoint_preserves_all_pending_approvals(self) -> None:
+        """PR #213 R6-2: bounding a compaction checkpoint preserves every pending approval_id with recovery metadata."""
+        from sourdough.agent.compaction import extract_open_receipts
+        from sourdough.agent.sessions import (
+            SESSION_RECORD_MAX_BYTES,
+            _bound_record_bytes,
+            make_summary_checkpoint_message,
+        )
+
+        receipts = [
+            {
+                "approval_id": f"apr-pending-{i:03d}",
+                "deferred_action": "channel.post",
+                "deferred_args": {
+                    "channel_id": "board",
+                    "body": f"Body {i} " + ("P" * 14_000),
+                },
+            }
+            for i in range(25)
+        ]
+        comp_record = {
+            "v": 1,
+            "type": "compaction",
+            "seq": 5,
+            "timestamp_ns": time_ns(),
+            "compacted_through_seq": 4,
+            "summary_markdown": "## Pending Work\n" + ("S" * 20_000),
+            "open_receipts_snapshot": receipts,
+            "active_tasks_refs": [],
+            "tokens_before": 90_000,
+            "tokens_after": 12_000,
+        }
+        raw = _bound_record_bytes(comp_record, max_bytes=SESSION_RECORD_MAX_BYTES)
+        self.assertLessEqual(len(raw), SESSION_RECORD_MAX_BYTES)
+        decoded = json.loads(raw.decode("utf-8"))
+        kept_receipts = decoded["open_receipts_snapshot"]
+        self.assertEqual(len(kept_receipts), 25)
+        self.assertEqual(
+            [r["approval_id"] for r in kept_receipts],
+            [f"apr-pending-{i:03d}" for i in range(25)],
+        )
+        for r in kept_receipts:
+            self.assertEqual(r["deferred_action"], "channel.post")
+            self.assertEqual(r.get("recovery_action"), "approval.list")
+
+        # Verify resumed summary checkpoint + extract_open_receipts recovers all 25 pending approvals!
+        ckpt_msg = make_summary_checkpoint_message(
+            decoded["summary_markdown"],
+            compacted_through_seq=4,
+            open_receipts=kept_receipts,
+        )
+        recovered = extract_open_receipts([ckpt_msg])
+        self.assertEqual(len(recovered), 25)
+
+    def test_pr213_r6_skill_blob_filenames_isolate_similar_company_ids(self) -> None:
+        """PR #213 R6-3: similar company IDs ('tenant' vs 'tenant_') produce distinct immutable skill blob filenames."""
+        from sourdough.company import interactions
+
+        fn_a = interactions._safe_skill_blob_filename("tenant", "lesson", 1)  # noqa: SLF001
+        fn_b = interactions._safe_skill_blob_filename("tenant_", "lesson", 1)  # noqa: SLF001
+        self.assertNotEqual(fn_a, fn_b)
+
+        art_dir = self.root / "shared_artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        ref_a, sha_a = interactions._write_immutable_skill_blob(  # noqa: SLF001
+            art_dir,
+            company_id="tenant",
+            slug="lesson",
+            revision=1,
+            content="# Tenant A Skill\n",
+        )
+        ref_b, sha_b = interactions._write_immutable_skill_blob(  # noqa: SLF001
+            art_dir,
+            company_id="tenant_",
+            slug="lesson",
+            revision=1,
+            content="# Tenant B Skill\n",
+        )
+        self.assertNotEqual(ref_a, ref_b)
+        self.assertNotEqual(sha_a, sha_b)
+        self.assertEqual(
+            (art_dir / ref_a.removeprefix("file:")).read_text(encoding="utf-8"),
+            "# Tenant A Skill\n",
+        )
+        self.assertEqual(
+            (art_dir / ref_b.removeprefix("file:")).read_text(encoding="utf-8"),
+            "# Tenant B Skill\n",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

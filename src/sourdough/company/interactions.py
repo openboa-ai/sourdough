@@ -987,10 +987,10 @@ def _skill_artifact_id(company_id: str, slug: str) -> str:
 
 
 def _safe_skill_blob_filename(company_id: str, slug: str, revision: int) -> str:
-    safe_cid = (
-        _SAFE_COMP_RE.sub("_", (company_id or "").strip()).strip("_") or "company"
-    )
-    return f"skill_{safe_cid}_{slug}_v{int(revision)}.md"
+    raw_cid = str(company_id or "")
+    safe_cid = (_SAFE_COMP_RE.sub("_", raw_cid.strip()).strip("_") or "company")[:32]
+    cid_digest = sha256(raw_cid.encode("utf-8")).hexdigest()[:16]
+    return f"skill_{safe_cid}_{cid_digest}_{slug}_v{int(revision)}.md"
 
 
 def _sanitize_single_line(text: str, field_name: str) -> str:
