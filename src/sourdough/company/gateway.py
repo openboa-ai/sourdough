@@ -1427,7 +1427,10 @@ class CompanyGateway:
             elif action == "desk.rollback_memory":
                 target_agent_id = str(args["agent_id"]).strip()
                 rb = desk_fs.rollback_memory_snapshot(
-                    desk_root, str(args["version_id"]).strip(), now_ns=now_ns
+                    desk_root,
+                    str(args["version_id"]).strip(),
+                    call_id=call_id,
+                    now_ns=now_ns,
                 )
                 desk_data = {
                     "agent_id": target_agent_id,
@@ -1566,7 +1569,7 @@ class CompanyGateway:
         ok_resp = GatewayResponse(
             ok=True, call_id=call_id, code="ok", data=redacted_desk_data
         )
-        return self._settle_reserved_desk_call(
+        settled_resp = self._settle_reserved_desk_call(
             actor=actor,
             action=action,
             call_id=call_id,
@@ -1577,6 +1580,9 @@ class CompanyGateway:
             effect_state="settled",
             reserved=reserved,
         )
+        if action == "desk.rollback_memory":
+            desk_fs.clear_last_rollback_receipt(desk_root, call_id=call_id)
+        return settled_resp
 
     def _dispatch_core(
         self,
@@ -2620,9 +2626,11 @@ class CompanyGateway:
                             )
                         except DomainRefused:
                             desk_root = None
+                recovered_ver: str | None = None
+                completed_receipt: dict[str, Any] | None = None
                 if desk_root is not None:
                     try:
-                        desk_fs.recover_pending_memory_commit(desk_root)
+                        recovered_ver = desk_fs.recover_pending_memory_commit(desk_root)
                     except Exception as exc:  # noqa: BLE001
                         results.append(
                             {
@@ -2633,6 +2641,17 @@ class CompanyGateway:
                             }
                         )
                         continue
+                    if recovered_ver is None:
+                        disk_receipt = desk_fs.read_last_rollback_receipt(desk_root)
+                        if (
+                            disk_receipt is not None
+                            and str(disk_receipt.get("call_id") or "") == call_id_str
+                        ):
+                            completed_receipt = disk_receipt
+                    else:
+                        desk_fs.clear_last_rollback_receipt(
+                            desk_root, call_id=call_id_str
+                        )
                     try:
                         self._memory_index.rebuild_agent_index(
                             company_id, target_agent_id, desk_root
@@ -2647,6 +2666,62 @@ class CompanyGateway:
                             call_id=call_id_str,
                             error=str(exc),
                         )
+                if completed_receipt is not None:
+                    req_reason = ""
+                    try:
+                        req_obj = json.loads(str(row["request_redacted_json"] or "{}"))
+                        if isinstance(req_obj, Mapping):
+                            req_reason = str(req_obj.get("reason") or "").strip()
+                    except json.JSONDecodeError:
+                        req_reason = ""
+                    settled_data = self._vault.scrub_value(
+                        {
+                            "agent_id": target_agent_id,
+                            "version_id": str(
+                                completed_receipt.get("version_id") or ""
+                            ),
+                            "pre_rollback_version_id": str(
+                                completed_receipt.get("pre_rollback_version_id") or ""
+                            ),
+                            "restored_file_count": int(
+                                completed_receipt.get("restored_file_count") or 0
+                            ),
+                            "reason": req_reason,
+                        }
+                    )
+                    ok_payload = json.dumps(
+                        {
+                            "ok": True,
+                            "call_id": call_id_str,
+                            "code": "ok",
+                            "data": settled_data,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    with self._write_tx():
+                        self._conn.execute(
+                            """UPDATE gateway_call
+                                  SET decision = 'allow',
+                                      effect_state = 'settled',
+                                      error_code = NULL,
+                                      response_redacted_json = ?,
+                                      updated_at_ns = ?
+                                WHERE company_id = ? AND call_id = ? AND effect_state = 'prepared'""",
+                            (ok_payload, time_ns(), company_id, call_id_str),
+                        )
+                    if desk_root is not None:
+                        desk_fs.clear_last_rollback_receipt(
+                            desk_root, call_id=call_id_str
+                        )
+                    results.append(
+                        {
+                            "call_id": call_id_str,
+                            "action": action,
+                            "status": "settled",
+                        }
+                    )
+                    continue
                 fail_payload = json.dumps(
                     {
                         "ok": False,

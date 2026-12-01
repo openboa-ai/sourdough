@@ -632,6 +632,25 @@ class CompanyDaemon:
                 deadline=deadline,
             )
             return
+        effect_state = str(row["effect_state"] or "none")
+        if effect_state in ("prepared", "dispatch_started", "outcome_unknown"):
+            self._write_json(
+                conn,
+                200,
+                {
+                    "status": "found",
+                    "company_id": self._company_id,
+                    "command_id": command_id,
+                    "command_type": str(row["action"]),
+                    "state": "accepted",
+                    "disposition": effect_state,
+                    "denial_code": row["error_code"],
+                    "recorded_at_ns": int(row["updated_at_ns"]),
+                    "result": {},
+                },
+                deadline=deadline,
+            )
+            return
         raw = json.loads(row["response_redacted_json"] or "{}")
         ok = bool(raw.get("ok"))
         self._write_json(

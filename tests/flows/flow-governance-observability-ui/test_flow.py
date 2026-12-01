@@ -154,6 +154,25 @@ class ConnectedFlow(unittest.TestCase):
                 receipt = client.command_receipt("cmd-e2e-desk-rb")
                 self.assertEqual(receipt["state"], "applied", receipt)
                 self.assertEqual(receipt["command_id"], "cmd-e2e-desk-rb")
+
+                # Verify an in-progress (prepared) rollback reports non-terminal state='accepted' (never 'denied').
+                with svc._lock, write_tx(svc.conn):  # noqa: SLF001
+                    svc.conn.execute(
+                        """INSERT INTO gateway_call (
+                               company_id, call_id, actor_id, run_id, action, resource_ref,
+                               decision, effect_state, dispatch_count, idempotency_key,
+                               request_redacted_json, response_redacted_json, error_code,
+                               created_at_ns, updated_at_ns
+                           ) VALUES (?, 'cmd-e2e-in-flight-rb', ?, NULL, 'desk.rollback_memory', ?,
+                                     'allow', 'prepared', 0, NULL, '{}', NULL, NULL, ?, ?)""",
+                        (cid, board_id, f"desk:{founder_id}", t0 + 10, t0 + 10),
+                    )
+                pending_receipt = client.command_receipt("cmd-e2e-in-flight-rb")
+                self.assertEqual(pending_receipt["status"], "found", pending_receipt)
+                self.assertEqual(pending_receipt["state"], "accepted", pending_receipt)
+                self.assertEqual(
+                    pending_receipt["disposition"], "prepared", pending_receipt
+                )
                 self.assertIn(
                     "CLEAN_RESTORE_E2E",
                     (founder_desk / "MEMORY.md").read_text(encoding="utf-8"),

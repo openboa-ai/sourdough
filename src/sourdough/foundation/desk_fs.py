@@ -907,6 +907,7 @@ def list_desk_tree(
 _MUTABLE_MEMORY_SUBDIRS = ("topics", "tasks", "procedures")
 _MAX_VERSION_SNAPSHOTS = 5
 _PENDING_COMMIT_FILENAME = "pending_commit.json"
+_LAST_ROLLBACK_RECEIPT_FILENAME = "last_rollback_receipt.json"
 
 
 def list_memory_version_ids(desk_root: Path, *, limit: int = 10) -> list[str]:
@@ -1079,18 +1080,61 @@ def recover_pending_memory_commit(desk_root: Path) -> str | None:
         return _recover_pending_commit_nolock(root)
 
 
+def read_last_rollback_receipt(desk_root: Path) -> dict[str, Any] | None:
+    """Read the durable rollback completion record if present under .harness/versions/."""
+    root = desk_root.absolute()
+    receipt_path = root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
+    if (
+        not receipt_path.exists()
+        or receipt_path.is_symlink()
+        or not receipt_path.is_file()
+    ):
+        return None
+    try:
+        raw = read_text_strict(
+            root, receipt_path, label=_LAST_ROLLBACK_RECEIPT_FILENAME
+        )
+        parsed = json.loads(raw)
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+    except (DomainRefused, OSError, json.JSONDecodeError):
+        return None
+
+
+def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) -> None:
+    """Remove the durable rollback completion record (optionally only if call_id matches)."""
+    root = desk_root.absolute()
+    receipt_path = root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
+    if not receipt_path.exists() or receipt_path.is_symlink():
+        return
+    with desk_lock(root):
+        if call_id is not None:
+            existing = read_last_rollback_receipt(root)
+            if existing is not None and str(existing.get("call_id") or "") != call_id:
+                return
+        try:
+            if receipt_path.exists() and not receipt_path.is_symlink():
+                receipt_path.unlink()
+        except OSError:
+            pass
+
+
 def rollback_memory_snapshot(
     desk_root: Path,
     version_id: str,
     *,
+    call_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Atomically restore company-scoped curated memory from .harness/versions/<version_id>/."""
     clean_ver = validate_safe_name(version_id, "version_id")
+    clean_call_id = (
+        str(call_id).strip() if isinstance(call_id, str) and call_id.strip() else None
+    )
     root = desk_root.absolute()
     ts = now_ns if now_ns is not None else time_ns()
     pre_id = validate_safe_name(f"{ts}_pre_rollback"[:64], "version_id")
     marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+    receipt_path = root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
 
     with desk_lock(root):
         _recover_pending_commit_nolock(root)
@@ -1114,6 +1158,7 @@ def rollback_memory_snapshot(
                     "version_id": pre_id,
                     "operation": "rollback",
                     "target_version_id": clean_ver,
+                    "call_id": clean_call_id,
                     "started_at_ns": int(ts),
                 },
                 sort_keys=True,
@@ -1124,6 +1169,21 @@ def rollback_memory_snapshot(
             state = read_dream_state(root)
             state["last_version_id"] = clean_ver
             write_dream_state(root, state)
+            if clean_call_id is not None:
+                write_text_atomic(
+                    root,
+                    receipt_path,
+                    json.dumps(
+                        {
+                            "call_id": clean_call_id,
+                            "version_id": clean_ver,
+                            "pre_rollback_version_id": pre_id,
+                            "restored_file_count": len(restored),
+                            "completed_at_ns": int(ts),
+                        },
+                        sort_keys=True,
+                    ),
+                )
             try:
                 if marker.exists() and not marker.is_symlink():
                     marker.unlink()
@@ -1748,6 +1808,7 @@ __all__ = [
     "SESSION_TOTAL_ARCHIVE_MAX_BYTES",
     "SLUG_RE",
     "append_private_file",
+    "clear_last_rollback_receipt",
     "collect_memory_summary",
     "count_lines",
     "daily_log_line_range_is_restricted",
@@ -1767,6 +1828,7 @@ __all__ = [
     "pattern_subsumes",
     "prune_harness_artifacts",
     "read_dream_state",
+    "read_last_rollback_receipt",
     "read_private_file",
     "read_scope_manifest",
     "read_text_strict",

@@ -407,7 +407,11 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
         real_rollback = desk_fs.rollback_memory_snapshot
 
         def _hooked_rollback(
-            desk_root: Path, version_id: str, *, now_ns: int | None = None
+            desk_root: Path,
+            version_id: str,
+            *,
+            call_id: str | None = None,
+            now_ns: int | None = None,
         ) -> dict[str, object]:
             # While rollback is in flight (gateway_call in 'prepared'), claim_next_inbox_item must refuse!
             with write_tx(self.conn):
@@ -430,7 +434,7 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
                 call_id="cmd-rb-concurrent-dup",
             )
             observed_concurrent_rb.append(dup.code)
-            return real_rollback(desk_root, version_id, now_ns=now_ns)
+            return real_rollback(desk_root, version_id, call_id=call_id, now_ns=now_ns)
 
         with patch.object(
             desk_fs, "rollback_memory_snapshot", side_effect=_hooked_rollback
@@ -549,6 +553,75 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
                 self.conn, self.cid, agent_id=self.founder_id, now_ns=t0 + 3
             )
         self.assertIsNotNone(unblocked)
+
+    def test_reconcile_outbox_preserves_completed_rollback_when_crash_happens_before_db_settle(
+        self,
+    ) -> None:
+        """If daemon crashes after rollback completes on disk but before SQLite settle, reconcile marks settled."""
+        t0 = time_ns()
+        target_dir = self.founder_desk / ".harness" / "versions" / "1796000003_done"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (target_dir / "MEMORY.md").write_text(
+            "# Completed\nPOST_COMMIT_CRASH_TARGET\n", encoding="utf-8"
+        )
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Before\nOLD_STATE\n"
+        )
+
+        # Simulate: DB row reserved as 'prepared', rollback_memory_snapshot finished on disk, then crash before DB settle.
+        with write_tx(self.conn):
+            self.conn.execute(
+                """INSERT INTO gateway_call (
+                       company_id, call_id, actor_id, run_id, action, resource_ref,
+                       decision, effect_state, dispatch_count, idempotency_key,
+                       request_redacted_json, response_redacted_json, error_code,
+                       created_at_ns, updated_at_ns
+                   ) VALUES (?, 'cmd-post-commit-crash', ?, NULL, 'desk.rollback_memory', ?,
+                             'allow', 'prepared', 0, NULL, ?, NULL, NULL, ?, ?)""",
+                (
+                    self.cid,
+                    self.board_id,
+                    f"desk:{self.founder_id}",
+                    json.dumps(
+                        {
+                            "agent_id": self.founder_id,
+                            "version_id": "1796000003_done",
+                            "reason": "Crash after disk commit",
+                        }
+                    ),
+                    t0,
+                    t0,
+                ),
+            )
+        desk_fs.rollback_memory_snapshot(
+            self.founder_desk,
+            "1796000003_done",
+            call_id="cmd-post-commit-crash",
+            now_ns=t0 + 1,
+        )
+        self.assertIsNotNone(desk_fs.read_last_rollback_receipt(self.founder_desk))
+
+        reconciled = self.gateway.reconcile_outbox(self.cid)
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(reconciled[0]["status"], "settled")
+
+        row = self.conn.execute(
+            "SELECT decision, effect_state, error_code, response_redacted_json FROM gateway_call WHERE call_id = ?",
+            ("cmd-post-commit-crash",),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["decision"], "allow")
+        self.assertEqual(row["effect_state"], "settled")
+        self.assertIsNone(row["error_code"])
+        payload = json.loads(row["response_redacted_json"])
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["data"]["version_id"], "1796000003_done")
+        self.assertEqual(payload["data"]["reason"], "Crash after disk commit")
+        self.assertIsNone(desk_fs.read_last_rollback_receipt(self.founder_desk))
+        fts = MemoryIndexStore(self.root).search(
+            self.cid, self.founder_id, self.founder_desk, "POST_COMMIT_CRASH_TARGET"
+        )
+        self.assertGreaterEqual(len(fts["matches"]), 1)
 
 
 if __name__ == "__main__":
