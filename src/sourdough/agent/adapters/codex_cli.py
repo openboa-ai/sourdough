@@ -19,6 +19,7 @@ from ...foundation.contracts import (
 from ..gateway_client import UdsGatewayBridgeServer
 from .cli_process import run_sandboxed_cli_process
 from .host_config import (
+    _has_nonempty_auth_file,
     agent_cli_runtime_dir,
     default_codex_home,
     ensure_isolated_cli_home,
@@ -110,6 +111,22 @@ class CodexCliAdapter:
         if self._executable:
             return self._executable
         return find_cli_executable("codex", env_override="SOURDOUGH_CODEX_EXECUTABLE")
+
+    def is_runtime_available(self, desk_root: Path | None = None) -> bool:
+        """Return True when Codex CLI executable is available and (in production mode) OAuth auth is present."""
+        if not self._resolve_executable():
+            return False
+        if self._protocol_mode == "json_stdio" or self._executable is not None:
+            return True
+        auth_files = ("auth.json", "credentials.json")
+        homes: list[Path] = []
+        if self._codex_home is not None:
+            homes.append(self._codex_home)
+        else:
+            homes.append(default_codex_home())
+            if desk_root is not None:
+                homes.append(desk_root / ".harness" / "runtime" / "codex")
+        return any(_has_nonempty_auth_file(h, auth_files) for h in homes)
 
     def run_shift(
         self,

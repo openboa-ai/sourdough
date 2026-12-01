@@ -692,6 +692,17 @@ class GeminiCliAdapter:
             return self._executable
         return find_cli_executable("gemini", env_override="SOURDOUGH_GEMINI_EXECUTABLE")
 
+    def is_runtime_available(self, desk_root: Path | None = None) -> bool:
+        """Return True when Gemini CLI executable and loopback CompanyLLMProxy config are ready."""
+        _ = desk_root
+        return bool(
+            self._resolve_executable()
+            and self._proxy_base_url
+            and self._proxy_host is not None
+            and self._proxy_port is not None
+            and self._proxy_auth_token
+        )
+
     def run_shift(
         self,
         *,

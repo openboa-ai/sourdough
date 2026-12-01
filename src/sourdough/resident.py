@@ -114,6 +114,7 @@ class ResidentCompanyService:
         self._extra_domains = tuple(domains)
         self._extra_connectors = tuple(connectors)
         self._provided_registry = adapter_registry
+        self._adapter_registry: AdapterRegistry | None = None
 
         self._lease: WriterLease | None = None
         self._conn: sqlite3.Connection | None = None
@@ -440,6 +441,7 @@ class ResidentCompanyService:
             proxy_auth_token=proxy_auth_token,
             proxy_max_turns=self._proxy_max_turns,
         )
+        self._adapter_registry = registry
         self._runner = AgentRunner(registry=registry)
         self._dispatcher = inbox.CompanyDispatcher(
             conn=conn,
@@ -505,6 +507,19 @@ class ResidentCompanyService:
             operational_status="paused" if paused else "live",
             active_domains=tuple(sorted(self._gateway.domains.keys())),
         )
+
+    def _is_cli_adapter_ready(self, adapter_name: str, desk_root: Path) -> bool:
+        """Return True if the named CLI adapter is registered and its host runtime is available."""
+        if self._adapter_registry is None:
+            return False
+        try:
+            adapter = self._adapter_registry.resolve(adapter_name)
+        except DomainRefused:
+            return False
+        check_fn = getattr(adapter, "is_runtime_available", None)
+        if callable(check_fn):
+            return bool(check_fn(desk_root))
+        return True
 
     def tick_once(self, *, now_ns: int | None = None) -> dict[str, int]:
         """Execute one deterministic resident tick: reconcile outbox, fire Timers, route Events, run up to one shift."""
@@ -590,6 +605,7 @@ class ResidentCompanyService:
                     has_vault_key_fn=lambda prov: llm_proxy.vault_has_provider_key(
                         self._vault, prov
                     ),
+                    cli_adapter_ready_fn=self._is_cli_adapter_ready,
                 )
             )
             if not filtered_dream:
