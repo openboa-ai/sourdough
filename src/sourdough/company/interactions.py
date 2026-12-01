@@ -657,6 +657,8 @@ _RESERVED_APPROVAL_PAYLOAD_KEYS = frozenset(
         _SKILL_PROPOSAL_KEY,
         "skill_proposal",
         _SKILL_ROLLBACK_KEY,
+        "_origin_thread_key",
+        "_correlation_id",
     }
 )
 
@@ -668,6 +670,7 @@ def create_approval(
     approval_kind: str,
     requester_id: str,
     payload: Mapping[str, Any] | None = None,
+    origin_thread_key: str | None = None,
     correlation_id: str | None = None,
     causation_id: str | None = None,
     loop_depth: int = 0,
@@ -684,6 +687,10 @@ def create_approval(
     for reserved_key in sorted(_RESERVED_APPROVAL_PAYLOAD_KEYS):
         if reserved_key in data:
             raise DomainRefused(f"Reserved approval payload field: {reserved_key!r}")
+    if origin_thread_key and str(origin_thread_key).strip():
+        data["_origin_thread_key"] = desk_fs.validate_safe_name(
+            str(origin_thread_key).strip(), "origin_thread_key"
+        )
     if correlation_id and str(correlation_id).strip():
         data["_correlation_id"] = str(correlation_id).strip()
     effective_kind = approval_kind

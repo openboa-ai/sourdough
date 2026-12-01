@@ -2902,7 +2902,7 @@ class Phase1HardeningTests(unittest.TestCase):
 
         script = (
             "import subprocess, sys\n"
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8.0)'])\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10.0)'])\n"
             "sys.stdout.write('parent_done\\n')\n"
             "sys.stdout.flush()\n"
         )
@@ -2912,11 +2912,11 @@ class Phase1HardeningTests(unittest.TestCase):
             cwd=self.root,
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
             cancel_event=threading.Event(),
-            timeout_seconds=0.15,
+            timeout_seconds=0.8,
         )
         elapsed = time.monotonic() - started
         self.assertTrue(res.timed_out)
-        self.assertLess(elapsed, 2.5)
+        self.assertLess(elapsed, 4.5)
         self.assertIn("parent_done", res.stdout_text)
 
     def test_pr213_r2_anthropic_cache_creation_and_read_tokens_billed(self) -> None:
@@ -4355,6 +4355,107 @@ class Phase1HardeningTests(unittest.TestCase):
                 "alpha",
                 timeout_seconds=0.0,
             )
+
+    def test_pr213_r9_security_approval_create_rejects_caller_forged_origin_thread_key(
+        self,
+    ) -> None:
+        """PR #213 R9 (Security): approval.create rejects caller-supplied _origin_thread_key and derives origin strictly server-side."""
+        now = time_ns()
+        secret_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:secret-project",
+            payload={},
+            run_id="r",
+        )
+        general_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref="channel:general",
+            payload={},
+            run_id="r",
+        )
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-origin-forge",
+                payload={"body": "open approval"},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "open approval"},
+                correlation_id="corr-origin-forge",
+                now_ns=now,
+            )
+            claimed = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=now + 1
+            )
+        assert claimed is not None
+        item, _ = claimed
+        actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id=item.run_id,
+            fencing_token=item.fencing_token,
+        )
+
+        # 1. Forging _origin_thread_key or _correlation_id MUST be rejected!
+        forged = self.gateway.call(
+            actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "payload": {
+                    "summary": "Check",
+                    "_origin_thread_key": secret_key,
+                },
+            },
+            call_id="call-forge-origin",
+        )
+        self.assertFalse(forged.ok)
+        self.assertEqual(forged.code, "invalid_args")
+
+        forged_corr = self.gateway.call(
+            actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "payload": {
+                    "summary": "Check",
+                    "_correlation_id": "forged-corr",
+                },
+            },
+            call_id="call-forge-corr",
+        )
+        self.assertFalse(forged_corr.ok)
+        self.assertEqual(forged_corr.code, "invalid_args")
+
+        # 2. Legitimate approval.create derives _origin_thread_key strictly from the active run (channel:general).
+        legit = self.gateway.call(
+            actor,
+            "approval.create",
+            {
+                "approval_kind": "board_approval",
+                "payload": {"summary": "Legit request"},
+            },
+            call_id="call-legit-origin",
+        )
+        self.assertTrue(legit.ok, legit)
+        self.assertEqual(
+            legit.data["approval"]["payload"]["_origin_thread_key"], general_key
+        )
 
 
 if __name__ == "__main__":

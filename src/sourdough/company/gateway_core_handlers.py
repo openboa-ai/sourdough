@@ -471,8 +471,9 @@ def _handle_approval_create(ctx: CoreDispatchContext) -> CoreDispatchResult:
         if ctx.actor.kind == "agent" and ctx.actor.run_id
         else None
     )
-    if run_ctx is not None and ctx.actor.run_id and "_origin_thread_key" not in payload:
-        payload["_origin_thread_key"] = desk_fs.derive_thread_key(
+    derived_origin_thread_key: str | None = None
+    if run_ctx is not None and ctx.actor.run_id:
+        derived_origin_thread_key = desk_fs.derive_thread_key(
             topic=str(run_ctx["topic"]),
             resource_ref=str(run_ctx["resource_ref"]),
             payload=run_ctx["payload"],
@@ -484,6 +485,7 @@ def _handle_approval_create(ctx: CoreDispatchContext) -> CoreDispatchResult:
         approval_kind=str(ctx.args["approval_kind"]),
         requester_id=ctx.actor.principal_id,
         payload=payload,
+        origin_thread_key=derived_origin_thread_key,
         correlation_id=(
             str(run_ctx["correlation_id"]) if run_ctx is not None else None
         ),
