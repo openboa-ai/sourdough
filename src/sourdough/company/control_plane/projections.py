@@ -34,28 +34,24 @@ def _safe_memory_summary(
     store_dir: Path | None = None,
 ) -> dict[str, Any]:
     raw = str(desk_path or "").strip()
+    empty_summary: dict[str, Any] = {
+        "file_count": 0,
+        "total_bytes": 0,
+        "memory_md_lines": 0,
+        "memory_md_bytes": 0,
+        "last_episode_date": None,
+        "last_dream_at_ns": None,
+        "completed_shifts_since_dream": 0,
+        "last_version_id": None,
+        "available_version_ids": [],
+        "notice": MEMORY_SUMMARY_NOTICE,
+    }
     if not raw:
-        return {
-            "file_count": 0,
-            "total_bytes": 0,
-            "memory_md_lines": 0,
-            "memory_md_bytes": 0,
-            "last_episode_date": None,
-            "last_dream_at_ns": None,
-            "notice": MEMORY_SUMMARY_NOTICE,
-        }
+        return empty_summary
     try:
         resolved = resolve_desk_root(store_dir, raw)
     except DomainRefused:
-        return {
-            "file_count": 0,
-            "total_bytes": 0,
-            "memory_md_lines": 0,
-            "memory_md_bytes": 0,
-            "last_episode_date": None,
-            "last_dream_at_ns": None,
-            "notice": MEMORY_SUMMARY_NOTICE,
-        }
+        return empty_summary
     return collect_memory_summary(resolved)
 
 
@@ -208,6 +204,7 @@ def build_meta_payload(
             "grant.revoke": ["1"],
             "role.create": ["1"],
             "skill.rollback": ["1"],
+            "desk.rollback_memory": ["1"],
         },
         "resident_health": dict(resident_health) if resident_health else None,
     }
@@ -884,6 +881,7 @@ def build_org_projection(
         str(p["principal_id"]): p for p in access.list_principals(conn, company_id)
     }
     artifacts = interactions.list_artifacts(conn, company_id)
+    shared_skills = interactions.list_shared_skills_summary(conn, company_id)
     charter_text = interactions.read_company_charter(
         conn, company_id, artifact_dir=artifact_dir
     )
@@ -925,6 +923,7 @@ def build_org_projection(
             }
             for a in artifacts
         ],
+        "shared_skills": shared_skills,
         "delegated_hr_custody": {
             "board_can_retire": False,
             "policy_notice": "Retired employee artifacts remain safely under transferred custodian_id custody.",

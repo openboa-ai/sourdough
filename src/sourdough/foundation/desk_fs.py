@@ -21,6 +21,7 @@ import weakref
 from collections.abc import Callable, Mapping
 from hashlib import sha256
 from pathlib import Path
+from time import time_ns
 from typing import Any, Literal
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
@@ -903,6 +904,213 @@ def list_desk_tree(
     }
 
 
+_MUTABLE_MEMORY_SUBDIRS = ("topics", "tasks", "procedures")
+_MAX_VERSION_SNAPSHOTS = 5
+_PENDING_COMMIT_FILENAME = "pending_commit.json"
+
+
+def list_memory_version_ids(desk_root: Path, *, limit: int = 10) -> list[str]:
+    """Return non-sensitive Dream/rollback snapshot version IDs newest-first (zero file content)."""
+    root = desk_root.absolute()
+    versions_root = root / ".harness" / "versions"
+    if (
+        not versions_root.exists()
+        or versions_root.is_symlink()
+        or not versions_root.is_dir()
+    ):
+        return []
+    cap = max(1, min(50, int(limit)))
+    with desk_lock(root):
+        names: list[str] = []
+        for entry in versions_root.iterdir():
+            if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
+                continue
+            try:
+                clean = validate_safe_name(entry.name, "version_id")
+            except DomainRefused:
+                continue
+            names.append(clean)
+        names.sort(reverse=True)
+        return names[:cap]
+
+
+def _iter_mutable_relpaths_nolock(base_dir: Path) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = []
+    mem_md = base_dir / "MEMORY.md"
+    if mem_md.exists() and not mem_md.is_symlink() and mem_md.is_file():
+        out.append(("MEMORY.md", mem_md))
+    for sub in _MUTABLE_MEMORY_SUBDIRS:
+        sub_dir = base_dir / "memory" / sub
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        for child in sorted(sub_dir.iterdir(), key=lambda p: p.name):
+            if (
+                child.is_symlink()
+                or not child.is_file()
+                or not child.name.endswith(".md")
+            ):
+                continue
+            out.append((f"memory/{sub}/{child.name}", child))
+    return out
+
+
+def _create_version_backup_nolock(desk_root: Path, version_id: str) -> Path:
+    versions_root = ensure_private_dir(
+        desk_root / ".harness" / "versions", root_boundary=desk_root
+    )
+    backup_dir = ensure_private_dir(versions_root / version_id, root_boundary=desk_root)
+    mem_backup = ensure_private_dir(backup_dir / "memory", root_boundary=desk_root)
+    for sub in _MUTABLE_MEMORY_SUBDIRS:
+        ensure_private_dir(mem_backup / sub, root_boundary=desk_root)
+    scoped_paths = frozenset(read_scope_manifest(desk_root).keys())
+    for rel, path in _iter_mutable_relpaths_nolock(desk_root):
+        if rel in scoped_paths:
+            continue
+        text = read_text_strict(desk_root, path, label=rel)
+        write_text_atomic(desk_root, backup_dir / rel, text)
+    return backup_dir
+
+
+def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
+    clean_ver = validate_safe_name(version_id, "version_id")
+    versions_root = root / ".harness" / "versions"
+    target_ver_dir = resolve_contained_path(root, f".harness/versions/{clean_ver}")
+    if (
+        not versions_root.is_dir()
+        or versions_root.is_symlink()
+        or not target_ver_dir.is_dir()
+        or target_ver_dir.is_symlink()
+    ):
+        raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
+
+    scoped_paths = frozenset(read_scope_manifest(root).keys())
+    backup_files: dict[str, str] = {}
+    for rel, path in _iter_mutable_relpaths_nolock(target_ver_dir):
+        if rel in scoped_paths:
+            continue
+        backup_files[rel] = read_text_strict(root, path, label=rel)
+
+    live_before = {rel for rel, _p in _iter_mutable_relpaths_nolock(root)}
+    for rel, content in sorted(backup_files.items()):
+        dest = resolve_contained_path(root, rel)
+        ensure_private_dir(dest.parent, root_boundary=root)
+        write_text_atomic(root, dest, content)
+
+    for rel in sorted(live_before):
+        if rel == "MEMORY.md" or rel in backup_files or rel in scoped_paths:
+            continue
+        if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
+            dest = resolve_contained_path(root, rel)
+            if dest.exists() and not dest.is_symlink() and dest.is_file():
+                dest.unlink()
+
+    if "MEMORY.md" not in backup_files:
+        mem_path = root / "MEMORY.md"
+        if mem_path.exists() and not mem_path.is_symlink() and mem_path.is_file():
+            write_text_atomic(root, mem_path, "")
+
+    return sorted(backup_files.keys())
+
+
+def _prune_version_snapshots_nolock(
+    desk_root: Path, *, keep: int = _MAX_VERSION_SNAPSHOTS
+) -> None:
+    versions_root = desk_root / ".harness" / "versions"
+    if not versions_root.is_dir() or versions_root.is_symlink():
+        return
+    dirs = sorted(
+        (d for d in versions_root.iterdir() if d.is_dir() and not d.is_symlink()),
+        key=lambda p: p.name,
+    )
+    excess = len(dirs) - max(1, int(keep))
+    for old_dir in dirs[: max(0, excess)]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def rollback_memory_snapshot(
+    desk_root: Path,
+    version_id: str,
+    *,
+    now_ns: int | None = None,
+) -> dict[str, Any]:
+    """Atomically restore company-scoped curated memory from .harness/versions/<version_id>/."""
+    clean_ver = validate_safe_name(version_id, "version_id")
+    root = desk_root.absolute()
+    ts = now_ns if now_ns is not None else time_ns()
+    pre_id = validate_safe_name(f"{ts}_pre_rollback"[:64], "version_id")
+    marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+
+    with desk_lock(root):
+        if marker.exists() and not marker.is_symlink() and marker.is_file():
+            try:
+                raw_m = read_text_strict(root, marker, label=_PENDING_COMMIT_FILENAME)
+                parsed_m = json.loads(raw_m)
+                pend_ver = (
+                    str(parsed_m.get("version_id") or "").strip()
+                    if isinstance(parsed_m, Mapping)
+                    else ""
+                )
+                if pend_ver:
+                    _restore_version_snapshot_nolock(root, pend_ver)
+            except (DomainRefused, OSError, json.JSONDecodeError):
+                pass
+            try:
+                marker.unlink()
+            except OSError:
+                pass
+
+        versions_root = root / ".harness" / "versions"
+        target_ver_dir = resolve_contained_path(root, f".harness/versions/{clean_ver}")
+        if (
+            not versions_root.is_dir()
+            or versions_root.is_symlink()
+            or not target_ver_dir.is_dir()
+            or target_ver_dir.is_symlink()
+        ):
+            raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
+
+        _create_version_backup_nolock(root, pre_id)
+        write_text_atomic(
+            root,
+            marker,
+            json.dumps(
+                {
+                    "version_id": pre_id,
+                    "operation": "rollback",
+                    "target_version_id": clean_ver,
+                    "started_at_ns": int(ts),
+                },
+                sort_keys=True,
+            ),
+        )
+        try:
+            restored = _restore_version_snapshot_nolock(root, clean_ver)
+            state = read_dream_state(root)
+            state["last_version_id"] = clean_ver
+            write_dream_state(root, state)
+            try:
+                if marker.exists() and not marker.is_symlink():
+                    marker.unlink()
+            except OSError:
+                pass
+        except BaseException:
+            try:
+                _restore_version_snapshot_nolock(root, pre_id)
+                if marker.exists() and not marker.is_symlink():
+                    marker.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+        _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
+
+    return {
+        "version_id": clean_ver,
+        "pre_rollback_version_id": pre_id,
+        "restored_files": restored,
+    }
+
+
 def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
     """Collect non-sensitive aggregate memory telemetry for Board Client projections (zero filenames/content)."""
     root = desk_root.absolute()
@@ -913,6 +1121,9 @@ def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
         "memory_md_bytes": 0,
         "last_episode_date": None,
         "last_dream_at_ns": None,
+        "completed_shifts_since_dream": 0,
+        "last_version_id": None,
+        "available_version_ids": [],
         "notice": MEMORY_SUMMARY_NOTICE,
     }
     if not root.exists() or root.is_symlink() or not root.is_dir():
@@ -959,8 +1170,19 @@ def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
                         and last_dream > 0
                     ):
                         summary["last_dream_at_ns"] = last_dream
+                    shifts_since = parsed.get("completed_shifts_since_dream")
+                    if (
+                        isinstance(shifts_since, int)
+                        and not isinstance(shifts_since, bool)
+                        and shifts_since >= 0
+                    ):
+                        summary["completed_shifts_since_dream"] = shifts_since
+                    last_ver = parsed.get("last_version_id")
+                    if isinstance(last_ver, str) and last_ver.strip():
+                        summary["last_version_id"] = last_ver.strip()
             except (DomainRefused, json.JSONDecodeError, UnicodeDecodeError):
                 pass
+        summary["available_version_ids"] = list_memory_version_ids(root, limit=5)
     return summary
 
 
@@ -1505,6 +1727,7 @@ __all__ = [
     "iter_memory_files",
     "iter_mutable_memory_files",
     "list_desk_tree",
+    "list_memory_version_ids",
     "pattern_subsumes",
     "prune_harness_artifacts",
     "read_dream_state",
@@ -1516,6 +1739,7 @@ __all__ = [
     "remove_file_scope",
     "remove_file_scope_prefix",
     "resolve_contained_path",
+    "rollback_memory_snapshot",
     "scrub_secret_patterns_with_count",
     "split_daily_log_sections",
     "strip_invisible_control_chars",

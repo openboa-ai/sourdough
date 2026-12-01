@@ -123,6 +123,9 @@ export interface AgentMemorySummary {
   memory_md_bytes: number;
   last_episode_date: string | null;
   last_dream_at_ns: number | null;
+  completed_shifts_since_dream?: number;
+  last_version_id?: string | null;
+  available_version_ids?: string[];
   notice: string;
 }
 

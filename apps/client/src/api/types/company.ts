@@ -161,6 +161,20 @@ export interface FinanceProjection {
   }>;
 }
 
+export interface SharedSkillGovernanceItem {
+  artifact_id: string;
+  slug: string;
+  title: string;
+  scope_kind: "company" | "project" | string;
+  visibility: string;
+  channel_id: string | null;
+  channel_name: string | null;
+  revision: number;
+  status: "active" | "deprecated" | string;
+  author_id: string;
+  updated_at_ns: number;
+}
+
 export interface OrgProjection {
   projection: string;
   company_id: string;
@@ -178,6 +192,7 @@ export interface OrgProjection {
     audience: string[];
     content: string;
   }>;
+  shared_skills?: SharedSkillGovernanceItem[];
   delegated_hr_custody: {
     board_can_retire: false;
     policy_notice: string;

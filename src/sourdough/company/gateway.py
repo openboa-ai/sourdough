@@ -1423,6 +1423,19 @@ class CompanyGateway:
                     desk_data = desk_fs.delete_private_file(desk_root, args["path"])
                     desk_fs.remove_file_scope(desk_root, str(desk_data["path"]))
                 memory_index_op = ("remove", desk_root, str(desk_data["path"]))
+            elif action == "desk.rollback_memory":
+                target_agent_id = str(args["agent_id"]).strip()
+                rb = desk_fs.rollback_memory_snapshot(
+                    desk_root, str(args["version_id"]).strip(), now_ns=now_ns
+                )
+                desk_data = {
+                    "agent_id": target_agent_id,
+                    "version_id": rb["version_id"],
+                    "pre_rollback_version_id": rb["pre_rollback_version_id"],
+                    "restored_file_count": len(rb["restored_files"]),
+                    "reason": str(args["reason"]).strip(),
+                }
+                memory_index_op = ("rebuild", desk_root, target_agent_id)
             else:
                 prefix = "" if args.get("prefix") is None else args["prefix"]
                 limit = 10 if args.get("limit") is None else args["limit"]
@@ -1531,6 +1544,10 @@ class CompanyGateway:
                 elif op_kind == "remove":
                     self._memory_index.remove_file(
                         company_id, actor.principal_id, op_relpath
+                    )
+                elif op_kind == "rebuild":
+                    self._memory_index.rebuild_agent_index(
+                        company_id, op_relpath, op_desk_root
                     )
             except Exception as exc:  # noqa: BLE001
                 log_scrubbed(
@@ -1663,7 +1680,7 @@ class CompanyGateway:
                     desk_scope_info = self._resolve_desk_channel_scope_in_tx(
                         company_id, actor
                     )
-                    if action in ("desk.write", "desk.delete"):
+                    if action in ("desk.write", "desk.delete", "desk.rollback_memory"):
                         self._insert_gateway_call_row(
                             company_id=company_id,
                             call_id=call_id,

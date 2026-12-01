@@ -53,6 +53,7 @@ _COMMAND_TO_GATEWAY_ACTION: dict[str, str] = {
     "grant.revoke": "grant.revoke",
     "role.create": "role.create",
     "skill.rollback": "skill.rollback",
+    "desk.rollback_memory": "desk.rollback_memory",
 }
 
 
