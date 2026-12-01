@@ -326,6 +326,7 @@ export function AgentDeskAuthoritySection({
                     ))}
                   </Inline>
                   <ControlledInlineConfirm
+                    key={activeVersionId}
                     open={confirmRollbackOpen}
                     decision={memoryRollbackDecision}
                     pending={outbox.lifecycle === "submitting"}

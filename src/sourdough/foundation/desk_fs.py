@@ -1027,6 +1027,58 @@ def _prune_version_snapshots_nolock(
         shutil.rmtree(old_dir, ignore_errors=True)
 
 
+def _recover_pending_commit_nolock(root: Path) -> str | None:
+    """Restore pre-commit backup if an interrupted Dream or rollback left a pending journal.
+
+    Only unreadable/corrupt journal metadata is cleared; restoration failures propagate
+    with the pending marker preserved so startup recovery can retry safely.
+    """
+    marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+    if not marker.exists() or marker.is_symlink() or not marker.is_file():
+        return None
+    try:
+        raw_m = read_text_strict(root, marker, label=_PENDING_COMMIT_FILENAME)
+        parsed_m = json.loads(raw_m)
+        pend_ver = (
+            str(parsed_m.get("version_id") or "").strip()
+            if isinstance(parsed_m, Mapping)
+            else ""
+        )
+    except (DomainRefused, OSError, json.JSONDecodeError):
+        try:
+            if marker.exists() and not marker.is_symlink():
+                marker.unlink()
+        except OSError:
+            pass
+        return None
+
+    if not pend_ver:
+        try:
+            if marker.exists() and not marker.is_symlink():
+                marker.unlink()
+        except OSError:
+            pass
+        return None
+
+    _restore_version_snapshot_nolock(root, pend_ver)
+    try:
+        if marker.exists() and not marker.is_symlink():
+            marker.unlink()
+    except OSError:
+        pass
+    return pend_ver
+
+
+def recover_pending_memory_commit(desk_root: Path) -> str | None:
+    """Acquire desk_lock and recover any interrupted Dream or rollback pending journal."""
+    root = desk_root.absolute()
+    marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+    if not marker.exists():
+        return None
+    with desk_lock(root):
+        return _recover_pending_commit_nolock(root)
+
+
 def rollback_memory_snapshot(
     desk_root: Path,
     version_id: str,
@@ -1041,23 +1093,7 @@ def rollback_memory_snapshot(
     marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
 
     with desk_lock(root):
-        if marker.exists() and not marker.is_symlink() and marker.is_file():
-            try:
-                raw_m = read_text_strict(root, marker, label=_PENDING_COMMIT_FILENAME)
-                parsed_m = json.loads(raw_m)
-                pend_ver = (
-                    str(parsed_m.get("version_id") or "").strip()
-                    if isinstance(parsed_m, Mapping)
-                    else ""
-                )
-                if pend_ver:
-                    _restore_version_snapshot_nolock(root, pend_ver)
-            except (DomainRefused, OSError, json.JSONDecodeError):
-                pass
-            try:
-                marker.unlink()
-            except OSError:
-                pass
+        _recover_pending_commit_nolock(root)
 
         versions_root = root / ".harness" / "versions"
         target_ver_dir = resolve_contained_path(root, f".harness/versions/{clean_ver}")
@@ -1735,6 +1771,7 @@ __all__ = [
     "read_scope_manifest",
     "read_text_strict",
     "record_file_scope",
+    "recover_pending_memory_commit",
     "redact_restricted_daily_episodes",
     "remove_file_scope",
     "remove_file_scope_prefix",

@@ -151,6 +151,9 @@ class ConnectedFlow(unittest.TestCase):
                 )
                 self.assertEqual(rb_mem_status, 200, rb_mem)
                 self.assertEqual(rb_mem["state"], "applied", rb_mem)
+                receipt = client.command_receipt("cmd-e2e-desk-rb")
+                self.assertEqual(receipt["state"], "applied", receipt)
+                self.assertEqual(receipt["command_id"], "cmd-e2e-desk-rb")
                 self.assertIn(
                     "CLEAN_RESTORE_E2E",
                     (founder_desk / "MEMORY.md").read_text(encoding="utf-8"),

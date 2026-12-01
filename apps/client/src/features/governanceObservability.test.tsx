@@ -261,8 +261,8 @@ describe("Board Client governance & observability UI", () => {
           last_episode_date: "2026-12-01",
           last_dream_at_ns: 1_796_000_000_000_000_000,
           completed_shifts_since_dream: 2,
-          last_version_id: "1796000000_snap1",
-          available_version_ids: ["1796000000_snap1"],
+          last_version_id: "1796000000_snap2",
+          available_version_ids: ["1796000000_snap2", "1796000000_snap1"],
           notice: "Isolated Desk memory.",
         },
         published_count: 0,
@@ -293,7 +293,7 @@ describe("Board Client governance & observability UI", () => {
 
     expect(screen.getByText("Dream Consolidation")).toBeTruthy();
     expect(screen.getByText(/2 \/ 3 shifts/)).toBeTruthy();
-    expect(screen.getByText("1 available")).toBeTruthy();
+    expect(screen.getByText("2 available")).toBeTruthy();
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Roll back memory" })).toBeTruthy();
@@ -302,5 +302,18 @@ describe("Board Client governance & observability UI", () => {
     expect(
       await screen.findByText(/Roll back curated memory for Founder CEO\?/i)
     ).toBeTruthy();
+
+    // Selecting a non-default snapshot pill must re-latch confirmation cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "1796000000_snap1" }));
+    const reasonInput = screen.getByPlaceholderText(
+      /Reason for rolling back curated memory/i
+    );
+    fireEvent.change(reasonInput, {
+      target: { value: "Restore older verified snapshot" },
+    });
+    const confirmBtn = screen.getByRole("button", {
+      name: "Confirm Memory Rollback",
+    });
+    expect((confirmBtn as HTMLButtonElement).disabled).toBe(false);
   });
 });

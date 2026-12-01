@@ -155,6 +155,7 @@ class CompanyGateway:
         self._domain_actions: dict[str, tuple[str, DomainActionSpec]] = {}
         self._domain_projections: dict[tuple[str, str], DomainProjectionSpec] = {}
         self._in_flight_external_calls: set[str] = set()
+        self._in_flight_desk_calls: set[str] = set()
 
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
@@ -1696,7 +1697,11 @@ class CompanyGateway:
                             now_ns=gate_now,
                         )
                         desk_reserved = True
+                        self._in_flight_desk_calls.add(call_id)
         except AuthorizationRefused as exc:
+            if desk_reserved:
+                with self._db_lock:
+                    self._in_flight_desk_calls.discard(call_id)
             return self._fail_and_audit(
                 actor,
                 action,
@@ -1709,6 +1714,9 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
         except ConflictRefused as exc:
+            if desk_reserved:
+                with self._db_lock:
+                    self._in_flight_desk_calls.discard(call_id)
             return self._fail_and_audit(
                 actor,
                 action,
@@ -1721,6 +1729,9 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
         except (DomainRefused, KeyError, TypeError, ValueError) as exc:
+            if desk_reserved:
+                with self._db_lock:
+                    self._in_flight_desk_calls.discard(call_id)
             return self._fail_and_audit(
                 actor,
                 action,
@@ -1732,25 +1743,35 @@ class CompanyGateway:
                 message=str(exc),
                 now_ns=now_ns,
             )
+        except BaseException:
+            if desk_reserved:
+                with self._db_lock:
+                    self._in_flight_desk_calls.discard(call_id)
+            raise
 
         if result.deferred_kind == "desk":
             assert result.desk_root is not None
             c_scope, c_tk, a_tks, r_tks, r_refs = desk_scope_info
-            return self._execute_desk_outside_tx(
-                actor=actor,
-                action=action,
-                desk_root=result.desk_root,
-                args=args,
-                call_id=call_id,
-                resource_ref=resource_ref,
-                now_ns=now_ns,
-                reserved=desk_reserved,
-                caller_scope=c_scope,
-                caller_thread_key=c_tk,
-                allowed_company_thread_keys=a_tks,
-                restricted_thread_keys=r_tks,
-                restricted_resource_refs=r_refs,
-            )
+            try:
+                return self._execute_desk_outside_tx(
+                    actor=actor,
+                    action=action,
+                    desk_root=result.desk_root,
+                    args=args,
+                    call_id=call_id,
+                    resource_ref=resource_ref,
+                    now_ns=now_ns,
+                    reserved=desk_reserved,
+                    caller_scope=c_scope,
+                    caller_thread_key=c_tk,
+                    allowed_company_thread_keys=a_tks,
+                    restricted_thread_keys=r_tks,
+                    restricted_resource_refs=r_refs,
+                )
+            finally:
+                if desk_reserved:
+                    with self._db_lock:
+                        self._in_flight_desk_calls.discard(call_id)
 
         if result.deferred_kind == "domain_projection":
             dname = str(args["domain_name"])
@@ -2562,11 +2583,102 @@ class CompanyGateway:
                 (company_id,),
             ).fetchall()
             in_flight_external = set(self._in_flight_external_calls)
+            in_flight_desk = set(self._in_flight_desk_calls)
         results: list[dict[str, Any]] = []
         for row in rows:
-            if str(row["call_id"]) in in_flight_external:
-                continue
+            call_id_str = str(row["call_id"])
             action = str(row["action"])
+            if (
+                action == "desk.rollback_memory"
+                and str(row["effect_state"]) == "prepared"
+            ):
+                if call_id_str in in_flight_desk:
+                    continue
+                res_ref = str(row["resource_ref"] or "")
+                target_agent_id = (
+                    res_ref.split(":", 1)[1].strip()
+                    if res_ref.startswith("desk:")
+                    else ""
+                )
+                desk_root: Path | None = None
+                if target_agent_id:
+                    with self._db_lock:
+                        target_pr = access.find_principal(
+                            self._conn, company_id, target_agent_id
+                        )
+                    raw_desk = (
+                        str(target_pr.get("desk_path") or "").strip()
+                        if target_pr is not None
+                        else ""
+                    )
+                    if raw_desk:
+                        try:
+                            desk_root = desk_fs.resolve_desk_root(
+                                self._store_dir,
+                                raw_desk,
+                                principal_id=target_agent_id,
+                            )
+                        except DomainRefused:
+                            desk_root = None
+                if desk_root is not None:
+                    try:
+                        desk_fs.recover_pending_memory_commit(desk_root)
+                    except Exception as exc:  # noqa: BLE001
+                        results.append(
+                            {
+                                "call_id": call_id_str,
+                                "action": action,
+                                "status": "still_unknown",
+                                "error": self._vault.scrub_text(str(exc))[:200],
+                            }
+                        )
+                        continue
+                    try:
+                        self._memory_index.rebuild_agent_index(
+                            company_id, target_agent_id, desk_root
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log_scrubbed(
+                            _LOGGER,
+                            logging.WARNING,
+                            "rollback_reconcile_fts_rebuild_failed",
+                            company_id=company_id,
+                            agent_id=target_agent_id,
+                            call_id=call_id_str,
+                            error=str(exc),
+                        )
+                fail_payload = json.dumps(
+                    {
+                        "ok": False,
+                        "call_id": call_id_str,
+                        "code": "crash_during_rollback",
+                        "resource_ref": res_ref,
+                        "error_message": "Interrupted desk memory rollback recovered during reconciliation",
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                with self._write_tx():
+                    self._conn.execute(
+                        """UPDATE gateway_call
+                              SET decision = 'error',
+                                  effect_state = 'failed',
+                                  error_code = 'crash_during_rollback',
+                                  response_redacted_json = ?,
+                                  updated_at_ns = ?
+                            WHERE company_id = ? AND call_id = ? AND effect_state = 'prepared'""",
+                        (fail_payload, time_ns(), company_id, call_id_str),
+                    )
+                results.append(
+                    {
+                        "call_id": call_id_str,
+                        "action": action,
+                        "status": "failed",
+                    }
+                )
+                continue
+            if call_id_str in in_flight_external:
+                continue
             entry = self._domain_actions.get(action)
             if entry is None:
                 continue

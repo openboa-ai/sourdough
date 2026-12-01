@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from time import time_ns
+from unittest.mock import patch
 
 from sourdough.company import (
     CompanyGateway,
@@ -365,6 +366,189 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
             meta["resident_health"]["last_dream_skip_reason"], "cooldown_active"
         )
         self.assertEqual(meta["resident_health"]["memory_finalizer_error_count"], 1)
+
+    def test_rollback_fences_shift_admission_and_recovers_stranded_prepared_call(
+        self,
+    ) -> None:
+        """In-flight desk.rollback_memory blocks shift admission until restore & index rebuild finish."""
+        t0 = time_ns()
+        snap_dir = self.founder_desk / ".harness" / "versions" / "1796000001_fence"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        (snap_dir / "MEMORY.md").write_text("# Fenced\nCLEAN_FENCE\n", encoding="utf-8")
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Live\nSTALE_FENCE\n"
+        )
+
+        # Queue a due shift for founder before triggering rollback.
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                resource_ref="channel:general",
+                payload={"body": "Queued while rollback executes"},
+                occurred_at_ns=t0,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=str(ev["event_id"]),
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "Queued while rollback executes"},
+                now_ns=t0,
+            )
+
+        observed_mid_claim: list[object] = []
+        observed_concurrent_rb: list[str] = []
+        real_rollback = desk_fs.rollback_memory_snapshot
+
+        def _hooked_rollback(
+            desk_root: Path, version_id: str, *, now_ns: int | None = None
+        ) -> dict[str, object]:
+            # While rollback is in flight (gateway_call in 'prepared'), claim_next_inbox_item must refuse!
+            with write_tx(self.conn):
+                observed_mid_claim.append(
+                    inbox.claim_next_inbox_item(
+                        self.conn,
+                        self.cid,
+                        agent_id=self.founder_id,
+                        now_ns=t0 + 1,
+                    )
+                )
+            dup = self.gateway.call(
+                self.board,
+                "desk.rollback_memory",
+                {
+                    "agent_id": self.founder_id,
+                    "version_id": version_id,
+                    "reason": "Concurrent duplicate rollback",
+                },
+                call_id="cmd-rb-concurrent-dup",
+            )
+            observed_concurrent_rb.append(dup.code)
+            return real_rollback(desk_root, version_id, now_ns=now_ns)
+
+        with patch.object(
+            desk_fs, "rollback_memory_snapshot", side_effect=_hooked_rollback
+        ):
+            res = self.gateway.call(
+                self.board,
+                "desk.rollback_memory",
+                {
+                    "agent_id": self.founder_id,
+                    "version_id": "1796000001_fence",
+                    "reason": "Verify shift admission fence",
+                },
+                call_id="cmd-rb-fence-ok",
+            )
+        self.assertTrue(res.ok, res)
+        self.assertEqual(observed_mid_claim, [None])
+        self.assertEqual(observed_concurrent_rb, ["conflict"])
+
+        # After rollback settles, queued shift can be claimed cleanly.
+        with write_tx(self.conn):
+            claimed = inbox.claim_next_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                now_ns=t0 + 2,
+            )
+        self.assertIsNotNone(claimed)
+
+    def test_pending_journal_preserved_on_restore_failure_and_reconciled_after_crash(
+        self,
+    ) -> None:
+        """Pending recovery journal stays intact on I/O failure and stranded prepared rollbacks reconcile."""
+        t0 = time_ns()
+        versions_dir = self.founder_desk / ".harness" / "versions"
+        backup_dir = versions_dir / "1796000002_backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        (backup_dir / "MEMORY.md").write_text(
+            "# Backup\nGOOD_BACKUP\n", encoding="utf-8"
+        )
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Corrupted\nPARTIAL_WRITE\n"
+        )
+        marker = versions_dir / "pending_commit.json"
+        marker.write_text(
+            json.dumps({"version_id": "1796000002_backup", "operation": "rollback"}),
+            encoding="utf-8",
+        )
+
+        # Simulate transient I/O failure during pending recovery -> must propagate AND preserve marker!
+        with patch.object(
+            desk_fs,
+            "_restore_version_snapshot_nolock",
+            side_effect=OSError("simulated disk error"),
+        ):
+            with self.assertRaises(OSError):
+                desk_fs.rollback_memory_snapshot(
+                    self.founder_desk, "nonexistent_ver", now_ns=t0
+                )
+        self.assertTrue(
+            marker.exists(), "pending_commit.json must be preserved on error"
+        )
+
+        # Simulate a stranded 'prepared' desk.rollback_memory call left after a crash.
+        with write_tx(self.conn):
+            self.conn.execute(
+                """INSERT INTO gateway_call (
+                       company_id, call_id, actor_id, run_id, action, resource_ref,
+                       decision, effect_state, dispatch_count, idempotency_key,
+                       request_redacted_json, response_redacted_json, error_code,
+                       created_at_ns, updated_at_ns
+                   ) VALUES (?, 'cmd-stranded-rb', ?, NULL, 'desk.rollback_memory', ?,
+                             'allow', 'prepared', 0, NULL, '{}', NULL, NULL, ?, ?)""",
+                (self.cid, self.board_id, f"desk:{self.founder_id}", t0, t0),
+            )
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                resource_ref="channel:general",
+                payload={"body": "Wait for crash recovery"},
+                occurred_at_ns=t0 + 1,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=str(ev["event_id"]),
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={"body": "Wait for crash recovery"},
+                now_ns=t0 + 1,
+            )
+            # While stranded row is prepared, shift admission stays fenced.
+            self.assertIsNone(
+                inbox.claim_next_inbox_item(
+                    self.conn, self.cid, agent_id=self.founder_id, now_ns=t0 + 2
+                )
+            )
+
+        reconciled = self.gateway.reconcile_outbox(self.cid)
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(reconciled[0]["action"], "desk.rollback_memory")
+        self.assertEqual(reconciled[0]["status"], "failed")
+        self.assertFalse(
+            marker.exists(), "pending_commit.json cleared after successful recovery"
+        )
+        self.assertIn(
+            "GOOD_BACKUP",
+            (self.founder_desk / "MEMORY.md").read_text(encoding="utf-8"),
+        )
+        # Shift admission unblocks once crash recovery completes!
+        with write_tx(self.conn):
+            unblocked = inbox.claim_next_inbox_item(
+                self.conn, self.cid, agent_id=self.founder_id, now_ns=t0 + 3
+            )
+        self.assertIsNotNone(unblocked)
 
 
 if __name__ == "__main__":

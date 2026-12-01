@@ -768,6 +768,19 @@ def _handle_desk_rollback_memory(ctx: CoreDispatchContext) -> CoreDispatchResult
         raise ConflictRefused(
             f"Cannot roll back Desk memory for '{target_agent_id}' while a shift is actively running"
         )
+    in_flight_rb = ctx.conn.execute(
+        """SELECT 1 FROM gateway_call
+            WHERE company_id = ?
+              AND action = 'desk.rollback_memory'
+              AND resource_ref = ?
+              AND effect_state = 'prepared'
+            LIMIT 1""",
+        (ctx.company_id, f"desk:{target_agent_id}"),
+    ).fetchone()
+    if in_flight_rb is not None:
+        raise ConflictRefused(
+            f"A Desk memory rollback is already in progress for '{target_agent_id}'"
+        )
     desk_root = desk_fs.resolve_desk_root(
         ctx.store_dir, desk_raw, principal_id=target_agent_id
     )

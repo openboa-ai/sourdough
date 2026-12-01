@@ -614,7 +614,10 @@ class CompanyDaemon:
                     WHERE g.company_id = ?
                       AND g.call_id = ?
                       AND p.kind = 'board'
-                      AND g.action NOT LIKE 'desk.%'""",
+                      AND (
+                          g.action NOT LIKE 'desk.%'
+                          OR g.action = 'desk.rollback_memory'
+                      )""",
                 (self._company_id, command_id),
             ).fetchone()
         if row is None:
