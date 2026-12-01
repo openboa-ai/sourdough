@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import struct
-import sys
 import tempfile
 import threading
 from collections.abc import Mapping
@@ -24,11 +22,8 @@ from ..foundation.contracts import (
     GatewayClient,
     GatewayResponse,
 )
+from ..foundation.ipc_cred import extract_peer_credentials
 
-_SOL_LOCAL = 0
-_LOCAL_PEERCRED = 0x001
-_XUCRED_SIZE = 76
-_SO_PEERCRED = 17
 _SOCKET_PATH_LIMIT = 103
 _MAX_LINE_BYTES = 1_048_576
 
@@ -65,17 +60,10 @@ class DirectGatewayClient:
 
 
 def _peer_uid(conn: socket.socket) -> int:
-    if sys.platform == "darwin":
-        raw = conn.getsockopt(_SOL_LOCAL, _LOCAL_PEERCRED, _XUCRED_SIZE)
-        version, uid, _ngroups = struct.unpack_from("=IIh", raw, 0)
-        if version != 0:
-            raise OSError("Unsupported Darwin peer credential version")
-        return int(uid)
-    if sys.platform.startswith("linux"):
-        raw = conn.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, 12)
-        _pid, uid, _gid = struct.unpack("=iII", raw)
-        return int(uid)
-    raise OSError(f"Peer credential check unsupported on {sys.platform}")
+    try:
+        return extract_peer_credentials(conn).uid
+    except ValueError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _response_to_dict(resp: GatewayResponse) -> dict[str, Any]:

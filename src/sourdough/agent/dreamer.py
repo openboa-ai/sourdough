@@ -8,7 +8,6 @@ and is atomically committed into live memory only when all 6 pre-commit validati
 from __future__ import annotations
 
 import datetime
-import inspect
 import os
 import shutil
 import stat
@@ -31,6 +30,11 @@ from ..foundation.contracts import (
     RunOutcome,
     RuntimeBinding,
 )
+from ..foundation.patterns import (
+    normalize_provider_name as _normalize_dream_provider,
+    resolve_dream_model,
+)
+from .adapters.protocol import ShiftRequest, invoke_adapter_shift
 from .adapters.registry import AdapterRegistry
 
 _MAX_VERSION_SNAPSHOTS = 5
@@ -39,22 +43,6 @@ _MAX_STAGED_SESSIONS_BYTES = 2_097_152
 _SHRINKAGE_MIN_PRE_BYTES = 500
 _SHRINKAGE_MIN_RETENTION_RATIO = 0.60
 _MUTABLE_MEMORY_SUBDIRS = ("topics", "tasks", "procedures")
-
-_PROVIDER_ALIASES: dict[str, str] = {
-    "google_gemini_cli": "gemini",
-    "gemini_cli": "gemini",
-    "google": "gemini",
-    "openai_codex": "openai",
-    "openai_codex_cli": "openai",
-    "codex_cli": "openai",
-}
-
-_DREAM_MODELS_BY_PROVIDER: dict[str, str] = {
-    "openai": "gpt-6-luna",
-    "anthropic": "claude-haiku-4",
-    "gemini": "gemini-2.5-flash",
-    "scripted": "scripted",
-}
 
 _STAGING_CAPABILITIES = CapabilityCatalog(
     authorized=(
@@ -124,18 +112,13 @@ _STAGING_CAPABILITIES = CapabilityCatalog(
 )
 
 
-def _normalize_dream_provider(provider: str) -> str:
-    clean = (provider or "").strip().lower()
-    return _PROVIDER_ALIASES.get(clean, clean)
-
-
 def _resolve_dream_binding(binding: RuntimeBinding) -> RuntimeBinding:
     if binding.adapter.strip().lower() == "scripted" or (
         binding.provider.strip().lower() == "scripted"
     ):
         return binding
     norm_provider = _normalize_dream_provider(binding.provider)
-    dream_model = _DREAM_MODELS_BY_PROVIDER.get(norm_provider, "gpt-6-luna")
+    dream_model = resolve_dream_model(norm_provider)
     return RuntimeBinding(
         provider=norm_provider,
         model=dream_model,
@@ -805,33 +788,25 @@ class DreamRunner:
                 today_iso=today_iso,
             )
 
-            run_kwargs: dict[str, Any] = {
-                "item": item,
-                "gateway": staging_gw,
-                "desk": desk,
-                "binding": dream_binding,
-                "system_prompt": dream_sys,
-                "user_prompt": dream_user,
-                "capabilities": capabilities,
-                "cancel_event": cancel_event,
-            }
-            optional_kwargs: dict[str, Any] = {
-                "prior_messages": (),
-                "stable_prefix": dream_sys,
-                "dynamic_suffix": f"dream_run_id={item.run_id}",
-                "stable_prefix_sha256": sha256(dream_sys.encode("utf-8")).hexdigest(),
-                "resumed_uncompacted_turns": 0,
-                "latest_persisted_seq": 0,
-            }
-            sig = inspect.signature(adapter.run_shift)
-            accepts_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            turn = invoke_adapter_shift(
+                adapter,
+                ShiftRequest(
+                    item=item,
+                    gateway=staging_gw,
+                    desk=desk,
+                    binding=dream_binding,
+                    system_prompt=dream_sys,
+                    user_prompt=dream_user,
+                    capabilities=capabilities,
+                    cancel_event=cancel_event,
+                    prior_messages=(),
+                    stable_prefix=dream_sys,
+                    dynamic_suffix=f"dream_run_id={item.run_id}",
+                    stable_prefix_sha256=sha256(dream_sys.encode("utf-8")).hexdigest(),
+                    resumed_uncompacted_turns=0,
+                    latest_persisted_seq=0,
+                ),
             )
-            for opt_key, opt_val in optional_kwargs.items():
-                if accepts_var_kw or opt_key in sig.parameters:
-                    run_kwargs[opt_key] = opt_val
-
-            turn = adapter.run_shift(**run_kwargs)
 
             if cancel_event.is_set() or turn.status == "interrupted":
                 return RunOutcome(
@@ -843,6 +818,8 @@ class DreamRunner:
                     currency=turn.currency,
                     error_code=turn.error_code or "dream_interrupted",
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
+                    actual_model=dream_binding.model,
+                    actual_provider=dream_binding.provider,
                 )
 
             if turn.status != "completed":
@@ -856,6 +833,8 @@ class DreamRunner:
                     error_code=turn.error_code,
                     final_text=turn.final_text,
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
+                    actual_model=dream_binding.model,
+                    actual_provider=dream_binding.provider,
                 )
 
             committed, reason, version_id = _atomic_commit_staging(
@@ -879,6 +858,8 @@ class DreamRunner:
                     error_code=f"dream_validation_failed:{reason}",
                     final_text=turn.final_text,
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
+                    actual_model=dream_binding.model,
+                    actual_provider=dream_binding.provider,
                 )
 
             return RunOutcome(
@@ -891,6 +872,8 @@ class DreamRunner:
                 final_text=turn.final_text
                 or f"Dream consolidated (version {version_id})",
                 tool_calls_made=max(0, int(turn.tool_calls_made)),
+                actual_model=dream_binding.model,
+                actual_provider=dream_binding.provider,
             )
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)

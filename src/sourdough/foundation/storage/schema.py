@@ -115,7 +115,7 @@ def verify_all_tables_strict(conn: sqlite3.Connection) -> None:
 
 
 def verify_core_schema(conn: sqlite3.Connection) -> None:
-    """Verify all 15 Core tables exist, are STRICT, and pass FK + integrity checks."""
+    """Verify all 16 Core tables exist, are STRICT, and pass FK + integrity checks."""
     rows = conn.execute(
         """SELECT name, strict
            FROM pragma_table_list

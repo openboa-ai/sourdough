@@ -379,6 +379,8 @@ class RunOutcome:
     final_text: str = ""
     tool_calls_made: int = 0
     stable_prefix_sha256: str = ""
+    actual_model: str | None = None
+    actual_provider: str | None = None
 
 
 class GatewayClient(Protocol):
@@ -432,6 +434,7 @@ __all__ = [
     "DomainActionHandler",
     "DomainActionSpec",
     "DomainContext",
+    "DomainObserveHandler",
     "DomainPrepareHandler",
     "DomainProjectionReader",
     "DomainProjectionSpec",

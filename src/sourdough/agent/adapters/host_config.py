@@ -6,11 +6,15 @@ import os
 import pwd
 import shutil
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+from ...errors import DomainRefused
+from ...foundation import fs_guard
+
+_O_NOFOLLOW = fs_guard.O_NOFOLLOW
 _CLI_AUTH_FILES: dict[str, tuple[str, ...]] = {
     "codex": ("auth.json", "credentials.json"),
     "gemini": ("oauth_creds.json", ".gemini/oauth_creds.json", "credentials.json"),
@@ -21,23 +25,28 @@ def _user_home() -> Path:
     return Path(pwd.getpwuid(os.geteuid()).pw_dir)
 
 
+def _sourdough_data_root() -> Path:
+    if sys.platform == "darwin":
+        return _user_home() / "Library/Application Support/Sourdough"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else (_user_home() / ".local/share")
+    return base / "sourdough"
+
+
 def default_codex_home() -> Path:
-    return _user_home() / "Library/Application Support/Sourdough/Codex"
+    return _sourdough_data_root() / "Codex"
 
 
 def default_gemini_home() -> Path:
-    return _user_home() / "Library/Application Support/Sourdough/Gemini"
+    return _sourdough_data_root() / "Gemini"
 
 
 def ensure_isolated_cli_home(path: Path) -> Path:
     """Create and verify a private 0o700 host CLI home directory (never following symlinks)."""
-    target = path.absolute()
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = os.lstat(target)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise ValueError(f"CLI home must be a non-symlink directory: {target}")
-    os.chmod(target, 0o700)
-    return target
+    try:
+        return fs_guard.ensure_private_dir(path)
+    except DomainRefused as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def agent_cli_runtime_dir(
@@ -111,18 +120,7 @@ def seed_cli_auth_readonly(
         ensure_isolated_cli_home(dst.parent)
         if dst.is_symlink():
             dst.unlink(missing_ok=True)
-        tmp = dst.parent / f".{dst.name}.seed.{os.getpid()}"
-        if tmp.is_symlink() or tmp.exists():
-            tmp.unlink(missing_ok=True)
-        dfd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
-        try:
-            os.write(dfd, raw)
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, dst)
-        os.chmod(dst, 0o600)
+        fs_guard.atomic_write_bytes_nolock(dst, raw, root_boundary=target_root)
         copied.append(rel)
     return copied
 

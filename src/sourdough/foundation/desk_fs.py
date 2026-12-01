@@ -17,7 +17,6 @@ import re
 import shutil
 import stat
 import threading
-import urllib.parse
 import weakref
 from collections.abc import Callable, Mapping
 from hashlib import sha256
@@ -25,11 +24,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
+from . import fs_guard, patterns, scrubbing
 
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NOFOLLOW = fs_guard.O_NOFOLLOW
 
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
-SAFE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}", re.ASCII)
+SAFE_NAME_RE = patterns.SAFE_NAME_RE
 DAILY_LOG_RE = re.compile(r"\d{4}-\d{2}-\d{2}\.md", re.ASCII)
 
 MEMORY_MD_MAX_LINES = 200
@@ -54,11 +54,6 @@ MEMORY_SUMMARY_NOTICE = (
     "only published Artifacts and Messages are shared."
 )
 
-_INVISIBLE_CONTROL_RE = re.compile(
-    r"[\U000E0000-\U000E007F\u202A-\u202E\u2066-\u2069\u200E\u200F\u200B\u200C\uFEFF]+"
-)
-_THREAD_SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
-
 _DESK_LOCKS_GUARD = threading.Lock()
 _DESK_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
     weakref.WeakValueDictionary()
@@ -70,6 +65,17 @@ _MEMORY_SUBDIR_KINDS: Mapping[str, str] = {
     "procedures": "procedure",
 }
 
+strip_invisible_control_chars = scrubbing.strip_invisible_control_chars
+scrub_secret_patterns_with_count = scrubbing.scrub_secret_patterns_with_count
+validate_safe_name = patterns.validate_safe_name
+derive_thread_key = patterns.derive_thread_key
+pattern_subsumes = patterns.pattern_subsumes
+ensure_private_dir = fs_guard.ensure_private_dir
+resolve_contained_path = fs_guard.resolve_contained_path
+resolve_desk_root = fs_guard.resolve_desk_root
+_normalize_relpath_parts = fs_guard.normalize_relpath_parts
+_read_regular_bytes_nolock = fs_guard.read_regular_bytes_nolock
+
 
 def desk_lock(desk_root: Path) -> threading.RLock:
     """Return the process-local reentrant lock for a resolved desk_root."""
@@ -80,28 +86,6 @@ def desk_lock(desk_root: Path) -> threading.RLock:
             lock = threading.RLock()
             _DESK_LOCKS[key] = lock
         return lock
-
-
-def strip_invisible_control_chars(text: str) -> str:
-    """Remove invisible Unicode Tag, BiDi override/isolate, and zero-width formatter characters."""
-    if not text:
-        return text
-    return _INVISIBLE_CONTROL_RE.sub("", text)
-
-
-def validate_safe_name(name: str, label: str = "name") -> str:
-    """Validate an internal identifier against SAFE_NAME_RE (ASCII, no '..' or newlines)."""
-    if (
-        not isinstance(name, str)
-        or "\n" in name
-        or "\r" in name
-        or "\x00" in name
-        or SAFE_NAME_RE.fullmatch(name) is None
-        or name in (".", "..")
-        or ".." in name
-    ):
-        raise DomainRefused(f"Invalid {label}: {name!r}")
-    return name
 
 
 def validate_slug(slug: str, label: str = "slug") -> str:
@@ -135,23 +119,6 @@ def validate_daily_log_filename(filename: str) -> str:
             f"Invalid calendar date in daily log: {filename!r}"
         ) from exc
     return filename
-
-
-def _normalize_relpath_parts(relpath: str) -> tuple[str, list[str]]:
-    if not isinstance(relpath, str):
-        raise DomainRefused("Desk path must be a string")
-    raw = relpath.strip()
-    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or "\\" in raw:
-        raise DomainRefused(f"Invalid Desk path: {relpath!r}")
-    if raw.startswith("/") or raw.endswith("/"):
-        raise DomainRefused(f"Invalid Desk path: {relpath!r}")
-    parts = raw.split("/")
-    for seg in parts:
-        if not seg or seg in (".", ".."):
-            raise DomainRefused(
-                f"Path traversal or empty segment rejected: {relpath!r}"
-            )
-    return "/".join(parts), parts
 
 
 def validate_memory_relpath(
@@ -244,172 +211,15 @@ def validate_memory_relpath(
     raise DomainRefused(f"Path is not readable via desk.read: {norm}")
 
 
-def ensure_private_dir(path: Path, *, root_boundary: Path | None = None) -> Path:
-    """Create and verify a non-symlink 0o700 directory (checking intermediate symlinks if bounded)."""
-    target = path.absolute()
-    if root_boundary is not None:
-        base = root_boundary.absolute()
-        try:
-            rel = target.relative_to(base)
-        except ValueError as exc:
-            raise DomainRefused(f"Directory {target} escapes boundary {base}") from exc
-        cursor = base
-        cursor.mkdir(mode=0o700, parents=True, exist_ok=True)
-        b_info = os.lstat(cursor)
-        if stat.S_ISLNK(b_info.st_mode) or not stat.S_ISDIR(b_info.st_mode):
-            raise DomainRefused(
-                f"Desk boundary must be a non-symlink directory: {cursor}"
-            )
-        os.chmod(cursor, 0o700)
-        for seg in rel.parts:
-            cursor = cursor / seg
-            if cursor.is_symlink():
-                raise DomainRefused(f"Refused to traverse symlink directory: {cursor}")
-            cursor.mkdir(mode=0o700, exist_ok=True)
-            info = os.lstat(cursor)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                raise DomainRefused(
-                    f"Desk path must be a non-symlink directory: {cursor}"
-                )
-            os.chmod(cursor, 0o700)
-        return cursor
-
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = os.lstat(target)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-        raise DomainRefused(f"Desk path must be a non-symlink directory: {target}")
-    os.chmod(target, 0o700)
-    return target
-
-
-def resolve_contained_path(desk_root: Path, relpath: str) -> Path:
-    """Resolve relpath strictly within desk_root, rejecting symlinks along intermediate components."""
-    root = desk_root.absolute()
-    if root.exists():
-        root_info = os.lstat(root)
-        if stat.S_ISLNK(root_info.st_mode) or not stat.S_ISDIR(root_info.st_mode):
-            raise DomainRefused(f"Desk root must be a non-symlink directory: {root}")
-    norm, parts = _normalize_relpath_parts(relpath)
-    cursor = root
-    for seg in parts[:-1]:
-        cursor = cursor / seg
-        if cursor.is_symlink():
-            raise DomainRefused(f"Refused to traverse symlink component: {norm}")
-        if cursor.exists():
-            c_info = os.lstat(cursor)
-            if not stat.S_ISDIR(c_info.st_mode):
-                raise DomainRefused(f"Expected directory component in path: {norm}")
-    candidate = cursor / parts[-1]
-    if candidate.is_symlink():
-        raise DomainRefused(f"Refused to access symlink file: {norm}")
-    resolved_root = root.resolve()
-    resolved_candidate = candidate.resolve(strict=False)
-    try:
-        resolved_candidate.relative_to(resolved_root)
-    except ValueError as exc:
-        raise DomainRefused(f"Path escapes Desk root: {norm}") from exc
-    return candidate
-
-
 def count_lines(text: str) -> int:
     """Return canonical line count matching Python splitlines()."""
     return len(text.splitlines())
 
 
-def _read_regular_bytes_nolock(
-    path: Path,
-    *,
-    label: str,
-    max_bytes: int | None = None,
-) -> tuple[bytes, os.stat_result]:
-    try:
-        linfo = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise DomainRefused(f"File not found: {label}") from exc
-    if stat.S_ISLNK(linfo.st_mode) or not stat.S_ISREG(linfo.st_mode):
-        raise DomainRefused(f"Desk file must be a regular non-symlink file: {label}")
-    if linfo.st_nlink > 1:
-        raise DomainRefused(f"Desk file cannot be hard-linked: {label}")
-    if max_bytes is not None and linfo.st_size > max_bytes:
-        raise DomainRefused(f"Desk file exceeds {max_bytes}-byte limit: {label}")
-    try:
-        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
-    except FileNotFoundError as exc:
-        raise DomainRefused(f"File not found: {label}") from exc
-    except OSError as exc:
-        raise DomainRefused(f"Refused to open Desk file {label}: {exc}") from exc
-    try:
-        finfo = os.fstat(fd)
-        if not stat.S_ISREG(finfo.st_mode):
-            raise DomainRefused(f"Desk file must be a regular file: {label}")
-        if finfo.st_nlink > 1:
-            raise DomainRefused(f"Desk file cannot be hard-linked: {label}")
-        if max_bytes is not None and finfo.st_size > max_bytes:
-            raise DomainRefused(f"Desk file exceeds {max_bytes}-byte limit: {label}")
-        chunks: list[bytes] = []
-        total = 0
-        limit = (max_bytes + 1) if max_bytes is not None else None
-        while True:
-            to_read = 65_536 if limit is None else min(65_536, limit - total)
-            if to_read <= 0:
-                break
-            chunk = os.read(fd, to_read)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if max_bytes is not None and total > max_bytes:
-                raise DomainRefused(
-                    f"Desk file exceeds {max_bytes}-byte limit: {label}"
-                )
-        return b"".join(chunks), finfo
-    finally:
-        os.close(fd)
-
-
 def _atomic_write_bytes_nolock(
     path: Path, data: bytes, *, desk_root: Path | None = None
 ) -> None:
-    if desk_root is not None:
-        ensure_private_dir(path.parent, root_boundary=desk_root)
-    else:
-        ensure_private_dir(path.parent)
-    try:
-        existing_info = os.lstat(path)
-    except FileNotFoundError:
-        existing_info = None
-    if existing_info is not None:
-        if stat.S_ISLNK(existing_info.st_mode) or not stat.S_ISREG(
-            existing_info.st_mode
-        ):
-            raise DomainRefused(
-                f"Refused to overwrite non-regular or symlink path: {path.name}"
-            )
-        if existing_info.st_nlink > 1:
-            raise DomainRefused(f"Refused to overwrite hard-linked file: {path.name}")
-
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-    if tmp.is_symlink() or tmp.exists():
-        tmp.unlink(missing_ok=True)
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
-    try:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError("Short write to Desk temp file")
-            written += n
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        tmp.unlink(missing_ok=True)
-        raise
-    else:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    fs_guard.atomic_write_bytes_nolock(path, data, root_boundary=desk_root)
 
 
 def write_text_atomic(desk_root: Path, path: Path, text: str) -> str:
@@ -986,157 +796,7 @@ def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
     return summary
 
 
-def _safe_thread_slug(raw: str) -> str:
-    cleaned = _THREAD_SLUG_CLEAN_RE.sub("_", (raw or "").strip()).strip("._-")
-    cleaned = cleaned.replace("..", "_")
-    if not cleaned:
-        cleaned = "default"
-    return cleaned[:54]
-
-
-def derive_thread_key(
-    *,
-    topic: str,
-    resource_ref: str,
-    payload: Mapping[str, Any] | None,
-    run_id: str,
-) -> str:
-    """Derive a canonical SAFE_NAME_RE session thread_key deterministically across Zone 1 & Zone 2."""
-    clean_topic = (topic or "").strip()
-    clean_ref = (resource_ref or "").strip()
-    if clean_topic == "message:posted" and clean_ref.startswith("channel:"):
-        channel_id = clean_ref[len("channel:") :]
-        return f"ch_{_safe_thread_slug(channel_id)}"
-    if clean_topic == "approval:decided" and isinstance(payload, Mapping):
-        event_payload = payload.get("event_payload")
-        req_payload: Any = None
-        if isinstance(event_payload, Mapping):
-            req_payload = event_payload.get("request_payload")
-        if not isinstance(req_payload, Mapping):
-            req_payload = payload.get("request_payload")
-        if isinstance(req_payload, Mapping):
-            origin = req_payload.get("_origin_thread_key")
-            if isinstance(origin, str) and origin.strip():
-                try:
-                    return validate_safe_name(origin.strip(), "origin_thread_key")
-                except DomainRefused:
-                    pass
-    return f"shift_{_safe_thread_slug(run_id)}"
-
-
-def pattern_subsumes(curr_pat: str, prev_pat: str) -> bool:
-    """Return True if resource pattern curr_pat covers every resource matched by prev_pat."""
-    curr = (curr_pat or "").strip()
-    prev = (prev_pat or "").strip()
-    if not curr or not prev:
-        return False
-    if curr == "*":
-        return True
-    if curr == prev:
-        return True
-    if curr.endswith("*"):
-        return prev.startswith(curr[:-1])
-    return False
-
-
 _DREAM_STATE_RELPATH = ".harness/versions/dream_state.json"
-_STDLIB_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I)
-_STDLIB_URL_BASIC_AUTH_RE = re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@")
-_STDLIB_URL_RE = re.compile(r"https?://[^\s<>\"')]+")
-_STDLIB_SENSITIVE_QUERY_KEYS = frozenset(
-    {
-        "token",
-        "api_key",
-        "apikey",
-        "key",
-        "secret",
-        "password",
-        "access_token",
-        "auth",
-        "sig",
-        "signature",
-    }
-)
-_STDLIB_PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
-_STDLIB_CREDENTIAL_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])AKIA[0-9A-Z]{16}"),
-    re.compile(r"(?<![A-Za-z0-9_-])ASIA[0-9A-Z]{16}"),
-    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"),
-)
-
-
-def scrub_secret_patterns_with_count(text: str) -> tuple[str, int]:
-    """Pure-stdlib regex secret pattern scrubber shared across Zone 1 & Zone 2."""
-    if not text:
-        return text, 0
-    cleaned = strip_invisible_control_chars(text)
-    redacted = 0
-
-    cleaned, n_pem = _STDLIB_PEM_PRIVATE_KEY_RE.subn("[REDACTED_PRIVATE_KEY]", cleaned)
-    redacted += n_pem
-
-    cleaned, n_bearer = _STDLIB_BEARER_RE.subn(r"\1[REDACTED]", cleaned)
-    redacted += n_bearer
-
-    cleaned, n_basic = _STDLIB_URL_BASIC_AUTH_RE.subn(r"\1[REDACTED]@", cleaned)
-    redacted += n_basic
-
-    def _replace_url(match: re.Match[str]) -> str:
-        nonlocal redacted
-        raw_url = match.group(0)
-        trailing = ""
-        while raw_url and raw_url[-1] in ".,;:!?":
-            trailing = raw_url[-1] + trailing
-            raw_url = raw_url[:-1]
-        try:
-            parsed = urllib.parse.urlsplit(raw_url)
-        except ValueError:
-            return match.group(0)
-        if not parsed.query:
-            return match.group(0)
-        changed = False
-        rebuilt_parts: list[str] = []
-        for segment in parsed.query.split("&"):
-            if "=" not in segment:
-                rebuilt_parts.append(segment)
-                continue
-            raw_k, raw_v = segment.split("=", 1)
-            decoded_k = urllib.parse.unquote_plus(raw_k).strip().lower()
-            decoded_v = urllib.parse.unquote_plus(raw_v)
-            if (
-                decoded_k in _STDLIB_SENSITIVE_QUERY_KEYS
-                and decoded_v != "[REDACTED]"
-                and len(decoded_v) >= 8
-            ):
-                rebuilt_parts.append(f"{raw_k}=[REDACTED]")
-                redacted += 1
-                changed = True
-            else:
-                rebuilt_parts.append(segment)
-        if not changed:
-            return match.group(0)
-        rebuilt = urllib.parse.urlunsplit(
-            (
-                parsed.scheme,
-                parsed.netloc,
-                parsed.path,
-                "&".join(rebuilt_parts),
-                parsed.fragment,
-            )
-        )
-        return rebuilt + trailing
-
-    cleaned = _STDLIB_URL_RE.sub(_replace_url, cleaned)
-    for pat in _STDLIB_CREDENTIAL_TOKEN_PATTERNS:
-        cleaned, count = pat.subn("[REDACTED]", cleaned)
-        redacted += count
-    return cleaned, redacted
 
 
 def read_dream_state(desk_root: Path) -> dict[str, Any]:

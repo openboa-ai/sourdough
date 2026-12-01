@@ -7,7 +7,6 @@ import os
 import pwd
 import socket
 import stat
-import struct
 import sys
 from dataclasses import dataclass
 from hashlib import sha256
@@ -16,6 +15,10 @@ from time import monotonic
 from urllib.parse import unquote
 
 from ...errors import DomainRefused
+from ...foundation.ipc_cred import (
+    PeerCredentials,
+    extract_peer_credentials as _extract_kernel_peer_credentials,
+)
 
 CONTROL_PLANE_VERSION = "control-plane-v1"
 
@@ -26,13 +29,6 @@ MAX_BODY_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_EVENTS_BATCH = 500
 SOCKET_PATH_LIMIT = 103
-
-_SOL_LOCAL = 0
-_LOCAL_PEERCRED = 0x001
-_LOCAL_PEERPID = 0x002
-_XUCRED_SIZE = 76
-_XUCRED_MAX_NGROUPS = 16
-_SO_PEERCRED = 17
 
 _STATUS_PHRASES: dict[int, str] = {
     200: "OK",
@@ -51,13 +47,6 @@ _STATUS_PHRASES: dict[int, str] = {
 
 class IpcRefused(DomainRefused):
     """The local UDS control plane rejected a socket, peer, frame, or request."""
-
-
-@dataclass(frozen=True)
-class PeerCredentials:
-    uid: int
-    gid: int
-    pid: int
 
 
 @dataclass(frozen=True)
@@ -112,7 +101,14 @@ def _valid_header_name(name: str) -> bool:
 
 def default_socket_dir() -> Path:
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    return home / "Library/Caches/Sourdough/s"
+    if sys.platform == "darwin":
+        return home / "Library/Caches/Sourdough/s"
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        return Path(runtime_dir) / "sourdough"
+    cache_dir = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(cache_dir) if cache_dir else (home / ".cache")
+    return base / "sourdough/s"
 
 
 def default_socket_path(
@@ -188,32 +184,11 @@ def verify_socket_path(socket_path: Path) -> os.stat_result:
 
 def extract_peer_credentials(connection: socket.socket) -> PeerCredentials:
     try:
-        if sys.platform == "darwin":
-            raw_cred = connection.getsockopt(_SOL_LOCAL, _LOCAL_PEERCRED, _XUCRED_SIZE)
-            if len(raw_cred) < 16:
-                raise IpcRefused("Incomplete Darwin peer credential structure")
-            version, uid, ngroups = struct.unpack_from("=IIh", raw_cred, 0)
-            if version != 0 or not 1 <= ngroups <= _XUCRED_MAX_NGROUPS:
-                raise IpcRefused("Unsupported Darwin peer credential version")
-            (gid,) = struct.unpack_from("=I", raw_cred, 12)
-            raw_pid = connection.getsockopt(_SOL_LOCAL, _LOCAL_PEERPID, 4)
-            if len(raw_pid) != 4:
-                raise IpcRefused("Incomplete Darwin peer PID structure")
-            (pid,) = struct.unpack("=i", raw_pid)
-        elif sys.platform.startswith("linux"):
-            raw = connection.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, 12)
-            if len(raw) != 12:
-                raise IpcRefused("Incomplete peer credential structure")
-            pid, uid, gid = struct.unpack("=iII", raw)
-        else:
-            raise IpcRefused(
-                f"Kernel Unix socket peer credentials unsupported on {sys.platform}"
-            )
-    except OSError as error:
-        raise IpcRefused("Failed to read kernel peer credentials") from error
-    if pid <= 0 or uid < 0 or gid < 0:
-        raise IpcRefused("Kernel reported invalid peer credentials")
-    return PeerCredentials(uid=uid, gid=gid, pid=pid)
+        return _extract_kernel_peer_credentials(connection)
+    except (OSError, ValueError) as error:
+        raise IpcRefused(
+            str(error) or "Failed to read kernel peer credentials"
+        ) from error
 
 
 def _apply_deadline(connection: socket.socket, deadline: float | None) -> None:

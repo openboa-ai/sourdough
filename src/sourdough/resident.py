@@ -89,6 +89,7 @@ class ResidentCompanyService:
         tick_interval_seconds: float = 1.0,
         start_control_plane: bool = True,
         start_llm_proxy: bool = True,
+        proxy_max_turns: int | None = None,
     ) -> None:
         self._store_path = store_path.absolute()
         self._store_dir = self._store_path.parent
@@ -102,6 +103,7 @@ class ResidentCompanyService:
         self._tick_interval = max(0.05, float(tick_interval_seconds))
         self._start_control_plane = start_control_plane
         self._start_llm_proxy = start_llm_proxy
+        self._proxy_max_turns = proxy_max_turns
         self._enable_trading_domain = enable_trading_domain
         self._quote_provider = quote_provider
         self._extra_domains = tuple(domains)
@@ -397,6 +399,7 @@ class ResidentCompanyService:
         registry = self._provided_registry or build_default_adapter_registry(
             proxy_base_url=proxy_url or None,
             proxy_auth_token=proxy_auth_token,
+            proxy_max_turns=self._proxy_max_turns,
         )
         self._runner = AgentRunner(registry=registry)
         self._dispatcher = inbox.CompanyDispatcher(

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
+from hashlib import sha256
 from typing import Any, Literal, Protocol
 
 from ...foundation.contracts import (
@@ -98,6 +100,76 @@ def format_resumed_prompt(
     return "\n".join(lines)
 
 
+def compute_stable_prefix_sha256(
+    stable_prefix: str, capabilities: CapabilityCatalog
+) -> str:
+    """Compute canonical SHA-256 over stable_prefix and sorted authorized tool declarations."""
+    sorted_tools = [
+        {
+            "name": cap.action,
+            "description": cap.description,
+            "input_schema": dict(cap.input_schema)
+            if cap.input_schema
+            else {"type": "object"},
+        }
+        for cap in sorted(capabilities.authorized, key=lambda c: c.action)
+    ]
+    canonical_tools = json.dumps(sorted_tools, sort_keys=True, separators=(",", ":"))
+    return sha256(f"{stable_prefix}\n{canonical_tools}".encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ShiftRequest:
+    """Typed single-shift invocation payload passed to ProviderAdapter.run_shift."""
+
+    item: InboxItem
+    gateway: GatewayClient
+    desk: DeskHandle
+    binding: RuntimeBinding
+    system_prompt: str
+    user_prompt: str
+    capabilities: CapabilityCatalog
+    cancel_event: threading.Event
+    prior_messages: tuple[dict[str, Any], ...] = ()
+    stable_prefix: str = ""
+    dynamic_suffix: str = ""
+    stable_prefix_sha256: str = ""
+    resumed_uncompacted_turns: int = 0
+    latest_persisted_seq: int = 0
+
+
+def invoke_adapter_shift(
+    adapter: ProviderAdapter, request: ShiftRequest
+) -> AdapterTurnOutput:
+    """Invoke adapter.run_shift passing optional session/cache kwargs only when supported."""
+    run_kwargs: dict[str, Any] = {
+        "item": request.item,
+        "gateway": request.gateway,
+        "desk": request.desk,
+        "binding": request.binding,
+        "system_prompt": request.system_prompt,
+        "user_prompt": request.user_prompt,
+        "capabilities": request.capabilities,
+        "cancel_event": request.cancel_event,
+    }
+    optional_kwargs: dict[str, Any] = {
+        "prior_messages": request.prior_messages,
+        "stable_prefix": request.stable_prefix,
+        "dynamic_suffix": request.dynamic_suffix,
+        "stable_prefix_sha256": request.stable_prefix_sha256,
+        "resumed_uncompacted_turns": request.resumed_uncompacted_turns,
+        "latest_persisted_seq": request.latest_persisted_seq,
+    }
+    sig = inspect.signature(adapter.run_shift)
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    for opt_key, opt_val in optional_kwargs.items():
+        if accepts_var_kw or opt_key in sig.parameters:
+            run_kwargs[opt_key] = opt_val
+    return adapter.run_shift(**run_kwargs)
+
+
 @dataclass(frozen=True)
 class AdapterTurnOutput:
     status: Literal[
@@ -143,6 +215,9 @@ class ProviderAdapter(Protocol):
 __all__ = [
     "AdapterTurnOutput",
     "ProviderAdapter",
+    "ShiftRequest",
+    "compute_stable_prefix_sha256",
     "estimate_model_cost_minor",
     "format_resumed_prompt",
+    "invoke_adapter_shift",
 ]

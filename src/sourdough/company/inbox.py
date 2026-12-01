@@ -989,8 +989,8 @@ class CompanyDispatcher:
                     input_tokens=outcome.input_tokens,
                     cached_input_tokens=outcome.cached_input_tokens,
                     output_tokens=outcome.output_tokens,
-                    model=binding.model,
-                    provider=binding.provider,
+                    model=outcome.actual_model or binding.model,
+                    provider=outcome.actual_provider or binding.provider,
                     occurred_at_ns=settle_ts,
                 )
                 complete_inbox_item(

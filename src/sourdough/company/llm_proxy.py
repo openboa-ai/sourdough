@@ -21,6 +21,11 @@ from typing import Any
 from uuid import uuid4
 
 from ..errors import AuthorizationRefused, DomainRefused
+from ..foundation.patterns import (
+    normalize_adapter_name as _normalize_proxy_adapter,
+    normalize_provider_name as _normalize_proxy_provider,
+    resolve_dream_model,
+)
 from .vault import CompanyVault
 
 ProviderForwarder = Callable[[dict[str, Any], str], dict[str, Any]]
@@ -43,50 +48,8 @@ _PROVIDER_VAULT_REFS: dict[str, tuple[str, ...]] = {
     "gemini": ("keychain:gemini_api_key", "envref:GEMINI_API_KEY"),
 }
 
-_PROVIDER_ALIASES: dict[str, str] = {
-    "google_gemini_cli": "gemini",
-    "gemini_cli": "gemini",
-    "google": "gemini",
-    "openai_codex": "openai",
-    "openai_codex_cli": "openai",
-    "codex_cli": "openai",
-}
-
-
-_DREAM_MODELS_BY_PROVIDER: dict[str, str] = {
-    "openai": "gpt-6-luna",
-    "anthropic": "claude-haiku-4",
-    "gemini": "gemini-2.5-flash",
-    "scripted": "scripted",
-}
-
-
-_PROXY_ADAPTER_ALIASES: dict[str, str] = {
-    "company_proxy": "company_proxy",
-    "openai_api": "company_proxy",
-    "anthropic_api": "company_proxy",
-    "gemini_api": "company_proxy",
-}
-
-
-def _normalize_proxy_provider(raw: str) -> str:
-    clean = (raw or "").strip().lower()
-    return _PROVIDER_ALIASES.get(clean, clean)
-
-
-def _normalize_proxy_adapter(raw: str) -> str:
-    clean = (raw or "").strip().lower()
-    return _PROXY_ADAPTER_ALIASES.get(clean, clean)
-
-
 normalize_proxy_provider = _normalize_proxy_provider
 normalize_proxy_adapter = _normalize_proxy_adapter
-
-
-def resolve_dream_model(provider: str) -> str:
-    """Resolve the lightweight Tier 4 Dreaming model for a runtime binding provider."""
-    norm = _normalize_proxy_provider(provider)
-    return _DREAM_MODELS_BY_PROVIDER.get(norm, "gpt-6-luna")
 
 
 def vault_has_provider_key(vault: CompanyVault, provider: str) -> bool:

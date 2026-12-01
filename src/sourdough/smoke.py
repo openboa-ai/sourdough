@@ -97,13 +97,10 @@ def run_smoke(
             enable_trading_domain=False,
             start_control_plane=False,
             start_llm_proxy=True,
+            proxy_max_turns=6,
         )
         svc.start(run_background_loop=False)
         try:
-            assert svc._runner is not None  # noqa: SLF001
-            proxy_adapter = svc._runner.registry.resolve("company_proxy")  # noqa: SLF001
-            proxy_adapter._max_turns = 6  # noqa: SLF001
-
             t0 = time_ns()
             with write_tx(svc.conn):
                 timers.cancel_agent_timers(svc.conn, cid, founder_id, now_ns=t0)

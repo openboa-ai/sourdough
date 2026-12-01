@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import os
 import re
 import threading
 import urllib.error
@@ -478,19 +477,12 @@ class BinanceConnector:
     def _persist_meta_locked(self) -> None:
         if self._meta_path is None:
             return
-        self._meta_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = self._meta_path.with_name(f".{self._meta_path.name}.tmp.{os.getpid()}")
+        from ...foundation import fs_guard
+
         encoded = json.dumps(
             self._submitted_meta, sort_keys=True, separators=(",", ":")
-        )
-        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, encoded.encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self._meta_path)
+        ).encode("utf-8")
+        fs_guard.atomic_write_bytes_nolock(self._meta_path, encoded)
 
     def describe_operations(self) -> Sequence[ConnectorOperationSpec]:
         return (

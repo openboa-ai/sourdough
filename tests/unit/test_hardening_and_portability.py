@@ -1196,6 +1196,153 @@ class Phase1HardeningTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(str(fup_row["status"]), "active")
 
+    def test_p3_dream_ledger_records_actual_model_and_ssot_invariants(self) -> None:
+        from sourdough.foundation import patterns, scrubbing
+        from sourdough.foundation.storage.ownership import audit_table_write_ownership
+
+        # 1. SSOT scrubbing redacts both URL query and URL fragment secrets identically in desk_fs & Vault.
+        url = "https://example.test/cb?api_key=test-query-secret-val#access_token=test-frag-secret-val"
+        cleaned_std, count_std = scrubbing.scrub_secret_patterns_with_count(url)
+        cleaned_vault, count_vault = self.vault.scrub_text_with_count(url)
+        self.assertEqual(cleaned_std, cleaned_vault)
+        self.assertEqual(count_std, 2)
+        self.assertEqual(count_vault, 2)
+        self.assertNotIn("test-query-secret-val", cleaned_std)
+        self.assertNotIn("test-frag-secret-val", cleaned_std)
+
+        # 2. SSOT provider/adapter normalization matches across patterns, llm_proxy, and dreamer.
+        self.assertEqual(
+            patterns.normalize_provider_name("openai_codex_cli"),
+            llm_proxy.normalize_proxy_provider("openai_codex_cli"),
+        )
+        self.assertEqual(
+            patterns.resolve_dream_model("openai_codex"),
+            llm_proxy.resolve_dream_model("openai_codex"),
+        )
+        self.assertEqual(patterns.resolve_dream_model("openai_codex"), "gpt-6-luna")
+
+        # 3. Tier 4 Dreaming settles journal provider_cost with actual_model='gpt-6-luna' (not pinned flagship).
+        desk_fs.write_private_file(
+            self.founder_desk,
+            "MEMORY.md",
+            "# Index\n- Stable operational baseline.\n",
+        )
+        with write_tx(self.conn):
+            access.update_runtime_binding(
+                self.conn,
+                self.cid,
+                self.founder_id,
+                {
+                    "provider": "openai",
+                    "model": "gpt-6.2-sol",
+                    "adapter": "company_proxy",
+                    "profile_id": "flagship",
+                },
+            )
+            now = time_ns()
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="system:dream_due",
+                producer_domain="core",
+                actor_id=self.cid,
+                resource_ref=f"desk:{self.founder_id}",
+                target_ids=(self.founder_id,),
+                correlation_id="corr-dream-model-p3",
+                payload={"agent_id": self.founder_id},
+                occurred_at_ns=now,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="system:dream_due",
+                priority_tier=4,
+                resource_ref=f"desk:{self.founder_id}",
+                payload={"agent_id": self.founder_id},
+                correlation_id="corr-dream-model-p3",
+                now_ns=now,
+            )
+
+        observed_models: list[str] = []
+
+        def _fake_proxy_dream(
+            _item: Any,
+            _gw: Any,
+            _desk: Any,
+            binding: RuntimeBinding,
+            _caps: Any,
+        ) -> AdapterTurnOutput:
+            observed_models.append(binding.model)
+            return AdapterTurnOutput(
+                status="completed",
+                final_text="Consolidated dream",
+                input_tokens=100,
+                output_tokens=50,
+                cost_minor=1,
+            )
+
+        reg = AdapterRegistry()
+        reg.register(ScriptedAdapter(_fake_proxy_dream), name="company_proxy")
+        disp = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.cid,
+            gateway=self.gateway,
+            runner=AgentRunner(registry=reg),
+            desk_opener=LocalDeskHandle.open_for_run,
+            vault=self.vault,
+            store_dir=self.root,
+        )
+        stepped = disp.step(now_ns=now)
+        assert stepped is not None
+        _item, outcome = stepped
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(outcome.actual_model, "gpt-6-luna")
+        self.assertEqual(outcome.actual_provider, "openai")
+        self.assertEqual(observed_models, ["gpt-6-luna"])
+
+        jrow = self.conn.execute(
+            """SELECT metadata_json
+                 FROM journal
+                WHERE company_id = ? AND account = 'expense:inference_compute'
+                ORDER BY posted_at_ns DESC LIMIT 1""",
+            (self.cid,),
+        ).fetchone()
+        assert jrow is not None
+        meta = json.loads(str(jrow["metadata_json"]))
+        self.assertEqual(meta["model"], "gpt-6-luna")
+
+        # 4. Extended ownership.py DDL & sidecar table write auditing catches rogue DDL & memory_fts writes.
+        rogue_src = self.root / "rogue_src"
+        (rogue_src / "company").mkdir(parents=True, exist_ok=True)
+        (rogue_src / "company" / "bad_mod.py").write_text(
+            'Q1 = "DROP " "TABLE principal"\n'
+            'Q2 = "ALTER " "TABLE principal ADD COLUMN x INT"\n'
+            'Q3 = "CREATE VIRTUAL " "TABLE rogue_fts USING fts5(a)"\n'
+            'Q4 = "INSERT INTO memory_fts(content) VALUES (?)"\n',
+            encoding="utf-8",
+        )
+        # Note: joined string literals above don't match concatenated AST constants unless single strings,
+        # so write explicit single string literals into the temporary fixture file:
+        (rogue_src / "company" / "bad_mod.py").write_text(
+            "\n".join(
+                [
+                    'Q1 = "' + "DROP" + " TABLE principal" + '"',
+                    'Q2 = "' + "ALTER" + " TABLE principal ADD COLUMN x INT" + '"',
+                    'Q3 = "'
+                    + "CREATE"
+                    + " VIRTUAL TABLE rogue_fts USING fts5(a)"
+                    + '"',
+                    'Q4 = "' + "INSERT INTO memory_fts(content) VALUES (?)" + '"',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        violations = audit_table_write_ownership(rogue_src)
+        self.assertGreaterEqual(len(violations), 4, violations)
+
 
 if __name__ == "__main__":
     unittest.main()

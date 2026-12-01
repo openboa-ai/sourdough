@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ...errors import DomainRefused
+from ...foundation import fs_guard
 from ...foundation.contracts import (
     ActionHints,
     ConnectorOperationSpec,
@@ -20,7 +20,6 @@ from ...foundation.contracts import (
 )
 
 PriceLookupFn = Callable[[str], int]
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _serialize_result(result: ConnectorResult) -> dict[str, Any]:
@@ -87,22 +86,12 @@ class SandboxVenueConnector:
     def _load_persisted_receipts(self) -> dict[str, ConnectorResult]:
         if self._receipts_path is None or not self._receipts_path.exists():
             return {}
-        info = os.lstat(self._receipts_path)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise RuntimeError(
-                f"Sandbox receipts path must be a non-symlink regular file: {self._receipts_path}"
-            )
-        fd = os.open(self._receipts_path, os.O_RDONLY | _O_NOFOLLOW)
         try:
-            chunks: list[bytes] = []
-            while True:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            raw_bytes = b"".join(chunks)
-        finally:
-            os.close(fd)
+            raw_bytes, _st = fs_guard.read_regular_bytes_nolock(
+                self._receipts_path, label=str(self._receipts_path)
+            )
+        except DomainRefused as exc:
+            raise RuntimeError(str(exc)) from exc
         if not raw_bytes:
             return {}
         parsed = json.loads(raw_bytes.decode("utf-8"))
@@ -117,30 +106,15 @@ class SandboxVenueConnector:
     def _persist_receipts(self) -> None:
         if self._receipts_path is None:
             return
-        parent = self._receipts_path.parent
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if self._receipts_path.is_symlink():
-            raise RuntimeError(
-                f"Refused to write sandbox receipts through symlink: {self._receipts_path}"
-            )
         encoded = json.dumps(
             {k: _serialize_result(v) for k, v in sorted(self._receipts.items())},
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
-        tmp = parent / (
-            f".{self._receipts_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-        )
-        if tmp.is_symlink():
-            tmp.unlink()
-        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, encoded)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, self._receipts_path)
-        os.chmod(self._receipts_path, 0o600)
+            fs_guard.atomic_write_bytes_nolock(self._receipts_path, encoded)
+        except DomainRefused as exc:
+            raise RuntimeError(str(exc)) from exc
 
     def describe_operations(self) -> Sequence[ConnectorOperationSpec]:
         return (

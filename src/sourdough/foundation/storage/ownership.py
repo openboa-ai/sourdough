@@ -28,6 +28,11 @@ CORE_TABLE_OWNERS: Mapping[str, frozenset[str]] = {
     "domain_plugin": frozenset({"company/gateway.py"}),
 }
 
+SIDECAR_TABLE_OWNERS: Mapping[str, frozenset[str]] = {
+    "memory_fts": frozenset({"company/memory_index.py"}),
+    "memory_fts_file": frozenset({"company/memory_index.py"}),
+}
+
 _WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?", re.I
@@ -36,7 +41,10 @@ _WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bDELETE\s+FROM\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?", re.I),
     re.compile(r"\bREPLACE\s+INTO\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?", re.I),
 )
-_DDL_PATTERN = re.compile(r"\bCREATE\s+TABLE\b", re.I)
+_DDL_PATTERN = re.compile(
+    r"\b(?:CREATE\s+(?:VIRTUAL\s+)?TABLE|ALTER\s+TABLE|DROP\s+TABLE)\b",
+    re.I,
+)
 
 
 def _extract_string_literals(tree: ast.AST) -> list[str]:
@@ -64,7 +72,7 @@ def audit_table_write_ownership(
     ),
 ) -> list[str]:
     """Return any unauthorized SQL write or inline DDL violations under src_root."""
-    owners: dict[str, frozenset[str]] = dict(CORE_TABLE_OWNERS)
+    owners: dict[str, frozenset[str]] = {**CORE_TABLE_OWNERS, **SIDECAR_TABLE_OWNERS}
     violations: list[str] = []
     for mapping in extra_table_owners:
         for table, mods in mapping.items():
@@ -98,4 +106,4 @@ def audit_table_write_ownership(
     return violations
 
 
-__all__ = ["CORE_TABLE_OWNERS", "audit_table_write_ownership"]
+__all__ = ["CORE_TABLE_OWNERS", "SIDECAR_TABLE_OWNERS", "audit_table_write_ownership"]

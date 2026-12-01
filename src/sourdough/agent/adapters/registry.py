@@ -93,12 +93,16 @@ def build_default_adapter_registry(
     *,
     proxy_base_url: str | None = None,
     proxy_auth_token: str | None = None,
+    proxy_max_turns: int | None = None,
 ) -> AdapterRegistry:
     registry = AdapterRegistry()
-    proxy = CompanyProxyAdapter(
-        proxy_base_url=proxy_base_url,
-        proxy_auth_token=proxy_auth_token,
-    )
+    proxy_kwargs: dict[str, Any] = {
+        "proxy_base_url": proxy_base_url,
+        "proxy_auth_token": proxy_auth_token,
+    }
+    if proxy_max_turns is not None:
+        proxy_kwargs["max_turns"] = int(proxy_max_turns)
+    proxy = CompanyProxyAdapter(**proxy_kwargs)
     registry.register(proxy, name="company_proxy")
     registry.register(proxy, name="openai_api")
     registry.register(proxy, name="anthropic_api")

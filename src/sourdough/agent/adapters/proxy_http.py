@@ -12,9 +12,8 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from hashlib import sha256
 from time import time_ns
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from ...errors import DomainRefused
@@ -41,7 +40,11 @@ from ..sessions import (
     make_summary_checkpoint_message,
     strip_internal_message_fields,
 )
-from .protocol import AdapterTurnOutput, estimate_model_cost_minor
+from .protocol import (
+    AdapterTurnOutput,
+    compute_stable_prefix_sha256,
+    estimate_model_cost_minor,
+)
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 _MAX_TURNS = 24
@@ -56,11 +59,6 @@ def _validate_loopback_proxy_url(url: str) -> str:
             "Company LLM Inference Proxy URL must target loopback http://127.0.0.1 or localhost"
         )
     return url.rstrip("/")
-
-
-def _compute_prefix_hash(stable_prefix: str, tools: list[dict[str, Any]]) -> str:
-    canonical_tools = json.dumps(tools, sort_keys=True, separators=(",", ":"))
-    return sha256(f"{stable_prefix}\n{canonical_tools}".encode("utf-8")).hexdigest()
 
 
 class CompanyProxyAdapter:
@@ -255,7 +253,7 @@ class CompanyProxyAdapter:
         effective_prefix_hash = (
             stable_prefix_sha256
             if stable_prefix_sha256
-            else _compute_prefix_hash(effective_stable_prefix, tools)
+            else compute_stable_prefix_sha256(effective_stable_prefix, capabilities)
         )
 
         # Dynamic messages exclude stable_prefix (transmitted separately for prompt-cache breakpoints).
@@ -284,24 +282,36 @@ class CompanyProxyAdapter:
                 and not is_summary_checkpoint_message(m)
             )
 
-        for _turn in range(self._max_turns):
-            if cancel_event.is_set():
-                return AdapterTurnOutput(
-                    status="interrupted",
-                    final_text=final_text,
+        def _build_turn_output(
+            status: Literal[
+                "completed", "waiting", "transient_error", "fatal_error", "interrupted"
+            ],
+            *,
+            error_code: str | None = None,
+            include_final_text: bool = False,
+        ) -> AdapterTurnOutput:
+            return AdapterTurnOutput(
+                status=status,
+                final_text=final_text if include_final_text else "",
+                input_tokens=total_in,
+                cached_input_tokens=total_cached,
+                output_tokens=total_out,
+                cost_minor=estimate_model_cost_minor(
+                    binding.model,
                     input_tokens=total_in,
                     cached_input_tokens=total_cached,
                     output_tokens=total_out,
-                    cost_minor=estimate_model_cost_minor(
-                        binding.model,
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                    ),
-                    error_code="paused",
-                    tool_calls_made=tool_calls_made,
-                    messages=_delta_messages(),
-                    compaction_events=tuple(compaction_events),
+                ),
+                error_code=error_code,
+                tool_calls_made=tool_calls_made,
+                messages=_delta_messages(),
+                compaction_events=tuple(compaction_events),
+            )
+
+        for _turn in range(self._max_turns):
+            if cancel_event.is_set():
+                return _build_turn_output(
+                    "interrupted", error_code="paused", include_final_text=True
                 )
 
             # Stage 2 Compaction check before each inference request (at most once per shift).
@@ -335,22 +345,7 @@ class CompanyProxyAdapter:
                 total_cached += f_cached
                 total_out += f_out
                 if f_calls == -423:
-                    return AdapterTurnOutput(
-                        status="interrupted",
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                        cost_minor=estimate_model_cost_minor(
-                            binding.model,
-                            input_tokens=total_in,
-                            cached_input_tokens=total_cached,
-                            output_tokens=total_out,
-                        ),
-                        error_code="paused",
-                        tool_calls_made=tool_calls_made,
-                        messages=_delta_messages(),
-                        compaction_events=tuple(compaction_events),
-                    )
+                    return _build_turn_output("interrupted", error_code="paused")
                 tool_calls_made += f_calls
 
                 older_slice = dynamic_messages[:cut_idx]
@@ -417,76 +412,20 @@ class CompanyProxyAdapter:
                 )
             except urllib.error.HTTPError as exc:
                 if exc.code == 423:
-                    return AdapterTurnOutput(
-                        status="interrupted",
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                        cost_minor=estimate_model_cost_minor(
-                            binding.model,
-                            input_tokens=total_in,
-                            cached_input_tokens=total_cached,
-                            output_tokens=total_out,
-                        ),
-                        error_code="paused",
-                        tool_calls_made=tool_calls_made,
-                        messages=_delta_messages(),
-                        compaction_events=tuple(compaction_events),
-                    )
-                status = (
+                    return _build_turn_output("interrupted", error_code="paused")
+                err_status: Literal["transient_error", "fatal_error"] = (
                     "transient_error"
                     if exc.code in (408, 429, 500, 502, 503, 504)
                     else "fatal_error"
                 )
-                return AdapterTurnOutput(
-                    status=status,
-                    input_tokens=total_in,
-                    cached_input_tokens=total_cached,
-                    output_tokens=total_out,
-                    cost_minor=estimate_model_cost_minor(
-                        binding.model,
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                    ),
-                    error_code=f"http_{exc.code}",
-                    tool_calls_made=tool_calls_made,
-                    messages=_delta_messages(),
-                    compaction_events=tuple(compaction_events),
-                )
+                return _build_turn_output(err_status, error_code=f"http_{exc.code}")
             except (urllib.error.URLError, TimeoutError, OSError):
-                return AdapterTurnOutput(
-                    status="transient_error",
-                    input_tokens=total_in,
-                    cached_input_tokens=total_cached,
-                    output_tokens=total_out,
-                    cost_minor=estimate_model_cost_minor(
-                        binding.model,
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                    ),
-                    error_code="proxy_unreachable",
-                    tool_calls_made=tool_calls_made,
-                    messages=_delta_messages(),
-                    compaction_events=tuple(compaction_events),
+                return _build_turn_output(
+                    "transient_error", error_code="proxy_unreachable"
                 )
             except (json.JSONDecodeError, ValueError):
-                return AdapterTurnOutput(
-                    status="transient_error",
-                    input_tokens=total_in,
-                    cached_input_tokens=total_cached,
-                    output_tokens=total_out,
-                    cost_minor=estimate_model_cost_minor(
-                        binding.model,
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                    ),
-                    error_code="invalid_proxy_response",
-                    tool_calls_made=tool_calls_made,
-                    messages=_delta_messages(),
-                    compaction_events=tuple(compaction_events),
+                return _build_turn_output(
+                    "transient_error", error_code="invalid_proxy_response"
                 )
 
             usage = reply.get("usage")
@@ -505,25 +444,10 @@ class CompanyProxyAdapter:
                         "_sourdough_current_shift": True,
                     }
                 )
-                outcome_status = (
+                outcome_status: Literal["completed", "waiting"] = (
                     "waiting" if reply.get("status") == "waiting" else "completed"
                 )
-                return AdapterTurnOutput(
-                    status=outcome_status,
-                    final_text=final_text,
-                    input_tokens=total_in,
-                    cached_input_tokens=total_cached,
-                    output_tokens=total_out,
-                    cost_minor=estimate_model_cost_minor(
-                        binding.model,
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                    ),
-                    tool_calls_made=tool_calls_made,
-                    messages=_delta_messages(),
-                    compaction_events=tuple(compaction_events),
-                )
+                return _build_turn_output(outcome_status, include_final_text=True)
 
             dynamic_messages.append(
                 {
@@ -535,22 +459,7 @@ class CompanyProxyAdapter:
             )
             for tc in raw_calls:
                 if cancel_event.is_set():
-                    return AdapterTurnOutput(
-                        status="interrupted",
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                        cost_minor=estimate_model_cost_minor(
-                            binding.model,
-                            input_tokens=total_in,
-                            cached_input_tokens=total_cached,
-                            output_tokens=total_out,
-                        ),
-                        error_code="paused",
-                        tool_calls_made=tool_calls_made,
-                        messages=_delta_messages(),
-                        compaction_events=tuple(compaction_events),
-                    )
+                    return _build_turn_output("interrupted", error_code="paused")
                 if not isinstance(tc, dict):
                     continue
                 action = str(tc.get("name") or "")
@@ -561,39 +470,9 @@ class CompanyProxyAdapter:
                 tool_calls_made += 1
                 resp = gateway.call(action, args, call_id=call_id)
                 if resp.code == "paused":
-                    return AdapterTurnOutput(
-                        status="interrupted",
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                        cost_minor=estimate_model_cost_minor(
-                            binding.model,
-                            input_tokens=total_in,
-                            cached_input_tokens=total_cached,
-                            output_tokens=total_out,
-                        ),
-                        error_code="paused",
-                        tool_calls_made=tool_calls_made,
-                        messages=_delta_messages(),
-                        compaction_events=tuple(compaction_events),
-                    )
+                    return _build_turn_output("interrupted", error_code="paused")
                 if resp.code == "run_fenced":
-                    return AdapterTurnOutput(
-                        status="fatal_error",
-                        input_tokens=total_in,
-                        cached_input_tokens=total_cached,
-                        output_tokens=total_out,
-                        cost_minor=estimate_model_cost_minor(
-                            binding.model,
-                            input_tokens=total_in,
-                            cached_input_tokens=total_cached,
-                            output_tokens=total_out,
-                        ),
-                        error_code="run_fenced",
-                        tool_calls_made=tool_calls_made,
-                        messages=_delta_messages(),
-                        compaction_events=tuple(compaction_events),
-                    )
+                    return _build_turn_output("fatal_error", error_code="run_fenced")
                 tool_result = {
                     "ok": resp.ok,
                     "code": resp.code,
@@ -618,22 +497,8 @@ class CompanyProxyAdapter:
                     }
                 )
 
-        return AdapterTurnOutput(
-            status="completed",
-            final_text=final_text,
-            input_tokens=total_in,
-            cached_input_tokens=total_cached,
-            output_tokens=total_out,
-            cost_minor=estimate_model_cost_minor(
-                binding.model,
-                input_tokens=total_in,
-                cached_input_tokens=total_cached,
-                output_tokens=total_out,
-            ),
-            error_code="max_turns_reached",
-            tool_calls_made=tool_calls_made,
-            messages=_delta_messages(),
-            compaction_events=tuple(compaction_events),
+        return _build_turn_output(
+            "completed", error_code="max_turns_reached", include_final_text=True
         )
 
 

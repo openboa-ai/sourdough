@@ -5,12 +5,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import socket
-import subprocess
 import sys
 import threading
-import time
 import urllib.parse
 from contextlib import nullcontext
 from pathlib import Path
@@ -26,6 +23,7 @@ from ...foundation.contracts import (
 )
 from ...foundation.desk_fs import ensure_private_dir
 from ..gateway_client import UdsGatewayBridgeServer
+from .cli_process import run_sandboxed_cli_process
 from .host_config import (
     agent_cli_runtime_dir,
     default_gemini_home,
@@ -728,82 +726,21 @@ class GeminiCliAdapter:
                         status="fatal_error",
                         error_code="agent_sandbox_unavailable",
                     )
-                try:
-                    proc = subprocess.Popen(
-                        sandboxed_cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        cwd=str(desk.desk_root.resolve()),
-                        env=env,
-                        text=True,
-                        encoding="utf-8",
-                        start_new_session=True,
-                    )
-                except OSError as exc:
+                proc_res = run_sandboxed_cli_process(
+                    sandboxed_cmd,
+                    cwd=desk.desk_root.resolve(),
+                    env=env,
+                    cancel_event=cancel_event,
+                    timeout_seconds=self._timeout_seconds,
+                )
+                if proc_res.spawn_error is not None:
                     return AdapterTurnOutput(
                         status="fatal_error",
-                        error_code=f"cli_spawn_failed:{exc.errno or type(exc).__name__}",
+                        error_code=proc_res.spawn_error,
                         tool_calls_made=bridge.tool_calls_made,
                     )
-                stdout_chunks: list[str] = []
-                stderr_chunks: list[str] = []
 
-                def _drain_out() -> None:
-                    if proc.stdout is not None:
-                        stdout_chunks.append(proc.stdout.read())
-
-                def _drain_err() -> None:
-                    if proc.stderr is not None:
-                        stderr_chunks.append(proc.stderr.read())
-
-                t_out = threading.Thread(target=_drain_out, daemon=True)
-                t_err = threading.Thread(target=_drain_err, daemon=True)
-                t_out.start()
-                t_err.start()
-
-                def _signal_group(sig: int) -> None:
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        try:
-                            if sig == signal.SIGKILL:
-                                proc.kill()
-                            else:
-                                proc.terminate()
-                        except OSError:
-                            pass
-
-                deadline = time.monotonic() + max(0.05, float(self._timeout_seconds))
-                step = 0.05
-                interrupted = False
-                timed_out = False
-                while proc.poll() is None:
-                    if cancel_event.is_set():
-                        interrupted = True
-                        _signal_group(signal.SIGTERM)
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        timed_out = True
-                        _signal_group(signal.SIGTERM)
-                        break
-                    cancel_event.wait(min(step, remaining))
-
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    _signal_group(signal.SIGKILL)
-                    proc.wait(timeout=2.0)
-                t_out.join(timeout=2.0)
-                t_err.join(timeout=2.0)
-                if proc.stdout is not None:
-                    proc.stdout.close()
-                if proc.stderr is not None:
-                    proc.stderr.close()
-
-            raw_out = "".join(stdout_chunks).strip()
+            raw_out = proc_res.stdout_text.strip()
             in_tok = cached_tok = out_tok = cost_minor = 0
             final_text = raw_out
             if raw_out:
@@ -818,7 +755,7 @@ class GeminiCliAdapter:
                         )
                 except json.JSONDecodeError:
                     pass
-            if interrupted:
+            if proc_res.interrupted:
                 return AdapterTurnOutput(
                     status="interrupted",
                     final_text=final_text,
@@ -829,7 +766,7 @@ class GeminiCliAdapter:
                     error_code="paused",
                     tool_calls_made=bridge.tool_calls_made,
                 )
-            if timed_out:
+            if proc_res.timed_out:
                 return AdapterTurnOutput(
                     status="transient_error",
                     final_text=final_text,
@@ -840,8 +777,8 @@ class GeminiCliAdapter:
                     error_code="cli_timeout",
                     tool_calls_made=bridge.tool_calls_made,
                 )
-            if proc.returncode != 0:
-                err = ("".join(stderr_chunks).strip() or f"exit_{proc.returncode}")[
+            if proc_res.returncode != 0:
+                err = (proc_res.stderr_text.strip() or f"exit_{proc_res.returncode}")[
                     :200
                 ]
                 return AdapterTurnOutput(
