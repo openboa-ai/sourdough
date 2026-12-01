@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -217,16 +219,24 @@ class CodexCliAdapter:
                     ]
                 cmd.append("-")
 
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=str(desk.desk_root),
-                env=env,
-                text=True,
-                encoding="utf-8",
-            )
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=str(desk.desk_root),
+                    env=env,
+                    text=True,
+                    encoding="utf-8",
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                return AdapterTurnOutput(
+                    status="fatal_error",
+                    error_code=f"cli_spawn_failed:{exc.errno or type(exc).__name__}",
+                    tool_calls_made=bridge.tool_calls_made,
+                )
             if proc.stdin is not None:
                 try:
                     proc.stdin.write(full_prompt)
@@ -253,26 +263,40 @@ class CodexCliAdapter:
             t_out.start()
             t_err.start()
 
-            elapsed = 0.0
+            def _signal_group(sig: int) -> None:
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        if sig == signal.SIGKILL:
+                            proc.kill()
+                        else:
+                            proc.terminate()
+                    except OSError:
+                        pass
+
+            deadline = time.monotonic() + max(0.05, float(self._timeout_seconds))
             step = 0.05
             interrupted = False
             timed_out = False
             while proc.poll() is None:
                 if cancel_event.is_set():
                     interrupted = True
-                    proc.terminate()
+                    _signal_group(signal.SIGTERM)
                     break
-                if elapsed >= self._timeout_seconds:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
                     timed_out = True
-                    proc.terminate()
+                    _signal_group(signal.SIGTERM)
                     break
-                cancel_event.wait(step)
-                elapsed += step
+                cancel_event.wait(min(step, remaining))
 
             try:
                 proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                _signal_group(signal.SIGKILL)
                 proc.wait(timeout=2.0)
 
             t_out.join(timeout=2.0)

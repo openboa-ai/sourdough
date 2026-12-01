@@ -368,9 +368,10 @@ class TimerScheduler:
                 company_wakes >= self._max_company_wakes_per_hour
                 or agent_wakes.get(owner_id, 0) >= self._max_agent_wakes_per_hour
             )
-            if quota_exhausted:
+            agent_paused = is_paused(conn, company_id, f"agent:{owner_id}")
+            if quota_exhausted or agent_paused:
                 if kind == "schedule":
-                    # Advance schedule cadence past now without firing so throttled schedules do not spin.
+                    # Advance schedule cadence past now without firing so throttled/paused schedules do not spin or flood Inbox.
                     assert iv is not None and iv > 0
                     steps_missed = max(0, (ts - scheduled_ns) // iv)
                     next_due = scheduled_ns + (steps_missed + 1) * iv
@@ -381,7 +382,7 @@ class TimerScheduler:
                             WHERE timer_id = ?""",
                         (next_due, ts, tid),
                     )
-                # Defer follow_up reminders untouched (still 'active') until wake quota recovers.
+                # Defer follow_up reminders untouched (still 'active') until wake quota/pause recovers.
                 continue
 
             if kind == "follow_up":

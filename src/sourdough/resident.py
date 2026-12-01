@@ -217,9 +217,10 @@ class ResidentCompanyService:
         )
 
     def sync_all_agent_desks(self) -> None:
-        agents = access.list_principals(
-            self.conn, self._company_id, kind="agent", status="active"
-        )
+        with self._lock:
+            agents = access.list_principals(
+                self.conn, self._company_id, kind="agent", status="active"
+            )
         for agent in agents:
             if agent.get("desk_path"):
                 self.sync_agent_desk(self._company_id, str(agent["principal_id"]))
@@ -237,6 +238,18 @@ class ResidentCompanyService:
             self._runner.request_interrupt(None)
 
     def start(self, *, run_background_loop: bool = True) -> ResidentRuntimeInfo:
+        try:
+            return self._start_internal(run_background_loop=run_background_loop)
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+
+    def _start_internal(
+        self, *, run_background_loop: bool = True
+    ) -> ResidentRuntimeInfo:
         self._store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._lease = WriterLease(
             self._store_path,
@@ -469,6 +482,7 @@ class ResidentCompanyService:
             reconcile_error = str(exc)
             self._last_error = reconcile_error
 
+        dream_candidates: list[dict[str, Any]] = []
         with self._lock:
             try:
                 with write_tx(self.conn):
@@ -489,17 +503,13 @@ class ResidentCompanyService:
                         now_ns=ts,
                     )
                     self._events_routed += enqueued
-                    dream_agent = dreaming.maybe_enqueue_dream(
-                        self.conn,
-                        self._company_id,
-                        now_ns=ts,
-                        has_vault_key_fn=lambda prov: llm_proxy.vault_has_provider_key(
-                            self._vault, prov
-                        ),
+                    dream_candidates, _dream_reason = (
+                        dreaming.list_dream_candidate_agents(
+                            self.conn,
+                            self._company_id,
+                            now_ns=ts,
+                        )
                     )
-                    if dream_agent is not None:
-                        enqueued += 1
-                        self._events_routed += 1
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
                 self._last_tick_at_ns = ts
@@ -509,6 +519,36 @@ class ResidentCompanyService:
                     "executed": 0,
                     "reconciled": reconciled,
                 }
+
+        # Evaluate Desk FS dream_state.json and Vault key readiness strictly OUTSIDE self._lock,
+        # then commit the top eligible Tier 4 Dream event inside a short write_tx.
+        if dream_candidates:
+            filtered_dream, _filter_reason = (
+                dreaming.filter_dream_candidates_outside_lock(
+                    dream_candidates,
+                    now_ns=ts,
+                    has_vault_key_fn=lambda prov: llm_proxy.vault_has_provider_key(
+                        self._vault, prov
+                    ),
+                )
+            )
+            if filtered_dream:
+                with self._lock:
+                    try:
+                        with write_tx(self.conn):
+                            dream_agent, _commit_reason = (
+                                dreaming.commit_first_eligible_dream(
+                                    self.conn,
+                                    self._company_id,
+                                    filtered_dream,
+                                    now_ns=ts,
+                                )
+                            )
+                            if dream_agent is not None:
+                                enqueued += 1
+                                self._events_routed += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self._last_error = str(exc)
 
         # Run shift OUTSIDE self._lock so Control Plane & Pause commands remain instantly responsive!
         stepped = self.dispatcher.step(now_ns=now_ns)

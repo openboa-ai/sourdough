@@ -1821,6 +1821,7 @@ class CompanyGateway:
         sync_principals: list[str] = []
         pause_interrupt_payload: tuple[str, list[str], str] | None = None
         memory_index_op: tuple[str, Path, str] | None = None
+        desk_op_spec: tuple[str, Path] | None = None
 
         try:
             with self._write_tx():
@@ -2473,6 +2474,9 @@ class CompanyGateway:
                     "desk.delete",
                     "desk.search",
                 ):
+                    # Validate principal Desk assignment & argument shape inside tx; execute
+                    # Desk FS / sidecar FTS5 I/O strictly outside _write_tx() / _db_lock below
+                    # to obey L1 -> L2 -> L3 lock discipline and keep Pause/Shutdown instant.
                     desk_raw = principal.get("desk_path")
                     if not desk_raw:
                         raise DomainRefused(
@@ -2482,20 +2486,6 @@ class CompanyGateway:
                     if action == "desk.read":
                         if "path" not in args or not isinstance(args["path"], str):
                             raise DomainRefused("desk.read requires string path")
-                        offset_line = (
-                            1
-                            if args.get("offset_line") is None
-                            else args["offset_line"]
-                        )
-                        max_lines = (
-                            200 if args.get("max_lines") is None else args["max_lines"]
-                        )
-                        data = desk_fs.read_private_file(
-                            desk_root,
-                            args["path"],
-                            offset_line=offset_line,
-                            max_lines=max_lines,
-                        )
                     elif action == "desk.write":
                         if "path" not in args or not isinstance(args["path"], str):
                             raise DomainRefused("desk.write requires string path")
@@ -2503,40 +2493,14 @@ class CompanyGateway:
                             args["content"], str
                         ):
                             raise DomainRefused("desk.write requires string content")
-                        mode = (
-                            "replace" if args.get("mode") is None else str(args["mode"])
-                        )
-                        expected_sha = args.get("expected_sha256")
-                        data = desk_fs.write_private_file(
-                            desk_root,
-                            args["path"],
-                            args["content"],
-                            mode=mode,
-                            expected_sha256=expected_sha,
-                            scrub_fn=self._vault.scrub_text_with_count,
-                        )
-                        memory_index_op = ("sync", desk_root, str(data["path"]))
-                    elif action == "desk.list":
-                        prefix = "" if args.get("prefix") is None else args["prefix"]
-                        data = desk_fs.list_desk_tree(desk_root, prefix=prefix)
                     elif action == "desk.delete":
                         if "path" not in args or not isinstance(args["path"], str):
                             raise DomainRefused("desk.delete requires string path")
-                        data = desk_fs.delete_private_file(desk_root, args["path"])
-                        memory_index_op = ("remove", desk_root, str(data["path"]))
-                    else:
+                    elif action == "desk.search":
                         if "query" not in args or not isinstance(args["query"], str):
                             raise DomainRefused("desk.search requires string query")
-                        prefix = "" if args.get("prefix") is None else args["prefix"]
-                        limit = 10 if args.get("limit") is None else args["limit"]
-                        data = self._memory_index.search(
-                            company_id,
-                            actor.principal_id,
-                            desk_root,
-                            args["query"],
-                            prefix=prefix,
-                            limit=limit,
-                        )
+                    desk_op_spec = (action, desk_root)
+                    data = {}
                 elif action == "skill.propose":
                     desk_raw = principal.get("desk_path")
                     desk_root = Path(str(desk_raw)).absolute() if desk_raw else None
@@ -2615,7 +2579,10 @@ class CompanyGateway:
                 else:
                     raise DomainRefused(f"Unhandled core action: {action}")
 
-                if action not in ("reconcile.outbox", "domain.projection.read"):
+                if (
+                    action not in ("reconcile.outbox", "domain.projection.read")
+                    and desk_op_spec is None
+                ):
                     redacted_data = self._vault.scrub_value(data)
                     resp = GatewayResponse(
                         ok=True, call_id=call_id, code="ok", data=redacted_data
@@ -2671,16 +2638,128 @@ class CompanyGateway:
                 now_ns=now_ns,
             )
 
-        if memory_index_op is not None:
-            op_kind, op_desk_root, op_relpath = memory_index_op
-            if op_kind == "sync":
-                self._memory_index.sync_file(
-                    company_id, actor.principal_id, op_desk_root, op_relpath
+        if desk_op_spec is not None:
+            desk_action, desk_root = desk_op_spec
+            try:
+                if desk_action == "desk.read":
+                    offset_line = (
+                        1 if args.get("offset_line") is None else args["offset_line"]
+                    )
+                    max_lines = (
+                        200 if args.get("max_lines") is None else args["max_lines"]
+                    )
+                    desk_data = desk_fs.read_private_file(
+                        desk_root,
+                        args["path"],
+                        offset_line=offset_line,
+                        max_lines=max_lines,
+                    )
+                elif desk_action == "desk.write":
+                    mode = "replace" if args.get("mode") is None else str(args["mode"])
+                    expected_sha = args.get("expected_sha256")
+                    desk_data = desk_fs.write_private_file(
+                        desk_root,
+                        args["path"],
+                        args["content"],
+                        mode=mode,
+                        expected_sha256=expected_sha,
+                        scrub_fn=self._vault.scrub_text_with_count,
+                    )
+                    memory_index_op = ("sync", desk_root, str(desk_data["path"]))
+                elif desk_action == "desk.list":
+                    prefix = "" if args.get("prefix") is None else args["prefix"]
+                    desk_data = desk_fs.list_desk_tree(desk_root, prefix=prefix)
+                elif desk_action == "desk.delete":
+                    desk_data = desk_fs.delete_private_file(desk_root, args["path"])
+                    memory_index_op = ("remove", desk_root, str(desk_data["path"]))
+                else:
+                    prefix = "" if args.get("prefix") is None else args["prefix"]
+                    limit = 10 if args.get("limit") is None else args["limit"]
+                    desk_data = self._memory_index.search(
+                        company_id,
+                        actor.principal_id,
+                        desk_root,
+                        args["query"],
+                        prefix=prefix,
+                        limit=limit,
+                    )
+            except AuthorizationRefused as exc:
+                return self._fail_and_audit(
+                    actor,
+                    action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="policy_denied",
+                    decision="deny",
+                    message=str(exc),
+                    now_ns=now_ns,
                 )
-            elif op_kind == "remove":
-                self._memory_index.remove_file(
-                    company_id, actor.principal_id, op_relpath
+            except ConflictRefused as exc:
+                return self._fail_and_audit(
+                    actor,
+                    action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="conflict",
+                    decision="error",
+                    message=str(exc),
+                    now_ns=now_ns,
                 )
+            except (DomainRefused, KeyError, TypeError, ValueError) as exc:
+                return self._fail_and_audit(
+                    actor,
+                    action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="invalid_args",
+                    decision="error",
+                    message=str(exc),
+                    now_ns=now_ns,
+                )
+
+            if memory_index_op is not None:
+                op_kind, op_desk_root, op_relpath = memory_index_op
+                try:
+                    if op_kind == "sync":
+                        self._memory_index.sync_file(
+                            company_id, actor.principal_id, op_desk_root, op_relpath
+                        )
+                    elif op_kind == "remove":
+                        self._memory_index.remove_file(
+                            company_id, actor.principal_id, op_relpath
+                        )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            redacted_desk_data = self._vault.scrub_value(desk_data)
+            with self._write_tx():
+                gate_now = time_ns()
+                resp = GatewayResponse(
+                    ok=True, call_id=call_id, code="ok", data=redacted_desk_data
+                )
+                exists = self._conn.execute(
+                    "SELECT 1 FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                    (company_id, call_id),
+                ).fetchone()
+                if exists is None:
+                    self._insert_gateway_call_row(
+                        company_id=company_id,
+                        call_id=call_id,
+                        actor=actor,
+                        action=action,
+                        resource_ref=resource_ref,
+                        decision="allow",
+                        effect_state="settled",
+                        dispatch_count=0,
+                        idempotency_key=None,
+                        args=args,
+                        response=resp,
+                        now_ns=gate_now,
+                    )
+            return resp
 
         if action == "domain.projection.read":
             dname = str(args["domain_name"])

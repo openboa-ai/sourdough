@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
@@ -16,10 +19,15 @@ from sourdough.agent import (
     AdapterRegistry,
     AdapterTurnOutput,
     AgentRunner,
+    LocalDeskHandle,
     ScriptedAdapter,
 )
 from sourdough.agent.compaction import extract_open_receipts
-from sourdough.agent.dreamer import _StagingGatewayClient
+from sourdough.agent.dreamer import DreamRunner, _StagingGatewayClient
+from sourdough.agent.gateway_client import (
+    UdsGatewayBridgeServer,
+    _MAX_LINE_BYTES,
+)
 from sourdough.agent.sessions import (
     load_session,
     make_summary_checkpoint_message,
@@ -34,6 +42,7 @@ from sourdough.company import (
     inbox,
     interactions,
     llm_proxy,
+    timers,
     workplace,
 )
 from sourdough.company.control_plane import projections
@@ -829,6 +838,363 @@ class Phase1HardeningTests(unittest.TestCase):
         finally:
             svc.stop()
             self.conn = open_writer(self.store_path)
+
+    def test_p2_b8_300_daily_logs_never_brick_desk_write_or_dream_commit(self) -> None:
+        # B-8 (D-6): Populate 300 append-only daily logs (> MEMORY_MAX_FILES=256).
+        start_day = datetime.date(2025, 1, 1)
+        mem_dir = self.founder_desk / "memory"
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        for offset in range(300):
+            day = start_day + datetime.timedelta(days=offset)
+            (mem_dir / f"{day.isoformat()}.md").write_text(
+                f"## [12:00:00Z] shift {offset}\n- Outcome: ok\n",
+                encoding="utf-8",
+            )
+        desk_fs.write_private_file(
+            self.founder_desk,
+            "MEMORY.md",
+            "# Index\n- Long-term operational notes kept concise and stable.\n",
+        )
+        # Curated write MUST succeed despite 300 daily logs.
+        written = desk_fs.write_private_file(
+            self.founder_desk,
+            "memory/topics/ops-post-day-300.md",
+            "# Ops\nOperational note written well after day 256.\n",
+        )
+        self.assertEqual(written["path"], "memory/topics/ops-post-day-300.md")
+
+        # DreamRunner MUST validate and commit cleanly AND exclude daily logs from .harness/versions/.
+        def _dream_script(
+            _item: Any,
+            gw: Any,
+            _desk: Any,
+            _binding: Any,
+            _caps: Any,
+        ) -> AdapterTurnOutput:
+            r = gw.call(
+                "stage.write",
+                {
+                    "path": "memory/topics/ops-post-day-300.md",
+                    "content": "# Ops\nConsolidated operational note after day 300.\n",
+                },
+                call_id="dream-b8-write",
+            )
+            assert r.ok, r
+            return AdapterTurnOutput(status="completed", final_text="Consolidated")
+
+        reg = AdapterRegistry()
+        reg.register(ScriptedAdapter(_dream_script), name="scripted")
+        desk_handle = LocalDeskHandle.open_for_run(self.founder_desk, "run-dream-b8")
+        item = InboxItem(
+            item_id="itm-b8",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="ev-b8",
+            topic="system:dream_due",
+            priority_tier=4,
+            resource_ref=f"desk:{self.founder_id}",
+            payload={},
+            correlation_id="corr-b8",
+            causation_id=None,
+            loop_depth=0,
+            run_id="run-dream-b8",
+            fencing_token=1,
+        )
+        outcome = DreamRunner().run_dream_shift(
+            item=item,
+            desk=desk_handle,
+            binding=RuntimeBinding(
+                provider="scripted",
+                model="scripted",
+                adapter="scripted",
+                profile_id="scripted",
+            ),
+            adapter_registry=reg,
+            cancel_event=threading.Event(),
+            now_ns=time_ns(),
+        )
+        self.assertEqual(outcome.status, "completed", outcome.error_code)
+
+        # Verify version snapshot contains curated memory ONLY and zero daily logs.
+        versions_root = self.founder_desk / ".harness" / "versions"
+        snap_dirs = [d for d in versions_root.iterdir() if d.is_dir()]
+        self.assertEqual(len(snap_dirs), 1)
+        snap_mem = snap_dirs[0] / "memory"
+        copied_daily = [
+            p.name
+            for p in snap_mem.iterdir()
+            if p.is_file() and desk_fs.DAILY_LOG_RE.fullmatch(p.name)
+        ]
+        self.assertEqual(copied_daily, [])
+        self.assertTrue((snap_mem / "topics" / "ops-post-day-300.md").is_file())
+
+    def test_p2_prune_harness_artifacts_preserves_channel_sessions(self) -> None:
+        sessions_dir = desk_fs.ensure_private_dir(
+            self.founder_desk / ".harness" / "sessions"
+        )
+        archive_dir = desk_fs.ensure_private_dir(sessions_dir / ".archive")
+        logs_dir = desk_fs.ensure_private_dir(self.founder_desk / ".harness" / "logs")
+
+        persistent_ch = sessions_dir / "ch_general.jsonl"
+        persistent_ch.write_text('{"seq":0}\n', encoding="utf-8")
+        base_mtime = 1_700_000_000
+        for i in range(65):
+            sf = sessions_dir / f"shift_run_{i:03d}.jsonl"
+            sf.write_text('{"seq":0}\n', encoding="utf-8")
+            os.utime(sf, (base_mtime + i, base_mtime + i))
+
+            af = archive_dir / f"archived_{i:03d}.jsonl"
+            af.write_text('{"seq":0}\n', encoding="utf-8")
+            os.utime(af, (base_mtime + i, base_mtime + i))
+
+            ld = logs_dir / f"run_{i:03d}"
+            ld.mkdir(parents=True, exist_ok=True)
+            (ld / "call_1.txt").write_text("log\n", encoding="utf-8")
+            os.utime(ld, (base_mtime + i, base_mtime + i))
+
+        pruned = desk_fs.prune_harness_artifacts(self.founder_desk, keep=50)
+        self.assertEqual(pruned, 45)
+        self.assertTrue(persistent_ch.is_file())
+        self.assertEqual(len(list(sessions_dir.glob("shift_*.jsonl"))), 50)
+        self.assertEqual(len(list(archive_dir.glob("*.jsonl"))), 50)
+        self.assertEqual(len([d for d in logs_dir.iterdir() if d.is_dir()]), 50)
+
+    def test_p2_concurrent_desk_search_and_board_pause_no_deadlock(self) -> None:
+        desk_fs.write_private_file(
+            self.founder_desk,
+            "memory/topics/concurrency-check.md",
+            "# Concurrency\nVerify L1/L2/L3 lock hierarchy avoids deadlocks.\n",
+        )
+        now = time_ns()
+        with write_tx(self.conn):
+            ev = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="message:posted",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref="channel:general",
+                target_ids=(self.founder_id,),
+                correlation_id="c-lock",
+                payload={},
+                occurred_at_ns=now,
+            )
+            item_row = inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev["event_id"],
+                topic="message:posted",
+                priority_tier=1,
+                resource_ref="channel:general",
+                payload={},
+                correlation_id="c-lock",
+                now_ns=now,
+            )
+            self.conn.execute(
+                """UPDATE inbox
+                      SET state = 'running', run_id = 'run-lock-1',
+                          fencing_token = 1, lease_expires_at_ns = ?
+                    WHERE company_id = ? AND item_id = ?""",
+                (now + 60_000_000_000, self.cid, item_row["item_id"]),
+            )
+        founder_actor = CallerPrincipal(
+            company_id=self.cid,
+            principal_id=self.founder_id,
+            kind="agent",
+            run_id="run-lock-1",
+            fencing_token=1,
+        )
+        errors: list[BaseException] = []
+
+        def _search_worker() -> None:
+            try:
+                for i in range(15):
+                    r = self.gateway.call(
+                        founder_actor,
+                        "desk.search",
+                        {"query": "hierarchy"},
+                        call_id=f"c-search-{i}",
+                    )
+                    if not r.ok and r.code not in ("paused", "run_fenced"):
+                        raise AssertionError(f"Unexpected desk.search error: {r}")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def _pause_worker() -> None:
+            try:
+                for i in range(8):
+                    p = self.gateway.call(
+                        self.board,
+                        "pause.activate",
+                        {"scope_ref": f"agent:{self.analyst_id}", "reason": f"p-{i}"},
+                        call_id=f"c-p-act-{i}",
+                    )
+                    assert p.ok, p
+                    pause_obj = p.data["pause"]
+                    rel = self.gateway.call(
+                        self.board,
+                        "pause.release",
+                        {
+                            "pause_id": pause_obj["pause_id"],
+                            "expected_revision": pause_obj["revision"],
+                        },
+                        call_id=f"c-p-rel-{i}",
+                    )
+                    assert rel.ok, rel
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_search_worker)
+        t2 = threading.Thread(target=_pause_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=15.0)
+        t2.join(timeout=15.0)
+        self.assertFalse(t1.is_alive())
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_p2_uds_bridge_parallel_dispatch_and_oversize_frame_rejection(self) -> None:
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        class _ParallelGateway:
+            def list_capabilities(self) -> CapabilityCatalog:
+                return CapabilityCatalog(authorized=(), requestable_actions=())
+
+            def call(
+                self,
+                action: str,
+                args: Any,
+                *,
+                call_id: str,
+                idempotency_key: str | None = None,
+            ) -> Any:
+                _ = (args, idempotency_key)
+                if action == "slow.op":
+                    barrier.wait()
+                from sourdough.foundation.contracts import GatewayResponse
+
+                return GatewayResponse(
+                    ok=True, call_id=call_id, code="ok", data={"action": action}
+                )
+
+        desk_handle = LocalDeskHandle.open_for_run(self.founder_desk, "run-uds-p2")
+        with UdsGatewayBridgeServer(_ParallelGateway(), desk_handle) as bridge:
+
+            def _send(payload_bytes: bytes) -> dict[str, Any]:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(5.0)
+                    s.connect(str(bridge.socket_path))
+                    s.sendall(payload_bytes)
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    return json.loads(data.decode("utf-8"))
+
+            # Two concurrent slow.op calls MUST reach the barrier simultaneously (no HoL blocking).
+            results: list[dict[str, Any]] = []
+            errs: list[BaseException] = []
+
+            def _call_slow(idx: int) -> None:
+                try:
+                    msg = (
+                        json.dumps(
+                            {"tool": "slow__op", "call_id": f"c-{idx}", "arguments": {}}
+                        )
+                        + "\n"
+                    )
+                    results.append(_send(msg.encode("utf-8")))
+                except BaseException as exc:  # noqa: BLE001
+                    errs.append(exc)
+
+            ta = threading.Thread(target=_call_slow, args=(1,))
+            tb = threading.Thread(target=_call_slow, args=(2,))
+            ta.start()
+            tb.start()
+            ta.join(timeout=5.0)
+            tb.join(timeout=5.0)
+            self.assertEqual(errs, [])
+            self.assertEqual(len(results), 2)
+            self.assertTrue(all(r.get("ok") for r in results))
+
+            # Oversized frame (> _MAX_LINE_BYTES) MUST be rejected explicitly.
+            oversized = (
+                b'{"tool":"a","arguments":{"x":"'
+                + (b"z" * (_MAX_LINE_BYTES + 1024))
+                + b'"}}\n'
+            )
+            bad_reply = _send(oversized)
+            self.assertFalse(bad_reply.get("ok"))
+            self.assertEqual(bad_reply.get("error_type"), "ValueError")
+
+    def test_p2_paused_agent_schedule_timer_coalesces_without_inbox_flood(self) -> None:
+        base_ns = time_ns()
+        interval_ns = 60 * 1_000_000_000
+        with write_tx(self.conn):
+            timers.cancel_agent_timers(
+                self.conn, self.cid, self.founder_id, now_ns=base_ns
+            )
+            sched = timers.create_timer(
+                self.conn,
+                self.cid,
+                owner_id=self.analyst_id,
+                created_by=self.board_id,
+                timer_kind="schedule",
+                label="hourly-check",
+                due_at_ns=base_ns + interval_ns,
+                interval_ns=interval_ns,
+                now_ns=base_ns,
+            )
+            fup = timers.create_timer(
+                self.conn,
+                self.cid,
+                owner_id=self.analyst_id,
+                created_by=self.board_id,
+                timer_kind="follow_up",
+                label="one-shot-check",
+                due_at_ns=base_ns + interval_ns,
+                now_ns=base_ns,
+            )
+            access.activate_pause(
+                self.conn,
+                self.cid,
+                triggered_by=self.board_id,
+                reason="pause analyst during maintenance",
+                scope_ref=f"agent:{self.analyst_id}",
+                now_ns=base_ns,
+            )
+
+        scheduler = timers.TimerScheduler()
+        # Tick 10 intervals into the future while analyst is paused: zero timer:due events emitted,
+        # schedule due_at_ns advances cleanly past tick_ns, and follow_up remains active/deferred.
+        tick_ns = base_ns + 10 * interval_ns
+        with write_tx(self.conn):
+            fired = scheduler.tick(self.conn, self.cid, now_ns=tick_ns)
+        self.assertEqual(fired, 0)
+
+        ev_count = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM event WHERE company_id = ? AND topic = 'timer:due'",
+            (self.cid,),
+        ).fetchone()["n"]
+        self.assertEqual(int(ev_count), 0)
+
+        sched_row = self.conn.execute(
+            "SELECT due_at_ns, fire_count, status FROM timer WHERE timer_id = ?",
+            (sched["timer_id"],),
+        ).fetchone()
+        self.assertEqual(str(sched_row["status"]), "active")
+        self.assertEqual(int(sched_row["fire_count"]), 0)
+        self.assertGreater(int(sched_row["due_at_ns"]), tick_ns)
+
+        fup_row = self.conn.execute(
+            "SELECT status FROM timer WHERE timer_id = ?",
+            (fup["timer_id"],),
+        ).fetchone()
+        self.assertEqual(str(fup_row["status"]), "active")
 
 
 if __name__ == "__main__":

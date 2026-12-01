@@ -14,7 +14,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import defaultdict
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -93,7 +93,14 @@ def vault_has_provider_key(vault: CompanyVault, provider: str) -> bool:
     """Return True if CompanyVault has an API key configured for the normalized provider."""
     norm = _normalize_proxy_provider(provider)
     refs = _PROVIDER_VAULT_REFS.get(norm, ())
+    has_secret_fn = getattr(vault, "has_secret", None)
     for ref in refs:
+        if callable(has_secret_fn):
+            try:
+                if has_secret_fn(ref):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
         try:
             vault.resolve_secret(ref).reveal_once()
             return True
@@ -666,7 +673,8 @@ class CompanyLLMProxy:
         if not self._auth_token:
             raise DomainRefused("CompanyLLMProxy auth_token must be non-empty")
         self._max_requests_per_run = max(1, int(max_requests_per_run))
-        self._run_counts: dict[tuple[str, str], int] = defaultdict(int)
+        self._run_counts: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._max_tracked_runs = 4_096
         self._count_lock = threading.Lock()
         self._host = host
         self._port = port
@@ -832,10 +840,14 @@ class CompanyLLMProxy:
                             return False
                 with proxy._count_lock:
                     key = (company_id, run_id)
-                    if proxy._run_counts[key] >= proxy._max_requests_per_run:
+                    count = proxy._run_counts.get(key, 0)
+                    if count >= proxy._max_requests_per_run:
                         self._send_json(429, {"error": "rate_limited"})
                         return False
-                    proxy._run_counts[key] += 1
+                    proxy._run_counts[key] = count + 1
+                    proxy._run_counts.move_to_end(key)
+                    while len(proxy._run_counts) > proxy._max_tracked_runs:
+                        proxy._run_counts.popitem(last=False)
                 return True
 
             def _handle_gemini_passthrough(

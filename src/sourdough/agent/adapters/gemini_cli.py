@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from contextlib import nullcontext
 from pathlib import Path
@@ -53,6 +55,28 @@ _DISABLED_BUILTIN_TOOLS = (
 )
 _SEATBELT_BIN = Path("/usr/bin/sandbox-exec")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_MAX_CLI_PROMPT_BYTES = 100_000
+
+
+def _bound_cli_prompt_bytes(
+    prompt: str, *, max_bytes: int = _MAX_CLI_PROMPT_BYTES
+) -> str:
+    """Bound CLI -p argument byte length below OS ARG_MAX without splitting UTF-8 characters."""
+    encoded = prompt.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return prompt
+    marker = "\n[PROMPT_TRUNCATED_FOR_CLI_ARG_LIMIT]\n"
+    marker_bytes = marker.encode("utf-8")
+    keep = max(0, max_bytes - len(marker_bytes))
+    head_len = keep // 2
+    tail_len = keep - head_len
+    head = encoded[:head_len].decode("utf-8", errors="ignore")
+    tail = (
+        encoded[len(encoded) - tail_len :].decode("utf-8", errors="ignore")
+        if tail_len > 0
+        else ""
+    )
+    return f"{head}{marker}{tail}"
 
 
 def _parse_loopback_proxy_url(url: str) -> tuple[str, int, str]:
@@ -641,7 +665,7 @@ class GeminiCliAdapter:
             else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
         resumed_user = format_resumed_prompt(prior_messages, user_prompt)
-        full_prompt = f"{system_prompt}\n\n{resumed_user}"
+        full_prompt = _bound_cli_prompt_bytes(f"{system_prompt}\n\n{resumed_user}")
         scoped_prefix = (
             f"/v1/gemini/{urllib.parse.quote(item.company_id, safe='')}"
             f"/{urllib.parse.quote(item.agent_id, safe='')}"
@@ -704,15 +728,23 @@ class GeminiCliAdapter:
                         status="fatal_error",
                         error_code="agent_sandbox_unavailable",
                     )
-                proc = subprocess.Popen(
-                    sandboxed_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    cwd=str(desk.desk_root.resolve()),
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                )
+                try:
+                    proc = subprocess.Popen(
+                        sandboxed_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        cwd=str(desk.desk_root.resolve()),
+                        env=env,
+                        text=True,
+                        encoding="utf-8",
+                        start_new_session=True,
+                    )
+                except OSError as exc:
+                    return AdapterTurnOutput(
+                        status="fatal_error",
+                        error_code=f"cli_spawn_failed:{exc.errno or type(exc).__name__}",
+                        tool_calls_made=bridge.tool_calls_made,
+                    )
                 stdout_chunks: list[str] = []
                 stderr_chunks: list[str] = []
 
@@ -729,26 +761,40 @@ class GeminiCliAdapter:
                 t_out.start()
                 t_err.start()
 
-                elapsed = 0.0
+                def _signal_group(sig: int) -> None:
+                    try:
+                        os.killpg(proc.pid, sig)
+                    except ProcessLookupError:
+                        pass
+                    except OSError:
+                        try:
+                            if sig == signal.SIGKILL:
+                                proc.kill()
+                            else:
+                                proc.terminate()
+                        except OSError:
+                            pass
+
+                deadline = time.monotonic() + max(0.05, float(self._timeout_seconds))
                 step = 0.05
                 interrupted = False
                 timed_out = False
                 while proc.poll() is None:
                     if cancel_event.is_set():
                         interrupted = True
-                        proc.terminate()
+                        _signal_group(signal.SIGTERM)
                         break
-                    if elapsed >= self._timeout_seconds:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
                         timed_out = True
-                        proc.terminate()
+                        _signal_group(signal.SIGTERM)
                         break
-                    cancel_event.wait(step)
-                    elapsed += step
+                    cancel_event.wait(min(step, remaining))
 
                 try:
                     proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    _signal_group(signal.SIGKILL)
                     proc.wait(timeout=2.0)
                 t_out.join(timeout=2.0)
                 t_err.join(timeout=2.0)

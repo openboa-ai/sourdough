@@ -1451,8 +1451,9 @@ def rollback_skill_artifact(
                 WHERE company_id = ?
                   AND status = 'approved'
                   AND resolution_json IS NOT NULL
+                  AND resolution_json LIKE ?
                 ORDER BY updated_at_ns DESC, rowid DESC""",
-            (company_id,),
+            (company_id, f'%"{aid}"%'),
         ).fetchall()
         exact_match: dict[str, Any] | None = None
         fallback_match: dict[str, Any] | None = None

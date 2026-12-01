@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 
 from ...errors import DomainRefused, FatalSystemError
@@ -34,10 +35,12 @@ CORE_TABLES: frozenset[str] = frozenset(
 )
 
 
+@lru_cache(maxsize=1)
 def load_core_schema_sql() -> str:
     return CORE_SQL_PATH.read_text(encoding="utf-8")
 
 
+@lru_cache(maxsize=1)
 def load_memory_fts_schema_sql() -> str:
     return MEMORY_FTS_SQL_PATH.read_text(encoding="utf-8")
 

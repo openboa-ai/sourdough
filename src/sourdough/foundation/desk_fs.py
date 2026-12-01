@@ -14,9 +14,11 @@ import datetime
 import json
 import os
 import re
+import shutil
 import stat
 import threading
 import urllib.parse
+import weakref
 from collections.abc import Callable, Mapping
 from hashlib import sha256
 from pathlib import Path
@@ -58,7 +60,9 @@ _INVISIBLE_CONTROL_RE = re.compile(
 _THREAD_SLUG_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 _DESK_LOCKS_GUARD = threading.Lock()
-_DESK_LOCKS: dict[str, threading.RLock] = {}
+_DESK_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
+    weakref.WeakValueDictionary()
+)
 
 _MEMORY_SUBDIR_KINDS: Mapping[str, str] = {
     "topics": "topic",
@@ -499,6 +503,22 @@ def iter_memory_files(desk_root: Path) -> list[tuple[str, Path, os.stat_result]]
     return found
 
 
+def iter_mutable_memory_files(
+    desk_root: Path,
+) -> list[tuple[str, Path, os.stat_result]]:
+    """Return sorted (relpath, path, lstat_result) for curated mutable memory only.
+
+    Excludes append-only daily episodic logs (``memory/YYYY-MM-DD.md``) so long-running
+    always-on operation (>256 days) never exhausts curated memory file quotas or bloats
+    ``.harness/versions/`` snapshots.
+    """
+    return [
+        (rel, path, st)
+        for rel, path, st in iter_memory_files(desk_root)
+        if rel == "MEMORY.md" or rel.count("/") == 2
+    ]
+
+
 def read_private_file(
     desk_root: Path,
     relpath: str,
@@ -638,28 +658,31 @@ def write_private_file(
             ):
                 raise DomainRefused(MEMORY_MD_CAP_ERROR)
 
-        # (5) Enforce per-file (65_536 B), file-count (256), and total-size (4 MiB) quotas.
+        # (5) Enforce per-file (65_536 B) cap on all memory files, and file-count (256) /
+        # total-size (4 MiB) quotas strictly on curated mutable memory (excluding append-only
+        # memory/YYYY-MM-DD.md daily logs so multi-year always-on operation never bricks).
         if len(candidate_bytes) > MEMORY_FILE_MAX_BYTES:
             raise DomainRefused(
                 f"Memory file {norm} exceeds {MEMORY_FILE_MAX_BYTES}-byte limit "
                 f"({len(candidate_bytes)} bytes)"
             )
 
-        mem_files = iter_memory_files(root)
-        current_file_count = len(mem_files)
-        current_total_bytes = sum(st.st_size for _rel, _p, st in mem_files)
-        new_file_count = current_file_count + (0 if file_existed else 1)
-        new_total_bytes = (
-            current_total_bytes - len(existing_bytes) + len(candidate_bytes)
-        )
-        if not file_existed and new_file_count > MEMORY_MAX_FILES:
-            raise DomainRefused(
-                f"Desk memory quota exceeded: maximum {MEMORY_MAX_FILES} files allowed"
+        if _kind != "episode":
+            mutable_files = iter_mutable_memory_files(root)
+            current_file_count = len(mutable_files)
+            current_total_bytes = sum(st.st_size for _rel, _p, st in mutable_files)
+            new_file_count = current_file_count + (0 if file_existed else 1)
+            new_total_bytes = (
+                current_total_bytes - len(existing_bytes) + len(candidate_bytes)
             )
-        if new_total_bytes > MEMORY_TOTAL_MAX_BYTES:
-            raise DomainRefused(
-                f"Desk memory total size quota exceeded: maximum {MEMORY_TOTAL_MAX_BYTES} bytes allowed"
-            )
+            if not file_existed and new_file_count > MEMORY_MAX_FILES:
+                raise DomainRefused(
+                    f"Desk memory quota exceeded: maximum {MEMORY_MAX_FILES} curated files allowed"
+                )
+            if new_total_bytes > MEMORY_TOTAL_MAX_BYTES:
+                raise DomainRefused(
+                    f"Desk memory total size quota exceeded: maximum {MEMORY_TOTAL_MAX_BYTES} curated bytes allowed"
+                )
 
         # (6) Atomic 0o600 O_NOFOLLOW swap.
         _atomic_write_bytes_nolock(target, candidate_bytes, desk_root=root)
@@ -874,15 +897,24 @@ def list_desk_tree(desk_root: Path, *, prefix: str = "") -> dict[str, Any]:
                 )
             except DomainRefused:
                 continue
-            text = raw.decode("utf-8", errors="replace")
+            if kind == "log":
+                line_count = raw.count(b"\n") + (
+                    1 if raw and not raw.endswith(b"\n") else 0
+                )
+                preview_text = raw[:4096].decode("utf-8", errors="replace")
+                summary_text = _extract_entry_summary(preview_text)
+            else:
+                text = raw.decode("utf-8", errors="replace")
+                line_count = count_lines(text)
+                summary_text = _extract_entry_summary(text)
             entries.append(
                 {
                     "path": rel,
                     "kind": kind,
                     "bytes": len(raw),
-                    "lines": count_lines(text),
+                    "lines": line_count,
                     "modified_at_ns": int(st.st_mtime_ns),
-                    "summary": _extract_entry_summary(text),
+                    "summary": summary_text,
                 }
             )
 
@@ -1201,6 +1233,87 @@ def increment_completed_shifts_since_dream(desk_root: Path) -> dict[str, Any]:
         return write_dream_state(root, current)
 
 
+def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
+    """Prune aged one-off shift transcripts, archived sessions, and offloaded tool logs.
+
+    Preserves persistent channel sessions (``ch_*.jsonl``) and keeps the newest ``keep``
+    entries in each retention bucket (one-off ``shift_*.jsonl``, ``.archive/*.jsonl``,
+    and ``.harness/logs/<run_id>/``).
+    """
+    root = desk_root.absolute()
+    if not root.exists() or root.is_symlink() or not root.is_dir():
+        return 0
+    keep_n = max(1, int(keep))
+    pruned = 0
+
+    def _safe_mtime_ns(p: Path) -> int:
+        try:
+            return int(os.lstat(p).st_mtime_ns)
+        except OSError:
+            return 0
+
+    with desk_lock(root):
+        sessions_dir = root / ".harness" / "sessions"
+        if (
+            sessions_dir.exists()
+            and not sessions_dir.is_symlink()
+            and sessions_dir.is_dir()
+        ):
+            shift_files = [
+                p
+                for p in sessions_dir.iterdir()
+                if not p.is_symlink()
+                and p.is_file()
+                and p.name.startswith("shift_")
+                and p.name.endswith(".jsonl")
+            ]
+            shift_files.sort(key=lambda p: (_safe_mtime_ns(p), p.name), reverse=True)
+            for stale in shift_files[keep_n:]:
+                try:
+                    stale.unlink()
+                    pruned += 1
+                except OSError:
+                    pass
+
+            archive_dir = sessions_dir / ".archive"
+            if (
+                archive_dir.exists()
+                and not archive_dir.is_symlink()
+                and archive_dir.is_dir()
+            ):
+                archived_files = [
+                    p
+                    for p in archive_dir.iterdir()
+                    if not p.is_symlink() and p.is_file() and p.name.endswith(".jsonl")
+                ]
+                archived_files.sort(
+                    key=lambda p: (_safe_mtime_ns(p), p.name), reverse=True
+                )
+                for stale in archived_files[keep_n:]:
+                    try:
+                        stale.unlink()
+                        pruned += 1
+                    except OSError:
+                        pass
+
+        logs_dir = root / ".harness" / "logs"
+        if logs_dir.exists() and not logs_dir.is_symlink() and logs_dir.is_dir():
+            log_runs = [
+                d
+                for d in logs_dir.iterdir()
+                if not d.is_symlink() and d.is_dir() and not d.name.startswith(".")
+            ]
+            log_runs.sort(key=lambda d: (_safe_mtime_ns(d), d.name), reverse=True)
+            for stale_dir in log_runs[keep_n:]:
+                try:
+                    shutil.rmtree(stale_dir, ignore_errors=False)
+                    pruned += 1
+                except OSError:
+                    pass
+
+    return pruned
+
+
 __all__ = [
     "DAILY_LOG_CAP_MARKER",
     "DAILY_LOG_RE",
@@ -1226,8 +1339,10 @@ __all__ = [
     "file_sha256",
     "increment_completed_shifts_since_dream",
     "iter_memory_files",
+    "iter_mutable_memory_files",
     "list_desk_tree",
     "pattern_subsumes",
+    "prune_harness_artifacts",
     "read_dream_state",
     "read_private_file",
     "read_text_strict",

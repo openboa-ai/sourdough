@@ -112,8 +112,8 @@ class UdsGatewayBridgeServer:
         *,
         socket_dir: Path | None = None,
     ) -> None:
+        _ = desk
         self._gateway_client = gateway_client
-        self._desk = desk
         self._owns_dir = socket_dir is None
         if socket_dir is None:
             tmp_base = "/tmp" if Path("/tmp").is_dir() else None
@@ -134,6 +134,7 @@ class UdsGatewayBridgeServer:
         self._mcp_to_action: dict[str, str] = {}
         self._tool_names: list[str] = []
         self._lock = threading.Lock()
+        self._conn_sem = threading.BoundedSemaphore(16)
 
     @property
     def socket_path(self) -> Path:
@@ -240,6 +241,34 @@ class UdsGatewayBridgeServer:
                 continue
             except OSError:
                 break
+            if not self._conn_sem.acquire(timeout=1.0):
+                with conn:
+                    self._send_reply(
+                        conn,
+                        {
+                            "ok": False,
+                            "error_type": "Overloaded",
+                            "error": "Bridge connection capacity exceeded",
+                        },
+                    )
+                continue
+            try:
+                worker = threading.Thread(
+                    target=self._handle_connection,
+                    args=(conn, expected_uid),
+                    daemon=True,
+                )
+                worker.start()
+            except BaseException:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+
+    def _handle_connection(self, conn: socket.socket, expected_uid: int) -> None:
+        try:
             with conn:
                 conn.settimeout(15.0)
                 try:
@@ -252,10 +281,10 @@ class UdsGatewayBridgeServer:
                                 "error": "Peer UID mismatch",
                             },
                         )
-                        continue
+                        return
                     raw = self._read_line(conn)
                     if not raw:
-                        continue
+                        return
                     request = json.loads(raw.decode("utf-8"))
                     reply = self._dispatch(request)
                 except Exception as exc:  # noqa: BLE001
@@ -265,15 +294,29 @@ class UdsGatewayBridgeServer:
                         "error": str(exc),
                     }
                 self._send_reply(conn, reply)
+        finally:
+            self._conn_sem.release()
 
     def _read_line(self, conn: socket.socket) -> bytes:
         buf = bytearray()
-        while b"\n" not in buf and len(buf) < _MAX_LINE_BYTES:
-            chunk = conn.recv(4096)
+        while True:
+            nl_idx = buf.find(b"\n")
+            if nl_idx != -1:
+                if nl_idx > _MAX_LINE_BYTES:
+                    raise ValueError(
+                        f"Bridge frame exceeds {_MAX_LINE_BYTES}-byte limit"
+                    )
+                return bytes(buf[:nl_idx])
+            if len(buf) > _MAX_LINE_BYTES:
+                raise ValueError(f"Bridge frame exceeds {_MAX_LINE_BYTES}-byte limit")
+            remaining = (_MAX_LINE_BYTES + 1) - len(buf)
+            chunk = conn.recv(min(4096, remaining))
             if not chunk:
                 break
             buf.extend(chunk)
-        return bytes(buf).split(b"\n", 1)[0]
+        if len(buf) > _MAX_LINE_BYTES:
+            raise ValueError(f"Bridge frame exceeds {_MAX_LINE_BYTES}-byte limit")
+        return bytes(buf)
 
     def _send_reply(self, conn: socket.socket, payload: Mapping[str, Any]) -> None:
         encoded = (

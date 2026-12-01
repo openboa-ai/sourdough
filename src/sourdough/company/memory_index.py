@@ -18,6 +18,7 @@ import os
 import re
 import sqlite3
 import threading
+import weakref
 from hashlib import sha256
 from pathlib import Path
 from time import time_ns
@@ -26,6 +27,7 @@ from typing import Any
 from ..errors import DomainRefused
 from ..foundation import desk_fs
 from ..foundation.contracts import InboxItem, RunOutcome
+from ..foundation.storage.db import connect_sqlite, write_tx
 from ..foundation.storage.schema import load_memory_fts_schema_sql
 from .vault import CompanyVault
 
@@ -38,7 +40,9 @@ _FTS_RESERVED_OPERATORS = frozenset({"AND", "OR", "NOT", "NEAR"})
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 
 _INDEX_LOCKS_GUARD = threading.Lock()
-_INDEX_LOCKS: dict[str, threading.RLock] = {}
+_INDEX_LOCKS: weakref.WeakValueDictionary[str, threading.RLock] = (
+    weakref.WeakValueDictionary()
+)
 
 
 def _index_lock(db_path: Path) -> threading.RLock:
@@ -147,15 +151,17 @@ class MemoryIndexStore:
 
     def _open_conn(self, db_path: Path) -> sqlite3.Connection:
         desk_fs.ensure_private_dir(db_path.parent)
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
+        conn = connect_sqlite(db_path, timeout=5.0)
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA busy_timeout = 5000")
             conn.execute("PRAGMA trusted_schema = OFF")
-            conn.executescript(load_memory_fts_schema_sql())
-            conn.commit()
+            has_schema = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts_file'"
+            ).fetchone()
+            if has_schema is None:
+                conn.executescript(load_memory_fts_schema_sql())
         except BaseException:
             conn.close()
             raise
@@ -173,22 +179,25 @@ class MemoryIndexStore:
     ) -> bool:
         norm, _kind = desk_fs.validate_memory_relpath(relpath, mode="index")
         target = desk_fs.resolve_contained_path(desk_root, norm)
+        raw_text: str | None = None
+        mtime_ns = 0
         with desk_fs.desk_lock(desk_root):
             try:
                 raw_text = desk_fs.read_text_strict(desk_root, target, label=norm)
-                st = os.lstat(target)
+                mtime_ns = int(os.lstat(target).st_mtime_ns)
             except (DomainRefused, FileNotFoundError, OSError):
-                self._remove_file_locked(conn, company_id, principal_id, norm)
-                return False
+                raw_text = None
+
+        if raw_text is None:
+            self._remove_file_locked(conn, company_id, principal_id, norm)
+            return False
 
         raw_bytes = raw_text.encode("utf-8")
         digest = sha256(raw_bytes).hexdigest()
-        mtime_ns = int(st.st_mtime_ns)
         size_bytes = len(raw_bytes)
         chunks = chunk_markdown_lines(norm, raw_text)
 
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with write_tx(conn):
             conn.execute(
                 """DELETE FROM memory_fts
                     WHERE company_id = ? AND principal_id = ? AND path = ?""",
@@ -220,10 +229,6 @@ class MemoryIndexStore:
                         for chunk_idx, line_start, line_end, title, body in chunks
                     ],
                 )
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
         return True
 
     def _remove_file_locked(
@@ -233,8 +238,7 @@ class MemoryIndexStore:
         principal_id: str,
         relpath: str,
     ) -> None:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with write_tx(conn):
             conn.execute(
                 """DELETE FROM memory_fts
                     WHERE company_id = ? AND principal_id = ? AND path = ?""",
@@ -245,10 +249,6 @@ class MemoryIndexStore:
                     WHERE company_id = ? AND principal_id = ? AND path = ?""",
                 (company_id, principal_id, relpath),
             )
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
 
     def _rebuild_agent_locked(
         self,
@@ -257,8 +257,31 @@ class MemoryIndexStore:
         principal_id: str,
         desk_root: Path,
     ) -> int:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        # Read all live memory files under desk_lock first, then commit the full rebuild in one tx.
+        records: list[
+            tuple[str, str, int, int, list[tuple[int, int, int, str, str]]]
+        ] = []
+        with desk_fs.desk_lock(desk_root):
+            files = desk_fs.iter_memory_files(desk_root)
+            for rel, path, _st in files:
+                try:
+                    norm, _kind = desk_fs.validate_memory_relpath(rel, mode="index")
+                    raw_text = desk_fs.read_text_strict(desk_root, path, label=norm)
+                    mtime_ns = int(os.lstat(path).st_mtime_ns)
+                except (DomainRefused, FileNotFoundError, OSError):
+                    continue
+                raw_bytes = raw_text.encode("utf-8")
+                records.append(
+                    (
+                        norm,
+                        sha256(raw_bytes).hexdigest(),
+                        mtime_ns,
+                        len(raw_bytes),
+                        chunk_markdown_lines(norm, raw_text),
+                    )
+                )
+
+        with write_tx(conn):
             conn.execute(
                 "DELETE FROM memory_fts WHERE company_id = ? AND principal_id = ?",
                 (company_id, principal_id),
@@ -267,17 +290,34 @@ class MemoryIndexStore:
                 "DELETE FROM memory_fts_file WHERE company_id = ? AND principal_id = ?",
                 (company_id, principal_id),
             )
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-
-        files = desk_fs.iter_memory_files(desk_root)
-        indexed = 0
-        for rel, _path, _st in files:
-            if self._sync_file_locked(conn, company_id, principal_id, desk_root, rel):
-                indexed += 1
-        return indexed
+            for norm, digest, mtime_ns, size_bytes, chunks in records:
+                conn.execute(
+                    """INSERT OR REPLACE INTO memory_fts_file (
+                           company_id, principal_id, path, sha256, mtime_ns, bytes
+                       ) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (company_id, principal_id, norm, digest, mtime_ns, size_bytes),
+                )
+                if chunks:
+                    conn.executemany(
+                        """INSERT INTO memory_fts (
+                               company_id, principal_id, path, chunk_index,
+                               line_start, line_end, title, content
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        [
+                            (
+                                company_id,
+                                principal_id,
+                                norm,
+                                chunk_idx,
+                                line_start,
+                                line_end,
+                                title,
+                                body,
+                            )
+                            for chunk_idx, line_start, line_end, title, body in chunks
+                        ],
+                    )
+        return len(records)
 
     def _reconcile_drift_locked(
         self,
@@ -286,7 +326,8 @@ class MemoryIndexStore:
         principal_id: str,
         desk_root: Path,
     ) -> int:
-        disk_files = desk_fs.iter_memory_files(desk_root)
+        with desk_fs.desk_lock(desk_root):
+            disk_files = desk_fs.iter_memory_files(desk_root)
         disk_meta = {
             rel: (int(st.st_mtime_ns), int(st.st_size)) for rel, _p, st in disk_files
         }

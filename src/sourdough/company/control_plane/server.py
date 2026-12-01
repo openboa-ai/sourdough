@@ -77,7 +77,7 @@ class CompanyDaemon:
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._gateway_lock = threading.RLock()
+        self._conn_sem = threading.BoundedSemaphore(32)
 
     @property
     def socket_path(self) -> Path:
@@ -141,12 +141,40 @@ class CompanyDaemon:
                 continue
             except OSError:
                 break
-            worker = threading.Thread(
-                target=self._handle_connection,
-                args=(conn, expected_uid),
-                daemon=True,
-            )
-            worker.start()
+            if not self._conn_sem.acquire(timeout=1.0):
+                with conn:
+                    try:
+                        self._write_json(
+                            conn,
+                            503,
+                            {"error": "Control plane connection capacity exceeded"},
+                            deadline=monotonic() + 2.0,
+                        )
+                    except OSError:
+                        pass
+                continue
+            try:
+                worker = threading.Thread(
+                    target=self._handle_connection_bounded,
+                    args=(conn, expected_uid),
+                    daemon=True,
+                )
+                worker.start()
+            except BaseException:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise
+
+    def _handle_connection_bounded(
+        self, conn: socket.socket, expected_uid: int
+    ) -> None:
+        try:
+            self._handle_connection(conn, expected_uid)
+        finally:
+            self._conn_sem.release()
 
     def _handle_connection(self, conn: socket.socket, expected_uid: int) -> None:
         with conn:
@@ -345,10 +373,9 @@ class CompanyDaemon:
                     )
                     return
                 params = {k: v[0] for k, v in qs.items() if v}
-                with self._gateway_lock:
-                    payload = projections.build_extension_projection(
-                        self._gateway, self._company_id, dname, pid, params
-                    )
+                payload = projections.build_extension_projection(
+                    self._gateway, self._company_id, dname, pid, params
+                )
             else:
                 name = parts[0]
                 with scoped_reader(self._store_path) as rconn:
@@ -525,8 +552,7 @@ class CompanyDaemon:
         except DomainRefused as exc:
             self._write_json(conn, 503, {"error": str(exc)}, deadline=deadline)
             return
-        with self._gateway_lock:
-            resp = self._gateway.call(actor, gw_action, args, call_id=cmd_id)
+        resp = self._gateway.call(actor, gw_action, args, call_id=cmd_id)
 
         if resp.ok and cmd_type == "company.emergency_shutdown":
             if self._on_emergency_shutdown is not None:

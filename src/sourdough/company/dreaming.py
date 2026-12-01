@@ -10,6 +10,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from time import time_ns
+from typing import Any
 
 from ..foundation import desk_fs
 from .access import get_principal, is_paused, list_principals
@@ -32,30 +33,17 @@ DREAM_MAX_COMPANY_PER_DAY = 8
 VaultKeyCheckFn = Callable[[str], bool]
 
 
-def evaluate_dream_eligibility(
+def _check_company_wide_idle_gates(
     conn: sqlite3.Connection,
     company_id: str,
-    agent_id: str,
-    desk_root: Path,
     *,
-    now_ns: int | None = None,
-    has_vault_key_fn: VaultKeyCheckFn | None = None,
-    max_agent_daily_inference_minor: int
-    | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
-    max_company_daily_inference_minor: int
-    | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
+    ts: int,
+    since_ns: int,
+    max_company_daily_inference_minor: int | None,
 ) -> tuple[bool, str]:
-    """Evaluate all company-wide and per-agent gates for Tier 4 idle-time Dreaming."""
-    ts = now_ns if now_ns is not None else time_ns()
-
+    """Check all company-wide SQL idle/budget/cap gates once per tick."""
     if is_paused(conn, company_id, "company:all"):
         return False, "company_paused"
-    if is_paused(conn, company_id, f"agent:{agent_id}"):
-        return False, "agent_paused"
-
-    principal = get_principal(conn, company_id, agent_id)
-    if principal["kind"] != "agent" or principal["status"] != "active":
-        return False, "agent_inactive"
 
     # Zero Tier 0-3 queued/running/batched work company-wide (explicitly excluding 'waiting').
     active_work = conn.execute(
@@ -81,41 +69,6 @@ def evaluate_dream_eligibility(
     if due_timers is not None and int(due_timers["n"]) > 0:
         return False, "due_timer_pending"
 
-    # Avoid enqueueing duplicate Dream items while one is already queued or running for this agent.
-    pending_agent_work = conn.execute(
-        """SELECT COUNT(*) AS n
-             FROM inbox
-            WHERE company_id = ?
-              AND agent_id = ?
-              AND state IN ('queued', 'running', 'batched')""",
-        (company_id, agent_id),
-    ).fetchone()
-    if pending_agent_work is not None and int(pending_agent_work["n"]) > 0:
-        return False, "agent_inbox_busy"
-
-    state = desk_fs.read_dream_state(desk_root)
-    completed_shifts = int(state.get("completed_shifts_since_dream") or 0)
-    if completed_shifts < DREAM_MIN_SHIFTS:
-        return False, "insufficient_completed_shifts"
-
-    last_dream_at = int(state.get("last_dream_at_ns") or 0)
-    if last_dream_at > 0 and (ts - last_dream_at) < DREAM_COOLDOWN_NS:
-        return False, "cooldown_active"
-
-    since_ns = ts - DREAM_DAILY_WINDOW_NS
-    agent_day_row = conn.execute(
-        """SELECT COUNT(*) AS n
-             FROM inbox
-            WHERE company_id = ?
-              AND agent_id = ?
-              AND topic = ?
-              AND created_at_ns >= ?
-              AND state != 'cancelled'""",
-        (company_id, agent_id, DREAM_TOPIC, since_ns),
-    ).fetchone()
-    if agent_day_row is not None and int(agent_day_row["n"]) >= DREAM_MAX_AGENT_PER_DAY:
-        return False, "agent_daily_dream_cap_reached"
-
     company_day_row = conn.execute(
         """SELECT COUNT(*) AS n
              FROM inbox
@@ -139,14 +92,75 @@ def evaluate_dream_eligibility(
         if company_spend >= max_company_daily_inference_minor:
             return False, "company_inference_quota_exceeded"
 
+    return True, "eligible"
+
+
+def _check_agent_sql_gates(
+    conn: sqlite3.Connection,
+    company_id: str,
+    agent_id: str,
+    *,
+    since_ns: int,
+    max_agent_daily_inference_minor: int | None,
+) -> tuple[bool, str, Mapping[str, Any] | None]:
+    """Check per-agent SQL gates (pause, active status, inbox idle, daily cap, inference quota)."""
+    if is_paused(conn, company_id, f"agent:{agent_id}"):
+        return False, "agent_paused", None
+
+    principal = get_principal(conn, company_id, agent_id)
+    if principal["kind"] != "agent" or principal["status"] != "active":
+        return False, "agent_inactive", None
+
+    pending_agent_work = conn.execute(
+        """SELECT COUNT(*) AS n
+             FROM inbox
+            WHERE company_id = ?
+              AND agent_id = ?
+              AND state IN ('queued', 'running', 'batched')""",
+        (company_id, agent_id),
+    ).fetchone()
+    if pending_agent_work is not None and int(pending_agent_work["n"]) > 0:
+        return False, "agent_inbox_busy", None
+
+    agent_day_row = conn.execute(
+        """SELECT COUNT(*) AS n
+             FROM inbox
+            WHERE company_id = ?
+              AND agent_id = ?
+              AND topic = ?
+              AND created_at_ns >= ?
+              AND state != 'cancelled'""",
+        (company_id, agent_id, DREAM_TOPIC, since_ns),
+    ).fetchone()
+    if agent_day_row is not None and int(agent_day_row["n"]) >= DREAM_MAX_AGENT_PER_DAY:
+        return False, "agent_daily_dream_cap_reached", None
+
     if max_agent_daily_inference_minor is not None:
         agent_spend = inference_spend_minor(
             conn, company_id, actor_id=agent_id, since_ns=since_ns
         )
         if agent_spend >= max_agent_daily_inference_minor:
-            return False, "agent_inference_quota_exceeded"
+            return False, "agent_inference_quota_exceeded", None
 
-    raw_binding = principal.get("runtime_binding")
+    return True, "eligible", principal
+
+
+def _check_agent_non_sql_gates(
+    raw_binding: Any,
+    state: Mapping[str, Any],
+    *,
+    ts: int,
+    has_vault_key_fn: VaultKeyCheckFn | None,
+) -> tuple[bool, str]:
+    """Check per-agent Desk FS and Vault gates (designed to run OUTSIDE DB write_tx)."""
+    completed_shifts = int(state.get("completed_shifts_since_dream") or 0)
+    if completed_shifts < DREAM_MIN_SHIFTS:
+        return False, "insufficient_completed_shifts"
+
+    last_dream_at = int(state.get("last_dream_at_ns") or 0)
+    if last_dream_at > 0 and (ts - last_dream_at) < DREAM_COOLDOWN_NS:
+        return False, "cooldown_active"
+
     if not isinstance(raw_binding, Mapping):
         return False, "missing_runtime_binding"
     adapter_name = str(raw_binding.get("adapter") or "").strip().lower()
@@ -163,6 +177,212 @@ def evaluate_dream_eligibility(
     return True, "eligible"
 
 
+def evaluate_dream_eligibility(
+    conn: sqlite3.Connection,
+    company_id: str,
+    agent_id: str,
+    desk_root: Path,
+    *,
+    now_ns: int | None = None,
+    has_vault_key_fn: VaultKeyCheckFn | None = None,
+    max_agent_daily_inference_minor: int
+    | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
+    max_company_daily_inference_minor: int
+    | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
+) -> tuple[bool, str]:
+    """Evaluate all company-wide and per-agent gates for Tier 4 idle-time Dreaming."""
+    ts = now_ns if now_ns is not None else time_ns()
+    since_ns = ts - DREAM_DAILY_WINDOW_NS
+
+    if is_paused(conn, company_id, "company:all"):
+        return False, "company_paused"
+    if is_paused(conn, company_id, f"agent:{agent_id}"):
+        return False, "agent_paused"
+
+    principal = get_principal(conn, company_id, agent_id)
+    if principal["kind"] != "agent" or principal["status"] != "active":
+        return False, "agent_inactive"
+
+    company_ok, company_reason = _check_company_wide_idle_gates(
+        conn,
+        company_id,
+        ts=ts,
+        since_ns=since_ns,
+        max_company_daily_inference_minor=max_company_daily_inference_minor,
+    )
+    if not company_ok:
+        return False, company_reason
+
+    agent_ok, agent_reason, _principal = _check_agent_sql_gates(
+        conn,
+        company_id,
+        agent_id,
+        since_ns=since_ns,
+        max_agent_daily_inference_minor=max_agent_daily_inference_minor,
+    )
+    if not agent_ok:
+        return False, agent_reason
+
+    state = desk_fs.read_dream_state(desk_root)
+    return _check_agent_non_sql_gates(
+        principal.get("runtime_binding"),
+        state,
+        ts=ts,
+        has_vault_key_fn=has_vault_key_fn,
+    )
+
+
+def list_dream_candidate_agents(
+    conn: sqlite3.Connection,
+    company_id: str,
+    *,
+    now_ns: int | None = None,
+    max_agent_daily_inference_minor: int
+    | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
+    max_company_daily_inference_minor: int
+    | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
+) -> tuple[list[dict[str, Any]], str]:
+    """Phase A (SQL only): check hoisted company-wide gates once and collect SQL-eligible agents."""
+    ts = now_ns if now_ns is not None else time_ns()
+    since_ns = ts - DREAM_DAILY_WINDOW_NS
+    company_ok, company_reason = _check_company_wide_idle_gates(
+        conn,
+        company_id,
+        ts=ts,
+        since_ns=since_ns,
+        max_company_daily_inference_minor=max_company_daily_inference_minor,
+    )
+    if not company_ok:
+        return [], company_reason
+
+    candidates: list[dict[str, Any]] = []
+    last_reason = "no_active_agents"
+    for agent in list_principals(conn, company_id, kind="agent", status="active"):
+        agent_id = str(agent["principal_id"])
+        raw_desk = str(agent.get("desk_path") or "").strip()
+        if not raw_desk:
+            last_reason = "missing_desk_path"
+            continue
+        ok, reason, _principal = _check_agent_sql_gates(
+            conn,
+            company_id,
+            agent_id,
+            since_ns=since_ns,
+            max_agent_daily_inference_minor=max_agent_daily_inference_minor,
+        )
+        if not ok:
+            last_reason = reason
+            continue
+        candidates.append(
+            {
+                "principal_id": agent_id,
+                "desk_root": Path(raw_desk).absolute(),
+                "runtime_binding": agent.get("runtime_binding"),
+            }
+        )
+    return candidates, ("eligible" if candidates else last_reason)
+
+
+def filter_dream_candidates_outside_lock(
+    candidates: list[dict[str, Any]],
+    *,
+    now_ns: int | None = None,
+    has_vault_key_fn: VaultKeyCheckFn | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Phase A (FS + Vault outside DB lock): filter by shifts/cooldown/Vault and sort fairly."""
+    ts = now_ns if now_ns is not None else time_ns()
+    eligible: list[dict[str, Any]] = []
+    last_reason = "no_candidates"
+    for cand in candidates:
+        desk_root = Path(cand["desk_root"]).absolute()
+        state = desk_fs.read_dream_state(desk_root)
+        ok, reason = _check_agent_non_sql_gates(
+            cand.get("runtime_binding"),
+            state,
+            ts=ts,
+            has_vault_key_fn=has_vault_key_fn,
+        )
+        if not ok:
+            last_reason = reason
+            continue
+        eligible.append(
+            {
+                "principal_id": str(cand["principal_id"]),
+                "desk_root": desk_root,
+                "last_dream_at_ns": int(state.get("last_dream_at_ns") or 0),
+                "completed_shifts_since_dream": int(
+                    state.get("completed_shifts_since_dream") or 0
+                ),
+            }
+        )
+    # Fair scheduling: agents that dreamed least recently go first, tie-broken by principal_id.
+    eligible.sort(key=lambda c: (int(c["last_dream_at_ns"]), str(c["principal_id"])))
+    return eligible, ("eligible" if eligible else last_reason)
+
+
+def commit_first_eligible_dream(
+    conn: sqlite3.Connection,
+    company_id: str,
+    filtered_candidates: list[dict[str, Any]],
+    *,
+    now_ns: int | None = None,
+    max_agent_daily_inference_minor: int
+    | None = DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
+    max_company_daily_inference_minor: int
+    | None = DEFAULT_COMPANY_DAILY_INFERENCE_QUOTA_MINOR,
+) -> tuple[str | None, str]:
+    """Phase B (short write_tx): re-verify SQL idle gates and enqueue the top eligible Dream event."""
+    if not filtered_candidates:
+        return None, "no_eligible_candidates"
+    ts = now_ns if now_ns is not None else time_ns()
+    since_ns = ts - DREAM_DAILY_WINDOW_NS
+    company_ok, company_reason = _check_company_wide_idle_gates(
+        conn,
+        company_id,
+        ts=ts,
+        since_ns=since_ns,
+        max_company_daily_inference_minor=max_company_daily_inference_minor,
+    )
+    if not company_ok:
+        return None, company_reason
+
+    bus = EventBus()
+    last_reason = "no_eligible_candidates"
+    for cand in filtered_candidates:
+        agent_id = str(cand["principal_id"])
+        agent_ok, agent_reason, _principal = _check_agent_sql_gates(
+            conn,
+            company_id,
+            agent_id,
+            since_ns=since_ns,
+            max_agent_daily_inference_minor=max_agent_daily_inference_minor,
+        )
+        if not agent_ok:
+            last_reason = agent_reason
+            continue
+        publish_event(
+            conn,
+            company_id,
+            topic=DREAM_TOPIC,
+            producer_domain="core",
+            actor_id=company_id,
+            resource_ref=f"desk:{agent_id}",
+            target_ids=(agent_id,),
+            correlation_id=f"dream-{agent_id}-{ts}",
+            payload={
+                "agent_id": agent_id,
+                "last_dream_at_ns": int(cand.get("last_dream_at_ns") or 0),
+                "completed_shifts_since_dream": int(
+                    cand.get("completed_shifts_since_dream") or 0
+                ),
+            },
+            occurred_at_ns=ts,
+        )
+        bus.route(conn, company_id, enqueue_fn=enqueue_inbox_item, now_ns=ts)
+        return agent_id, "enqueued"
+    return None, last_reason
+
+
 def maybe_enqueue_dream(
     conn: sqlite3.Connection,
     company_id: str,
@@ -176,52 +396,31 @@ def maybe_enqueue_dream(
 ) -> str | None:
     """Publish and route one Priority Tier 4 system:dream_due event if an employee is eligible."""
     ts = now_ns if now_ns is not None else time_ns()
-    if is_paused(conn, company_id, "company:all"):
+    sql_candidates, _reason = list_dream_candidate_agents(
+        conn,
+        company_id,
+        now_ns=ts,
+        max_agent_daily_inference_minor=max_agent_daily_inference_minor,
+        max_company_daily_inference_minor=max_company_daily_inference_minor,
+    )
+    if not sql_candidates:
         return None
-
-    agents = list_principals(conn, company_id, kind="agent", status="active")
-    bus = EventBus()
-    for agent in agents:
-        agent_id = str(agent["principal_id"])
-        raw_desk = str(agent.get("desk_path") or "").strip()
-        if not raw_desk:
-            continue
-        desk_root = Path(raw_desk).absolute()
-        eligible, _reason = evaluate_dream_eligibility(
-            conn,
-            company_id,
-            agent_id,
-            desk_root,
-            now_ns=ts,
-            has_vault_key_fn=has_vault_key_fn,
-            max_agent_daily_inference_minor=max_agent_daily_inference_minor,
-            max_company_daily_inference_minor=max_company_daily_inference_minor,
-        )
-        if not eligible:
-            continue
-
-        state = desk_fs.read_dream_state(desk_root)
-        publish_event(
-            conn,
-            company_id,
-            topic=DREAM_TOPIC,
-            producer_domain="core",
-            actor_id=company_id,
-            resource_ref=f"desk:{agent_id}",
-            target_ids=(agent_id,),
-            correlation_id=f"dream-{agent_id}-{ts}",
-            payload={
-                "agent_id": agent_id,
-                "last_dream_at_ns": int(state.get("last_dream_at_ns") or 0),
-                "completed_shifts_since_dream": int(
-                    state.get("completed_shifts_since_dream") or 0
-                ),
-            },
-            occurred_at_ns=ts,
-        )
-        bus.route(conn, company_id, enqueue_fn=enqueue_inbox_item, now_ns=ts)
-        return agent_id
-    return None
+    filtered, _reason = filter_dream_candidates_outside_lock(
+        sql_candidates,
+        now_ns=ts,
+        has_vault_key_fn=has_vault_key_fn,
+    )
+    if not filtered:
+        return None
+    agent_id, _commit_reason = commit_first_eligible_dream(
+        conn,
+        company_id,
+        filtered,
+        now_ns=ts,
+        max_agent_daily_inference_minor=max_agent_daily_inference_minor,
+        max_company_daily_inference_minor=max_company_daily_inference_minor,
+    )
+    return agent_id
 
 
 __all__ = [
@@ -231,6 +430,9 @@ __all__ = [
     "DREAM_MAX_COMPANY_PER_DAY",
     "DREAM_MIN_SHIFTS",
     "DREAM_TOPIC",
+    "commit_first_eligible_dream",
     "evaluate_dream_eligibility",
+    "filter_dream_candidates_outside_lock",
+    "list_dream_candidate_agents",
     "maybe_enqueue_dream",
 ]

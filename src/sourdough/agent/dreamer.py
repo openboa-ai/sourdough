@@ -34,6 +34,8 @@ from ..foundation.contracts import (
 from .adapters.registry import AdapterRegistry
 
 _MAX_VERSION_SNAPSHOTS = 5
+_MAX_STAGED_SESSIONS = 20
+_MAX_STAGED_SESSIONS_BYTES = 2_097_152
 _SHRINKAGE_MIN_PRE_BYTES = 500
 _SHRINKAGE_MIN_RETENTION_RATIO = 0.60
 _MUTABLE_MEMORY_SUBDIRS = ("topics", "tasks", "procedures")
@@ -404,7 +406,7 @@ def _prepare_staging_snapshot(
     *,
     last_dream_at_ns: int,
 ) -> tuple[dict[str, str], int, dict[str, int], list[str], list[str]]:
-    """Copy live memory and recent sessions into isolated dream_staging under desk_lock."""
+    """Copy live memory and bounded recent sessions into isolated dream_staging without lock nesting."""
     root = desk_root.absolute()
     stage = desk_fs.ensure_private_dir(staging_dir, root_boundary=root)
     mem_stage = desk_fs.ensure_private_dir(stage / "memory", root_boundary=stage)
@@ -416,6 +418,9 @@ def _prepare_staging_snapshot(
 
     recent_episodes: list[str] = []
     recent_sessions: list[str] = []
+    mutable_snapshot: list[tuple[str, str]] = []
+    daily_snapshot: list[tuple[str, str]] = []
+    session_snapshot: list[tuple[str, str]] = []
 
     with desk_fs.desk_lock(root):
         baseline_hashes, pre_non_task_bytes, pre_daily_sizes = (
@@ -423,18 +428,19 @@ def _prepare_staging_snapshot(
         )
         for rel, path in _iter_mutable_memory_files(root):
             text = desk_fs.read_text_strict(root, path, label=rel)
-            desk_fs.write_text_atomic(stage, stage / rel, text)
+            mutable_snapshot.append((rel, text))
 
         for rel, path in _iter_daily_episode_files(root):
             st = os.lstat(path)
             text = desk_fs.read_text_strict(root, path, label=rel)
-            desk_fs.write_text_atomic(stage, stage / rel, text)
+            daily_snapshot.append((rel, text))
             if int(st.st_mtime_ns) >= last_dream_at_ns:
                 recent_episodes.append(rel)
 
         live_sessions_dir = root / ".harness" / "sessions"
         if live_sessions_dir.is_dir() and not live_sessions_dir.is_symlink():
-            for child in sorted(live_sessions_dir.iterdir()):
+            session_candidates: list[tuple[int, str, Path]] = []
+            for child in live_sessions_dir.iterdir():
                 if (
                     child.is_symlink()
                     or not child.is_file()
@@ -445,19 +451,50 @@ def _prepare_staging_snapshot(
                     desk_fs.validate_safe_name(child.name[:-6], "session_key")
                 except DomainRefused:
                     continue
-                st = os.lstat(child)
+                try:
+                    st = os.lstat(child)
+                except OSError:
+                    continue
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
                     continue
+                mtime_ns = int(st.st_mtime_ns)
+                if last_dream_at_ns > 0 and mtime_ns < last_dream_at_ns:
+                    continue
+                session_candidates.append((mtime_ns, child.name, child))
+
+            # Select newest sessions first, bounded by file count and total bytes.
+            session_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            staged_bytes = 0
+            for _mtime_ns, fname, child in session_candidates:
+                if len(session_snapshot) >= _MAX_STAGED_SESSIONS:
+                    break
                 try:
                     text = desk_fs.read_text_strict(
-                        root, child, label=f".harness/sessions/{child.name}"
+                        root, child, label=f".harness/sessions/{fname}"
                     )
                 except DomainRefused:
                     continue
-                desk_fs.write_text_atomic(stage, sessions_stage / child.name, text)
-                if int(st.st_mtime_ns) >= last_dream_at_ns:
-                    recent_sessions.append(f".harness/sessions/{child.name}")
+                encoded_len = len(text.encode("utf-8"))
+                if (
+                    session_snapshot
+                    and staged_bytes + encoded_len > _MAX_STAGED_SESSIONS_BYTES
+                ):
+                    continue
+                if encoded_len > _MAX_STAGED_SESSIONS_BYTES:
+                    continue
+                staged_bytes += encoded_len
+                session_snapshot.append((fname, text))
+                recent_sessions.append(f".harness/sessions/{fname}")
 
+    # Materialize staging files outside desk_lock(root) so no two desk locks are ever nested.
+    for rel, text in mutable_snapshot:
+        desk_fs.write_text_atomic(stage, stage / rel, text)
+    for rel, text in daily_snapshot:
+        desk_fs.write_text_atomic(stage, stage / rel, text)
+    for fname, text in session_snapshot:
+        desk_fs.write_text_atomic(stage, sessions_stage / fname, text)
+
+    recent_sessions.sort()
     return (
         baseline_hashes,
         pre_non_task_bytes,
@@ -479,6 +516,11 @@ def validate_dream_staging(
     """Run all 6 Pre-Commit Validation Gate checks on dream_staging before atomic commit."""
     root = desk_root.absolute()
     stage = staging_dir.absolute()
+    try:
+        stage.relative_to(root)
+        stage_lock_root = root
+    except ValueError:
+        stage_lock_root = stage
 
     # Check 1: MEMORY.md <= 200 lines and <= 24_576 UTF-8 bytes.
     staged_mem_md = stage / "MEMORY.md"
@@ -486,7 +528,9 @@ def validate_dream_staging(
         if staged_mem_md.is_symlink() or not staged_mem_md.is_file():
             return False, "invalid_memory_md_type"
         try:
-            mem_text = desk_fs.read_text_strict(stage, staged_mem_md, label="MEMORY.md")
+            mem_text = desk_fs.read_text_strict(
+                stage_lock_root, staged_mem_md, label="MEMORY.md"
+            )
         except DomainRefused:
             return False, "unreadable_memory_md"
         if (
@@ -495,24 +539,27 @@ def validate_dream_staging(
         ):
             return False, "memory_md_cap_exceeded"
 
-    # Check 2: Every file in dream_staging/memory/** <= 65_536 B, total files <= 256, total <= 4 MiB.
+    # Check 2: Every file in dream_staging/memory/** <= 65_536 B, curated mutable files <= 256 & <= 4 MiB.
+    # Append-only daily logs (memory/YYYY-MM-DD.md) are excluded from the 256-file curated cap.
     staged_files = desk_fs.iter_memory_files(stage)
-    if len(staged_files) > desk_fs.MEMORY_MAX_FILES:
-        return False, "memory_file_count_exceeded"
-    total_bytes = 0
     for rel, _path, st in staged_files:
         size = int(st.st_size)
-        total_bytes += size
         if rel != "MEMORY.md" and size > desk_fs.MEMORY_FILE_MAX_BYTES:
             return False, f"memory_file_size_exceeded:{rel}"
-    if total_bytes > desk_fs.MEMORY_TOTAL_MAX_BYTES:
+    staged_mutable_files = desk_fs.iter_mutable_memory_files(stage)
+    if len(staged_mutable_files) > desk_fs.MEMORY_MAX_FILES:
+        return False, "memory_file_count_exceeded"
+    mutable_total_bytes = sum(
+        int(st.st_size) for _rel, _path, st in staged_mutable_files
+    )
+    if mutable_total_bytes > desk_fs.MEMORY_TOTAL_MAX_BYTES:
         return False, "memory_total_bytes_exceeded"
 
     # Check 3: Invisible control char + secret pattern scan across curated memory files.
     post_non_task_bytes = 0
     for rel, path in _iter_mutable_memory_files(stage):
         try:
-            raw_text = desk_fs.read_text_strict(stage, path, label=rel)
+            raw_text = desk_fs.read_text_strict(stage_lock_root, path, label=rel)
         except DomainRefused:
             return False, f"unreadable_staged_file:{rel}"
         if desk_fs.strip_invisible_control_chars(raw_text) != raw_text:
@@ -540,7 +587,8 @@ def validate_dream_staging(
             return False, f"daily_log_shrunk:{rel}"
 
     # Check 5: Baseline-Hash CAS Guard (concurrent live write conflict check).
-    live_hashes, _live_non_task, _live_daily = _capture_live_baseline_nolock(root)
+    with desk_fs.desk_lock(root):
+        live_hashes, _live_non_task, _live_daily = _capture_live_baseline_nolock(root)
     if dict(live_hashes) != dict(baseline_hashes):
         return False, "baseline_hash_conflict"
 
@@ -554,6 +602,7 @@ def validate_dream_staging(
 
 
 def _create_version_backup_nolock(desk_root: Path, version_id: str) -> Path:
+    """Snapshot curated mutable memory only (daily episodic logs are immutable and never copied)."""
     versions_root = desk_fs.ensure_private_dir(
         desk_root / ".harness" / "versions", root_boundary=desk_root
     )
@@ -561,17 +610,15 @@ def _create_version_backup_nolock(desk_root: Path, version_id: str) -> Path:
         versions_root / version_id, root_boundary=desk_root
     )
     mem_backup = desk_fs.ensure_private_dir(
-        backup_dir / "memory", root_boundary=backup_dir
+        backup_dir / "memory", root_boundary=desk_root
     )
     for sub in _MUTABLE_MEMORY_SUBDIRS:
-        desk_fs.ensure_private_dir(mem_backup / sub, root_boundary=backup_dir)
+        desk_fs.ensure_private_dir(mem_backup / sub, root_boundary=desk_root)
 
     for rel, path in _iter_mutable_memory_files(desk_root):
         text = desk_fs.read_text_strict(desk_root, path, label=rel)
-        desk_fs.write_text_atomic(backup_dir, backup_dir / rel, text)
-    for rel, path in _iter_daily_episode_files(desk_root):
-        text = desk_fs.read_text_strict(desk_root, path, label=rel)
-        desk_fs.write_text_atomic(backup_dir, backup_dir / rel, text)
+        # Re-enter desk_lock(desk_root) rather than nesting a distinct lock on backup_dir.
+        desk_fs.write_text_atomic(desk_root, backup_dir / rel, text)
     return backup_dir
 
 
@@ -624,7 +671,7 @@ def _atomic_commit_staging(
         _create_version_backup_nolock(root, version_id)
 
         staged_mutable = {
-            rel: desk_fs.read_text_strict(stage, path, label=rel)
+            rel: desk_fs.read_text_strict(root, path, label=rel)
             for rel, path in _iter_mutable_memory_files(stage)
         }
         for rel, content in sorted(staged_mutable.items()):
@@ -877,9 +924,7 @@ def desk_rollback_memory(
         # Read backup contents before writing pre-rollback snapshot.
         backup_files: dict[str, str] = {}
         for rel, path in _iter_mutable_memory_files(target_ver_dir):
-            backup_files[rel] = desk_fs.read_text_strict(
-                target_ver_dir, path, label=rel
-            )
+            backup_files[rel] = desk_fs.read_text_strict(root, path, label=rel)
 
         _create_version_backup_nolock(root, pre_id)
 
@@ -901,6 +946,7 @@ def desk_rollback_memory(
         if "MEMORY.md" not in backup_files:
             desk_fs.write_text_atomic(root, root / "MEMORY.md", "")
 
+        _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
         state = desk_fs.read_dream_state(root)
         state["last_version_id"] = clean_ver
         desk_fs.write_dream_state(root, state)

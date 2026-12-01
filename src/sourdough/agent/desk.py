@@ -125,45 +125,46 @@ def project_desk_files(
     company_charter: str = "",
 ) -> Path:
     """Materialize unified Desk directories, AGENTS.md, MEMORY.md (if absent), and skills/ post-commit."""
-    root = _ensure_desk_layout(desk_root)
-    skills_dir = root / "skills"
+    with desk_fs.desk_lock(desk_root.absolute()):
+        root = _ensure_desk_layout(desk_root)
+        skills_dir = root / "skills"
 
-    memory_md = root / "MEMORY.md"
-    if not memory_md.exists() and not memory_md.is_symlink():
-        desk_fs.write_text_atomic(root, memory_md, "")
+        memory_md = root / "MEMORY.md"
+        if not memory_md.exists() and not memory_md.is_symlink():
+            desk_fs.write_text_atomic(root, memory_md, "")
 
-    merged_skills = load_core_default_skills()
-    if domain_skills:
-        for raw_slug, body in domain_skills.items():
-            slug = desk_fs.validate_slug(raw_slug, "skill_slug")
-            merged_skills[slug] = body
+        merged_skills = load_core_default_skills()
+        if domain_skills:
+            for raw_slug, body in domain_skills.items():
+                slug = desk_fs.validate_slug(raw_slug, "skill_slug")
+                merged_skills[slug] = body
 
-    # Remove stale projected skill directories cleanly.
-    for existing in sorted(skills_dir.iterdir()):
-        if existing.name not in merged_skills:
-            if existing.is_symlink() or existing.is_file():
-                existing.unlink()
-            elif existing.is_dir():
-                shutil.rmtree(existing)
+        # Remove stale projected skill directories cleanly.
+        for existing in sorted(skills_dir.iterdir()):
+            if existing.name not in merged_skills:
+                if existing.is_symlink() or existing.is_file():
+                    existing.unlink()
+                elif existing.is_dir():
+                    shutil.rmtree(existing)
 
-    summaries: dict[str, str] = {}
-    for slug, body in sorted(merged_skills.items()):
-        sdir = desk_fs.ensure_private_dir(skills_dir / slug, root_boundary=root)
-        desk_fs.write_text_atomic(root, sdir / "SKILL.md", body)
-        summaries[slug] = _extract_skill_summary(body)
+        summaries: dict[str, str] = {}
+        for slug, body in sorted(merged_skills.items()):
+            sdir = desk_fs.ensure_private_dir(skills_dir / slug, root_boundary=root)
+            desk_fs.write_text_atomic(root, sdir / "SKILL.md", body)
+            summaries[slug] = _extract_skill_summary(body)
 
-    agents_md = render_agents_markdown(
-        company_name=company_name,
-        agent_id=agent_id,
-        display_name=display_name,
-        title=title,
-        role_names=role_names,
-        installed_domains=installed_domains,
-        skill_summaries=summaries,
-        company_charter=company_charter,
-    )
-    desk_fs.write_text_atomic(root, root / "AGENTS.md", agents_md)
-    return root
+        agents_md = render_agents_markdown(
+            company_name=company_name,
+            agent_id=agent_id,
+            display_name=display_name,
+            title=title,
+            role_names=role_names,
+            installed_domains=installed_domains,
+            skill_summaries=summaries,
+            company_charter=company_charter,
+        )
+        desk_fs.write_text_atomic(root, root / "AGENTS.md", agents_md)
+        return root
 
 
 def _truncate_memory_md_to_cap(text: str) -> tuple[str, bool]:
@@ -204,22 +205,27 @@ class LocalDeskHandle:
     @classmethod
     def open_for_run(cls, desk_root: Path, run_id: str) -> LocalDeskHandle:
         clean_run = desk_fs.validate_safe_name(run_id, "run_id")
-        root = _ensure_desk_layout(desk_root)
-        scratch_base = root / ".harness" / "scratch"
-        # Sweep stale orphaned scratch directories from prior crashed shifts.
-        for child in sorted(scratch_base.iterdir()):
-            if child.name == clean_run:
-                continue
+        with desk_fs.desk_lock(desk_root.absolute()):
+            root = _ensure_desk_layout(desk_root)
+            scratch_base = root / ".harness" / "scratch"
+            # Sweep stale orphaned scratch directories from prior crashed shifts.
+            for child in sorted(scratch_base.iterdir()):
+                if child.name == clean_run:
+                    continue
+                try:
+                    if child.is_symlink() or child.is_file():
+                        child.unlink(missing_ok=True)
+                    elif child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                except OSError:
+                    pass
             try:
-                if child.is_symlink() or child.is_file():
-                    child.unlink(missing_ok=True)
-                elif child.is_dir():
-                    shutil.rmtree(child, ignore_errors=True)
+                desk_fs.prune_harness_artifacts(root)
             except OSError:
                 pass
-        scratch = desk_fs.ensure_private_dir(
-            scratch_base / clean_run, root_boundary=root
-        )
+            scratch = desk_fs.ensure_private_dir(
+                scratch_base / clean_run, root_boundary=root
+            )
         return cls(desk_root=root, scratch_dir=scratch)
 
     def read_skill(self, skill_name: str) -> str:
