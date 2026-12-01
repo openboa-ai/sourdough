@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from ...errors import DomainRefused
 from ...foundation.contracts import (
@@ -43,8 +44,23 @@ class ScriptedAdapter:
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput:
-        _ = (system_prompt, user_prompt)
+        _ = (
+            system_prompt,
+            user_prompt,
+            prior_messages,
+            stable_prefix,
+            dynamic_suffix,
+            stable_prefix_sha256,
+            resumed_uncompacted_turns,
+            latest_persisted_seq,
+        )
         if cancel_event.is_set():
             return AdapterTurnOutput(status="interrupted", error_code="paused")
         return self._handler(item, gateway, desk, binding, capabilities)

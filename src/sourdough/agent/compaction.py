@@ -1,0 +1,286 @@
+"""Two-stage context compaction: Stage 1 tool offloading + Stage 2 Pre-Compaction Flush & atomic cycle slicing.
+
+Zone 1 (Agent) pure-stdlib module with zero SQLite, CompanyVault, or Zone 2 dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from ..foundation import desk_fs
+from .sessions import is_summary_checkpoint_message
+
+TOOL_OFFLOAD_THRESHOLD_BYTES = 8_192
+TOOL_OFFLOAD_PREVIEW_BYTES = 1_024
+DEFAULT_CONTEXT_BUDGET_TOKENS = 128_000
+COMPACTION_TRIGGER_RATIO = 0.65
+COMPACTION_TURN_THRESHOLD = 40
+
+PRE_COMPACTION_FLUSH_PROMPT = (
+    "Context compaction imminent. Persist any durable facts, decisions, or multi-shift "
+    "task progress to memory/YYYY-MM-DD.md or memory/tasks/<slug>.md via desk.write "
+    "before older turns are summarized. Reply briefly when done."
+)
+
+_SAFE_LOG_COMPONENT_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_TASK_REF_RE = re.compile(r"memory/tasks/[a-z0-9][a-z0-9-]{0,63}\.md")
+_POINTER_ID_RE = re.compile(
+    r"\b(?:apr|art|ch|ev|inb|msg|ord|run|tmr)-[A-Za-z0-9_-]{3,40}\b"
+)
+
+
+def _safe_log_id(raw: str, fallback: str) -> str:
+    cleaned = _SAFE_LOG_COMPONENT_RE.sub("_", (raw or "").strip()).strip("._-")
+    cleaned = cleaned.replace("..", "_")
+    if not cleaned:
+        cleaned = fallback
+    cleaned = cleaned[:64]
+    if desk_fs.SAFE_NAME_RE.fullmatch(cleaned) is None:
+        return fallback
+    return cleaned
+
+
+def offload_tool_output(
+    desk_root: Path,
+    run_id: str,
+    call_id: str,
+    raw_content: str,
+) -> str:
+    """Stage 1: offload >8 KiB tool JSON payloads to .harness/logs/<run_id>/<call_id>.txt (0o600)."""
+    raw_bytes = raw_content.encode("utf-8")
+    if len(raw_bytes) <= TOOL_OFFLOAD_THRESHOLD_BYTES:
+        return raw_content
+
+    safe_run = _safe_log_id(run_id, "run")
+    safe_call = _safe_log_id(call_id, "call")
+    rel_path = f".harness/logs/{safe_run}/{safe_call}.txt"
+    target = desk_root.absolute() / ".harness" / "logs" / safe_run / f"{safe_call}.txt"
+    desk_fs.write_text_atomic(desk_root, target, raw_content)
+
+    preview = raw_bytes[:TOOL_OFFLOAD_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+    return (
+        f"{preview}\n"
+        f"[OFFLOADED: {len(raw_bytes)} bytes saved to {rel_path}; "
+        f'use desk.read(path="{rel_path}", offset_line=1, max_lines=200) to inspect]\n'
+    )
+
+
+def estimate_context_tokens(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] = (),
+    *,
+    stable_prefix: str = "",
+) -> int:
+    """Deterministic char/4 token estimate covering stable_prefix, dynamic messages, and tool schemas."""
+    total_chars = len(stable_prefix)
+    for m in messages:
+        total_chars += len(json.dumps(m, sort_keys=True, ensure_ascii=False))
+    if tools:
+        total_chars += len(json.dumps(list(tools), sort_keys=True, ensure_ascii=False))
+    return total_chars // 4
+
+
+def find_user_cycle_cut(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    keep_recent_cycles: int = 2,
+) -> tuple[int, int]:
+    """Return (cut_index, non_summary_messages_before_boundary).
+
+    Cuts strictly at a real user message boundary (never splitting assistant(tool_calls) from its
+    tool responses) and excludes injected compaction summary checkpoints both from cycle counting
+    and from non_summary_messages_before_boundary so consecutive turns never loop on a summary.
+    """
+    keep = max(1, int(keep_recent_cycles))
+    user_cycle_indices = [
+        idx
+        for idx, msg in enumerate(messages)
+        if msg.get("role") == "user" and not is_summary_checkpoint_message(msg)
+    ]
+    if len(user_cycle_indices) <= keep:
+        return 0, 0
+    cut_idx = user_cycle_indices[-keep]
+    non_summary_before = sum(
+        1
+        for msg in messages[:cut_idx]
+        if msg.get("role") != "system" and not is_summary_checkpoint_message(msg)
+    )
+    if non_summary_before <= 0:
+        return 0, 0
+    return cut_idx, non_summary_before
+
+
+def extract_open_receipts(
+    messages: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract pending approval receipts (approval_id, deferred_action, deferred_args) from messages."""
+    open_by_id: dict[str, dict[str, Any]] = {}
+    closed_ids: set[str] = set()
+
+    for msg in messages:
+        role = msg.get("role")
+        content = str(msg.get("content") or "")
+        if role == "tool":
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                data = parsed.get("data")
+                if isinstance(data, Mapping) and isinstance(
+                    data.get("approval"), Mapping
+                ):
+                    apr = data["approval"]
+                    aid = str(apr.get("approval_id") or "").strip()
+                    status = str(apr.get("status") or "open")
+                    if aid:
+                        if status == "open":
+                            pl = (
+                                apr.get("payload")
+                                if isinstance(apr.get("payload"), Mapping)
+                                else {}
+                            )
+                            entry: dict[str, Any] = {"approval_id": aid}
+                            if pl.get("deferred_action"):
+                                entry["deferred_action"] = pl["deferred_action"]
+                            if pl.get("deferred_args") is not None:
+                                entry["deferred_args"] = pl["deferred_args"]
+                            if pl.get("action_pattern"):
+                                entry["action_pattern"] = pl["action_pattern"]
+                            open_by_id[aid] = entry
+                        else:
+                            closed_ids.add(aid)
+        elif role == "user" and "approval:decided" in content:
+            for m in re.findall(r"\bapr-[A-Za-z0-9_-]{3,40}\b", content):
+                closed_ids.add(m)
+
+    return [v for k, v in sorted(open_by_id.items()) if k not in closed_ids]
+
+
+def extract_active_task_refs(messages: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Collect unique memory/tasks/<slug>.md pointers referenced in messages."""
+    found: set[str] = set()
+    for msg in messages:
+        text = json.dumps(msg, sort_keys=True, ensure_ascii=False)
+        for match in _TASK_REF_RE.findall(text):
+            found.add(match)
+    return sorted(found)
+
+
+def summarize_turns_deterministic(
+    older_messages: Sequence[Mapping[str, Any]],
+    *,
+    open_receipts: Sequence[Mapping[str, Any]] = (),
+    active_tasks: Sequence[str] = (),
+) -> str:
+    """Zero-token structured extractive digest preserving actions, ID pointers, and pending work."""
+    completed: list[str] = []
+    pointers: set[str] = set()
+    facts: list[str] = []
+
+    for msg in older_messages:
+        role = str(msg.get("role") or "")
+        if role == "system":
+            continue
+        content = str(msg.get("content") or "").strip()
+        for ptr in _POINTER_ID_RE.findall(content):
+            pointers.add(ptr)
+        for tref in _TASK_REF_RE.findall(content):
+            pointers.add(tref)
+
+        if is_summary_checkpoint_message(msg):
+            # Carry forward a compact slice of prior checkpoint lines.
+            for line in content.splitlines():
+                s = line.strip()
+                if s.startswith("- ") and len(facts) < 12:
+                    facts.append(s[2:180])
+            continue
+
+        if role == "assistant":
+            tcs = msg.get("tool_calls") or []
+            if isinstance(tcs, list) and tcs:
+                names = [
+                    str(tc.get("name") or "") for tc in tcs if isinstance(tc, Mapping)
+                ]
+                if names:
+                    completed.append(f"Called tools: {', '.join(names)}")
+            if content:
+                snippet = " ".join(content.split())[:180]
+                completed.append(f"Assistant: {snippet}")
+        elif role == "tool":
+            tname = str(msg.get("name") or "tool")
+            snippet = " ".join(content.split())[:140]
+            completed.append(f"Tool `{tname}` -> {snippet}")
+        elif role == "user" and content:
+            snippet = " ".join(content.split())[:180]
+            facts.append(f"Request: {snippet}")
+
+    lines: list[str] = ["## Completed Actions"]
+    if completed:
+        for item in completed[-12:]:
+            lines.append(f"- {item}")
+    else:
+        lines.append("- (no prior tool or assistant actions recorded)")
+
+    lines.append("")
+    lines.append("## Key Facts & ID Pointers")
+    if pointers:
+        lines.append(f"- Referenced IDs & Files: {', '.join(sorted(pointers)[:24])}")
+    for fact in facts[-8:]:
+        lines.append(f"- {fact}")
+    if not pointers and not facts:
+        lines.append("- (no key pointers extracted)")
+
+    lines.append("")
+    lines.append("## Pending Work")
+    if open_receipts:
+        for rcpt in open_receipts:
+            lines.append(
+                f"- Open Approval Receipt: {json.dumps(dict(rcpt), sort_keys=True)}"
+            )
+    if active_tasks:
+        for tref in active_tasks:
+            lines.append(f"- Active Task File: `{tref}`")
+    if not open_receipts and not active_tasks:
+        lines.append("- Continue with current Inbox shift and active objectives.")
+
+    return "\n".join(lines) + "\n"
+
+
+def should_trigger_compaction(
+    *,
+    estimated_tokens: int,
+    context_budget_tokens: int,
+    resumed_uncompacted_turns: int,
+    compacted_this_turn: bool,
+    non_summary_before_boundary: int,
+) -> bool:
+    """Return True strictly when Stage 2 compaction should run without entering a no-op loop."""
+    if compacted_this_turn or non_summary_before_boundary <= 0:
+        return False
+    token_threshold = int(context_budget_tokens * COMPACTION_TRIGGER_RATIO)
+    return (
+        estimated_tokens >= token_threshold
+        or resumed_uncompacted_turns > COMPACTION_TURN_THRESHOLD
+    )
+
+
+__all__ = [
+    "COMPACTION_TRIGGER_RATIO",
+    "COMPACTION_TURN_THRESHOLD",
+    "DEFAULT_CONTEXT_BUDGET_TOKENS",
+    "PRE_COMPACTION_FLUSH_PROMPT",
+    "TOOL_OFFLOAD_PREVIEW_BYTES",
+    "TOOL_OFFLOAD_THRESHOLD_BYTES",
+    "estimate_context_tokens",
+    "extract_active_task_refs",
+    "extract_open_receipts",
+    "find_user_cycle_cut",
+    "offload_tool_output",
+    "should_trigger_compaction",
+    "summarize_turns_deterministic",
+]

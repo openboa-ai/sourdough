@@ -47,6 +47,7 @@ _PROVIDER_ALIASES: dict[str, str] = {
     "google_gemini_cli": "gemini",
     "gemini_cli": "gemini",
     "google": "gemini",
+    "openai_codex": "openai",
     "openai_codex_cli": "openai",
     "codex_cli": "openai",
 }
@@ -164,15 +165,23 @@ def _serialize_openai_messages(
 
 
 def _default_openai_forward(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-    raw_tools = list(payload.get("tools") or [])
+    raw_tools = sorted(
+        list(payload.get("tools") or []), key=lambda t: str(t.get("name") or "")
+    )
     orig_to_wire, wire_to_orig = _wire_tool_maps(raw_tools)
     wire_messages = _serialize_openai_messages(
         list(payload.get("messages") or []), orig_to_wire
     )
+    stable_prefix = str(payload.get("stable_prefix") or "")
+    if stable_prefix:
+        wire_messages = [{"role": "system", "content": stable_prefix}, *wire_messages]
     req_body: dict[str, Any] = {
         "model": payload["model"],
         "messages": wire_messages,
     }
+    cache_scope_key = str(payload.get("cache_scope_key") or "").strip()
+    if cache_scope_key:
+        req_body["prompt_cache_key"] = cache_scope_key
     if raw_tools:
         req_body["tools"] = [
             {
@@ -289,19 +298,41 @@ def _serialize_anthropic_messages(
 
 
 def _default_anthropic_forward(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-    raw_tools = list(payload.get("tools") or [])
+    raw_tools = sorted(
+        list(payload.get("tools") or []), key=lambda t: str(t.get("name") or "")
+    )
     orig_to_wire, wire_to_orig = _wire_tool_maps(raw_tools)
-    system_prompt, wire_messages = _serialize_anthropic_messages(
+    dynamic_system_text, wire_messages = _serialize_anthropic_messages(
         list(payload.get("messages") or []), orig_to_wire
+    )
+    stable_prefix = str(payload.get("stable_prefix") or "")
+    if stable_prefix:
+        system_value: Any = [
+            {
+                "type": "text",
+                "text": stable_prefix,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        if dynamic_system_text:
+            system_value.append({"type": "text", "text": dynamic_system_text})
+    else:
+        system_value = dynamic_system_text
+
+    raw_max_tokens = payload.get("max_tokens")
+    max_tokens = (
+        max(1, min(16_384, int(raw_max_tokens)))
+        if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool)
+        else 4096
     )
     req_body: dict[str, Any] = {
         "model": payload["model"],
-        "max_tokens": 2048,
-        "system": system_prompt,
+        "max_tokens": max_tokens,
+        "system": system_value,
         "messages": wire_messages,
     }
     if raw_tools:
-        req_body["tools"] = [
+        anthropic_tools = [
             {
                 "name": _to_wire_name(str(t["name"]), orig_to_wire),
                 "description": t.get("description", ""),
@@ -309,6 +340,8 @@ def _default_anthropic_forward(payload: dict[str, Any], api_key: str) -> dict[st
             }
             for t in raw_tools
         ]
+        anthropic_tools[-1]["cache_control"] = {"type": "ephemeral"}
+        req_body["tools"] = anthropic_tools
     body = json.dumps(req_body, separators=(",", ":")).encode("utf-8")
     req = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
@@ -421,14 +454,28 @@ def _serialize_gemini_contents(
 
 
 def _default_gemini_forward(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
-    raw_tools = list(payload.get("tools") or [])
+    raw_tools = sorted(
+        list(payload.get("tools") or []), key=lambda t: str(t.get("name") or "")
+    )
     orig_to_wire, wire_to_orig = _wire_tool_maps(raw_tools)
-    system_prompt, contents = _serialize_gemini_contents(
+    dynamic_system_text, contents = _serialize_gemini_contents(
         list(payload.get("messages") or []), orig_to_wire
     )
-    req_body: dict[str, Any] = {"contents": contents}
-    if system_prompt:
-        req_body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    stable_prefix = str(payload.get("stable_prefix") or "")
+    if stable_prefix:
+        if dynamic_system_text:
+            contents = [
+                {"role": "user", "parts": [{"text": dynamic_system_text}]},
+                *contents,
+            ]
+        req_body: dict[str, Any] = {
+            "contents": contents,
+            "systemInstruction": {"parts": [{"text": stable_prefix}]},
+        }
+    else:
+        req_body = {"contents": contents}
+        if dynamic_system_text:
+            req_body["systemInstruction"] = {"parts": [{"text": dynamic_system_text}]}
     if raw_tools:
         req_body["tools"] = [
             {

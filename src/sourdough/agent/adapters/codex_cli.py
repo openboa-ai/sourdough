@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from ...foundation.contracts import (
     CapabilityCatalog,
@@ -19,11 +19,17 @@ from ...foundation.contracts import (
 )
 from ..gateway_client import UdsGatewayBridgeServer
 from .host_config import (
+    agent_cli_runtime_dir,
     default_codex_home,
     ensure_isolated_cli_home,
     find_cli_executable,
+    seed_cli_auth_readonly,
 )
-from .protocol import AdapterTurnOutput, estimate_model_cost_minor
+from .protocol import (
+    AdapterTurnOutput,
+    estimate_model_cost_minor,
+    format_resumed_prompt,
+)
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
 _ISOLATION_PROFILE = "sourdough-agent"
@@ -116,15 +122,33 @@ class CodexCliAdapter:
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput:
-        _ = (item, capabilities)
+        _ = (
+            item,
+            capabilities,
+            stable_prefix,
+            dynamic_suffix,
+            stable_prefix_sha256,
+            resumed_uncompacted_turns,
+            latest_persisted_seq,
+        )
         exe = self._resolve_executable()
         if not exe:
             return AdapterTurnOutput(
                 status="fatal_error",
                 error_code="codex_cli_not_found",
             )
-        home = ensure_isolated_cli_home(self._codex_home or default_codex_home())
+        if self._codex_home is not None:
+            home = ensure_isolated_cli_home(self._codex_home)
+        else:
+            home = agent_cli_runtime_dir(desk.desk_root, "codex")
+            seed_cli_auth_readonly(default_codex_home(), home, adapter_kind="codex")
         raw_scratch = getattr(desk, "scratch_dir", None)
         scratch_dir = ensure_isolated_cli_home(
             raw_scratch
@@ -132,7 +156,8 @@ class CodexCliAdapter:
             else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
         env = _sanitized_cli_env(codex_home=home, scratch_dir=scratch_dir)
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        resumed_user = format_resumed_prompt(prior_messages, user_prompt)
+        full_prompt = f"{system_prompt}\n\n{resumed_user}"
 
         with UdsGatewayBridgeServer(
             gateway, desk, socket_dir=self._socket_dir

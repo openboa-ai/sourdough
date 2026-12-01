@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from ...foundation.contracts import (
     CapabilityCatalog,
@@ -72,6 +74,30 @@ def estimate_model_cost_minor(
     return max(1, cents) if (in_tok + out_tok) > 0 else 0
 
 
+def format_resumed_prompt(
+    prior_messages: Sequence[Mapping[str, Any]],
+    user_prompt: str,
+) -> str:
+    """Deterministically serialize prior session transcript for CLI adapters (verbatim when empty)."""
+    if not prior_messages:
+        return user_prompt
+    lines = ["## Prior Session Transcript"]
+    for msg in prior_messages:
+        role = str(msg.get("role") or "user").upper()
+        content = str(msg.get("content") or "").strip()
+        tcs = msg.get("tool_calls")
+        if content:
+            lines.append(f"[{role}] {content}")
+        if isinstance(tcs, list) and tcs:
+            lines.append(
+                f"[{role} TOOL_CALLS] {json.dumps(tcs, sort_keys=True, ensure_ascii=False)}"
+            )
+    lines.append("")
+    lines.append("## Current Turn")
+    lines.append(user_prompt)
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class AdapterTurnOutput:
     status: Literal[
@@ -85,6 +111,8 @@ class AdapterTurnOutput:
     currency: str = "USD"
     error_code: str | None = None
     tool_calls_made: int = 0
+    messages: tuple[dict[str, Any], ...] = ()
+    compaction_events: tuple[dict[str, Any], ...] = ()
 
 
 class ProviderAdapter(Protocol):
@@ -103,7 +131,18 @@ class ProviderAdapter(Protocol):
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput: ...
 
 
-__all__ = ["AdapterTurnOutput", "ProviderAdapter", "estimate_model_cost_minor"]
+__all__ = [
+    "AdapterTurnOutput",
+    "ProviderAdapter",
+    "estimate_model_cost_minor",
+    "format_resumed_prompt",
+]

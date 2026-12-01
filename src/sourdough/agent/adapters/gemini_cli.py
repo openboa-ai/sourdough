@@ -25,11 +25,17 @@ from ...foundation.contracts import (
 from ...foundation.desk_fs import ensure_private_dir
 from ..gateway_client import UdsGatewayBridgeServer
 from .host_config import (
+    agent_cli_runtime_dir,
     default_gemini_home,
     ensure_isolated_cli_home,
     find_cli_executable,
+    seed_cli_auth_readonly,
 )
-from .protocol import AdapterTurnOutput, estimate_model_cost_minor
+from .protocol import (
+    AdapterTurnOutput,
+    estimate_model_cost_minor,
+    format_resumed_prompt,
+)
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
 _ALLOWLISTED_PASSTHROUGH_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
@@ -596,8 +602,21 @@ class GeminiCliAdapter:
         user_prompt: str,
         capabilities: CapabilityCatalog,
         cancel_event: threading.Event,
+        prior_messages: tuple[dict[str, Any], ...] = (),
+        stable_prefix: str = "",
+        dynamic_suffix: str = "",
+        stable_prefix_sha256: str = "",
+        resumed_uncompacted_turns: int = 0,
+        latest_persisted_seq: int = 0,
     ) -> AdapterTurnOutput:
-        _ = capabilities
+        _ = (
+            capabilities,
+            stable_prefix,
+            dynamic_suffix,
+            stable_prefix_sha256,
+            resumed_uncompacted_turns,
+            latest_persisted_seq,
+        )
         exe = self._resolve_executable()
         if not exe:
             return AdapterTurnOutput(
@@ -614,14 +633,19 @@ class GeminiCliAdapter:
                 status="fatal_error",
                 error_code="llm_proxy_not_configured",
             )
-        home = ensure_isolated_cli_home(self._gemini_home or default_gemini_home())
+        if self._gemini_home is not None:
+            home = ensure_isolated_cli_home(self._gemini_home)
+        else:
+            home = agent_cli_runtime_dir(desk.desk_root, "gemini")
+            seed_cli_auth_readonly(default_gemini_home(), home, adapter_kind="gemini")
         raw_scratch = getattr(desk, "scratch_dir", None)
         scratch_dir = ensure_isolated_cli_home(
             raw_scratch
             if isinstance(raw_scratch, Path)
             else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
-        full_prompt = f"{system_prompt}\n\n{user_prompt}"
+        resumed_user = format_resumed_prompt(prior_messages, user_prompt)
+        full_prompt = f"{system_prompt}\n\n{resumed_user}"
         scoped_prefix = (
             f"/v1/gemini/{urllib.parse.quote(item.company_id, safe='')}"
             f"/{urllib.parse.quote(item.agent_id, safe='')}"

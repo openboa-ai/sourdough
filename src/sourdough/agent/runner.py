@@ -1,13 +1,15 @@
-"""Single stateless AgentRunner implementing foundation.contracts.Runner.
+"""Single AgentRunner implementing foundation.contracts.Runner with canonical JSONL sessions.
 
 Zero SQLite access, zero CompanyVault/secrets, zero direct external tool egress.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 from collections.abc import Mapping
+from hashlib import sha256
 from typing import Any
 
 from ..errors import DomainRefused
@@ -21,6 +23,7 @@ from ..foundation.contracts import (
 )
 from .adapters.registry import AdapterRegistry, build_default_adapter_registry
 from .desk import LocalDeskHandle
+from .sessions import record_session_turn, resolve_session_route
 
 
 def build_shift_user_prompt(
@@ -90,8 +93,42 @@ def build_shift_user_prompt(
     return "\n".join(lines)
 
 
+def _compute_stable_prefix_sha256(
+    stable_prefix: str, capabilities: CapabilityCatalog
+) -> str:
+    sorted_tools = [
+        {
+            "name": cap.action,
+            "description": cap.description,
+            "input_schema": dict(cap.input_schema)
+            if cap.input_schema
+            else {"type": "object"},
+        }
+        for cap in sorted(capabilities.authorized, key=lambda c: c.action)
+    ]
+    canonical_tools = json.dumps(sorted_tools, sort_keys=True, separators=(",", ":"))
+    return sha256(f"{stable_prefix}\n{canonical_tools}".encode("utf-8")).hexdigest()
+
+
+def _build_dynamic_suffix(
+    item: InboxItem,
+    capabilities: CapabilityCatalog,
+    *,
+    thread_key: str,
+    route_mode: str,
+) -> str:
+    parts = [
+        f"Active Shift Context: run_id={item.run_id} · thread={thread_key} · session_mode={route_mode}"
+    ]
+    if capabilities.requestable_actions:
+        parts.append(
+            "Requestable Actions: " + ", ".join(capabilities.requestable_actions)
+        )
+    return "\n".join(parts)
+
+
 class AgentRunner:
-    """Stateless shift runner executing one InboxItem against a GatewayClient and DeskHandle."""
+    """Shift runner executing one InboxItem against a GatewayClient, DeskHandle, and canonical JSONL session."""
 
     def __init__(
         self,
@@ -133,9 +170,27 @@ class AgentRunner:
             self._active_cancels[item.run_id] = cancel_event
 
         try:
-            system_prompt, prefix_hash = desk.materialize_prefix()
+            stable_prefix, _raw_prefix_hash = desk.materialize_prefix()
             capabilities = gateway.list_capabilities()
+            stable_prefix_sha256 = _compute_stable_prefix_sha256(
+                stable_prefix, capabilities
+            )
             user_prompt = build_shift_user_prompt(item, capabilities)
+
+            route = resolve_session_route(
+                item,
+                capabilities,
+                binding,
+                stable_prefix_sha256,
+                desk.desk_root,
+            )
+            dynamic_suffix = _build_dynamic_suffix(
+                item,
+                capabilities,
+                thread_key=route.thread_key,
+                route_mode=route.mode,
+            )
+
             try:
                 adapter = self._registry.resolve(binding.adapter)
             except DomainRefused as exc:
@@ -146,19 +201,57 @@ class AgentRunner:
                     output_tokens=0,
                     cost_minor=0,
                     error_code=str(exc),
-                    stable_prefix_sha256=prefix_hash,
+                    stable_prefix_sha256=stable_prefix_sha256,
                 )
 
-            turn = adapter.run_shift(
-                item=item,
-                gateway=gateway,
-                desk=desk,
-                binding=binding,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                capabilities=capabilities,
-                cancel_event=cancel_event,
+            run_kwargs: dict[str, Any] = {
+                "item": item,
+                "gateway": gateway,
+                "desk": desk,
+                "binding": binding,
+                "system_prompt": stable_prefix,
+                "user_prompt": user_prompt,
+                "capabilities": capabilities,
+                "cancel_event": cancel_event,
+            }
+            optional_kwargs: dict[str, Any] = {
+                "prior_messages": route.prior_messages,
+                "stable_prefix": stable_prefix,
+                "dynamic_suffix": dynamic_suffix,
+                "stable_prefix_sha256": stable_prefix_sha256,
+                "resumed_uncompacted_turns": route.uncompacted_turns,
+                "latest_persisted_seq": route.latest_persisted_seq,
+            }
+            sig = inspect.signature(adapter.run_shift)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            for opt_key, opt_val in optional_kwargs.items():
+                if accepts_var_kw or opt_key in sig.parameters:
+                    run_kwargs[opt_key] = opt_val
+
+            turn = adapter.run_shift(**run_kwargs)
+
+            if turn.status in ("completed", "waiting"):
+                record_session_turn(
+                    desk_root=desk.desk_root,
+                    route=route,
+                    item=item,
+                    capabilities=capabilities,
+                    binding=binding,
+                    stable_prefix_sha256=stable_prefix_sha256,
+                    user_prompt=user_prompt,
+                    final_text=turn.final_text,
+                    messages=tuple(getattr(turn, "messages", ()) or ()),
+                    compaction_events=tuple(
+                        getattr(turn, "compaction_events", ()) or ()
+                    ),
+                    input_tokens=max(0, int(turn.input_tokens)),
+                    cached_input_tokens=max(0, int(turn.cached_input_tokens)),
+                    output_tokens=max(0, int(turn.output_tokens)),
+                    cost_minor=max(0, int(turn.cost_minor)),
+                )
+
             return RunOutcome(
                 status=turn.status,
                 input_tokens=max(0, int(turn.input_tokens)),
@@ -169,7 +262,7 @@ class AgentRunner:
                 error_code=turn.error_code,
                 final_text=turn.final_text,
                 tool_calls_made=max(0, int(turn.tool_calls_made)),
-                stable_prefix_sha256=prefix_hash,
+                stable_prefix_sha256=stable_prefix_sha256,
             )
         finally:
             with self._lock:
