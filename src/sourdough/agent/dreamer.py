@@ -440,13 +440,78 @@ def _capture_live_baseline_nolock(
     return hashes, non_task_bytes, daily_sizes
 
 
+def _extract_dream_scope_from_payload(
+    payload: Mapping[str, Any] | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Extract (allowed_session_thread_keys, restricted_resource_refs) from system:dream_due payload."""
+    if not isinstance(payload, Mapping):
+        return frozenset(), frozenset()
+    inner = (
+        payload.get("event_payload")
+        if isinstance(payload.get("event_payload"), Mapping)
+        else payload
+    )
+    raw_allowed = inner.get("allowed_session_thread_keys")
+    raw_restricted = inner.get("restricted_resource_refs")
+    allowed = (
+        frozenset(
+            str(k).strip() for k in raw_allowed if isinstance(k, str) and k.strip()
+        )
+        if isinstance(raw_allowed, (list, tuple, set, frozenset))
+        else frozenset()
+    )
+    restricted = (
+        frozenset(
+            str(r).strip() for r in raw_restricted if isinstance(r, str) and r.strip()
+        )
+        if isinstance(raw_restricted, (list, tuple, set, frozenset))
+        else frozenset()
+    )
+    return allowed, restricted
+
+
+def _redact_restricted_daily_episodes(
+    text: str, restricted_resource_refs: frozenset[str]
+) -> str:
+    """Omit members-only channel episode blocks from the read-only Dream staging copy of a daily log."""
+    if not restricted_resource_refs or not text:
+        return text
+    lines = text.splitlines(keepends=True)
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        if line.startswith("## [") and current:
+            sections.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        sections.append(current)
+
+    out_parts: list[str] = []
+    for sec in sections:
+        sec_text = "".join(sec)
+        is_restricted = any(
+            f"Resource: `{ref}`" in sec_text for ref in restricted_resource_refs
+        )
+        if is_restricted:
+            out_parts.append(
+                "## [REDACTED] restricted members-only channel episode omitted from company-wide Dream consolidation\n"
+            )
+        else:
+            out_parts.append(sec_text)
+    return "".join(out_parts)
+
+
 def _prepare_staging_snapshot(
     desk_root: Path,
     staging_dir: Path,
     *,
     last_dream_at_ns: int,
+    allowed_session_thread_keys: frozenset[str] = frozenset(),
+    restricted_resource_refs: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, str], int, dict[str, int], list[str], list[str]]:
-    """Copy live memory and bounded recent sessions into isolated dream_staging without lock nesting."""
+    """Copy live memory and audience-scoped recent sessions into isolated dream_staging without lock nesting."""
     root = desk_root.absolute()
     stage = desk_fs.ensure_private_dir(staging_dir, root_boundary=root)
     mem_stage = desk_fs.ensure_private_dir(stage / "memory", root_boundary=stage)
@@ -473,8 +538,12 @@ def _prepare_staging_snapshot(
 
         for rel, path in _iter_daily_episode_files(root):
             st = os.lstat(path)
-            text = desk_fs.read_text_strict(root, path, label=rel)
-            daily_snapshot.append((rel, text))
+            raw_text = desk_fs.read_text_strict(root, path, label=rel)
+            staged_text = _redact_restricted_daily_episodes(
+                raw_text, restricted_resource_refs
+            )
+            daily_snapshot.append((rel, staged_text))
+            pre_daily_sizes[rel] = len(staged_text.encode("utf-8"))
             if int(st.st_mtime_ns) >= last_dream_at_ns:
                 recent_episodes.append(rel)
 
@@ -488,9 +557,17 @@ def _prepare_staging_snapshot(
                     or not child.name.endswith(".jsonl")
                 ):
                     continue
+                session_key = child.name[:-6]
                 try:
-                    desk_fs.validate_safe_name(child.name[:-6], "session_key")
+                    desk_fs.validate_safe_name(session_key, "session_key")
                 except DomainRefused:
+                    continue
+                # Fail-closed channel scope isolation: never stage members-only or unverified
+                # channel sessions into company-wide Dream consolidation.
+                if (
+                    session_key.startswith("ch_")
+                    and session_key not in allowed_session_thread_keys
+                ):
                     continue
                 try:
                     st = os.lstat(child)
@@ -912,6 +989,7 @@ def _build_dream_prompts(
             "   - Distill contrastive lessons into `memory/procedures/<slug>.md` with mandatory headings: `## When to Use`, `## When NOT to Use`, and `## Procedure`.",
             "   - Keep `MEMORY.md` <= 200 lines and <= 24576 bytes by moving details into `memory/topics/<slug>.md`.",
             "4. Preserve History: NEVER delete historical lessons purely due to age, and ALWAYS preserve explicit Board directives unless superseded by verified episode evidence (demote into `memory/topics/` or mark `[DEPRECATED: <reason> (<ISO-date>)]` instead).",
+            "5. Channel Scope Isolation: Only company-wide sessions and non-restricted shifts are staged. Never persist confidential or members-only channel details into global `MEMORY.md`.",
         ]
     )
     ep_list = ", ".join(f"`{p}`" for p in recent_episodes) or "(none)"
@@ -962,6 +1040,9 @@ class DreamRunner:
         try:
             state = desk_fs.read_dream_state(desk_root)
             last_dream_at_ns = int(state.get("last_dream_at_ns") or 0)
+            allowed_session_keys, restricted_refs = _extract_dream_scope_from_payload(
+                item.payload
+            )
             (
                 baseline_hashes,
                 pre_non_task_bytes,
@@ -969,7 +1050,11 @@ class DreamRunner:
                 recent_episodes,
                 recent_sessions,
             ) = _prepare_staging_snapshot(
-                desk_root, staging_dir, last_dream_at_ns=last_dream_at_ns
+                desk_root,
+                staging_dir,
+                last_dream_at_ns=last_dream_at_ns,
+                allowed_session_thread_keys=allowed_session_keys,
+                restricted_resource_refs=restricted_refs,
             )
 
             dream_binding = _resolve_dream_binding(binding)

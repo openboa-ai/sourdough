@@ -335,6 +335,36 @@ def filter_dream_candidates_outside_lock(
     return eligible, ("eligible" if eligible else last_reason)
 
 
+def _collect_dream_channel_scope(
+    conn: sqlite3.Connection, company_id: str
+) -> tuple[list[str], list[str]]:
+    """Classify company channels so Tier 4 Dreaming only stages company-visible channel context."""
+    rows = conn.execute(
+        "SELECT channel_id, visibility FROM channel WHERE company_id = ?",
+        (company_id,),
+    ).fetchall()
+    allowed_keys: set[str] = set()
+    restricted_refs: set[str] = set()
+    for row in rows:
+        ch_id = str(row["channel_id"] or "").strip()
+        if not ch_id:
+            continue
+        ref = f"channel:{ch_id}"
+        vis = str(row["visibility"] or "members").strip()
+        if vis == "company":
+            allowed_keys.add(
+                desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref=ref,
+                    payload={},
+                    run_id="dream",
+                )
+            )
+        else:
+            restricted_refs.add(ref)
+    return sorted(allowed_keys), sorted(restricted_refs)
+
+
 def commit_first_eligible_dream(
     conn: sqlite3.Connection,
     company_id: str,
@@ -375,6 +405,9 @@ def commit_first_eligible_dream(
         if not agent_ok:
             last_reason = agent_reason
             continue
+        allowed_session_keys, restricted_refs = _collect_dream_channel_scope(
+            conn, company_id
+        )
         publish_event(
             conn,
             company_id,
@@ -390,6 +423,8 @@ def commit_first_eligible_dream(
                 "completed_shifts_since_dream": int(
                     cand.get("completed_shifts_since_dream") or 0
                 ),
+                "allowed_session_thread_keys": allowed_session_keys,
+                "restricted_resource_refs": restricted_refs,
             },
             occurred_at_ns=ts,
         )

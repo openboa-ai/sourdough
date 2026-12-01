@@ -4569,6 +4569,185 @@ class Phase1HardeningTests(unittest.TestCase):
         self.assertEqual([r["approval_id"] for r in remaining], ["apr-pending123"])
         self.assertEqual(remaining[0]["deferred_action"], "trading.order.submit")
 
+    def test_pr213_r11_security_dream_excludes_members_only_channel_sessions_and_episodes(
+        self,
+    ) -> None:
+        """PR #213 R11 (Security): Dream staging excludes members-only channel sessions & redacts restricted daily episodes."""
+        from sourdough.company import dreaming, interactions
+
+        with write_tx(self.conn):
+            priv_ch = interactions.ensure_channel(
+                self.conn,
+                self.cid,
+                kind="project",
+                name="secret-project",
+                visibility="members",
+                members=(self.board_id, self.founder_id),
+                created_by=self.board_id,
+            )
+        priv_cid = str(priv_ch["channel_id"])
+        gen_ch = self.conn.execute(
+            "SELECT channel_id FROM channel WHERE company_id = ? AND visibility = 'company' ORDER BY channel_id LIMIT 1",
+            (self.cid,),
+        ).fetchone()
+        assert gen_ch is not None
+        gen_cid = str(gen_ch["channel_id"])
+
+        gen_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=f"channel:{gen_cid}",
+            payload={},
+            run_id="r",
+        )
+        priv_key = desk_fs.derive_thread_key(
+            topic="message:posted",
+            resource_ref=f"channel:{priv_cid}",
+            payload={},
+            run_id="r",
+        )
+
+        # Seed both a company-wide session and a members-only private channel session + mixed daily log.
+        sessions_dir = desk_fs.ensure_private_dir(
+            self.founder_desk / ".harness" / "sessions", root_boundary=self.founder_desk
+        )
+        (sessions_dir / f"{gen_key}.jsonl").write_text(
+            '{"v":1,"type":"session_header","thread_key":"'
+            + gen_key
+            + '"}\n{"v":1,"type":"turn","seq":1,"final_text":"PUBLIC_FACT_OK"}\n',
+            encoding="utf-8",
+        )
+        (sessions_dir / f"{priv_key}.jsonl").write_text(
+            '{"v":1,"type":"session_header","thread_key":"'
+            + priv_key
+            + '"}\n{"v":1,"type":"turn","seq":1,"final_text":"TOP_SECRET_MEMBERS_ONLY_MARKER"}\n',
+            encoding="utf-8",
+        )
+        daily_content = (
+            f"## [10:00:00Z] message:posted (run:run-pub, status:completed)\n"
+            f"- Event: `ev-1` · Correlation: `c-1` · Resource: `channel:{gen_cid}`\n"
+            f"- Outcome: PUBLIC_EPISODE_OK\n"
+            f"## [10:05:00Z] message:posted (run:run-priv, status:completed)\n"
+            f"- Event: `ev-2` · Correlation: `c-2` · Resource: `channel:{priv_cid}`\n"
+            f"- Outcome: SECRET_DAILY_EPISODE_MARKER\n"
+        )
+        desk_fs.write_private_file(
+            self.founder_desk, "memory/2026-12-01.md", daily_content
+        )
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Index\n- Baseline note\n"
+        )
+
+        allowed_keys, restricted_refs = dreaming._collect_dream_channel_scope(  # noqa: SLF001
+            self.conn, self.cid
+        )
+        self.assertIn(gen_key, allowed_keys)
+        self.assertNotIn(priv_key, allowed_keys)
+        self.assertIn(f"channel:{priv_cid}", restricted_refs)
+        self.assertNotIn(f"channel:{gen_cid}", restricted_refs)
+
+        staged_paths_seen: list[str] = []
+        staged_daily_seen: list[str] = []
+
+        def _inspect_stage(
+            _item: Any, gw: Any, _desk: Any, _binding: Any, _caps: Any
+        ) -> AdapterTurnOutput:
+            listed = gw.call("stage.list", {}, call_id="sl-scope")
+            assert listed.ok
+            staged_paths_seen.extend(e["path"] for e in listed.data["entries"])
+            rd = gw.call(
+                "stage.read", {"path": "memory/2026-12-01.md"}, call_id="sr-daily"
+            )
+            assert rd.ok
+            staged_daily_seen.append(str(rd.data["content"]))
+            return AdapterTurnOutput(status="completed", final_text="Scoped dream done")
+
+        reg = AdapterRegistry()
+        reg.register(ScriptedAdapter(_inspect_stage), name="scripted")
+        desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-dream-scope")
+        dream_item = InboxItem(
+            item_id="inb-ds-1",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="ev-ds-1",
+            topic="system:dream_due",
+            priority_tier=4,
+            resource_ref=f"desk:{self.founder_id}",
+            payload={
+                "event_payload": {
+                    "agent_id": self.founder_id,
+                    "allowed_session_thread_keys": allowed_keys,
+                    "restricted_resource_refs": restricted_refs,
+                }
+            },
+            correlation_id="corr-ds-1",
+            causation_id=None,
+            loop_depth=0,
+            run_id="run-dream-scope",
+            fencing_token=1,
+        )
+        out = DreamRunner().run_dream_shift(
+            item=dream_item,
+            desk=desk,
+            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            adapter_registry=reg,
+            cancel_event=threading.Event(),
+        )
+        self.assertEqual(out.status, "completed")
+        self.assertIn(f".harness/sessions/{gen_key}.jsonl", staged_paths_seen)
+        self.assertNotIn(f".harness/sessions/{priv_key}.jsonl", staged_paths_seen)
+        self.assertEqual(len(staged_daily_seen), 1)
+        self.assertIn("PUBLIC_EPISODE_OK", staged_daily_seen[0])
+        self.assertNotIn("SECRET_DAILY_EPISODE_MARKER", staged_daily_seen[0])
+        # Live daily log on Desk remains 100% untouched.
+        self.assertIn(
+            "SECRET_DAILY_EPISODE_MARKER",
+            (self.founder_desk / "memory" / "2026-12-01.md").read_text(
+                encoding="utf-8"
+            ),
+        )
+
+        # Fail-closed: DreamRunner invoked without allowed_session_thread_keys stages ZERO ch_*.jsonl sessions.
+        staged_fail_closed: list[str] = []
+
+        def _inspect_fc(
+            _item: Any, gw: Any, _desk: Any, _binding: Any, _caps: Any
+        ) -> AdapterTurnOutput:
+            listed = gw.call("stage.list", {}, call_id="sl-fc")
+            assert listed.ok
+            staged_fail_closed.extend(e["path"] for e in listed.data["entries"])
+            return AdapterTurnOutput(status="completed", final_text="Fail closed")
+
+        reg2 = AdapterRegistry()
+        reg2.register(ScriptedAdapter(_inspect_fc), name="scripted")
+        desk2 = LocalDeskHandle.open_for_run(self.founder_desk, "run-dream-fc")
+        fc_item = InboxItem(
+            item_id="inb-ds-2",
+            company_id=self.cid,
+            agent_id=self.founder_id,
+            event_id="ev-ds-2",
+            topic="system:dream_due",
+            priority_tier=4,
+            resource_ref=f"desk:{self.founder_id}",
+            payload={"agent_id": self.founder_id},
+            correlation_id="corr-ds-2",
+            causation_id=None,
+            loop_depth=0,
+            run_id="run-dream-fc",
+            fencing_token=2,
+        )
+        out2 = DreamRunner().run_dream_shift(
+            item=fc_item,
+            desk=desk2,
+            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            adapter_registry=reg2,
+            cancel_event=threading.Event(),
+        )
+        self.assertEqual(out2.status, "completed")
+        self.assertFalse(
+            any(p.startswith(".harness/sessions/ch_") for p in staged_fail_closed),
+            staged_fail_closed,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
