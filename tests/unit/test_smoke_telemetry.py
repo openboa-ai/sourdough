@@ -133,6 +133,45 @@ class SmokeTelemetryTests(unittest.TestCase):
         self.assertEqual(res_codex["adapter"], "codex_cli")
         self.assertEqual(res_codex["provider"], "openai_codex")
         self.assertEqual(res_codex["model"], "gpt-6-luna")
+        self.assertIsNone(res_codex["max_turns_enforced"])
+        self.assertEqual(res_auto["max_turns_enforced"], smoke.DEFAULT_SMOKE_MAX_TURNS)
+
+    def test_max_turns_rejected_when_codex_cli_selected_or_auto_resolved(self) -> None:
+        empty_vault = InMemoryCompanyVault({})
+        # Explicit codex_cli with max_turns fails closed.
+        r_explicit = smoke.run_smoke(
+            adapter="codex_cli",
+            max_turns=3,
+            dry_run=True,
+            vault=empty_vault,
+            cli_ready_fn=lambda: True,
+        )
+        self.assertFalse(r_explicit["ok"])
+        self.assertEqual(r_explicit["adapter"], "codex_cli")
+        self.assertIn("--max-turns", str(r_explicit["error"]))
+
+        # Auto fallback to codex_cli with max_turns also fails closed rather than silently ignoring it.
+        r_auto_cli = smoke.run_smoke(
+            adapter="auto",
+            max_turns=2,
+            dry_run=False,
+            vault=empty_vault,
+            cli_ready_fn=lambda: True,
+        )
+        self.assertFalse(r_auto_cli["ok"])
+        self.assertEqual(r_auto_cli["adapter"], "codex_cli")
+        self.assertIn("--max-turns", str(r_auto_cli["error"]))
+
+        # Explicit company_proxy honors custom max_turns cleanly.
+        r_proxy = smoke.run_smoke(
+            adapter="company_proxy",
+            max_turns=4,
+            dry_run=True,
+            vault=empty_vault,
+            cli_ready_fn=lambda: False,
+        )
+        self.assertTrue(r_proxy["ok"])
+        self.assertEqual(r_proxy["max_turns_enforced"], 4)
 
     def test_missing_credentials_fail_closed_for_each_adapter_mode(self) -> None:
         empty_vault = InMemoryCompanyVault({})

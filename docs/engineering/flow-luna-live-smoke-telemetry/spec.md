@@ -8,7 +8,8 @@ Harden Sourdough's standalone opt-in real-agent smoke runner (`src/sourdough/smo
 
 - **Lightweight default & bounded budgets:**
   - `DEFAULT_SMOKE_MODEL = "gpt-6-luna"` is always pinned explicitly in the agent `RuntimeBinding` (never relying on ambient host defaults).
-  - Turn count (`--max-turns`, default `6`, cap `20`) and initial capital (`--capital-minor`, default `500_000`, cap `10_000_000`) are strictly validated integer bounds.
+  - `--max-turns` (optional integer `1..20`, defaulting to `6` when using `company_proxy`) is enforced strictly on `company_proxy`; specifying `--max-turns` when `codex_cli` is selected (explicitly or via `auto` fallback) fails closed cleanly instead of presenting an unenforced limit.
+  - Initial capital (`--capital-minor`, default `500_000`, cap `10_000_000`) is strictly validated.
 - **Adapter support & fail-closed credential pre-checks:**
   - `--adapter` accepts `auto` (default), `company_proxy`, or `codex_cli`.
   - Explicit `company_proxy` fails closed (`ok: false`) when no CompanyVault API key exists for the normalized provider.

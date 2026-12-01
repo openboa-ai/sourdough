@@ -44,9 +44,9 @@ def _validate_smoke_bounds(
     *,
     adapter: str,
     model: str,
-    max_turns: int,
+    max_turns: int | None,
     capital_minor: int,
-) -> tuple[str, str, int, int]:
+) -> tuple[str, str, int | None, int]:
     clean_adapter = str(adapter or "").strip().lower()
     if clean_adapter not in SUPPORTED_SMOKE_ADAPTERS:
         raise DomainRefused(
@@ -55,7 +55,9 @@ def _validate_smoke_bounds(
     clean_model = str(model or "").strip()
     if not clean_model or len(clean_model) > 128:
         raise DomainRefused("Smoke model must be a non-empty string (<= 128 chars)")
-    if type(max_turns) is not int or max_turns < 1 or max_turns > MAX_SMOKE_TURNS_CAP:
+    if max_turns is not None and (
+        type(max_turns) is not int or max_turns < 1 or max_turns > MAX_SMOKE_TURNS_CAP
+    ):
         raise DomainRefused(
             f"max_turns must be an integer in 1..{MAX_SMOKE_TURNS_CAP}, got {max_turns!r}"
         )
@@ -173,7 +175,7 @@ def run_smoke(
     model: str = DEFAULT_SMOKE_MODEL,
     adapter: str = DEFAULT_SMOKE_ADAPTER,
     dry_run: bool = False,
-    max_turns: int = DEFAULT_SMOKE_MAX_TURNS,
+    max_turns: int | None = None,
     capital_minor: int = DEFAULT_SMOKE_CAPITAL_MINOR,
     vault: CompanyVault | None = None,
     adapter_registry: AdapterRegistry | None = None,
@@ -215,6 +217,23 @@ def run_smoke(
             "model": clean_model,
         }
 
+    if resolved_adapter != "company_proxy" and clean_max_turns is not None:
+        return {
+            "ok": False,
+            "error": (
+                f"--max-turns is only enforced by the 'company_proxy' adapter and is "
+                f"unsupported for {resolved_adapter!r}. Omit --max-turns for {resolved_adapter!r}."
+            ),
+            "adapter": resolved_adapter,
+            "provider": resolved_provider,
+            "model": clean_model,
+        }
+    effective_proxy_max_turns = (
+        (clean_max_turns if clean_max_turns is not None else DEFAULT_SMOKE_MAX_TURNS)
+        if resolved_adapter == "company_proxy"
+        else None
+    )
+
     sock_tmp_base = "/tmp" if Path("/tmp").is_dir() else None
     with (
         tempfile.TemporaryDirectory(prefix="sourdough-smoke-") as tmp,
@@ -252,6 +271,7 @@ def run_smoke(
                 "adapter": resolved_adapter,
                 "provider": resolved_provider,
                 "model": clean_model,
+                "max_turns_enforced": effective_proxy_max_turns,
                 "company_id": cid,
                 "founder_id": founder_id,
                 "input_tokens": 0,
@@ -273,7 +293,7 @@ def run_smoke(
             enable_trading_domain=False,
             start_control_plane=False,
             start_llm_proxy=(resolved_adapter == "company_proxy"),
-            proxy_max_turns=clean_max_turns,
+            proxy_max_turns=effective_proxy_max_turns,
             max_parallel_agents=1,
         )
         svc.start(run_background_loop=False)
@@ -422,6 +442,7 @@ def run_smoke(
                 "adapter": resolved_adapter,
                 "provider": resolved_provider,
                 "model": clean_model,
+                "max_turns_enforced": effective_proxy_max_turns,
                 "checks": checks,
                 "shifts": shifts,
                 "memory_md_indexed": memory_md_indexed,
@@ -455,7 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider", default=None)
     parser.add_argument("--model", default=DEFAULT_SMOKE_MODEL)
-    parser.add_argument("--max-turns", type=int, default=DEFAULT_SMOKE_MAX_TURNS)
+    parser.add_argument(
+        "--max-turns",
+        type=int,
+        default=None,
+        help="Max model turns per shift (company_proxy only; defaults to 6).",
+    )
     parser.add_argument(
         "--capital-minor", type=int, default=DEFAULT_SMOKE_CAPITAL_MINOR
     )
@@ -470,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         model=str(args.model),
         adapter=str(args.adapter),
         dry_run=bool(args.dry_run),
-        max_turns=int(args.max_turns),
+        max_turns=args.max_turns,
         capital_minor=int(args.capital_minor),
     )
     print(json.dumps(result, sort_keys=True, indent=2), flush=True)
