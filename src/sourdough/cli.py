@@ -400,6 +400,7 @@ def _cmd_export_bundle(args: argparse.Namespace) -> int:
         company_id=args.company_id,
         output_path=Path(args.output),
         include_curated_memory=bool(args.include_curated_memory),
+        lease_dir=Path(args.lease_dir) if args.lease_dir else None,
     )
     print(json.dumps({"ok": True, **summary}, sort_keys=True), flush=True)
     return 0
@@ -546,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Opt in to exporting company-scoped curated memory (MEMORY.md and memory/{topics,procedures}/*.md)",
     )
+    p_exp.add_argument("--lease-dir", default=None)
     p_exp.set_defaults(func=_cmd_export_bundle)
 
     p_imp = sub.add_parser(

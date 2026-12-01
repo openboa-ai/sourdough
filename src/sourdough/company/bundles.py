@@ -220,6 +220,12 @@ def _collect_agent_curated_memory(
             )
             exported[rel] = text.encode("utf-8")
 
+        post_manifest = _read_scope_manifest_strict(abs_root)
+        if post_manifest != scope_manifest:
+            raise DomainRefused(
+                f"Desk scope manifest for {agent_id!r} changed concurrently during curated memory export"
+            )
+
     return exported
 
 

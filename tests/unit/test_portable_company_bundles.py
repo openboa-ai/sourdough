@@ -881,6 +881,19 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                 )
             self.assertFalse((root / "expiring_widened.zip").exists())
 
+            # 5) Export refuses to race with an active resident writer holding the store WriterLease!
+            live_lease_dir = root / "live_export_leases"
+            with hold_company_writer(src_store, cid, lease_directory=live_lease_dir):
+                with self.assertRaises(LeaseLost):
+                    export_company_bundle_store(
+                        store_path=src_store,
+                        company_id=cid,
+                        output_path=root / "raced_export.zip",
+                        include_curated_memory=True,
+                        lease_dir=live_lease_dir,
+                    )
+            self.assertFalse((root / "raced_export.zip").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

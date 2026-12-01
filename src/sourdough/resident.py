@@ -838,9 +838,10 @@ def export_company_bundle_store(
     company_id: str,
     output_path: Path,
     include_curated_memory: bool = False,
+    lease_dir: Path | None = None,
     vault: CompanyVault | None = None,
 ) -> dict[str, Any]:
-    """Read-only export of a company's portable template bundle from an existing store."""
+    """Cross-process serialized export of a company's portable template bundle from an existing store."""
     resolved = store_path.absolute()
     if not resolved.exists() or resolved.is_symlink() or not resolved.is_file():
         raise DomainRefused(f"Company store SQLite file not found: {resolved}")
@@ -857,15 +858,18 @@ def export_company_bundle_store(
             f"Bundle output path must lie outside the source store directory: {out_target}"
         )
     effective_vault = vault or CompanyVault(use_keychain=False)
-    with scoped_reader(resolved) as conn:
-        return bundles.export_company_bundle(
-            conn,
-            company_id,
-            store_dir=resolved.parent,
-            output_path=out_target,
-            include_curated_memory=include_curated_memory,
-            vault=effective_vault,
-        )
+    # Acquire the exclusive cross-process WriterLease before snapshotting SQLite, artifacts,
+    # and Desk scope manifests so no concurrent resident writer can interleave private notes.
+    with hold_company_writer(resolved, company_id, lease_directory=lease_dir):
+        with scoped_reader(resolved) as conn:
+            return bundles.export_company_bundle(
+                conn,
+                company_id,
+                store_dir=resolved.parent,
+                output_path=out_target,
+                include_curated_memory=include_curated_memory,
+                vault=effective_vault,
+            )
 
 
 def import_company_bundle_store(
