@@ -65,6 +65,7 @@ def vault_has_provider_key(vault: CompanyVault, provider: str) -> bool:
             try:
                 if has_secret_fn(ref):
                     return True
+                continue
             except Exception:  # noqa: BLE001
                 pass
         try:

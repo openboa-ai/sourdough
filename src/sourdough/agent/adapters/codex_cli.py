@@ -75,8 +75,8 @@ def confinement_arguments() -> list[str]:
         "-c",
         (
             f'permissions.{profile}.filesystem={{":root"="deny",":minimal"="read",'
-            f'":workspace_roots"={{"."="read",".harness/sessions"="deny",'
-            f'".harness/logs"="deny",".harness/versions"="deny",'
+            f'":workspace_roots"={{"."="read","memory"="deny",".harness"="deny",'
+            f'".harness/sessions"="deny",".harness/logs"="deny",".harness/versions"="deny",'
             f'".harness/runtime"="deny",".harness/scratch"="deny"}}}}'
         ),
         "-c",

@@ -225,8 +225,16 @@ def _read_staged_session(
 class _StagingGatewayClient:
     """In-process GatewayClient exposing ONLY stage.{read,write,list,delete} against dream_staging."""
 
-    def __init__(self, staging_dir: Path) -> None:
+    def __init__(
+        self,
+        staging_dir: Path,
+        *,
+        cancel_event: threading.Event | None = None,
+        preempt_check: Callable[[], bool] | None = None,
+    ) -> None:
         self._staging_dir = staging_dir.absolute()
+        self._cancel_event = cancel_event
+        self._preempt_check = preempt_check
 
     @property
     def staging_dir(self) -> Path:
@@ -244,6 +252,17 @@ class _StagingGatewayClient:
         idempotency_key: str | None = None,
     ) -> GatewayResponse:
         _ = idempotency_key
+        if (self._cancel_event is not None and self._cancel_event.is_set()) or (
+            self._preempt_check is not None and self._preempt_check()
+        ):
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            return GatewayResponse(
+                ok=False,
+                call_id=call_id,
+                code="paused",
+                error_message="Dream shift preempted by higher-priority company work",
+            )
         clean_action = (action or "").strip()
         arg_map = dict(args or {})
         try:
@@ -1033,15 +1052,19 @@ class DreamRunner:
         cancel_event: threading.Event,
         now_ns: int | None = None,
         scrub_fn: Callable[[str], tuple[str, int]] | None = None,
+        preempt_check: Callable[[], bool] | None = None,
     ) -> RunOutcome:
-        if cancel_event.is_set():
+        if cancel_event.is_set() or (preempt_check is not None and preempt_check()):
+            cancel_event.set()
             return RunOutcome(
                 status="interrupted",
                 input_tokens=0,
                 cached_input_tokens=0,
                 output_tokens=0,
                 cost_minor=0,
-                error_code="dream_interrupted",
+                error_code="dream_preempted"
+                if (preempt_check is not None and preempt_check())
+                else "dream_interrupted",
             )
 
         ts = now_ns if now_ns is not None else time_ns()
@@ -1085,7 +1108,11 @@ class DreamRunner:
                     error_code=str(exc),
                 )
 
-            staging_gw = _StagingGatewayClient(staging_dir)
+            staging_gw = _StagingGatewayClient(
+                staging_dir,
+                cancel_event=cancel_event,
+                preempt_check=preempt_check,
+            )
             capabilities = staging_gw.list_capabilities()
             dream_sys, dream_user = _build_dream_prompts(
                 last_dream_at_ns=last_dream_at_ns,
@@ -1114,7 +1141,10 @@ class DreamRunner:
                 ),
             )
 
-            if cancel_event.is_set() or turn.status == "interrupted":
+            preempted = preempt_check is not None and preempt_check()
+            if preempted:
+                cancel_event.set()
+            if cancel_event.is_set() or turn.status == "interrupted" or preempted:
                 return RunOutcome(
                     status="interrupted",
                     input_tokens=max(0, int(turn.input_tokens)),
@@ -1122,7 +1152,11 @@ class DreamRunner:
                     output_tokens=max(0, int(turn.output_tokens)),
                     cost_minor=max(0, int(turn.cost_minor)),
                     currency=turn.currency,
-                    error_code=turn.error_code or "dream_interrupted",
+                    error_code=(
+                        "dream_preempted"
+                        if preempted
+                        else (turn.error_code or "dream_interrupted")
+                    ),
                     tool_calls_made=max(0, int(turn.tool_calls_made)),
                     actual_model=dream_binding.model,
                     actual_provider=dream_binding.provider,

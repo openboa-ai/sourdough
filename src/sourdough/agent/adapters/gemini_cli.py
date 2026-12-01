@@ -59,7 +59,7 @@ _MAX_CLI_PROMPT_BYTES = 100_000
 def _bound_cli_prompt_bytes(
     prompt: str, *, max_bytes: int = _MAX_CLI_PROMPT_BYTES
 ) -> str:
-    """Bound CLI -p argument byte length below OS ARG_MAX without splitting UTF-8 characters."""
+    """Bound a standalone prompt string below max_bytes without splitting UTF-8 characters."""
     encoded = prompt.encode("utf-8")
     if len(encoded) <= max_bytes:
         return prompt
@@ -75,6 +75,81 @@ def _bound_cli_prompt_bytes(
         else ""
     )
     return f"{head}{marker}{tail}"
+
+
+def _build_bounded_cli_prompt(
+    *,
+    system_prompt: str,
+    prior_messages: tuple[dict[str, Any], ...],
+    user_prompt: str,
+    max_bytes: int = _MAX_CLI_PROMPT_BYTES,
+) -> str:
+    """Assemble a CLI -p prompt <= max_bytes that ALWAYS preserves the full system_prompt and current request.
+
+    Trims or omits older resumed history first; explicitly raises DomainRefused if the system prompt
+    plus complete current request alone exceed max_bytes rather than silently dropping instructions.
+    """
+    full_resumed = format_resumed_prompt(prior_messages, user_prompt)
+    candidate_full = f"{system_prompt}\n\n{full_resumed}"
+    if len(candidate_full.encode("utf-8")) <= max_bytes:
+        return candidate_full
+
+    current_section = (
+        f"## Current Turn\n{user_prompt}" if prior_messages else user_prompt
+    )
+    mandatory = f"{system_prompt}\n\n{current_section}"
+    if len(mandatory.encode("utf-8")) > max_bytes:
+        raise DomainRefused("prompt_exceeds_cli_arg_limit")
+
+    if not prior_messages:
+        return mandatory
+
+    ref_msgs: list[dict[str, Any]] = []
+    hist_msgs: list[dict[str, Any]] = []
+    for msg in prior_messages:
+        content = str(msg.get("content") or "").strip()
+        if msg.get("_sourdough_memory_reference") is True or content.startswith(
+            "<!-- sourdough:memory_index_reference -->"
+        ):
+            ref_msgs.append(msg)
+        else:
+            hist_msgs.append(msg)
+
+    trim_notice = {
+        "role": "system",
+        "content": "[PRIOR_HISTORY_TRIMMED_FOR_CLI_ARG_LIMIT]",
+    }
+
+    # Try keeping reference blocks + as many newest transcript messages as fit (chronological order).
+    for include_refs in (True, False):
+        base_refs = ref_msgs if include_refs else []
+        kept_tail: list[dict[str, Any]] = []
+        for msg in reversed(hist_msgs):
+            trial_prior = (*base_refs, trim_notice, *reversed(kept_tail), msg)
+            trial_prompt = (
+                f"{system_prompt}\n\n{format_resumed_prompt(trial_prior, user_prompt)}"
+            )
+            if len(trial_prompt.encode("utf-8")) <= max_bytes:
+                kept_tail.append(msg)
+            else:
+                break
+        if kept_tail:
+            kept_tail.reverse()
+            final_prior = (*base_refs, trim_notice, *kept_tail)
+            return (
+                f"{system_prompt}\n\n{format_resumed_prompt(final_prior, user_prompt)}"
+            )
+        if include_refs and base_refs:
+            trial_refs_only = (*base_refs, trim_notice)
+            trial_prompt = f"{system_prompt}\n\n{format_resumed_prompt(trial_refs_only, user_prompt)}"
+            if len(trial_prompt.encode("utf-8")) <= max_bytes:
+                return trial_prompt
+
+    # Only mandatory current turn + trim notice (if notice fits); never alter system_prompt or user_prompt.
+    notice_only = f"{system_prompt}\n\n[PRIOR_HISTORY_TRIMMED_FOR_CLI_ARG_LIMIT]\n\n{current_section}"
+    if len(notice_only.encode("utf-8")) <= max_bytes:
+        return notice_only
+    return mandatory
 
 
 def _parse_loopback_proxy_url(url: str) -> tuple[str, int, str]:
@@ -341,6 +416,9 @@ def build_seatbelt_profile(
     resolved_harness_sessions = (resolved_desk / ".harness" / "sessions").resolve()
     resolved_harness_logs = (resolved_desk / ".harness" / "logs").resolve()
     resolved_harness_versions = (resolved_desk / ".harness" / "versions").resolve()
+    resolved_scope_manifest = (
+        resolved_desk / ".harness" / "scope_manifest.json"
+    ).resolve()
     resolved_other_cli_runtime = (
         resolved_desk / ".harness" / "runtime" / "codex"
     ).resolve()
@@ -404,6 +482,8 @@ def build_seatbelt_profile(
     (subpath "{_escape_sbpl_path(resolved_skills_dir)}")
 )
 (deny file-read* file-write*
+    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
+    (literal "{_escape_sbpl_path(resolved_scope_manifest)}")
     (subpath "{_escape_sbpl_path(resolved_harness_sessions)}")
     (subpath "{_escape_sbpl_path(resolved_harness_logs)}")
     (subpath "{_escape_sbpl_path(resolved_harness_versions)}")
@@ -501,6 +581,7 @@ def _wrap_sandboxed_command(
         if not bwrap:
             return None
         resolved_desk = desk_root.resolve()
+        resolved_memory = ensure_private_dir(resolved_desk / "memory").resolve()
         resolved_harness = ensure_private_dir(resolved_desk / ".harness").resolve()
         resolved_scratch = scratch_dir.resolve()
         resolved_home = gemini_home.resolve()
@@ -543,6 +624,8 @@ def _wrap_sandboxed_command(
             str(resolved_desk),
             "--tmpfs",
             str(resolved_harness),
+            "--tmpfs",
+            str(resolved_memory),
             "--bind",
             str(resolved_scratch),
             str(resolved_scratch),
@@ -662,8 +745,17 @@ class GeminiCliAdapter:
             if isinstance(raw_scratch, Path)
             else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
-        resumed_user = format_resumed_prompt(prior_messages, user_prompt)
-        full_prompt = _bound_cli_prompt_bytes(f"{system_prompt}\n\n{resumed_user}")
+        try:
+            full_prompt = _build_bounded_cli_prompt(
+                system_prompt=system_prompt,
+                prior_messages=prior_messages,
+                user_prompt=user_prompt,
+            )
+        except DomainRefused as exc:
+            return AdapterTurnOutput(
+                status="fatal_error",
+                error_code=str(exc) or "prompt_exceeds_cli_arg_limit",
+            )
         scoped_prefix = (
             f"/v1/gemini/{urllib.parse.quote(item.company_id, safe='')}"
             f"/{urllib.parse.quote(item.agent_id, safe='')}"

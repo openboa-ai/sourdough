@@ -5483,6 +5483,194 @@ class Phase1HardeningTests(unittest.TestCase):
         self.assertFalse(ok_c)
         self.assertEqual(reason_c, "memory_file_count_exceeded")
 
+    def test_pr213_r14_dream_preemption_gemini_prompt_vault_cache_and_cli_memory_denial(
+        self,
+    ) -> None:
+        """PR #213 R14 (3x P2 + Security P2): Tier 0-3 preempts active Dreams, Gemini preserves current request, Vault honors cached negative checks, and CLI sandboxes deny direct memory/ reads."""
+        from sourdough.agent.adapters.codex_cli import confinement_arguments
+        from sourdough.agent.adapters.gemini_cli import (
+            _build_bounded_cli_prompt,
+            build_seatbelt_profile,
+        )
+        from sourdough.company.llm_proxy import vault_has_provider_key
+
+        # 1. P2 (dreamer/inbox): Tier 0 work arriving during active Dream shift preempts & discards staging without committing!
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Original Memory\n"
+        )
+        t0 = time_ns()
+        dream_stage_called = {"n": 0}
+
+        def _dream_script(
+            _item: InboxItem, gw: Any, _d: Any, _b: Any, _c: Any
+        ) -> AdapterTurnOutput:
+            dream_stage_called["n"] += 1
+            w = gw.call(
+                "stage.write",
+                {"path": "MEMORY.md", "content": "# Premature Dream Commit\n"},
+                call_id="c-dr-pre-1",
+            )
+            self.assertTrue(w.ok)
+            # While the Dream is still running, an urgent Tier 0 item arrives in the company inbox!
+            with write_tx(self.conn):
+                ev_hi = events.publish_event(
+                    self.conn,
+                    self.cid,
+                    topic="message:posted",
+                    producer_domain="core",
+                    actor_id=self.board_id,
+                    resource_ref="company:urgent",
+                    target_ids=(self.founder_id,),
+                    correlation_id="c-r14-urgent",
+                    payload={"body": "urgent tier 0 work"},
+                    occurred_at_ns=t0 + 5,
+                )
+                inbox.enqueue_inbox_item(
+                    self.conn,
+                    self.cid,
+                    agent_id=self.founder_id,
+                    event_id=ev_hi["event_id"],
+                    topic="message:posted",
+                    priority_tier=0,
+                    resource_ref="company:urgent",
+                    payload={"body": "urgent tier 0 work"},
+                    correlation_id="c-r14-urgent",
+                    now_ns=t0 + 5,
+                )
+            return AdapterTurnOutput(status="completed", final_text="Tried to commit")
+
+        reg = AdapterRegistry()
+        reg.register(ScriptedAdapter(_dream_script), name="company_proxy")
+        reg.register(ScriptedAdapter(_dream_script), name="openai_api")
+        disp = inbox.CompanyDispatcher(
+            conn=self.conn,
+            company_id=self.cid,
+            gateway=self.gateway,
+            runner=AgentRunner(registry=reg),
+            desk_opener=LocalDeskHandle.open_for_run,
+            vault=self.vault,
+            store_dir=self.root,
+        )
+        with write_tx(self.conn):
+            ev_dr = events.publish_event(
+                self.conn,
+                self.cid,
+                topic="system:dream_due",
+                producer_domain="core",
+                actor_id=self.board_id,
+                resource_ref=f"desk:{self.founder_id}",
+                target_ids=(self.founder_id,),
+                correlation_id="c-r14-dream",
+                payload={"agent_id": self.founder_id},
+                occurred_at_ns=t0,
+            )
+            inbox.enqueue_inbox_item(
+                self.conn,
+                self.cid,
+                agent_id=self.founder_id,
+                event_id=ev_dr["event_id"],
+                topic="system:dream_due",
+                priority_tier=4,
+                resource_ref=f"desk:{self.founder_id}",
+                payload={"agent_id": self.founder_id},
+                correlation_id="c-r14-dream",
+                now_ns=t0,
+            )
+        stepped = disp.step(agent_id=self.founder_id, now_ns=t0 + 1)
+        assert stepped is not None
+        _dr_item, dr_outcome = stepped
+        self.assertEqual(dream_stage_called["n"], 1)
+        self.assertEqual(dr_outcome.status, "interrupted")
+        self.assertEqual(dr_outcome.error_code, "dream_preempted")
+        # Live MEMORY.md MUST remain untouched because staging was discarded on preemption!
+        self.assertEqual(
+            (self.founder_desk / "MEMORY.md").read_text(encoding="utf-8"),
+            "# Original Memory\n",
+        )
+
+        # 2. P2 (gemini_cli): bounding trims prior history ONLY and preserves the entire current request, or rejects explicitly if current request alone exceeds max_bytes!
+        sys_p = "SYSTEM_GOVERNANCE_RULES"
+        prior = tuple(
+            {"role": "user", "content": f"old-turn-{i}: " + ("H" * 6000)}
+            for i in range(12)
+        )
+        current_req = (
+            "Inbox Event: message:posted\n"
+            "CRITICAL_INSTRUCTION: DO NOT EXECUTE ANY ORDERS.\n"
+            + ("PAYLOAD_DATA " * 4800)
+        )
+        bounded = _build_bounded_cli_prompt(
+            system_prompt=sys_p,
+            prior_messages=prior,
+            user_prompt=current_req,
+            max_bytes=100_000,
+        )
+        self.assertLessEqual(len(bounded.encode("utf-8")), 100_000)
+        self.assertIn(sys_p, bounded)
+        self.assertIn("## Current Turn", bounded)
+        self.assertIn("CRITICAL_INSTRUCTION: DO NOT EXECUTE ANY ORDERS.", bounded)
+        self.assertIn(current_req, bounded)
+
+        oversized_current = "INSTRUCTION: STOP\n" + ("X" * 105_000)
+        with self.assertRaises(DomainRefused):
+            _build_bounded_cli_prompt(
+                system_prompt=sys_p,
+                prior_messages=prior,
+                user_prompt=oversized_current,
+                max_bytes=100_000,
+            )
+
+        # 3. P2 (llm_proxy): vault_has_provider_key honors cached False from has_secret() without falling back to resolve_secret()!
+        class _CountingVault:
+            def __init__(self) -> None:
+                self.has_calls: list[str] = []
+                self.resolve_calls: list[str] = []
+
+            def has_secret(self, ref: str) -> bool:
+                self.has_calls.append(ref)
+                return ref == "envref:OPENAI_API_KEY"
+
+            def resolve_secret(self, ref: str) -> Any:
+                self.resolve_calls.append(ref)
+                raise DomainRefused(f"should not resolve {ref}")
+
+        cv = _CountingVault()
+        self.assertTrue(vault_has_provider_key(cv, "openai"))  # type: ignore[arg-type]
+        self.assertEqual(
+            cv.has_calls, ["keychain:openai_api_key", "envref:OPENAI_API_KEY"]
+        )
+        self.assertEqual(cv.resolve_calls, [])
+
+        class _AllMissingVault:
+            def __init__(self) -> None:
+                self.resolve_calls: int = 0
+
+            def has_secret(self, _ref: str) -> bool:
+                return False
+
+            def resolve_secret(self, _ref: str) -> Any:
+                self.resolve_calls += 1
+                raise DomainRefused("missing")
+
+        mv = _AllMissingVault()
+        self.assertFalse(vault_has_provider_key(mv, "openai"))  # type: ignore[arg-type]
+        self.assertEqual(mv.resolve_calls, 0)
+
+        # 4. Security P2 (codex_cli + gemini_cli): OS sandbox denies direct filesystem reads of memory/ and .harness/!
+        codex_flags = " ".join(confinement_arguments())
+        self.assertIn('"memory"="deny"', codex_flags)
+        self.assertIn('".harness"="deny"', codex_flags)
+        sbpl = build_seatbelt_profile(
+            executable="/usr/bin/true",
+            desk_root=self.founder_desk,
+            scratch_dir=self.founder_desk / ".harness" / "scratch" / "r14",
+            gemini_home=self.founder_desk / ".harness" / "runtime" / "gemini",
+            bridge_socket=self.root / "gw.sock",
+            proxy_port=45678,
+        )
+        deny_rw_idx = sbpl.index("(deny file-read* file-write*")
+        self.assertIn(str((self.founder_desk / "memory").resolve()), sbpl[deny_rw_idx:])
+
 
 if __name__ == "__main__":
     unittest.main()

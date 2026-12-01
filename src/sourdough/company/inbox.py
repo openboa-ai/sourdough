@@ -1054,6 +1054,51 @@ class CompanyDispatcher:
             )
             renew_thread.start()
 
+        dream_preempt_thread: threading.Thread | None = None
+        dream_preempt_check: Callable[[], bool] | None = None
+        if item.topic == "system:dream_due":
+
+            def _has_dream_preemption() -> bool:
+                with self._db_lock:
+                    if is_paused(self._conn, self._company_id, "company:all"):
+                        return True
+                    if is_paused(
+                        self._conn, self._company_id, f"agent:{item.agent_id}"
+                    ):
+                        return True
+                    hi_row = self._conn.execute(
+                        """SELECT 1
+                             FROM inbox
+                            WHERE company_id = ?
+                              AND state IN ('queued', 'running', 'batched')
+                              AND priority_tier IN (0, 1, 2, 3)
+                            LIMIT 1""",
+                        (self._company_id,),
+                    ).fetchone()
+                    return hi_row is not None
+
+            dream_preempt_check = _has_dream_preemption
+
+            def _dream_preempt_watch_loop() -> None:
+                while not renew_stop.wait(0.1):
+                    if renew_stop.is_set():
+                        return
+                    try:
+                        if _has_dream_preemption():
+                            cancel_fn = getattr(self._runner, "cancel_run", None)
+                            if callable(cancel_fn):
+                                cancel_fn(item.run_id)
+                            return
+                    except Exception:  # noqa: BLE001
+                        return
+
+            dream_preempt_thread = threading.Thread(
+                target=_dream_preempt_watch_loop,
+                name=f"sourdough-dream-preempt-{item.run_id}",
+                daemon=True,
+            )
+            dream_preempt_thread.start()
+
         outcome: RunOutcome | None = None
         try:
             if desk_path is None:
@@ -1067,7 +1112,16 @@ class CompanyDispatcher:
                 )
             else:
                 desk = self._desk_opener(desk_path, item.run_id)
-                outcome = self._runner.run_item(item, gw_client, desk, binding)
+                if dream_preempt_check is not None:
+                    outcome = self._runner.run_item(
+                        item,
+                        gw_client,
+                        desk,
+                        binding,
+                        preempt_check=dream_preempt_check,
+                    )
+                else:
+                    outcome = self._runner.run_item(item, gw_client, desk, binding)
         except Exception as exc:  # noqa: BLE001
             log_scrubbed(
                 _LOGGER,
@@ -1091,6 +1145,8 @@ class CompanyDispatcher:
             renew_stop.set()
             if renew_thread is not None:
                 renew_thread.join(timeout=2.0)
+            if dream_preempt_thread is not None:
+                dream_preempt_thread.join(timeout=2.0)
             if outcome is None:
                 outcome = RunOutcome(
                     status="interrupted",

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..errors import DomainRefused
@@ -162,6 +162,8 @@ class AgentRunner:
         gateway: GatewayClient,
         desk: DeskHandle,
         binding: RuntimeBinding,
+        *,
+        preempt_check: Callable[[], bool] | None = None,
     ) -> RunOutcome:
         cancel_event = threading.Event()
         with self._lock:
@@ -175,6 +177,7 @@ class AgentRunner:
                     binding=binding,
                     adapter_registry=self._registry,
                     cancel_event=cancel_event,
+                    preempt_check=preempt_check,
                 )
 
             stable_prefix, _raw_prefix_hash = desk.materialize_prefix()

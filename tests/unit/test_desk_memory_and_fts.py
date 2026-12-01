@@ -944,10 +944,12 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         self.assertEqual(len(claimed_item.bundled_events), 1)
 
     def test_os_sandbox_write_denial_codex_seatbelt_and_bwrap(self) -> None:
-        # 1. Codex CLI confinement denies .harness internals and keeps workspace root read-only.
+        # 1. Codex CLI confinement denies memory/ and .harness internals while keeping AGENTS.md/MEMORY.md/skills readable.
         codex_args = " ".join(confinement_arguments())
         self.assertIn('"."="read"', codex_args)
         for denied in (
+            '"memory"="deny"',
+            '".harness"="deny"',
             '".harness/sessions"="deny"',
             '".harness/logs"="deny"',
             '".harness/versions"="deny"',
@@ -982,6 +984,9 @@ class TestDeskMemoryAndFts(unittest.TestCase):
             sb_file = desk.scratch_dir / "test.sb"
             sb_file.write_text(sbpl, encoding="utf-8")
             (self.founder_desk / "MEMORY.md").write_text("ok", encoding="utf-8")
+            (self.founder_desk / "memory" / "topics" / "priv.md").write_text(
+                "private-secret\n", encoding="utf-8"
+            )
             (self.founder_desk / ".harness" / "sessions" / "s.jsonl").write_text(
                 "secret\n", encoding="utf-8"
             )
@@ -997,11 +1002,12 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 "        raise SystemExit(f'UNBLOCKED_WRITE:{wp}')\n"
                 "    except PermissionError:\n"
                 "        pass\n"
-                "try:\n"
-                "    (root / '.harness' / 'sessions' / 's.jsonl').read_text()\n"
-                "    raise SystemExit('UNBLOCKED_SESSION_READ')\n"
-                "except PermissionError:\n"
-                "    pass\n"
+                "for rp in (root / '.harness' / 'sessions' / 's.jsonl', root / 'memory' / 'topics' / 'priv.md'):\n"
+                "    try:\n"
+                "        rp.read_text()\n"
+                "        raise SystemExit(f'UNBLOCKED_READ:{rp}')\n"
+                "    except PermissionError:\n"
+                "        pass\n"
             )
             proc = subprocess.run(
                 [str(_SEATBELT_BIN), "-f", str(sb_file), sys.executable, "-c", probe],
@@ -1033,10 +1039,11 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 bridge_socket=self.root / "gw.sock",
             )
         assert wrapped is not None
-        tmpfs_idx = wrapped.index("--tmpfs")
-        self.assertEqual(
-            wrapped[tmpfs_idx + 1], str((self.founder_desk / ".harness").resolve())
-        )
+        tmpfs_indices = [i for i, tok in enumerate(wrapped) if tok == "--tmpfs"]
+        tmpfs_targets = [wrapped[i + 1] for i in tmpfs_indices]
+        tmpfs_idx = max(tmpfs_indices)
+        self.assertIn(str((self.founder_desk / ".harness").resolve()), tmpfs_targets)
+        self.assertIn(str((self.founder_desk / "memory").resolve()), tmpfs_targets)
         bind_indices = [i for i, tok in enumerate(wrapped) if tok == "--bind"]
         self.assertEqual(len(bind_indices), 2)
         self.assertGreater(bind_indices[0], tmpfs_idx)
