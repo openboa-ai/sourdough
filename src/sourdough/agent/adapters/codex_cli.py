@@ -249,7 +249,7 @@ class CodexCliAdapter:
                     tool_calls_made=bridge.tool_calls_made,
                 )
 
-            in_tok, cached_tok, out_tok, final_text, explicit_status = (
+            in_tok, cached_tok, out_tok, final_text, explicit_status, ndjson_error = (
                 self._parse_ndjson(list(proc_res.stdout_lines))
             )
             cost_minor = estimate_model_cost_minor(
@@ -281,9 +281,11 @@ class CodexCliAdapter:
                     tool_calls_made=bridge.tool_calls_made,
                 )
             if proc_res.returncode != 0:
-                err = (proc_res.stderr_text.strip() or f"exit_{proc_res.returncode}")[
-                    :200
-                ]
+                err = (
+                    proc_res.stderr_text.strip()
+                    or ndjson_error
+                    or f"exit_{proc_res.returncode}"
+                )[:200]
                 return AdapterTurnOutput(
                     status="transient_error",
                     final_text=final_text,
@@ -306,12 +308,37 @@ class CodexCliAdapter:
             )
 
     @staticmethod
-    def _parse_ndjson(lines: list[str]) -> tuple[int, int, int, str, str | None]:
+    def _extract_error_message(raw_msg: str) -> str:
+        cleaned = raw_msg.strip()
+        if cleaned.startswith("{"):
+            try:
+                parsed = json.loads(cleaned)
+                if isinstance(parsed, dict):
+                    inner = parsed.get("error")
+                    if isinstance(inner, dict):
+                        inner_msg = inner.get("message")
+                        inner_code = inner.get("code")
+                        if isinstance(inner_msg, str) and inner_msg.strip():
+                            if isinstance(inner_code, str) and inner_code.strip():
+                                return f"{inner_code.strip()}: {inner_msg.strip()}"
+                            return inner_msg.strip()
+                    top_msg = parsed.get("message")
+                    if isinstance(top_msg, str) and top_msg.strip():
+                        return top_msg.strip()
+            except json.JSONDecodeError:
+                pass
+        return cleaned
+
+    @staticmethod
+    def _parse_ndjson(
+        lines: list[str],
+    ) -> tuple[int, int, int, str, str | None, str]:
         input_tokens = 0
         cached_input_tokens = 0
         output_tokens = 0
         final_text = ""
         explicit_status: str | None = None
+        ndjson_error = ""
         for raw in lines:
             text = raw.strip()
             if not text:
@@ -325,6 +352,15 @@ class CodexCliAdapter:
                 continue
             if event.get("status") in ("completed", "waiting"):
                 explicit_status = str(event["status"])
+            ev_type = event.get("type")
+            if ev_type == "turn.failed" and isinstance(event.get("error"), dict):
+                err_msg = event["error"].get("message")
+                if isinstance(err_msg, str) and err_msg.strip():
+                    ndjson_error = CodexCliAdapter._extract_error_message(err_msg)
+            elif ev_type == "error" and isinstance(event.get("message"), str):
+                err_msg = event["message"]
+                if err_msg.strip():
+                    ndjson_error = CodexCliAdapter._extract_error_message(err_msg)
             usage = event.get("usage")
             if isinstance(usage, dict):
                 input_tokens += int(usage.get("input_tokens") or 0)
@@ -346,6 +382,7 @@ class CodexCliAdapter:
             output_tokens,
             final_text,
             explicit_status,
+            ndjson_error,
         )
 
 
