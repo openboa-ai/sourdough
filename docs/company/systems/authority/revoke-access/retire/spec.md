@@ -1,8 +1,8 @@
 # Fence a retired grant
 
-Design draft · Verification **UNRUN** · Responsible component: Authorization service
+Document Class: **Normative Change Specification** · Responsible Component: Authorization service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

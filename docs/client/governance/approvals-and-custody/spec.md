@@ -1,6 +1,6 @@
 # Present Board approvals, safety gates, and read-only delegated HR custody
 
-Design draft · Verification **UNRUN** · Responsible component: Board Client
+Document Class: **Normative Change Specification** · Responsible Component: Board Client
 
 [Feature intent](../intent.md) · [Client architecture](../../architecture.md) · [Client screens and navigation](../../inspect/screens/spec.md) · [Command submission](../../commands/submit/spec.md) · [System map](../../../README.md) · [Development lifecycle](../../../engineering/lifecycle.md)
 
@@ -20,12 +20,12 @@ Input contracts: [Base presentation](../../inspect/present/spec.md) · [Command 
   2. Dual-column **`What changes`** vs **`What stays untouched`** impact summary wells (`RecordFacts` `<dl>`) inside `ControlledInlineConfirm`.
   3. Inline decision reason field (`payload.reason`) and a closed-by-default **`Technical details`** disclosure row (`question_id`, `revision`, `payload_hash`).
   4. Inline action footer: **`"Ask CEO about this item"`** (navigating to `/messages?context_kind=decision_question&context_id=...`) and equal-weight **`Decline`** + `#175174` Ink Blue consequence-verb confirm **`SDKButton`** (rejecting `details?.source === "agent"`).
-- **Refused domain action persistence (`application_status = 'failed'`)**: When `board.apply_decision` catches `ExecutionTierRefused` / `DomainActionRefused` (e.g., an active restriction or open order blocks `live_promotion`), `08_board_client.sql` persists `decision_question.application_status = 'failed'` cleanly and `ApprovalsView` / `TradingDeskView` surface the refusal reason without activating `company_live`.
-- **Separate application vs. onboarding readiness**: On hiring decisions, `decision_question.application_status` stays separate from `hire_onboarding.state` (`provisioning | blocked | ready | accepted`).
+- **Refused domain action persistence (`application_status = 'failed'`)**: When `board.apply_decision` catches `ExecutionTierRefused` / `DomainActionRefused` (e.g., an active restriction or open order blocks `live_promotion`), `StateStore` (`approval`) persists `application_status = 'failed'` cleanly and `ApprovalsView` / `TradingDeskView` surface the refusal reason without activating `company_live`.
+- **Separate application vs. onboarding readiness**: On hiring decisions, governance `approval` `application_status` stays separate from `hire_onboarding.state` (`provisioning | blocked | ready | accepted`).
 
 ### 2. Delegated HR & read-only offboarding custody (`/reports`)
 
-- **CEO-delegated execution (`retirement.py`)**: Routine employee hiring execution (`staffing.py`) and employee retirement (`retirement.py:retire_agent` requiring Agent `TERMINATION_SCOPE = "retire-agent"`, blocking `founder_id` and `manager_id`) are **solely CEO/manager-operated inside `ResidentCompanyService`**.
+- **CEO-delegated execution**: Routine employee hiring execution and employee retirement (`TERMINATION_SCOPE = "retire-agent"`, blocking `founder_id` and `manager_id`) are **solely CEO/manager-operated inside the Control Plane (`sourdough-server`)**.
 - **Removal of `retire_employee` from Board UI & commands**: The Board Client MUST NOT render a `"Retire Employee"` button, confirmation surface, or `POST /v1/commands` mutation for `retire_employee`.
 - **Read-only Custody & Handover Audit Ledger**: `OrgReportsView` (`/reports`, `org-v1`) renders an explicit banner **`"Managed by CEO · Board view is read-only"`** above `delegated_hr_custody` (`agent_archive` history and unsettled work custody status), preserving historical authorship and `shared_publication` links.
 
@@ -36,9 +36,9 @@ Input contracts: [Base presentation](../../inspect/present/spec.md) · [Command 
 - **Plain-language safety explanations inside safety views**:
   1. **Trading execution resume (`/controls`, `resume_company` on `execution:*`):** When `"trading"` is installed (`data.trading_risk`), displays non-binding readiness telemetry (`settled_company_ok`, `unresolved_orders_count`, `unresolved_external_actions_count`, `server_freshness_note`) and explains that `TradingRestrictionGuard` verifies zero open orders, zero unresolved live external actions, and a fresh market quote within **`15s` (`QUOTE_FRESHNESS_MAX_NS`)** inside `POST /v1/commands` — with zero pre-fetched 15-second client countdown timer.
   2. **5-step "Safe Custody Hold" (`/backups`, `SystemSafetyView`):** Presents `checkpoints`, `restore_receipts`, `store_retired`, and the 5-step **"Safe Custody Hold"** readiness diagnostics (`1. Data cut`, `2. Sole writer`, `3. Current authority`, `4. External reconciliation`, `5. Eligible next actions`).
-  3. **DAG Blast-Radius Tree Preview (`/audit?tab=evals`, `system-evals-v1`):** Displays `ThreeStageVerdict` (`pass^3`) and `blast_radius_descendants` DAG tree preview alongside Flow 13 offline evaluation metrics.
+  3. **DAG Blast-Radius Tree Preview (`/audit?tab=evals`, `system-evals-v1`):** Displays `ThreeStageVerdict` (`pass^3`) and `blast_radius_descendants` DAG tree preview alongside isolated offline evaluation metrics.
 
-**Concern for the responsible component:** Never expose `retire_employee` as a Board write button, collapse `decision_question.application_status` with `hire_onboarding`, or replace server-enforced `15s` / 5-step / DAG safety previews with opaque technical codes.
+**Concern for the responsible component:** Never expose `retire_employee` as a Board write button, collapse governance `approval` `application_status` with `hire_onboarding`, or replace server-enforced `15s` / 5-step / DAG safety previews with opaque technical codes.
 
 ## Functional and quality requirements
 
@@ -49,7 +49,7 @@ Input contracts: [Base presentation](../../inspect/present/spec.md) · [Command 
 
 | Case | Setup, action and expected observation |
 | --- | --- |
-| Delegated HR read-only ledger | Inspect `/reports` after a CEO-executed `retirement.py:retire_agent`. Confirm `"Managed by CEO · Board view is read-only"` banner, visible `delegated_hr_custody` ledger, and **zero** `retire_employee` write buttons or dialogs. |
+| Delegated HR read-only ledger | Inspect `/reports` after a CEO-executed employee retirement (`TERMINATION_SCOPE = "retire-agent"`). Confirm `"Managed by CEO · Board view is read-only"` banner, visible `delegated_hr_custody` ledger, and **zero** `retire_employee` write buttons or dialogs. |
 | Dual-entry Approval & `application_status = 'failed'` | Open `/approvals/:questionId` and approve a `live_promotion` decision when blocked by a restriction -> confirm `ControlledInlineConfirm` renders *What changes* / *What stays untouched*, `submit_decision_answer` succeeds, and `application_status = 'failed'` surfaces cleanly. |
 | Safety explanations | Inspect `/controls` (`data.trading_risk` `15s` note with zero client countdown), `/backups` (5-step "Safe Custody Hold"), and `/audit?tab=evals` (DAG Blast-Radius Tree Preview). |
 

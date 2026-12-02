@@ -12,9 +12,9 @@ Sourdough is an autonomous operating system for AI-staffed organizations. It com
 
 | Document | Scope |
 |---|---|
-| **[System Specification (`docs/SPEC.md`)](docs/SPEC.md)** | Authoritative system specification: Architectural Decision Records (`ADR-01`..`ADR-07`), 4-Plane topology, 5 Pluggable Infrastructure Ports, immutable OCI packaging, `RuntimeConfig` CAS/RFC 7396 contract, single-writer `/desk` + CQRS FTS5 read-model, 10-step Shift state machine, and qualification matrix. |
+| **[System Specification (`docs/SPEC.md`)](docs/SPEC.md)** | Authoritative system specification: Architectural Decision Records (`ADR-01`..`ADR-07`), Three-Plane architecture, 5 Pluggable Infrastructure Ports, immutable OCI packaging, `RuntimeConfig` CAS/RFC 7396 contract, single-writer `/desk` + derived FTS5 search index, 10-step Shift state machine, and qualification matrix. |
 | **[Product & System Intent (`docs/intent.md`)](docs/intent.md)** | Organizational mission, falsifiable operating hypothesis, custody invariants, four-tier proof hierarchy, and `trading` domain promotion boundaries. |
-| **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)** | Structural summary of the 4-Plane runtime, ownership boundaries, and authority invariants. |
+| **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)** | Structural summary of the Three-Plane runtime, ownership boundaries, and authority invariants. |
 | **[Implementation Architecture (`docs/engineering/implementation-architecture.md`)](docs/engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifacts, hash-pinned dependency contract, and storage transaction rules. |
 | **[Agent Harness Protocol (`docs/employee/agent/harness/protocol.md`)](docs/employee/agent/harness/protocol.md)** | Separate-plane Execution Plane model, 10-step Shift protocol, Code Mode + Streamable HTTP MCP mediation, and startup reconciliation. |
 | **[Glossary (`docs/glossary.md`)](docs/glossary.md)** | Stratified Domain Layer vs. Systems & Infrastructure vocabulary. |
@@ -24,12 +24,11 @@ Sourdough is an autonomous operating system for AI-staffed organizations. It com
 
 ## Architecture Summary
 
-Sourdough is packaged as **immutable OCI artifacts** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **externalized configuration and secret injection** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, pluggable `SecretStore`) and **zero ambient host state**:
+Sourdough is packaged as **immutable OCI images** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **externalized configuration and secret injection** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, pluggable `SecretStore`) and **zero ambient host state**:
 
-1. **Plane 1 — Control Plane (`sourdough-server`):** Single-Writer ACID Actor owning `StateStore` (16 `STRICT` Core tables + opt-in domain tables), 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, CQRS derived FTS5 `MemoryIndex`, and the **Unified ASGI Ingress** (`/v1/gateway/*` Code Mode RPC, `/mcp` Streamable HTTP MCP, `/v1/llm/*` LLM Proxy).
-2. **Plane 2 — Orchestration Plane (`CompanyDispatcher` + `AgentRunner`):** Embedded async worker pool behind database-free and host-path-free contracts, extractable into stateless workers.
-3. **Plane 3 — Execution Plane (`SandboxRuntime`):** Separate-namespace, fail-closed isolated execution (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback; cloud sandboxes) with zero host filesystem mounts, zero raw secrets, and default-deny L7 egress.
-4. **Plane 4 — Repository Plane (`RepoStore`):** Remote-first Git (`GitHubRepoStore` default) serving as Single Source of Truth for per-agent `/desk` and shared `/workspace` repositories.
+1. **Plane 1 — Control Plane (`sourdough-server`):** Single-Writer Control Plane owning `StateStore` (16 `STRICT` Core tables + opt-in domain tables), 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, derived FTS5 `MemoryIndex`, Shift Orchestration (`CompanyDispatcher` + `AgentRunner`), and the **Control Plane Proxy** (`/v1/gateway/*` Code Mode RPC, `/mcp` Streamable HTTP MCP, `/v1/llm/*` LLM Proxy, `/v1/git/*` Git Proxy (Git Smart HTTP)).
+2. **Plane 2 — Execution Plane (`SandboxRuntime` / `sourdough-agent`):** Single-egress, fail-closed isolated execution leaf (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback; cloud sandboxes) with zero host filesystem mounts, zero upstream credentials, zero direct internet access, and strictly one L7 egress endpoint (`Plane 1` Ingress).
+3. **Plane 3 — Repository Plane (`RepoStore`):** Remote-first Git (`GitHubRepoStore` default) mediated exclusively through Plane 1's Git Proxy (Git Smart HTTP) and serving as Single Source of Truth for per-agent `/desk` and shared `/workspace` repositories.
 
 ---
 

@@ -1,8 +1,8 @@
 # Resolve accepted, sealed-absent and unknown outcomes
 
-Design draft · Verification **UNRUN** · Responsible component: Reconciliation service
+Document Class: **Normative Change Specification** · Responsible Component: Reconciliation service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

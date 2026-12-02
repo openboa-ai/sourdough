@@ -1,8 +1,8 @@
 # Connect an external resource by capability
 
-Design draft · [External resource connectors](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [External resource connectors](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Authorize and resolve an effect](../../../../capabilities.md#effects).
+Primary Capability: [Authorize and resolve an effect](../../../../capabilities.md#effects).
 
 ## Operating need
 
@@ -18,7 +18,7 @@ Registering a connector is not permission to act. Never infer order finality or 
 
 Only a current, authenticated and domain-admitted effect reaches an effectful connector. A recovery observation uses the domain's existing obligation and does not create fresh authority to send.
 
-Fund research and reconciliation may use scoped external reads directly, independently of the managed trading runtime. Agent tools, company services and managed software use the same company-controlled boundary; ordinary external writes cannot bypass a domain's risk admission. Agents may propose connector extensions as company assets; [change activation](../../operations/manage-change/intent.md) governs their adoption.
+Fund research and reconciliation may use scoped external reads directly, independently of the managed trading runtime. Agent tools, Control Plane components and managed software use the same company-controlled boundary; ordinary external writes cannot bypass a domain's risk admission. Agents may propose connector extensions as company assets; [change activation](../../operations/manage-change/intent.md) governs their adoption.
 
 ## Development changes
 

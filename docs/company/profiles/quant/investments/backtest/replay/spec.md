@@ -1,12 +1,12 @@
 # Replay a pinned strategy and historical feed
 
-Design draft · Verification **UNRUN** · Responsible component: quant replay runner; existing company trading, investment book and performance contracts own their respective decisions and records. [Feature intent](../intent.md) · [Experiment registration](../../research/experiment/spec.md) · [Shared environment binding](../../../trading/execution-environment/bind/spec.md)
+Document Class: **Normative Change Specification** · Responsible Component: quant replay runner; existing company trading, investment book and performance contracts own their respective decisions and records. [Feature intent](../intent.md) · [Experiment registration](../../research/experiment/spec.md) · [Shared environment binding](../../../trading/execution-environment/bind/spec.md)
 
 ## Boundary and requirements
 
 **FR-1:** Before a run pin strategy and shared trading-core digests, dependency versions, isolated company/account and grants, dataset provenance and immutable content digest, source availability-time policy, time range, warm-up, train/tune/holdout boundaries, virtual clock, initial capital and assumptions for fills, spread, fees, funding, margin and risk. The experiment registry preserves every attempted variant and evaluation window; the runner does not choose a favorable period after observing results.
 
-**FR-2:** Replay in causal order using the same policy, admission, order, reconciliation, ledger and return interfaces as forward paper and external execution. A deterministic simulated venue and isolated company store cannot send external orders or change an operating company. At each decision expose only observations known by that simulated time. If historical publication/arrival times are unknown, record and justify the assumption; prohibit a claim of proven point-in-time availability. A bar's final values cannot be read before the bar closes.
+**FR-2:** Replay in causal order using the same policy, admission, order, reconciliation, ledger and return interfaces as forward paper and external execution. A deterministic simulated venue and isolated `StateStore` cannot send external orders or change an operating company. At each decision expose only observations known by that simulated time. If historical publication/arrival times are unknown, record and justify the assumption; prohibit a claim of proven point-in-time availability. A bar's final values cannot be read before the bar closes.
 
 **FR-3:** Persist per-decision inputs, action identity, order/fill lineage, clock and source coverage, fees, funding, unfilled outcomes, booked or explicitly modeled operating costs and report revision. Account for all strategy revisions and failed trials. Apply the existing cost-inclusive return calculator; where actual past model or operating cost is unavailable report the assumptions and keep it distinct from billed actuals.
 

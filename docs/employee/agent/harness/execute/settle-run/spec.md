@@ -9,7 +9,7 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 ## 1. Objective & Architectural Rationale
 - **Objective:** Guarantee that every shift terminates cleanly across normal exit, timeout, `Pause`, cancellation, and Control Plane crash—preserving `/desk` durability, revoking credentials unconditionally, updating derived search indices, and posting exact double-entry corporate costs without losing unresolved external obligations.
 - **Forces & Rejected Alternatives:** Treating container exit code `0` as domain completion or tying `ShiftToken` revocation to happy-path teardown leaves dangling tokens, unindexed `/desk` changes, double-billed retries, or dropped external outbox records whenever a turn is interrupted.
-- **Decision:** Execute Steps 8–10 of the Shift state machine ([Harness Protocol §2](../../protocol.md#2-ten-step-deterministic-shift-protocol)) with strict `finally` cleanup semantics: (8) `sync_back()` `/desk` commit & push (or `conflict/{agent_id}/{run_id}` branch), (9) unconditional `ShiftToken` revocation and `/tmp/shift_prompt.md` removal inside `finally`, and (10) atomic Plane 1 settlement persisting canonical JSONL session history to `AgentStateDir`, advancing CQRS FTS5 `MemoryIndex` to the committed `commit_sha`, posting double-entry `journal` costs, and completing/yielding/requeuing the `Inbox` lease.
+- **Decision:** Execute Steps 8–10 of the Shift state machine ([Harness Protocol §2](../../protocol.md#2-ten-step-deterministic-shift-protocol)) with strict `finally` cleanup semantics: (8) `sync_back()` `/desk` commit & push (or `conflict/{agent_id}/{run_id}` branch), (9) unconditional `ShiftToken` revocation and `/tmp/shift_prompt.md` removal inside `finally`, and (10) atomic Plane 1 settlement persisting canonical JSONL session history to `AgentStateDir`, advancing derived FTS5 `MemoryIndex` to the committed `commit_sha`, posting double-entry `journal` costs, and completing/yielding/requeuing the `Inbox` lease.
 - **Consequences & Trade-Offs:** Zero leaked credentials after shift termination; clean separation between transport exit, `/desk` sync status, pending external outbox items, and ledger billing.
 
 ---
@@ -24,7 +24,7 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 - `REQ-SETTLE-02` (**Unconditional `finally` Revocation & Cleanup**): `ShiftTokenRegistry.revoke(run_id)` and scratch prompt cleanup MUST execute in a `finally` block regardless of whether execution exited normally, timed out, raised an exception, or failed `sync_back()`.
 - `REQ-SETTLE-03` (**Delayed Usage & Cost Integrity**): Usage telemetry arriving asynchronously MUST attach to the original `(run_id, fencing_token)` without duplicate billing; unavailable usage MUST be recorded as `unknown`, NEVER coerced to `0`. Every settled cost MUST post balanced double-entry rows (`SUM(amount_minor) = 0` per `tx_id`) to `journal`.
 - `REQ-SETTLE-04` (**Outbox Preservation**): Exiting or cancelling a shift MUST NEVER cancel or mark resolved an already-admitted `in_flight` `gateway_call` external outbox record; domain reconciliation retains independent ownership.
-- `REQ-SETTLE-05` (**Post-`sync_back` CQRS Indexing**): `MemoryIndex` (FTS5) MUST update strictly after `sync_back()` yields a committed `commit_sha` (`REQ-DESK-03`).
+- `REQ-SETTLE-05` (**Post-`sync_back` Derived Indexing**): `MemoryIndex` (FTS5) MUST update strictly after `sync_back()` yields a committed `commit_sha` (`REQ-DESK-03`).
 
 ---
 

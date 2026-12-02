@@ -1,20 +1,20 @@
 # Present a work projection
 
-Design draft · Verification **UNRUN** · Responsible component: Board Client
+Document Class: **Normative Change Specification** · Responsible Component: Board Client
 
 [Feature intent](../intent.md) · [Client architecture](../../architecture.md) · [System map](../../../README.md) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
-Consume read models and their authorization, coverage, and revision metadata over the Control Plane's UDS Control Plane via `ClientWebBridge` (`sourdough client-web`). Bind fields to accessible client views organized under the Modular IA shell, a strictly 4-slot header (`Brand`, `Approvals`, `⌘K`, `Theme Toggle`), `SidebarFooter` diagnostics (`-> /audit?tab=daemon`), and zero right slide-over drawers.
+Consume read projections and their authorization, coverage, and revision metadata over the Control Plane API via `ClientWebBridge` (`sourdough client-web`). Bind fields to accessible client views organized under the Modular IA shell, a strictly 4-slot header (`Brand`, `Approvals`, `⌘K`, `Theme Toggle`), `SidebarFooter` diagnostics (`-> /audit?tab=daemon`), and zero right slide-over drawers.
 
 Input contracts: [Authorized work timeline](../../../company/systems/operations/work-timeline/read/spec.md) · [Client architecture](../../architecture.md) · [Meta and authorized read projections](../../control-plane/projections/spec.md). These are public service contracts, not imports of service implementations.
 
 ## Design decision and review
 
-### 1. UDS read transport & anti-tear Data/Link separation (`apps/client/src/state/store.tsx`)
+### 1. Control Plane read transport & anti-tear Data/Link separation (`apps/client/src/state/store.tsx`)
 
-Consume projections and change notifications over the Control Plane's versioned local Unix domain socket Control Plane (`GET /v1/meta`, `14` `GET /v1/projections/*` endpoints across `15` contract revisions, and `GET /v1/events`) served via ACL-filtered on-demand `open_reader()` indexed queries (`ETag`, `If-None-Match`, `X-Sourdough-Event-Seq`, `store_key`, `event_seq`). Never read SQLite directly or spawn one-shot CLI processes per click. `ClientWebBridge` (`127.0.0.1`, pinned `Host`/`Origin`/`Sec-Fetch-Site`, port-bound `HttpOnly; SameSite=Strict` cookie `sd_sess_<port>_<instance_id>`, and `fetch()` NDJSON streaming) proxies `/api/v1/*` and manages `(company_id, principal_id)` `/api/local/pending`.
+Consume projections and change notifications over the Control Plane API (`GET /v1/meta`, `14` `GET /v1/projections/*` endpoints across `15` contract revisions, and `GET /v1/events`) served via ACL-filtered on-demand read-only `StateStore` queries (`mode=ro`, `PRAGMA query_only=ON`, `ETag`, `If-None-Match`, `X-Sourdough-Event-Seq`, `store_key`, `event_seq`). Never read SQLite directly or spawn one-shot CLI processes per click. `ClientWebBridge` (`127.0.0.1`, pinned `Host`/`Origin`/`Sec-Fetch-Site`, port-bound `HttpOnly; SameSite=Strict` cookie `sd_sess_<port>_<instance_id>`, and `fetch()` NDJSON streaming) proxies `/api/v1/*` and manages `(company_id, principal_id)` `/api/local/pending`.
 
 Separate **Data State** (last verified snapshot stamped with `company_id`, `store_key`, `revision`, `as_of_ns`, `event_seq`) from **Link State** (`"connecting" | "live" | "stale" | "unauthorized" | "error"`) and parse incoming payloads cleanly before swapping state so transient disconnects never blank-wipe verified projections:
 - **Transient disconnect (`stale`):** Retains verified `Data State` beneath the sub-header stale `<Notice>` (`"Live connection interrupted — showing last known snapshot"`) while setting `controls_locked = true` and updating `SidebarFooter` `<Status>` to `"Reconnecting"`.
@@ -30,8 +30,8 @@ Separate **Data State** (last verified snapshot stamped with `company_id`, `stor
 
 ### 3. Live NDJSON invalidation & `Interrupt` / `Approval` / `Digest` routing
 
-- **`GET /v1/events` NDJSON streaming:** `fetch()` streaming receives redacted 7-field `audit_event` notifications emitted on `ResidentCompanyService` and the Control Plane (`sourdough-server`) commits, refreshing active route projections tear-free.
-- **Anti-fatigue signal routing:** Route active `restriction_cause` blocks, `401`/`403`, disconnect stale state, and unresolved `CommandOutboxPanel` states to **`Interrupt`**; route `decision_question` items and strategy candidates to **`Approval`** (`/approvals`); and surface completed runs/fills seamlessly in live projections.
+- **`GET /v1/events` NDJSON streaming:** `fetch()` streaming receives redacted 7-field `audit_event` notifications emitted on Control Plane (`sourdough-server`) commits, refreshing active route projections tear-free.
+- **Anti-fatigue signal routing:** Route active `restriction_cause` blocks, `401`/`403`, disconnect stale state, and unresolved `CommandOutboxPanel` states to **`Interrupt`**; route governance `approval` items and strategy candidates to **`Approval`** (`/approvals`); and surface completed runs/fills seamlessly in live projections.
 
 Gate all projection and control surfaces by effective principal state (`bootstrap_locked` vs `board_viewer` vs `board_control`) and installed domain modules (`meta.active_domains`). Display the observation time returned by the service; a missing close/cost projection is `"Unavailable"` / `"No reading"`, never `$0.00`. Closing the client stops only its presentation.
 

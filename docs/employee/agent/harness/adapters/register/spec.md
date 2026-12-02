@@ -9,7 +9,7 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 ## 1. Objective & Architectural Rationale
 - **Objective:** Expose a deterministic, versioned manifest for each CLI or HTTP model adapter so profile composition and shift dispatch validate compatibility before acquiring sandboxes or incurring inference spend.
 - **Forces & Rejected Alternatives:** Allowing adapters to execute ad-hoc subprocess probing, mutate OS sandbox profiles directly, or silently downgrade to fallback models creates uncontrolled host side effects and breaks identity pinning.
-- **Decision:** Require every adapter to register a pure, immutable manifest declaring `(adapter_id, adapter_revision, supported_providers, supported_models, transport_mode, supports_codemode, supports_streamable_http_mcp, supports_no_stdin_exec, usage_reporting)`. All execution isolation and ingress authentication remain owned exclusively by `SandboxRuntime` and `Unified ASGI Ingress`.
+- **Decision:** Require every adapter to register a pure, immutable manifest declaring `(adapter_id, adapter_revision, supported_providers, supported_models, transport_mode, supports_codemode, supports_streamable_http_mcp, supports_no_stdin_exec, usage_reporting)`. All execution isolation and ingress authentication remain owned exclusively by `SandboxRuntime` and `Control Plane Proxy`.
 - **Consequences & Trade-Offs:** Adapters stay thin protocol translators with zero `sqlite3`, zero `SecretStore`, and zero OS-confinement logic; incompatible capability requests fail closed before launch.
 
 ---

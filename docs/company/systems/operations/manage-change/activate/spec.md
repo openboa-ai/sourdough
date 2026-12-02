@@ -1,6 +1,6 @@
 # Qualify and activate a company-owned change
 
-Design draft · Verification **UNRUN** · Responsible component: Company operations
+Document Class: **Normative Change Specification** · Responsible Component: Company operations
 
 [Feature intent](../intent.md) · [Company assets](../../../resources/company-assets/intent.md) · [Current authorization](../../../authority/authorize-actor/check/spec.md) · [Strategy activation](../../../../profiles/quant/investments/strategy/activate/spec.md)
 
@@ -17,7 +17,7 @@ Use one company-owned evidence review tool to exercise the shared contract befor
 3. **Activate.** In the owning domain's short local transaction, recheck the current deployment authorization, sealed verdict, effective revision, scope and compatible rollback target. Commit the effective revision and its activation receipt together. The receipt is the stable identity for delivery to the current work owner through collaboration; a notification retry must not replay the activation. Store digest and receipt references, not a mutable link into an Agent workspace. A call under a retired tool revision cannot accept new work; a pure inspection already completed under it remains attributed to that revision.
 4. **Use or revert.** A separately authorized consuming duty invokes the current tool through its normal scoped tool binding. The result identifies the effective revision and input work-result revision. A revert is a new versioned activation of the prior eligible artifact under current authority, never a deletion of the superseded version or its results. Keep the current revision when the revert is stale or incompatible. For this synchronous read-only tool there is no external sender to replace; do not use its revert as evidence of writer fencing for a stateful deployment.
 
-Keep the tool adapter, state transitions and independent evaluator inside the existing company service. No background worker, deployment framework, generic rule language or additional runtime is needed for this first path.
+Keep the tool adapter, state transitions and independent evaluator inside the Control Plane (`sourdough-server`). No background worker, deployment framework, generic rule language or additional runtime is needed for this first path.
 
 ## Functional and quality requirements
 

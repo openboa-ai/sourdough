@@ -1,6 +1,6 @@
 # C1 · Company mandate and organization
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns the company, its purpose, founding Agent, staffing decisions and delegation ceilings. No department or exchange account is required at founding.
 
@@ -8,7 +8,7 @@ Design draft · [Company and quant architecture](../../../README.md#system-hiera
 
 ### [Found the company](found-company/intent.md)
 
-Establish company, founder, mandate and first duty. A business profile binds its own resources later.
+Establish company, founder, mandate and first duty. A `DomainPlugin` binds its own resources later.
 
 - [bootstrap](found-company/bootstrap/spec.md) — Create the company once. A company with no venue or trading account must be able to open and resume.
 - [amend](found-company/amend/spec.md) — Apply a new standing mandate with a revision check. Do not turn routine Agent decisions into board approvals.
@@ -30,7 +30,7 @@ Create a new Agent only after a justified decision and a valid grant; do not pre
 
 ### [Archive a departed Agent](offboard/intent.md)
 
-Archive the Agent permanently and revoke access. Existing company services retain their accepted effects.
+Archive the Agent permanently and revoke access. Existing Control Plane components retain their accepted effects.
 
 - [fence](offboard/fence/spec.md) — Commit the archive and revoke access.
 - [settle-custody](offboard/settle-custody/spec.md) — Preserve already admitted company effects without reopening the Agent.

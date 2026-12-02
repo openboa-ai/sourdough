@@ -1,8 +1,8 @@
 # Adopt a versioned target and derive executable delta
 
-Design draft · Verification **UNRUN** · Responsible component: Portfolio service
+Document Class: **Normative Change Specification** · Responsible Component: Portfolio service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

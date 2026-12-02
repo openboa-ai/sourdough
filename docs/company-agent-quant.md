@@ -15,7 +15,7 @@ flowchart TB
     Board["Board (Human Governance)"]
     Client["Optional Board Client / CLI\n(Versioned Control Plane API Consumer)"]
 
-    subgraph P1["Plane 1: Control Plane (sourdough-server — Single-Writer ACID Actor)"]
+    subgraph P1["Plane 1: Control Plane (sourdough-server — Single-Writer Control Plane)"]
         subgraph CORE["Core Company OS (16 STRICT Tables)"]
             Auth["Identity, Single-Grant RBAC & Fail-Closed Pause"]
             GW["5-Stage CompanyGateway & Boundary A/B/C Outbox"]
@@ -25,9 +25,9 @@ flowchart TB
             Ops["Operations, Checkpoints & Startup Reconciliation"]
         end
         subgraph PORTS["Control-Plane Infrastructure Ports"]
-            Ingress["Unified ASGI Ingress (/v1/gateway/*, /mcp, /v1/llm/*)\n+ In-Memory ShiftTokenRegistry"]
+            Ingress["Control Plane Proxy (/v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*)\n+ In-Memory ShiftTokenRegistry"]
             Config["RuntimeConfig (CAS / RFC 7396) & SecretStore (MaskedSecret)"]
-            State["StateStore + AgentStateDir + CQRS FTS5 MemoryIndex"]
+            State["StateStore + AgentStateDir + derived FTS5 MemoryIndex"]
         end
         subgraph TRADING["Opt-In DomainPlugin: trading (Declarative Schema, Actions & Projections)"]
             Research["Market Snapshots & Research"]
@@ -37,7 +37,7 @@ flowchart TB
         end
     end
 
-    subgraph P3["Plane 3: Execution Plane (SandboxRuntime — Isolated OCI Container)"]
+    subgraph P2["Plane 2: Execution Plane (SandboxRuntime — Isolated OCI Container)"]
         Agent["Employee Workload (CLI / Code Mode Executor)"]
         Desk["/desk (Single-Writer Git Working Tree)"]
         WS["/workspace (Shared Feature-Branch Checkout)"]
@@ -47,7 +47,7 @@ flowchart TB
         Agent --- SDK
     end
 
-    subgraph P4["Plane 4: Repository Plane (RepoStore)"]
+    subgraph P3["Plane 3: Repository Plane (RepoStore)"]
         Git["Remote Git Hosting (GitHub Default)"]
     end
 
@@ -58,7 +58,7 @@ flowchart TB
 
     Board <--> Client
     Client -.->|"Projections, Commands, config.get/patch"| P1
-    Agent -->|"Bearer ShiftToken ONLY (Zero Secrets, Zero Host FS)"| Ingress
+    Agent -->|"Bearer ShiftToken ONLY (Code Mode · MCP · LLM · /v1/git/* — Zero Secrets, Zero Direct Internet)"| Ingress
     Ingress --> GW
     GW --> Auth
     GW --> Inbox
@@ -66,8 +66,7 @@ flowchart TB
     GW --> Ledger
     GW --> TRADING
     GW -->|"MaskedSecret-Injected Connector Calls"| EXT
-    Agent -.->|"Env-Only GIT_CONFIG_* Auth"| Git
-    P1 -.->|"Remote Read/Diff & Gateway-Gated workspace.publish"| Git
+    P1 <-->|"Git Smart HTTP Upstream (SecretStore Auth) & Gateway-Gated workspace.publish"| Git
 ```
 
 ---
@@ -76,23 +75,23 @@ flowchart TB
 
 ```text
 Sourdough
-├─ Plane 1: Control Plane (Core Company OS — 16 STRICT Tables)
+├─ Plane 1: Control Plane (sourdough-server — Core Company OS + Shift Orchestration)
 │  ├─ Identity & Policy: principals, roles, single-grant RBAC, fail-closed Pause
 │  ├─ Capability Gateway: 5-stage admission, Boundary A/B/C transactional outbox
 │  ├─ Actor Inbox, Timers & Event Bus: event-first wake scheduling, atomic batching, work leases
+│  ├─ Shift Orchestration: CompanyDispatcher + AgentRunner (internal DB-free module boundary)
 │  ├─ Interactions: channels, messages, governance approvals, copy-on-publish artifacts
 │  ├─ Corporate Ledger: double-entry balanced accounting for all company costs and flows
-│  ├─ Infrastructure Ports: StateStore, SecretStore, RuntimeConfig, Unified ASGI Ingress
+│  ├─ Infrastructure Ports: StateStore, SecretStore, RuntimeConfig, Control Plane Proxy
 │  └─ Opt-In DomainPlugin (`trading`)
 │     ├─ Market observation: point-in-time snapshots, availability timestamps, missingness
 │     ├─ Investment research: reproducible hypotheses, isolated experiments, backtests
 │     ├─ Portfolio & strategy: target exposure, verified strategy code revisions
 │     ├─ Risk & 3-tier execution: admission, reservations, cancellation, reconciliation
 │     └─ Fund books: venue fills, positions, valuations, company-net return
-├─ Plane 2: Orchestration Plane (CompanyDispatcher + AgentRunner)
-├─ Plane 3: Execution Plane (SandboxRuntime: OpenShell default | Docker OCI | Cloud)
+├─ Plane 2: Execution Plane (SandboxRuntime: OpenShell default | Docker OCI | Cloud)
 │  └─ Employee Agent: pinned execution profile, isolated /desk, /workspace, Code Mode SDK
-└─ Plane 4: Repository Plane (RepoStore: GitHub default | GenericGit | Cloud Artifacts)
+└─ Plane 3: Repository Plane (RepoStore: GitHub default | GenericGit | Cloud Artifacts)
 ```
 
 ---
@@ -116,7 +115,7 @@ flowchart TD
 Owning specs: [Staffing decision](company/systems/organization/organize-work/intent.md) · [Hire](company/systems/organization/hire/intent.md) · [Agent Configuration](employee/agent/configuration/intent.md) · [H1 Hiring](acceptance/episodes.md#h1-hiring).
 
 ### 3.2 Autonomous Shift Execution & Single-Writer `/desk`
-During a shift, only Plane 3 mutates `/desk`; Control Plane retains authoritative ownership of `AGENTS.md` and `skills/**` projections and updates the CQRS derived FTS5 `MemoryIndex` strictly post-`sync_back`.
+During a shift, only Plane 2 mutates `/desk`; Control Plane retains authoritative ownership of `AGENTS.md` and `skills/**` projections and updates the derived FTS5 `MemoryIndex` strictly post-`sync_back`.
 
 ```mermaid
 flowchart TD
@@ -146,7 +145,7 @@ flowchart LR
     Accept -->|"yes"| HoldB["Agent B owns next Shift"]
 ```
 
-Owning specs: [Conversations](company/systems/work/conversations/intent.md) · [Desk publish](employee/agent/desk/publish/spec.md) · [Collaborate](company/systems/work/collaborate/intent.md) · [SPEC.md §8](SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace).
+Owning specs: [Conversations](company/systems/work/conversations/intent.md) · [Desk publish](employee/agent/desk/publish/spec.md) · [Collaborate](company/systems/work/collaborate/intent.md) · [SPEC.md §8](SPEC.md#8-single-writer-desk-derived-search-index-consolidation--workspace).
 
 ### 3.4 Offboarding & Custody Transfer
 Offboarding terminates future authority immediately (revoking active `ShiftToken`s and `Grant`s and incrementing `fencing_token`) while preserving company custody of `/desk` history, artifacts, and unresolved external obligations.

@@ -1,8 +1,8 @@
 # Evaluate a company strategy on historical observations
 
-Design draft · [Quant research and portfolio management](../README.md) · [Documentation Index](../../../../../README.md)
+Document Class: **Normative Feature Intent** · [Quant research and portfolio management](../README.md) · [Documentation Index](../../../../../README.md)
 
-Business situation: [Choose and perform work](../../../../../capabilities.md#judgment).
+Primary Capability: [Choose and perform work](../../../../../capabilities.md#judgment).
 
 ## Operating need
 

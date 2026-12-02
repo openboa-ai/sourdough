@@ -1,26 +1,26 @@
 # Recover a company from a verified checkpoint
 
-Design draft · Verification **UNRUN** · Responsible component: Company storage and recovery
+Document Class: **Normative Change Specification** · Responsible Component: Company storage and recovery
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
-Capture policy, work, asset manifests, relevant journals and an event watermark. Restore into isolation, fence old senders and verify later events. The quant profile supplies venue reconciliation; it is not needed by a company with no trading duties.
+Capture policy, work, asset manifests, relevant journals and an event watermark. Restore into isolation, fence old senders and verify later events. The `trading` `DomainPlugin` supplies venue reconciliation; it is not needed by a company with no trading duties.
 
 Input contracts: [Supervisor](../../../work/resume-work/supervise/spec.md), company asset inventory and current custody records. A custody [transfer](../../../resources/company-assets/transfer/spec.md) is required only if a duty or asset actually changes custodian; restoring the same owner does not require a successor or an accepted handoff. Each installed profile supplies its own obligation reconcilers.
 
 ## Design decision and review
 
-Restore into an isolated shadow-staged candidate instead of overwriting the last good copy in place. Because the live company store operates in SQLite `WAL` mode (`autocommit=True` + `BEGIN IMMEDIATE`), both checkpoint snapshot creation and shadow-staged restore MUST stage via SQLite online backup, normalize the staged database to `PRAGMA journal_mode=DELETE`, verify `PRAGMA quick_check` and `PRAGMA foreign_key_check`, close the writer and confirm **zero `-wal` or `-shm` sidecar files**, and `fsync` before atomic publish.
+Restore into an isolated shadow-staged candidate instead of overwriting the last good copy in place. Because the live `StateStore` operates in SQLite `WAL` mode (`autocommit=True` + `BEGIN IMMEDIATE`), both checkpoint snapshot creation and shadow-staged restore MUST stage via SQLite online backup, normalize the staged database to `PRAGMA journal_mode=DELETE`, verify `PRAGMA quick_check` and `PRAGMA foreign_key_check`, close the writer and confirm **zero `-wal` or `-shm` sidecar files**, and `fsync` before atomic publish.
 
 Verify checkpoint and restore cuts using a **logical watermark** (`company_id`, `schema_version`, `max_event_seq` and canonical domain digest) rather than raw SQLite file byte SHA-256, because WAL checkpointing and journal normalization can alter physical database bytes without changing logical company state. Record matching remote `RepoStore` `/desk` `commit_sha` references alongside `AgentStateDir` state inside each checkpoint so restored Agents rehydrate consistent `/desk` revisions without restoring revoked mounts or leaking sibling instance state.
 
 The local checkpoint command requires the original company writer lease, publishes an immutable named archive without overwriting an existing destination, and records a `company.checkpoint_cut` audit event at capture. Inspection copies the verified member into a private temporary scope and validates size, digest, schema integrity, and logical watermark without promoting the archive.
 
-For exact-cut core restore, hold the original company writer lease, verify the original matches the checkpoint cut and has no installed trading domain (including legacy `'paper'` compatibility alias normalized via `canonical_domain_name`), stage the verified copy and stamp its restore receipt, and commit durable store retirement (`company_store_retired` with `replacement_sha256` and `schema_revision = -1`) before atomic publication. Interrupted publication after retirement resumes only for the exact original request revision and releases only its own staging alias. Active domains require a registered `RestoreDomainGuard` reconciler (`company_restore.py` fails closed otherwise); for managed paper restore, hold the original venue sender lock (`sender_lease` `.writer-lock`) across `check_original` (pre-flight and inside the retirement transaction), bind `external_scope` into the restore request revision, and reconcile settled venue fills and balances into the shadow candidate without sending new orders.
+For exact-cut core restore, hold the original company writer lease, verify the original matches the checkpoint cut and has no installed trading domain (including legacy `'paper'` compatibility alias normalized via `canonical_domain_name`), stage the verified copy and stamp its restore receipt, and commit durable store retirement (`company_store_retired` with `replacement_sha256` and `schema_revision = -1`) before atomic publication. Interrupted publication after retirement resumes only for the exact original request revision and releases only its own staging alias. Active domains require a registered `RestoreDomainGuard` reconciler (Control Plane restore fails closed otherwise); for managed paper restore, hold the original venue sender lock (`sender_lease` `.writer-lock`) across `check_original` (pre-flight and inside the retirement transaction), bind `external_scope` into the restore request revision, and reconcile settled venue fills and balances into the shadow candidate without sending new orders.
 
-**Concern for the responsible component:** Pin checkpoint retention, recovery objectives and fencing method before the drill. Refuse to open or promote any checkpoint whose `schema_version` (`PRAGMA user_version`) is not canonical `v1` (`user_version != 1`) or whose live schema/domain digest does not match the bundled canonical `v1` packs (fail-closed). If lost local authority or obligations cannot be reconstructed, remain isolated.
+**Concern for the responsible component:** Pin checkpoint retention, recovery objectives and fencing method before the drill. Refuse to open or promote any checkpoint whose `schema_version` (`PRAGMA user_version`) is not `1` (`user_version != 1`) or whose live schema/domain digest does not match the bundled canonical packs (fail-closed). If lost local authority or obligations cannot be reconstructed, remain isolated.
 
 ## Functional and quality requirements
 

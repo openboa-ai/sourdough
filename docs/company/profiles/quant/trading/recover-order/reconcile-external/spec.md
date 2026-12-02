@@ -1,6 +1,6 @@
 # Reconcile venue-originated or unattributed account effects
 
-Design draft · Verification **UNRUN** · Owner: trading reconciliation coordinates; investment subledger posts confirmed account effects; authority and operations own containment. [Feature intent](../intent.md) · [Venue qualification](../../venue-qualification/intent.md) · [Fill posting](../../../fund-books/book-fills/post/spec.md)
+Document Class: **Normative Change Specification** · Owner: trading reconciliation coordinates; investment subledger posts confirmed account effects; authority and operations own containment. [Feature intent](../intent.md) · [Venue qualification](../../venue-qualification/intent.md) · [Fill posting](../../../fund-books/book-fills/post/spec.md)
 
 ## Boundary and requirements
 

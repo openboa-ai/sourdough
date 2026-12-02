@@ -1,6 +1,6 @@
 # Continue work after a committed result
 
-Review draft · Verification **NOT_RUN** · Owner: Work service
+Document Class: **Normative Change Specification** · Owner: Work service
 
 [Intent](../intent.md) · [Decision contract](../decide/spec.md) · [Claim and wake](../../resume-work/recover-shift/spec.md) · [Flow #25](https://github.com/openboa-ai/sourdough/issues/25)
 

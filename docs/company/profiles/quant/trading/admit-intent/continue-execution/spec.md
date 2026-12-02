@@ -1,6 +1,6 @@
 # Admit paper orders in later unattended duties
 
-Review draft · Verification **NOT_RUN** · Owners: Work and Quant admission
+Document Class: **Normative Change Specification** · Owners: Work and Quant admission
 
 [Trading intent](../intent.md) · [Reservation](../reserve/spec.md) · [Normal continuation](../../../../../systems/work/discover-work/continue-after-result/spec.md)
 

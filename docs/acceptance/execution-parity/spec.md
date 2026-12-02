@@ -1,6 +1,6 @@
 # Qualify shared trading core and environment isolation
 
-Design draft · **UNRUN** · Integration owner: trading core; independent observer checks both destinations and company records. [Environment intent](../../company/profiles/quant/trading/execution-environment/intent.md) · [Environment binding](../../company/profiles/quant/trading/execution-environment/bind/spec.md) · [External qualification](../../company/profiles/quant/trading/venue-qualification/testnet/spec.md)
+Document Class: **Normative Acceptance Specification** · Execution Status: **UNRUN** · Integration owner: trading core; independent observer checks both destinations and company records. [Environment intent](../../company/profiles/quant/trading/execution-environment/intent.md) · [Environment binding](../../company/profiles/quant/trading/execution-environment/bind/spec.md) · [External qualification](../../company/profiles/quant/trading/venue-qualification/testnet/spec.md)
 
 ## Claim
 

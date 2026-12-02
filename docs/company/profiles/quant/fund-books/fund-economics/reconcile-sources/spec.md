@@ -1,6 +1,6 @@
 # Reconcile non-fill economic sources and coverage
 
-Design draft · Verification **UNRUN** · Responsible components: investment subledger for venue account movements; company accounting for operating actuals; quant performance for coverage and the common valuation cut. [Feature intent](../intent.md) · [Cost-inclusive statement](../close-period/spec.md)
+Document Class: **Normative Change Specification** · Responsible components: investment subledger for venue account movements; company accounting for operating actuals; quant performance for coverage and the common valuation cut. [Feature intent](../intent.md) · [Cost-inclusive statement](../close-period/spec.md)
 
 ## Boundary and requirements
 

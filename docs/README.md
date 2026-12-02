@@ -8,9 +8,9 @@ Document Class: **Canonical Navigation Map** · Start with **[System Specificati
 
 | Document | Normative Scope |
 |---|---|
-| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-07`, 4-Plane topology, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 7-Primitive / 16-`STRICT`-table Core Company OS, 5 Pluggable Infrastructure Ports, `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/desk` + CQRS FTS5 read-model, Shift state machine, and qualification matrix. |
+| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-07`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 7-Primitive / 16-`STRICT`-table Core Company OS, 5 Pluggable Infrastructure Ports, `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/desk` + derived FTS5 search index, Shift state machine, and qualification matrix. |
 | **[`intent.md`](intent.md)** | **Authoritative Product Intent:** Organizational mission, falsifiable operating hypothesis, custody vs. compute boundaries, four-tier proof hierarchy, and `trading` domain promotion gates. |
-| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-07` onto the 4-Plane runtime, ownership boundaries, and authority invariants. |
+| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-07` onto the Three-Plane runtime, ownership boundaries, and authority invariants. |
 | **[`engineering/implementation-architecture.md`](engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifact layout, hash-pinned dependency contract, storage transaction rules, and retired legacy mechanisms. |
 | **[`employee/agent/harness/protocol.md`](employee/agent/harness/protocol.md)** | Separate-plane Execution Plane contract, 10-step Shift execution protocol, Code Mode + Streamable HTTP MCP mediation, startup reconciliation, and adapter qualification ladder. |
 | **[`glossary.md`](glossary.md)** | Stratified Domain Layer vs. Systems & Infrastructure vocabulary enforced across specifications, APIs, and code. |
@@ -26,13 +26,13 @@ Sourdough enforces strict separation between **Domain Layer semantics** (what th
 
 ```text
 Sourdough
-├─ Plane 1: Control Plane (sourdough-server — Single-Writer ACID Actor)
+├─ Plane 1: Control Plane (sourdough-server — Single-Writer Control Plane)
 │  ├─ Core Company OS (16 STRICT tables): Identity/RBAC/Pause, Gateway, Inbox, Timer & Event Bus, Interactions, Ledger
-│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore, RuntimeConfig, Unified ASGI Ingress
+│  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner — internal DB-free module boundary)
+│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore, RuntimeConfig, Control Plane Proxy
 │  └─ Opt-in Domain Plugins (declarative DomainPlugin contract; e.g., trading)
-├─ Plane 2: Orchestration Plane (CompanyDispatcher + AgentRunner — Embedded or Extractable Worker)
-├─ Plane 3: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes)
-├─ Plane 4: Repository Plane (RepoStore — GitHub default | GenericGit | Cloud Artifacts)
+├─ Plane 2: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes)
+├─ Plane 3: Repository Plane (RepoStore — GitHub default | GenericGit | Cloud Artifacts)
 └─ Optional Presentation Tier: Board Client SPA (decoupled consumer of Control Plane APIs; deferred to Phase 3)
 ```
 

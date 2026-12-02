@@ -21,4 +21,4 @@ Under [Company](../../README.md), the opt-in `trading` `DomainPlugin` attaches q
 | **Books & Net Return** | Interpret reconciled performance and allocate research capital. | Corporate `Ledger` and trading subledger reconstruct positions, fees, funding, operating costs, and net return independently; missing sources report `unknown`. |
 | **Procedural Learning** | Propose method or strategy revisions from witnessed episodes. | `Agent Learning` enforces physically isolated held-out trials, 3-stage pre-commit gating (`pass^k`), and lineage DAG quarantine rollback. |
 
-Deployment follows the immutable OCI 4-Plane topology defined in [SPEC.md §3–§4](../../../SPEC.md#3-distributed-four-plane-system-topology). See the [Development Roadmap](../../../engineering/development-roadmap.md) and [Net-Return Evaluation](../../../acceptance/net-return/spec.md).
+Deployment follows the immutable OCI 3-Plane topology defined in [SPEC.md §3–§4](../../../SPEC.md#3-three-plane-architecture). See the [Development Roadmap](../../../engineering/development-roadmap.md) and [Net-Return Evaluation](../../../acceptance/net-return/spec.md).

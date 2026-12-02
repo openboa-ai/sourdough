@@ -1,8 +1,8 @@
 # Transfer asset custody and unfinished obligations
 
-Design draft · Verification **UNRUN** · Responsible component: Asset service
+Document Class: **Normative Change Specification** · Responsible Component: Asset service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -27,7 +27,7 @@ Change the custodian through the asset service and coordinate with the authority
 
 | Case | Setup, action and expected observation |
 | --- | --- |
-| Normal | Replace the custodian of a shared repo. The successor recovers the same revision and unfinished review. In the quant profile also verify custody of the strategy and its outstanding orders. |
+| Normal | Replace the custodian of a shared repo. The successor recovers the same revision and unfinished review. With the `trading` `DomainPlugin` also verify custody of the strategy and its outstanding orders. |
 | Failure or contention | Deliver a late write with the old grant and replay the transfer. Expect zero unauthorized writes and one custody transition. |
 
 ## Operations and change review

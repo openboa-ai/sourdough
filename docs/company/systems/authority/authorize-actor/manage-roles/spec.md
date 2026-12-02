@@ -1,6 +1,6 @@
 # Manage role definitions and scoped assignments
 
-Design draft · Verification **UNRUN** · Responsible component: Authority
+Document Class: **Normative Change Specification** · Responsible Component: Authority
 
 [Feature intent](../intent.md) · [Principal binding](../bind/spec.md) · [Admission](../check/spec.md) · [Revocation](../../revoke-access/retire/spec.md)
 
@@ -8,7 +8,7 @@ Design draft · Verification **UNRUN** · Responsible component: Authority
 
 Use roles to administer reusable sets of named permissions. A permission names an operation on a resource kind. A role definition contains permissions; a role assignment binds one verified principal to one exact role revision within a company, resource and environment scope, with optional expiry. An organizational title, project membership or provider session does not assign a role. Companies can compose roles as work requires them; the product does not instantiate fixed departments.
 
-Authentication establishes the principal. The Authority service owns role definitions, assignments, delegation limits and their revisions. The owning domain supplies authoritative facts such as the current work claim, project audience, account and risk state. A verified principal may be a human, an Agent or a company service. The Client and Agent tools only submit commands and display permitted projections. A connector credential proves nothing about the caller's company authority.
+Authentication establishes the principal. The Authority service owns role definitions, assignments, delegation limits and their revisions. The owning domain supplies authoritative facts such as the current work claim, project audience, account and risk state. A verified principal may be a human, an Agent or a Control Plane component. The Client and Agent tools only submit commands and display permitted projections. A connector credential proves nothing about the caller's company authority.
 
 ## Administration and admission
 

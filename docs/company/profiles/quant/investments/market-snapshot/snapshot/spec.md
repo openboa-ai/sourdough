@@ -1,8 +1,8 @@
 # Publish immutable as-of observations
 
-Design draft · Verification **UNRUN** · Responsible component: Market and account reader
+Document Class: **Normative Change Specification** · Responsible Component: Market and account reader
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

@@ -7,7 +7,7 @@ Primary Capability: [Match Organizational Capacity to Obligations](../../../../c
 ---
 
 ## 1. Operational Objective
-Sourdough MUST support heterogeneous CLI and HTTP model adapters (`codex_cli`, `gemini_cli`, `proxy_http`, and future conforming adapters) as thin protocol translators over identical `SandboxRuntime` and `Unified ASGI Ingress` contracts—so provider outages, protocol differences, or CLI upgrades never leak host authority or silently substitute one `Agent` for another.
+Sourdough MUST support heterogeneous CLI and HTTP model adapters (`codex_cli`, `gemini_cli`, `proxy_http`, and future conforming adapters) as thin protocol translators over identical `SandboxRuntime` and `Control Plane Proxy` contracts—so provider outages, protocol differences, or CLI upgrades never leak host authority or silently substitute one `Agent` for another.
 
 ## 2. Normative Outcome
 - Adapters declare versioned manifests covering protocol capabilities (`no-stdin` `ExecRequest`, Code Mode SDK or Streamable HTTP MCP transport, structured usage telemetry, and cancellation semantics).

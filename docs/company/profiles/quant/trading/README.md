@@ -2,7 +2,7 @@
 
 The [execution-environment intent](execution-environment/intent.md) fixes the common trading-core boundary across paper, external test and live bindings; the company [launches and configures its selected runtime](execution-environment/launch/spec.md) and [qualifies the integration](execution-environment/qualify-engine/spec.md). [Current-market paper](live-paper/intent.md) reads a separately bound production market feed while sending no real orders. External test qualification and fixed-price fault fixtures are separate claims.
 
-Design draft · [Company and quant architecture](../../../../README.md#system-hierarchy) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../../README.md#system-hierarchy) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns admission against exposure, order state, cancellations and recovery of uncertain external effects. The simulator and optional Binance testnet profile are concrete venue adapters; neither belongs in the company kernel.
 

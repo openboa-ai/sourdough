@@ -1,8 +1,8 @@
 # Explain liquidity and near-term obligations
 
-Design draft · [Finance and treasury](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Finance and treasury](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Steward resources and explain outcomes](../../../../capabilities.md#stewardship).
+Primary Capability: [Steward resources and explain outcomes](../../../../capabilities.md#stewardship).
 
 ## Operating need
 

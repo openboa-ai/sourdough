@@ -1,8 +1,8 @@
 # Inspect company work without a finance profile
 
-Design draft · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Explain what happened](../../../../capabilities.md#accountability).
+Primary Capability: [Explain what happened](../../../../capabilities.md#accountability).
 
 ## Operating need
 

@@ -1,8 +1,8 @@
 # Use one trading system with isolated environment bindings
 
-Design draft · [Trading, risk and venues](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Trading, risk and venues](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
-Business situation: [Authorize and resolve an effect](../../../../../capabilities.md#effects).
+Primary Capability: [Authorize and resolve an effect](../../../../../capabilities.md#effects).
 
 ## Operating need
 
@@ -14,7 +14,7 @@ The company pins a specific environment binding per account and action. The same
 
 Market-data provenance and execution destination are independent bindings. A forward paper account can consume read-only current production market observations while every order goes only to its isolated simulated venue. A historical backtest consumes an archived, time-bounded source. An external non-production venue is a separate functional adapter test, not a substitute for either.
 
-The company owns the operational lifecycle and configuration of the selected runtime, including approved dependency provisioning and status. Setup through a client is optional: a permitted Agent or company service can configure and start it within the mandate without a person manually launching a separate application. This is a planned integration, not evidence the runtime is installed or working.
+The company owns the operational lifecycle and configuration of the selected runtime, including approved dependency provisioning and status. Setup through a client is optional: a permitted Agent or Control Plane component can configure and start it within the mandate without a person manually launching a separate application. This is a planned integration, not evidence the runtime is installed or working.
 
 ## Scope of discretion
 

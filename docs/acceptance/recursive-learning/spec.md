@@ -1,6 +1,6 @@
 # Does the company improve how it improves work?
 
-Design draft · **UNRUN** · Owner: Agent Learning; the independent evaluator controls the cases. [Method intent](../../employee/agent/learning/methods/intent.md) · [Method adoption](../../employee/agent/learning/methods/evaluate/spec.md) · [L1](../episodes.md#l1-learning)
+Document Class: **Normative Acceptance Specification** · Execution Status: **UNRUN** · Owner: Agent Learning; the independent evaluator controls the cases. [Method intent](../../employee/agent/learning/methods/intent.md) · [Method adoption](../../employee/agent/learning/methods/evaluate/spec.md) · [L1](../episodes.md#l1-learning)
 
 ## Claim and boundary
 

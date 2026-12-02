@@ -1,8 +1,8 @@
 # Reserve, release or settle a work cost
 
-Design draft · Verification **UNRUN** · Responsible component: Company finance
+Document Class: **Normative Change Specification** · Responsible Component: Company finance
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

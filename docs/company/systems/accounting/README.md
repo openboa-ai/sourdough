@@ -1,6 +1,6 @@
 # C7 · Accounting and financial records
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns source receipts, balanced journal entries, reconciliation and period close. It answers what actually happened. It neither sets budgets nor instructs a venue.
 

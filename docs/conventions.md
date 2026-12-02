@@ -23,7 +23,7 @@ These rules govern every architecture document, feature intent, change specifica
 Every document and API MUST preserve the vocabulary boundary defined in [Glossary](glossary.md) and [SPEC.md §1.2](SPEC.md#12-terminology-stratification):
 
 - **Domain Layer Terms** (`Company`, `Board`, `Principal`, `Employee`/`Agent`, `Role`, `Grant`, `Pause`, `Desk`, `Workspace`, `Shift`, `Inbox`, `Channel`, `Message`, `Approval`, `Artifact`, `Ledger`, `Charter`, `Domain`) describe organizational ownership, accountability, and governance.
-- **Systems & Infrastructure Terms** (`Control Plane`, `Orchestration Plane`, `Execution Plane`, `Repository Plane`, `Immutable OCI Artifact`, `Externalized Configuration`, `Zero Ambient Host State`, `Multi-Instance Isolation`, `Environment Parity`, `SandboxRuntime`, `RepoStore`, `StateStore`, `SecretStore`, `Capability Gateway`, `Unified ASGI Ingress`, `Code Mode`, `CQRS Derived Read-Model`, `Transactional Outbox`, `Fail-Closed`) describe execution, isolation, storage, and transport mechanisms.
+- **Systems & Infrastructure Terms** (`Three-Plane Architecture`, `Control Plane`, `Single-Writer Control Plane`, `Execution Plane`, `Isolated Sandbox`, `Default-Deny Egress`, `Repository Plane`, `Immutable OCI Image`, `Externalized Configuration`, `Zero Ambient Host State`, `Multi-Instance Isolation`, `Environment Parity`, `SandboxRuntime`, `RepoStore`, `StateStore`, `SecretStore`, `Control Plane Proxy`, `Proxy-Based Credential Injection`, `Git Proxy`, `Harness-Managed Git Sync`, `Short-Lived Scoped Token`, `On-Demand Tool Discovery`, `Programmatic Tool Calling (Code Mode)`, `Derived Search Index`, `Transactional Outbox`, `Fail-Closed`) describe execution, isolation, storage, and transport mechanisms.
 - **No Informal Deployment Modes:** Specifications and schemas MUST NOT introduce application-level environment enums (`prod`/`dev`) to compensate for missing externalized configuration or packaging boundaries (`ADR-02`).
 - **No Pre-Release Architecture Versioning:** Prior to the first official release, specifications describe one evolving canonical architecture and MUST NOT attach arbitrary revision labels (`v1`, `v2`, `pre-v2`) to architecture documents or headings. Version numbers are reserved strictly for third-party libraries (e.g., `Pydantic v2`), syntax keywords, or explicit wire contract identifiers.
 
@@ -57,7 +57,7 @@ Every document and API MUST preserve the vocabulary boundary defined in [Glossar
 Before any specification is marked ready for implementation, reviewers MUST verify:
 
 1. **Unattended Autonomy:** Does the capability operate, reconcile, and recover completely with the optional Board Client absent?
-2. **Plane & Isolation Integrity:** Does untrusted execution stay strictly inside Plane 3 (`SandboxRuntime`) with zero host mounts, zero raw secrets, and fail-closed enforcement?
+2. **Plane & Isolation Integrity:** Does untrusted execution stay strictly inside Plane 2 (`SandboxRuntime`) with zero host mounts, zero raw secrets, and fail-closed enforcement?
 3. **Authorization & Fencing:** Can a prompt, message, stale `fencing_token`, revoked `ShiftToken`, or retired principal cause a mutation or external effect?
 4. **Core Neutrality:** Does the Core Company OS path execute cleanly with zero optional `DomainPlugin` packs installed?
 5. **Falsifiable Oracle:** Are normal, denied, concurrency, and crash-recovery cases verified against independent authoritative records rather than model narratives, exit codes, or rendered UI?

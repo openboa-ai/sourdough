@@ -1,6 +1,6 @@
 # C8 · Finance and treasury
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns spending limits, reservations and cash planning. It answers what the company can afford, using accounting evidence without rewriting it. Trading exposure is a different limit.
 

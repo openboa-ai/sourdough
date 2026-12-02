@@ -1,6 +1,6 @@
 # Present Trading Desk, Order Trace, and Strategies
 
-Design draft · Verification **UNRUN** · Responsible component: Board Client (`apps/client/src/views/trading/{TradingDeskView,OrderTraceView,StrategiesView}.tsx`, `apps/client/src/domains/registry.ts`)
+Document Class: **Normative Change Specification** · Responsible Component: Board Client (`apps/client/src/views/trading/{TradingDeskView,OrderTraceView,StrategiesView}.tsx`, `apps/client/src/domains/registry.ts`)
 
 [Feature intent](../intent.md) · [Client architecture](../../architecture.md) · [Agents & Activity](../office-floor-map/spec.md) · [Company Messages](../../governance/ceo-direct-line/spec.md) · [System map](../../../README.md) · [Development lifecycle](../../../engineering/lifecycle.md)
 
@@ -34,7 +34,7 @@ Both `Live Trading` and `Paper Trading` render the identical 4-KPI top band (`ta
 
 - **Grouped `execution_tape` & `cancel != flat`:** Renders `Ordered`, `Filled`, `Remaining Open` (`0` once terminal), `Order Status`, `Released Reservation`, and `Resulting Net Position` (`> 0` highlighted when partial fills remain open after remainder cancellation).
 - **Order trace links:** Each `execution_tape` row links to `/orders/${encodeURIComponent(o.order_id)}?env=${mode}` (zero right slide-over drawers).
-- **`OrderTraceView` (`/orders/:orderId`, `order-trace-v1`):** Displays causal lineage across `trading_book_order`, `trading_book_fill`, `trading_fee_delivery`, `trading_book_position`, trading execution-tier bindings, `inbox` shift runs, `external_actions`, and `shared_publication` for `paper`, `live`, and `agent_sandbox` orders. Uses `back_link` (`/trading/live`, `/trading/paper`, or `/agents/{actor_id}`) and `"Ask CEO"` (`AskContext` kind `"trading_order"` -> `/messages?context_kind=trading_order&context_id=...`), restoring keyboard focus on Back/`Escape`.
+- **`OrderTraceView` (`/orders/:orderId`, `order-trace-v1`):** Displays causal lineage across `trading_book_order`, `trading_book_fill`, `trading_fee_delivery`, `trading_book_position`, trading execution-tier bindings, `inbox` shift runs, `gateway_call` outbox rows, and `shared_publication` for `paper`, `live`, and `agent_sandbox` orders. Uses `back_link` (`/trading/live`, `/trading/paper`, or `/agents/{actor_id}`) and `"Ask CEO"` (`AskContext` kind `"trading_order"` -> `/messages?context_kind=trading_order&context_id=...`), restoring keyboard focus on Back/`Escape`.
 
 ### 4. `StrategiesView` (`/trading/strategies`, `strategies-v1`)
 
@@ -55,7 +55,7 @@ Displays `trading_strategy_release`, `trading_pit_catalog_manifest`, `trading_ch
 | `OrderTraceView` & `cancel != flat` | Execute a partial fill + remainder cancellation; verify `Remaining Open = 0` with `Resulting Net Position > 0`. Click the tape row -> `/orders/:orderId?env=...`, verify `trading_book_*` lineage, `"Ask CEO"` (`kind: "trading_order"`), and environment-aware back-link. |
 | Missing coverage & core-only exclusion | With an open `CloseIssue`, verify `"Unavailable"` / `"No reading"` and `null`-gap chart breaks (zero `$0.00`). On a core-only store (`active_domains = ["core"]`), verify `/` redirects to `/agents` and Trading nav/routes are absent. |
 
-**Oracle:** Compare rendered values, `promote_live` records, `cancel != flat` positions, `0%`/`$0` chart segments, and `order-trace-v1` payloads against `src/sourdough/trading/projections.py` and `apps/client/src/views/trading/`.
+**Oracle:** Compare rendered values, `promote_live` records, `cancel != flat` positions, `0%`/`$0` chart segments, and `order-trace-v1` payloads against `trading` `DomainPlugin` projections and `apps/client/src/views/trading/`.
 
 ## Operations and change review
 

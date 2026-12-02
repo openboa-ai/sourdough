@@ -1,8 +1,8 @@
 # Provide an independently observable venue
 
-Design draft · Verification **UNRUN** · Responsible component: Venue adapter and simulator
+Document Class: **Normative Change Specification** · Responsible Component: Venue adapter and simulator
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

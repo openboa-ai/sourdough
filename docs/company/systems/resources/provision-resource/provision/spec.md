@@ -1,6 +1,6 @@
 # Provision and retire a scoped assignment
 
-Design draft · Verification **UNRUN** · Responsible component: Resource service
+Document Class: **Normative Change Specification** · Responsible Component: Resource service
 
 [Feature intent](../intent.md) · [Asset assignment](../../company-assets/assign/spec.md) · [Authority check](../../../authority/authorize-actor/check/spec.md) · [Budget reservation](../../../finance/capital-budget/reserve-spend/spec.md)
 

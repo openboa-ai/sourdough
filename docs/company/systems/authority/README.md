@@ -1,6 +1,6 @@
 # C2 · Identity and authority
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns who is acting, which resource and operation they may use, and when that authority ends. Neither a conversation nor a runtime credential is a grant.
 

@@ -1,12 +1,12 @@
 # Recover the company when its working store is lost
 
-Design draft · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Detect interruption and continue](../../../../capabilities.md#continuity).
+Primary Capability: [Detect interruption and continue](../../../../capabilities.md#continuity).
 
 ## Operating need
 
-A supervisor can restart a dead process; it cannot reconstruct a missing or damaged company store.
+A supervisor can restart a dead process; it cannot reconstruct a missing or damaged `StateStore`.
 
 ## Observable outcome
 

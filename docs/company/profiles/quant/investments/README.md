@@ -1,6 +1,6 @@
 # Q1 · Quant research and portfolio management
 
-Design draft · [Company and quant architecture](../../../../README.md#system-hierarchy) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../../README.md#system-hierarchy) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns point-in-time market observations, hypotheses, target exposure and reproducible strategy code. Proposing a target or registering code does not authorize an order.
 

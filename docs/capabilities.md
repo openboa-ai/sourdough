@@ -33,8 +33,8 @@ For organizational flows spanning hiring, shift execution, collaboration, tradin
 
 - Core Systems: [Evaluate staffing options](company/systems/organization/organize-work/intent.md)
 - Core Systems: [Hire and onboard an Agent](company/systems/organization/hire/intent.md)
-- Agent Runtime: [Compose an immutable execution profile](employee/agent/configuration/intent.md)
-- Agent Runtime: [Register and qualify a runtime adapter](employee/agent/harness/adapters/intent.md)
+- Agent Execution: [Compose an immutable execution profile](employee/agent/configuration/intent.md)
+- Agent Execution: [Register and qualify a runtime adapter](employee/agent/harness/adapters/intent.md)
 
 ---
 
@@ -42,10 +42,10 @@ For organizational flows spanning hiring, shift execution, collaboration, tradin
 
 ## 3. Claim Duties & Execute Isolated Shifts
 
-**Owner:** `Employee` (`Agent` across Planes 2–3). Due `Inbox` events trigger a bounded `Shift` executed inside `SandboxRuntime` (`OpenShell` default, `Docker` OCI fallback, or cloud sandbox) with progressive capability discovery (`Code Mode`) and Streamable HTTP MCP over the Unified ASGI Ingress.
+**Owner:** `Employee` (`Agent` across Planes 1–2). Due `Inbox` events trigger a bounded `Shift` executed inside `SandboxRuntime` (`OpenShell` default, `Docker` OCI fallback, or cloud sandbox) with on-demand tool discovery (`Code Mode`) and Streamable HTTP MCP over the Control Plane Proxy.
 
 - Core Systems: [Discover work and record dispositions](company/systems/work/discover-work/intent.md)
-- Agent Runtime: [Execute an isolated Agent shift](employee/agent/harness/execute/intent.md) · [Harness Protocol](employee/agent/harness/protocol.md)
+- Agent Execution: [Execute an isolated Agent shift](employee/agent/harness/execute/intent.md) · [Harness Protocol](employee/agent/harness/protocol.md)
 - Trading Domain: [Seal point-in-time market snapshots](company/profiles/quant/investments/market-snapshot/intent.md)
 - Trading Domain: [Conduct reproducible investment research](company/profiles/quant/investments/research/intent.md)
 - Trading Domain: [Select portfolio targets](company/profiles/quant/investments/portfolio-target/intent.md)
@@ -59,7 +59,7 @@ For organizational flows spanning hiring, shift execution, collaboration, tradin
 
 **Owner:** `Repository Plane` (`RepoStore`) & `Company`. Remote Git repositories serve as Single Source of Truth for per-agent `/desk` and shared `/workspace`. Private drafts remain scoped to the author's repository until explicitly published as shared company `Artifact`s or promoted via Gateway-gated `workspace.publish`.
 
-- Agent Desk & Workspace: [Reopen `/desk` and publish selected outputs](employee/agent/desk/intent.md) · [Single-Writer `/desk` & `/workspace` (`SPEC.md §8`)](SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace)
+- Agent Desk & Workspace: [Reopen `/desk` and publish selected outputs](employee/agent/desk/intent.md) · [Single-Writer `/desk` & `/workspace` (`SPEC.md §8`)](SPEC.md#8-single-writer-desk-derived-search-index-consolidation--workspace)
 - Core Systems: [Exchange scoped channel messages](company/systems/work/conversations/intent.md)
 - Core Systems: [Offer and accept explicit work handoffs](company/systems/work/collaborate/intent.md)
 - Core Systems: [Assign and transfer company asset custody](company/systems/resources/company-assets/intent.md)
@@ -117,7 +117,7 @@ For organizational flows spanning hiring, shift execution, collaboration, tradin
 **Owner:** `Control Plane` (`Operations`, `Work`, `SandboxRuntime`). Startup reconciliation invalidates 100% of pre-crash `ShiftToken`s, increments `fencing_token` on expired leases, cancels orphaned executions strictly within `instance_id` scope, and recovers durable state without manual intervention.
 
 - Core Systems: [Detect and contain operational incidents](company/systems/operations/monitor-company/intent.md)
-- Core Systems: [Restore company store and repository custody](company/systems/operations/restore-company/intent.md)
+- Core Systems: [Restore `StateStore` and repository custody](company/systems/operations/restore-company/intent.md)
 - Core Systems: [Recover interrupted shifts and supervise unattended execution](company/systems/work/resume-work/intent.md)
 
 ---

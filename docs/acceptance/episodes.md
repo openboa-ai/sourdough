@@ -1,12 +1,12 @@
 # Five independent company acceptance episodes
 
-Design draft · All five **UNRUN** · [Capability map](../README.md) · [Founder resilience run](first-shift/spec.md#first-integration-run)
+Document Class: **Normative Acceptance Episodes** · Execution Status: All five **UNRUN** · [Capability map](../README.md) · [Founder resilience run](first-shift/spec.md#first-integration-run)
 
 These are executable acceptance designs, not reports of successful tests. Give each its own company fixture, run ID, candidate build, owner, clock, budget, expected facts and bounded observation window before activation. Exercise the normal product entry and authorized actors. The observer may prepare initial conditions, inject the specified faults and read evidence, not issue Agent commands, promote a method, fix a grant or repair the ledger. Capture actual adapter/tool receipts when an Agent judgment is claimed; a mock covers plumbing only. Keep failed, blocked and incomplete trials. Passing all five does not prove the first integrated shift.
 
 ## H1 Hiring
 
-Business situation: [Staffing](../capabilities.md#staffing).
+Primary Capability: [Staffing](../capabilities.md#staffing).
 
 H1 ends at first-duty acceptance. The separate [hired-Agent continuity spec](hired-agent-continuity/spec.md) starts before hiring and follows the same Agent's work result through a crash and the next duty. A company-only review and paper execution are different bindings of that contract; neither draws on a prior H1 run or replaces the founder's first integration.
 
@@ -31,7 +31,7 @@ flowchart TD
 
 ## W1 Personal work
 
-Business situation: [Collaboration and a scoped working set](../capabilities.md#collaboration).
+Primary Capability: [Persist Personal `/desk` & Collaborate on Shared `/workspace`](../capabilities.md#collaboration).
 
 **Owner:** Agent Desk · [Reopen and publish](../employee/agent/desk/intent.md) · [Work handoff](../company/systems/work/collaborate/intent.md).
 
@@ -56,7 +56,7 @@ flowchart TD
 
 L1 qualifies the adoption lifecycle. The [recursive learning trial](recursive-learning/spec.md) asks whether changing the improvement procedure produces better methods on subsequent unseen problems.
 
-Business situation: [Improving a method](../capabilities.md#learning).
+Primary Capability: [Improving a method](../capabilities.md#learning).
 
 **Owner:** Agent Learning (company grants govern shared adoption) · [Candidate and adoption](../employee/agent/learning/methods/intent.md) · [Agent trials](../employee/agent/learning/evaluate/intent.md).
 
@@ -79,7 +79,7 @@ flowchart TD
 
 ## O1 Offboarding
 
-Business situation: [Ending employment and settling obligations](../capabilities.md#departure).
+Primary Capability: [Ending employment and settling obligations](../capabilities.md#departure).
 
 **Owner:** Company organization · [Permanent Agent archive](../company/systems/organization/offboard/intent.md). Core case: an admitted document publication; quant overlay: an already admitted simulated order. The core must not import an order schema.
 
@@ -101,7 +101,7 @@ The Flow 10 connected CI suite runs the installed supervisor with deterministic 
 
 P1 qualifies measurement. The [prospective fund trial](net-return/spec.md) measures the unattended company's absolute net result and tests a proposed change against the company's own frozen operating revision.
 
-Business situation: [Explaining an outcome: fund-specific measurement](../capabilities.md#stewardship).
+Primary Capability: [Explaining an outcome: fund-specific measurement](../capabilities.md#stewardship).
 
 **Owner:** Quant performance and board projection · [Statement, return calculation and board view](../company/profiles/quant/fund-books/fund-economics/intent.md). Core accounting supplies posted actuals and their coverage; treasury forecasts are not booked returns.
 

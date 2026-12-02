@@ -1,8 +1,8 @@
 # Convert proposals into a shared portfolio target
 
-Design draft · [Quant research and portfolio management](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Quant research and portfolio management](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
-Business situation: [Choose and perform work](../../../../../capabilities.md#judgment).
+Primary Capability: [Choose and perform work](../../../../../capabilities.md#judgment).
 
 ## Operating need
 

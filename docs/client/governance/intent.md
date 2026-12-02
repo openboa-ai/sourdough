@@ -1,8 +1,8 @@
 # Govern through Board approvals, controls, and CEO dialogue
 
-Design draft · [Board Client](../README.md) · [System map](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Board Client](../README.md) · [System map](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md)
 
-Business situation: [Set direction and inspect it](../../capabilities.md#mandate).
+Primary Capability: [Set direction and inspect it](../../capabilities.md#mandate).
 
 ## Operating need
 

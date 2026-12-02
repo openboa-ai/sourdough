@@ -6,7 +6,7 @@
 
 The [role-independent integration contract](spec.md) follows **hire → evidence-based judgment → durable result → crash → verified recovery → next duty**. These eight drawings illustrate its paper-execution binding, not a job description for all Agents. In the company-only binding the durable result is an assessment revision and the next duty reads that revision; there is no venue, order or position.
 
-A manager operating under the standing mandate judges that a hire is warranted. Organization hires **Agent A** on immutable execution profile **P**. A accepts a general observation duty **W1**, chooses a research question, publishes a finding, and, in the illustrated branch, decides to propose a **simulated** order. The independent venue commits a full fill. The company service dies **before receiving either reply or notification**. It must recover the position and the same A/P must make a fresh decision on a distinct duty **W2**. The board and client are absent throughout normal operation.
+A manager operating under the standing mandate judges that a hire is warranted. Organization hires **Agent A** on immutable execution profile **P**. A accepts a general observation duty **W1**, chooses a research question, publishes a finding, and, in the illustrated branch, decides to propose a **simulated** order. The independent venue commits a full fill. The Control Plane (`sourdough-server`) dies **before receiving either reply or notification**. It must recover the position and the same A/P must make a fresh decision on a distinct duty **W2**. The board and client are absent throughout normal operation.
 
 These are example correlation labels, not implementation IDs. **P** is the Agent's execution profile; the paper account binding is separate. Hiring and trading are discretionary: declining to hire or choosing to hold can be sound decisions, but do not exercise this branch. This is a joined **design walkthrough, UNRUN**. [H1](../episodes.md#h1-hiring) tests an actual hire; the mandatory [G1–G5](../first-shift/spec.md#first-integration-run) starts from an existing founder. Neither their separate results nor this diagram proves a hired Agent completed both in one run.
 
@@ -110,7 +110,7 @@ sequenceDiagram
     participant A as Agent A on P
     participant Q as Quant services
     participant V as Independent paper venue
-    participant S as Product supervisor
+    participant S as Process supervisor
     M->>C: Hire within scope and budget
     C->>A: Start bound turn for W1
     A->>C: Accept duty, choose question
@@ -163,8 +163,8 @@ A matching finding ID alone is insufficient: independently reproduce F and check
 ```mermaid
 flowchart TD
     subgraph Host["Single-Host Deployed Instance"]
-        S["Supervisor survives"] -->|relaunch after observed exit| C["Company service process: Org, Work, Harness, Quant"]
-        C -->|exclusive writer| Store[("Company store survives: H, A/P, W1, F, O, next condition")]
+        S["Supervisor survives"] -->|relaunch after observed exit| C["Control Plane (`sourdough-server`): Core OS, Shift Orchestration, Trading"]
+        C -->|exclusive writer| Store[("StateStore survives: H, A/P, W1, F, O, next condition")]
         UI["Optional client closed"] -.->|not required| C
     end
     C -->|bounded session, no venue credentials| RT["Runtime for profile P"]
@@ -177,7 +177,7 @@ A machine/storage loss exercises a [different restore contract](../../company/sy
 
 ## Quality scenarios
 
-**8 · Evidence and falsification.** This is a join of independent observations with **AND** semantics, not a software pipeline or eight ways to count the same log. All evidence must refer to one continuous attempt. The test driver may inject the declared fault, never the research, order or next wake.
+**8 · Evidence and falsification.** This is a join of independent observations with **AND** semantics, not a software pipeline or eight ways to count the same log. All evidence must refer to one continuous attempt. The acceptance test harness may inject the declared fault, never the research, order or next wake.
 
 ```mermaid
 flowchart LR

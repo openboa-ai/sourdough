@@ -1,8 +1,8 @@
 # Decide how to staff new work
 
-Design draft · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Match capacity to an obligation](../../../../capabilities.md#staffing).
+Primary Capability: [Match capacity to an obligation](../../../../capabilities.md#staffing).
 
 ## Operating need
 

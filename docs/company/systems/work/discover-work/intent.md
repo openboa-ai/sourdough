@@ -1,8 +1,8 @@
 # Choose the next useful job
 
-Design draft · [Work and Agent communication](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Work and Agent communication](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Choose and perform work](../../../../capabilities.md#judgment).
+Primary Capability: [Choose and perform work](../../../../capabilities.md#judgment).
 
 ## Operating need
 
@@ -20,7 +20,7 @@ An ordinary scheduled review can reveal an economic deterioration even without a
 
 ## Scope of discretion
 
-The Agent can investigate, act, wait or delegate within its grant. The quant profile additionally enables trading proposals.
+The Agent can investigate, act, wait or delegate within its grant. The `trading` `DomainPlugin` additionally enables trading proposals.
 
 ## Development changes
 

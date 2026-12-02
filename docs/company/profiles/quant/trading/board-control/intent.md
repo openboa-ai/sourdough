@@ -1,8 +1,8 @@
 # Change direction and suspend new risk
 
-Design draft · [Trade execution, market risk and venues](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Trade execution, market risk and venues](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
-Business situation: [Set direction and inspect it](../../../../../capabilities.md#mandate).
+Primary Capability: [Set direction and inspect it](../../../../../capabilities.md#mandate).
 
 ## Operating need
 

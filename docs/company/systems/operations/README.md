@@ -1,6 +1,6 @@
 # C9 · Operations, projections and recovery
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns the server work projection, health signals, incident duties and loss-of-store recovery. A presentation client is a consumer, not a dependency.
 
@@ -30,8 +30,8 @@ Know what is affected, who owns it and when to check again even when the board i
 
 - [incident](monitor-company/incident/spec.md) — Detect and contain stale service or resource signals, assign continuing responsibility and close only with new independent evidence.
 
-### [Recover a lost company store](restore-company/intent.md)
+### [Recover a lost `StateStore`](restore-company/intent.md)
 
 Recover company identity, duties, books and asset custody instead of starting a new company with a similar balance.
 
-- [restore](restore-company/restore/spec.md) — Restore a checkpoint, replay newer events, reconcile active resource bindings and fence the original writer; an installed quant profile must also reconcile its venue.
+- [restore](restore-company/restore/spec.md) — Restore a checkpoint, replay newer events, reconcile active resource bindings and fence the original writer; an installed `trading` `DomainPlugin` must also reconcile its venue.
