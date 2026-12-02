@@ -13,8 +13,8 @@ Design proceeds top-down, one bounded context at a time. Implementation MUST NOT
 | Review Part | Scope | Status |
 |---|---|---|
 | **Part 1** | Single-Company Instance Model, `/agent` & `/company` Git vs. DB Partition, `agents` Identity & `ExecutionProfile`, External `Pause` Circuit Breaker, Dynamic Policy-Based Authorization (`policies`, `policy_statements`, `policy_bindings`), and Two-Layer Event Spine (`Port 6: EventTransport` + AI OS Wake Layer) | **LOCKED (Normative)** |
-| **Part 2** | Company Collaboration Layer (`channels`, `messages`, `work_items`, `/company` Git PR workflow, and governance `approvals`) | Pending Review (Next) |
-| **Part 3** | External Effects (`connectors`, Transactional Outbox) & OpenTelemetry-Based Activity Observability / Audit | Pending Review |
+| **Part 2** | Domain-Neutral Company Collaboration Layer (`channels`, `channel_members`, `messages`, `work_items`, `work_dependencies`; dedicated `approvals` workflow intentionally omitted; external chat/tracker bridges kept strictly outside Core) | **LOCKED (Normative)** |
+| **Part 3** | External Effects (`connectors`, Transactional Outbox) & OpenTelemetry-Based Activity Observability / Audit | Pending Review (Next) |
 | **Part 4** | Two-Phase Double-Entry Accounting Ledger (`ledger_accounts`, `ledger_transactions`, `ledger_entries`) | Pending Review |
 | **Part 5** | Shift Execution Lifecycle, CLI-First `AgentAdapter`, Control Plane Proxy, `SandboxRuntime`, `RuntimeConfig`, and `deploy/` Provisioning Verification | Pending Review |
 
@@ -25,7 +25,7 @@ Design proceeds top-down, one bounded context at a time. Implementation MUST NOT
 ### 1.1 Single-Company-Per-Instance & Declarative Company Configuration (`ADR-08`)
 - **Objective:** Eliminate multi-tenant schema complexity inside a single Control Plane database while preserving strict organizational isolation and clean company-level governance guardrails.
 - **Forces & Rejected Alternatives:** Threading `company_id` foreign keys and tenant-scoping filters through every table, index, and query duplicates isolation that `ADR-02` already guarantees at the instance boundary (`SOURDOUGH_DATA_DIR`, `SecretStore` scope, ingress route, and `instance_id` sandbox namespace). Disguising a company as a self-referencing row in an overloaded `principals` table obscures the boundary between company governance configuration and autonomous employee records.
-- **Decision:** Enforce **one Company per deployed Control Plane instance (`1 Instance = 1 Company`)**. Co-located or clustered companies run as independent instances (`ADR-02`). Store company-level operational guardrails (company-wide deny rules, total daily/monthly spend caps, maximum concurrent shifts, Board-approval-required actions, reusable `ExecutionProfile` presets, and enabled `DomainPlugin` bindings) declaratively in `<SOURDOUGH_DATA_DIR>/config.json` (`RuntimeConfig`) and version the institutional mandate in `/company/CHARTER.md` (Git SSOT). Retire the legacy multi-tenant `company_id` column and `principals` table.
+- **Decision:** Enforce **one Company per deployed Control Plane instance (`1 Instance = 1 Company`)**. Co-located or clustered companies run as independent instances (`ADR-02`). Store company-level operational guardrails (company-wide deny rules, total daily/monthly spend caps, maximum concurrent shifts, reusable `ExecutionProfile` presets, and enabled `DomainPlugin` bindings) declaratively in `<SOURDOUGH_DATA_DIR>/config.json` (`RuntimeConfig`) and version the institutional mandate in `/company/CHARTER.md` (Git SSOT). Retire the legacy multi-tenant `company_id` column and `principals` table.
 - **Consequences & Trade-Offs:**
   - *Gained:* Simpler, cleaner queries and indexes with zero cross-company data leakage risk inside one database; company configuration aligns naturally with externalized deploy-time bindings and future portable exports.
   - *Accepted Trade-Off:* Operating multiple distinct companies requires provisioning multiple isolated instances (automated declaratively by `deploy/`).
@@ -91,7 +91,7 @@ All timestamps across Core Company OS schemas MUST use 64-bit signed integers (`
 |---|---|---|
 | **`policies`** | `policy_id TEXT PK`, `name TEXT UNIQUE NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `version BIGINT NOT NULL DEFAULT 1`, `created_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL` | Dynamically authored, reusable policy documents (e.g., `quant-research`, `paper-trading-ceiling`, `audit-readonly`). Zero hardcoded role enums. |
 | **`policy_statements`** | `statement_id TEXT PK`, `policy_id TEXT NOT NULL FK(policies)`, `effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny'))`, `action_pattern TEXT NOT NULL`, `resource_pattern TEXT NOT NULL DEFAULT '*'`, `condition_json TEXT NOT NULL DEFAULT '{}'` | Normalized individual rules (zero JSON action arrays). Supports dot-delimited action patterns (`trading.order.*`), resource patterns (`connector:paper-*`), and deterministic ABAC context predicates in `condition_json`. |
-| **`policy_bindings`** | `binding_id TEXT PK`, `subject_id TEXT NOT NULL`, `policy_id TEXT NOT NULL FK(policies)`, `binding_kind TEXT NOT NULL CHECK (binding_kind IN ('identity', 'boundary', 'jit_session'))`, `resource_scope TEXT NOT NULL DEFAULT '*'`, `expires_at_ns BIGINT`, `revoked_at_ns BIGINT`, `granted_by TEXT NOT NULL`, `approval_id TEXT`, `created_at_ns BIGINT NOT NULL` | Canonical 3-tuple `(subject_id, policy_id, resource_scope)`. `identity` grants standing permissions (multiple composable bindings permitted); `boundary` sets an unpierceable maximum authority ceiling; `jit_session` requires non-null `expires_at_ns` for temporary approval-backed elevation. Index on `(subject_id, binding_kind)` where `revoked_at_ns IS NULL`. |
+| **`policy_bindings`** | `binding_id TEXT PK`, `subject_id TEXT NOT NULL`, `policy_id TEXT NOT NULL FK(policies)`, `binding_kind TEXT NOT NULL CHECK (binding_kind IN ('identity', 'boundary', 'jit_session'))`, `resource_scope TEXT NOT NULL DEFAULT '*'`, `expires_at_ns BIGINT`, `revoked_at_ns BIGINT`, `granted_by TEXT NOT NULL`, `reason TEXT NOT NULL DEFAULT ''`, `created_at_ns BIGINT NOT NULL` | Canonical 3-tuple `(subject_id, policy_id, resource_scope)`. `identity` grants standing permissions (multiple composable bindings permitted); `boundary` sets an unpierceable maximum authority ceiling; `jit_session` requires non-null `expires_at_ns` for temporary time-bounded elevation. Index on `(subject_id, binding_kind)` where `revoked_at_ns IS NULL`. |
 
 ### 2.3 Deterministic 5-Step Authorization Evaluation Pipeline
 
@@ -133,14 +133,14 @@ flowchart LR
   3. **Eliminate Manual Per-Agent Event Cursors:** Stream consumption offsets are managed natively by the `EventTransport` durable consumer (`sourdough-router`), retiring per-agent `event_cursors` tables and removing hot-row cursor columns from `agents`.
 - **Consequences & Trade-Offs:**
   - *Gained:* Zero AI OS logic leaked into MQ adapters; effortless 1:1 swap between local `SqlEventTransport` (0 extra containers) and `NatsJetStreamTransport` (absorbing high external event bursts before SQL); single-transaction local writes and outbox-guaranteed NATS writes; zero blocked MQ consumers during slow LLM shifts; end-to-end exactly-once inbox delivery via idempotent sink + explicit post-commit `ack()`.
-  - *Accepted Trade-Off:* When `NatsJetStreamTransport` is selected, internal SQL mutations (`messages`, `work_items`, `approvals`) publish via a minimal `event_outbox` relay (~30 LOC) using `Nats-Msg-Id = event_id` to guarantee zero dual-write loss.
+  - *Accepted Trade-Off:* When `NatsJetStreamTransport` is selected, internal SQL mutations (`messages`, `work_items`, `work_dependencies`) publish via a minimal `event_outbox` relay (~30 LOC) using `Nats-Msg-Id = event_id` to guarantee zero dual-write loss.
 
 ### 3.2 Two-Layer Event Architecture
 
 ```mermaid
 flowchart TB
   subgraph PROD["Event Producers (Internal + Multi-Source External)"]
-    P_INT["Internal Company Mutations\n(messages · work_items · approvals)"]
+    P_INT["Internal Company Mutations\n(messages · work_items · work_dependencies)"]
     P_TMR["TimerScheduler (croniter)\nPause Catch-Up Coalescing -> timer.due"]
     P_EXT["External Sources & Domain Engines\n(external trading engine fills/risk · PR/CI · webhooks · news)"]
   end
@@ -208,7 +208,7 @@ class EventTransport(Protocol):
 | **`shifts`** | `shift_id TEXT PK`, `agent_id TEXT NOT NULL FK(agents)`, `fencing_token BIGINT NOT NULL`, `execution_profile_snapshot_json TEXT NOT NULL`, `sandbox_id TEXT`, `agent_before_sha TEXT`, `agent_after_sha TEXT`, `token_usage_json TEXT NOT NULL DEFAULT '{}'`, `status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'timed_out', 'paused', 'cancelled'))`, `error_code TEXT`, `started_at_ns BIGINT NOT NULL`, `finished_at_ns BIGINT` | Immutable execution receipt of every Shift. Captures exact resolved `ExecutionProfile` snapshot and `/agent` commit hashes for observability, crash recovery, and evaluation traceability. |
 
 **Normative Requirements (`REQ-EVT-01`..`06`):**
-- `REQ-EVT-01` (**Unified Event-First Wake Path**): All employee wakes—whether triggered by `timers`, messages, work updates, approvals, or external domain events—MUST traverse `EventTransport` -> `SubscriptionRouter` -> `inbox`. Producers MUST NOT enqueue directly into `inbox` or spawn shifts directly.
+- `REQ-EVT-01` (**Unified Event-First Wake Path**): All employee wakes—whether triggered by `timers`, messages, work updates, or external domain events—MUST traverse `EventTransport` -> `SubscriptionRouter` -> `inbox`. Producers MUST NOT enqueue directly into `inbox` or spawn shifts directly.
 - `REQ-EVT-02` (**Transport Layer Purity**): `EventTransport` implementations (`SqlEventTransport`, `NatsJetStreamTransport`, `CloudflareQueueTransport`) MUST remain completely ignorant of `agents`, authorization policies, `inbox` batching, `Pause`, and `Shift` execution.
 - `REQ-EVT-03` (**Dot-Delimited Subject & Dedupe Contract**): Event topics MUST use dot-delimited lowercase hierarchy (`domain.entity.verb`, wildcards `*` and `>`). Publisher retries MUST carry `dedupe_key` (`Nats-Msg-Id` in NATS JetStream; `UNIQUE` index in SQL).
 - `REQ-EVT-04` (**Post-Commit Ack & Idempotent Sink**): `SubscriptionRouter` MUST commit idempotent `inbox` inserts (`ON CONFLICT (agent_id, event_id) DO NOTHING`) BEFORE invoking transport `ack()`, and MUST invoke `ack()` immediately after commit—NEVER holding MQ acknowledgments open across Shift LLM execution.
@@ -217,11 +217,66 @@ class EventTransport(Protocol):
 
 ---
 
-## 4. Pending Component Design Reviews (Queued Context)
+## 4. Domain-Neutral Company Collaboration Layer (Part 2 — LOCKED, `ADR-12`)
+
+### 4.1 Architectural Decision (`ADR-12`: Minimal Threaded Messenger + Dependency-Aware Work Board)
+- **Objective:** Enable high-efficiency, low-overhead peer collaboration, parallel execution, and independent peer review across autonomous employees in **any business domain** (quantitative research/trading, operations, content, legal, marketing, software engineering) without bureaucratic workflow overhead or domain-specific coupling.
+- **Forces & Rejected Alternatives:**
+  - *Chat-only collaboration* without a shared status board suffers context scroll-off across long autonomous horizons and duplicate-work collisions when multiple employees react to the same channel update.
+  - *Unstructured flat channels* without threading or unread watermarks force waking employees to re-read noisy channel histories (severe token inflation and context bleed) and invite infinite polite AI-to-AI chatter loops.
+  - *Over-normalized chat schemas* (splitting a 1:1 `channel_read_cursors` table with the identical primary key as `channel_members`, or adding a dedicated `message_mentions` table when `inbox` already stores wake deliveries) add unnecessary joins and write amplification for a single-company instance.
+  - *Software-biased work schemas* (hardcoding fields like `git_ref`, `acceptance_criteria`, or short worker-style `claim_expires_at_ns` leases on multi-day company work items) couple Core Company OS to software engineering and erroneously unassign multi-shift work between shifts.
+  - *Circular foreign keys* (`messages <-> work_items`), *legacy 2-step handoff state machines* (`offer -> accept`), *separate comment tables* duplicating messaging, *dedicated `approvals` workflow tables* duplicating Board channel/review/JIT-policy mechanisms, and *external chat/tracker columns* (`external_ref`) add premature complexity and coupling.
+- **Decision:** Standardize Core Company Collaboration on **5 minimal, strictly domain-neutral tables** split cleanly across two decoupled primitives:
+  1. **Threaded Team Messenger (3 tables: `channels`, `channel_members`, `messages`):** Normalized membership carrying the per-member unread watermark (`last_read_message_id`), single-level threads (`thread_root_id`), `@mention`-scoped direct wakes, anti-chatter-loop hop ceilings, and domain-neutral `links_json` references. Zero dependency on `work_items`.
+  2. **Dependency-Aware Shared Work Board (2 tables: `work_items`, `work_dependencies`):** Clean 6-state lifecycle (`open`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`), optimistic CAS claiming (`version`, no premature work-item TTL lease), explicit dependency DAG (`work_dependencies` emitting `work.unblocked` automatically when blockers complete), universal `in_review` + optional `reviewer_id` supporting independent peer/audit verification across all domains, domain-neutral `links_json` & Markdown `description`, and a unidirectional link (`work_items.thread_root_id -> messages`) unifying task discussion into standard messenger threads (eliminating separate `work_comments` tables and circular FKs).
+  3. **Deliberate Omissions:** Dedicated `approvals` tables are intentionally omitted from Core OS (Board escalations use `board` channels, `work_items` review, and direct `jit_session` policy bindings); external chat/issue-tracker integrations remain strictly optional External Zone bridge connectors with zero Core schema columns.
+- **Consequences & Trade-Offs:**
+  - *Gained:* Works identically across trading, research, marketing, legal, ops, and engineering companies; minimal 5-table footprint with zero circular FKs; prevents context bloat via unread watermarks and thread-scoped reads; prevents duplicate work via CAS claiming and dependency DAG auto-unblocking; supports organizational checks and balances natively via `in_review`.
+  - *Accepted Trade-Off:* If an organization later needs a formal multi-stage approval workflow engine or external chat synchronization, those are introduced cleanly as additive extensions or External Zone connectors without disturbing Core collaboration primitives.
+
+### 4.2 Collaboration & Independent Verification Flow
+
+```mermaid
+flowchart LR
+  W1["Work Item W-1\n(status: done)"] -->|"work_dependencies resolved\n-> emit work.unblocked"| W2["Work Item W-2\n(Atomic CAS Claim -> in_progress)"]
+  W2 <-->|"Unidirectional thread_root_id\n(Focused 1-level Messenger Thread)"| MSG["channels / messages\n(@mention wakes · unread cursor · loop_depth < 6)"]
+  W2 -->|"Deliverables in links_json\nstatus: in_review -> emit work.review_requested"| REV["Independent Reviewer / Audit Employee\n(Wakes via event_subscriptions or reviewer_id)"]
+  REV -->|"Critique in linked thread\nstatus -> in_progress"| W2
+  REV -->|"Verified -> status: done\n-> emit work.unblocked"| W3["Downstream Work Item W-3"]
+```
+
+### 4.3 Authoritative Collaboration Tables (5 Normalized Tables)
+
+#### A. Threaded Team Messenger (3 Tables)
+
+| Table | Columns | Semantics & Indexes |
+|---|---|---|
+| **`channels`** | `channel_id TEXT PK`, `kind TEXT NOT NULL CHECK (kind IN ('board', 'project', 'direct'))`, `name TEXT UNIQUE NOT NULL`, `topic TEXT NOT NULL DEFAULT ''`, `visibility TEXT NOT NULL CHECK (visibility IN ('company', 'members')) DEFAULT 'members'`, `created_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `archived_at_ns BIGINT` | Company-wide (`board`), topic/initiative (`project`), and 1:1 (`direct`) channels. |
+| **`channel_members`** | `channel_id TEXT NOT NULL FK(channels)`, `subject_id TEXT NOT NULL`, `role TEXT NOT NULL CHECK (role IN ('owner', 'member')) DEFAULT 'member'`, `last_read_message_id BIGINT`, `joined_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL`, `PRIMARY KEY (channel_id, subject_id)` | Normalized membership (zero JSON member arrays) co-locating the per-member unread watermark (`last_read_message_id`). Index on `(subject_id, channel_id)`. Waking agents query strictly `message_id > COALESCE(last_read_message_id, 0)` to bound context reads. |
+| **`messages`** | `message_id BIGINT IDENTITY PK`, `channel_id TEXT NOT NULL FK(channels)`, `sender_id TEXT NOT NULL`, `thread_root_id BIGINT FK(messages)`, `body TEXT NOT NULL`, `mentions_json TEXT NOT NULL DEFAULT '[]'`, `links_json TEXT NOT NULL DEFAULT '[]'`, `created_at_ns BIGINT NOT NULL`, `edited_at_ns BIGINT` | Single-level threads (`thread_root_id IS NULL` for channel root messages; points strictly to a root message for thread replies—no nested sub-threads). Domain-neutral `links_json` holds references to `/company` files, reports, PRs, or external URIs. Indexes: `(channel_id, message_id DESC)` and partial `(thread_root_id, message_id ASC) WHERE thread_root_id IS NOT NULL`. Zero FK dependency on `work_items`. |
+
+#### B. Dependency-Aware Shared Work Board (2 Tables)
+
+| Table | Columns | Semantics & Indexes |
+|---|---|---|
+| **`work_items`** | `work_id TEXT PK`, `parent_id TEXT FK(work_items)`, `title TEXT NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 4) DEFAULT 2`, `status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')) DEFAULT 'open'`, `assignee_id TEXT FK(agents)`, `reviewer_id TEXT`, `created_by TEXT NOT NULL`, `links_json TEXT NOT NULL DEFAULT '[]'`, `thread_root_id BIGINT FK(messages)`, `version BIGINT NOT NULL DEFAULT 1`, `due_at_ns BIGINT`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL` | Universal domain-neutral work unit (Markdown `description`, generic `links_json`). Concurrent claiming uses optimistic CAS (`WHERE work_id = ? AND status = 'open' AND version = ?`). Unidirectional `thread_root_id` links discussion to a standard messenger thread (no separate `work_comments` table). Active partial index on `(status, priority, created_at_ns) WHERE status NOT IN ('done', 'cancelled')` and index on `(assignee_id, status)`. |
+| **`work_dependencies`** | `work_id TEXT NOT NULL FK(work_items)`, `blocked_by_work_id TEXT NOT NULL FK(work_items)`, `PRIMARY KEY (work_id, blocked_by_work_id)`, `CHECK (work_id <> blocked_by_work_id)` | Explicit execution DAG (`work_id` cannot become ready until every `blocked_by_work_id` reaches `status = 'done'`). Writes MUST validate acyclicity fail-closed. Index on `(blocked_by_work_id, work_id)` to detect newly unblocked items in O(out-degree) when a blocker closes. |
+
+**Normative Requirements (`REQ-COL-01`..`06`):**
+- `REQ-COL-01` (**Domain Neutrality & Unidirectional Decoupling**): Core collaboration tables MUST remain 100% industry-neutral (using generic `links_json` and Markdown `description`, never software-only or trading-only columns) and MUST NOT contain external chat/tracker integration fields (`external_ref`). `messages` MUST NOT reference `work_items`.
+- `REQ-COL-02` (**Context-Bounded Reading — Watermarks & Thread Scoping**): Channel reads MUST support incremental fetching strictly after `channel_members.last_read_message_id` and thread-scoped fetching (`message_id = root OR thread_root_id = root`) so waking agents never ingest unrelated channel noise. `thread_root_id` MUST reference a root message (`thread_root_id IS NULL`), forbidding multi-level thread nesting.
+- `REQ-COL-03` (**Targeted Wakes & Anti-Chatter-Loop Guardrails**): Posting a message emits `message.posted` to `EventTransport`. Direct wake `target_ids` MUST include ONLY explicitly `@mention`ed members or DM counterparties (never waking all members of a multi-member channel by default). Consecutive AI-to-AI reply chains without human or external event input MUST stop at `loop_depth >= 6` (`REQ-EVT-05`). Delivering a message MUST NEVER grant authority or mutate work ownership implicitly.
+- `REQ-COL-04` (**Atomic Work Claim & Sustained Ownership**): Claiming an unassigned `open` work item MUST enforce optimistic CAS on `version` (returning conflict on concurrent claim) and MUST refuse claiming items with unresolved `work_dependencies` unless explicitly overridden. Work ownership persists across shifts until explicitly completed, released, reassigned, or retired (no short TTL auto-unassignment).
+- `REQ-COL-05` (**Acyclic Dependency Auto-Unblocking**): Adding an edge to `work_dependencies` MUST reject cycles fail-closed. When a `work_item` transitions to `done`, Control Plane MUST evaluate dependent rows in the same unit of work and emit `work.unblocked` for every dependent item whose remaining blockers have all reached `done`.
+- `REQ-COL-06` (**Universal Peer Review & Event Emission**): Moving a `work_item` to `in_review` MUST emit `work.review_requested` (targeting `reviewer_id` if set, and routable via `event_subscriptions` for independent audit/review employees). Creating, assigning, or changing status of a `work_item` emits dot-delimited events (`work.created`, `work.assigned`, `work.status_changed`, `work.unblocked`, `work.review_requested`) through `EventTransport`.
+
+---
+
+## 5. Pending Component Design Reviews (Queued Context)
 
 The following bounded contexts retain zero legacy assumptions and will be reviewed, finalized, and locked into this specification sequentially before implementation begins:
 
-- **Part 2 (Next) — Company Collaboration Layer:** Slack-style team messenger (`channels`, `messages` with `@mention` wakeups), lightweight shared work board (`work_items` with atomic claim and `/company` Git branch/PR references—replacing legacy 2-step handoff bureaucracy), `/company` Git collaboration rules, and governance `approvals`.
-- **Part 3 — External Effects & OpenTelemetry Observability/Audit:** External `connectors`, Boundary A/B/C Transactional Outbox separation (`external_outbox`), and OpenTelemetry-native structured activity telemetry vs. queryable security audit trails.
+- **Part 3 (Next) — External Effects & OpenTelemetry Observability/Audit:** External `connectors`, Boundary A/B/C Transactional Outbox separation (`external_outbox`), and OpenTelemetry-native structured activity telemetry vs. queryable security audit trails.
 - **Part 4 — Two-Phase Double-Entry Accounting Ledger:** Normalized `ledger_accounts`, `ledger_transactions` (`pending` -> `posted` | `voided`, compensating reversals only), and immutable `ledger_entries` (`SUM(debit) == SUM(credit)`).
 - **Part 5 — Execution & Deployment Verification:** Shift execution state machine, CLI-first `AgentAdapter` (`/agent` + `/company` sync), Control Plane Proxy (`/v1/git/{agent|company}.git/*`, `/v1/llm/{provider}/*`), `SandboxRuntime`, `RuntimeConfig`, and `deploy/` one-command Compose / EKS / Cloudflare parity check.
