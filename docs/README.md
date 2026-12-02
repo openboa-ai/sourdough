@@ -8,10 +8,10 @@ Document Class: **Canonical Navigation Map** · Start with **[System Specificati
 
 | Document | Normative Scope |
 |---|---|
-| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-12`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 6 Pluggable Infrastructure Ports (incl. Port 6 `EventTransport`), `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/agent` & shared `/company`, Shift state machine, and qualification matrix. |
-| **[`engineering/core-os-design.md`](engineering/core-os-design.md)** | **Zero-Base Core Company OS Design:** Component-by-component normative design record (`1 Instance = 1 Company`, Git vs. ACID DB partition, dynamic 3-table Policy Engine + `Permissions Boundary`, external `Pause` circuit breaker, two-layer `EventTransport` + AI OS Wake Spine, 5-table domain-neutral Collaboration Layer, and queued Part 3–5 reviews). |
-| **[`intent.md`](intent.md)** | **Authoritative Product Intent:** Organizational mission, falsifiable operating hypothesis, custody vs. compute boundaries, four-tier proof hierarchy, and `trading` domain promotion gates. |
-| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-12` onto the Three-Plane runtime, 6 pluggable ports, ownership boundaries, and authority invariants. |
+| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-13`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 6 Pluggable Infrastructure Ports (incl. Port 6 `EventTransport`), stateless `ConnectorAdapter` & `ConnectorService`, `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/agent` & shared `/company`, Shift state machine, and qualification matrix. |
+| **[`engineering/core-os-design.md`](engineering/core-os-design.md)** | **Zero-Base Core Company OS Design:** Component-by-component normative design record (`1 Instance = 1 Company`, Git vs. ACID DB partition, dynamic 3-table Policy Engine + `Permissions Boundary`, external `Operational Pause (Kill Switch)`, two-layer `EventTransport` + `Event Router` & `Scheduler`, 5-table domain-neutral Collaboration Layer, stateless `ConnectorAdapter` + `ConnectorService`, and queued Part 3B–5 reviews). |
+| **[`intent.md`](intent.md)** | **Authoritative Product Intent:** Organizational mission, falsifiable operating hypothesis, custody vs. compute boundaries, four-tier proof hierarchy, and `trading` workload promotion gates. |
+| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-13` onto the Three-Plane runtime, 6 pluggable ports, external `ConnectorAdapter` layer, ownership boundaries, and authority invariants. |
 | **[`engineering/implementation-architecture.md`](engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifact layout, hash-pinned dependency contract, storage transaction rules, and retired legacy mechanisms. |
 | **[`engineering/code-standards.md`](engineering/code-standards.md)** | Code-level design patterns, 4 mechanical CI gates (`ruff`, strict typing, AST boundary guard, `pytest`/contracts/`hypothesis`), dual deterministic vs. non-deterministic discipline, and the agentic SDLC loop. |
 | **[`employee/agent/harness/protocol.md`](employee/agent/harness/protocol.md)** | Separate-plane Execution Plane contract, 10-step Shift execution protocol, Code Mode + Streamable HTTP MCP mediation, startup reconciliation, and adapter qualification ladder. |
@@ -29,10 +29,10 @@ Sourdough enforces strict separation between **Domain Layer semantics** (what th
 ```text
 Sourdough
 ├─ Plane 1: Control Plane (sourdough-server — 1 Instance = 1 Company, Single-Writer Control Plane)
-│  ├─ Core Company OS (Zero-Base Modular Core — engineering/core-os-design.md): Agents, Dynamic Policy Engine (Boundary + Bindings), External Pause Circuit Breaker, AI OS Wake Layer, Collaboration, Outbox, Ledger
+│  ├─ Core Company OS (Zero-Base Modular Core — engineering/core-os-design.md): Agents, Dynamic Policy Engine (Boundary + Bindings), Operational Pause (Kill Switch), Event Router & Scheduler, Collaboration, ActionGateway, ConnectorService, Ledger
 │  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner — internal DB-free module boundary)
-│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore, EventTransport (Port 6), RuntimeConfig, Control Plane Proxy
-│  └─ Opt-in Domain Plugins (declarative DomainPlugin contract; e.g., trading)
+│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore, EventTransport (Port 6), RuntimeConfig, Control Plane Proxy (/v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*, /v1/webhooks/*)
+│  └─ Stateless External Connector Adapters (src/sourdough/external/: McpConnectorAdapter, HttpWebhookAdapter, custom adapters)
 ├─ Plane 2: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes; mounts /agent & /company)
 ├─ Plane 3: Repository Plane (RepoStore — GitHub default | GenericGit | Cloud Artifacts)
 └─ Optional Presentation Tier: Board Client SPA (decoupled consumer of Control Plane APIs; deferred to Phase 3)
