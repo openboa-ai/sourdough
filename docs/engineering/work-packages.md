@@ -2,7 +2,7 @@
 
 Document Class: **Normative Work-Package Map** · [System Specification (`SPEC.md`)](../SPEC.md) · [Development Roadmap](development-roadmap.md) · [Implementation Architecture](implementation-architecture.md) · [Feature Boundaries](feature-boundaries.md)
 
-Each work package below maps concrete deliverables to its authoritative specification and verification boundary. Platform infrastructure packages (`WP-P1`..`WP-P4`) establish the 4-Plane / 5-Port runtime; domain and acceptance packages (`WP-D1`..`WP-D6`) qualify organizational and `trading` domain outcomes on top of that runtime.
+Each work package below maps concrete deliverables to its authoritative specification and verification boundary. Platform infrastructure packages (`WP-P1`..`WP-P4`) establish the 3-Plane / 5-Port runtime; domain and acceptance packages (`WP-D1`..`WP-D6`) qualify organizational and `trading` domain outcomes on top of that runtime.
 
 ---
 
@@ -20,13 +20,13 @@ Each work package below maps concrete deliverables to its authoritative specific
 - **Governing Spec:** [SPEC.md §6.2](../SPEC.md#62-port-1-sandboxruntime-srcsourdoughruntimesandbox) · [Agent Configuration](../employee/agent/configuration/compose/spec.md)
 - **Deliverables:** `src/sourdough/runtime/sandbox/{protocol,openshell,docker,registry}.py` (8-method protocol, `no-stdin` `ExecRequest`, `OpenShellSandboxRuntime` default, `DockerSandboxRuntime` hardened OCI fallback, fail-closed registry, `reconcile_instance(instance_id)`) and `tests/fakes/` test doubles.
 
-### WP-P1.4 · Remote-First `RepoStore` (Port 2), Single-Writer `/desk` & CQRS `MemoryIndex`
+### WP-P1.4 · Remote-First `RepoStore` (Port 2), Single-Writer `/desk` & Derived `MemoryIndex`
 - **Governing Spec:** [SPEC.md §6.3, §8](../SPEC.md#63-port-2-repostore-srcsourdoughruntimerepos) · [Desk Reopen](../employee/agent/desk/reopen/spec.md) · [Desk Publish](../employee/agent/desk/publish/spec.md)
-- **Deliverables:** `src/sourdough/runtime/repos/{protocol,github,git_sync,local_git,registry}.py` (env-only `GIT_CONFIG_*` auth, empty-repo bootstrap, non-destructive `conflict/{agent_id}/{run_id}` branch recovery), `src/sourdough/agent/{desk,sessions,dreamer}.py` (`AgentStateDir`, legacy `.harness/` migration, Consolidation Shift), and `src/sourdough/company/memory_index.py` (CQRS FTS5 read-model).
+- **Deliverables:** `src/sourdough/runtime/repos/{protocol,github,git_sync,local_git,registry}.py` (env-only `GIT_CONFIG_*` auth, empty-repo bootstrap, non-destructive `conflict/{agent_id}/{run_id}` branch recovery), `src/sourdough/agent/{desk,sessions,dreamer}.py` (`AgentStateDir`, legacy `.harness/` migration, Consolidation Shift), and `src/sourdough/company/memory_index.py` (derived FTS5 search index).
 
-### WP-P1.5 · Unified ASGI Ingress (Port 3), Code Mode, MCP & 10-Step Shift Runner
-- **Governing Spec:** [SPEC.md §6.4, §9](../SPEC.md#64-port-3-capability-gateway--unified-asgi-ingress-srcsourdoughruntimegateway_httppy-codemodepy-tokenspy) · [Harness Protocol](../employee/agent/harness/protocol.md)
-- **Deliverables:** `src/sourdough/runtime/{tokens,codemode,gateway_http}.py` (`ShiftTokenRegistry`, Code Mode `/v1/gateway/*`, Streamable HTTP `/mcp`, `/v1/llm/*`, `bind_host` vs `advertised_url`), `src/sourdough/agent/runner.py` + `adapters/{codex_cli,gemini_cli,proxy_http}.py`, `src/sourdough/company/dispatcher.py` Startup Reconciliation, and retirement of legacy UDS/stdio/per-CLI confinement wrappers.
+### WP-P1.5 · Control Plane Proxy (Port 3), Code Mode, MCP, Git Proxy & 10-Step Shift Runner
+- **Governing Spec:** [SPEC.md §6.4, §9](../SPEC.md#64-port-3-control-plane-proxy-srcsourdoughruntimegateway_httppy-codemodepy-git_proxypy-tokenspy) · [Harness Protocol](../employee/agent/harness/protocol.md)
+- **Deliverables:** `src/sourdough/runtime/{tokens,codemode,git_proxy,gateway_http}.py` (`ShiftTokenRegistry`, Code Mode `/v1/gateway/*`, Streamable HTTP `/mcp`, `/v1/llm/*`, Git Proxy (Git Smart HTTP) `/v1/git/*` with pkt-line ref policy, `bind_host` vs `advertised_url`), `src/sourdough/agent/runner.py` + `adapters/{codex_cli,gemini_cli,proxy_http}.py`, `src/sourdough/company/dispatcher.py` Startup Reconciliation, and retirement of legacy UDS/stdio/per-CLI confinement wrappers.
 
 ---
 
@@ -73,7 +73,7 @@ Each work package below maps concrete deliverables to its authoritative specific
 - [accounting/general-ledger/post-journal](../company/systems/accounting/general-ledger/post-journal/spec.md) · [accounting-close/reconcile-period](../company/systems/accounting/accounting-close/reconcile-period/spec.md)
 - [operations/work-timeline/read](../company/systems/operations/work-timeline/read/spec.md) · [monitor-company/incident](../company/systems/operations/monitor-company/incident/spec.md) · [restore-company/restore](../company/systems/operations/restore-company/restore/spec.md) · [manage-change/activate](../company/systems/operations/manage-change/activate/spec.md) · [request-maintenance/track](../company/systems/operations/request-maintenance/track/spec.md)
 
-### WP-D3 · Agent Runtime, Desk, Adapters & Learning
+### WP-D3 · Agent Execution, Desk, Adapters & Learning
 - [configuration/compose](../employee/agent/configuration/compose/spec.md) · [desk/reopen](../employee/agent/desk/reopen/spec.md) · [desk/publish](../employee/agent/desk/publish/spec.md)
 - [harness/adapters/register](../employee/agent/harness/adapters/register/spec.md) · [qualify](../employee/agent/harness/adapters/qualify/spec.md)
 - [harness/execute/context-pack](../employee/agent/harness/execute/context-pack/spec.md) · [tool-turn](../employee/agent/harness/execute/tool-turn/spec.md) · [settle-run](../employee/agent/harness/execute/settle-run/spec.md)

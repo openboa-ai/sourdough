@@ -2,7 +2,7 @@
 
 Document Class: **Normative Subsystem Index** · [System Specification (`SPEC.md §5`)](../../SPEC.md#5-core-company-os-primitives--authoritative-schema) · [Company](../README.md) · [Glossary](../../glossary.md)
 
-Core Company Systems implement Sourdough's **7-Primitive / 16-`STRICT`-table** industry-neutral operating system inside Plane 1 (`Control Plane`). All subsystems execute within one `Single-Writer ACID Actor` boundary (`ADR-01`) and MUST function completely without any optional `DomainPlugin` installed.
+Core Company Systems implement Sourdough's **7-Primitive / 16-`STRICT`-table** industry-neutral operating system inside Plane 1 (`Control Plane`). All subsystems execute within one `Single-Writer Control Plane` boundary (`ADR-01`) and MUST function completely without any optional `DomainPlugin` installed.
 
 - [Organization — Mandate, founding, staffing, hiring, and offboarding](organization/README.md)
 - [Authority — Principal bindings, single-grant RBAC, Pause, and revocation](authority/README.md)

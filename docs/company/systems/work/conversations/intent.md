@@ -2,9 +2,9 @@
 
 Discussion and delivery do not accept work, publish private desk content or confer access; those effects belong to their owning services.
 
-Design draft · [Work and Agent communication](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Work and Agent communication](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Work alone or with others](../../../../capabilities.md#collaboration).
+Primary Capability: [Work alone or with others](../../../../capabilities.md#collaboration).
 
 ## Operating need
 

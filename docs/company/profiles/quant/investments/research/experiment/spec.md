@@ -1,8 +1,8 @@
 # Register and replay a quant experiment
 
-Design draft · Verification **UNRUN** · Responsible component: Research service
+Document Class: **Normative Change Specification** · Responsible Component: Research service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

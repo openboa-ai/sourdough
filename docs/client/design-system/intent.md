@@ -1,8 +1,8 @@
 # Align Client presentation with the Yogurt design system
 
-Design draft · [Board Client](../README.md) · [Client architecture](../architecture.md) · [Client build contract](../build.md) · [System map](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Board Client](../README.md) · [Client architecture](../architecture.md) · [Client build contract](../build.md) · [System map](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md)
 
-Business situation: [Set direction and inspect it](../../capabilities.md#mandate).
+Primary Capability: [Set direction and inspect it](../../capabilities.md#mandate).
 
 ## Operating need
 
@@ -14,7 +14,7 @@ The Board Client maps every global chrome surface, route, and custom domain comp
 
 1. **Desktop shell, palette, and zero-drawer discipline:** Visual hierarchy uses quiet warm-neutral (`#FFFFFF` / `#F4F4F1`) and dark (`#0A0A0D` < `#131317` < `#1D1D22`) surfaces, monochrome `--yg-inverse` everyday controls, strict `#175174` commitment-CTA reservation, `Rethink Sans` typography with `tabular-nums`, concentric `{4, 6, 8, 12, 16, 20, 999}px` radii, and zero CSS gradients or static card shadows. Navigation relies on a strictly 4-slot `<header className="sd-topbar">` (`Brand`, `Approvals` pill, `⌘K` `Dialog`, `Theme Toggle`), `SidebarFooter` `<Status>` diagnostics -> `/audit?tab=daemon`, sub-header `Notice` / `CommandOutboxPanel`, and **zero right slide-over drawers (`Y.Sheet` and right inspector panes prohibited across 100% of screens and breakpoints)**.
 2. **Board-vs-CEO governance & `ControlledInlineConfirm`:** Board 1:1 chat is strictly scoped to the designated Founder/CEO (`/messages`, zero inline command execution buttons), while routine HR/offboarding remains CEO-delegated (read-only Custody & Handover Audit Ledger on `/reports` with zero Board retirement write controls). Every mutating Board command confirms inline via `ControlledInlineConfirm` (`@ui-sdk/react/button` `SDKButton`) contrasting plain-language **What changes** against **What stays untouched** (`RecordFacts` `<dl>`), collapsing technical preconditions inside `"Technical details"`, preserving revision latching, stale-decision warnings, one-shot guards, and explicit `details?.source !== "agent"` rejection alongside `createYogurtAgent` (`allow: () => false`) `AgentReady` redaction (`data-agent-confirm`, `data-agent-secret`, `data-agent-hidden`).
-3. **Honest telemetry & modular domain observability:** Missing telemetry and high-baseline financial series render `"Unavailable"` / `"No reading"` and honest `0%`/`$0` baseline SVG path breaks (`PortfolioChart` + `Shadow Benchmark`) without `0`-coercion or flattened curves, while `AgentsActivityView` (`/agents`) scales across `Graph | List` modes with opaque `.desk/drafts/*` handling and `AgentDetailView` (`/agents/:agentId`) conditionally shows the `Trading Sandbox` tab only when authorized/active.
+3. **Honest telemetry & modular domain observability:** Missing telemetry and high-baseline financial series render `"Unavailable"` / `"No reading"` and honest `0%`/`$0` baseline SVG path breaks (`PortfolioChart` + `Shadow Benchmark`) without `0`-coercion or flattened curves, while `AgentsActivityView` (`/agents`) scales across `Graph | List` modes with opaque private `/desk` draft handling and `AgentDetailView` (`/agents/:agentId`) conditionally shows the `Trading Sandbox` tab only when authorized/active.
 
 ## Scope of discretion
 

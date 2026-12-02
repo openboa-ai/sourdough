@@ -10,7 +10,7 @@ Primary Capability: [Claim Duties & Execute Isolated Shifts](../../../../capabil
 An autonomous employee MUST be able to claim a due `Inbox` obligation, inspect authorized company records, execute scripts or Code Mode calls inside a kernel-isolated sandbox, commit personal `/desk` progress, and settle session and ledger records completely unattended while the `Board` is offline.
 
 ## 2. Normative Outcome
-- Each shift executes the deterministic 10-step Shift state machine ([Harness Protocol](../protocol.md)) inside `SandboxRuntime` (Plane 3) with zero host filesystem mounts, zero raw company secrets, and one authenticated `Unified ASGI Ingress` callback channel (`Bearer ShiftToken`).
+- Each shift executes the deterministic 10-step Shift state machine ([Harness Protocol](../protocol.md)) inside `SandboxRuntime` (Plane 2) with zero host filesystem mounts, zero raw company secrets, and one authenticated `Control Plane Proxy` callback channel (`Bearer ShiftToken`).
 - Every state mutation and external side effect produces an independently persisted `CompanyGateway` (`gateway_call`) receipt; raw model text or process exit code `0` NEVER establishes a domain effect.
 - Mid-shift `Pause`, retirement, timeout, or Control Plane crash synchronously revokes active `ShiftToken`s, terminates sandbox process groups, and leaves authoritative company state and external obligations recoverable without human repair.
 

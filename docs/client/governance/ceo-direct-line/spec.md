@@ -1,6 +1,6 @@
 # Present Company Messages and Contextual Ask CEO
 
-Design draft · Verification **UNRUN** · Responsible component: Board Client
+Document Class: **Normative Change Specification** · Responsible Component: Board Client
 
 [Feature intent](../intent.md) · [Client architecture](../../architecture.md) · [Client screens and navigation](../../inspect/screens/spec.md) · [Command submission](../../commands/submit/spec.md) · [System map](../../../README.md) · [Development lifecycle](../../../engineering/lifecycle.md)
 
@@ -32,7 +32,7 @@ Input contracts: [Base presentation](../../inspect/present/spec.md) · [Command 
 
 ### 3. Advisory-only message lifecycle & privacy rules
 
-- **Advisory semantics**: Posting a message via `send_ceo_message` records the durable `ceo_message`, wakes the `ceo.respond_message` duty (`ResidentCompanyService`), and surfaces delivery status (`recorded | delivered | replied`) without bypassing `CommandOutboxPanel` idempotency (`Idempotency-Key == command_id`). Because `send_ceo_message` is advisory communication rather than a state-mutating governance decree, it does not force a blocking confirmation sheet per message, while displaying an explicit `"Advisory message to CEO · Does not mutate orders, risk, or mandates"` caption.
+- **Advisory semantics**: Posting a message via `send_ceo_message` records the durable `ceo_message`, wakes the `ceo.respond_message` duty inside the Control Plane (`sourdough-server`), and surfaces delivery status (`recorded | delivered | replied`) without bypassing `CommandOutboxPanel` idempotency (`Idempotency-Key == command_id`). Because `send_ceo_message` is advisory communication rather than a state-mutating governance decree, it does not force a blocking confirmation sheet per message, while displaying an explicit `"Advisory message to CEO · Does not mutate orders, risk, or mandates"` caption.
 - **Visibility & lock compliance**:
   - `board_viewer` principals inspect `/messages` read-only (composer hidden/disabled with `"Read-only role (board_viewer)"`).
   - `controls_locked = true` (disconnected/stale) disables sending while preserving verified read messages under the stale banner.

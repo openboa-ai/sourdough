@@ -1,19 +1,20 @@
 # Mediate Capabilities via Code Mode & Streamable HTTP MCP
 
-Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Unified ASGI Ingress & CompanyGateway` (`src/sourdough/runtime/gateway_http.py`, `src/sourdough/runtime/codemode.py`, `src/sourdough/runtime/tokens.py`, `src/sourdough/company/gateway.py`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Control Plane Proxy & CompanyGateway` (`src/sourdough/runtime/gateway_http.py`, `src/sourdough/runtime/codemode.py`, `src/sourdough/runtime/tokens.py`, `src/sourdough/company/gateway.py`)
 
-[Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.4`)](../../../../../SPEC.md#64-port-3-capability-gateway--unified-asgi-ingress-srcsourdoughruntimegateway_httppy-codemodepy-tokenspy) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.4`)](../../../../../SPEC.md#64-port-3-control-plane-proxy-srcsourdoughruntimegateway_httppy-codemodepy-git_proxypy-tokenspy) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ---
 
 ## 1. Objective & Architectural Rationale
-- **Objective:** Enforce uniform authentication, monotonic fencing, fail-closed `Pause`, single-Grant RBAC, secret scrubbing, and idempotent receipt recording across every capability invocation originating in Plane 3—while scaling cleanly to hundreds of Core and Domain actions (`ADR-05`).
+- **Objective:** Enforce uniform authentication, monotonic fencing, fail-closed `Pause`, single-Grant RBAC, secret scrubbing, and idempotent receipt recording across every capability invocation originating in Plane 2—while scaling cleanly to hundreds of Core and Domain actions (`ADR-05`).
 - **Forces & Rejected Alternatives:** Direct host Unix sockets (`UdsGatewayBridgeServer`) and stdio MCP bridges break separate-server execution, multiply attack surfaces, and fail to scale when every action schema is serialized into every model turn. Inferring side effects from model text bypasses admission and creates phantom accounting.
-- **Decision:** Route all Plane 3 callbacks exclusively through **Port 3 (`Unified ASGI Ingress`)** authenticated by in-memory 256-bit `ShiftTokenRegistry`:
-  - **Code Mode RPC (`/v1/gateway/{capabilities,describe,sdk,call}`)** for progressive on-demand discovery and programmatic execution inside `SandboxRuntime`.
+- **Decision:** Route all Plane 2 callbacks exclusively through **Port 3 (`Control Plane Proxy`)** authenticated by in-memory 256-bit `ShiftTokenRegistry`:
+  - **Code Mode RPC (`/v1/gateway/{capabilities,describe,sdk,call}`)** for on-demand tool discovery and programmatic tool calling inside `SandboxRuntime`.
   - **Streamable HTTP MCP (`/mcp`)** via `mcp` SDK `TokenVerifier`, defaulting to 3-tool `codemode` exposure with opt-in `direct` exposure.
   - **LLM Inference Proxy (`/v1/llm/*`)** injecting provider keys solely from Plane 1 `SecretStore` and verifying `Pause` and `fencing_token` prior to upstream dispatch.
-- **Consequences & Trade-Offs:** Single L7 egress rule per instance, O(1) prompt overhead, synchronous token revocation across all protocols, and zero raw credentials inside Plane 3.
+  - **Git Proxy (`/v1/git/{desk|workspace}.git/*`)** implementing Git Smart HTTP with server-side ref/branch policy inspection and proxy-based credential injection from Plane 1 `SecretStore`.
+- **Consequences & Trade-Offs:** Single L7 egress rule per instance, O(1) prompt overhead, synchronous token revocation across all protocols, and zero raw credentials inside Plane 2.
 
 ---
 
@@ -36,7 +37,7 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 | Case | Setup, Action & Expected Verification Oracle |
 |---|---|
 | **Code Mode & MCP Parity** | Invoke an authorized capability via `/sdk/sourdough_client.py` (`POST /v1/gateway/call`) and via Streamable HTTP `/mcp` with valid `Bearer ShiftToken`. Verify identical 5-stage admission, persisted `gateway_call` receipt, and `403` on unauthorized `describe/{action}`. |
-| **Mid-Shift Pause & Fencing** | Activate company `Pause` or advance `fencing_token` while a sandbox process is active. Verify subsequent `/v1/gateway/call`, `/mcp`, and `/v1/llm/*` requests return `HTTP 401` / `run_fenced` immediately with zero external mutations. |
+| **Mid-Shift Pause & Fencing** | Activate company `Pause` or advance `fencing_token` while a sandbox process is active. Verify subsequent `/v1/gateway/call`, `/mcp`, `/v1/llm/*`, and `/v1/git/*` requests return `HTTP 401` / `run_fenced` immediately with zero external mutations. |
 | **Idempotent Replay vs. Tampering** | Replay `POST /v1/gateway/call` with the same `call_id` and identical args (expect cached receipt, single effect) and again with mutated args (expect fail-closed conflict error). |
 
 **Independent Oracle:** Join `gateway_call` receipts, `ShiftTokenRegistry` revocation records, and external connector invocation counts by `(company_id, agent_id, run_id, call_id)`.

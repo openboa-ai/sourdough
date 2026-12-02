@@ -1,8 +1,8 @@
 # Surface an unattended incident and its owner
 
-Design draft · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Detect interruption and continue](../../../../capabilities.md#continuity).
+Primary Capability: [Detect interruption and continue](../../../../capabilities.md#continuity).
 
 ## Operating need
 

@@ -1,6 +1,6 @@
 # Does an unattended quant fund earn its cost?
 
-Design draft · **UNRUN** · Integration owner: Quant performance; research registers trials, risk enforces the mandate, accounting supplies actuals, an independent observer reconstructs the result. Paper only. [Business intent](../../intent.md) · [Experiment](../../company/profiles/quant/investments/research/experiment/spec.md) · [Return convention](../../company/profiles/quant/fund-books/fund-economics/total-return/spec.md)
+Document Class: **Normative Acceptance Specification** · Execution Status: **UNRUN** · Integration owner: Quant performance; research registers trials, risk enforces the mandate, accounting supplies actuals, an independent observer reconstructs the result. Paper only. [Business intent](../../intent.md) · [Experiment](../../company/profiles/quant/investments/research/experiment/spec.md) · [Return convention](../../company/profiles/quant/fund-books/fund-economics/total-return/spec.md)
 
 ## Two questions, one set of books
 

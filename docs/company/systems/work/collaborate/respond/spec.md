@@ -1,6 +1,6 @@
 # Request and resume after a peer decision
 
-Review draft · Verification **NOT_RUN** · Responsible component: Work service
+Document Class: **Normative Change Specification** · Responsible Component: Work service
 
 [Intent](../intent.md) · [Activation](../../discover-work/activate/spec.md) · [Handoff](../handoff/spec.md) · [Conversation delivery](../../conversations/notify/spec.md) · [Flow 10](https://github.com/openboa-ai/sourdough/issues/60)
 
@@ -36,4 +36,4 @@ Keep ordinary assessment publication and the post-publication review path compat
 1. Exercise the public company Work entry point with a scoped request and authorized response. Observe the original duty resume after that response. Separately reject an unrelated project, replay a terminal tool reply, and expire an unanswered request. Confirm no publication before resume and no additional response duty for the same request.
 2. With the Client closed, start from a real existing standing delegation. Observe an Agent identify a decision it cannot make, seek the authorized colleague's input, and yield without publishing an incomplete assessment. Observe the colleague respond, then the same requesting Agent resume and record its choice using the response. Keep the decision open and do not inject a reply, supply a correct answer or shorten the declared window. Save independent Work, claim, scope and tool receipts.
 
-This unit does not qualify voluntary initiative under an open mandate, transfer of custody, private workspace retention, or fund execution. No new external connection, provider allocation, trading authority or human intervention is required.
+This unit does not qualify voluntary initiative under an open mandate, transfer of custody, personal `/desk` retention, or fund execution. No new external connection, provider allocation, trading authority or human intervention is required.

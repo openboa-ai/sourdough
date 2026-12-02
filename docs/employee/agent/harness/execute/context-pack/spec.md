@@ -7,7 +7,7 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 ---
 
 ## 1. Objective & Architectural Rationale
-- **Objective:** Deliver deterministic, bounded shift inputs—mandate summary, current Grants, open obligations, `AGENTS.md`, `skills/**`, and `/sdk` capability stubs—into Plane 3 without leaking Control Plane state, secrets, future evaluation labels, or O(N) full tool JSON schemas into model prompts (`ADR-04`, `ADR-05`).
+- **Objective:** Deliver deterministic, bounded shift inputs—mandate summary, current Grants, open obligations, `AGENTS.md`, `skills/**`, and `/sdk` capability stubs—into Plane 2 without leaking Control Plane state, secrets, future evaluation labels, or O(N) full tool JSON schemas into model prompts (`ADR-04`, `ADR-05`).
 - **Forces & Rejected Alternatives:** Relying on mutable provider-managed conversation state or mounting host directories into the execution environment causes silent context drift, host state leakage, and inability to resume across container replacements. Serializing every authorized JSON tool schema into the initial prompt inflates token usage linearly with capability count.
 - **Decision:** Stage all shift inputs explicitly via `SandboxRuntime.write_file()` prior to `start_exec`: (1) Control-Plane-projected `AGENTS.md` and `skills/**` inside `/desk`, (2) `/sdk/sourdough_client.py` and `/sdk/capabilities.pyi` (scoped strictly to the caller's authorized `CapabilityCatalog`), and (3) a bounded `/tmp/shift_prompt.md` Wake-Up Brief (`no-stdin` parity, `REQ-SBX-02`). Keep canonical JSONL session history and offloaded logs strictly inside Plane 1 `AgentStateDir` (`REQ-DESK-02`).
 - **Consequences & Trade-Offs:** Identical prompt staging across `OpenShell`, `Docker`, and cloud sandboxes; O(1) baseline tool footprint; complete recovery from fresh sandboxes without relying on provider transcripts.
@@ -24,7 +24,7 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 - `REQ-CTX-02` (**Compaction & Offloading Safety**): Multi-turn output offloading (`<= 16_384` bytes returned inline; untruncated output persisted to Plane 1 `AgentStateDir/logs/<run_id>/`) and structured session compaction MUST NEVER evict open external-effect receipts, active Grant/Pause boundaries, or unresolved obligations.
 - `REQ-CTX-03` (**Data vs. Instruction Separation**): Retrieved channel messages, `/desk` notes, shared artifacts, and external documents MUST be framed strictly as untrusted data, NEVER as executable authority grants.
 - `REQ-CTX-04` (**Zero Sensitive Leakage**): Staged files and diagnostic logs MUST omit secrets (`SecretStore.scrub_text()`), future evaluation labels, revoked resource references, peer `/desk` paths, and hidden model reasoning traces.
-- `REQ-CTX-05` (**Projected File Integrity**): `AGENTS.md` and `skills/**` projected into `/desk` remain Control-Plane-owned; any modification inside Plane 3 MUST be discarded during `sync_back` (`REQ-DESK-01`).
+- `REQ-CTX-05` (**Projected File Integrity**): `AGENTS.md` and `skills/**` projected into `/desk` remain Control-Plane-owned; any modification inside Plane 2 MUST be discarded during `sync_back` (`REQ-DESK-01`).
 
 ---
 
@@ -36,4 +36,4 @@ Document Class: **Normative Change Specification** · Conventions: RFC 2119 · R
 | **Compaction & Revocation Safety** | Inject oversized intermediate outputs and revoke a resource Grant mid-shift. Verify stdout/stderr returns bounded `<= 16_384` bytes while full logs persist in Plane 1 `AgentStateDir`, open external receipts survive compaction, and post-revocation Gateway reads fail `403`. |
 | **First-Shift Bootstrap** | Assemble a founder's first shift with zero prior decisions. Verify clean launch and execution without artificial prerequisite failure. |
 
-**Independent Oracle:** Inspect staged file digests inside Plane 3, `AgentStateDir` logs on Plane 1, and `CompanyGateway` refusal records. Exercise [W1](../../../../../acceptance/episodes.md#w1-personal-work) and [L1](../../../../../acceptance/episodes.md#l1-learning).
+**Independent Oracle:** Inspect staged file digests inside Plane 2, `AgentStateDir` logs on Plane 1, and `CompanyGateway` refusal records. Exercise [W1](../../../../../acceptance/episodes.md#w1-personal-work) and [L1](../../../../../acceptance/episodes.md#l1-learning).

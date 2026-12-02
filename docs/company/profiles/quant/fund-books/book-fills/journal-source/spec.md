@@ -1,8 +1,8 @@
 # Map fill economics into company accounting
 
-Design draft · Verification **UNRUN** · Responsible component: Investment accounting bridge
+Document Class: **Normative Change Specification** · Responsible Component: Investment accounting bridge
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

@@ -1,8 +1,8 @@
 # Detect, contain and close an operating incident
 
-Design draft · Verification **UNRUN** · Responsible component: Operations service
+Document Class: **Normative Change Specification** · Responsible Component: Operations service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -27,7 +27,7 @@ Key the incident to an affected obligation and source rather than opening anothe
 
 | Case | Setup, action and expected observation |
 | --- | --- |
-| Normal | Interrupt a document connector during a review. Observe one incident, affected work and automatic recheck. With the quant profile also exercise loss of venue history and prove dependent risk stays reserved. |
+| Normal | Interrupt a document connector during a review. Observe one incident, affected work and automatic recheck. With the `trading` `DomainPlugin` also exercise loss of venue history and prove dependent risk stays reserved. |
 | Failure or contention | With the client disconnected, drop the heartbeat source. Persist the last observation and unknown state; repeated alerts cannot mark the incident resolved. A later read returns the persisted status. |
 | No prior work | Drop the required heartbeat before the founder's first turn. Create an incident and recovery obligation without requiring a pre-existing decision or client; close only after the source is verified healthy. |
 

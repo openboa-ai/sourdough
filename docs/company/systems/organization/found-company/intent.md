@@ -1,8 +1,8 @@
 # Establish one company mandate
 
-Design draft · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Set direction and inspect it](../../../../capabilities.md#mandate).
+Primary Capability: [Set direction and inspect it](../../../../capabilities.md#mandate).
 
 ## Operating need
 

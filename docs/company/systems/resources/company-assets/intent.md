@@ -1,8 +1,8 @@
 # Give Agents durable company-owned workspaces
 
-Design draft · [Company resources and personal workspaces](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Company resources and personal workspaces](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Work alone or with others](../../../../capabilities.md#collaboration).
+Primary Capability: [Work alone or with others](../../../../capabilities.md#collaboration).
 
 ## Operating need
 

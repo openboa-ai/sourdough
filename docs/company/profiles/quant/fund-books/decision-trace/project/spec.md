@@ -1,8 +1,8 @@
 # Project the investment decision trace
 
-Design draft · Verification **UNRUN** · Responsible component: Quant evidence projection service
+Document Class: **Normative Change Specification** · Responsible Component: Quant evidence projection service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

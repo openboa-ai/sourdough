@@ -1,8 +1,8 @@
 # Archive a departed Agent permanently
 
-Design draft · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Archive a departed Agent](../../../../capabilities.md#departure).
+Primary Capability: [Archive a departed Agent](../../../../capabilities.md#departure).
 
 ## Operating need
 

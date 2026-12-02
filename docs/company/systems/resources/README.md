@@ -1,8 +1,8 @@
 # C5 · Company resource inventory and custody
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
-**Responsibility:** Owns durable asset identity, assignments and custody records. Authority owns effective grants, finance owns spending commitments and Work owns accepted duties. The Agent Desk resolves a permitted personal working set from the inventory; it does not own the underlying company assets.
+**Responsibility:** Owns durable asset identity, assignments and custody records. Authority owns effective grants, finance owns spending commitments and Work owns accepted duties. The Agent Desk exposes permitted personal `/desk` and assigned assets from the inventory; it does not own the underlying company assets.
 
 ### [Provision a scoped resource](provision-resource/intent.md)
 

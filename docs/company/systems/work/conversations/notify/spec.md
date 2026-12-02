@@ -1,8 +1,8 @@
 # Deliver a message without accepting work
 
-Design draft · Verification **UNRUN** · Responsible component: Conversation delivery
+Document Class: **Normative Change Specification** · Responsible Component: Conversation delivery
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

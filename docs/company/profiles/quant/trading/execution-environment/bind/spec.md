@@ -1,6 +1,6 @@
 # Bind an execution environment to the shared trading core
 
-Design draft · Verification **UNRUN** · Responsible component: Quant profile and connector gateway; risk, investment subledger and reconciliation retain their existing ownership. [Feature intent](../intent.md) · [Paper binding](../../paper-account/bind/spec.md) · [External qualification](../../venue-qualification/intent.md) · [Parity trial](../../../../../../acceptance/execution-parity/spec.md)
+Document Class: **Normative Change Specification** · Responsible Component: `trading` `DomainPlugin` and connector gateway; risk, investment subledger and reconciliation retain their existing ownership. [Feature intent](../intent.md) · [Paper binding](../../paper-account/bind/spec.md) · [External qualification](../../venue-qualification/intent.md) · [Parity trial](../../../../../../acceptance/execution-parity/spec.md)
 
 ## Boundary and dependencies
 

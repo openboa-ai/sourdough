@@ -10,7 +10,7 @@ Primary Capability: [Consolidate Memory & Improve Procedural Methods](../../../.
 The organization MUST distinguish sound point-in-time decision quality from fortunate ex-post outcomes. Context, skill, or prompt revisions MUST be assessed against sealed held-out cases measuring grounding, authority adherence, and follow-up completeness rather than anecdotal runs.
 
 ## 2. Normative Outcome
-- Sealed evaluation suites execute in isolated trial instances backed by a physically separate evaluator store unreachable from Plane 3 (`SandboxRuntime`) or trial company stores.
+- Sealed evaluation suites execute in isolated trial instances backed by a physically separate evaluator store unreachable from Plane 2 (`SandboxRuntime`) or trial `StateStore` instances.
 - Reports separate judgment quality, service enforcement correctness, coverage, actual inference cost, and timeout rates across registered denominators; missing cost telemetry remains `unknown`.
 - Evaluator processes observe sealed outcomes strictly out-of-band and MUST NEVER steer live shifts, grant authority, or promote candidates unilaterally.
 

@@ -1,8 +1,8 @@
 # Inspect authorized company state
 
-Design draft · [Board Client](../README.md) · [System map](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Board Client](../README.md) · [System map](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md)
 
-Business situation: [Set direction and inspect it](../../capabilities.md#mandate).
+Primary Capability: [Set direction and inspect it](../../capabilities.md#mandate).
 
 ## Operating need
 
@@ -14,7 +14,7 @@ For Core-only companies (`installed_domains = {'core'}`), the client lands on `/
 
 ## Scope of discretion
 
-Select, format, and navigate across Tier 0 workspace views, Tier 1 in-place causal drill-downs (zero right slide-over drawers), and System views (`/controls`, `/backups`, `/audit`, `/settings`). Do not create records of fact, promote a method, wake a worker, peek into `.desk/drafts/*` bodies, or calculate a replacement financial result.
+Select, format, and navigate across Tier 0 workspace views, Tier 1 in-place causal drill-downs (zero right slide-over drawers), and System views (`/controls`, `/backups`, `/audit`, `/settings`). Do not create records of fact, promote a method, wake a worker, peek into private `/desk` draft bodies, or calculate a replacement financial result.
 
 ## Development changes
 

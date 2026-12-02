@@ -11,8 +11,8 @@ This document maps [SPEC.md](../SPEC.md) onto Sourdough's Python package boundar
 ```text
 sourdough/
 ├── deploy/                               # Immutable OCI packaging & declarative deployment manifests
-│   ├── control-plane.Dockerfile          # Plane 1 + embedded Plane 2 OCI image (sourdough-server)
-│   ├── agent-sandbox.Dockerfile          # Plane 3 portable OCI image (sourdough-agent)
+│   ├── control-plane.Dockerfile          # Plane 1 OCI image (sourdough-server: Core OS + Shift Orchestration + Control Plane Proxy)
+│   ├── agent-sandbox.Dockerfile          # Plane 2 portable OCI image (sourdough-agent)
 │   ├── docker-compose.yml                # Single-host stack orchestration (volume, secrets, network, ingress)
 │   └── .env.example                      # Externalized deploy-time bindings (instance_id, ports, volume, secret paths)
 ├── src/sourdough/
@@ -20,8 +20,9 @@ sourdough/
 │   ├── runtime/                          # Pluggable Infrastructure Ports (Zero sqlite3 / SecretStore internals)
 │   │   ├── config.py                     # RuntimeConfig (Pydantic v2, base_hash CAS, RFC 7396, replace_paths, sentinel)
 │   │   ├── tokens.py                     # In-memory ShiftTokenRegistry (CSPRNG 256-bit, SHA-256 digests, instant revoke)
-│   │   ├── codemode.py                   # Progressive discovery (search/describe), .pyi/.d.ts stubs, sourdough_client.py
-│   │   ├── gateway_http.py               # Unified ASGI Ingress (Starlette + mcp + uvicorn: /v1/gateway/*, /mcp, /v1/llm/*)
+│   │   ├── codemode.py                   # On-demand tool discovery (search/describe), .pyi/.d.ts stubs, sourdough_client.py
+│   │   ├── git_proxy.py                  # Git Proxy (Git Smart HTTP) (/v1/git/*): ShiftToken auth, pkt-line ref/branch policy, SecretStore injection
+│   │   ├── gateway_http.py               # Control Plane Proxy (Starlette + mcp + uvicorn: /v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*)
 │   │   ├── sandbox/                      # Port 1: SandboxRuntime (REQ-SBX-01..05)
 │   │   │   ├── protocol.py               # 8-method SandboxRuntime Protocol, SandboxSpec, explicit-argv no-stdin ExecRequest
 │   │   │   ├── openshell.py              # OpenShellSandboxRuntime (openshell gRPC/Protobuf — default)
@@ -31,15 +32,15 @@ sourdough/
 │   │       ├── protocol.py               # Remote-first RepoStore Protocol (zero host-path fields)
 │   │       ├── github.py                 # GitHubRepoStore (githubkit — standard default)
 │   │       ├── git_sync.py               # Env-only GIT_CONFIG_* auth, empty-repo bootstrap, non-destructive conflict branches
-│   │       ├── local_git.py              # Opt-in air-gapped LocalGitRepoStore
+│   │       ├── local_git.py              # Opt-in offline LocalGitRepoStore
 │   │       └── registry.py               # RepoStoreRegistry (default: github)
-│   ├── agent/                            # Plane 2 Orchestration & Adapters (Zero sqlite3, Zero SecretStore)
+│   ├── agent/                            # Plane 1 Shift Orchestration & Adapters (Internal DB-Free Boundary; Zero sqlite3 / SecretStore)
 │   │   ├── desk.py                       # AgentStateDir layout, legacy .harness/ migration, AGENTS.md/skills projection
 │   │   ├── sessions.py                   # Canonical JSONL session store under <data_dir>/state/agents/<id>/sessions/
 │   │   ├── dreamer.py                    # Consolidation Shift prompt & staged session reader (standard Sandbox+Git flow)
-│   │   ├── runner.py                     # 10-step Shift state machine (SandboxRuntime + RepoStore + Unified Ingress)
+│   │   ├── runner.py                     # 10-step Shift state machine (SandboxRuntime + RepoStore + Control Plane Proxy)
 │   │   └── adapters/                     # Thin CLI/HTTP protocol translators (codex_cli, gemini_cli, proxy_http)
-│   ├── company/                          # Plane 1 Control Plane (Single-Writer ACID Actor)
+│   ├── company/                          # Plane 1 Control Plane (Single-Writer Control Plane)
 │   │   ├── access.py                     # Principal, Role, Single-Grant RBAC, Fail-Closed Pause
 │   │   ├── gateway.py                    # 5-stage CompanyGateway admission + Boundary A/B/C external outbox
 │   │   ├── gateway_core_handlers.py      # Table-driven Core Gateway handlers (incl. desk.log/diff, workspace.*)
@@ -48,8 +49,8 @@ sourdough/
 │   │   ├── dispatcher.py                 # Async worker pool + ShiftToken wiring + Startup Reconciliation
 │   │   ├── events.py / timers.py         # Pure Event-first TimerScheduler & EventBus
 │   │   ├── interactions.py / ledger.py   # Channels, Messages, Approvals, Artifacts, Double-Entry Journal
-│   │   ├── memory_index.py               # CQRS Derived FTS5 Read-Model keyed by (agent_id, indexed_commit_sha)
-│   │   ├── llm_proxy.py                  # Plane 1 LLM Inference Proxy (mounted on Unified ASGI Ingress /v1/llm/*)
+│   │   ├── memory_index.py               # Derived FTS5 Search Index keyed by (agent_id, indexed_commit_sha)
+│   │   ├── llm_proxy.py                  # Plane 1 LLM Inference Proxy (mounted on Control Plane Proxy /v1/llm/*)
 │   │   └── control_plane/                # Versioned Board Admin API (projections, commands, config.get/config.patch)
 │   ├── external/                         # External Zone: Secret-less Connectors & declarative DomainPlugin packs
 │   └── resident.py / cli.py              # Composition Root wiring SOURDOUGH_DATA_DIR & 5 Infrastructure Ports
@@ -83,7 +84,7 @@ Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation 
 
 | Group | Pinned Constraints | License | Role |
 |---|---|---|---|
-| **Core (`[project.dependencies]`)** | `mcp>=2.3.0,<3` (includes `starlette`, `pydantic`), `uvicorn>=0.55.0,<1` | MIT / BSD | Unified ASGI Ingress (`Port 3`), Streamable HTTP MCP, `TokenVerifier`, Pydantic v2 `RuntimeConfig` & JSON Schema |
+| **Core (`[project.dependencies]`)** | `mcp>=2.3.0,<3` (includes `starlette`, `pydantic`), `uvicorn>=0.55.0,<1` | MIT / BSD | Control Plane Proxy (`Port 3`), Streamable HTTP MCP, `TokenVerifier`, Pydantic v2 `RuntimeConfig` & JSON Schema |
 | **Extra `openshell`** | `openshell>=0.1.11,<1` | Apache-2.0 | Default `SandboxRuntime` backend (gRPC `SandboxClient`, typed Protobuf `SandboxPolicy`) |
 | **Extra `docker`** | `docker>=7.2.0,<8` | Apache-2.0 | Hardened OCI fallback `SandboxRuntime` backend |
 | **Extra `github`** | `githubkit>=0.17.1,<1` | MIT | Standard remote `RepoStore` backend (`AppInstallationAuthStrategy` / `TokenAuthStrategy`, REST & Git Data APIs) |
@@ -105,7 +106,7 @@ Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation 
 - **I/O Exclusion From Write Transactions:**
   - Write transactions MUST NOT remain open across model inference, sandbox `start_exec`, remote Git network I/O, or external connector dispatch.
   - External effects MUST follow Boundary A (`in_flight` `gateway_call` + reservation commit) -> Boundary B (outside transaction: secret-less `Connector` invocation with single-consumption `MaskedSecret`) -> Boundary C (new transaction: ledger settlement, domain event emission, receipt completion).
-- **CQRS Derived Read-Model (`MemoryIndex`, `REQ-DESK-03`):**
+- **Derived Search Index (`MemoryIndex`, `REQ-DESK-03`):**
   - SQLite FTS5 indexing tracks `(agent_id, indexed_commit_sha)` and MUST update strictly after `RepoStore` `sync_back` completes; it MUST NEVER serve as a competing write authority for `/desk`.
 
 ---
@@ -116,7 +117,7 @@ Consolidating isolation, repository custody, secret custody, and ingress into fi
 
 | Retired Legacy Mechanism | Authoritative Replacement | Governing ADR |
 |---|---|---|
-| Per-run `AF_UNIX` `UdsGatewayBridgeServer` & `mcp_bridge.py` stdio relay | Single per-instance Unified ASGI Ingress (`gateway_http.py`: `/v1/gateway/*`, `/mcp`, `/v1/llm/*`) | `ADR-05` |
+| Per-run `AF_UNIX` `UdsGatewayBridgeServer` & `mcp_bridge.py` stdio relay | Single per-instance Control Plane Proxy (`gateway_http.py`: `/v1/gateway/*`, `/mcp`, `/v1/llm/*`, `/v1/git/*`) | `ADR-05` |
 | Per-adapter OS confinement (Seatbelt `.sb` generation, `_UdsToTcpRelayServer` in `gemini_cli.py`, TOML path restrictions in `codex_cli.py`) | Kernel-enforced `SandboxRuntime` (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback) | `ADR-03` |
 | `.harness/` nested inside `/desk` & `.harness/versions/` file-copy snapshots | Physical `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<id>/`) + remote Git `RepoStore` (`rollback(target_sha)`) | `ADR-04` |
 | Hardcoded `~/Library/Application Support/Sourdough` & global OS Keychain service name | Mounted `SOURDOUGH_DATA_DIR` (`/data`) + pluggable `SecretStore` (`/run/secrets/*`, Env, Scoped Keychain, KMS) | `ADR-02`, `ADR-06` |

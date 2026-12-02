@@ -1,6 +1,6 @@
 # Request and provision a company resource
 
-Design draft · [Company resources](../README.md) · [Company map](../../../../README.md)
+Document Class: **Normative Feature Intent** · [Company resources](../README.md) · [Company map](../../../../README.md)
 
 ## Operating need
 

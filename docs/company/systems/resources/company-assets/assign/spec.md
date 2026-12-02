@@ -1,8 +1,8 @@
 # Assign an isolated company workspace
 
-Design draft · Verification **UNRUN** · Responsible component: Asset service
+Document Class: **Normative Change Specification** · Responsible Component: Asset service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -19,7 +19,7 @@ Use logical company ownership with scoped workspace access rather than tying dur
 ## Functional and quality requirements
 
 - **FR.** Allow private Agent scratch and explicit shared project resources. Keep strategy source, durable outputs and key handles on company inventory.
-- **NFR.** An Agent cannot enumerate another private workspace or obtain venue credentials via file access. Destroying a runtime preserves durable work products.
+- **NFR.** An Agent cannot enumerate another employee's personal `/desk` or obtain venue credentials via file access. Destroying a runtime preserves durable work products.
 
 ## Acceptance and independent evidence
 

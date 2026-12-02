@@ -1,8 +1,8 @@
 # Fence interrupted claims and redelivered wakes
 
-Design draft · Verification **UNRUN** · Responsible component: Scheduler
+Document Class: **Normative Change Specification** · Responsible Component: Scheduler
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -30,7 +30,7 @@ Keep a renewable monotonic claim generation (`fencing_token` in `inbox`, advance
 
 | Case | Setup, action and expected observation |
 | --- | --- |
-| Normal | Kill a claimant before model start with the supervisor already active. Without a test-driver restart, verify one recovered work ID and a distinct later work ID from a new condition. |
+| Normal | Kill a claimant before model start with the supervisor already active. Without a test-harness restart, verify one recovered work ID and a distinct later work ID from a new condition. |
 | Failure or contention | Redeliver the wake and a delayed completion from the old claimant. Neither can create a second mutation or cancel the new wake. |
 
 For a next duty that needs the result of an outstanding effect, the due timer makes it eligible but does not satisfy its data dependency. Retain the due occurrence until the owning domain supplies its durable disposition and result revision; admit the dependent decision once, against that revision or later. Test both arrival orders and a redelivery. Other eligible work continues. Work handles opaque result references, not order or fill schemas.

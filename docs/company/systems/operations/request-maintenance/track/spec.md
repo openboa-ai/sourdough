@@ -1,6 +1,6 @@
 # Track a maintenance request through local resolution
 
-Design draft · Verification **UNRUN** · Responsible component: Company operations
+Document Class: **Normative Change Specification** · Responsible Component: Company operations
 
 [Feature intent](../intent.md) · [Connector invocation](../../../connectors/connect-resource/invoke/spec.md) · [Company change activation](../../manage-change/activate/spec.md) · [Work handoff](../../../work/collaborate/handoff/spec.md)
 

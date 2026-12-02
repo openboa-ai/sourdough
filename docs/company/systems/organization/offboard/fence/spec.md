@@ -1,8 +1,8 @@
 # Archive the Agent and revoke access
 
-Design draft · Verification **UNRUN** · Responsible component: Organization and authority
+Document Class: **Normative Change Specification** · Responsible Component: Organization and authority
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

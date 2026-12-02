@@ -1,8 +1,8 @@
 # Withdraw delegated authority
 
-Design draft · [Identity and authority](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Identity and authority](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Set direction and inspect it](../../../../capabilities.md#mandate).
+Primary Capability: [Set direction and inspect it](../../../../capabilities.md#mandate).
 
 ## Operating need
 

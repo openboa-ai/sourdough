@@ -1,8 +1,8 @@
 # Register a scoped connector profile
 
-Design draft · Verification **UNRUN** · Responsible component: Connector registry
+Document Class: **Normative Change Specification** · Responsible Component: Connector registry
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

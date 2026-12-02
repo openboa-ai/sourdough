@@ -1,6 +1,6 @@
 # C3 · Work and Agent communication
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns due work, decisions, messages, acceptance and continuity between shifts. The arrival of a message is not acceptance of a task.
 
@@ -8,7 +8,7 @@ Design draft · [Company and quant architecture](../../../README.md#system-hiera
 
 ### [Choose the next useful job](discover-work/intent.md)
 
-The Agent can investigate, act, wait or delegate on an observation or obligation. Trading is an additional choice under the quant profile.
+The Agent can investigate, act, wait or delegate on an observation or obligation. Trading is an additional choice under the `trading` `DomainPlugin`.
 
 - [decide](discover-work/decide/spec.md) — Record the considered evidence, rationale, action identity and next time or condition. A justified hold still produces accountable follow-up.
 
@@ -16,7 +16,7 @@ The Agent can investigate, act, wait or delegate on an observation or obligation
 
 Bring the company process back and give unfinished work exactly one current claimant. These are different failure boundaries.
 
-- [supervise](resume-work/supervise/spec.md) — Relaunch the service on its original store without the UI or test driver; independently observe the old and replacement processes.
+- [supervise](resume-work/supervise/spec.md) — Relaunch the service on its original store without the UI or acceptance test harness; independently observe the old and replacement processes.
 - [recover-shift](resume-work/recover-shift/spec.md) — Reclaim the same work under a new generation, reject stale completions and schedule a distinct later work item.
 
 ## Conversations and responsibility

@@ -1,12 +1,12 @@
 # Preserve already admitted company effects
 
-Design draft · Verification **UNRUN** · Responsible component: Effect-owning company service
+Document Class: **Normative Change Specification** · Responsible Component: Effect-owning Control Plane component
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
-Archiving ends the Agent's duties. It does not delete company records, shared assets, or effects accepted before the cutoff. Do not copy the former Agent's private workspace to another Agent.
+Archiving ends the Agent's duties. It does not delete company records, shared assets, or effects accepted before the cutoff. Do not copy the former Agent's personal `/desk` to another Agent.
 
 Input contracts: [offboard/fence](../fence/spec.md) · [company assets](../../../resources/company-assets/intent.md).
 

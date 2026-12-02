@@ -1,8 +1,8 @@
 # Pin the external observation profile without trading
 
-Design draft · Verification **UNRUN** · Responsible component: Venue data adapter
+Document Class: **Normative Change Specification** · Responsible Component: Venue data adapter
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

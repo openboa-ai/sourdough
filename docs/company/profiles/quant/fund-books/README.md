@@ -1,6 +1,6 @@
 # Q3 · Positions, fund performance and investment reporting
 
-Design draft · [Company and quant architecture](../../../../README.md#system-hierarchy) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Domain Overview** · [Company and quant architecture](../../../../README.md#system-hierarchy) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 **Responsibility:** Owns fill-derived quantities, exposure, venue costs and investment returns. Supplies economic events to company accounting and reads actual operating costs; it is not a second corporate general ledger.
 

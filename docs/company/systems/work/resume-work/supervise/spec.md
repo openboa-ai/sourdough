@@ -1,8 +1,8 @@
-# Relaunch the company without a board or test driver
+# Relaunch the company without a board or acceptance test harness
 
-Design draft · Verification **UNRUN** · Responsible component: Local service supervisor
+Document Class: **Normative Change Specification** · Responsible Component: Local service supervisor
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -14,13 +14,13 @@ Input contracts: [Founding receipt](../../../organization/found-company/bootstra
 
 Give the supervisor a process-level readiness check independent of the desktop UI rather than reusing a UI heartbeat.
 
-**Concern for the responsible component:** Select the supported local supervision mechanism during planning. A developer terminal, test driver or two unfenced writers cannot meet this contract.
+**Concern for the responsible component:** Select the supported local supervision mechanism during planning. A developer terminal, acceptance test harness or two unfenced writers cannot meet this contract.
 
 ### Local first delivery
 
 Use one installed, product-owned supervisor process with an explicit company/store binding and a bounded restart policy. It starts the service child, observes its actual exit and requires replacement readiness before reporting recovery. The child holds the local writer lease for all effect-capable entry points, including a direct paper runner. Acquire an exclusive OS lock on the existing store's file identity before startup mutation; do not key it only by a process ID, a mutable path or a Client session. Verify the existing company ID and file identity before effect admission. A hard-link alias must not become a second writer, and a replaced path, missing store or mismatched company is a refusal, not a fresh start.
 
-The qualification host runs one supported binary against the store. Upgrades stop and verify the previous binary before admitting the new writer; an older binary that does not participate in the lease is not a supported concurrent writer. The supervisor never owns order credentials or sends. Agent subprocesses cannot write the company store or inherit the lease. A recovered service announces separately that it has opened the correct store, scanned pending work and resolved or contained each effect dependency. Restart exhaustion leaves a recorded incident and no new dispatch.
+The qualification host runs one supported binary against the store. Upgrades stop and verify the previous binary before admitting the new writer; an older binary that does not participate in the lease is not a supported concurrent writer. The supervisor never owns order credentials or sends. Agent subprocesses cannot write `StateStore` or inherit the lease. A recovered service announces separately that it has opened the correct store, scanned pending work and resolved or contained each effect dependency. Restart exhaustion leaves a recorded incident and no new dispatch.
 
 ## Functional and quality requirements
 
@@ -29,7 +29,7 @@ The qualification host runs one supported binary against the store. Upgrades sto
 
 ## Acceptance and independent evidence
 
-**Oracle:** A passive OS observer timestamps process exit, replacement readiness and both writer identities. The external test driver records its own command stream to rule out manual relaunch.
+**Oracle:** A passive OS observer timestamps process exit, replacement readiness and both writer identities. The external acceptance test harness records its own command stream to rule out manual relaunch.
 
 | Case | Setup, action and expected observation |
 | --- | --- |

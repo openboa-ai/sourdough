@@ -54,23 +54,21 @@ flowchart LR
 
 ---
 
-## 4. Software View — Four Planes & Five Infrastructure Ports
+## 4. Software View — Three Planes & Five Infrastructure Ports
 
-Logical software boundaries isolate trusted Control Plane custody (Plane 1) from untrusted employee execution (Plane 3) across an authenticated network boundary (`ADR-01`, `ADR-03`, `ADR-05`).
+Logical software boundaries isolate trusted Control Plane custody and orchestration (Plane 1) from untrusted employee execution (Plane 2) across an authenticated network boundary—identically on single hosts and in cloud clusters (`ADR-01`, `ADR-03`, `ADR-05`).
 
 ```mermaid
 flowchart TD
-    Core["Plane 1: Control Plane (sourdough-server)\nStateStore · CompanyGateway · SecretStore · RuntimeConfig · Unified ASGI Ingress"]
-    Orch["Plane 2: Orchestration Plane\nCompanyDispatcher + AgentRunner (DB-Free Contracts)"]
-    Sbx["Plane 3: Execution Plane (SandboxRuntime)\nOpenShell (Default) | Docker OCI | Cloud Sandbox"]
-    Repo["Plane 4: Repository Plane (RepoStore)\nGitHub (Default) | GenericGit | Cloud Artifacts"]
+    Core["Plane 1: Control Plane (sourdough-server)\nCore OS · Shift Orchestration (Dispatcher/Runner) · StateStore · SecretStore · RuntimeConfig · Control Plane Proxy"]
+    Sbx["Plane 2: Execution Plane (SandboxRuntime)\nOpenShell (Default) | Docker OCI | Cloud Sandbox"]
+    Repo["Plane 3: Repository Plane (RepoStore)\nGitHub (Default) | GenericGit | Cloud Artifacts"]
     Ext["Secret-less Connectors & DomainPlugins"]
     Client["Optional Board Client SPA (Decoupled Presentation Tier)"]
 
-    Core <-->|"Work Lease & ShiftToken Lifecycle"| Orch
-    Orch -->|"Control RPC (gRPC / OCI API / Cloud HTTP)"| Sbx
-    Sbx -->|"HTTP/HTTPS + Bearer ShiftToken\n(/v1/gateway/*, /mcp, /v1/llm/*)"| Core
-    Sbx -.->|"git fetch / commit / push (Env-Only GIT_CONFIG_*)"| Repo
+    Core -->|"Control RPC (gRPC / OCI API / Cloud HTTP)"| Sbx
+    Sbx -->|"HTTP/HTTPS + Bearer ShiftToken ONLY\n(/v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*)"| Core
+    Core <-->|"Git Smart HTTP Upstream (SecretStore Auth) & PR Publish"| Repo
     Core -->|"Boundary B Dispatch (MaskedSecret)"| Ext
     Client -.->|"Versioned Control Plane API (config.get/patch, Projections, Commands)"| Core
 ```
@@ -95,9 +93,9 @@ flowchart TD
 
 ---
 
-## 6. Information View — Authoritative Lineage & Derived Read-Models
+## 6. Information View — Authoritative Lineage & Derived Projections
 
-Every authoritative fact has one writer (`StateStore` for Core/Domain records; `RepoStore` `commit_sha` for `/desk` and `/workspace`). `MemoryIndex` (SQLite FTS5) and Control Plane projections are non-authoritative derived read-models.
+Every authoritative fact has one writer (`StateStore` for Core/Domain records; `RepoStore` `commit_sha` for `/desk` and `/workspace`). `MemoryIndex` (SQLite FTS5) and Control Plane read projections are non-authoritative derived views.
 
 ```mermaid
 flowchart TD
@@ -105,7 +103,7 @@ flowchart TD
     Inputs["Point-in-Time Evidence & /desk commit_sha"] --> Decision["Shift Decision & Tool Calls (gateway_call)"]
     Shift --> Decision
     Decision --> Effects["Committed /desk SHA, Ledger Journal, External Outbox Receipt"]
-    Effects --> Derived["CQRS Derived Read-Models (FTS5 MemoryIndex & Control Plane Projections)"]
+    Effects --> Derived["Derived Search Indexs (FTS5 MemoryIndex & Control Plane Projections)"]
     Effects --> Next["Next Armed Timer / Follow-Up Shift"]
 ```
 
@@ -113,13 +111,13 @@ flowchart TD
 
 ## 7. Deployment View — Immutable OCI Packaging & Fault Boundaries
 
-Sourdough ships as **Immutable OCI Artifacts** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **Externalized Configuration** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, `SecretStore` binding, ingress port/route, `instance_id` sandbox scope) enforcing **Zero Ambient Host State** and **Multi-Instance Isolation** (`ADR-02`).
+Sourdough ships as **Immutable OCI Images** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **Externalized Configuration** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, `SecretStore` binding, ingress port/route, `instance_id` sandbox scope) enforcing **Zero Ambient Host State** and **Multi-Instance Isolation** (`ADR-02`).
 
 ```mermaid
 flowchart LR
   subgraph HOST["Single Host (Docker Compose) or Cluster (Kubernetes / Cloud IaC)"]
     subgraph INST["Deployed Instance (Scoped by instance_id)"]
-      CP["sourdough-server Container\nPlane 1 + Embedded Plane 2\nMounted /data Volume & /run/secrets/*"]
+      CP["sourdough-server Container\nPlane 1: Control Plane + Shift Orchestration\nMounted /data Volume & /run/secrets/*"]
       SBX["SandboxRuntime Daemon / Cluster\nOpenShell (Default) | Docker | Cloud"]
       AGENT["sourdough-agent Container\nRead-Only Root · Non-Root · Default-Deny L7 Egress"]
       CP -->|"Control RPC"| SBX
@@ -131,7 +129,7 @@ flowchart LR
   EXT["External Venues & Connectors"]
   UI["Optional Board Client (Zero Runtime Dependency)"]
 
-  AGENT -.->|"Ephemeral Env-Only Git Auth"| GIT
+  CP <-->|"Git Smart HTTP Upstream (SecretStore Auth)"| GIT
   CP -->|"MaskedSecret-Injected Calls"| EXT
   UI -.->|"Versioned Control Plane API"| CP
 ```

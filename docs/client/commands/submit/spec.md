@@ -1,12 +1,12 @@
 # Submit a command and resolve its receipt
 
-Design draft · Verification **UNRUN** · Responsible component: Board Client
+Document Class: **Normative Change Specification** · Responsible Component: Board Client
 
 [Feature intent](../intent.md) · [Client architecture](../../architecture.md) · [Client screens and navigation](../../inspect/screens/spec.md) · [Company Messages](../../governance/ceo-direct-line/spec.md) · [Approvals & Custody](../../governance/approvals-and-custody/spec.md) · [Usage scenarios](../../scenarios.md) · [System map](../../../README.md) · [Development lifecycle](../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
-Human query and control access is through Client. Route a received command to its domain owner; a successful submission is not an applied change. Agent and service-originated operations remain independent of Client. Routine employee retirement (`retirement.py`, `TERMINATION_SCOPE = "retire-agent"`) is strictly CEO-delegated inside `ResidentCompanyService`—there is **no Board `retire_employee` write command**.
+Human query and control access is through Client. Route a received command to its domain owner; a successful submission is not an applied change. Agent and service-originated operations remain independent of Client. Routine employee retirement (`TERMINATION_SCOPE = "retire-agent"`) is strictly CEO-delegated inside the Control Plane (`sourdough-server`)—there is **no Board `retire_employee` write command**.
 
 Send only after an explicit board action: authenticated principal, company, typed operation, request ID (`command_id` via `Idempotency-Key`), `contract_version`, expected `preconditions` (HTTP JSON `preconditions` object persisted in SQLite `command_receipt.preconditions_json`), and `payload` (carrying `payload.reason` where required; `register_owner` carries owner proof/challenge fields in `payload`). Trading-domain commands (`activate_strategy_release`, `rollback_strategy_deployment`, `promote_execution_environment`, `demote_live_environment`, and `execution:*` / `trading_risk_pause` restrictions) are registered by `TradingDomainPlugin` and rejected with HTTP `422` on core-only companies (`"trading"` not in `active_domains`).
 
@@ -14,7 +14,7 @@ Input contracts: [Event stream, runtime wakeups, and typed commands](../../contr
 
 ## Design decision and review
 
-Submit commands over the Control Plane's versioned HTTP/1.1 + JSON + NDJSON Unix domain socket Control Plane (`POST /v1/commands` with `Idempotency-Key` matching `command_id` and typed multi-field `preconditions` stored in `command_receipt.preconditions_json`, plus `GET /v1/commands/{command_id}?operation=<command_type>` scoped to the authenticated `(principal, operation)`).
+Submit commands over the Control Plane API (`POST /v1/commands` with `Idempotency-Key` matching `command_id` and typed multi-field `preconditions` stored in `command_receipt.preconditions_json`, plus `GET /v1/commands/{command_id}?operation=<command_type>` scoped to the authenticated `(principal, operation)`).
 
 ### 1. Supported Command Registry (`12` Commands: `8` Core + `4` Trading Plugin)
 
@@ -35,7 +35,7 @@ Submit commands over the Control Plane's versioned HTTP/1.1 + JSON + NDJSON Unix
 
 ### 2. Host transport and `(company_id, principal_id)` `/api/local/pending` persistence
 
-The React 19 + `@openboa/yogurt` Client UI dispatches commands through `ClientWebBridge` (`sourdough client-web`, `src/sourdough/ipc/web_bridge.py`). Upon dispatching an active `POST /v1/commands` request, the bridge persists `{company_id, principal_id, command_id, command_type, contract_version, preconditions, payload, label, sent_ns}` via `PUT /api/local/pending` inside an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (`0o700`) directory using atomic `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), `fsync(fd)`, atomic rename, and `fsync(dir_fd)` — **solely for already-transmitted unknown requests**, scoped strictly by **`(company_id, principal_id)`**. On startup recovery, if `GET /v1/commands/{command_id}` returns `403` for a stale or unowned pending file, the bridge quarantines/purges that stale file safely (`403` quarantine) so another principal is never deadlocked. `/api/local/pending` never stores offline queued mutations for automatic replay.
+The React 19 + `@openboa/yogurt` Client UI dispatches commands through `ClientWebBridge` (`sourdough client-web`, `src/sourdough/company/control_plane/web_bridge.py`). Upon dispatching an active `POST /v1/commands` request, the bridge persists `{company_id, principal_id, command_id, command_type, contract_version, preconditions, payload, label, sent_ns}` via `PUT /api/local/pending` inside an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (`0o700`) directory using atomic `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), `fsync(fd)`, atomic rename, and `fsync(dir_fd)` — **solely for already-transmitted unknown requests**, scoped strictly by **`(company_id, principal_id)`**. On startup recovery, if `GET /v1/commands/{command_id}` returns `403` for a stale or unowned pending file, the bridge quarantines/purges that stale file safely (`403` quarantine) so another principal is never deadlocked. `/api/local/pending` never stores offline queued mutations for automatic replay.
 
 ### 3. 8-variant `CommandLifecycle` and inline `CommandOutboxPanel` (`Receipt`)
 
@@ -57,7 +57,7 @@ Every state-mutating governance or safety command confirms **in-place via `Contr
 
 ### 5. Scoped restrictions & server-side `<= 15s` quote freshness (`resume_company`)
 
-`pause_company` and `resume_company` (`restriction-command-v1`) bind a distinct `restriction_id` and `expected_restriction_revision` per cause so clearing one restriction never clears a competing active stop. For Trading `execution:*` causes, `TradingRestrictionGuard` (`src/sourdough/trading/risk.py`) verifies zero open `trading_book_order` rows, zero unresolved `external_actions` for `live`, and `<= 15s` quote freshness server-side inside `POST /v1/commands`. The Client displays non-binding readiness telemetry (`settled_company_ok`, `unresolved_orders_count`, `unresolved_external_actions_count`, `server_freshness_note`) without a pre-fetched 15-second client countdown.
+`pause_company` and `resume_company` (`restriction-command-v1`) bind a distinct `restriction_id` and `expected_restriction_revision` per cause so clearing one restriction never clears a competing active stop. For Trading `execution:*` causes, `TradingRestrictionGuard` (`trading` `DomainPlugin`) verifies zero open `trading_book_order` rows, zero unresolved `gateway_call` outbox rows for `live`, and `<= 15s` quote freshness server-side inside `POST /v1/commands`. The Client displays non-binding readiness telemetry (`settled_company_ok`, `unresolved_orders_count`, `unresolved_external_actions_count`, `server_freshness_note`) without a pre-fetched 15-second client countdown.
 
 ### 6. Advisory Board ↔ CEO 1:1 Direct Line command (`send_ceo_message`)
 

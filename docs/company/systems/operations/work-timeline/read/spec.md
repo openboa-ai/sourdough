@@ -1,8 +1,8 @@
 # Project a read-only work timeline
 
-Design draft · Verification **UNRUN** · Responsible component: Company work projection service
+Document Class: **Normative Change Specification** · Responsible Component: Company work projection service
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -10,7 +10,7 @@ Input contracts: founded company, current work state and [authorize-actor/check]
 
 ## Design decision and review
 
-Project company, work, decision, allowed evidence, owner, next condition and as-of time via ACL-filtered on-demand indexed queries on `open_reader()` (`mode=ro`, `PRAGMA query_only=ON`) exposed through `/v1/projections/{name}` on the local UDS Control Plane. Preserve the `work-timeline-v1` content-hash `revision` contract for existing consumers while exposing `ETag` and monotonic `event_seq` on `work-timeline-v2` (supporting `If-None-Match` conditional reads). Optional profile links do not introduce mandatory quant fields.
+Project company, work, decision, allowed evidence, owner, next condition and as-of time via ACL-filtered on-demand indexed queries on a read-only `StateStore` connection (`mode=ro`, `PRAGMA query_only=ON`) exposed through `/v1/projections/{name}` on the Control Plane API. Preserve the `work-timeline-v1` content-hash `revision` contract for existing consumers while exposing `ETag` and monotonic `event_seq` on `work-timeline-v2` (supporting `If-None-Match` conditional reads). Optional `DomainPlugin` links do not introduce mandatory quant fields.
 
 The local Client uses the read-only service entry point `inspect-work`, specifying the company and the supported `work-timeline-v1` contract revision. The response reports that contract separately from the content revision and observation time. A request for an unsupported contract rejects before accessing the store. The local store-owner check remains in the service; the Client gets neither database access nor operational authority through this query.
 
@@ -27,7 +27,7 @@ An optional `risk_control` observation reports the effective trading risk revisi
 
 | Case | Setup, action and expected observation |
 | --- | --- |
-| Normal | With no client and no investment profile, query the timeline for a document-review duty and compare the owner and next condition against independent work receipts. |
+| Normal | With no client and no `trading` `DomainPlugin`, query the timeline for a document-review duty and compare the owner and next condition against independent work receipts. |
 | Failure or contention | Delay the projection and withdraw access to an attachment. Show as-of time and limited access; refreshing does not wake the worker or alter work. |
 
 ## Operations and change review

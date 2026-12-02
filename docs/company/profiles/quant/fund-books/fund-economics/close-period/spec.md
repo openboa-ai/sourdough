@@ -1,8 +1,8 @@
 # Produce a cost-inclusive economic statement
 
-Design draft · Verification **UNRUN** · Responsible component: Quant performance service (company accounting supplies posted actuals)
+Document Class: **Normative Change Specification** · Responsible Component: Quant performance service (company accounting supplies posted actuals)
 
-[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [Development Lifecycle](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 

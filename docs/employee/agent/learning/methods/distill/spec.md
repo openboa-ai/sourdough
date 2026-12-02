@@ -2,7 +2,7 @@
 
 Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Learning & Consolidation Service` (`src/sourdough/agent/dreamer.py`)
 
-[Feature Intent](../intent.md) · [System Specification (`SPEC.md §8`)](../../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §8`)](../../../../../SPEC.md#8-single-writer-desk-derived-search-index-consolidation--workspace) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
 ---
 
