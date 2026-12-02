@@ -938,6 +938,8 @@ def append_shift_episode(
     scrubbed_entry = vault.scrub_text(desk_fs.strip_invisible_control_chars(raw_entry))
     relpath = f"memory/{utc_date}.md"
     result = desk_fs.append_private_file(desk_root, relpath, scrubbed_entry)
+    if restricted_scope_thread_key:
+        desk_fs.record_redacted_history_path(desk_root, relpath)
     return relpath, result
 
 

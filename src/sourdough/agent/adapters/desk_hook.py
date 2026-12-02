@@ -19,6 +19,10 @@ _MEMORY_MD_MAX_LINES = 200
 _MEMORY_MD_MAX_BYTES = 24_576
 _PROTECTED_PREFIXES = (".git", ".harness", "skills")
 _PROTECTED_EXACT = frozenset({"AGENTS.md", ".gitignore"})
+_DAILY_LOG_RE = re.compile(r"^memory/\d{4}-\d{2}-\d{2}\.md$")
+_CANONICAL_CURATED_RE = re.compile(
+    r"^memory/(?:topics|tasks|procedures)/[a-z0-9][a-z0-9_-]{0,63}\.md$"
+)
 _WRITE_TOOL_HINTS = ("write", "edit", "replace", "patch", "apply", "create", "delete")
 _SHELL_TOOL_HINTS = ("bash", "shell", "exec", "command", "terminal")
 
@@ -56,10 +60,20 @@ def _is_protected_path(rel: str, excluded_paths: frozenset[str]) -> str | None:
     if rel in excluded_paths:
         return "Target file belongs to a different restricted channel scope."
     if rel in _PROTECTED_EXACT:
-        return f"{rel} is read-only; edit MEMORY.md or memory/ instead."
+        return f"{rel} is read-only; edit MEMORY.md or memory/{{topics,tasks,procedures}}/<slug>.md instead."
     for pref in _PROTECTED_PREFIXES:
         if rel == pref or rel.startswith(f"{pref}/"):
-            return f"{pref}/ is protected; edit MEMORY.md or memory/ instead."
+            return f"{pref}/ is protected; edit MEMORY.md or memory/{{topics,tasks,procedures}}/<slug>.md instead."
+    if _DAILY_LOG_RE.fullmatch(rel) is not None:
+        return (
+            "Daily episodic logs (memory/YYYY-MM-DD.md) are append-only; use "
+            "desk.write(mode='append') or edit memory/{topics,tasks,procedures}/<slug>.md."
+        )
+    if rel != "MEMORY.md" and _CANONICAL_CURATED_RE.fullmatch(rel) is None:
+        return (
+            "Native Desk writes are restricted to MEMORY.md or canonical "
+            "memory/{topics,tasks,procedures}/<slug>.md files."
+        )
     return None
 
 

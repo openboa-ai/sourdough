@@ -137,7 +137,10 @@ def confinement_arguments(
     ws_entries: list[str] = [
         '"."="read"',
         f'"MEMORY.md"={_toml_str(mem_md_mode)}',
-        '"memory"="write"',
+        '"memory"="read"',
+        '"memory/topics"="write"',
+        '"memory/tasks"="write"',
+        '"memory/procedures"="write"',
         '"AGENTS.md"="read"',
         '"skills"="read"',
         '".git"="deny"',

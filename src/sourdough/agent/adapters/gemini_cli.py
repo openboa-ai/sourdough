@@ -428,10 +428,12 @@ def build_seatbelt_profile(
     excluded_paths: Sequence[str] = (),
     memory_md_readonly: bool = False,
 ) -> str:
-    """Build a fail-closed macOS Seatbelt SBPL profile allowing native MEMORY.md/memory/ writes while locking protected paths."""
+    """Build a fail-closed macOS Seatbelt SBPL profile allowing native curated memory writes while locking protected paths."""
     resolved_desk = desk_root.resolve()
     resolved_memory_md = (resolved_desk / "MEMORY.md").resolve()
-    resolved_memory_dir = (resolved_desk / "memory").resolve()
+    resolved_topics_dir = (resolved_desk / "memory" / "topics").resolve()
+    resolved_tasks_dir = (resolved_desk / "memory" / "tasks").resolve()
+    resolved_procedures_dir = (resolved_desk / "memory" / "procedures").resolve()
     resolved_agents_md = (resolved_desk / "AGENTS.md").resolve()
     resolved_skills_dir = (resolved_desk / "skills").resolve()
     resolved_git_dir = (resolved_desk / ".git").resolve()
@@ -472,6 +474,28 @@ def build_seatbelt_profile(
         excluded_joined = "\n".join(excluded_rules_lines)
         excluded_block = f"\n(deny file-read* file-write*\n{excluded_joined}\n)"
 
+    # Allow stat()/realpath() traversal along intermediate .harness/ ancestors of scratch_dir & gemini_home
+    # without allowing readdir/file-read-data or write access on .harness/ internals.
+    harness_meta_ancestors: set[Path] = set()
+    for target_dir in (resolved_scratch, resolved_home):
+        try:
+            target_dir.relative_to(resolved_harness_dir)
+        except ValueError:
+            continue
+        cur = target_dir.parent
+        while True:
+            harness_meta_ancestors.add(cur)
+            if cur == resolved_harness_dir or cur == cur.parent:
+                break
+            cur = cur.parent
+    harness_meta_block = ""
+    if harness_meta_ancestors:
+        meta_lines = "\n".join(
+            f'    (literal "{_escape_sbpl_path(p)}")'
+            for p in sorted(harness_meta_ancestors)
+        )
+        harness_meta_block = f"\n(allow file-read-metadata\n{meta_lines}\n)"
+
     mem_md_write_rule = (
         ""
         if memory_md_readonly
@@ -511,10 +535,16 @@ def build_seatbelt_profile(
 )
 (deny file-read* file-write*
     (subpath "{_escape_sbpl_path(resolved_git_dir)}")
-    (subpath "{_escape_sbpl_path(resolved_harness_dir)}")
-)
+    (require-all
+        (subpath "{_escape_sbpl_path(resolved_harness_dir)}")
+        (require-not (subpath "{_escape_sbpl_path(resolved_scratch)}"))
+        (require-not (subpath "{_escape_sbpl_path(resolved_home)}"))
+    )
+){harness_meta_block}
 (allow file-read* file-write*{mem_md_write_rule}
-    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
+    (subpath "{_escape_sbpl_path(resolved_topics_dir)}")
+    (subpath "{_escape_sbpl_path(resolved_tasks_dir)}")
+    (subpath "{_escape_sbpl_path(resolved_procedures_dir)}")
     (subpath "{_escape_sbpl_path(resolved_scratch)}")
     (subpath "{_escape_sbpl_path(resolved_home)}")
     (literal "/dev/null")
@@ -636,6 +666,10 @@ def _wrap_sandboxed_command(
             return None
         resolved_desk = desk_root.resolve()
         resolved_memory = ensure_private_dir(resolved_desk / "memory").resolve()
+        curated_memory_dirs = [
+            ensure_private_dir(resolved_memory / sub).resolve()
+            for sub in ("topics", "tasks", "procedures")
+        ]
         resolved_harness = ensure_private_dir(resolved_desk / ".harness").resolve()
         resolved_git = (resolved_desk / ".git").resolve()
         resolved_memory_md = (resolved_desk / "MEMORY.md").resolve()
@@ -689,7 +723,8 @@ def _wrap_sandboxed_command(
             and not resolved_memory_md.is_symlink()
         ):
             wrapped += ["--bind", str(resolved_memory_md), str(resolved_memory_md)]
-        wrapped += ["--bind", str(resolved_memory), str(resolved_memory)]
+        for curated_dir in curated_memory_dirs:
+            wrapped += ["--bind", str(curated_dir), str(curated_dir)]
         for rel in sorted({str(p).strip() for p in excluded_paths if str(p).strip()}):
             cand = (resolved_desk / rel).resolve()
             try:

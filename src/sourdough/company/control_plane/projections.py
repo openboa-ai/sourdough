@@ -796,7 +796,11 @@ def build_agent_desk_projection(
         selected_commit: dict[str, Any] | None = None
         clean_commit = (commit_sha or "").strip()
         if clean_commit:
-            # Exclude current & historically members-scoped paths AND daily logs containing members-only episodes from raw Git diffs.
+            resolved_sha = git_helper.resolve_desk_git_ref(desk_root, clean_commit)
+            if resolved_sha is None:
+                raise DomainRefused(f"Unknown Desk Git commit: {clean_commit!r}")
+            # Exclude current & historically members-scoped paths AND daily logs containing members-only episodes
+            # (both live files and historical/deleted commit blobs) from raw Git diffs.
             diff_excluded = set(scoped_paths) | desk_fs.read_redacted_history_paths(
                 desk_root
             )
@@ -825,8 +829,50 @@ def build_agent_desk_projection(
                             diff_excluded.add(rel_f)
                     except DomainRefused:
                         diff_excluded.add(rel_f)
+            names_res = git_helper.run_git(
+                desk_root,
+                "show",
+                "--no-renames",
+                "--name-only",
+                "--format=",
+                resolved_sha,
+                check=False,
+            )
+            if names_res.returncode == 0:
+                for rel_c in (ln.strip() for ln in names_res.stdout.splitlines()):
+                    if (
+                        not rel_c
+                        or rel_c in diff_excluded
+                        or not (
+                            rel_c.startswith("memory/")
+                            and rel_c.count("/") == 1
+                            and rel_c.endswith(".md")
+                        )
+                    ):
+                        continue
+                    for rev_spec in (
+                        f"{resolved_sha}:{rel_c}",
+                        f"{resolved_sha}^:{rel_c}",
+                    ):
+                        blob = git_helper.run_git(
+                            desk_root, "show", rev_spec, check=False
+                        )
+                        if blob.returncode != 0 or not blob.stdout:
+                            continue
+                        if any(
+                            desk_fs.is_restricted_daily_section(
+                                sec,
+                                restricted_resource_refs=frozenset(restricted_refs),
+                                restricted_thread_keys=frozenset(restricted_tks),
+                            )
+                            for _s, _e, sec in desk_fs.split_daily_log_sections(
+                                blob.stdout
+                            )
+                        ):
+                            diff_excluded.add(rel_c)
+                            break
             diff_obj = git_helper.show_desk_commit_diff(
-                desk_root, clean_commit, excluded_paths=diff_excluded
+                desk_root, resolved_sha, excluded_paths=diff_excluded
             )
             diff_obj["subject"] = _scrub(str(diff_obj.get("subject") or ""))
             diff_obj["diff"] = _scrub(str(diff_obj.get("diff") or ""))

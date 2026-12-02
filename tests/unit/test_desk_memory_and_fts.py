@@ -936,13 +936,17 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         self.assertEqual(len(claimed_item.bundled_events), 1)
 
     def test_os_sandbox_write_denial_codex_seatbelt_and_bwrap(self) -> None:
-        # 1. Codex CLI confinement enables native MEMORY.md/memory/ writes while locking AGENTS.md/skills read-only and denying .git/.harness + excluded_paths.
+        # 1. Codex CLI confinement enables native MEMORY.md and curated memory/{topics,tasks,procedures}/ writes
+        # while keeping top-level memory/ (append-only daily logs), AGENTS.md, and skills read-only and denying .git/.harness + excluded_paths.
         codex_args = " ".join(
             confinement_arguments(excluded_paths=("memory/topics/priv.md",))
         )
         self.assertIn('"."="read"', codex_args)
         self.assertIn('"MEMORY.md"="write"', codex_args)
-        self.assertIn('"memory"="write"', codex_args)
+        self.assertIn('"memory"="read"', codex_args)
+        self.assertIn('"memory/topics"="write"', codex_args)
+        self.assertIn('"memory/tasks"="write"', codex_args)
+        self.assertIn('"memory/procedures"="write"', codex_args)
         self.assertIn('"AGENTS.md"="read"', codex_args)
         self.assertIn('"skills"="read"', codex_args)
         for denied in (
@@ -965,10 +969,19 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         )
         self.assertIn('"MEMORY.md"="read"', codex_members_args)
 
-        # 2. Gemini Seatbelt SBPL allows native writes to MEMORY.md/memory/ while locking AGENTS.md/skills read-only and denying .git/.harness + excluded_paths.
+        # 2. Gemini Seatbelt SBPL allows native writes to MEMORY.md + curated memory/{topics,tasks,procedures}/
+        # + scratch_dir + gemini_home while locking daily logs/AGENTS.md/skills read-only and denying .git/.harness internals + excluded_paths.
         desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-sb-1")
         gemini_home = self.founder_desk / ".harness" / "runtime" / "gemini"
+        gemini_home.mkdir(parents=True, exist_ok=True)
+        (gemini_home / "settings.json").write_text('{"ok":true}\n', encoding="utf-8")
+        codex_home = self.founder_desk / ".harness" / "runtime" / "codex"
+        codex_home.mkdir(parents=True, exist_ok=True)
+        (codex_home / "auth.json").write_text('{"tok":"secret"}\n', encoding="utf-8")
         (self.founder_desk / "MEMORY.md").write_text("ok", encoding="utf-8")
+        (self.founder_desk / "memory" / "2026-12-02.md").write_text(
+            "## [01:00:00Z] daily\n", encoding="utf-8"
+        )
         (self.founder_desk / "memory" / "topics" / "priv.md").write_text(
             "private-secret\n", encoding="utf-8"
         )
@@ -983,11 +996,14 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         )
         self.assertIn("(deny file-write*", sbpl)
         self.assertIn("MEMORY.md", sbpl)
-        self.assertIn("/memory", sbpl)
+        self.assertIn("/memory/topics", sbpl)
+        self.assertIn("/memory/tasks", sbpl)
+        self.assertIn("/memory/procedures", sbpl)
         self.assertIn("AGENTS.md", sbpl)
         self.assertIn("/skills", sbpl)
         self.assertIn("/.git", sbpl)
         self.assertIn("/.harness", sbpl)
+        self.assertIn("require-not", sbpl)
         self.assertIn("memory/topics/priv.md", sbpl)
 
         # Live macOS sandbox-exec verification when running on Darwin.
@@ -998,25 +1014,47 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 "secret\n", encoding="utf-8"
             )
             probe = (
+                "import os\n"
                 "from pathlib import Path\n"
                 f"root = Path({str(self.founder_desk.resolve())!r})\n"
                 f"scratch = Path({str(desk.scratch_dir.resolve())!r})\n"
+                f"ghome = Path({str(gemini_home.resolve())!r})\n"
                 "assert (root / 'MEMORY.md').read_text() == 'ok'\n"
+                "assert (root / 'memory' / '2026-12-02.md').read_text().startswith('##')\n"
+                "assert (ghome / 'settings.json').resolve().read_text().strip() == '{\"ok\":true}'\n"
+                "(ghome / 'state.json').write_text('writable\\n')\n"
+                "assert 'settings.json' in os.listdir(ghome)\n"
                 "(root / 'MEMORY.md').write_text('native-updated\\n')\n"
                 "(root / 'memory' / 'topics' / 'public.md').write_text('public-note\\n')\n"
-                "(scratch / 'ok.txt').write_text('allowed')\n"
-                "for wp in (root / 'AGENTS.md', root / 'skills' / 'x.md', root / '.git' / 'HEAD'):\n"
+                "(scratch / 'ok.txt').resolve().write_text('allowed')\n"
+                "for wp in (\n"
+                "    root / 'AGENTS.md',\n"
+                "    root / 'skills' / 'x.md',\n"
+                "    root / '.git' / 'HEAD',\n"
+                "    root / 'memory' / '2026-12-02.md',\n"
+                "    root / 'memory' / 'private.md',\n"
+                "):\n"
                 "    try:\n"
                 "        wp.write_text('denied')\n"
                 "        raise SystemExit(f'UNBLOCKED_WRITE:{wp}')\n"
                 "    except PermissionError:\n"
                 "        pass\n"
-                "for rp in (root / '.harness' / 'sessions' / 's.jsonl', root / '.git' / 'HEAD', root / 'memory' / 'topics' / 'priv.md'):\n"
+                "for rp in (\n"
+                "    root / '.harness' / 'sessions' / 's.jsonl',\n"
+                "    root / '.harness' / 'runtime' / 'codex' / 'auth.json',\n"
+                "    root / '.git' / 'HEAD',\n"
+                "    root / 'memory' / 'topics' / 'priv.md',\n"
+                "):\n"
                 "    try:\n"
                 "        rp.read_text()\n"
                 "        raise SystemExit(f'UNBLOCKED_READ:{rp}')\n"
                 "    except PermissionError:\n"
                 "        pass\n"
+                "try:\n"
+                "    os.listdir(root / '.harness')\n"
+                "    raise SystemExit('UNBLOCKED_READDIR:.harness')\n"
+                "except PermissionError:\n"
+                "    pass\n"
             )
             proc = subprocess.run(
                 [str(_SEATBELT_BIN), "-f", str(sb_file), sys.executable, "-c", probe],
@@ -1041,7 +1079,7 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 "public-note\n",
             )
 
-        # 3. Linux bwrap wrapping masks .harness & .git via --tmpfs, binds MEMORY.md/memory/scratch/home rw, and masks excluded_paths.
+        # 3. Linux bwrap wrapping masks .harness & .git via --tmpfs, binds ONLY curated memory subdirs + MEMORY.md/scratch/home rw, and masks excluded_paths.
         with (
             mock.patch("sourdough.agent.adapters.gemini_cli.sys.platform", "linux"),
             mock.patch(
@@ -1068,7 +1106,11 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         bind_targets = [wrapped[i + 1] for i in bind_indices]
         self.assertGreater(bind_indices[0], tmpfs_idx)
         self.assertIn(str((self.founder_desk / "MEMORY.md").resolve()), bind_targets)
-        self.assertIn(str((self.founder_desk / "memory").resolve()), bind_targets)
+        self.assertNotIn(str((self.founder_desk / "memory").resolve()), bind_targets)
+        for sub in ("topics", "tasks", "procedures"):
+            self.assertIn(
+                str((self.founder_desk / "memory" / sub).resolve()), bind_targets
+            )
         self.assertIn(str(desk.scratch_dir.resolve()), bind_targets)
         self.assertIn(str(gemini_home.resolve()), bind_targets)
         self.assertIn(

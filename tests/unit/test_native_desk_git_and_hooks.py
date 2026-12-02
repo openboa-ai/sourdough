@@ -720,6 +720,263 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_pr221_r2_non_canonical_native_memory_files_quarantined_before_git_commit(
+        self,
+    ) -> None:
+        """PR #221 R2 P1: non-canonical native memory/ paths (memory/private.md, nested subdirs, invalid slugs) are quarantined before scoping & Git."""
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            (desk / "memory" / "topics" / "nested").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            git_helper.ensure_desk_git_repo(
+                desk,
+                author_name="Founder",
+                author_email="agent-founder@company.local",
+            )
+            pre_digests = desk_fs.snapshot_memory_digests(desk)
+
+            # Simulate native writes outside canonical layout during a members-only shift.
+            (desk / "memory" / "private.md").write_text(
+                "CONFIDENTIAL_TOP_LEVEL_DM\n", encoding="utf-8"
+            )
+            (desk / "memory" / "topics" / "nested" / "secret.md").write_text(
+                "CONFIDENTIAL_NESTED_DM\n", encoding="utf-8"
+            )
+            (desk / "memory" / "topics" / "BadUpper.md").write_text(
+                "CONFIDENTIAL_UPPER_DM\n", encoding="utf-8"
+            )
+            # And one valid curated note written in the same members-only shift.
+            (desk / "memory" / "topics" / "valid-dm.md").write_text(
+                "VALID_SCOPED_DM\n", encoding="utf-8"
+            )
+
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=lambda s: s,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: non-canonical test",
+                pre_shift_digests=pre_digests,
+                restricted_scope_thread_key="ch_dm_nested_1",
+            )
+            self.assertIn("memory/private.md", res["quarantined_files"])
+            self.assertIn("memory/topics/nested/secret.md", res["quarantined_files"])
+            self.assertIn("memory/topics/BadUpper.md", res["quarantined_files"])
+            self.assertIn("memory/topics/valid-dm.md", res["newly_scoped_files"])
+
+            self.assertFalse((desk / "memory" / "private.md").exists())
+            self.assertFalse((desk / "memory" / "topics" / "nested").exists())
+            self.assertFalse((desk / "memory" / "topics" / "BadUpper.md").exists())
+
+            tracked = git_helper.run_git(desk, "ls-files").stdout
+            head_show = git_helper.run_git(desk, "show", "HEAD").stdout
+            for leaked in (
+                "private.md",
+                "nested/secret.md",
+                "BadUpper.md",
+                "valid-dm.md",
+                "CONFIDENTIAL_TOP_LEVEL_DM",
+                "CONFIDENTIAL_NESTED_DM",
+                "CONFIDENTIAL_UPPER_DM",
+                "VALID_SCOPED_DM",
+            ):
+                self.assertNotIn(leaked, tracked)
+                self.assertNotIn(leaked, head_show)
+
+    def test_pr221_r2_pruned_daily_log_with_restricted_episode_stays_excluded_from_git_diffs(
+        self,
+    ) -> None:
+        """PR #221 R2 P1: retention-deleted daily logs containing members-only episodes stay excluded from Desk Git diffs."""
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.company import interactions
+        from sourdough.company.memory_index import append_shift_episode
+        from sourdough.foundation.contracts import InboxItem, RunOutcome
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Pruned Daily Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-pruned-daily",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    interactions.ensure_channel(
+                        conn,
+                        cid,
+                        channel_id="dm:board-private",
+                        kind="direct",
+                        name="Board Private",
+                        visibility="members",
+                        members=("board-owner", fid),
+                        created_by="board-owner",
+                        now_ns=t0 + 1,
+                    )
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Pruned Daily Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                dm_tk = desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref="channel:dm:board-private",
+                    payload={"channel_id": "dm:board-private"},
+                    run_id="",
+                )
+                # 1. Append restricted episode via append_shift_episode (records redacted_history.json) & commit.
+                old_ts_ns = 1_767_225_600_000_000_000  # 2026-01-01T00:00:00Z
+                rel_a, _ = append_shift_episode(
+                    desk_root=founder_desk,
+                    item=InboxItem(
+                        item_id="itm-1",
+                        run_id="run-dm-1",
+                        company_id=cid,
+                        agent_id=fid,
+                        event_id="ev-1",
+                        topic="message:posted",
+                        resource_ref="channel:dm:board-private",
+                        correlation_id="corr-1",
+                        causation_id=None,
+                        loop_depth=0,
+                        fencing_token=1,
+                        priority_tier=1,
+                        payload={"channel_id": "dm:board-private"},
+                    ),
+                    outcome=RunOutcome(
+                        status="completed",
+                        final_text="SHOULD_BE_OMITTED",
+                        input_tokens=1,
+                        cached_input_tokens=0,
+                        output_tokens=1,
+                        cost_minor=0,
+                    ),
+                    vault=InMemoryCompanyVault(),
+                    occurred_at_ns=old_ts_ns,
+                    restricted_scope_thread_key=dm_tk,
+                )
+                self.assertIn(rel_a, desk_fs.read_redacted_history_paths(founder_desk))
+                # Also write a legacy restricted daily log WITHOUT redacted_history.json entry to prove Git-blob fallback!
+                rel_b = "memory/2026-01-02.md"
+                desk_fs.write_private_file(
+                    founder_desk,
+                    rel_b,
+                    f"## [01:00:00Z] message:posted (run:run-legacy, status:completed)\n"
+                    f"- Event: `ev-legacy` · Correlation: `c2` · Resource: `channel:dm:board-private` · Scope: members-only · Origin: `{dm_tk}`\n"
+                    f"- Outcome: LEGACY_DM_EPISODE_MARKER\n",
+                )
+                sha_add = git_helper.commit_desk_snapshot(
+                    founder_desk,
+                    message="add daily logs",
+                    author_name="Founder",
+                    author_email=f"{fid}@company.local",
+                )
+                assert sha_add is not None
+
+                # Simulate episodic retention deleting both old daily logs, then commit deletion!
+                (founder_desk / rel_a).unlink()
+                (founder_desk / rel_b).unlink()
+                sha_del = git_helper.commit_desk_snapshot(
+                    founder_desk,
+                    message="prune old daily logs",
+                    author_name="Founder",
+                    author_email=f"{fid}@company.local",
+                )
+                assert sha_del is not None
+
+                # Neither creation commit nor deletion commit leaks either daily log!
+                for target_sha in (sha_add, sha_del):
+                    proj = projections.build_agent_desk_projection(
+                        conn,
+                        cid,
+                        fid,
+                        store_dir=root,
+                        commit_sha=target_sha,
+                    )
+                    sel = proj["selected_commit"]
+                    assert sel is not None
+                    self.assertNotIn(rel_a, sel["changed_files"])
+                    self.assertNotIn(rel_b, sel["changed_files"])
+                    self.assertNotIn("LEGACY_DM_EPISODE_MARKER", sel["diff"])
+                    self.assertNotIn("dm:board-private", sel["diff"])
+            finally:
+                conn.close()
+
+    def test_pr221_r2_desk_hook_blocks_daily_log_and_non_canonical_writes(self) -> None:
+        """PR #221 R2 P2: desk_hook blocks native writes/deletes to append-only daily logs and non-canonical memory/ paths."""
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            desk.mkdir(mode=0o700)
+
+            r_daily = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "write_file",
+                    "tool_input": {
+                        "path": "memory/2026-12-02.md",
+                        "content": "overwrite",
+                    },
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_daily.returncode, 2)
+            self.assertIn("append-only", r_daily.stdout)
+
+            r_noncanon = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "write_file",
+                    "tool_input": {
+                        "path": "memory/private.md",
+                        "content": "stray",
+                    },
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_noncanon.returncode, 2)
+
+            r_nested = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "edit_file",
+                    "tool_input": {
+                        "path": "memory/topics/nested/secret.md",
+                        "new_string": "stray",
+                    },
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_nested.returncode, 2)
+
+            # Reading daily log is still allowed when not in excluded_paths.
+            r_read_daily = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "read_file",
+                    "tool_input": {"path": "memory/2026-12-02.md"},
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_read_daily.returncode, 0, r_read_daily.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

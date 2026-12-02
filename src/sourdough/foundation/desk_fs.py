@@ -1470,11 +1470,17 @@ def finalize_native_desk_writes(
             if updated_mem != raw_mem or oversized_or_lossy:
                 write_text_atomic(root, mem_md, updated_mem)
 
-        # 2. Walk every file under memory/: quarantine symlinks, non-.md, oversized/corrupt files; scrub valid .md files.
+        # 2. Walk every file under memory/: quarantine symlinks, non-canonical paths, oversized/corrupt files; scrub valid .md files.
         mem_dir = root / "memory"
         if mem_dir.is_dir() and not mem_dir.is_symlink():
+            canonical_dirs = {mem_dir} | {
+                mem_dir / sub for sub in _MUTABLE_MEMORY_SUBDIRS
+            }
+            non_canonical_dirs: list[Path] = []
             for dirpath, dirnames, filenames in os.walk(mem_dir, followlinks=False):
                 dp = Path(dirpath)
+                if dp not in canonical_dirs:
+                    non_canonical_dirs.append(dp)
                 kept_dirs: list[str] = []
                 for dname in sorted(dirnames):
                     sub = dp / dname
@@ -1486,11 +1492,18 @@ def finalize_native_desk_writes(
                 for fname in sorted(filenames):
                     fpath = dp / fname
                     rel = fpath.relative_to(root).as_posix()
+                    is_canonical = False
                     if (
-                        fpath.is_symlink()
-                        or not fpath.is_file()
-                        or not fname.endswith(".md")
+                        not fpath.is_symlink()
+                        and fpath.is_file()
+                        and fname.endswith(".md")
                     ):
+                        try:
+                            validate_memory_relpath(rel, mode="read")
+                            is_canonical = True
+                        except DomainRefused:
+                            is_canonical = False
+                    if not is_canonical:
                         _quarantine_file_nolock(root, fpath, rel)
                         quarantined_files.append(rel)
                         continue
@@ -1508,6 +1521,11 @@ def finalize_native_desk_writes(
                     if updated != raw_text:
                         scrubbed_files.append(rel)
                         write_text_atomic(root, fpath, updated)
+            for stray_dir in reversed(non_canonical_dirs):
+                try:
+                    stray_dir.rmdir()
+                except OSError:
+                    pass
 
         # 3. Scope ALL newly created OR modified curated memory files during members-only shifts.
         if restricted_scope_thread_key and (
@@ -1793,6 +1811,16 @@ def _record_redacted_history_nolock(root: Path, relpaths: set[str]) -> None:
         json.dumps(merged, separators=(",", ":")).encode("utf-8"),
         desk_root=root,
     )
+
+
+def record_redacted_history_path(desk_root: Path, relpath: str) -> None:
+    """Permanently record a Desk path in .harness/redacted_history.json so historical Git diffs exclude it even after pruning."""
+    clean = str(relpath).strip()
+    if not clean:
+        return
+    root = desk_root.absolute()
+    with desk_lock(root):
+        _record_redacted_history_nolock(root, {clean})
 
 
 def record_file_scope(desk_root: Path, relpath: str, scope_thread_key: str) -> None:
@@ -2234,6 +2262,7 @@ __all__ = [
     "read_scope_manifest",
     "read_text_strict",
     "record_file_scope",
+    "record_redacted_history_path",
     "recover_pending_memory_commit",
     "redact_restricted_daily_episodes",
     "remove_file_scope",
