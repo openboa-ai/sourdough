@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -171,13 +171,6 @@ def _stage_desk_paths(
     candidates = list(paths) if paths is not None else list(_DESK_TRACKED_ROOTS)
     tracked_out = run_git(root, "ls-files", "-z", check=False).stdout
     tracked = {p for p in tracked_out.split("\0") if p}
-    to_stage: list[str] = []
-    for rel in candidates:
-        p = root / rel
-        if p.is_symlink():
-            continue
-        if p.exists() or any(t == rel or t.startswith(f"{rel}/") for t in tracked):
-            to_stage.append(rel)
     all_excluded = _read_desk_scope_exclusions(root) | {
         str(p).strip()
         for p in excluded_paths
@@ -194,6 +187,15 @@ def _stage_desk_paths(
             *tracked_excluded,
             check=False,
         )
+    to_stage: list[str] = []
+    for rel in candidates:
+        if rel in all_excluded:
+            continue
+        p = root / rel
+        if p.is_symlink():
+            continue
+        if p.exists() or any(t == rel or t.startswith(f"{rel}/") for t in tracked):
+            to_stage.append(rel)
     excludes = [
         f":(exclude){rel}"
         for rel in sorted(all_excluded)
@@ -251,13 +253,8 @@ def commit_desk_snapshot(
     """Stage Desk files (excluding restricted paths), commit if dirty, optionally tag HEAD."""
     root = desk_root.absolute()
     ensure_desk_git_repo(root, author_name=author_name, author_email=author_email)
-    staged_specs = _stage_desk_paths(root, paths=paths, excluded_paths=excluded_paths)
-    status_args = (
-        ("status", "--porcelain", "--", *staged_specs)
-        if staged_specs
-        else ("status", "--porcelain")
-    )
-    dirty = bool(run_git(root, *status_args).stdout.strip())
+    _stage_desk_paths(root, paths=paths, excluded_paths=excluded_paths)
+    dirty = run_git(root, "diff", "--cached", "--quiet", check=False).returncode != 0
     committed = False
     if dirty:
         clean_msg = message.replace("\r", " ").strip()[:240] or "desk: update"
@@ -397,8 +394,9 @@ def show_desk_commit_diff(
     *,
     excluded_paths: Collection[str] = (),
     max_bytes: int = 65_536,
+    scrub_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Return commit metadata and unified diff strictly excluding restricted/members-scoped paths."""
+    """Return commit metadata and unified diff strictly excluding restricted/members-scoped paths (scrubbed BEFORE truncation)."""
     root = desk_root.absolute()
     sha = resolve_desk_git_ref(root, commit_ref)
     if sha is None:
@@ -432,7 +430,10 @@ def show_desk_commit_diff(
             "--",
             *changed_files,
         )
-        raw = patch_res.stdout.encode("utf-8", errors="replace")
+        full_patch = (
+            scrub_fn(patch_res.stdout) if scrub_fn is not None else patch_res.stdout
+        )
+        raw = full_patch.encode("utf-8", errors="replace")
         if len(raw) > max_bytes:
             diff_text = (
                 raw[:max_bytes].decode("utf-8", errors="ignore")
@@ -440,14 +441,16 @@ def show_desk_commit_diff(
             )
             truncated = True
         else:
-            diff_text = patch_res.stdout
+            diff_text = full_patch
+    raw_subject = parts[5] if len(parts) > 5 else ""
+    clean_subject = scrub_fn(raw_subject) if scrub_fn is not None else raw_subject
     return {
         "sha": parts[0] if len(parts) > 0 else sha,
         "short_sha": parts[1] if len(parts) > 1 else sha[:7],
         "committed_at": parts[2] if len(parts) > 2 else "",
         "author_name": parts[3] if len(parts) > 3 else "",
         "author_email": parts[4] if len(parts) > 4 else "",
-        "subject": parts[5] if len(parts) > 5 else "",
+        "subject": clean_subject,
         "changed_files": changed_files,
         "diff": diff_text,
         "truncated": truncated,

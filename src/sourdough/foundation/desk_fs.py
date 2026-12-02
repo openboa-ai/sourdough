@@ -988,13 +988,61 @@ _LAST_ROLLBACK_RECEIPT_FILENAME = "last_rollback_receipt.json"
 _ACTIVE_RESTRICTED_SHIFT_FILENAME = "active_restricted_shift.json"
 
 
+def _list_legacy_version_ids_nolock(root: Path) -> list[str]:
+    """Return completed pre-Git snapshot IDs under .harness/versions/<version_id>/ newest-first."""
+    versions_root = root / ".harness" / "versions"
+    if not versions_root.is_dir() or versions_root.is_symlink():
+        return []
+    entries: list[tuple[int, str]] = []
+    for child in versions_root.iterdir():
+        if child.is_symlink() or not child.is_dir() or child.name.startswith("."):
+            continue
+        try:
+            clean = validate_safe_name(child.name, "version_id")
+        except DomainRefused:
+            continue
+        try:
+            mtime = int(child.stat().st_mtime_ns)
+        except OSError:
+            mtime = 0
+        entries.append((mtime, clean))
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [ver for _mtime, ver in entries]
+
+
+def _has_legacy_version_dir_nolock(root: Path, version_id: str) -> bool:
+    try:
+        clean = validate_safe_name(version_id, "version_id")
+        target = resolve_contained_path(root, f".harness/versions/{clean}")
+    except DomainRefused:
+        return False
+    versions_root = root / ".harness" / "versions"
+    return (
+        versions_root.is_dir()
+        and not versions_root.is_symlink()
+        and target.is_dir()
+        and not target.is_symlink()
+    )
+
+
 def list_memory_version_ids(desk_root: Path, *, limit: int = 10) -> list[str]:
-    """Return non-sensitive Dream/rollback Git snapshot version IDs newest-first (zero file content)."""
+    """Return non-sensitive Dream/rollback snapshot version IDs (Desk Git tags + legacy .harness/versions/) newest-first."""
     root = desk_root.absolute()
     if not root.is_dir() or root.is_symlink():
         return []
+    cap = max(1, min(50, int(limit)))
     with desk_lock(root):
-        return git_helper.list_desk_snapshot_ids(root, limit=limit)
+        git_ids = git_helper.list_desk_snapshot_ids(root, limit=cap)
+        legacy_ids = _list_legacy_version_ids_nolock(root)
+    merged: list[str] = []
+    seen: set[str] = set()
+    for vid in (*git_ids, *legacy_ids):
+        if vid not in seen:
+            seen.add(vid)
+            merged.append(vid)
+            if len(merged) >= cap:
+                break
+    return merged
 
 
 def _iter_mutable_relpaths_nolock(base_dir: Path) -> list[tuple[str, Path]]:
@@ -1340,8 +1388,14 @@ def rollback_memory_snapshot(
         _recover_pending_commit_nolock(root)
 
         target_sha = git_helper.resolve_desk_git_ref(root, clean_ver)
+        is_legacy_target = False
         if target_sha is None:
-            raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
+            if _has_legacy_version_dir_nolock(root, clean_ver):
+                is_legacy_target = True
+            else:
+                raise DomainRefused(
+                    f"Unknown Dream memory snapshot version: {clean_ver!r}"
+                )
 
         create_memory_snapshot_nolock(
             root,
@@ -1365,11 +1419,19 @@ def rollback_memory_snapshot(
             ),
         )
         try:
-            restored = restore_memory_from_git_ref_nolock(root, target_sha)
-            git_helper.commit_desk_snapshot(
+            if is_legacy_target:
+                restored = _restore_legacy_version_dir_nolock(root, clean_ver)
+            else:
+                assert target_sha is not None
+                restored = restore_memory_from_git_ref_nolock(root, target_sha)
+            scoped_ex = frozenset(read_scope_manifest(root).keys())
+            rollback_commit = git_helper.commit_desk_snapshot(
                 root,
                 message=f"rollback: restore memory to {clean_ver}",
+                excluded_paths=scoped_ex,
             )
+            if target_sha is None:
+                target_sha = rollback_commit or f"legacy:{clean_ver}"
             state = read_dream_state(root)
             state["last_version_id"] = clean_ver
             write_dream_state(root, state)

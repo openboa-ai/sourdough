@@ -1330,6 +1330,512 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             )
             self.assertTrue(ok, f"Dream staging unexpectedly failed: {reason}")
 
+    def test_pr221_r4_mcp_desk_write_during_members_shift_never_commits_unfinalized_native_note(
+        self,
+    ) -> None:
+        """PR #221 R4 P1: MCP desk.write during a members-only shift only stages its own path and never commits unfinalized native notes."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AgentRunner,
+            LocalDeskHandle,
+            ScriptedAdapter,
+        )
+        from sourdough.agent.adapters.protocol import AdapterTurnOutput
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.company import CompanyDispatcher, events, inbox, interactions
+
+        mid_diff_checked: list[bool] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="MCP Commit Scope Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-mcp-scope",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    interactions.ensure_channel(
+                        conn,
+                        cid,
+                        channel_id="dm:private-room",
+                        kind="direct",
+                        name="Private Room",
+                        visibility="members",
+                        members=("board-owner", fid),
+                        created_by="board-owner",
+                        now_ns=t0 + 1,
+                    )
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="MCP Commit Scope Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+
+                def _handler(
+                    _item, gw_client, _desk, _binding, _caps
+                ) -> AdapterTurnOutput:
+                    # 1. Native write creates an unfinalized private note on disk.
+                    (founder_desk / "memory" / "topics" / "native-priv.md").write_text(
+                        "NATIVE_UNFINALIZED_SECRET_777\n", encoding="utf-8"
+                    )
+                    # 2. Agent calls MCP desk.write on a different note (which calls commit_desk_snapshot).
+                    w_res = gw_client.call(
+                        "desk.write",
+                        {
+                            "path": "memory/topics/mcp-note.md",
+                            "content": "MCP_WRITTEN_DM_NOTE\n",
+                        },
+                        call_id="call-mcp-dm-write-1",
+                    )
+                    assert w_res.ok, w_res
+                    # 3. Also test MCP desk.delete on that note while native-priv.md is still unfinalized on disk!
+                    d_res = gw_client.call(
+                        "desk.delete",
+                        {"path": "memory/topics/mcp-note.md"},
+                        call_id="call-mcp-dm-del-1",
+                    )
+                    assert d_res.ok, d_res
+                    # Check Git index & commit projection right now (mid-shift!): native-priv.md MUST NOT be in Git or diff!
+                    tracked = git_helper.run_git(founder_desk, "ls-files").stdout
+                    assert "native-priv.md" not in tracked
+                    head_sha = git_helper.run_git(
+                        founder_desk, "rev-parse", "HEAD"
+                    ).stdout.strip()
+                    proj = projections.build_agent_desk_projection(
+                        conn,
+                        cid,
+                        fid,
+                        store_dir=root,
+                        commit_sha=head_sha,
+                    )
+                    sel = proj["selected_commit"]
+                    assert sel is not None
+                    assert "memory/topics/native-priv.md" not in sel["changed_files"]
+                    assert "NATIVE_UNFINALIZED_SECRET_777" not in sel["diff"]
+                    mid_diff_checked.append(True)
+                    return AdapterTurnOutput(status="completed", final_text="ok")
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    store_dir=root,
+                )
+                with write_tx(conn):
+                    ev = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:dm:private-room",
+                        payload={"channel_id": "dm:private-room", "body": "priv"},
+                        occurred_at_ns=t0 + 2,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 2,
+                    )
+                disp.step(agent_id=fid, now_ns=t0 + 3)
+                self.assertEqual(mid_diff_checked, [True])
+                self.assertNotIn(
+                    "native-priv.md",
+                    git_helper.run_git(founder_desk, "ls-files").stdout,
+                )
+            finally:
+                conn.close()
+
+    def test_pr221_r4_legacy_completed_version_snapshots_listed_and_restorable(
+        self,
+    ) -> None:
+        """PR #221 R4 P2: pre-PR-2 completed snapshots in .harness/versions/<id>/ remain listed and restorable via desk.rollback_memory."""
+        from sourdough.agent.desk import project_desk_files
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Legacy Snap Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-legacy-snap",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                cid = str(founded["company"]["principal_id"])
+                fid = str(founded["founder"]["principal_id"])
+                board = CallerPrincipal(
+                    cid, str(founded["board"]["principal_id"]), "board"
+                )
+                founder_desk = root / "desks" / fid
+
+                # Create a pre-PR-2 completed snapshot directory before Desk Git initialization!
+                legacy_ver = "1796000011_legacy_done"
+                legacy_snap = founder_desk / ".harness" / "versions" / legacy_ver
+                (legacy_snap / "memory" / "topics").mkdir(parents=True, mode=0o700)
+                (legacy_snap / "MEMORY.md").write_text(
+                    "# Legacy Snapshot V1\nLEGACY_RESTORE_MARKER\n", encoding="utf-8"
+                )
+                (legacy_snap / "memory" / "topics" / "legacy-note.md").write_text(
+                    "LEGACY_TOPIC_BODY\n", encoding="utf-8"
+                )
+
+                # Reopen Desk under PR 2 (initializes Git with drifted current state).
+                (founder_desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+                (founder_desk / "MEMORY.md").write_text(
+                    "# Drifted Current State\n", encoding="utf-8"
+                )
+                project_desk_files(
+                    founder_desk,
+                    company_name="Legacy Snap Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                self.assertIn(legacy_ver, desk_fs.list_memory_version_ids(founder_desk))
+                proj = projections.build_agent_desk_projection(
+                    conn, cid, fid, store_dir=root
+                )
+                self.assertIn(legacy_ver, proj["rollback_versions"])
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                res = gw.call(
+                    board,
+                    "desk.rollback_memory",
+                    {
+                        "agent_id": fid,
+                        "version_id": legacy_ver,
+                        "reason": "Restore pre-Git legacy snapshot",
+                    },
+                    call_id="cmd-rb-legacy-snap-1",
+                )
+                self.assertTrue(res.ok, res)
+                self.assertIn(
+                    "LEGACY_RESTORE_MARKER",
+                    (founder_desk / "MEMORY.md").read_text(encoding="utf-8"),
+                )
+                self.assertEqual(
+                    (founder_desk / "memory" / "topics" / "legacy-note.md").read_text(
+                        encoding="utf-8"
+                    ),
+                    "LEGACY_TOPIC_BODY\n",
+                )
+            finally:
+                conn.close()
+
+    def test_pr221_r4_dream_shift_confines_native_cli_writes_and_keeps_live_desk_readonly(
+        self,
+    ) -> None:
+        """PR #221 R4 P1: CLI-backed system:dream_due shifts keep live Desk memory read-only across sandbox, hook, settings, and cwd."""
+        from sourdough.agent import AdapterRegistry, CodexCliAdapter, LocalDeskHandle
+        from sourdough.agent.adapters.codex_cli import confinement_arguments
+        from sourdough.agent.adapters.gemini_cli import (
+            _SEATBELT_BIN,
+            build_seatbelt_profile,
+        )
+        from sourdough.agent.dreamer import DreamRunner
+        from sourdough.foundation.contracts import InboxItem, RuntimeBinding
+
+        # 1. Codex confinement marks MEMORY.md and curated memory/* read-only when desk_readonly=True.
+        ro_codex = " ".join(confinement_arguments(desk_readonly=True))
+        self.assertIn('"MEMORY.md"="read"', ro_codex)
+        self.assertIn('"memory"="read"', ro_codex)
+        self.assertIn('"memory/topics"="read"', ro_codex)
+        self.assertIn('"memory/tasks"="read"', ro_codex)
+        self.assertIn('"memory/procedures"="read"', ro_codex)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            desk_root = root / "desk"
+            (desk_root / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk_root / ".harness").mkdir(parents=True, mode=0o700)
+            (desk_root / "MEMORY.md").write_text(
+                "# Original Live Memory\n", encoding="utf-8"
+            )
+            (desk_root / "memory" / "topics" / "keep.md").write_text(
+                "LIVE_KEEP\n", encoding="utf-8"
+            )
+            gemini_home = desk_root / ".harness" / "runtime" / "gemini"
+            gemini_home.mkdir(parents=True, mode=0o700)
+
+            # 2. Gemini settings disable write_file/replace when desk_readonly=True.
+            _write_isolated_gemini_settings(
+                gemini_home=gemini_home,
+                socket_path=root / "gw.sock",
+                manifest_path=root / "manifest.json",
+                desk_readonly=True,
+            )
+            gcfg = json.loads(
+                (gemini_home / "settings.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn("write_file", gcfg["tools"]["core"])
+            self.assertNotIn("replace", gcfg["tools"]["core"])
+            self.assertIn("write_file", gcfg["tools"]["exclude"])
+
+            # 3. Seatbelt profile with desk_readonly=True denies live MEMORY.md & memory/topics/ writes on Darwin.
+            desk_handle = LocalDeskHandle.open_for_run(desk_root, "run-dream-ro")
+            sbpl = build_seatbelt_profile(
+                executable=sys.executable,
+                desk_root=desk_root,
+                scratch_dir=desk_handle.scratch_dir,
+                gemini_home=gemini_home,
+                bridge_socket=root / "gw.sock",
+                proxy_port=45678,
+                desk_readonly=True,
+            )
+            if sys.platform == "darwin" and _SEATBELT_BIN.is_file():
+                sb_file = desk_handle.scratch_dir / "dream-ro.sb"
+                sb_file.write_text(sbpl, encoding="utf-8")
+                probe = (
+                    "from pathlib import Path\n"
+                    f"root = Path({str(desk_root.resolve())!r})\n"
+                    "for wp in (root / 'MEMORY.md', root / 'memory' / 'topics' / 'keep.md', root / 'memory' / 'topics' / 'new.md'):\n"
+                    "    try:\n"
+                    "        wp.write_text('mutated')\n"
+                    "        raise SystemExit(f'UNBLOCKED_DREAM_WRITE:{wp}')\n"
+                    "    except PermissionError:\n"
+                    "        pass\n"
+                )
+                proc = subprocess.run(
+                    [
+                        str(_SEATBELT_BIN),
+                        "-f",
+                        str(sb_file),
+                        sys.executable,
+                        "-c",
+                        probe,
+                    ],
+                    cwd=str(desk_handle.scratch_dir.resolve()),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"{proc.stdout} {proc.stderr}")
+
+            # 4. desk_hook blocks native writes when SOURDOUGH_DESK_READONLY=1 while still allowing stage.* MCP calls.
+            env_ro = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "SOURDOUGH_DESK_ROOT": str(desk_root.resolve()),
+                "SOURDOUGH_DESK_READONLY": "1",
+            }
+            r_blk = subprocess.run(
+                [sys.executable, "-I", str(_HOOK_SCRIPT)],
+                input=json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "write_file",
+                        "tool_input": {"path": "MEMORY.md", "content": "hijack"},
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env_ro,
+                check=False,
+            )
+            self.assertEqual(r_blk.returncode, 2)
+            r_stage = subprocess.run(
+                [sys.executable, "-I", str(_HOOK_SCRIPT)],
+                input=json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "mcp__sourdough__stage__write",
+                        "tool_input": {"path": "MEMORY.md", "content": "staged"},
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=env_ro,
+                check=False,
+            )
+            self.assertEqual(r_stage.returncode, 0, r_stage.stderr)
+
+            # 5. End-to-end DreamRunner with CLI fixture writing relative 'MEMORY.md': live Desk stays 100% untouched!
+            fake_cli = root / "fake_dream_cli.py"
+            fake_cli.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "assert os.environ.get('SOURDOUGH_DESK_READONLY') == '1'\n"
+                "Path('MEMORY.md').write_text('# Unvalidated Dream Edit\\n', encoding='utf-8')\n"
+                "print(json.dumps({'type': 'turn.completed', 'final_text': 'done', 'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+                encoding="utf-8",
+            )
+            fake_cli.chmod(0o700)
+            reg = AdapterRegistry()
+            reg.register(
+                CodexCliAdapter(
+                    executable=str(fake_cli),
+                    codex_home=root / "codex_home",
+                    protocol_mode="json_stdio",
+                )
+            )
+            import threading
+
+            item = InboxItem(
+                item_id="itm-dream-1",
+                run_id="run-dream-ro",
+                company_id="co-dream",
+                agent_id="agent-1",
+                event_id="ev-dream-1",
+                topic="system:dream_due",
+                resource_ref="agent:agent-1",
+                correlation_id="corr-dream",
+                causation_id=None,
+                loop_depth=0,
+                fencing_token=1,
+                priority_tier=4,
+                payload={},
+            )
+            # Trigger baseline_hash_conflict by editing staging? Even better: fake CLI wrote to dream_staging (cwd),
+            # NOT live Desk; simulate preemption or validation failure — live MEMORY.md MUST remain '# Original Live Memory\n'!
+            staging_mem = desk_handle.scratch_dir / "dream_staging" / "MEMORY.md"
+            cancel_ev = threading.Event()
+            DreamRunner().run_dream_shift(
+                item=item,
+                desk=desk_handle,
+                binding=RuntimeBinding(
+                    provider="codex", model="gpt-6-luna", adapter="codex_cli"
+                ),
+                adapter_registry=reg,
+                cancel_event=cancel_ev,
+                preempt_check=lambda: (
+                    staging_mem.exists()
+                    and staging_mem.read_text(encoding="utf-8").startswith(
+                        "# Unvalidated"
+                    )
+                ),
+            )
+            self.assertEqual(
+                (desk_root / "MEMORY.md").read_text(encoding="utf-8"),
+                "# Original Live Memory\n",
+            )
+
+    def test_pr221_r4_commit_diff_scrubs_vault_secret_crossing_65536_byte_truncation_boundary(
+        self,
+    ) -> None:
+        """PR #221 R4 P2: show_desk_commit_diff scrubs vaulted secrets BEFORE 65,536-byte truncation so boundary secrets never leak."""
+        from sourdough.agent.desk import project_desk_files
+
+        # Construct a 61-character synthetic vaulted secret dynamically for scanner hygiene.
+        secret_prefix = "VLT_BOUNDARY_PREFIX_" + ("9" * 20)
+        secret_suffix = "_TAIL_" + ("7" * 15)
+        full_secret = secret_prefix + secret_suffix
+        self.assertEqual(len(full_secret), 61)
+        vault = InMemoryCompanyVault({"keychain:boundary_tok": full_secret})
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Boundary Scrub Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-bscrub",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                cid = str(founded["company"]["principal_id"])
+                fid = str(founded["founder"]["principal_id"])
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Boundary Scrub Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                # Write a >65 KiB historical file where the vaulted secret straddles byte ~65,536 of the git diff!
+                lines = [f"pad-line-{i:04d}:" + ("a" * 50) for i in range(1000)]
+                # Place the secret right around ~65,200 bytes (accounting for git diff header + '+' prefixes).
+                content = (
+                    "\n".join(lines)
+                    + f"\nsecret_row={full_secret}\n"
+                    + ("z" * 4000)
+                    + "\n"
+                )
+                (founder_desk / "memory" / "topics" / "big-hist.md").write_text(
+                    content, encoding="utf-8"
+                )
+                sha = git_helper.commit_desk_snapshot(
+                    founder_desk,
+                    message="historical note with boundary secret",
+                    author_name="Founder",
+                    author_email=f"{fid}@company.local",
+                )
+                assert sha is not None
+
+                proj = projections.build_agent_desk_projection(
+                    conn,
+                    cid,
+                    fid,
+                    store_dir=root,
+                    vault=vault,
+                    commit_sha=sha,
+                )
+                sel = proj["selected_commit"]
+                assert sel is not None
+                self.assertTrue(sel["truncated"])
+                self.assertNotIn(full_secret, sel["diff"])
+                self.assertNotIn(secret_prefix, sel["diff"])
+                self.assertNotIn("VLT_BOUNDARY_PREFIX_", sel["diff"])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

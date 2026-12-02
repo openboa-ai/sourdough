@@ -1398,6 +1398,7 @@ class CompanyGateway:
                             message=f"desk: write {desk_data['path']}",
                             author_name=actor.principal_id,
                             author_email=f"{actor.principal_id}@company.local",
+                            paths=(str(desk_data["path"]),),
                             excluded_paths=scoped_ex,
                         )
                     except DomainRefused:
@@ -1430,11 +1431,16 @@ class CompanyGateway:
                     desk_data = desk_fs.delete_private_file(desk_root, args["path"])
                     desk_fs.remove_file_scope(desk_root, str(desk_data["path"]))
                     try:
+                        scoped_ex = frozenset(
+                            desk_fs.read_scope_manifest(desk_root).keys()
+                        )
                         git_helper.commit_desk_snapshot(
                             desk_root,
                             message=f"desk: delete {desk_data['path']}",
                             author_name=actor.principal_id,
                             author_email=f"{actor.principal_id}@company.local",
+                            paths=(str(desk_data["path"]),),
+                            excluded_paths=scoped_ex,
                         )
                     except DomainRefused:
                         pass

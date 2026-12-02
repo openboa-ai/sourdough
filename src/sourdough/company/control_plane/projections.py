@@ -758,6 +758,7 @@ def build_agent_desk_projection(
             )
             allowed_relpaths.add("AGENTS.md")
 
+        guarded_hidden_paths: set[str] = set()
         for rel, path, _st in desk_fs.iter_memory_files(desk_root):
             if rel in scoped_paths:
                 continue
@@ -771,17 +772,22 @@ def build_agent_desk_projection(
                 try:
                     cur_sha = desk_fs.file_sha256(desk_root, rel)
                 except (DomainRefused, OSError):
+                    guarded_hidden_paths.add(rel)
                     continue
                 if rel not in guard_digests or cur_sha != guard_digests.get(rel):
+                    guarded_hidden_paths.add(rel)
                     continue
             elif is_curated and head_curated is not None:
                 if rel not in head_curated:
+                    guarded_hidden_paths.add(rel)
                     continue
                 try:
                     live_txt = desk_fs.read_text_strict(desk_root, path, label=rel)
                 except DomainRefused:
+                    guarded_hidden_paths.add(rel)
                     continue
                 if live_txt != head_curated[rel]:
+                    guarded_hidden_paths.add(rel)
                     continue
             files.append(
                 {
@@ -864,7 +870,7 @@ def build_agent_desk_projection(
         commits = git_helper.list_desk_commits(desk_root, limit=30)
         for c in commits:
             c["subject"] = _scrub(str(c.get("subject") or ""))
-        rollback_versions = git_helper.list_desk_snapshot_ids(desk_root, limit=20)
+        rollback_versions = desk_fs.list_memory_version_ids(desk_root, limit=20)
 
         selected_commit: dict[str, Any] | None = None
         clean_commit = (commit_sha or "").strip()
@@ -872,10 +878,12 @@ def build_agent_desk_projection(
             resolved_sha = git_helper.resolve_desk_git_ref(desk_root, clean_commit)
             if resolved_sha is None:
                 raise DomainRefused(f"Unknown Desk Git commit: {clean_commit!r}")
-            # Exclude current & historically members-scoped paths AND daily logs containing members-only episodes
-            # (both live files and historical/deleted commit blobs) from raw Git diffs.
-            diff_excluded = set(scoped_paths) | desk_fs.read_redacted_history_paths(
-                desk_root
+            # Exclude current & historically members-scoped paths, unfinalized restricted-shift paths,
+            # AND daily logs containing members-only episodes from raw Git diffs.
+            diff_excluded = (
+                set(scoped_paths)
+                | desk_fs.read_redacted_history_paths(desk_root)
+                | guarded_hidden_paths
             )
             for rel_f in allowed_relpaths:
                 if (
@@ -945,10 +953,11 @@ def build_agent_desk_projection(
                             diff_excluded.add(rel_c)
                             break
             diff_obj = git_helper.show_desk_commit_diff(
-                desk_root, resolved_sha, excluded_paths=diff_excluded
+                desk_root,
+                resolved_sha,
+                excluded_paths=diff_excluded,
+                scrub_fn=_scrub,
             )
-            diff_obj["subject"] = _scrub(str(diff_obj.get("subject") or ""))
-            diff_obj["diff"] = _scrub(str(diff_obj.get("diff") or ""))
             selected_commit = diff_obj
 
     return {

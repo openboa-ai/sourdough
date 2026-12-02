@@ -111,6 +111,7 @@ def evaluate_hook_payload(
     desk_root: Path | None = None,
     excluded_paths: frozenset[str] = frozenset(),
     pause_sentinel: Path | None = None,
+    desk_readonly: bool = False,
 ) -> tuple[bool, str]:
     """Return (allowed, reason) for a PreToolUse / BeforeTool payload."""
     if pause_sentinel is not None and pause_sentinel.exists():
@@ -127,6 +128,13 @@ def evaluate_hook_payload(
 
     is_shell = any(h in tool_lower for h in _SHELL_TOOL_HINTS)
     is_write = any(h in tool_lower for h in _WRITE_TOOL_HINTS)
+
+    if desk_readonly and (is_write or is_shell):
+        return (
+            False,
+            "Direct edits to live Desk memory are blocked during read-only/Dream shifts; "
+            "use stage.write / stage.delete instead.",
+        )
 
     if is_shell:
         cmd_text = str(tool_input.get("command") or tool_input.get("cmd") or "")
@@ -205,12 +213,14 @@ def main() -> int:
             pass
     sentinel_env = os.environ.get("SOURDOUGH_PAUSE_SENTINEL", "").strip()
     pause_sentinel = Path(sentinel_env) if sentinel_env else None
+    desk_readonly = os.environ.get("SOURDOUGH_DESK_READONLY", "").strip() == "1"
 
     allowed, reason = evaluate_hook_payload(
         payload,
         desk_root=desk_root,
         excluded_paths=frozenset(excluded),
         pause_sentinel=pause_sentinel,
+        desk_readonly=desk_readonly,
     )
     if allowed:
         return 0

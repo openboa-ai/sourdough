@@ -58,6 +58,7 @@ def _sanitized_cli_env(
     excluded_paths: Sequence[str] = (),
     agent_id: str = "",
     display_name: str = "",
+    desk_readonly: bool = False,
 ) -> dict[str, str]:
     """Construct a strict allowlisted environment (zero inherited host secrets or credentials)."""
     env: dict[str, str] = {
@@ -70,6 +71,8 @@ def _sanitized_cli_env(
         env["SOURDOUGH_DESK_ROOT"] = str(desk_root.resolve())
     if excluded_paths:
         env["SOURDOUGH_EXCLUDED_PATHS"] = json.dumps(sorted(set(excluded_paths)))
+    if desk_readonly:
+        env["SOURDOUGH_DESK_READONLY"] = "1"
     if agent_id:
         author_name = (display_name or agent_id).replace("\n", " ").strip()[:120]
         author_email = f"{agent_id}@company.local"
@@ -130,17 +133,19 @@ def confinement_arguments(
     *,
     excluded_paths: Sequence[str] = (),
     memory_md_readonly: bool = False,
+    desk_readonly: bool = False,
 ) -> list[str]:
-    """Return Codex CLI workspace-confinement flags allowing native MEMORY.md/memory/ writes while locking protected paths."""
+    """Return Codex CLI workspace-confinement flags allowing native curated writes (or read-only for Dream shifts)."""
     profile = _ISOLATION_PROFILE
-    mem_md_mode = "read" if memory_md_readonly else "write"
+    mem_md_mode = "read" if (memory_md_readonly or desk_readonly) else "write"
+    curated_mode = "read" if desk_readonly else "write"
     ws_entries: list[str] = [
         '"."="read"',
         f'"MEMORY.md"={_toml_str(mem_md_mode)}',
         '"memory"="read"',
-        '"memory/topics"="write"',
-        '"memory/tasks"="write"',
-        '"memory/procedures"="write"',
+        f'"memory/topics"={_toml_str(curated_mode)}',
+        f'"memory/tasks"={_toml_str(curated_mode)}',
+        f'"memory/procedures"={_toml_str(curated_mode)}',
         '"AGENTS.md"="read"',
         '"skills"="read"',
         '".git"="deny"',
@@ -254,17 +259,26 @@ class CodexCliAdapter:
             else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
         excluded_paths = tuple(getattr(desk, "excluded_paths", ()) or ())
-        memory_md_readonly = bool(getattr(desk, "memory_md_readonly", False))
+        is_dream_shift = item.topic == "system:dream_due"
+        desk_readonly = is_dream_shift or bool(getattr(desk, "desk_readonly", False))
+        memory_md_readonly = desk_readonly or bool(
+            getattr(desk, "memory_md_readonly", False)
+        )
+        work_dir = desk.desk_root
+        if is_dream_shift:
+            staging_candidate = scratch_dir / "dream_staging"
+            work_dir = staging_candidate if staging_candidate.is_dir() else scratch_dir
         agent_id = str(getattr(desk, "agent_id", "") or item.agent_id)
         display_name = str(getattr(desk, "display_name", "") or agent_id)
         _write_codex_hooks_json(home)
         env = _sanitized_cli_env(
             codex_home=home,
             scratch_dir=scratch_dir,
-            desk_root=desk.desk_root,
+            desk_root=work_dir,
             excluded_paths=excluded_paths,
             agent_id=agent_id,
             display_name=display_name,
+            desk_readonly=desk_readonly,
         )
         resumed_user = format_resumed_prompt(prior_messages, user_prompt)
         full_prompt = f"{system_prompt}\n\n{resumed_user}"
@@ -310,10 +324,11 @@ class CodexCliAdapter:
                     "--ephemeral",
                     "--skip-git-repo-check",
                     "--cd",
-                    str(desk.desk_root),
+                    str(work_dir),
                     *confinement_arguments(
                         excluded_paths=excluded_paths,
                         memory_md_readonly=memory_md_readonly,
+                        desk_readonly=desk_readonly,
                     ),
                     "-c",
                     f"mcp_servers.sourdough.command={_toml_str(sys.executable)}",
@@ -335,7 +350,7 @@ class CodexCliAdapter:
 
             proc_res = run_sandboxed_cli_process(
                 cmd,
-                cwd=desk.desk_root,
+                cwd=work_dir,
                 env=env,
                 cancel_event=cancel_event,
                 timeout_seconds=self._timeout_seconds,
