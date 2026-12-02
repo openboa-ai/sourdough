@@ -2,7 +2,7 @@
 
 Document Class: **Normative Domain & Runtime Design Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Implementation Architecture](implementation-architecture.md) · [Code & Agentic SDLC Standards](code-standards.md) · [Design Conventions](../conventions.md) · [Glossary](../glossary.md)
 
-This specification defines Sourdough's zero-base Core Company OS architecture, relational data contracts, authorization engine, event-driven execution spine, collaboration layer, and external connector architecture. Legacy pre-reboot tables and custom domain-plugin frameworks are retired completely; every component below is designed from first principles using universal software engineering terminology across a Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`) with strict environment parity across local Docker Compose, Kubernetes, and cloud durable actors.
+This specification defines Sourdough's zero-base Core Company OS architecture, relational data contracts, authorization engine, event-driven execution spine, collaboration layer, external connector architecture, and dual-plane observability and security audit contracts. Legacy pre-reboot tables and custom domain-plugin frameworks are retired completely; every component below is designed from first principles using universal software engineering terminology across a Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`) with strict environment parity across local Docker Compose, Kubernetes, and cloud durable actors.
 
 ---
 
@@ -15,8 +15,8 @@ Design proceeds top-down, one bounded context at a time. Implementation MUST NOT
 | **Part 1** | Single-Company Instance Model, `/agent` & `/company` Git vs. DB Partition, `agents` Identity & `ExecutionProfile`, External `Operational Pause (Kill Switch)`, Dynamic Policy Authorization (`policies`, `policy_statements`, `policy_bindings`), and Two-Layer Event Spine (`Port 6: EventTransport` + `Event Router` & `Scheduler`) | **LOCKED (Normative)** |
 | **Part 2** | Domain-Neutral Company Collaboration Layer (`channels`, `channel_members`, `messages`, `work_items`, `work_dependencies`; dedicated `approvals` workflow intentionally omitted; external chat/tracker bridges kept strictly outside Core) | **LOCKED (Normative)** |
 | **Part 3A** | External Integration & Connector Adapter Layer (`ConnectorAdapter` unified interface, `ConnectorService`, `connectors`, `connector_outbox`; legacy `DomainPlugin` framework retired) | **LOCKED (Normative)** |
-| **Part 3B** | OpenTelemetry-Based Activity Observability & Security Audit | Pending Review (Next) |
-| **Part 4** | Two-Phase Double-Entry Accounting Ledger (`ledger_accounts`, `ledger_transactions`, `ledger_entries`) | Pending Review |
+| **Part 3B** | Dual-Plane Observability & Security Audit (OpenTelemetry `OTLP` + `gen_ai.*` Semantic Conventions + local JSONL fallback; append-only `audit_log` correlated by W3C `trace_id`) | **LOCKED (Normative)** |
+| **Part 4** | Two-Phase Double-Entry Accounting Ledger (`ledger_accounts`, `ledger_transactions`, `ledger_entries`) | Pending Review (Next) |
 | **Part 5** | Shift Execution Lifecycle, CLI-First `AgentAdapter`, Control Plane Proxy, `SandboxRuntime`, `RuntimeConfig`, and `deploy/` Provisioning Verification | Pending Review |
 
 ---
@@ -406,10 +406,76 @@ class ConnectorAdapter(Protocol):
 
 ---
 
-## 6. Pending Component Design Reviews (Queued Context)
+## 6. Dual-Plane Observability & Security Audit (Part 3B — LOCKED, `ADR-14`)
+
+### 6.1 Architectural Decision (`ADR-14`: OpenTelemetry Operational Telemetry + Append-Only `audit_log` Correlated by W3C `trace_id`)
+- **Objective:** Provide full end-to-end execution visibility into agent shifts, LLM proxy traffic, tool/connector calls, and Git proxy operations—while guaranteeing lossless, SQL-queryable security and governance accountability for the Board and independent Audit Employees—with zero custom observability port abstractions and zero external APM prerequisites on local single-host deployments.
+- **Forces & Rejected Alternatives:**
+  - *Writing high-frequency telemetry (LLM turns, read-only queries, latency spans, raw prompts) into Core `StateStore` SQL tables* causes write-lock contention, rapid database bloat, and duplicates capabilities already solved by standard telemetry pipelines.
+  - *Relying exclusively on OpenTelemetry / JSONL files for security audit* violates auditability guarantees: APM telemetry is inherently asynchronous, best-effort, sampled, and short-lived (typically 7–30 days), and forces operators or Audit Employees to deploy external observability stacks or scan raw files just to answer basic governance questions (who changed a policy, who triggered `Operational Pause`, or which actor hit `DENY`).
+  - *Inventing a custom `ObservabilityPort` (`Port 7`) wrapper* over OpenTelemetry adds redundant boilerplate; the OpenTelemetry API/SDK is itself the industry-standard vendor-neutral abstraction layer.
+  - *Embedding database-level cryptographic hash chains (`prev_hash` / `entry_hash`)* inside `audit_log` creates a serialized single-row write bottleneck across SQLite and PostgreSQL without eliminating host-root tampering; regulated WORM archival belongs to external immutable log/object sinks.
+- **Decision:** Adopt a **Dual-Plane Observability & Audit Architecture** correlating operational traces and authoritative security records via **W3C `trace_id`**:
+  1. **Plane A — Operational Observability (Direct OpenTelemetry API/SDK + Local Zero-Infra Fallback):**
+     - Instrument Control Plane operations directly via OpenTelemetry Python API (`opentelemetry-api`) initialized by a thin bootstrap module (`src/sourdough/foundation/telemetry.py`) with zero bespoke `ObservabilityPort`.
+     - Emit standardized **OpenTelemetry GenAI Semantic Conventions (`gen_ai.*`)** spans, metrics, and `structlog` structured JSON logs binding `(instance_id, agent_id, shift_id, outbox_id, trace_id, span_id)` across async boundaries, and propagate **W3C `traceparent`** headers on outbound `ConnectorAdapter` and LLM Proxy requests.
+     - Export via standard **OTLP** whenever `OTEL_EXPORTER_OTLP_ENDPOINT` is configured; degrade gracefully with zero extra containers on local setups to redacted `structlog` JSON logs + per-shift JSONL trace records in `AgentStateDir`.
+     - Enforce **opt-in content capture** (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions` **OFF by default**) and pass every log line, span attribute, and JSONL record through `SecretStore.scrub_secrets` prior to serialization.
+  2. **Plane B — Append-Only Security & Governance Audit (`audit_log`, 1 Core Table):**
+     - Persist strictly high-signal, low-volume security facts in an append-only `audit_log` table inside `StateStore` (bringing locked Core schema to **16 normalized tables**):
+       1. **All admission & boundary denials:** Policy `DENY`, `Operational Pause` blocks (`PAUSED`), stale `fencing_token` (`FENCED`), invalid/revoked `ShiftToken` (`UNAUTHORIZED`), SSRF egress blocks, and invalid webhook signatures.
+       2. **All security & governance mutations:** `policy.*`, `policy_binding.*`, `agent.create`/`retire`, `connector.create`/`update`/`disable`, `pause.engage`/`release`, `config.patch`, and `company.publish`.
+     - Exclude read-only queries and LLM reasoning spans (handled by Plane A OTel), outbound mutating payload receipts (owned by `connector_outbox`), and financial postings (owned by Part 4 `ledger`).
+     - Commit governance mutation audit rows atomically inside the **same `UnitOfWork` transaction** as the mutated state; commit denials synchronously before returning the error response.
+- **Consequences & Trade-Offs:**
+  - *Gained:* Zero Core DB bloat from telemetry; lossless SQL-queryable security accountability available locally to Board and Audit Employees with zero APM infrastructure; instant pivot from any `audit_log` row into full OTel / JSONL traces via `trace_id`; plug-and-play compatibility with any OTLP-compliant backend; zero custom telemetry port maintenance.
+  - *Accepted Trade-Off:* Regulated WORM tamper-evidence requires streaming OTLP/audit exports to external immutable storage rather than relying on an in-DB hash chain.
+
+### 6.2 Dual-Plane Telemetry & Security Audit Flow
+
+```mermaid
+flowchart LR
+  SHIFT["Shift Execution / Control Plane Request\n(W3C Trace Context: trace_id / span_id)"]
+
+  subgraph PLANE_A["Plane A: Operational Observability (Best-Effort · Zero Core DB Writes)"]
+    OTEL["OpenTelemetry API/SDK + structlog\n• shift.run (gen_ai.operation.name=invoke_agent)\n• llm.proxy (chat, model, tokens)\n• gateway.action (execute_tool)\n• connector.dispatch (W3C traceparent -> External)\n• git.proxy (upload-pack / receive-pack)"]
+    SCRUB["Mandatory scrub_secrets Processor\n& Opt-In Content Capture (Default OFF)"]
+    OTLP["OTLP Collector / External Backend\n(when OTEL_EXPORTER_OTLP_ENDPOINT is set)"]
+    LOCAL["Zero-Infra Local Fallback\n(stdout JSON Logs + AgentStateDir JSONL)"]
+    OTEL --> SCRUB --> OTLP
+    SCRUB --> LOCAL
+  end
+
+  subgraph PLANE_B["Plane B: Security & Governance Audit (Lossless · Append-Only Core DB)"]
+    AUDIT["AuditService (company/audit.py)\n• Governance Mutations (same UoW tx)\n• All Denials: DENY / PAUSED / FENCED / SSRF / Bad Webhook Sig"]
+    TABLE["StateStore: audit_log (Append-Only)\nIncludes W3C trace_id Correlation Key"]
+    CONSUMERS["Board Admin API & Independent Audit Employees\n(Direct SQL Queries + trace_id Pivot -> Plane A)"]
+    AUDIT --> TABLE --> CONSUMERS
+  end
+
+  SHIFT --> OTEL
+  SHIFT --> AUDIT
+```
+
+### 6.3 Authoritative Security Audit Table (1 Normalized Table)
+
+| Table | Columns | Semantics & Indexes |
+|---|---|---|
+| **`audit_log`** | `audit_id TEXT PK`, `occurred_at_ns BIGINT NOT NULL`, `actor_id TEXT NOT NULL`, `shift_id TEXT FK(shifts)`, `action TEXT NOT NULL`, `resource TEXT NOT NULL`, `outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'error'))`, `reason_code TEXT NOT NULL DEFAULT ''`, `trace_id TEXT NOT NULL DEFAULT ''`, `metadata_redacted_json TEXT NOT NULL DEFAULT '{}'` | Strictly append-only security and governance log (`StateStore` MUST NOT expose `UPDATE` or `DELETE` methods on `audit_log`). `shift_id` is nullable for direct Board, webhook, or startup reconciliation actions. `trace_id` stores the active 32-hex W3C trace identifier correlating directly to Plane A OTel/JSONL traces. Indexes: `(occurred_at_ns DESC)`, `(actor_id, occurred_at_ns DESC)`, `(outcome, occurred_at_ns DESC)`, and `(trace_id)`. |
+
+**Normative Requirements (`REQ-OBS-01`..`06`):**
+- `REQ-OBS-01` (**Direct Standard OpenTelemetry Instrumentation**): Control Plane observability MUST instrument traces, metrics, and structured logs directly via standard OpenTelemetry API/SDK (`src/sourdough/foundation/telemetry.py`) and `structlog` without inventing a custom observability port wrapper.
+- `REQ-OBS-02` (**GenAI Semantic Conventions & W3C Trace Propagation**): Shift execution, LLM Proxy, `ActionGateway`, `ConnectorService`, and `Git Proxy` spans MUST emit standard `gen_ai.*` attributes (`gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`) and propagate W3C `traceparent` headers across outbound HTTP/MCP calls.
+- `REQ-OBS-03` (**Zero-Infra Local Fallback & No DB Telemetry Bloat**): When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, telemetry MUST operate cleanly via redacted structured JSON logs and `AgentStateDir` JSONL files without external collectors. High-frequency LLM turns, read-only queries, and latency spans MUST NEVER be written to Core `StateStore` SQL tables.
+- `REQ-OBS-04` (**Opt-In Content Capture & Mandatory Secret Scrubbing**): Prompt, completion, and raw tool-argument capture (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`) MUST default to `OFF` (explicit opt-in only). Every telemetry processor, structured log, JSONL record, and `audit_log.metadata_redacted_json` payload MUST pass through `SecretStore.scrub_secrets` prior to serialization or persistence.
+- `REQ-OBS-05` (**Lossless Append-Only `audit_log` & Atomic Governance Recording**): Every security/governance mutation (`policy.*`, `policy_binding.*`, `agent.create`/`retire`, `connector.create`/`update`/`disable`, `pause.engage`/`release`, `config.patch`, `company.publish`) MUST commit its `audit_log` entry atomically inside the same `UnitOfWork` transaction as the state change. Every boundary denial (`DENY`, `PAUSED`, `FENCED`, `UNAUTHORIZED`, SSRF block, webhook signature rejection) MUST persist synchronously before returning the error response. `StateStore` MUST NOT expose `UPDATE` or `DELETE` operations on `audit_log`.
+- `REQ-OBS-06` (**Cross-Plane `trace_id` Correlation**): Every `audit_log` row MUST populate `trace_id` from the active W3C trace context so Board operators and policy-authorized Audit Employees can query security events locally via `StateStore` and pivot directly to matching OpenTelemetry / JSONL traces.
+
+---
+
+## 7. Pending Component Design Reviews (Queued Context)
 
 The following bounded contexts retain zero legacy assumptions and will be reviewed, finalized, and locked into this specification sequentially before implementation begins:
 
-- **Part 3B (Next) — OpenTelemetry Observability & Security Audit:** Standard OpenTelemetry (`OTLP` traces, logs, metrics, `gen_ai.*` semantic conventions) for full activity visibility vs. queryable security audit records correlated by W3C `trace_id`.
-- **Part 4 — Two-Phase Double-Entry Accounting Ledger:** Normalized `ledger_accounts`, `ledger_transactions` (`pending` -> `posted` | `voided`, compensating reversals only, unidirectional reference to `connector_outbox` / `shifts`), and immutable `ledger_entries` (`SUM(debit) == SUM(credit)`).
+- **Part 4 (Next) — Two-Phase Double-Entry Accounting Ledger:** Normalized `ledger_accounts`, `ledger_transactions` (`pending` -> `posted` | `voided`, compensating reversals only, unidirectional reference to `connector_outbox` / `shifts`), and immutable `ledger_entries` (`SUM(debit) == SUM(credit)`).
 - **Part 5 — Execution & Deployment Verification:** Shift execution state machine, CLI-first `AgentAdapter` (`/agent` + `/company` sync), Control Plane Proxy (`/v1/git/{agent|company}.git/*`, `/v1/llm/{provider}/*`, `/v1/webhooks/*`), `SandboxRuntime`, `RuntimeConfig`, and `deploy/` one-command Compose / EKS / Cloudflare parity check.

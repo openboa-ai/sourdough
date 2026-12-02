@@ -16,7 +16,8 @@ sourdough/
 │   ├── docker-compose.yml                # One-command local provisioning (two-network isolation, OpenShell / restricted Docker socket proxy, /data, /run/secrets, opt-in --profile postgres, --profile nats & --profile trading)
 │   └── .env.example                      # Externalized deploy-time bindings (instance_id, ports, volume, secret paths, DATABASE_URL, NATS_URL)
 ├── src/sourdough/
-│   ├── foundation/                       # Tier 0: Typed DTOs/Protocols, errors, scrubbing, StateStore (Port 4)
+│   ├── foundation/                       # Tier 0: Typed DTOs/Protocols, errors, scrubbing, telemetry bootstrap, StateStore (Port 4)
+│   │   ├── telemetry.py                  # OpenTelemetry API/SDK (OTLP + gen_ai.* SemConv) & structlog JSON bootstrap + mandatory scrub_secrets processor
 │   │   └── storage/                      # Port 4: StateStore Protocol + SQLAlchemy 2.0 Core + Alembic migrations (SQLite WAL | PostgreSQL)
 │   ├── runtime/                          # Pluggable Infrastructure Ports (Zero sqlite3 / sqlalchemy / SecretStore internals)
 │   │   ├── config.py                     # RuntimeConfig (Pydantic v2, company guardrails, ExecutionProfile presets, base_hash CAS, RFC 7396)
@@ -51,6 +52,7 @@ sourdough/
 │   │   ├── agents.py                     # AI employee registry (agents table, fencing_token, execution_profile_ref)
 │   │   ├── access/                       # Dynamic Policy Engine (policies, policy_statements, policy_bindings, Permissions Boundary, pure evaluator)
 │   │   ├── pause.py                      # External Operational Pause / Kill Switch (strictly separate from IAM)
+│   │   ├── audit.py                      # Append-only security & governance AuditService (audit_log + W3C trace_id correlation)
 │   │   ├── events/                       # EventRouter (above Port 6 EventTransport: event_subscriptions, loop_depth, rate-limit, idempotent inbox enqueue)
 │   │   ├── scheduler/                    # TimerScheduler (croniter), InboxCoordinator (single-shift lock & batching), ShiftTracker
 │   │   ├── gateway.py                    # ActionGateway admission pipeline (Pause -> Policy -> internal handler or ConnectorService)
@@ -80,7 +82,7 @@ All package import boundaries below MUST be enforced automatically in CI (`tests
 
 | Package | Permitted Internal Imports | Prohibited Dependencies |
 |---|---|---|
-| `foundation/` | Python standard library; `foundation/storage/` ONLY MAY import `sqlalchemy` and `alembic` | `runtime/`, `agent/`, `company/`, `external/`, `resident`, `cli` |
+| `foundation/` | Python standard library, `structlog`, `opentelemetry-api`; `foundation/storage/` ONLY MAY import `sqlalchemy` and `alembic`; `foundation/telemetry.py` ONLY MAY lazily import `opentelemetry-sdk` / OTLP exporters | `runtime/`, `agent/`, `company/`, `external/`, `resident`, `cli` |
 | `runtime/` | `foundation/`, `errors`, core ASGI/MCP/HTTP/config packages (`mcp`, `starlette`, `uvicorn`, `httpx`, `pydantic`), lazy optional SDKs (`openshell`, `docker`, `githubkit`, `nats-py`) | `company/`, `external/`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, raw secret persistence |
 | `agent/` | `foundation/`, `runtime/`, `errors` | `company/`, `external/`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, `SecretStore`, ambient host paths |
 | `company/` | `foundation/` (`StateStore` Protocol & DTOs only), `runtime/` (protocols/config/tokens/proxy/events), `external/protocol` (abstract `ConnectorAdapter` Protocol & DTOs only), `croniter`, `errors` | `agent/`, `external/adapters`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, hardcoded domain logic, direct sandbox/Git/MQ-broker/external-service SDK imports |
@@ -97,16 +99,17 @@ Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation 
 
 | Group | Pinned Constraints | License | Role |
 |---|---|---|---|
-| **Core (`[project.dependencies]`)** | `mcp>=2.3.0,<3` (includes `starlette`, `pydantic`, `httpx`), `uvicorn>=0.55.0,<1`, `sqlalchemy>=2.0,<3`, `alembic>=1.14,<2`, `croniter>=6.0,<7` | MIT / BSD | Control Plane Proxy (`Port 3`: Code Mode, Streamable HTTP MCP, per-provider transparent LLM Proxy, Git Proxy), Pydantic v2 `RuntimeConfig`, `StateStore` (`Port 4`: SQLAlchemy 2.0 Core + Alembic), deterministic cron scheduling (`TimerScheduler`) |
+| **Core (`[project.dependencies]`)** | `mcp>=2.3.0,<3` (includes `starlette`, `pydantic`, `httpx`), `uvicorn>=0.55.0,<1`, `sqlalchemy>=2.0,<3`, `alembic>=1.14,<2`, `croniter>=6.0,<7`, `structlog>=25.1,<26`, `opentelemetry-api>=1.30,<2` | MIT / BSD / Apache-2.0 | Control Plane Proxy (`Port 3`: Code Mode, Streamable HTTP MCP, per-provider transparent LLM Proxy, Git Proxy, `/v1/webhooks/*`), Pydantic v2 `RuntimeConfig`, `StateStore` (`Port 4`: SQLAlchemy 2.0 Core + Alembic), deterministic cron scheduling (`TimerScheduler`), structured JSON logging, and vendor-neutral OpenTelemetry instrumentation API |
 | **Extra `openshell`** | `openshell>=0.1.11,<1` | Apache-2.0 | Default `SandboxRuntime` backend (gRPC `SandboxClient`, typed Protobuf `SandboxPolicy`, local Docker & Kubernetes drivers) |
 | **Extra `docker`** | `docker>=7.2.0,<8` | Apache-2.0 | Hardened OCI fallback `SandboxRuntime` backend (connects via restricted Docker socket proxy) |
 | **Extra `github`** | `githubkit>=0.17.1,<1` | MIT | Standard remote `RepoStore` backend (`AppInstallationAuthStrategy` / `TokenAuthStrategy`, REST & Git Data APIs) |
 | **Extra `postgres`** | `psycopg[binary]>=3.2,<4` | LGPL-3.0 | PostgreSQL driver for `SQLAlchemy 2.0 Core` `StateStore` (AWS RDS/Aurora, local `--profile postgres`, Kubernetes) |
 | **Extra `nats`** | `nats-py>=2.9,<3` | Apache-2.0 | High-burst `NatsJetStreamTransport` backend for Port 6 `EventTransport` (`--profile nats` in Compose, standard on Kubernetes) |
-| **Extra `all`** | `sourdough[openshell,docker,github,postgres,nats]` | — | Full packaged runtime extras bundle |
+| **Extra `otel`** | `opentelemetry-sdk>=1.30,<2`, `opentelemetry-exporter-otlp-proto-http>=1.30,<2` | Apache-2.0 | Optional OTLP trace/metric exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured (local zero-infra fallback uses `structlog` JSON + `AgentStateDir` JSONL) |
+| **Extra `all`** | `sourdough[openshell,docker,github,postgres,nats,otel]` | — | Full packaged runtime extras bundle |
 
 ### 3.2 Lazy Optional SDK Imports & Lockfile Discipline
-- Optional backend modules (`openshell.py`, `docker.py`, `github.py`, `nats.py`, PostgreSQL driver) MUST import third-party SDKs lazily inside the adapter class or factory so installing one extra never breaks imports for unrelated backends.
+- Optional backend modules (`openshell.py`, `docker.py`, `github.py`, `nats.py`, `telemetry.py` OTLP exporter, PostgreSQL driver) MUST import third-party SDKs lazily inside the adapter class or factory so installing one extra never breaks imports for unrelated backends.
 - Selecting a backend in `config.json` whose extra is absent MUST cause `is_available()` to return `(False, "<diagnostic install hint>")` and fail closed (`REQ-SBX-01`).
 - Every dependency addition or version update MUST regenerate `requirements-dev.lock` with SHA-256 wheel and source hashes prior to merge.
 
