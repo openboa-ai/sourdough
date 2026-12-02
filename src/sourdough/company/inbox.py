@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from time import time_ns
 from typing import Any
 from uuid import uuid4
@@ -158,8 +158,14 @@ def enqueue_inbox_item(
                 ts,
             ),
         )
-    except sqlite3.IntegrityError:
-        return None
+    except sqlite3.IntegrityError as exc:
+        msg = str(exc)
+        if (
+            "UNIQUE constraint failed: inbox.company_id, inbox.agent_id, inbox.event_id"
+            in msg
+        ):
+            return None
+        raise
 
     return _fetch_item_dict(conn, company_id, item_id)
 
@@ -169,6 +175,7 @@ def claim_next_inbox_item(
     company_id: str,
     *,
     agent_id: str | None = None,
+    exclude_agent_ids: Sequence[str] = (),
     max_priority_tier: int | None = None,
     lease_duration_ns: int = DEFAULT_LEASE_DURATION_NS,
     max_batch_size: int = DEFAULT_MAX_BATCH_SIZE,
@@ -190,6 +197,13 @@ def claim_next_inbox_item(
     if agent_id is not None:
         extra_filters.append("AND i.agent_id = ?")
         params.append(agent_id)
+    cleaned_excludes = tuple(
+        dict.fromkeys(str(aid).strip() for aid in exclude_agent_ids if str(aid).strip())
+    )
+    if cleaned_excludes:
+        placeholders = ", ".join("?" for _ in cleaned_excludes)
+        extra_filters.append(f"AND i.agent_id NOT IN ({placeholders})")
+        params.extend(cleaned_excludes)
     if max_priority_tier is not None:
         extra_filters.append("AND i.priority_tier <= ?")
         params.append(int(max_priority_tier))

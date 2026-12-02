@@ -481,6 +481,327 @@ class TestAsyncWorkerPoolAndSlimming(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_pause_resume_excludes_still_unwinding_agent_from_overlap(self) -> None:
+        """P1 regression: pause+resume while a worker is still unwinding must never start a second shift for the same agent."""
+        started = threading.Event()
+        release = threading.Event()
+        concurrent_count = 0
+        max_concurrent = 0
+        count_lock = threading.Lock()
+
+        def _handler(
+            item: InboxItem,
+            _gateway: GatewayClient,
+            _desk: DeskHandle,
+            _binding: RuntimeBinding,
+            _caps: CapabilityCatalog,
+        ) -> AdapterTurnOutput:
+            nonlocal concurrent_count, max_concurrent
+            with count_lock:
+                concurrent_count += 1
+                max_concurrent = max(max_concurrent, concurrent_count)
+            try:
+                if not started.is_set():
+                    started.set()
+                    release.wait(timeout=5.0)
+                return AdapterTurnOutput(status="completed", final_text="ok")
+            finally:
+                with count_lock:
+                    concurrent_count -= 1
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conn = open_writer(root / "company.sqlite")
+            try:
+                initialize_core_schema(conn)
+                t0 = time_ns()
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="No Overlap Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-no-overlap",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    founder_id = str(founded["founder"]["principal_id"])
+                    board_id = str(founded["board"]["principal_id"])
+                    ev = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:board",
+                        payload={"body": "work"},
+                        occurred_at_ns=t0 + 1,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=founder_id,
+                        event_id=str(ev["event_id"]),
+                        priority_tier=0,
+                        now_ns=t0 + 1,
+                    )
+
+                from sourdough.agent import AgentRunner, LocalDeskHandle
+                from sourdough.company import (
+                    CompanyGateway,
+                    InMemoryCompanyVault,
+                    access,
+                )
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    max_parallel_agents=2,
+                    store_dir=root,
+                )
+                try:
+                    _done, launched = disp.dispatch_async(now_ns=t0 + 2)
+                    self.assertEqual(launched, 1)
+                    self.assertTrue(started.wait(timeout=2.0))
+
+                    # Pause interrupts DB row back to 'queued', then immediately resume while worker 1 is still unwinding!
+                    with write_tx(conn):
+                        p = access.activate_pause(
+                            conn,
+                            cid,
+                            triggered_by=board_id,
+                            reason="brief pause",
+                            scope_ref="company:all",
+                            cause_category="board_pause",
+                            now_ns=t0 + 3,
+                        )
+                        inbox.interrupt_running_items(
+                            conn,
+                            cid,
+                            cause_category="board_pause",
+                            now_ns=t0 + 3,
+                        )
+                        access.release_pause(
+                            conn,
+                            cid,
+                            pause_id=str(p["pause_id"]),
+                            expected_revision=int(p["revision"]),
+                            released_by=board_id,
+                            now_ns=t0 + 4,
+                        )
+
+                    # Even though DB row is 'queued' and a pool slot is free, founder is still in _active_workers -> MUST NOT launch overlap!
+                    _done2, launched2 = disp.dispatch_async(now_ns=t0 + 5)
+                    self.assertEqual(launched2, 0)
+                    self.assertEqual(max_concurrent, 1)
+
+                    # Release unwinding worker -> after it finishes completely, next dispatch runs cleanly.
+                    release.set()
+                    disp.wait_for_active(timeout_seconds=3.0)
+                    _done3, launched3 = disp.dispatch_async(now_ns=t0 + 6)
+                    self.assertEqual(launched3, 1)
+                    disp.wait_for_active(timeout_seconds=3.0)
+                    self.assertEqual(max_concurrent, 1)
+                finally:
+                    release.set()
+                    disp.shutdown(interrupt_active=True, timeout_seconds=3.0)
+            finally:
+                conn.close()
+
+    def test_incompatible_legacy_schema_rejected_and_fk_errors_not_swallowed(
+        self,
+    ) -> None:
+        """P1 regression: pre-slimming stores fail closed in initialize_core_schema, and enqueue never swallows non-unique IntegrityError."""
+        import sqlite3
+        from sourdough.errors import FatalSystemError
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = open_writer(Path(td) / "legacy.sqlite")
+            try:
+                initialize_core_schema(conn)
+                # Mutate inbox to add back legacy NOT NULL topic column (simulating parent revision store).
+                conn.execute(
+                    "ALTER TABLE inbox ADD COLUMN topic TEXT NOT NULL DEFAULT ''"
+                )
+                with self.assertRaises(FatalSystemError) as ctx:
+                    initialize_core_schema(conn)
+                self.assertIn(
+                    "Incompatible Core schema for table 'inbox'", str(ctx.exception)
+                )
+            finally:
+                conn.close()
+
+            # On a valid slimmed store, duplicate (company, agent, event) returns None,
+            # while an invalid event_id FK violation MUST raise sqlite3.IntegrityError.
+            conn2 = open_writer(Path(td) / "valid.sqlite")
+            try:
+                initialize_core_schema(conn2)
+                t0 = time_ns()
+                with write_tx(conn2):
+                    founded = workplace.found_company(
+                        conn2,
+                        company_name="FK Check Co",
+                        store_dir=Path(td),
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-fk-check",
+                        initial_capital_minor=100_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    ev = events.publish_event(
+                        conn2,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:board",
+                        payload={"body": "hi"},
+                        occurred_at_ns=t0 + 1,
+                    )
+                    first = inbox.enqueue_inbox_item(
+                        conn2,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 1,
+                    )
+                    self.assertIsNotNone(first)
+                    dup = inbox.enqueue_inbox_item(
+                        conn2,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 1,
+                    )
+                    self.assertIsNone(dup)
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        inbox.enqueue_inbox_item(
+                            conn2,
+                            cid,
+                            agent_id=fid,
+                            event_id="ev-does-not-exist",
+                            now_ns=t0 + 2,
+                        )
+            finally:
+                conn2.close()
+
+    def test_concurrent_shutdown_unblocks_when_single_sync_step_completes(self) -> None:
+        """P2 regression: shutdown()/wait_for_active() during single-item step() unblocks cleanly when step finishes."""
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _handler(
+            _item: InboxItem,
+            _gateway: GatewayClient,
+            _desk: DeskHandle,
+            _binding: RuntimeBinding,
+            _caps: CapabilityCatalog,
+        ) -> AdapterTurnOutput:
+            entered.set()
+            release.wait(timeout=5.0)
+            return AdapterTurnOutput(status="completed", final_text="ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conn = open_writer(root / "company.sqlite")
+            try:
+                initialize_core_schema(conn)
+                t0 = time_ns()
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Sync Placeholder Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-sync-ph",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    ev = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:board",
+                        payload={"body": "sync"},
+                        occurred_at_ns=t0 + 1,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 1,
+                    )
+
+                from sourdough.agent import AgentRunner, LocalDeskHandle
+                from sourdough.company import CompanyGateway, InMemoryCompanyVault
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    max_parallel_agents=2,
+                    store_dir=root,
+                )
+                step_done = threading.Event()
+                shutdown_done = threading.Event()
+
+                def _run_step() -> None:
+                    disp.step(agent_id=fid, now_ns=t0 + 2)
+                    step_done.set()
+
+                def _run_shutdown() -> None:
+                    disp.shutdown(interrupt_active=False)
+                    shutdown_done.set()
+
+                t_step = threading.Thread(target=_run_step, daemon=True)
+                t_step.start()
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                t_shut = threading.Thread(target=_run_shutdown, daemon=True)
+                t_shut.start()
+                time.sleep(0.05)
+                release.set()
+
+                self.assertTrue(step_done.wait(timeout=2.0))
+                self.assertTrue(
+                    shutdown_done.wait(timeout=2.0),
+                    "shutdown() must unblock promptly once single-item step() finishes",
+                )
+            finally:
+                release.set()
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

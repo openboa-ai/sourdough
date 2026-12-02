@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -445,6 +445,7 @@ class CompanyDispatcher:
         *,
         max_workers: int,
         agent_id: str | None,
+        exclude_agent_ids: Sequence[str] = (),
         allow_tier4: bool = True,
         ts: int,
     ) -> list[_ClaimedShiftContext]:
@@ -468,6 +469,7 @@ class CompanyDispatcher:
                 self._conn,
                 self._company_id,
                 agent_id=agent_id,
+                exclude_agent_ids=exclude_agent_ids,
                 max_priority_tier=tier_cap,
                 lease_duration_ns=self._lease_duration_ns,
                 now_ns=ts,
@@ -866,6 +868,9 @@ class CompanyDispatcher:
             if self._closed:
                 return completed, 0
             active_count = len(self._active_workers)
+            active_agent_ids = tuple(
+                {st.agent_id for _fut, st in self._active_workers.values()}
+            )
             dream_active = any(
                 st.priority_tier == 4 for _fut, st in self._active_workers.values()
             )
@@ -880,6 +885,7 @@ class CompanyDispatcher:
             claimed = self._claim_shifts_locked(
                 max_workers=free_slots,
                 agent_id=agent_id,
+                exclude_agent_ids=active_agent_ids,
                 allow_tier4=allow_tier4,
                 ts=ts,
             )
@@ -958,11 +964,16 @@ class CompanyDispatcher:
             else validate_max_parallel_agents(max_workers)
         )
         ts = now_ns if now_ns is not None else time_ns()
+        with self._active_lock:
+            active_agent_ids = tuple(
+                {st.agent_id for _fut, st in self._active_workers.values()}
+            )
         with self._db_lock, write_tx(self._conn):
             claimed = self._claim_shifts_locked(
                 max_workers=workers,
                 agent_id=agent_id,
-                allow_tier4=True,
+                exclude_agent_ids=active_agent_ids,
+                allow_tier4=(len(active_agent_ids) == 0),
                 ts=ts,
             )
         if not claimed:
@@ -985,10 +996,19 @@ class CompanyDispatcher:
             with self._active_lock:
                 self._active_workers[ctx.item.run_id] = (placeholder, state)
             try:
-                return [self._execute_claimed_shift(ctx, now_ns=now_ns)]
-            finally:
+                result = self._execute_claimed_shift(ctx, now_ns=now_ns)
+            except BaseException as exc:
                 with self._active_lock:
                     self._active_workers.pop(ctx.item.run_id, None)
+                if not placeholder.done():
+                    placeholder.set_exception(exc)
+                raise
+            else:
+                with self._active_lock:
+                    self._active_workers.pop(ctx.item.run_id, None)
+                if not placeholder.done():
+                    placeholder.set_result(result)
+                return [result]
 
         with self._active_lock:
             pool = self._ensure_pool_locked(max(workers, len(claimed)))
