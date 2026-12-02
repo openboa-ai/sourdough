@@ -2020,6 +2020,72 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             )
             self.assertTrue(ok, f"Dream staging unexpectedly failed: {reason}")
 
+    def test_pr221_r6_finalizer_scrubbing_preserves_other_channel_scope_ownership(
+        self,
+    ) -> None:
+        """PR #221 R6 P1: scrubbing an unscrubbed note owned by channel A during an idle channel B shift never reassigns scope from A to B."""
+        fake_pat = "".join(("ghp_", "B" * 26, "5678"))
+        vault_tok = "-".join(("vault", "alpha", "secret", "4455"))
+        vault = InMemoryCompanyVault({"keychain:alpha_tok": vault_tok})
+
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            git_helper.ensure_desk_git_repo(
+                desk,
+                author_name="Founder",
+                author_email="agent-founder@company.local",
+            )
+            tk_alpha = "ch_alpha_111"
+            tk_beta = "ch_beta_222"
+
+            # 1. Simulate crashed channel-A shift leaving an unscrubbed private note with both a pattern secret and vaulted secret.
+            pre_alpha = desk_fs.snapshot_memory_digests(desk)
+            desk_fs.begin_restricted_shift_guard(
+                desk,
+                run_id="run-alpha-crash",
+                scope_thread_key=tk_alpha,
+                pre_shift_digests=pre_alpha,
+            )
+            alpha_note = desk / "memory" / "topics" / "alpha-deal.md"
+            alpha_note.write_text(
+                f"CONFIDENTIAL_ALPHA_BUSINESS_TEXT\ntoken={fake_pat}\nvault={vault_tok}\n",
+                encoding="utf-8",
+            )
+            # Recover stale guard without custom vault scrub (so vault_tok still remains to be scrubbed by finalizer!).
+            recovered = desk_fs.recover_stale_restricted_shift_guard(desk)
+            self.assertEqual(recovered, ["memory/topics/alpha-deal.md"])
+            self.assertEqual(
+                desk_fs.read_scope_manifest(desk).get("memory/topics/alpha-deal.md"),
+                tk_alpha,
+            )
+            # Pattern secret already scrubbed by stale-guard recovery!
+            self.assertNotIn(fake_pat, alpha_note.read_text(encoding="utf-8"))
+
+            # 2. Idle channel-B shift snapshots baseline (still containing vault_tok), makes NO native edits, and finalizes with vault.scrub_text!
+            pre_beta = desk_fs.snapshot_memory_digests(desk)
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=vault.scrub_text,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: idle beta",
+                pre_shift_digests=pre_beta,
+                restricted_scope_thread_key=tk_beta,
+            )
+            self.assertIn("memory/topics/alpha-deal.md", res["scrubbed_files"])
+            self.assertNotIn("memory/topics/alpha-deal.md", res["newly_scoped_files"])
+            # Channel A's ownership MUST be preserved (NEVER overwritten to tk_beta!), and vault_tok is scrubbed!
+            self.assertEqual(
+                desk_fs.read_scope_manifest(desk).get("memory/topics/alpha-deal.md"),
+                tk_alpha,
+            )
+            final_txt = alpha_note.read_text(encoding="utf-8")
+            self.assertIn("CONFIDENTIAL_ALPHA_BUSINESS_TEXT", final_txt)
+            self.assertNotIn(vault_tok, final_txt)
+            self.assertNotIn(fake_pat, final_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1296,8 +1296,12 @@ def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) 
                 pass
 
 
-def _recover_stale_restricted_shift_nolock(root: Path) -> list[str]:
-    """Recover any unfinalized members-only shift left by a crash: scope drifted curated notes & clear the guard."""
+def _recover_stale_restricted_shift_nolock(
+    root: Path,
+    *,
+    scrub_fn: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Recover any unfinalized members-only shift left by a crash: scrub & scope drifted curated notes, then clear the guard."""
     stale = read_active_restricted_shift_guard(root)
     if stale is None:
         return []
@@ -1308,6 +1312,7 @@ def _recover_stale_restricted_shift_nolock(root: Path) -> list[str]:
         if isinstance(raw_digests, Mapping)
         else {}
     )
+    effective_scrub = scrub_fn or (lambda s: scrub_secret_patterns_with_count(s)[0])
     recovered: list[str] = []
     if stale_tk:
         try:
@@ -1339,6 +1344,7 @@ def _recover_stale_restricted_shift_nolock(root: Path) -> list[str]:
                                 is_canon = False
                         if not is_canon:
                             _quarantine_file_nolock(root, fpath, rel)
+            existing_manifest = read_scope_manifest(root)
             for rel, path, _st in iter_memory_files(root):
                 if rel == "MEMORY.md" or not any(
                     rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
@@ -1346,8 +1352,20 @@ def _recover_stale_restricted_shift_nolock(root: Path) -> list[str]:
                     continue
                 cur_digest = _sha256_regular_file_nolock(path)
                 if rel not in stale_digests or cur_digest != stale_digests[rel]:
-                    record_file_scope(root, rel, clean_tk)
-                    recovered.append(rel)
+                    if (
+                        rel not in existing_manifest
+                        or existing_manifest[rel] == clean_tk
+                    ):
+                        record_file_scope(root, rel, clean_tk)
+                        recovered.append(rel)
+                    try:
+                        raw_txt = read_text_strict(root, path, label=rel)
+                    except DomainRefused:
+                        _quarantine_file_nolock(root, path, rel)
+                        continue
+                    cleaned_txt = effective_scrub(raw_txt)
+                    if cleaned_txt != raw_txt:
+                        write_text_atomic(root, path, cleaned_txt)
                     if (root / ".git").is_dir():
                         git_helper.run_git(
                             root,
@@ -1362,13 +1380,17 @@ def _recover_stale_restricted_shift_nolock(root: Path) -> list[str]:
     return recovered
 
 
-def recover_stale_restricted_shift_guard(desk_root: Path) -> list[str]:
-    """Recover and scope any unfinalized native writes from a crashed prior members-only shift."""
+def recover_stale_restricted_shift_guard(
+    desk_root: Path,
+    *,
+    scrub_fn: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Recover, scrub, and scope any unfinalized native writes from a crashed prior members-only shift."""
     root = desk_root.absolute()
     if not _active_restricted_shift_path(root).exists():
         return []
     with desk_lock(root):
-        return _recover_stale_restricted_shift_nolock(root)
+        return _recover_stale_restricted_shift_nolock(root, scrub_fn=scrub_fn)
 
 
 def begin_restricted_shift_guard(
@@ -1682,6 +1704,14 @@ def finalize_native_desk_writes(
     author_name = (display_name or agent_id or "Sourdough").strip()
 
     with desk_lock(root):
+        # 0. Capture pre-scrub digests BEFORE any finalizer-owned scrubbing/capping rewrites so we never
+        # mistake finalizer transformations for native agent writes (preserving other channels' ownership!).
+        pre_scrub_digests: dict[str, str] = {}
+        for rel_d, p_d, _st_d in iter_memory_files(root):
+            dg = _sha256_regular_file_nolock(p_d)
+            if dg is not None:
+                pre_scrub_digests[rel_d] = dg
+
         # 1. Validate/scrub/cap MEMORY.md even when oversized (>4 MiB) or invalid UTF-8.
         mem_md = root / "MEMORY.md"
         if mem_md.is_symlink():
@@ -1794,7 +1824,7 @@ def finalize_native_desk_writes(
                 elif (
                     pre_shift_digests is not None
                     and rel in pre_shift_digests
-                    and _sha256_regular_file_nolock(path) != pre_shift_digests[rel]
+                    and pre_scrub_digests.get(rel) != pre_shift_digests[rel]
                 ):
                     tier = 1
                 elif rel not in existing_scoped:
@@ -1834,17 +1864,24 @@ def finalize_native_desk_writes(
         if effective_scope_tk and (
             effective_digests is not None or pre_shift_files is not None
         ):
+            existing_manifest = read_scope_manifest(root)
             for rel, path, _st in iter_memory_files(root):
                 if rel == "MEMORY.md" or not any(
                     rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
                 ):
                     continue
+                # Never overwrite existing ownership belonging to a different members-only channel.
+                existing_owner = existing_manifest.get(rel)
+                if existing_owner is not None and existing_owner != effective_scope_tk:
+                    continue
                 is_new_or_modified = False
                 if effective_digests is not None:
-                    cur_digest = _sha256_regular_file_nolock(path)
+                    native_digest = pre_scrub_digests.get(rel)
+                    if native_digest is None:
+                        native_digest = _sha256_regular_file_nolock(path)
                     if (
                         rel not in effective_digests
-                        or cur_digest != effective_digests[rel]
+                        or native_digest != effective_digests[rel]
                     ):
                         is_new_or_modified = True
                 elif pre_shift_files is not None and rel not in pre_shift_files:
