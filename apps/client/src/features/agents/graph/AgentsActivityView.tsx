@@ -35,6 +35,8 @@ import {
   type StatusFilter,
 } from "./layout";
 
+const LIVE_TELEMETRY_REFRESH_MS = 1500;
+
 export function AgentsActivityView() {
   const { navigate } = useRouter();
   const { data, loading, error, refetch } =
@@ -74,6 +76,25 @@ export function AgentsActivityView() {
   const timers = data?.timers ?? [];
   const subscriptions = data?.subscriptions ?? [];
   const isCompanyPaused = data?.company_control?.operational_status === "paused";
+
+  const hasActiveShift = useMemo(
+    () =>
+      nodes.some((n) => n.live_status === "working" || n.active_run !== null) ||
+      inboxItems.some(
+        (item) => item.state === "running" || item.state === "batched"
+      ),
+    [nodes, inboxItems]
+  );
+
+  useEffect(() => {
+    if (!hasActiveShift) return;
+    const timerId = window.setInterval(() => {
+      refetch();
+    }, LIVE_TELEMETRY_REFRESH_MS);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [hasActiveShift, refetch]);
 
   const nodeById = useMemo(
     () => new Map(nodes.map((n) => [n.agent_id, n])),

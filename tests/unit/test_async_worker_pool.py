@@ -802,6 +802,145 @@ class TestAsyncWorkerPoolAndSlimming(unittest.TestCase):
                 release.set()
                 conn.close()
 
+    def test_concurrent_reconcile_outbox_never_fails_live_prepared_external_call(
+        self,
+    ) -> None:
+        """PR #220 R2 P1: live external call in 'prepared' state must be protected from concurrent reconcile_outbox()."""
+        from contextlib import contextmanager
+
+        from sourdough.company import CompanyGateway, InMemoryCompanyVault
+        from sourdough.external import SandboxVenueConnector, TradingDomain
+        from sourdough.foundation.contracts import CallerPrincipal
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Outbox Race Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-outbox-race",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                cid = str(founded["company"]["principal_id"])
+                board = CallerPrincipal(
+                    company_id=cid,
+                    principal_id=str(founded["board"]["principal_id"]),
+                    kind="board",
+                )
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                venue = SandboxVenueConnector(receipts_path=root / "receipts.json")
+                gw.register_connector(venue, company_id=cid, environment="sandbox")
+                gw.register_domain(TradingDomain(store_path=store), company_id=cid)
+                open_resp = gw.call(
+                    board,
+                    "trading.book.open",
+                    {
+                        "book_id": "b-race",
+                        "name": "Race Book",
+                        "initial_cash_minor": 100_000,
+                    },
+                    call_id="c-race-open",
+                )
+                self.assertTrue(open_resp.ok, open_resp)
+
+                after_boundary_a = threading.Event()
+                release_boundary_b = threading.Event()
+                worker_tid: list[int] = []
+                worker_tx_count = 0
+                orig_write_tx = gw._write_tx  # noqa: SLF001
+
+                @contextmanager
+                def _paused_write_tx():
+                    nonlocal worker_tx_count
+                    is_worker = (
+                        bool(worker_tid) and threading.get_ident() == worker_tid[0]
+                    )
+                    if is_worker:
+                        worker_tx_count += 1
+                    tx_num = worker_tx_count if is_worker else -1
+                    with orig_write_tx():
+                        yield
+                    # Pause strictly after Boundary A committed the 'prepared' row (before Boundary B).
+                    if is_worker and tx_num == 1:
+                        after_boundary_a.set()
+                        release_boundary_b.wait(timeout=5.0)
+
+                gw._write_tx = _paused_write_tx  # type: ignore[method-assign]  # noqa: SLF001
+                outcome_box: list[object] = []
+
+                def _submit_order() -> None:
+                    worker_tid.append(threading.get_ident())
+                    outcome_box.append(
+                        gw.call(
+                            board,
+                            "trading.order.submit",
+                            {
+                                "book_id": "b-race",
+                                "instrument_id": "BTC-USDT",
+                                "side": "buy",
+                                "quantity": 1,
+                                "limit_price_minor": 100,
+                            },
+                            call_id="c-race-order-1",
+                            idempotency_key="race-order-1",
+                        )
+                    )
+
+                t = threading.Thread(target=_submit_order, daemon=True)
+                t.start()
+                self.assertTrue(
+                    after_boundary_a.wait(timeout=3.0),
+                    "Worker should have committed Boundary A prepared row",
+                )
+                # Confirm the prepared row is durably visible in SQLite while Boundary B is paused.
+                row_mid = conn.execute(
+                    "SELECT effect_state, dispatch_count FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                    (cid, "c-race-order-1"),
+                ).fetchone()
+                self.assertIsNotNone(row_mid)
+                self.assertEqual(str(row_mid["effect_state"]), "prepared")
+                self.assertEqual(int(row_mid["dispatch_count"]), 0)
+
+                # Concurrent resident tick reconciliation MUST skip this live prepared call!
+                reconciled = gw.reconcile_outbox(cid)
+                self.assertEqual(
+                    reconciled,
+                    [],
+                    f"reconcile_outbox must not touch live prepared call: {reconciled}",
+                )
+
+                release_boundary_b.set()
+                t.join(timeout=5.0)
+                self.assertEqual(len(outcome_box), 1)
+                resp = outcome_box[0]
+                self.assertTrue(resp.ok, resp)
+                self.assertEqual(resp.data["status"], "filled")
+                self.assertEqual(gw._in_flight_external_calls, set())  # noqa: SLF001
+
+                row_after = conn.execute(
+                    "SELECT effect_state, dispatch_count, error_code FROM gateway_call WHERE company_id = ? AND call_id = ?",
+                    (cid, "c-race-order-1"),
+                ).fetchone()
+                self.assertEqual(str(row_after["effect_state"]), "settled")
+                self.assertEqual(int(row_after["dispatch_count"]), 1)
+                self.assertIsNone(row_after["error_code"])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

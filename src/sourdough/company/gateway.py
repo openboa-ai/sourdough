@@ -2129,172 +2129,186 @@ class CompanyGateway:
                 error_message="External call with this idempotency_key is already in progress",
             )
 
+        external_in_flight = False
         try:
-            observed_extra: dict[str, Any] = {}
-            if spec.observe is not None:
-                obs = spec.observe(actor, args)
-                if obs:
-                    observed_extra = dict(obs)
-            with self._write_tx():
-                gate_now = time_ns()
-                denied = self._revalidate_or_audit_denied_locked(
-                    actor=actor,
-                    action=spec.action,
-                    rbac_action=rbac_action,
-                    call_id=call_id,
-                    resource_ref=resource_ref,
-                    args=args,
-                    now_ns=gate_now,
-                )
-                if denied is not None:
-                    return denied
+            try:
+                observed_extra: dict[str, Any] = {}
+                if spec.observe is not None:
+                    obs = spec.observe(actor, args)
+                    if obs:
+                        observed_extra = dict(obs)
+                with self._write_tx():
+                    gate_now = time_ns()
+                    denied = self._revalidate_or_audit_denied_locked(
+                        actor=actor,
+                        action=spec.action,
+                        rbac_action=rbac_action,
+                        call_id=call_id,
+                        resource_ref=resource_ref,
+                        args=args,
+                        now_ns=gate_now,
+                    )
+                    if denied is not None:
+                        return denied
 
-                if candidate_idemp:
-                    pre_dup = self._conn.execute(
+                    if candidate_idemp:
+                        pre_dup = self._conn.execute(
+                            """SELECT * FROM gateway_call
+                                WHERE company_id = ? AND idempotency_key = ?""",
+                            (company_id, candidate_idemp),
+                        ).fetchone()
+                        if pre_dup is not None:
+                            return _handle_existing_idemp(pre_dup, candidate_idemp)
+
+                    dctx = _ScopedDomainContext(
+                        self._conn, company_id=company_id, domain_name=domain_name
+                    )
+                    prepare_args = dict(args)
+                    if observed_extra:
+                        prepare_args.update(observed_extra)
+                    if candidate_idemp and not prepare_args.get("idempotency_key"):
+                        prepare_args["idempotency_key"] = candidate_idemp
+                    prepared = spec.prepare(dctx, actor, prepare_args)
+                    if (
+                        prepared.resource_ref != resource_ref
+                        and not access.evaluate_grant(
+                            self._conn,
+                            company_id,
+                            actor.principal_id,
+                            spec.action,
+                            prepared.resource_ref,
+                            now_ns=now_ns,
+                        )
+                    ):
+                        raise AuthorizationRefused(
+                            f"No active Grant covers ({spec.action}, {prepared.resource_ref})"
+                        )
+                    eff_idemp = candidate_idemp or prepared.idempotency_key
+                    conn_row = self._conn.execute(
+                        """SELECT * FROM connector
+                            WHERE company_id = ? AND plugin_name = ? AND environment = ? AND status = 'active'""",
+                        (company_id, spec.connector_plugin, prepared.environment),
+                    ).fetchone()
+                    if conn_row is None:
+                        raise DomainRefused(
+                            f"No active connector for ({spec.connector_plugin}, {prepared.environment})"
+                        )
+                    connector = self._resolve_connector_instance(
+                        company_id=company_id,
+                        connector_id=str(conn_row["connector_id"]),
+                        plugin_name=spec.connector_plugin,
+                        environment=prepared.environment,
+                    )
+                    if connector is None:
+                        raise DomainRefused(
+                            f"Connector plugin not registered for ({spec.connector_plugin}, {prepared.environment})"
+                        )
+                    budget_limit = conn_row["budget_limit_minor"]
+                    if budget_limit is not None:
+                        spend_row = self._conn.execute(
+                            """SELECT COALESCE(SUM(ABS(amount_minor)), 0) AS used
+                                 FROM journal
+                                WHERE company_id = ?
+                                  AND entry_kind = 'connector_fee'
+                                  AND amount_minor > 0
+                                  AND json_extract(metadata_json, '$.connector_id') = ?""",
+                            (company_id, str(conn_row["connector_id"])),
+                        ).fetchone()
+                        if spend_row and int(spend_row["used"]) >= int(budget_limit):
+                            raise DomainRefused("budget_exceeded")
+
+                    dup = self._conn.execute(
                         """SELECT * FROM gateway_call
                             WHERE company_id = ? AND idempotency_key = ?""",
-                        (company_id, candidate_idemp),
+                        (company_id, eff_idemp),
                     ).fetchone()
-                    if pre_dup is not None:
-                        return _handle_existing_idemp(pre_dup, candidate_idemp)
+                    if dup is not None:
+                        return _handle_existing_idemp(dup, eff_idemp)
 
-                dctx = _ScopedDomainContext(
-                    self._conn, company_id=company_id, domain_name=domain_name
-                )
-                prepare_args = dict(args)
-                if observed_extra:
-                    prepare_args.update(observed_extra)
-                if candidate_idemp and not prepare_args.get("idempotency_key"):
-                    prepare_args["idempotency_key"] = candidate_idemp
-                prepared = spec.prepare(dctx, actor, prepare_args)
-                if prepared.resource_ref != resource_ref and not access.evaluate_grant(
-                    self._conn,
-                    company_id,
-                    actor.principal_id,
+                    run_ctx = (
+                        inbox.get_active_run_context(
+                            self._conn, company_id, actor.run_id
+                        )
+                        if actor.kind == "agent" and actor.run_id
+                        else None
+                    )
+                    self._insert_gateway_call_row(
+                        company_id=company_id,
+                        call_id=call_id,
+                        actor=actor,
+                        action=spec.action,
+                        resource_ref=prepared.resource_ref,
+                        decision="allow",
+                        effect_state="prepared",
+                        dispatch_count=0,
+                        idempotency_key=eff_idemp,
+                        connector_id=str(conn_row["connector_id"]),
+                        correlation_id=(
+                            str(run_ctx["correlation_id"])
+                            if run_ctx is not None
+                            else None
+                        ),
+                        causation_id=(
+                            str(run_ctx["event_id"]) if run_ctx is not None else None
+                        ),
+                        loop_depth=(
+                            int(run_ctx["loop_depth"]) if run_ctx is not None else 0
+                        ),
+                        args=args,
+                        response=None,
+                        now_ns=now_ns,
+                    )
+                    # Register in-flight atomically inside Boundary A's write_tx (under _db_lock)
+                    # so concurrent reconcile_outbox() never snapshots this live prepared row
+                    # without seeing call_id in _in_flight_external_calls.
+                    self._in_flight_external_calls.add(call_id)
+                    external_in_flight = True
+                    connector_cfg = dict(conn_row)
+            except AuthorizationRefused as exc:
+                return self._fail_and_audit(
+                    actor,
                     spec.action,
-                    prepared.resource_ref,
-                    now_ns=now_ns,
-                ):
-                    raise AuthorizationRefused(
-                        f"No active Grant covers ({spec.action}, {prepared.resource_ref})"
-                    )
-                eff_idemp = candidate_idemp or prepared.idempotency_key
-                conn_row = self._conn.execute(
-                    """SELECT * FROM connector
-                        WHERE company_id = ? AND plugin_name = ? AND environment = ? AND status = 'active'""",
-                    (company_id, spec.connector_plugin, prepared.environment),
-                ).fetchone()
-                if conn_row is None:
-                    raise DomainRefused(
-                        f"No active connector for ({spec.connector_plugin}, {prepared.environment})"
-                    )
-                connector = self._resolve_connector_instance(
-                    company_id=company_id,
-                    connector_id=str(conn_row["connector_id"]),
-                    plugin_name=spec.connector_plugin,
-                    environment=prepared.environment,
-                )
-                if connector is None:
-                    raise DomainRefused(
-                        f"Connector plugin not registered for ({spec.connector_plugin}, {prepared.environment})"
-                    )
-                budget_limit = conn_row["budget_limit_minor"]
-                if budget_limit is not None:
-                    spend_row = self._conn.execute(
-                        """SELECT COALESCE(SUM(ABS(amount_minor)), 0) AS used
-                             FROM journal
-                            WHERE company_id = ?
-                              AND entry_kind = 'connector_fee'
-                              AND amount_minor > 0
-                              AND json_extract(metadata_json, '$.connector_id') = ?""",
-                        (company_id, str(conn_row["connector_id"])),
-                    ).fetchone()
-                    if spend_row and int(spend_row["used"]) >= int(budget_limit):
-                        raise DomainRefused("budget_exceeded")
-
-                dup = self._conn.execute(
-                    """SELECT * FROM gateway_call
-                        WHERE company_id = ? AND idempotency_key = ?""",
-                    (company_id, eff_idemp),
-                ).fetchone()
-                if dup is not None:
-                    return _handle_existing_idemp(dup, eff_idemp)
-
-                run_ctx = (
-                    inbox.get_active_run_context(self._conn, company_id, actor.run_id)
-                    if actor.kind == "agent" and actor.run_id
-                    else None
-                )
-                self._insert_gateway_call_row(
-                    company_id=company_id,
-                    call_id=call_id,
-                    actor=actor,
-                    action=spec.action,
-                    resource_ref=prepared.resource_ref,
-                    decision="allow",
-                    effect_state="prepared",
-                    dispatch_count=0,
-                    idempotency_key=eff_idemp,
-                    connector_id=str(conn_row["connector_id"]),
-                    correlation_id=(
-                        str(run_ctx["correlation_id"]) if run_ctx is not None else None
-                    ),
-                    causation_id=(
-                        str(run_ctx["event_id"]) if run_ctx is not None else None
-                    ),
-                    loop_depth=(
-                        int(run_ctx["loop_depth"]) if run_ctx is not None else 0
-                    ),
-                    args=args,
-                    response=None,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="policy_denied",
+                    decision="deny",
+                    message=str(exc),
                     now_ns=now_ns,
                 )
-                connector_cfg = dict(conn_row)
-        except AuthorizationRefused as exc:
-            return self._fail_and_audit(
-                actor,
-                spec.action,
-                call_id,
-                resource_ref,
-                args,
-                code="policy_denied",
-                decision="deny",
-                message=str(exc),
-                now_ns=now_ns,
-            )
-        except (ConflictRefused, sqlite3.IntegrityError) as exc:
-            return self._fail_and_audit(
-                actor,
-                spec.action,
-                call_id,
-                resource_ref,
-                args,
-                code="conflict",
-                decision="error",
-                message=str(exc),
-                now_ns=now_ns,
-            )
-        except DomainRefused as exc:
-            code: GatewayErrorCode = (
-                "budget_exceeded" if str(exc) == "budget_exceeded" else "invalid_args"
-            )
-            return self._fail_and_audit(
-                actor,
-                spec.action,
-                call_id,
-                resource_ref,
-                args,
-                code=code,
-                decision="forbid" if code == "budget_exceeded" else "error",
-                message=str(exc),
-                now_ns=now_ns,
-            )
+            except (ConflictRefused, sqlite3.IntegrityError) as exc:
+                return self._fail_and_audit(
+                    actor,
+                    spec.action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code="conflict",
+                    decision="error",
+                    message=str(exc),
+                    now_ns=now_ns,
+                )
+            except DomainRefused as exc:
+                code: GatewayErrorCode = (
+                    "budget_exceeded"
+                    if str(exc) == "budget_exceeded"
+                    else "invalid_args"
+                )
+                return self._fail_and_audit(
+                    actor,
+                    spec.action,
+                    call_id,
+                    resource_ref,
+                    args,
+                    code=code,
+                    decision="forbid" if code == "budget_exceeded" else "error",
+                    message=str(exc),
+                    now_ns=now_ns,
+                )
 
-        # Boundary B + C: Keep call_id tracked in _in_flight_external_calls until Boundary C
-        # (or outcome_unknown recording) completes so concurrent reconcile_outbox never races.
-        try:
+            # Boundary B + C: call_id is already tracked in _in_flight_external_calls from
+            # Boundary A until Boundary C (or outcome_unknown recording) completes.
             with self._write_tx():
-                self._in_flight_external_calls.add(call_id)
                 gate_now = time_ns()
                 gate_denied = self._revalidate_execution_gate_locked(
                     actor=actor,
@@ -2451,8 +2465,9 @@ class CompanyGateway:
                 ext_result=ext_result,
             )
         finally:
-            with self._db_lock:
-                self._in_flight_external_calls.discard(call_id)
+            if external_in_flight:
+                with self._db_lock:
+                    self._in_flight_external_calls.discard(call_id)
 
     def _settle_external_call(
         self,
