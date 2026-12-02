@@ -1,6 +1,6 @@
 # Execute an Isolated Agent Shift
 
-Document Class: **Normative Feature Intent (v2)** · [Agent Harness](../README.md) · [System Specification (`SPEC.md §9`)](../../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Development Lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Agent Harness](../README.md) · [System Specification (`SPEC.md §9`)](../../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
 Primary Capability: [Claim Duties & Execute Isolated Shifts](../../../../capabilities.md#judgment).
 

@@ -1,8 +1,8 @@
-# Sourdough Development Roadmap (v2)
+# Sourdough Development Roadmap
 
-Document Class: **Normative Delivery Roadmap (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Product Intent](../intent.md) · [Work Packages](work-packages.md) · [Feature Boundaries](feature-boundaries.md)
+Document Class: **Normative Delivery Roadmap** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Product Intent](../intent.md) · [Work Packages](work-packages.md) · [Feature Boundaries](feature-boundaries.md)
 
-This roadmap defines the phased engineering and qualification sequence for Sourdough v2. Every phase is gated by falsifiable verification evidence rather than documentation completion or successful builds ([SPEC.md §10](../SPEC.md#10-falsifiable-qualification-matrix--phased-delivery)).
+This roadmap defines the phased engineering and qualification sequence for Sourdough. Every phase is gated by falsifiable verification evidence rather than documentation completion or successful builds ([SPEC.md §10](../SPEC.md#10-falsifiable-qualification-matrix--phased-delivery)).
 
 ---
 
@@ -41,6 +41,6 @@ Once the isolated 5-port runtime passes Phase 2 live canaries, business-domain q
 
 ---
 
-## 4. Historical v1 Delivery Provenance
+## 4. Historical Delivery Provenance
 
-Pre-v2 convergence records (`baseline-v1.1.sha256` through `baseline-v1.9.sha256` and `docs/engineering/flow-*/spec.md`) remain unmodified in the repository as immutable historical audit records and MUST NOT be overwritten retroactively. Normative engineering work proceeds strictly under this v2 roadmap and [SPEC.md](../SPEC.md).
+Prior baseline convergence records (`baseline-v1.1.sha256` through `baseline-v1.9.sha256` and `docs/engineering/flow-*/spec.md`) remain unmodified in the repository as immutable historical audit records and MUST NOT be overwritten retroactively. Normative engineering work proceeds strictly under this roadmap and [SPEC.md](../SPEC.md).

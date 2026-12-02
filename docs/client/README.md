@@ -1,6 +1,6 @@
 # U1 · Optional Board Client
 
-Document Class: **Normative Presentation Tier Index (v2)** · [System Specification (`SPEC.md ADR-07`)](../SPEC.md#adr-07-headless-control-plane-api-first-presentation-tier-deferred) · [Documentation Index](../README.md) · [Client Architecture](architecture.md) · [Client Build Contract](build.md) · [Usage Scenarios](scenarios.md) · [Glossary](../glossary.md)
+Document Class: **Normative Presentation Tier Index** · [System Specification (`SPEC.md ADR-07`)](../SPEC.md#adr-07-headless-control-plane-api-first-presentation-tier-deferred) · [Documentation Index](../README.md) · [Client Architecture](architecture.md) · [Client Build Contract](build.md) · [Usage Scenarios](scenarios.md) · [Glossary](../glossary.md)
 
 The **Board Client** (`apps/client/`) is an optional, strictly decoupled presentation tier consuming versioned Control Plane APIs (`sourdough-server`). It owns ephemeral UI interaction state only—never read-model truth, credentials, or command authority. Autonomous company operation, isolated shift execution, reconciliation, and crash recovery MUST run completely with the client uninstalled or disconnected (`ADR-07`).
 

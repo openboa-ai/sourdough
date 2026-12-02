@@ -1,6 +1,6 @@
 # Sourdough Documentation Index
 
-Document Class: **Canonical Navigation Map (v2)** · Start with **[System Specification (`SPEC.md`)](SPEC.md)** and **[Product & System Intent (`intent.md`)](intent.md)**.
+Document Class: **Canonical Navigation Map** · Start with **[System Specification (`SPEC.md`)](SPEC.md)** and **[Product & System Intent (`intent.md`)](intent.md)**.
 
 ---
 
@@ -41,7 +41,7 @@ Sourdough
 ## 3. Structural Views, Capabilities & Engineering Plans
 
 - **Architecture & Domain Atlases:** [Eight Architecture Views](views.md) · [Capability & Situation Catalog](capabilities.md) · [Company, Employee & Trading Operating Model](company-agent-quant.md)
-- **Engineering & Delivery:** [Development Roadmap (v2)](engineering/development-roadmap.md) · [Work Packages](engineering/work-packages.md) · [Feature Boundaries](engineering/feature-boundaries.md) · [Responsibility Audit](engineering/responsibility-audit.md) · [Development Lifecycle](engineering/lifecycle.md)
+- **Engineering & Delivery:** [Development Roadmap](engineering/development-roadmap.md) · [Work Packages](engineering/work-packages.md) · [Feature Boundaries](engineering/feature-boundaries.md) · [Responsibility Audit](engineering/responsibility-audit.md) · [Development Lifecycle](engineering/lifecycle.md)
 
 ---
 
@@ -51,7 +51,7 @@ Sourdough
 <a id="build-and-evidence-order"></a>
 <a id="delivery-priorities"></a>
 
-> **Precedence Rule:** Subsystem specifications below define domain business semantics and acceptance trials. Wherever a pre-v2 subsystem draft conflicts with runtime isolation, storage schema, repository custody, secret custody, or ingress transport, **[`SPEC.md`](SPEC.md)** governs.
+> **Precedence Rule:** Subsystem specifications below define domain business semantics and acceptance trials. Wherever an older subsystem draft conflicts with runtime isolation, storage schema, repository custody, secret custody, or ingress transport, **[`SPEC.md`](SPEC.md)** governs.
 
 - **Company Systems (`docs/company/`):** [Company Overview](company/README.md) · [Common Systems Index](company/systems/README.md) · [Trading / Quant Domain Profile](company/profiles/quant/README.md)
 - **Employee & Agent (`docs/employee/`):** [Employee Overview](employee/README.md) · [Agent Overview](employee/agent/README.md) · [Configuration](employee/agent/configuration/README.md) · [Desk](employee/agent/desk/README.md) · [Harness](employee/agent/harness/README.md) · [Learning](employee/agent/learning/README.md)
@@ -62,4 +62,4 @@ Sourdough
 
 ## 5. Historical Change Records
 
-Immutable per-change engineering records under `docs/engineering/flow-*/spec.md`, `docs/engineering/repository-bootstrap/spec.md`, and `docs/engineering/baseline-v1.*.sha256` are retained as historical audit provenance for prior v1 delivery milestones and are superseded as normative architecture by **[`SPEC.md`](SPEC.md)**.
+Immutable per-change engineering records under `docs/engineering/flow-*/spec.md`, `docs/engineering/repository-bootstrap/spec.md`, and `docs/engineering/baseline-v1.*.sha256` are retained as historical audit provenance for prior engineering milestones and are superseded as normative architecture by **[`SPEC.md`](SPEC.md)**.

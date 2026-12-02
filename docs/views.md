@@ -1,6 +1,6 @@
 # Sourdough Architecture Atlas: Eight Views
 
-Document Class: **Normative Architecture Views (v2)** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md#system-hierarchy) · [Capability Catalog](capabilities.md) · [Worked Paper-Fund Walkthrough](acceptance/hired-agent-continuity/paper-walkthrough.md)
+Document Class: **Normative Architecture Views** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md#system-hierarchy) · [Capability Catalog](capabilities.md) · [Worked Paper-Fund Walkthrough](acceptance/hired-agent-continuity/paper-walkthrough.md)
 
 Each operational scenario MUST be analyzed at three distinct strata: **Domain Semantics** (`Company` and `Employee` accountability), **Platform Systems** (Core Company OS and `Agent` execution planes), and **Optional Business Domains & Verification Fixtures** (pluggable `DomainPlugin` rules and test oracles). The eight views below represent analytical lenses over one authoritative specification ([SPEC.md](SPEC.md)), not separate requirement owners.
 

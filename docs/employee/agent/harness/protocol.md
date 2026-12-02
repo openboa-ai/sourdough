@@ -1,6 +1,6 @@
 # Agent Harness & Shift Execution Protocol
 
-Document Class: **Normative Protocol Specification (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../../../SPEC.md) · [Architecture Overview](../../../architecture.md) · [Implementation Architecture](../../../engineering/implementation-architecture.md)
+Document Class: **Normative Protocol Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../../../SPEC.md) · [Architecture Overview](../../../architecture.md) · [Implementation Architecture](../../../engineering/implementation-architecture.md)
 
 The **Agent Harness** (`AgentRunner` + thin CLI/HTTP adapters + `SandboxRuntime`) executes each claimed `Inbox` shift across an isolated Execution Plane while preserving Control Plane authority, monotonic generation fencing, zero-secret confinement, and durable settlement.
 

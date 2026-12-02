@@ -1,6 +1,6 @@
 # Feature Purpose, Ownership Boundaries & Observable Outcomes
 
-Document Class: **Normative Boundary Inventory (v2)** · [System Specification (`SPEC.md`)](../SPEC.md) · [Documentation Index](../README.md#system-hierarchy) · [Capability Catalog](../capabilities.md) · [Design Conventions](../conventions.md)
+Document Class: **Normative Boundary Inventory** · [System Specification (`SPEC.md`)](../SPEC.md) · [Documentation Index](../README.md#system-hierarchy) · [Capability Catalog](../capabilities.md) · [Design Conventions](../conventions.md)
 
 This inventory maps each feature intent and runtime port to its authoritative owner, enforcement boundary, and observable outcome. Authoritative requirements reside in [SPEC.md](../SPEC.md) and each linked `intent.md` / `spec.md`. Rows in this table MUST NOT introduce parallel writers or override linked specifications.
 

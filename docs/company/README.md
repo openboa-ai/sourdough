@@ -1,6 +1,6 @@
 # Company (Domain Core)
 
-Document Class: **Normative Domain Overview (v2)** · [System Specification (`SPEC.md §5`)](../SPEC.md#5-core-company-os-primitives--authoritative-schema) · [Employee](../employee/README.md) · [Capability Catalog](../capabilities.md) · [Implementing Systems](systems/README.md)
+Document Class: **Normative Domain Overview** · [System Specification (`SPEC.md §5`)](../SPEC.md#5-core-company-os-primitives--authoritative-schema) · [Employee](../employee/README.md) · [Capability Catalog](../capabilities.md) · [Implementing Systems](systems/README.md)
 
 The **Company** is the persistent institutional entity realized in Plane 1 (`Control Plane`, `sourdough-server`). It permanently owns the `Company Charter`, principal identities, single-grant RBAC policies, fail-closed `Pause` holds, durable `Artifact`s, double-entry corporate `Ledger`, and external obligations. The `Board` sets direction and delegates limits; autonomous employees execute shifts unattended with zero client connectivity.
 

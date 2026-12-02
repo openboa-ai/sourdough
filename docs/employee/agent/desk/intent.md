@@ -1,6 +1,6 @@
 # Reopen an Agent's Personal Desk & Publish Selected Outputs
 
-Document Class: **Normative Feature Intent (v2)** · [Agent Desk](README.md) · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Agent Desk](README.md) · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
 Primary Capability: [Persist Personal `/desk` & Collaborate on Shared `/workspace`](../../../capabilities.md#collaboration).
 

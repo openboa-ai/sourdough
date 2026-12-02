@@ -1,6 +1,6 @@
 # Hydrate & Sync a Single-Writer Remote `/desk`
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Agent Desk & RepoStore Orchestration` (`src/sourdough/runtime/repos/`, `src/sourdough/agent/desk.py`, `src/sourdough/company/memory_index.py`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Agent Desk & RepoStore Orchestration` (`src/sourdough/runtime/repos/`, `src/sourdough/agent/desk.py`, `src/sourdough/company/memory_index.py`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.3, §8`)](../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 

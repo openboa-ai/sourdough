@@ -1,6 +1,6 @@
 # Gate, Adopt & Quarantine-Rollback Procedural Methods
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Method Evaluation & Promotion Gate`
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Method Evaluation & Promotion Gate`
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §8`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

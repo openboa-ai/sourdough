@@ -1,6 +1,6 @@
 # Register a Versioned Runtime Adapter Manifest
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Adapter Registry` (`src/sourdough/agent/adapters/`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Adapter Registry` (`src/sourdough/agent/adapters/`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.2, §6.4`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

@@ -1,6 +1,6 @@
 # Settle Shift Outputs, `/desk` Sync & Corporate Ledger
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Shift Orchestrator & Settlement` (`src/sourdough/agent/runner.py`, `src/sourdough/company/dispatcher.py`, `src/sourdough/company/ledger.py`, `src/sourdough/company/memory_index.py`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Shift Orchestrator & Settlement` (`src/sourdough/agent/runner.py`, `src/sourdough/company/dispatcher.py`, `src/sourdough/company/ledger.py`, `src/sourdough/company/memory_index.py`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §8, §9`)](../../../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

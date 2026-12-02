@@ -1,6 +1,6 @@
 # Three-Tier Trading Execution Boundary
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Trading DomainPlugin & Control Plane Boundary`
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Trading DomainPlugin & Control Plane Boundary`
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §5, ADR-01`)](../../../SPEC.md) · [Projections](../projections/spec.md) · [Commands & Events](../commands-and-events/spec.md) · [Development Lifecycle](../../../engineering/lifecycle.md)
 

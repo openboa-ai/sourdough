@@ -1,6 +1,6 @@
 # Consume the Control Plane API
 
-Document Class: **Normative Feature Intent (v2)** · [Board Client](../README.md) · [Client Architecture](../architecture.md) · [System Specification (`SPEC.md §6.4, §7, ADR-07`)](../../SPEC.md) · [Development Lifecycle](../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Board Client](../README.md) · [Client Architecture](../architecture.md) · [System Specification (`SPEC.md §6.4, §7, ADR-07`)](../../SPEC.md) · [Development Lifecycle](../../engineering/lifecycle.md)
 
 Primary Capability: [Establish Governance, Configuration & Inspection](../../capabilities.md#mandate).
 

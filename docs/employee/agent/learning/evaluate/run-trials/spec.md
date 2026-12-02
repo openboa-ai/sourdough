@@ -1,6 +1,6 @@
 # Execute Out-of-Band Sealed Judgment Trials
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Offline Evaluation Runner`
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Offline Evaluation Runner`
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

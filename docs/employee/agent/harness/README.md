@@ -1,6 +1,6 @@
 # A1 · Agent Harness & Runtime Adapters
 
-Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §6, §9`)](../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Documentation Index](../../../README.md#system-hierarchy) · [Development Lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Subsystem Index** · [System Specification (`SPEC.md §6, §9`)](../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Documentation Index](../../../README.md#system-hierarchy) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
 **Authoritative Scope:** Verifies an `Agent`'s immutable execution profile against registered adapter capabilities, orchestrates the 10-step Shift state machine across `SandboxRuntime` (Plane 3), `RepoStore` (Plane 4), and `Unified ASGI Ingress` (Port 3), enforces generation fencing and synchronous token revocation, and settles sessions, CQRS FTS5 indexing, and corporate ledger costs. The harness MUST NOT rebind an existing `Agent` or bypass `CompanyGateway` admission.
 

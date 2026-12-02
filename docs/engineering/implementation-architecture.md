@@ -1,8 +1,8 @@
 # Implementation Architecture
 
-Document Class: **Normative Implementation Specification (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Architecture Overview](../architecture.md) · [Glossary](../glossary.md)
+Document Class: **Normative Implementation Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Architecture Overview](../architecture.md) · [Glossary](../glossary.md)
 
-This document maps [SPEC.md](../SPEC.md) onto Sourdough's Python package boundaries, immutable OCI packaging layout (`deploy/`), hash-locked supply-chain dependencies, storage transaction discipline, and retired pre-v2 mechanisms.
+This document maps [SPEC.md](../SPEC.md) onto Sourdough's Python package boundaries, immutable OCI packaging layout (`deploy/`), hash-locked supply-chain dependencies, storage transaction discipline, and retired legacy mechanisms.
 
 ---
 
@@ -110,15 +110,15 @@ Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation 
 
 ---
 
-## 5. Retired Pre-v2 Mechanisms & Architectural Replacements
+## 5. Retired Legacy Mechanisms & Architectural Replacements
 
 Consolidating isolation, repository custody, secret custody, and ingress into five pluggable infrastructure ports permanently retires legacy host-coupled mechanisms:
 
-| Retired Pre-v2 Mechanism | Authoritative v2 Replacement | Governing ADR |
+| Retired Legacy Mechanism | Authoritative Replacement | Governing ADR |
 |---|---|---|
 | Per-run `AF_UNIX` `UdsGatewayBridgeServer` & `mcp_bridge.py` stdio relay | Single per-instance Unified ASGI Ingress (`gateway_http.py`: `/v1/gateway/*`, `/mcp`, `/v1/llm/*`) | `ADR-05` |
 | Per-adapter OS confinement (Seatbelt `.sb` generation, `_UdsToTcpRelayServer` in `gemini_cli.py`, TOML path restrictions in `codex_cli.py`) | Kernel-enforced `SandboxRuntime` (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback) | `ADR-03` |
 | `.harness/` nested inside `/desk` & `.harness/versions/` file-copy snapshots | Physical `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<id>/`) + remote Git `RepoStore` (`rollback(target_sha)`) | `ADR-04` |
 | Hardcoded `~/Library/Application Support/Sourdough` & global OS Keychain service name | Mounted `SOURDOUGH_DATA_DIR` (`/data`) + pluggable `SecretStore` (`/run/secrets/*`, Env, Scoped Keychain, KMS) | `ADR-02`, `ADR-06` |
 | Custom userspace filesystem policing, `scope_manifest.json`, quarantine folders, or polling watchdogs | Kernel/container confinement in `SandboxRuntime` + Single-Writer `/desk` + `RepoMountSpec.access = "ro"` when restricted | `ADR-03`, `ADR-04` |
-| Monolithic `52`-table v1 schema, `WorkKernel`, `DutyRegistry`, `work_items`/`work_runs`, and `NautilusTrader` host coupling | 7-Primitive / 16-`STRICT`-table Core Company OS (`inbox`, `timer`, `event`, `subscription`, `gateway_call`) + declarative `DomainPlugin` packs | `ADR-01` |
+| Monolithic `52`-table legacy schema, `WorkKernel`, `DutyRegistry`, `work_items`/`work_runs`, and `NautilusTrader` host coupling | 7-Primitive / 16-`STRICT`-table Core Company OS (`inbox`, `timer`, `event`, `subscription`, `gateway_call`) + declarative `DomainPlugin` packs | `ADR-01` |

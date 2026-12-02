@@ -1,6 +1,6 @@
 # Publish a Bounded Private Selection or Shared `/workspace` Change
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Gateway Publication & Workspace Service` (`src/sourdough/company/gateway_core_handlers.py`, `src/sourdough/company/interactions.py`, `src/sourdough/runtime/repos/`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Gateway Publication & Workspace Service` (`src/sourdough/company/gateway_core_handlers.py`, `src/sourdough/company/interactions.py`, `src/sourdough/runtime/repos/`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §5, §8`)](../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 

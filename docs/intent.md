@@ -1,6 +1,6 @@
 # Sourdough Product & System Intent (`intent.md`)
 
-Document Class: **Normative Product Intent (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Architecture Overview](architecture.md) · [Documentation Index](README.md) · [Glossary](glossary.md) · [Development Lifecycle](engineering/lifecycle.md)
+Document Class: **Normative Product Intent** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Architecture Overview](architecture.md) · [Documentation Index](README.md) · [Glossary](glossary.md) · [Development Lifecycle](engineering/lifecycle.md)
 
 ---
 

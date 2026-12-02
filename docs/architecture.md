@@ -1,6 +1,6 @@
 # Sourdough System Architecture Overview
 
-Document Class: **Normative Architecture Summary (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Product Intent](intent.md) · [Implementation Architecture](engineering/implementation-architecture.md) · [Glossary](glossary.md)
+Document Class: **Normative Architecture Summary** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Product Intent](intent.md) · [Implementation Architecture](engineering/implementation-architecture.md) · [Glossary](glossary.md)
 
 This document summarizes Sourdough's structural planes, port boundaries, and ownership invariants. Authoritative wire contracts, Architectural Decision Records (`ADR-01`..`ADR-07`), normative requirements (`REQ-*`), and recovery state machines reside in [SPEC.md](SPEC.md).
 

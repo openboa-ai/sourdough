@@ -1,6 +1,6 @@
 # Core Company Systems (Industry-Neutral OS)
 
-Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §5`)](../../SPEC.md#5-core-company-os-primitives--authoritative-schema) · [Company](../README.md) · [Glossary](../../glossary.md)
+Document Class: **Normative Subsystem Index** · [System Specification (`SPEC.md §5`)](../../SPEC.md#5-core-company-os-primitives--authoritative-schema) · [Company](../README.md) · [Glossary](../../glossary.md)
 
 Core Company Systems implement Sourdough's **7-Primitive / 16-`STRICT`-table** industry-neutral operating system inside Plane 1 (`Control Plane`). All subsystems execute within one `Single-Writer ACID Actor` boundary (`ADR-01`) and MUST function completely without any optional `DomainPlugin` installed.
 

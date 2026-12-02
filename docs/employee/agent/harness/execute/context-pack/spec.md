@@ -1,6 +1,6 @@
 # Stage Bounded Shift Context, Projected Files & SDK
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Shift Context & Projection Builder` (`src/sourdough/agent/desk.py`, `src/sourdough/agent/runner.py`, `src/sourdough/runtime/codemode.py`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Shift Context & Projection Builder` (`src/sourdough/agent/desk.py`, `src/sourdough/agent/runner.py`, `src/sourdough/runtime/codemode.py`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.4, §8, §9`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

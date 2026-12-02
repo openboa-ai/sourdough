@@ -1,6 +1,6 @@
 # Sourdough Capability & Situation Catalog
 
-Document Class: **Normative Capability Index (v2)** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md#system-hierarchy) · [Eight Architecture Views](views.md) · [Design Conventions](conventions.md)
+Document Class: **Normative Capability Index** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md#system-hierarchy) · [Eight Architecture Views](views.md) · [Design Conventions](conventions.md)
 
 For organizational flows spanning hiring, shift execution, collaboration, trading, recovery, learning, net return, and offboarding, see the [Company, Employee & Trading Operating Model](company-agent-quant.md). Each operational family below indexes the owning intents and specifications without duplicating their normative rules.
 

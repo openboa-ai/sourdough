@@ -1,6 +1,6 @@
 # Qualify Distinct Agents Across Conforming Adapters
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Runtime Integration Qualification` (`src/sourdough/agent/`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Runtime Integration Qualification` (`src/sourdough/agent/`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §9, §10`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

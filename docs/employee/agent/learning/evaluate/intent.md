@@ -1,6 +1,6 @@
 # Evaluate Agent Judgment Independently of Ex-Post Outcomes
 
-Document Class: **Normative Feature Intent (v2)** · [Agent Learning](../README.md) · [System Specification (`SPEC.md`)](../../../../SPEC.md) · [Development Lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Agent Learning](../README.md) · [System Specification (`SPEC.md`)](../../../../SPEC.md) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
 Primary Capability: [Consolidate Memory & Improve Procedural Methods](../../../../capabilities.md#learning).
 

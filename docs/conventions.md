@@ -1,6 +1,6 @@
 # Specification & Design Conventions
 
-Document Class: **Normative Engineering Standard (v2)** · [System Specification (`SPEC.md`)](SPEC.md) · [Glossary](glossary.md) · [Architecture Overview](architecture.md) · [Development Lifecycle](engineering/lifecycle.md)
+Document Class: **Normative Engineering Standard** · [System Specification (`SPEC.md`)](SPEC.md) · [Glossary](glossary.md) · [Architecture Overview](architecture.md) · [Development Lifecycle](engineering/lifecycle.md)
 
 These rules govern every architecture document, feature intent, change specification, diagram, wire contract, and acceptance scenario across the repository.
 
@@ -25,6 +25,7 @@ Every document and API MUST preserve the vocabulary boundary defined in [Glossar
 - **Domain Layer Terms** (`Company`, `Board`, `Principal`, `Employee`/`Agent`, `Role`, `Grant`, `Pause`, `Desk`, `Workspace`, `Shift`, `Inbox`, `Channel`, `Message`, `Approval`, `Artifact`, `Ledger`, `Charter`, `Domain`) describe organizational ownership, accountability, and governance.
 - **Systems & Infrastructure Terms** (`Control Plane`, `Orchestration Plane`, `Execution Plane`, `Repository Plane`, `Immutable OCI Artifact`, `Externalized Configuration`, `Zero Ambient Host State`, `Multi-Instance Isolation`, `Environment Parity`, `SandboxRuntime`, `RepoStore`, `StateStore`, `SecretStore`, `Capability Gateway`, `Unified ASGI Ingress`, `Code Mode`, `CQRS Derived Read-Model`, `Transactional Outbox`, `Fail-Closed`) describe execution, isolation, storage, and transport mechanisms.
 - **No Informal Deployment Modes:** Specifications and schemas MUST NOT introduce application-level environment enums (`prod`/`dev`) to compensate for missing externalized configuration or packaging boundaries (`ADR-02`).
+- **No Pre-Release Architecture Versioning:** Prior to the first official release, specifications describe one evolving canonical architecture and MUST NOT attach arbitrary revision labels (`v1`, `v2`, `pre-v2`) to architecture documents or headings. Version numbers are reserved strictly for third-party libraries (e.g., `Pydantic v2`), syntax keywords, or explicit wire contract identifiers.
 
 ---
 

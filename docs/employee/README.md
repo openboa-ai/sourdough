@@ -1,6 +1,6 @@
 # Employee (Domain Accountability Model)
 
-Document Class: **Normative Domain Overview (v2)** · [System Specification (`SPEC.md`)](../SPEC.md) · [Company](../company/README.md) · [Capability Catalog](../capabilities.md) · [Software Realization: Agent](agent/README.md)
+Document Class: **Normative Domain Overview** · [System Specification (`SPEC.md`)](../SPEC.md) · [Company](../company/README.md) · [Capability Catalog](../capabilities.md) · [Software Realization: Agent](agent/README.md)
 
 An **Employee** is an organizational participant who accepts duties, exercises bounded judgment within delegated `Grant`s, and answers for outcomes. A `Role` describes standing responsibility; it NEVER confers authorization. The `Company` retains permanent custody of all assets, repositories, accounting books, and unresolved external obligations.
 

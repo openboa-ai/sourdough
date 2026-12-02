@@ -1,6 +1,6 @@
 # A2 · Agent Desk & Workspace Custody
 
-Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Documentation Index](../../../README.md#system-hierarchy) · [Glossary](../../../glossary.md)
+Document Class: **Normative Subsystem Index** · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Documentation Index](../../../README.md#system-hierarchy) · [Glossary](../../../glossary.md)
 
 **Authoritative Scope:** Governs Single-Writer remote Git `/desk` working trees (`RepoStore`), physical separation of `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<agent_id>/`), CQRS derived FTS5 `MemoryIndex` synchronization, explicit copy-on-publish to shared company `Artifact`s, and shared `/workspace` feature-branch collaboration. Company custody survives container loss and host migration.
 

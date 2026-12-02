@@ -1,6 +1,6 @@
 # Compose an Immutable Execution Profile
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Agent Configuration` (`src/sourdough/runtime/config.py`, `src/sourdough/agent/`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Agent Configuration` (`src/sourdough/runtime/config.py`, `src/sourdough/agent/`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md`)](../../../../SPEC.md) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 

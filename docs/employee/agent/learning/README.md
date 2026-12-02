@@ -1,6 +1,6 @@
 # A3 · Agent Learning, Consolidation & Evaluation
 
-Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Documentation Index](../../../README.md#system-hierarchy) · [Development Lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Subsystem Index** · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Documentation Index](../../../README.md#system-hierarchy) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
 **Authoritative Scope:** Governs asynchronous memory consolidation shifts (`system:dream_due` via standard `SandboxRuntime` + `RepoStore`), evidence-backed procedural candidate distillation (`ADD` / `PATCH` / `DEPRECATE`), physically isolated held-out judgment evaluation, three-stage pre-commit gating (`pass^k`), audience-scoped adoption, and contamination-safe lineage DAG quarantine rollback. This subsystem MUST NOT mutate model weights, bypass `CompanyGateway` authority, or alter authoritative ledger records.
 
