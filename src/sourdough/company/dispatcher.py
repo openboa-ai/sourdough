@@ -755,6 +755,7 @@ class CompanyDispatcher:
             dream_preempt_thread.start()
 
         outcome: RunOutcome | None = None
+        desk: DeskHandle | None = None
         pre_shift_digests: dict[str, str] | None = (
             desk_fs.snapshot_memory_digests(desk_path)
             if desk_path is not None and item.topic != "system:dream_due"
@@ -870,6 +871,26 @@ class CompanyDispatcher:
                     cost_minor=0,
                     error_code="interrupted",
                 )
+            # Reclaim any runaway/oversized/over-quota native writes BEFORE SQLite settlement so disk stays free.
+            if desk_path is not None and item.topic != "system:dream_due":
+                try:
+                    desk_fs.reclaim_excess_native_writes(
+                        desk_path,
+                        pre_shift_digests=pre_shift_digests,
+                        scratch_dir=getattr(desk, "scratch_dir", None)
+                        if desk is not None
+                        else None,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log_scrubbed(
+                        _LOGGER,
+                        logging.WARNING,
+                        "shift_pre_settlement_reclaim_failed",
+                        company_id=self._company_id,
+                        agent_id=item.agent_id,
+                        run_id=item.run_id,
+                        error=str(exc),
+                    )
             settle_ts = now_ns if now_ns is not None else time_ns()
             sibling_interrupted_runs: list[str] = []
             with self._db_lock, write_tx(self._conn):

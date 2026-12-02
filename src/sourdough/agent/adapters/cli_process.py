@@ -20,8 +20,13 @@ DEFAULT_SHIFT_TIMEOUT_SECONDS = 300.0
 MIN_SHIFT_TIMEOUT_SECONDS = 10.0
 MAX_SHIFT_TIMEOUT_SECONDS = 900.0
 SHIFT_TIMEOUT_ENV_VAR = "SOURDOUGH_SHIFT_TIMEOUT_SECONDS"
-# Kernel RLIMIT_FSIZE cap (16 MiB) preventing size-amplifying commands (fallocate/truncate/dd) from exhausting disk.
-DEFAULT_CLI_MAX_FILE_BYTES = 16 * 1024 * 1024
+# Kernel RLIMIT_FSIZE cap (2 MiB per file) + live process-group aggregate write watchdog
+# preventing single-file or multi-file disk-exhaustion loops from filling the company store.
+DEFAULT_CLI_MAX_FILE_BYTES = 2 * 1024 * 1024
+DEFAULT_CLI_MAX_SHIFT_DELTA_BYTES = 4 * 1024 * 1024
+DEFAULT_CLI_MAX_SHIFT_DELTA_FILES = 256
+DEFAULT_CLI_MAX_AGGREGATE_BYTES = 12 * 1024 * 1024
+DEFAULT_CLI_MAX_AGGREGATE_FILES = 768
 
 
 def resolve_shift_timeout_seconds(explicit: float | None = None) -> float:
@@ -47,11 +52,59 @@ class CliProcessResult:
     stderr_text: str
     interrupted: bool = False
     timed_out: bool = False
+    quota_exceeded: bool = False
     spawn_error: str | None = None
 
     @property
     def stdout_text(self) -> str:
         return "".join(self.stdout_lines)
+
+
+def _measure_watched_paths(paths: Sequence[Path]) -> tuple[int, int]:
+    """Return (total_bytes, total_files) across watched paths without following symlinks."""
+    total_bytes = 0
+    total_files = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    stack: list[Path] = []
+    for raw_p in paths:
+        try:
+            st = os.lstat(raw_p)
+        except OSError:
+            continue
+        if os.path.islink(raw_p):
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in seen_inodes:
+            continue
+        seen_inodes.add(key)
+        if raw_p.is_dir():
+            stack.append(raw_p)
+        else:
+            total_files += 1
+            total_bytes += int(st.st_size)
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    else:
+                        total_files += 1
+                        total_bytes += int(st.st_size)
+        except OSError:
+            continue
+    return total_bytes, total_files
 
 
 def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> None:
@@ -102,8 +155,36 @@ def run_sandboxed_cli_process(
     timeout_seconds: float,
     stdin_text: str | None = None,
     max_file_bytes: int | None = DEFAULT_CLI_MAX_FILE_BYTES,
+    quota_watch_dirs: Sequence[Path] = (),
+    max_shift_delta_bytes: int | None = DEFAULT_CLI_MAX_SHIFT_DELTA_BYTES,
+    max_shift_delta_files: int | None = DEFAULT_CLI_MAX_SHIFT_DELTA_FILES,
+    max_aggregate_bytes: int | None = DEFAULT_CLI_MAX_AGGREGATE_BYTES,
+    max_aggregate_files: int | None = DEFAULT_CLI_MAX_AGGREGATE_FILES,
 ) -> CliProcessResult:
-    """Spawn a CLI subprocess in its own process group with RLIMIT_FSIZE cap, monotonic deadline, and clean teardown."""
+    """Spawn a CLI subprocess in its own process group with RLIMIT_FSIZE, aggregate disk-quota watchdog, and clean teardown."""
+    watched = tuple(p.resolve() for p in quota_watch_dirs)
+    base_bytes, base_files = _measure_watched_paths(watched) if watched else (0, 0)
+
+    def _is_quota_exceeded() -> bool:
+        if not watched:
+            return False
+        cur_bytes, cur_files = _measure_watched_paths(watched)
+        if (
+            max_shift_delta_bytes is not None
+            and (cur_bytes - base_bytes) > max_shift_delta_bytes
+        ):
+            return True
+        if (
+            max_shift_delta_files is not None
+            and (cur_files - base_files) > max_shift_delta_files
+        ):
+            return True
+        if max_aggregate_bytes is not None and cur_bytes > max_aggregate_bytes:
+            return True
+        if max_aggregate_files is not None and cur_files > max_aggregate_files:
+            return True
+        return False
+
     preexec_fn = _build_fsize_preexec(max_file_bytes)
     try:
         proc = subprocess.Popen(
@@ -175,13 +256,18 @@ def run_sandboxed_cli_process(
     t_out.start()
     t_err.start()
 
-    step = 0.05
+    step = 0.005 if watched else 0.05
     interrupted = False
     timed_out = False
+    quota_exceeded = False
     while proc.poll() is None:
         if cancel_event.is_set():
             interrupted = True
             _signal_process_group(proc, signal.SIGTERM)
+            break
+        if _is_quota_exceeded():
+            quota_exceeded = True
+            _signal_process_group(proc, signal.SIGKILL)
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
@@ -196,12 +282,21 @@ def run_sandboxed_cli_process(
         _signal_process_group(proc, signal.SIGKILL)
         proc.wait(timeout=2.0)
 
+    # Final post-exit aggregate quota check (catches ultra-fast loops that finish between watchdog ticks).
+    if not quota_exceeded and _is_quota_exceeded():
+        quota_exceeded = True
+        _signal_process_group(proc, signal.SIGKILL)
+
     # Keep deadline & cancel enforcement active while draining pipes in case surviving
     # descendants inherited stdout/stderr after the direct CLI parent exited.
-    if not interrupted and not timed_out:
+    if not interrupted and not timed_out and not quota_exceeded:
         while t_out.is_alive() or t_err.is_alive():
             if cancel_event.is_set():
                 interrupted = True
+                break
+            if _is_quota_exceeded():
+                quota_exceeded = True
+                _signal_process_group(proc, signal.SIGKILL)
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -209,8 +304,16 @@ def run_sandboxed_cli_process(
                 break
             cancel_event.wait(min(step, remaining))
 
-    if interrupted or timed_out or t_out.is_alive() or t_err.is_alive():
-        _signal_process_group(proc, signal.SIGTERM)
+    if (
+        interrupted
+        or timed_out
+        or quota_exceeded
+        or t_out.is_alive()
+        or t_err.is_alive()
+    ):
+        _signal_process_group(
+            proc, signal.SIGKILL if quota_exceeded else signal.SIGTERM
+        )
         grace_until = time.monotonic() + 0.25
         while (t_out.is_alive() or t_err.is_alive()) and time.monotonic() < grace_until:
             time.sleep(0.02)
@@ -232,11 +335,17 @@ def run_sandboxed_cli_process(
         stderr_text="".join(stderr_chunks),
         interrupted=interrupted,
         timed_out=timed_out,
+        quota_exceeded=quota_exceeded,
     )
 
 
 __all__ = [
     "CliProcessResult",
+    "DEFAULT_CLI_MAX_AGGREGATE_BYTES",
+    "DEFAULT_CLI_MAX_AGGREGATE_FILES",
+    "DEFAULT_CLI_MAX_FILE_BYTES",
+    "DEFAULT_CLI_MAX_SHIFT_DELTA_BYTES",
+    "DEFAULT_CLI_MAX_SHIFT_DELTA_FILES",
     "DEFAULT_SHIFT_TIMEOUT_SECONDS",
     "MAX_SHIFT_TIMEOUT_SECONDS",
     "MIN_SHIFT_TIMEOUT_SECONDS",

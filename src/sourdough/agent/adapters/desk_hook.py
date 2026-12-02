@@ -17,6 +17,8 @@ from typing import Any
 
 _MEMORY_MD_MAX_LINES = 200
 _MEMORY_MD_MAX_BYTES = 24_576
+_MEMORY_CURATED_MAX_FILES = 256
+_MEMORY_CURATED_MAX_BYTES = 4_194_304
 _PROTECTED_PREFIXES = (".git", ".harness", "skills")
 _PROTECTED_EXACT = frozenset({"AGENTS.md", ".gitignore"})
 _DAILY_LOG_RE = re.compile(r"^memory/\d{4}-\d{2}-\d{2}\.md$")
@@ -74,6 +76,45 @@ def _is_protected_path(rel: str, excluded_paths: frozenset[str]) -> str | None:
             "Native Desk writes are restricted to MEMORY.md or canonical "
             "memory/{topics,tasks,procedures}/<slug>.md files."
         )
+    return None
+
+
+def _desk_curated_quota_exceeded(desk_root: Path | None) -> str | None:
+    if desk_root is None or not desk_root.is_dir():
+        return None
+    total_files = 0
+    total_bytes = 0
+    mem_md = desk_root / "MEMORY.md"
+    try:
+        if mem_md.exists() and not mem_md.is_symlink() and mem_md.is_file():
+            total_files += 1
+            total_bytes += int(mem_md.stat().st_size)
+    except OSError:
+        pass
+    for sub in ("topics", "tasks", "procedures"):
+        sub_dir = desk_root / "memory" / sub
+        if not sub_dir.is_dir() or sub_dir.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(sub_dir, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+            for fname in filenames:
+                fp = Path(dirpath) / fname
+                try:
+                    if fp.is_symlink():
+                        continue
+                    st = fp.stat()
+                except OSError:
+                    continue
+                total_files += 1
+                total_bytes += int(st.st_size)
+                if (
+                    total_files > _MEMORY_CURATED_MAX_FILES
+                    or total_bytes > _MEMORY_CURATED_MAX_BYTES
+                ):
+                    return (
+                        "Desk curated memory quota exceeded (max 256 files / 4 MiB); "
+                        "consolidate or remove notes before writing more files."
+                    )
     return None
 
 
@@ -135,6 +176,11 @@ def evaluate_hook_payload(
             "Direct edits to live Desk memory are blocked during read-only/Dream shifts; "
             "use stage.write / stage.delete instead.",
         )
+
+    if is_write or is_shell:
+        quota_reason = _desk_curated_quota_exceeded(desk_root)
+        if quota_reason is not None:
+            return False, quota_reason
 
     if is_shell:
         cmd_text = str(tool_input.get("command") or tool_input.get("cmd") or "")

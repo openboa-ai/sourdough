@@ -2430,6 +2430,169 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_pr221_r9_aggregate_write_quota_watchdog_kills_multifile_loop_and_reclaims_before_settlement(
+        self,
+    ) -> None:
+        """PR #221 R9 Security P1: aggregate Desk write watchdog SIGKILLs multi-file 900KB loops, hook blocks over-quota writes, and dispatcher reclaims before SQLite settlement."""
+        import threading
+
+        from sourdough.agent import (
+            AdapterRegistry,
+            AgentRunner,
+            CodexCliAdapter,
+            LocalDeskHandle,
+        )
+        from sourdough.agent.adapters.cli_process import run_sandboxed_cli_process
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.company import CompanyDispatcher, events, inbox
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            desk = root / "desk_direct"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+
+            # 1. Watchdog stops a multi-file 900KB loop (even though each file < 1 MiB RLIMIT_FSIZE!).
+            loop_script = (
+                "import time\n"
+                "from pathlib import Path\n"
+                f"d = Path({str((desk / 'memory' / 'topics').resolve())!r})\n"
+                "payload = b'A' * 900_000\n"
+                "for i in range(20):\n"
+                "    (d / f'fill-{i:02d}.md').write_bytes(payload)\n"
+                "    time.sleep(0.01)\n"
+            )
+            res = run_sandboxed_cli_process(
+                [sys.executable, "-c", loop_script],
+                cwd=desk,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                cancel_event=threading.Event(),
+                timeout_seconds=10.0,
+                max_file_bytes=1_048_576,
+                quota_watch_dirs=(desk / "memory",),
+                max_shift_delta_bytes=2 * 1024 * 1024,
+            )
+            self.assertTrue(res.quota_exceeded)
+            created_files = list((desk / "memory" / "topics").glob("fill-*.md"))
+            # Stopped early by SIGKILL watchdog, well short of all 20 files!
+            self.assertLess(len(created_files), 12)
+
+            # 2. Desk hook denies writes and shell commands once curated memory exceeds 4 MiB.
+            for j in range(5):
+                (desk / "memory" / "topics" / f"over-{j}.md").write_bytes(
+                    b"B" * 900_000
+                )
+            r_hook = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "shell_command",
+                    "tool_input": {"command": "echo hi"},
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_hook.returncode, 2)
+            self.assertIn("quota exceeded", r_hook.stdout)
+
+            # 3. End-to-end through CompanyDispatcher + CodexCliAdapter: returns desk_write_quota_exceeded and reclaims files BEFORE SQLite settlement!
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Quota Watchdog Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "codex",
+                            "model": "gpt-6-luna",
+                            "adapter": "codex_cli",
+                        },
+                        company_id="co-quota-wd",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                cid = str(founded["company"]["principal_id"])
+                fid = str(founded["founder"]["principal_id"])
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Quota Watchdog Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                fake_cli = root / "runaway_cli.py"
+                fake_cli.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json\n"
+                    "from pathlib import Path\n"
+                    "d = Path('memory/topics')\n"
+                    "d.mkdir(parents=True, exist_ok=True)\n"
+                    "for i in range(12):\n"
+                    "    (d / f'spam-{i:02d}.md').write_bytes(b'X' * 900_000)\n"
+                    "print(json.dumps({'type': 'turn.completed', 'final_text': 'spammed', 'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+                    encoding="utf-8",
+                )
+                fake_cli.chmod(0o700)
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(
+                    CodexCliAdapter(
+                        executable=str(fake_cli),
+                        codex_home=root / "codex_home",
+                        protocol_mode="json_stdio",
+                    )
+                )
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    store_dir=root,
+                )
+                with write_tx(conn):
+                    ev = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:general",
+                        payload={"channel_id": "general", "body": "go"},
+                        occurred_at_ns=t0 + 2,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 2,
+                    )
+                step_res = disp.step(agent_id=fid, now_ns=t0 + 3)
+                self.assertIsNotNone(step_res)
+                assert step_res is not None
+                _itm, outcome = step_res
+                self.assertEqual(outcome.status, "fatal_error")
+                self.assertEqual(outcome.error_code, "desk_write_quota_exceeded")
+                # All oversized 900KB spam files were reclaimed cleanly BEFORE settlement & never kept in quarantine!
+                self.assertEqual(
+                    list((founder_desk / "memory" / "topics").glob("spam-*.md")), []
+                )
+                q_dir = founder_desk / ".harness" / "quarantine"
+                if q_dir.is_dir():
+                    self.assertLessEqual(
+                        sum(p.stat().st_size for p in q_dir.iterdir() if p.is_file()),
+                        desk_fs.QUARANTINE_MAX_DESK_BYTES,
+                    )
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -355,6 +355,12 @@ class CodexCliAdapter:
                 cancel_event=cancel_event,
                 timeout_seconds=self._timeout_seconds,
                 stdin_text=full_prompt,
+                quota_watch_dirs=(
+                    desk.desk_root / "memory",
+                    desk.desk_root / "MEMORY.md",
+                    scratch_dir,
+                    home,
+                ),
             )
             if proc_res.spawn_error is not None:
                 return AdapterTurnOutput(
@@ -372,6 +378,17 @@ class CodexCliAdapter:
                 cached_input_tokens=cached_tok,
                 output_tokens=out_tok,
             )
+            if proc_res.quota_exceeded:
+                return AdapterTurnOutput(
+                    status="fatal_error",
+                    final_text=final_text,
+                    input_tokens=in_tok,
+                    cached_input_tokens=cached_tok,
+                    output_tokens=out_tok,
+                    cost_minor=cost_minor,
+                    error_code="desk_write_quota_exceeded",
+                    tool_calls_made=bridge.tool_calls_made,
+                )
             if proc_res.interrupted:
                 return AdapterTurnOutput(
                     status="interrupted",

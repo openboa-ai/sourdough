@@ -1777,6 +1777,117 @@ def snapshot_memory_relpaths(desk_root: Path) -> set[str]:
     return set(snapshot_memory_digests(desk_root).keys())
 
 
+def reclaim_excess_native_writes(
+    desk_root: Path,
+    *,
+    pre_shift_digests: Mapping[str, str] | None = None,
+    scratch_dir: Path | None = None,
+) -> list[str]:
+    """Reclaim oversized, non-canonical, or over-quota native writes BEFORE SQLite settlement so disk cannot fill up."""
+    root = desk_root.absolute()
+    if not root.is_dir() or root.is_symlink():
+        return []
+    reclaimed: list[str] = []
+    with desk_lock(root):
+        mem_dir = root / "memory"
+        if mem_dir.is_dir() and not mem_dir.is_symlink():
+            canonical_dirs = {mem_dir} | {
+                mem_dir / sub for sub in _MUTABLE_MEMORY_SUBDIRS
+            }
+            non_canonical_dirs: list[Path] = []
+            for dirpath, dirnames, filenames in os.walk(mem_dir, followlinks=False):
+                dp = Path(dirpath)
+                if dp not in canonical_dirs:
+                    non_canonical_dirs.append(dp)
+                kept_dirs: list[str] = []
+                for dname in sorted(dirnames):
+                    sub = dp / dname
+                    if sub.is_symlink():
+                        sub.unlink(missing_ok=True)
+                    else:
+                        kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in sorted(filenames):
+                    fpath = dp / fname
+                    rel = fpath.relative_to(root).as_posix()
+                    try:
+                        st = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    is_canon = False
+                    if (
+                        not stat.S_ISLNK(st.st_mode)
+                        and stat.S_ISREG(st.st_mode)
+                        and fname.endswith(".md")
+                    ):
+                        try:
+                            validate_memory_relpath(rel, mode="read")
+                            is_canon = True
+                        except DomainRefused:
+                            is_canon = False
+                    is_curated_subdir = any(
+                        rel.startswith(f"memory/{sub}/")
+                        for sub in _MUTABLE_MEMORY_SUBDIRS
+                    )
+                    if not is_canon or (
+                        is_curated_subdir and st.st_size > MEMORY_FILE_MAX_BYTES
+                    ):
+                        _quarantine_file_nolock(root, fpath, rel)
+                        reclaimed.append(rel)
+            for stray_dir in reversed(non_canonical_dirs):
+                try:
+                    stray_dir.rmdir()
+                except OSError:
+                    pass
+
+        mutable_entries = iter_mutable_memory_files(root)
+        cur_count = len(mutable_entries)
+        cur_bytes = sum(int(st.st_size) for _r, _p, st in mutable_entries)
+        if cur_count > MEMORY_MAX_FILES or cur_bytes > MEMORY_TOTAL_MAX_BYTES:
+            existing_scoped = frozenset(read_scope_manifest(root).keys())
+            candidates: list[tuple[int, int, str, Path, int]] = []
+            for rel, path, st in mutable_entries:
+                if rel == "MEMORY.md":
+                    continue
+                size = int(st.st_size)
+                if pre_shift_digests is not None and rel not in pre_shift_digests:
+                    tier = 0
+                elif (
+                    pre_shift_digests is not None
+                    and rel in pre_shift_digests
+                    and _sha256_regular_file_nolock(path) != pre_shift_digests[rel]
+                ):
+                    tier = 1
+                elif rel not in existing_scoped:
+                    tier = 2
+                else:
+                    tier = 3
+                candidates.append((tier, size, rel, path, size))
+            candidates.sort(key=lambda c: c[2], reverse=True)
+            candidates.sort(key=lambda c: (c[0], -c[1]))
+            for _tier, _sz, rel, path, size in candidates:
+                if (
+                    cur_count <= MEMORY_MAX_FILES
+                    and cur_bytes <= MEMORY_TOTAL_MAX_BYTES
+                ):
+                    break
+                _quarantine_file_nolock(root, path, rel)
+                reclaimed.append(rel)
+                cur_count -= 1
+                cur_bytes = max(0, cur_bytes - size)
+
+        if scratch_dir is not None:
+            try:
+                resolved_scratch = scratch_dir.resolve()
+                resolved_scratch.relative_to((root / ".harness" / "scratch").resolve())
+                if resolved_scratch.is_dir() and not resolved_scratch.is_symlink():
+                    shutil.rmtree(resolved_scratch, ignore_errors=True)
+            except (ValueError, OSError):
+                pass
+        _prune_quarantine_nolock(root)
+    return reclaimed
+
+
 def finalize_native_desk_writes(
     desk_root: Path,
     *,
@@ -2707,6 +2818,7 @@ __all__ = [
     "read_redacted_history_paths",
     "read_scope_manifest",
     "read_text_strict",
+    "reclaim_excess_native_writes",
     "record_file_scope",
     "record_redacted_history_path",
     "recover_pending_memory_commit",
