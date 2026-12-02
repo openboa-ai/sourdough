@@ -2,7 +2,7 @@
 
 Document Class: **Normative Architecture Summary** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Core OS Zero-Base Design](engineering/core-os-design.md) · [Product Intent](intent.md) · [Implementation Architecture](engineering/implementation-architecture.md) · [Glossary](glossary.md)
 
-This document summarizes Sourdough's structural planes, port boundaries, and ownership invariants. Authoritative wire contracts, Architectural Decision Records (`ADR-01`..`ADR-11`), normative requirements (`REQ-*`), and recovery state machines reside in [SPEC.md](SPEC.md) and [core-os-design.md](engineering/core-os-design.md).
+This document summarizes Sourdough's structural planes, port boundaries, and ownership invariants. Authoritative wire contracts, Architectural Decision Records (`ADR-01`..`ADR-12`), normative requirements (`REQ-*`), and recovery state machines reside in [SPEC.md](SPEC.md) and [core-os-design.md](engineering/core-os-design.md).
 
 ---
 
@@ -10,7 +10,7 @@ This document summarizes Sourdough's structural planes, port boundaries, and own
 
 Sourdough maintains a strict boundary between **organizational semantics** and **execution infrastructure** ([SPEC.md §1.2](SPEC.md#12-terminology-stratification)):
 
-- **Company (Domain Core — `1 Instance = 1 Company`):** Persistent owner of `/company/CHARTER.md`, company operational guardrails (`config.json`), dynamic authorization policies (`policies`, `policy_statements`, `policy_bindings` with `Permissions Boundary`), external operational `Pause` circuit breakers, double-entry `Ledger`, `Channel`/`Message`/`WorkItem` collaboration, governance `Approval`s, event-first wake scheduling, and external obligations. Persisted through a zero-base modular schema ([core-os-design.md](engineering/core-os-design.md)), extensible exclusively through declarative `DomainPlugin` packs (such as `trading`).
+- **Company (Domain Core — `1 Instance = 1 Company`):** Persistent owner of `/company/CHARTER.md`, company operational guardrails (`config.json`), dynamic authorization policies (`policies`, `policy_statements`, `policy_bindings` with `Permissions Boundary`), external operational `Pause` circuit breakers, double-entry `Ledger`, domain-neutral `Channel`/`Message`/`WorkItem` collaboration (`ADR-12`), event-first wake scheduling, and external obligations. Persisted through a zero-base modular schema ([core-os-design.md](engineering/core-os-design.md)), extensible exclusively through declarative `DomainPlugin` packs (such as `trading`).
 - **Employee / Agent (Autonomous Actor):** Realizes an employee through one uniform extensible `SandboxRuntime` injected with a personal Git-backed `/agent` directory (`AGENTS.md`, `skills/`, `MEMORY.md`), optional shared `/company` branch collaboration, a reusable `ExecutionProfile` preset (snapshotted immutably on every `Shift`), and one inbound Actor `Inbox` with atomic event batching.
 - **Board Client (Optional Presentation Tier):** Strictly decoupled read/command client consuming versioned Control Plane APIs (`ADR-07`). The Control Plane and autonomous shift loops MUST operate unattended with zero client connectivity.
 
