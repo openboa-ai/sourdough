@@ -1,6 +1,6 @@
 # Board Client Architecture
 
-Document Class: **Normative Presentation Architecture (v2)** · Conventions: RFC 2119 · [System Specification (`SPEC.md ADR-07`)](../SPEC.md#adr-07-headless-control-plane-api-first-presentation-tier-deferred) · [Board Client Index](README.md) · [Documentation Index](../README.md) · [Development Lifecycle](../engineering/lifecycle.md)
+Document Class: **Normative Presentation Architecture** · Conventions: RFC 2119 · [System Specification (`SPEC.md ADR-07`)](../SPEC.md#adr-07-headless-control-plane-api-first-presentation-tier-deferred) · [Board Client Index](README.md) · [Documentation Index](../README.md) · [Development Lifecycle](../engineering/lifecycle.md)
 
 The **Board Client** (`apps/client/`) is an optional presentation tier over Plane 1 (`Control Plane`, `sourdough-server`). It renders authorized read projections and submits explicitly confirmed human governance commands (`POST /v1/commands`, `config.patch`). Autonomous company operations, shift execution, external reconciliation, and crash recovery MUST execute completely without the client installed or connected.
 

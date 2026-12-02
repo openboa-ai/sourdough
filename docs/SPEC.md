@@ -1,6 +1,6 @@
 # Sourdough System Architecture Specification (`SPEC.md`)
 
-Document Class: **Normative Architecture Specification (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](intent.md) · [Documentation Index](README.md) · [Architecture Overview](architecture.md) · [Implementation Architecture](engineering/implementation-architecture.md) · [Glossary](glossary.md)
+Document Class: **Normative Architecture Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](intent.md) · [Documentation Index](README.md) · [Architecture Overview](architecture.md) · [Implementation Architecture](engineering/implementation-architecture.md) · [Glossary](glossary.md)
 
 ---
 

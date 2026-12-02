@@ -1,6 +1,6 @@
 # Distill an Evidence-Backed Itemized Method Delta
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Learning & Consolidation Service` (`src/sourdough/agent/dreamer.py`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Learning & Consolidation Service` (`src/sourdough/agent/dreamer.py`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §8`)](../../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

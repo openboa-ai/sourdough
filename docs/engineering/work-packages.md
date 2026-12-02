@@ -1,6 +1,6 @@
-# Development Work Packages & Specification Ownership (v2)
+# Development Work Packages & Specification Ownership
 
-Document Class: **Normative Work-Package Map (v2)** · [System Specification (`SPEC.md`)](../SPEC.md) · [Development Roadmap](development-roadmap.md) · [Implementation Architecture](implementation-architecture.md) · [Feature Boundaries](feature-boundaries.md)
+Document Class: **Normative Work-Package Map** · [System Specification (`SPEC.md`)](../SPEC.md) · [Development Roadmap](development-roadmap.md) · [Implementation Architecture](implementation-architecture.md) · [Feature Boundaries](feature-boundaries.md)
 
 Each work package below maps concrete deliverables to its authoritative specification and verification boundary. Platform infrastructure packages (`WP-P1`..`WP-P4`) establish the 4-Plane / 5-Port runtime; domain and acceptance packages (`WP-D1`..`WP-D6`) qualify organizational and `trading` domain outcomes on top of that runtime.
 

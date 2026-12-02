@@ -1,6 +1,6 @@
 # Mediate Capabilities via Code Mode & Streamable HTTP MCP
 
-Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Unified ASGI Ingress & CompanyGateway` (`src/sourdough/runtime/gateway_http.py`, `src/sourdough/runtime/codemode.py`, `src/sourdough/runtime/tokens.py`, `src/sourdough/company/gateway.py`)
+Document Class: **Normative Change Specification** · Conventions: RFC 2119 · Responsible Component: `Unified ASGI Ingress & CompanyGateway` (`src/sourdough/runtime/gateway_http.py`, `src/sourdough/runtime/codemode.py`, `src/sourdough/runtime/tokens.py`, `src/sourdough/company/gateway.py`)
 
 [Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.4`)](../../../../../SPEC.md#64-port-3-capability-gateway--unified-asgi-ingress-srcsourdoughruntimegateway_httppy-codemodepy-tokenspy) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 

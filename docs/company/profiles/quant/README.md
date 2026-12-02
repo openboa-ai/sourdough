@@ -1,6 +1,6 @@
 # Trading / Quant Domain Profile (`trading` `DomainPlugin`)
 
-Document Class: **Normative Domain Index (v2)** · [System Specification (`SPEC.md`)](../../../SPEC.md) · [Documentation Index](../../../README.md) · [Glossary](../../../glossary.md) · [Design Conventions](../../../conventions.md)
+Document Class: **Normative Domain Index** · [System Specification (`SPEC.md`)](../../../SPEC.md) · [Documentation Index](../../../README.md) · [Glossary](../../../glossary.md) · [Design Conventions](../../../conventions.md)
 
 Under [Company](../../README.md), the opt-in `trading` `DomainPlugin` attaches quantitative investment semantics to Core Company OS strictly through the declarative plugin contract (`schema_pack`, `actions`, `skills`, `event_topics`, `projections`) with zero RBAC logic, zero LLM loops, and zero independent schedulers. Core Company OS MUST operate completely when this plugin is absent.
 

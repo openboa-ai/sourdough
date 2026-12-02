@@ -12,7 +12,7 @@ Sourdough is an autonomous operating system for AI-staffed organizations. It com
 
 | Document | Scope |
 |---|---|
-| **[System Specification (`docs/SPEC.md`)](docs/SPEC.md)** | Authoritative v2 specification: Architectural Decision Records (`ADR-01`..`ADR-07`), 4-Plane topology, 5 Pluggable Infrastructure Ports, immutable OCI packaging, `RuntimeConfig` CAS/RFC 7396 contract, single-writer `/desk` + CQRS FTS5 read-model, 10-step Shift state machine, and qualification matrix. |
+| **[System Specification (`docs/SPEC.md`)](docs/SPEC.md)** | Authoritative system specification: Architectural Decision Records (`ADR-01`..`ADR-07`), 4-Plane topology, 5 Pluggable Infrastructure Ports, immutable OCI packaging, `RuntimeConfig` CAS/RFC 7396 contract, single-writer `/desk` + CQRS FTS5 read-model, 10-step Shift state machine, and qualification matrix. |
 | **[Product & System Intent (`docs/intent.md`)](docs/intent.md)** | Organizational mission, falsifiable operating hypothesis, custody invariants, four-tier proof hierarchy, and `trading` domain promotion boundaries. |
 | **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)** | Structural summary of the 4-Plane runtime, ownership boundaries, and authority invariants. |
 | **[Implementation Architecture (`docs/engineering/implementation-architecture.md`)](docs/engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifacts, hash-pinned dependency contract, and storage transaction rules. |

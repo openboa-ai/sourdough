@@ -1,6 +1,6 @@
 # Distill, Gate & Adopt Procedural Methods
 
-Document Class: **Normative Feature Intent (v2)** · [Agent Learning](../README.md) · [System Specification (`SPEC.md §8`)](../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Agent Learning](../README.md) · [System Specification (`SPEC.md §8`)](../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
 Primary Capability: [Consolidate Memory & Improve Procedural Methods](../../../../capabilities.md#learning).
 

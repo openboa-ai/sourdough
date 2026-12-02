@@ -1,6 +1,6 @@
 # Agent Subsystem
 
-Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md`)](../../SPEC.md) · [Documentation Index](../../README.md) · [Glossary](../../glossary.md) · [Design Conventions](../../conventions.md)
+Document Class: **Normative Subsystem Index** · [System Specification (`SPEC.md`)](../../SPEC.md) · [Documentation Index](../../README.md) · [Glossary](../../glossary.md) · [Design Conventions](../../conventions.md)
 
 An `Agent` is the software actor realizing an [Employee](../README.md) across Sourdough's Orchestration Plane (Plane 2), Execution Plane (Plane 3, `SandboxRuntime`), and Repository Plane (Plane 4, `RepoStore`). Each `Agent` holds a unique `principal_id` (`agent_id`) pinned to an immutable execution profile (`runtime`, `adapter`, `provider`, `model`, `SandboxRuntime` policy).
 

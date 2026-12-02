@@ -1,6 +1,6 @@
 # Sourdough Glossary (Stratified Domain & Systems Vocabulary)
 
-Document Class: **Normative Vocabulary Reference (v2)** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md) · [Design Conventions](conventions.md)
+Document Class: **Normative Vocabulary Reference** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md) · [Design Conventions](conventions.md)
 
 All specifications, wire schemas, and source code MUST use these canonical English terms consistently. Sourdough enforces a strict stratification between **Domain Layer Vocabulary** (organizational entities, ownership, and governance) and **Systems & Infrastructure Vocabulary** (compute isolation, storage, secrets, repositories, and transport mechanisms).
 

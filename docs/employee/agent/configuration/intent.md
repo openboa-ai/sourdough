@@ -1,6 +1,6 @@
 # Configure a New Agent
 
-Document Class: **Normative Feature Intent (v2)** · [Agent Configuration](README.md) · [System Specification (`SPEC.md`)](../../../SPEC.md) · [Development Lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Agent Configuration](README.md) · [System Specification (`SPEC.md`)](../../../SPEC.md) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
 Primary Capability: [Match Organizational Capacity to Obligations](../../../capabilities.md#staffing).
 

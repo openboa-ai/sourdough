@@ -1,8 +1,8 @@
-# Responsibility & Unattended-Operation Architecture Audit (v2)
+# Responsibility & Unattended-Operation Architecture Audit
 
-Document Class: **Normative Boundary Audit (v2)** · [System Specification (`SPEC.md`)](../SPEC.md) · [Operating Model](../company-agent-quant.md) · [Documentation Index](../README.md#system-hierarchy) · [Development Lifecycle](lifecycle.md)
+Document Class: **Normative Boundary Audit** · [System Specification (`SPEC.md`)](../SPEC.md) · [Operating Model](../company-agent-quant.md) · [Documentation Index](../README.md#system-hierarchy) · [Development Lifecycle](lifecycle.md)
 
-This audit validates that every authoritative record, security boundary, and unattended recovery responsibility across Sourdough v2 has exactly one owner, zero split-brain writers, and an independently observable verification oracle.
+This audit validates that every authoritative record, security boundary, and unattended recovery responsibility across Sourdough has exactly one owner, zero split-brain writers, and an independently observable verification oracle.
 
 ---
 
@@ -21,11 +21,11 @@ This audit validates that every authoritative record, security boundary, and una
 
 ---
 
-## 2. Resolved Pre-v2 Structural Hazards
+## 2. Resolved Legacy Structural Hazards
 
-The v2 architecture systematically eliminates structural defects present in pre-v2 host-coupled designs:
+The current architecture systematically eliminates structural defects present in earlier host-coupled designs:
 
-| Pre-v2 Structural Hazard | Root Failure Mode | Normative v2 Resolution |
+| Legacy Structural Hazard | Root Failure Mode | Normative Resolution |
 |---|---|---|
 | **Userspace Host-Filesystem Policing & Watchdogs** | TOCTOU races, incomplete syscall mediation, per-CLI OS wrapper proliferation, and high maintenance defect density. | Replaced by kernel-enforced separate-plane `SandboxRuntime` (`OpenShell` default, `Docker` OCI fallback, fail-closed registry, `REQ-SBX-01..05`). |
 | **Split-Brain `/desk` Writers & Nested `.harness/`** | Concurrent Control Plane writes and agent filesystem writes against local directories, plus harness logs leaking into agent files. | Replaced by remote Git Single-Writer `/desk`, physical `AgentStateDir` outside `/desk`, CQRS FTS5 `MemoryIndex`, and non-destructive `conflict/{agent_id}/{run_id}` branches (`REQ-DESK-01..04`, `REQ-REPO-05`). |

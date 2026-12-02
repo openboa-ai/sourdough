@@ -1,6 +1,6 @@
 # Engineering Delivery Lifecycle
 
-Document Class: **Normative Process Contract (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Design Conventions](../conventions.md) · [Documentation Index](../README.md)
+Document Class: **Normative Process Contract** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Design Conventions](../conventions.md) · [Documentation Index](../README.md)
 
 This document defines the mandatory specification, implementation, verification, and release controls for Sourdough engineering changes. These controls govern software delivery; routine autonomous company operations and bounded paper shifts execute unattended without engineering sign-off.
 
@@ -27,4 +27,4 @@ Every substantive engineering change MUST progress through explicit, evidence-li
 1. **Approval Is Not Execution:** Accepting a specification, merging a branch, or passing a build MUST NOT be reported as operational qualification.
 2. **Authoritative Oracles Only:** Acceptance claims MUST rely on authoritative records (`StateStore`, `RepoStore` commit lineage, kernel/sandbox exit observations, or independent external venue receipts)—never solely on model transcripts, exit code `0`, or rendered client UI.
 3. **Deterministic vs. Real-Runtime Separation:** Offline test doubles (`tests/fakes/`) verify structural and protocol invariants at `$0` CI cost. They MUST NOT be represented as live sandbox isolation or live model qualification.
-4. **Immutable Historical Records:** Published historical change records (`docs/engineering/flow-*/spec.md`) and baseline manifests (`baseline-v1.*.sha256`) MUST remain unmodified as historical provenance; new architectural authority flows strictly through v2 specifications.
+4. **Immutable Historical Records:** Published historical change records (`docs/engineering/flow-*/spec.md`) and baseline manifests (`baseline-v1.*.sha256`) MUST remain unmodified as historical provenance; new architectural authority flows strictly through the canonical specifications.

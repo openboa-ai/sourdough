@@ -1,6 +1,6 @@
 # Connect a Conforming Runtime Adapter
 
-Document Class: **Normative Feature Intent (v2)** · [Agent Harness](../README.md) · [System Specification (`SPEC.md §6.2, §6.4`)](../../../../SPEC.md#62-port-1-sandboxruntime-srcsourdoughruntimesandbox) · [Development Lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent** · [Agent Harness](../README.md) · [System Specification (`SPEC.md §6.2, §6.4`)](../../../../SPEC.md#62-port-1-sandboxruntime-srcsourdoughruntimesandbox) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
 Primary Capability: [Match Organizational Capacity to Obligations](../../../../capabilities.md#staffing).
 

@@ -1,6 +1,6 @@
 # Company, Employee & Trading Domain Operating Model
 
-Document Class: **Normative Operating Flows (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Product Intent](intent.md) · [Documentation Index](README.md#system-hierarchy) · [Design Conventions](conventions.md)
+Document Class: **Normative Operating Flows** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Product Intent](intent.md) · [Documentation Index](README.md#system-hierarchy) · [Design Conventions](conventions.md)
 
 This document maps the operational interactions across the industry-neutral **Core Company OS**, **Employee (`Agent`) Execution**, and the opt-in **Trading (`trading`) `DomainPlugin`**. All infrastructure isolation, port interfaces, and recovery guarantees are governed normatively by [SPEC.md](SPEC.md).
 
