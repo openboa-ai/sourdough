@@ -682,14 +682,33 @@ def build_messages_projection(
         pauses = access.list_active_pauses(conn, company_id)
         company_paused = any(p["scope_ref"] == "company:all" for p in pauses)
         founder_paused = any(p["scope_ref"] == f"agent:{founder_id}" for p in pauses)
-        founder_inbox = inbox.list_inbox(
-            conn, company_id, agent_id=founder_id, limit=50
-        )
         founder_running = next(
-            (q for q in founder_inbox if q["state"] == "running"), None
+            iter(
+                inbox.list_inbox(
+                    conn,
+                    company_id,
+                    agent_id=founder_id,
+                    states=("running",),
+                    limit=1,
+                )
+            ),
+            None,
         )
-        founder_waiting = next(
-            (q for q in founder_inbox if q["state"] == "waiting"), None
+        founder_waiting = (
+            None
+            if founder_running is not None
+            else next(
+                iter(
+                    inbox.list_inbox(
+                        conn,
+                        company_id,
+                        agent_id=founder_id,
+                        states=("waiting",),
+                        limit=1,
+                    )
+                ),
+                None,
+            )
         )
         ceo_live_status, ceo_avatar_state = _agent_live_status(
             founder,

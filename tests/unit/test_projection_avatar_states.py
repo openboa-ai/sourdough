@@ -9,6 +9,7 @@ from time import time_ns
 
 from sourdough.company import access, events, inbox, workplace
 from sourdough.company.control_plane import projections
+from sourdough.foundation.contracts import RunOutcome
 from sourdough.foundation.storage import initialize_core_schema, open_writer, write_tx
 
 
@@ -145,6 +146,149 @@ class ProjectionAvatarStatesTests(unittest.TestCase):
                 self.assertIn(
                     msg_paused["ceo_thread"]["ceo_avatar_state"],
                     projections.VALID_AVATAR_STATES,
+                )
+            finally:
+                conn.close()
+
+    def test_messages_projection_ignores_historical_done_inbox_rows_before_limiting(
+        self,
+    ) -> None:
+        t0 = time_ns()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conn = open_writer(root / "company.sqlite")
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Active Filter Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                            "profile_id": "default",
+                        },
+                        company_id="co-active-filter",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    founder_id = str(founded["founder"]["principal_id"])
+
+                    # Seed 55 completed priority-0 items that would fill an unfiltered LIMIT 50.
+                    for i in range(55):
+                        ts = t0 + i + 1
+                        ev = events.publish_event(
+                            conn,
+                            cid,
+                            topic="message:posted",
+                            producer_domain="core",
+                            resource_ref="channel:board",
+                            payload={"body": f"Done {i}"},
+                            occurred_at_ns=ts,
+                        )
+                        inbox.enqueue_inbox_item(
+                            conn,
+                            cid,
+                            agent_id=founder_id,
+                            event_id=str(ev["event_id"]),
+                            topic="message:posted",
+                            priority_tier=0,
+                            resource_ref="channel:board",
+                            payload={"body": f"Done {i}"},
+                            now_ns=ts,
+                        )
+                        claimed = inbox.claim_next_inbox_item(
+                            conn, cid, agent_id=founder_id, now_ns=ts
+                        )
+                        assert claimed is not None
+                        claimed_item, _ = claimed
+                        inbox.complete_inbox_item(
+                            conn,
+                            cid,
+                            item_id=claimed_item.item_id,
+                            run_id=claimed_item.run_id,
+                            outcome=RunOutcome(
+                                status="completed",
+                                input_tokens=0,
+                                cached_input_tokens=0,
+                                output_tokens=0,
+                                cost_minor=0,
+                            ),
+                            now_ns=ts,
+                        )
+
+                    # Enqueue and claim a lower-priority (tier 1) running item.
+                    run_ts = t0 + 100
+                    ev_run = events.publish_event(
+                        conn,
+                        cid,
+                        topic="timer:fired",
+                        producer_domain="core",
+                        resource_ref=f"agent:{founder_id}",
+                        payload={"reason": "heartbeat"},
+                        occurred_at_ns=run_ts,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=founder_id,
+                        event_id=str(ev_run["event_id"]),
+                        topic="timer:fired",
+                        priority_tier=1,
+                        resource_ref=f"agent:{founder_id}",
+                        payload={"reason": "heartbeat"},
+                        now_ns=run_ts,
+                    )
+                    active_claim = inbox.claim_next_inbox_item(
+                        conn, cid, agent_id=founder_id, now_ns=run_ts
+                    )
+                    assert active_claim is not None
+                    active_item, _ = active_claim
+
+                msg_running = projections.build_messages_projection(conn, cid)
+                graph_running = projections.build_agents_graph_projection(conn, cid)
+                self.assertEqual(
+                    msg_running["ceo_thread"]["ceo_live_status"], "working"
+                )
+                self.assertEqual(
+                    msg_running["ceo_thread"]["ceo_avatar_state"], "working"
+                )
+                self.assertEqual(
+                    graph_running["nodes"][0]["avatar_state"],
+                    msg_running["ceo_thread"]["ceo_avatar_state"],
+                )
+
+                # Transition the active run to waiting and verify parity with agents-graph.
+                with write_tx(conn):
+                    inbox.complete_inbox_item(
+                        conn,
+                        cid,
+                        item_id=active_item.item_id,
+                        run_id=active_item.run_id,
+                        outcome=RunOutcome(
+                            status="waiting",
+                            input_tokens=0,
+                            cached_input_tokens=0,
+                            output_tokens=0,
+                            cost_minor=0,
+                        ),
+                        now_ns=run_ts + 1,
+                    )
+
+                msg_waiting = projections.build_messages_projection(conn, cid)
+                graph_waiting = projections.build_agents_graph_projection(conn, cid)
+                self.assertEqual(
+                    msg_waiting["ceo_thread"]["ceo_live_status"], "waiting"
+                )
+                self.assertEqual(
+                    msg_waiting["ceo_thread"]["ceo_avatar_state"], "waiting"
+                )
+                self.assertEqual(
+                    graph_waiting["nodes"][0]["avatar_state"],
+                    msg_waiting["ceo_thread"]["ceo_avatar_state"],
                 )
             finally:
                 conn.close()
