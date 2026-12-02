@@ -32,6 +32,7 @@ import {
   useRouter,
 } from "../../../state/store";
 import { AgentDeskAuthoritySection } from "./AgentDeskAuthoritySection";
+import { AgentDeskExplorerTab } from "./AgentDeskExplorerTab";
 import { AgentReportsTab } from "./AgentReportsTab";
 import { AgentTalksTab } from "./AgentTalksTab";
 import { AgentWorkTab } from "./AgentWorkTab";
@@ -298,6 +299,22 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
                 inboxItems={inboxItems}
                 timers={timers}
                 subscriptions={subscriptions}
+              />
+            ),
+          },
+          {
+            id: "desk",
+            label: "Desk & Git",
+            panel: (
+              <AgentDeskExplorerTab
+                key={profile.agent_id}
+                agentId={profile.agent_id}
+                agentDisplayName={profile.display_name}
+                eventSeq={activeData.event_seq}
+                shiftRunning={activeRun?.status === "running"}
+                archived={profile.archived}
+                active={activeTab === "desk"}
+                onAfterRollback={refetch}
               />
             ),
           },

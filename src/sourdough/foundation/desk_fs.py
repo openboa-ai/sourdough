@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
-from . import fs_guard, patterns, scrubbing
+from . import fs_guard, git_helper, patterns, scrubbing
 
 _O_NOFOLLOW = fs_guard.O_NOFOLLOW
 
@@ -983,34 +983,17 @@ def list_desk_tree(
 
 
 _MUTABLE_MEMORY_SUBDIRS = ("topics", "tasks", "procedures")
-_MAX_VERSION_SNAPSHOTS = 5
 _PENDING_COMMIT_FILENAME = "pending_commit.json"
 _LAST_ROLLBACK_RECEIPT_FILENAME = "last_rollback_receipt.json"
 
 
 def list_memory_version_ids(desk_root: Path, *, limit: int = 10) -> list[str]:
-    """Return non-sensitive Dream/rollback snapshot version IDs newest-first (zero file content)."""
+    """Return non-sensitive Dream/rollback Git snapshot version IDs newest-first (zero file content)."""
     root = desk_root.absolute()
-    versions_root = root / ".harness" / "versions"
-    if (
-        not versions_root.exists()
-        or versions_root.is_symlink()
-        or not versions_root.is_dir()
-    ):
+    if not root.is_dir() or root.is_symlink():
         return []
-    cap = max(1, min(50, int(limit)))
     with desk_lock(root):
-        names: list[str] = []
-        for entry in versions_root.iterdir():
-            if entry.is_symlink() or not entry.is_dir() or entry.name.startswith("."):
-                continue
-            try:
-                clean = validate_safe_name(entry.name, "version_id")
-            except DomainRefused:
-                continue
-            names.append(clean)
-        names.sort(reverse=True)
-        return names[:cap]
+        return git_helper.list_desk_snapshot_ids(root, limit=limit)
 
 
 def _iter_mutable_relpaths_nolock(base_dir: Path) -> list[tuple[str, Path]]:
@@ -1033,41 +1016,39 @@ def _iter_mutable_relpaths_nolock(base_dir: Path) -> list[tuple[str, Path]]:
     return out
 
 
-def _create_version_backup_nolock(desk_root: Path, version_id: str) -> Path:
-    versions_root = ensure_private_dir(
-        desk_root / ".harness" / "versions", root_boundary=desk_root
-    )
-    backup_dir = ensure_private_dir(versions_root / version_id, root_boundary=desk_root)
-    mem_backup = ensure_private_dir(backup_dir / "memory", root_boundary=desk_root)
-    for sub in _MUTABLE_MEMORY_SUBDIRS:
-        ensure_private_dir(mem_backup / sub, root_boundary=desk_root)
-    scoped_paths = frozenset(read_scope_manifest(desk_root).keys())
-    for rel, path in _iter_mutable_relpaths_nolock(desk_root):
-        if rel in scoped_paths:
-            continue
-        text = read_text_strict(desk_root, path, label=rel)
-        write_text_atomic(desk_root, backup_dir / rel, text)
-    return backup_dir
-
-
-def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
+def create_memory_snapshot_nolock(
+    desk_root: Path,
+    version_id: str,
+    *,
+    tag_prefix: str = "snapshot",
+    message: str | None = None,
+    author_name: str = "Sourdough",
+    author_email: str = "sourdough@company.local",
+) -> str:
+    """Commit current Desk state to Desk Git and tag HEAD as `<tag_prefix>/<version_id>`."""
     clean_ver = validate_safe_name(version_id, "version_id")
-    versions_root = root / ".harness" / "versions"
-    target_ver_dir = resolve_contained_path(root, f".harness/versions/{clean_ver}")
-    if (
-        not versions_root.is_dir()
-        or versions_root.is_symlink()
-        or not target_ver_dir.is_dir()
-        or target_ver_dir.is_symlink()
-    ):
-        raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
+    clean_tag = git_helper.validate_git_ref(
+        f"{tag_prefix}/{clean_ver}", label="git_tag"
+    )
+    scoped_paths = frozenset(read_scope_manifest(desk_root).keys())
+    sha = git_helper.commit_desk_snapshot(
+        desk_root,
+        message=message or f"desk: {tag_prefix} {clean_ver}",
+        author_name=author_name,
+        author_email=author_email,
+        tag=clean_tag,
+        excluded_paths=scoped_paths,
+    )
+    assert sha is not None
+    return sha
 
+
+def restore_memory_from_git_ref_nolock(root: Path, target_ref: str) -> list[str]:
+    """Restore company-scoped curated memory (MEMORY.md, memory/{topics,tasks,procedures}/) from a Desk Git ref."""
     scoped_paths = frozenset(read_scope_manifest(root).keys())
-    backup_files: dict[str, str] = {}
-    for rel, path in _iter_mutable_relpaths_nolock(target_ver_dir):
-        if rel in scoped_paths:
-            continue
-        backup_files[rel] = read_text_strict(root, path, label=rel)
+    _sha, backup_files = git_helper.read_tree_curated_files(
+        root, target_ref, excluded_paths=scoped_paths
+    )
 
     live_before = {rel for rel, _p in _iter_mutable_relpaths_nolock(root)}
     for rel, content in sorted(backup_files.items()):
@@ -1091,28 +1072,17 @@ def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
     return sorted(backup_files.keys())
 
 
-def _prune_version_snapshots_nolock(
-    desk_root: Path, *, keep: int = _MAX_VERSION_SNAPSHOTS
-) -> None:
-    versions_root = desk_root / ".harness" / "versions"
-    if not versions_root.is_dir() or versions_root.is_symlink():
-        return
-    dirs = sorted(
-        (d for d in versions_root.iterdir() if d.is_dir() and not d.is_symlink()),
-        key=lambda p: p.name,
-    )
-    excess = len(dirs) - max(1, int(keep))
-    for old_dir in dirs[: max(0, excess)]:
-        shutil.rmtree(old_dir, ignore_errors=True)
+def _pending_commit_path(root: Path) -> Path:
+    return root / ".harness" / _PENDING_COMMIT_FILENAME
+
+
+def _rollback_receipt_path(root: Path) -> Path:
+    return root / ".harness" / _LAST_ROLLBACK_RECEIPT_FILENAME
 
 
 def _recover_pending_commit_nolock(root: Path) -> str | None:
-    """Restore pre-commit backup if an interrupted Dream or rollback left a pending journal.
-
-    Only unreadable/corrupt journal metadata is cleared; restoration failures propagate
-    with the pending marker preserved so startup recovery can retry safely.
-    """
-    marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+    """Restore pre-commit Git snapshot if an interrupted Dream or rollback left a pending journal."""
+    marker = _pending_commit_path(root)
     if not marker.exists() or marker.is_symlink() or not marker.is_file():
         return None
     try:
@@ -1139,7 +1109,7 @@ def _recover_pending_commit_nolock(root: Path) -> str | None:
             pass
         return None
 
-    _restore_version_snapshot_nolock(root, pend_ver)
+    restore_memory_from_git_ref_nolock(root, pend_ver)
     try:
         if marker.exists() and not marker.is_symlink():
             marker.unlink()
@@ -1151,7 +1121,7 @@ def _recover_pending_commit_nolock(root: Path) -> str | None:
 def recover_pending_memory_commit(desk_root: Path) -> str | None:
     """Acquire desk_lock and recover any interrupted Dream or rollback pending journal."""
     root = desk_root.absolute()
-    marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+    marker = _pending_commit_path(root)
     if not marker.exists():
         return None
     with desk_lock(root):
@@ -1159,9 +1129,9 @@ def recover_pending_memory_commit(desk_root: Path) -> str | None:
 
 
 def read_last_rollback_receipt(desk_root: Path) -> dict[str, Any] | None:
-    """Read the durable rollback completion record if present under .harness/versions/."""
+    """Read the durable rollback completion record if present under .harness/."""
     root = desk_root.absolute()
-    receipt_path = root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
+    receipt_path = _rollback_receipt_path(root)
     if (
         not receipt_path.exists()
         or receipt_path.is_symlink()
@@ -1181,7 +1151,7 @@ def read_last_rollback_receipt(desk_root: Path) -> dict[str, Any] | None:
 def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) -> None:
     """Remove the durable rollback completion record (optionally only if call_id matches)."""
     root = desk_root.absolute()
-    receipt_path = root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
+    receipt_path = _rollback_receipt_path(root)
     if not receipt_path.exists() or receipt_path.is_symlink():
         return
     with desk_lock(root):
@@ -1203,31 +1173,31 @@ def rollback_memory_snapshot(
     call_id: str | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Atomically restore company-scoped curated memory from .harness/versions/<version_id>/."""
-    clean_ver = validate_safe_name(version_id, "version_id")
+    """Atomically restore company-scoped curated memory from a Desk Git tag or commit SHA."""
+    clean_ver = git_helper.validate_git_ref(version_id, label="version_id")
     clean_call_id = (
         str(call_id).strip() if isinstance(call_id, str) and call_id.strip() else None
     )
     root = desk_root.absolute()
     ts = now_ns if now_ns is not None else time_ns()
     pre_id = validate_safe_name(f"{ts}_pre_rollback"[:64], "version_id")
-    marker = root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
-    receipt_path = root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
+    marker = _pending_commit_path(root)
+    receipt_path = _rollback_receipt_path(root)
 
     with desk_lock(root):
         _recover_pending_commit_nolock(root)
 
-        versions_root = root / ".harness" / "versions"
-        target_ver_dir = resolve_contained_path(root, f".harness/versions/{clean_ver}")
-        if (
-            not versions_root.is_dir()
-            or versions_root.is_symlink()
-            or not target_ver_dir.is_dir()
-            or target_ver_dir.is_symlink()
-        ):
+        target_sha = git_helper.resolve_desk_git_ref(root, clean_ver)
+        if target_sha is None:
             raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
 
-        _create_version_backup_nolock(root, pre_id)
+        create_memory_snapshot_nolock(
+            root,
+            pre_id,
+            tag_prefix="snapshot",
+            message=f"desk: pre-rollback snapshot ({pre_id})",
+        )
+        ensure_private_dir(root / ".harness", root_boundary=root)
         write_text_atomic(
             root,
             marker,
@@ -1243,7 +1213,11 @@ def rollback_memory_snapshot(
             ),
         )
         try:
-            restored = _restore_version_snapshot_nolock(root, clean_ver)
+            restored = restore_memory_from_git_ref_nolock(root, target_sha)
+            git_helper.commit_desk_snapshot(
+                root,
+                message=f"rollback: restore memory to {clean_ver}",
+            )
             state = read_dream_state(root)
             state["last_version_id"] = clean_ver
             write_dream_state(root, state)
@@ -1269,19 +1243,121 @@ def rollback_memory_snapshot(
                 pass
         except BaseException:
             try:
-                _restore_version_snapshot_nolock(root, pre_id)
+                restore_memory_from_git_ref_nolock(root, pre_id)
                 if marker.exists() and not marker.is_symlink():
                     marker.unlink()
             except Exception:  # noqa: BLE001
                 pass
             raise
 
-        _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
-
     return {
         "version_id": clean_ver,
+        "target_commit": target_sha,
         "pre_rollback_version_id": pre_id,
         "restored_files": restored,
+    }
+
+
+def _truncate_memory_md_text(text: str) -> tuple[str, bool]:
+    lines = text.splitlines()
+    raw_bytes = text.encode("utf-8")
+    if len(lines) <= MEMORY_MD_MAX_LINES and len(raw_bytes) <= MEMORY_MD_MAX_BYTES:
+        return text, False
+    kept: list[str] = []
+    used = 0
+    for line in lines[:MEMORY_MD_MAX_LINES]:
+        sep = 1 if kept else 0
+        lb = line.encode("utf-8")
+        if used + sep + len(lb) <= MEMORY_MD_MAX_BYTES:
+            kept.append(line)
+            used += sep + len(lb)
+        else:
+            rem = MEMORY_MD_MAX_BYTES - used - sep
+            if rem > 0:
+                part = lb[:rem].decode("utf-8", errors="ignore")
+                if part:
+                    kept.append(part)
+            break
+    return "\n".join(kept) + "\n", True
+
+
+def snapshot_memory_relpaths(desk_root: Path) -> set[str]:
+    """Capture current Desk memory relative paths before a shift starts."""
+    root = desk_root.absolute()
+    if not root.is_dir() or root.is_symlink():
+        return set()
+    with desk_lock(root):
+        return {rel for rel, _p, _st in iter_memory_files(root)}
+
+
+def finalize_native_desk_writes(
+    desk_root: Path,
+    *,
+    scrub_fn: Callable[[str], str],
+    agent_id: str,
+    display_name: str,
+    shift_label: str,
+    pre_shift_files: set[str] | frozenset[str] | None = None,
+    restricted_scope_thread_key: str | None = None,
+) -> dict[str, Any]:
+    """Zone 2 post-shift Desk finalizer: scrub secrets, enforce MEMORY.md cap, tag scopes, and commit Desk Git."""
+    root = desk_root.absolute()
+    scrubbed_files: list[str] = []
+    capped_memory_md = False
+    newly_scoped_files: list[str] = []
+    author_email = (
+        f"{agent_id}@company.local" if agent_id else "sourdough@company.local"
+    )
+    author_name = (display_name or agent_id or "Sourdough").strip()
+
+    with desk_lock(root):
+        current_files = iter_memory_files(root)
+        current_rels = {rel for rel, _p, _st in current_files}
+        for rel, path, _st in current_files:
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            try:
+                raw_text = read_text_strict(root, path, label=rel)
+            except DomainRefused:
+                continue
+            updated = scrub_fn(raw_text)
+            if updated != raw_text:
+                scrubbed_files.append(rel)
+            if rel == "MEMORY.md":
+                bounded, truncated = _truncate_memory_md_text(updated)
+                if truncated:
+                    capped_memory_md = True
+                    updated = bounded
+            if updated != raw_text:
+                write_text_atomic(root, path, updated)
+
+        if restricted_scope_thread_key and pre_shift_files is not None:
+            for rel in sorted(current_rels - set(pre_shift_files)):
+                if rel != "MEMORY.md" and any(
+                    rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
+                ):
+                    record_file_scope(root, rel, restricted_scope_thread_key)
+                    newly_scoped_files.append(rel)
+
+        scoped_paths = frozenset(read_scope_manifest(root).keys())
+        commit_sha = git_helper.commit_desk_snapshot(
+            root,
+            message=shift_label,
+            author_name=author_name,
+            author_email=author_email,
+            excluded_paths=scoped_paths,
+        )
+
+    return {
+        "commit_sha": commit_sha,
+        "scrubbed_files": scrubbed_files,
+        "capped_memory_md": capped_memory_md,
+        "newly_scoped_files": newly_scoped_files,
+        "changed": bool(commit_sha or scrubbed_files or capped_memory_md),
     }
 
 
@@ -1329,7 +1405,7 @@ def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
         if episode_dates:
             summary["last_episode_date"] = max(episode_dates)
 
-        dream_state_path = root / ".harness" / "versions" / "dream_state.json"
+        dream_state_path = root / _DREAM_STATE_RELPATH
         if dream_state_path.exists() and not dream_state_path.is_symlink():
             try:
                 raw, _st = _read_regular_bytes_nolock(
@@ -1360,7 +1436,7 @@ def collect_memory_summary(desk_root: Path) -> dict[str, Any]:
     return summary
 
 
-_DREAM_STATE_RELPATH = ".harness/versions/dream_state.json"
+_DREAM_STATE_RELPATH = ".harness/dream_state.json"
 
 
 _SCOPE_MANIFEST_FILENAME = "scope_manifest.json"
@@ -1537,7 +1613,7 @@ def remove_file_scope_prefix(desk_root: Path, prefix: str) -> None:
 
 
 def read_dream_state(desk_root: Path) -> dict[str, Any]:
-    """Read per-agent Dream state JSON from .harness/versions/dream_state.json safely."""
+    """Read per-agent Dream state JSON from .harness/dream_state.json safely."""
     root = desk_root.absolute()
     default: dict[str, Any] = {
         "last_dream_at_ns": 0,
@@ -1582,7 +1658,7 @@ def read_dream_state(desk_root: Path) -> dict[str, Any]:
 
 
 def write_dream_state(desk_root: Path, state: Mapping[str, Any]) -> dict[str, Any]:
-    """Persist per-agent Dream state atomically to .harness/versions/dream_state.json (0o600)."""
+    """Persist per-agent Dream state atomically to .harness/dream_state.json (0o600)."""
     root = desk_root.absolute()
     last_dream = state.get("last_dream_at_ns", 0)
     shifts = state.get("completed_shifts_since_dream", 0)
@@ -1607,10 +1683,8 @@ def write_dream_state(desk_root: Path, state: Mapping[str, Any]) -> dict[str, An
         ),
     }
     with desk_lock(root):
-        versions_dir = ensure_private_dir(
-            root / ".harness" / "versions", root_boundary=root
-        )
-        state_path = versions_dir / "dream_state.json"
+        harness_dir = ensure_private_dir(root / ".harness", root_boundary=root)
+        state_path = harness_dir / "dream_state.json"
         write_text_atomic(
             root,
             state_path,
@@ -1889,6 +1963,7 @@ __all__ = [
     "clear_last_rollback_receipt",
     "collect_memory_summary",
     "count_lines",
+    "create_memory_snapshot_nolock",
     "daily_log_line_range_is_restricted",
     "delete_private_file",
     "derive_thread_key",
@@ -1896,6 +1971,7 @@ __all__ = [
     "enforce_session_storage_quotas_nolock",
     "ensure_private_dir",
     "file_sha256",
+    "finalize_native_desk_writes",
     "increment_completed_shifts_since_dream",
     "is_restricted_daily_section",
     "iter_episode_files",
@@ -1916,8 +1992,10 @@ __all__ = [
     "remove_file_scope",
     "remove_file_scope_prefix",
     "resolve_contained_path",
+    "restore_memory_from_git_ref_nolock",
     "rollback_memory_snapshot",
     "scrub_secret_patterns_with_count",
+    "snapshot_memory_relpaths",
     "split_daily_log_sections",
     "strip_invisible_control_chars",
     "validate_daily_log_filename",

@@ -159,6 +159,9 @@ class _ClaimedShiftContext:
     raw_desk_path: str
     desk_path: Path | None
     resolved_store_dir: Path | None
+    display_name: str = ""
+    excluded_desk_paths: tuple[str, ...] = ()
+    memory_md_readonly: bool = False
 
 
 class CompanyDispatcher:
@@ -320,8 +323,10 @@ class CompanyDispatcher:
         resolved_store_dir: Path | None,
         occurred_at_ns: int,
         restricted_scope_thread_key: str | None = None,
+        display_name: str = "",
+        pre_shift_files: set[str] | None = None,
     ) -> None:
-        """Fault-isolated Zone 2 post-shift finalizer: (1) episode append, (2) FTS5 sync, (3) Dream counter."""
+        """Fault-isolated Zone 2 post-shift finalizer: episode append, native Desk scrub/cap/Git commit, FTS5 sync, Dream counter."""
         if not raw_desk_path:
             return
         effective_store_dir = resolved_store_dir or desk_path.parent.parent
@@ -375,23 +380,50 @@ class CompanyDispatcher:
                 error=str(exc),
             )
 
-        if episode_relpath is not None:
-            try:
+        native_res: dict[str, Any] = {}
+        try:
+            native_res = desk_fs.finalize_native_desk_writes(
+                desk_path,
+                scrub_fn=vault.scrub_text,
+                agent_id=item.agent_id,
+                display_name=display_name or item.agent_id,
+                shift_label=f"shift: {item.topic} ({item.run_id})",
+                pre_shift_files=pre_shift_files,
+                restricted_scope_thread_key=restricted_scope_thread_key,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._inc_finalizer_errors()
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "shift_native_desk_finalize_failed",
+                company_id=self._company_id,
+                agent_id=item.agent_id,
+                run_id=item.run_id,
+                error=str(exc),
+            )
+
+        try:
+            if native_res.get("changed"):
+                MemoryIndexStore(effective_store_dir).rebuild_agent_index(
+                    self._company_id, item.agent_id, desk_path
+                )
+            elif episode_relpath is not None:
                 MemoryIndexStore(effective_store_dir).sync_file(
                     self._company_id, item.agent_id, desk_path, episode_relpath
                 )
-            except Exception as exc:  # noqa: BLE001
-                self._inc_finalizer_errors()
-                log_scrubbed(
-                    _LOGGER,
-                    logging.WARNING,
-                    "shift_episode_fts_sync_failed",
-                    company_id=self._company_id,
-                    agent_id=item.agent_id,
-                    run_id=item.run_id,
-                    relpath=episode_relpath,
-                    error=str(exc),
-                )
+        except Exception as exc:  # noqa: BLE001
+            self._inc_finalizer_errors()
+            log_scrubbed(
+                _LOGGER,
+                logging.WARNING,
+                "shift_episode_fts_sync_failed",
+                company_id=self._company_id,
+                agent_id=item.agent_id,
+                run_id=item.run_id,
+                relpath=episode_relpath,
+                error=str(exc),
+            )
 
         if outcome.status == "completed" and committed_done:
             try:
@@ -523,6 +555,8 @@ class CompanyDispatcher:
 
             raw_desk_path = str(principal.get("desk_path") or "").strip()
             desk_path: Path | None = None
+            excluded_desk_paths: tuple[str, ...] = ()
+            memory_md_readonly = False
             if raw_desk_path:
                 try:
                     desk_path = desk_fs.resolve_desk_root(
@@ -532,6 +566,24 @@ class CompanyDispatcher:
                     )
                 except DomainRefused:
                     desk_path = None
+            if desk_path is not None:
+                sc_kind, sc_tk, _sc_ref = resolve_item_channel_scope(
+                    self._conn,
+                    self._company_id,
+                    topic=item.topic,
+                    resource_ref=item.resource_ref,
+                    payload=item.payload,
+                    bundled_events=item.bundled_events,
+                )
+                memory_md_readonly = sc_kind == "members"
+                manifest = desk_fs.read_scope_manifest(desk_path)
+                excluded_desk_paths = tuple(
+                    sorted(
+                        rel
+                        for rel, owner_tk in manifest.items()
+                        if not (sc_kind == "members" and sc_tk == owner_tk)
+                    )
+                )
 
             claimed_contexts.append(
                 _ClaimedShiftContext(
@@ -541,6 +593,9 @@ class CompanyDispatcher:
                     raw_desk_path=raw_desk_path,
                     desk_path=desk_path,
                     resolved_store_dir=effective_store_dir,
+                    display_name=str(principal.get("display_name") or item.agent_id),
+                    excluded_desk_paths=excluded_desk_paths,
+                    memory_md_readonly=memory_md_readonly,
                 )
             )
             if item.priority_tier == 4:
@@ -656,6 +711,11 @@ class CompanyDispatcher:
             dream_preempt_thread.start()
 
         outcome: RunOutcome | None = None
+        pre_shift_files: set[str] | None = (
+            desk_fs.snapshot_memory_relpaths(desk_path)
+            if desk_path is not None and item.topic != "system:dream_due"
+            else None
+        )
         try:
             self._update_shift_state(item.run_id, phase="thinking")
             if desk_path is None:
@@ -696,7 +756,17 @@ class CompanyDispatcher:
                         error_code="paused",
                     )
                 else:
-                    desk = self._desk_opener(desk_path, item.run_id)
+                    try:
+                        desk = self._desk_opener(  # type: ignore[call-arg]
+                            desk_path,
+                            item.run_id,
+                            excluded_paths=ctx.excluded_desk_paths,
+                            memory_md_readonly=ctx.memory_md_readonly,
+                            agent_id=item.agent_id,
+                            display_name=ctx.display_name,
+                        )
+                    except TypeError:
+                        desk = self._desk_opener(desk_path, item.run_id)
                     if dream_preempt_check is not None:
                         outcome = self._runner.run_item(
                             item,
@@ -821,6 +891,8 @@ class CompanyDispatcher:
                     resolved_store_dir=ctx.resolved_store_dir,
                     occurred_at_ns=settle_ts,
                     restricted_scope_thread_key=restricted_scope_tk,
+                    display_name=ctx.display_name,
+                    pre_shift_files=pre_shift_files,
                 )
         return item, outcome
 

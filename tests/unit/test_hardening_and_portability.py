@@ -911,18 +911,19 @@ class Phase1HardeningTests(unittest.TestCase):
         )
         self.assertEqual(outcome.status, "completed", outcome.error_code)
 
-        # Verify version snapshot contains curated memory ONLY and zero daily logs.
-        versions_root = self.founder_desk / ".harness" / "versions"
-        snap_dirs = [d for d in versions_root.iterdir() if d.is_dir()]
-        self.assertEqual(len(snap_dirs), 1)
-        snap_mem = snap_dirs[0] / "memory"
-        copied_daily = [
-            p.name
-            for p in snap_mem.iterdir()
-            if p.is_file() and desk_fs.DAILY_LOG_RE.fullmatch(p.name)
-        ]
-        self.assertEqual(copied_daily, [])
-        self.assertTrue((snap_mem / "topics" / "ops-post-day-300.md").is_file())
+        # Verify Desk Git snapshot replaces .harness/versions/ folder copies and restores curated memory ONLY (never daily logs).
+        from sourdough.foundation import git_helper
+
+        self.assertFalse((self.founder_desk / ".harness" / "versions").exists())
+        snap_ids = desk_fs.list_memory_version_ids(self.founder_desk, limit=10)
+        self.assertGreaterEqual(len(snap_ids), 1)
+        _sha, curated = git_helper.read_tree_curated_files(
+            self.founder_desk, snap_ids[0]
+        )
+        self.assertFalse(
+            any(desk_fs.DAILY_LOG_RE.fullmatch(Path(p).name) for p in curated)
+        )
+        self.assertIn("memory/topics/ops-post-day-300.md", curated)
 
     def test_p2_prune_harness_artifacts_preserves_channel_sessions(self) -> None:
         sessions_dir = desk_fs.ensure_private_dir(
@@ -2684,15 +2685,12 @@ class Phase1HardeningTests(unittest.TestCase):
             "OLD_BETA_CONTENT",
             (desk_dir / "memory" / "topics" / "beta.md").read_text(encoding="utf-8"),
         )
-        self.assertFalse(
-            (desk_dir / ".harness" / "versions" / "pending_commit.json").exists()
-        )
+        self.assertFalse((desk_dir / ".harness" / "pending_commit.json").exists())
 
         # 2. Simulated SIGKILL leaving pending_commit.json + partial file + orphan file recovers on LocalDeskHandle.open_for_run!
-        versions_dir = desk_dir / ".harness" / "versions"
-        snap_dirs = sorted(d for d in versions_dir.iterdir() if d.is_dir())
-        self.assertGreaterEqual(len(snap_dirs), 1)
-        snap_id = snap_dirs[-1].name
+        snap_ids = desk_fs.list_memory_version_ids(desk_dir, limit=10)
+        self.assertGreaterEqual(len(snap_ids), 1)
+        snap_id = snap_ids[0]
         # Corrupt live state as if SIGKILL happened mid-commit.
         (desk_dir / "memory" / "topics" / "alpha.md").write_text(
             "HALF_WRITTEN_NEW_ALPHA\n", encoding="utf-8"
@@ -2700,13 +2698,13 @@ class Phase1HardeningTests(unittest.TestCase):
         (desk_dir / "memory" / "topics" / "stray-new.md").write_text(
             "STRAY_PARTIAL_FILE\n", encoding="utf-8"
         )
-        (versions_dir / "pending_commit.json").write_text(
+        (desk_dir / ".harness" / "pending_commit.json").write_text(
             json.dumps({"version_id": snap_id, "run_id": "run-sigkill"}),
             encoding="utf-8",
         )
 
         _ = LocalDeskHandle.open_for_run(desk_dir, "run-reopen-1")
-        self.assertFalse((versions_dir / "pending_commit.json").exists())
+        self.assertFalse((desk_dir / ".harness" / "pending_commit.json").exists())
         self.assertIn(
             "OLD_ALPHA_CONTENT",
             (desk_dir / "memory" / "topics" / "alpha.md").read_text(encoding="utf-8"),
@@ -3356,17 +3354,14 @@ class Phase1HardeningTests(unittest.TestCase):
         """PR #213 R3-2: desk_rollback_memory journals pending_commit.json and restores pre-rollback backup on failure."""
         from unittest.mock import patch
 
-        from sourdough.agent.dreamer import (
-            _create_version_backup_nolock,
-            desk_rollback_memory,
-        )
+        from sourdough.agent.dreamer import desk_rollback_memory
 
         desk_dir = self.founder_desk
         desk_fs.write_private_file(desk_dir, "MEMORY.md", "# V1 Index\n")
         desk_fs.write_private_file(desk_dir, "memory/topics/alpha.md", "V1_ALPHA\n")
         desk_fs.write_private_file(desk_dir, "memory/topics/beta.md", "V1_BETA\n")
         with desk_fs.desk_lock(desk_dir):
-            _create_version_backup_nolock(desk_dir, "100_v1_snap")
+            desk_fs.create_memory_snapshot_nolock(desk_dir, "100_v1_snap")
 
         # Advance live memory to V2.
         desk_fs.write_private_file(desk_dir, "MEMORY.md", "# V2 Index\n")
@@ -3399,15 +3394,13 @@ class Phase1HardeningTests(unittest.TestCase):
             (desk_dir / "memory" / "topics" / "beta.md").read_text(encoding="utf-8"),
             "V2_BETA\n",
         )
-        self.assertFalse(
-            (desk_dir / ".harness" / "versions" / "pending_commit.json").exists()
-        )
+        self.assertFalse((desk_dir / ".harness" / "pending_commit.json").exists())
 
         # Simulate SIGKILL mid-rollback leaving pending_commit.json pointing to pre_rollback backup.
         (desk_dir / "memory" / "topics" / "alpha.md").write_text(
             "V1_ALPHA\n", encoding="utf-8"
         )
-        (desk_dir / ".harness" / "versions" / "pending_commit.json").write_text(
+        (desk_dir / ".harness" / "pending_commit.json").write_text(
             json.dumps({"version_id": "200_pre_rollback", "operation": "rollback"}),
             encoding="utf-8",
         )
@@ -3416,9 +3409,7 @@ class Phase1HardeningTests(unittest.TestCase):
             (desk_dir / "memory" / "topics" / "alpha.md").read_text(encoding="utf-8"),
             "V2_ALPHA\n",
         )
-        self.assertFalse(
-            (desk_dir / ".harness" / "versions" / "pending_commit.json").exists()
-        )
+        self.assertFalse((desk_dir / ".harness" / "pending_commit.json").exists())
 
     def test_pr213_r3_daily_episodic_log_is_strictly_append_only_via_gateway(
         self,
@@ -5528,9 +5519,12 @@ class Phase1HardeningTests(unittest.TestCase):
         self.assertFalse(vault_has_provider_key(mv, "openai"))  # type: ignore[arg-type]
         self.assertEqual(mv.resolve_calls, 0)
 
-        # 4. Security P2 (codex_cli + gemini_cli): OS sandbox denies direct filesystem reads of memory/ and .harness/!
-        codex_flags = " ".join(confinement_arguments())
-        self.assertIn('"memory"="deny"', codex_flags)
+        # 4. Security P2 (codex_cli + gemini_cli): OS sandbox denies .git/.harness/ and cross-channel excluded_paths while allowing native MEMORY.md/memory/.
+        codex_flags = " ".join(
+            confinement_arguments(excluded_paths=("memory/topics/dm-secret.md",))
+        )
+        self.assertIn('"memory/topics/dm-secret.md"="deny"', codex_flags)
+        self.assertIn('".git"="deny"', codex_flags)
         self.assertIn('".harness"="deny"', codex_flags)
         sbpl = build_seatbelt_profile(
             executable="/usr/bin/true",
@@ -5539,9 +5533,14 @@ class Phase1HardeningTests(unittest.TestCase):
             gemini_home=self.founder_desk / ".harness" / "runtime" / "gemini",
             bridge_socket=self.root / "gw.sock",
             proxy_port=45678,
+            excluded_paths=("memory/topics/dm-secret.md",),
         )
-        deny_rw_idx = sbpl.index("(deny file-read* file-write*")
-        self.assertIn(str((self.founder_desk / "memory").resolve()), sbpl[deny_rw_idx:])
+        self.assertIn(
+            str((self.founder_desk / "memory" / "topics" / "dm-secret.md").resolve()),
+            sbpl,
+        )
+        self.assertIn(str((self.founder_desk / ".git").resolve()), sbpl)
+        self.assertIn(str((self.founder_desk / ".harness").resolve()), sbpl)
 
 
 if __name__ == "__main__":

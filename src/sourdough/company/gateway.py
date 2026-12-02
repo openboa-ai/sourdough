@@ -29,7 +29,7 @@ from ..errors import (
     DomainRefused,
     RunFenced,
 )
-from ..foundation import desk_fs
+from ..foundation import desk_fs, git_helper
 from ..foundation.contracts import (
     CallerPrincipal,
     CapabilityCatalog,
@@ -1389,6 +1389,19 @@ class CompanyGateway:
                         desk_fs.record_file_scope(
                             desk_root, str(desk_data["path"]), caller_thread_key
                         )
+                    try:
+                        scoped_ex = frozenset(
+                            desk_fs.read_scope_manifest(desk_root).keys()
+                        )
+                        git_helper.commit_desk_snapshot(
+                            desk_root,
+                            message=f"desk: write {desk_data['path']}",
+                            author_name=actor.principal_id,
+                            author_email=f"{actor.principal_id}@company.local",
+                            excluded_paths=scoped_ex,
+                        )
+                    except DomainRefused:
+                        pass
                 memory_index_op = ("sync", desk_root, str(desk_data["path"]))
             elif action == "desk.list":
                 prefix = "" if args.get("prefix") is None else args["prefix"]
@@ -1416,6 +1429,15 @@ class CompanyGateway:
                         )
                     desk_data = desk_fs.delete_private_file(desk_root, args["path"])
                     desk_fs.remove_file_scope(desk_root, str(desk_data["path"]))
+                    try:
+                        git_helper.commit_desk_snapshot(
+                            desk_root,
+                            message=f"desk: delete {desk_data['path']}",
+                            author_name=actor.principal_id,
+                            author_email=f"{actor.principal_id}@company.local",
+                        )
+                    except DomainRefused:
+                        pass
                 memory_index_op = ("remove", desk_root, str(desk_data["path"]))
             elif action == "desk.rollback_memory":
                 target_agent_id = str(args["agent_id"]).strip()

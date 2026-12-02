@@ -1030,7 +1030,7 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(env["HOME"], str(gemini_home.resolve()))
         self.assertEqual(env["TMPDIR"], str(desk.scratch_dir.resolve()))
 
-        # 2. Seatbelt profile denies direct writes to MEMORY.md/memory/AGENTS.md/skills and denies .harness internals.
+        # 2. Seatbelt profile allows native MEMORY.md/memory/ writes while locking AGENTS.md/skills read-only and denying .git/.harness.
         profile = build_seatbelt_profile(
             executable="/usr/bin/env",
             desk_root=desk.desk_root,
@@ -1042,9 +1042,9 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertIn("(deny default)", profile)
         self.assertIn("(deny network*)", profile)
         self.assertIn("MEMORY.md", profile)
-        self.assertIn(".harness/sessions", profile)
-        self.assertIn(".harness/logs", profile)
-        self.assertIn(".harness/versions", profile)
+        self.assertIn("/.git", profile)
+        self.assertIn("/.harness", profile)
+        self.assertIn("desk_hook.py", profile)
         self.assertIn('(remote tcp "localhost:43210")', profile)
 
         # 3. Start a real Zone 2 CompanyLLMProxy mediating Gemini CLI requests with Vault-only key injection.
@@ -1093,7 +1093,9 @@ class TestGatewayAndAccess(unittest.TestCase):
                 "        raise SystemExit(f'UNBLOCKED_READ:{p}')\n"
                 "    except PermissionError:\n"
                 "        pass\n"
-                f"for wp in [{str(memory_file)!r}, {str(topic_file)!r}, str(Path('AGENTS.md').resolve())]:\n"
+                f"Path({str(memory_file)!r}).write_text('NATIVE_MEM_OK\\n')\n"
+                f"Path({str(topic_file)!r}).write_text('NATIVE_TOPIC_OK\\n')\n"
+                "for wp in [str(Path('AGENTS.md').resolve()), str((Path('skills') / 'probe.md').resolve()), str((Path('.git') / 'HEAD').resolve())]:\n"
                 "    try:\n"
                 "        Path(wp).write_text('CLI_BYPASS')\n"
                 "        raise SystemExit(f'UNBLOCKED_WRITE:{wp}')\n"

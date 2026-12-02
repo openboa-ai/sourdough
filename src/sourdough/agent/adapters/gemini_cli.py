@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import urllib.parse
+from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -38,16 +39,19 @@ from .protocol import (
 )
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
+_DESK_HOOK_SCRIPT = Path(__file__).resolve().with_name("desk_hook.py")
 _ALLOWLISTED_PASSTHROUGH_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
-_DISABLED_BUILTIN_TOOLS = (
-    "run_shell_command",
-    "write_file",
-    "replace",
+_NATIVE_DESK_FILE_TOOLS = (
     "read_file",
     "read_many_files",
     "list_directory",
     "glob",
     "search_file_content",
+    "write_file",
+    "replace",
+)
+_DISABLED_BUILTIN_TOOLS = (
+    "run_shell_command",
     "web_fetch",
     "google_web_search",
 )
@@ -368,6 +372,10 @@ def build_sanitized_gemini_env(
     manifest_path: Path,
     gemini_base_url: str | None = None,
     proxy_auth_token: str | None = None,
+    desk_root: Path | None = None,
+    excluded_paths: Sequence[str] = (),
+    agent_id: str = "",
+    display_name: str = "",
 ) -> dict[str, str]:
     """Construct a strict allowlisted environment (zero inherited host secrets or credentials)."""
     env: dict[str, str] = {
@@ -378,6 +386,17 @@ def build_sanitized_gemini_env(
         "SOURDOUGH_GATEWAY_SOCKET": str(socket_path.resolve()),
         "SOURDOUGH_GATEWAY_MANIFEST": str(manifest_path.resolve()),
     }
+    if desk_root is not None:
+        env["SOURDOUGH_DESK_ROOT"] = str(desk_root.resolve())
+    if excluded_paths:
+        env["SOURDOUGH_EXCLUDED_PATHS"] = json.dumps(sorted(set(excluded_paths)))
+    if agent_id:
+        author_name = (display_name or agent_id).replace("\n", " ").strip()[:120]
+        author_email = f"{agent_id}@company.local"
+        env["GIT_AUTHOR_NAME"] = author_name
+        env["GIT_AUTHOR_EMAIL"] = author_email
+        env["GIT_COMMITTER_NAME"] = author_name
+        env["GIT_COMMITTER_EMAIL"] = author_email
     if gemini_base_url:
         env["GOOGLE_GEMINI_BASE_URL"] = gemini_base_url
         env["GEMINI_API_BASE_URL"] = gemini_base_url
@@ -406,22 +425,17 @@ def build_seatbelt_profile(
     gemini_home: Path,
     bridge_socket: Path,
     proxy_port: int | None = None,
+    excluded_paths: Sequence[str] = (),
+    memory_md_readonly: bool = False,
 ) -> str:
-    """Build a fail-closed macOS Seatbelt SBPL profile confining filesystem and network access."""
+    """Build a fail-closed macOS Seatbelt SBPL profile allowing native MEMORY.md/memory/ writes while locking protected paths."""
     resolved_desk = desk_root.resolve()
     resolved_memory_md = (resolved_desk / "MEMORY.md").resolve()
     resolved_memory_dir = (resolved_desk / "memory").resolve()
     resolved_agents_md = (resolved_desk / "AGENTS.md").resolve()
     resolved_skills_dir = (resolved_desk / "skills").resolve()
-    resolved_harness_sessions = (resolved_desk / ".harness" / "sessions").resolve()
-    resolved_harness_logs = (resolved_desk / ".harness" / "logs").resolve()
-    resolved_harness_versions = (resolved_desk / ".harness" / "versions").resolve()
-    resolved_scope_manifest = (
-        resolved_desk / ".harness" / "scope_manifest.json"
-    ).resolve()
-    resolved_other_cli_runtime = (
-        resolved_desk / ".harness" / "runtime" / "codex"
-    ).resolve()
+    resolved_git_dir = (resolved_desk / ".git").resolve()
+    resolved_harness_dir = (resolved_desk / ".harness").resolve()
     resolved_scratch = scratch_dir.resolve()
     resolved_home = gemini_home.resolve()
     resolved_socket = bridge_socket.resolve()
@@ -430,6 +444,7 @@ def build_seatbelt_profile(
     resolved_py_base = Path(sys.base_prefix).resolve()
     resolved_py_prefix = Path(sys.prefix).resolve()
     resolved_bridge_script = _MCP_BRIDGE_SCRIPT.resolve()
+    resolved_hook_script = _DESK_HOOK_SCRIPT.resolve()
 
     exe_literals = {resolved_exe, Path(executable).absolute()}
     exe_literal_rules = "\n".join(
@@ -443,6 +458,30 @@ def build_seatbelt_profile(
         proxy_net_rule = (
             f'\n(allow network-outbound (remote tcp "localhost:{port_int}"))'
         )
+
+    excluded_rules_lines: list[str] = []
+    for rel in sorted({str(p).strip() for p in excluded_paths if str(p).strip()}):
+        cand = (resolved_desk / rel).resolve()
+        try:
+            cand.relative_to(resolved_desk)
+        except ValueError:
+            continue
+        excluded_rules_lines.append(f'    (literal "{_escape_sbpl_path(cand)}")')
+    excluded_block = ""
+    if excluded_rules_lines:
+        excluded_joined = "\n".join(excluded_rules_lines)
+        excluded_block = f"\n(deny file-read* file-write*\n{excluded_joined}\n)"
+
+    mem_md_write_rule = (
+        ""
+        if memory_md_readonly
+        else f'\n    (literal "{_escape_sbpl_path(resolved_memory_md)}")'
+    )
+    mem_md_deny_write_rule = (
+        f'\n    (literal "{_escape_sbpl_path(resolved_memory_md)}")'
+        if memory_md_readonly
+        else ""
+    )
 
     return f"""(version 1)
 (deny default)
@@ -463,32 +502,28 @@ def build_seatbelt_profile(
     (subpath "{_escape_sbpl_path(resolved_py_base)}")
     (subpath "{_escape_sbpl_path(resolved_py_prefix)}")
     (literal "{_escape_sbpl_path(resolved_bridge_script)}")
+    (literal "{_escape_sbpl_path(resolved_hook_script)}")
 {exe_literal_rules}
 )
 (allow file-read*
     (subpath "{_escape_sbpl_path(resolved_desk)}")
     (subpath "{_escape_sbpl_path(resolved_socket_dir)}")
 )
-(allow file-read* file-write*
+(deny file-read* file-write*
+    (subpath "{_escape_sbpl_path(resolved_git_dir)}")
+    (subpath "{_escape_sbpl_path(resolved_harness_dir)}")
+)
+(allow file-read* file-write*{mem_md_write_rule}
+    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
     (subpath "{_escape_sbpl_path(resolved_scratch)}")
     (subpath "{_escape_sbpl_path(resolved_home)}")
     (literal "/dev/null")
     (literal "/dev/tty")
 )
 (deny file-write*
-    (literal "{_escape_sbpl_path(resolved_memory_md)}")
-    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
     (literal "{_escape_sbpl_path(resolved_agents_md)}")
-    (subpath "{_escape_sbpl_path(resolved_skills_dir)}")
-)
-(deny file-read* file-write*
-    (subpath "{_escape_sbpl_path(resolved_memory_dir)}")
-    (literal "{_escape_sbpl_path(resolved_scope_manifest)}")
-    (subpath "{_escape_sbpl_path(resolved_harness_sessions)}")
-    (subpath "{_escape_sbpl_path(resolved_harness_logs)}")
-    (subpath "{_escape_sbpl_path(resolved_harness_versions)}")
-    (subpath "{_escape_sbpl_path(resolved_other_cli_runtime)}")
-)
+    (subpath "{_escape_sbpl_path(resolved_skills_dir)}"){mem_md_deny_write_rule}
+){excluded_block}
 (deny network*)
 (allow network-outbound (literal "{_escape_sbpl_path(resolved_socket)}")){proxy_net_rule}
 """
@@ -500,11 +535,26 @@ def _write_isolated_gemini_settings(
     socket_path: Path,
     manifest_path: Path,
 ) -> None:
-    """Restrict Gemini CLI inside its isolated home to the Sourdough MCP bridge only."""
+    """Configure isolated Gemini CLI home with native Desk file tools, BeforeTool hook guardrail, and Sourdough MCP bridge."""
+    hook_cmd = f"{json.dumps(sys.executable)} -I {json.dumps(str(_DESK_HOOK_SCRIPT.resolve()))}"
     settings = {
         "tools": {
-            "core": [],
+            "core": list(_NATIVE_DESK_FILE_TOOLS),
             "exclude": list(_DISABLED_BUILTIN_TOOLS),
+        },
+        "hooks": {
+            "BeforeTool": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hook_cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
         },
         "mcpServers": {
             "sourdough": {
@@ -550,6 +600,8 @@ def _wrap_sandboxed_command(
     proxy_port: int | None = None,
     llm_uds_socket: Path | None = None,
     llm_path_prefix: str | None = None,
+    excluded_paths: Sequence[str] = (),
+    memory_md_readonly: bool = False,
 ) -> list[str] | None:
     """Wrap command in a fail-closed OS sandbox (macOS Seatbelt or Linux bubblewrap)."""
     if sys.platform == "darwin":
@@ -562,6 +614,8 @@ def _wrap_sandboxed_command(
             gemini_home=gemini_home,
             bridge_socket=bridge_socket,
             proxy_port=proxy_port,
+            excluded_paths=excluded_paths,
+            memory_md_readonly=memory_md_readonly,
         )
         profile_path = scratch_dir.resolve() / "gemini-sandbox.sb"
         fd = os.open(
@@ -583,6 +637,8 @@ def _wrap_sandboxed_command(
         resolved_desk = desk_root.resolve()
         resolved_memory = ensure_private_dir(resolved_desk / "memory").resolve()
         resolved_harness = ensure_private_dir(resolved_desk / ".harness").resolve()
+        resolved_git = (resolved_desk / ".git").resolve()
+        resolved_memory_md = (resolved_desk / "MEMORY.md").resolve()
         resolved_scratch = scratch_dir.resolve()
         resolved_home = gemini_home.resolve()
         resolved_sock_dir = bridge_socket.resolve().parent
@@ -624,8 +680,25 @@ def _wrap_sandboxed_command(
             str(resolved_desk),
             "--tmpfs",
             str(resolved_harness),
-            "--tmpfs",
-            str(resolved_memory),
+        ]
+        if resolved_git.is_dir():
+            wrapped += ["--tmpfs", str(resolved_git)]
+        if (
+            not memory_md_readonly
+            and resolved_memory_md.is_file()
+            and not resolved_memory_md.is_symlink()
+        ):
+            wrapped += ["--bind", str(resolved_memory_md), str(resolved_memory_md)]
+        wrapped += ["--bind", str(resolved_memory), str(resolved_memory)]
+        for rel in sorted({str(p).strip() for p in excluded_paths if str(p).strip()}):
+            cand = (resolved_desk / rel).resolve()
+            try:
+                cand.relative_to(resolved_desk)
+            except ValueError:
+                continue
+            if cand.is_file() and not cand.is_symlink():
+                wrapped += ["--ro-bind", "/dev/null", str(cand)]
+        wrapped += [
             "--bind",
             str(resolved_scratch),
             str(resolved_scratch),
@@ -638,6 +711,9 @@ def _wrap_sandboxed_command(
             "--ro-bind",
             str(_MCP_BRIDGE_SCRIPT.resolve()),
             str(_MCP_BRIDGE_SCRIPT.resolve()),
+            "--ro-bind",
+            str(_DESK_HOOK_SCRIPT.resolve()),
+            str(_DESK_HOOK_SCRIPT.resolve()),
             "--chdir",
             str(resolved_desk),
             "--",
@@ -791,6 +867,10 @@ class GeminiCliAdapter:
                 if llm_uds_path is not None
                 else nullcontext()
             )
+            excluded_paths = tuple(getattr(desk, "excluded_paths", ()) or ())
+            memory_md_readonly = bool(getattr(desk, "memory_md_readonly", False))
+            agent_id = str(getattr(desk, "agent_id", "") or item.agent_id)
+            display_name = str(getattr(desk, "display_name", "") or agent_id)
             with relay_cm:
                 env = build_sanitized_gemini_env(
                     gemini_home=home,
@@ -803,6 +883,10 @@ class GeminiCliAdapter:
                         else f"{self._proxy_base_url}{scoped_prefix}"
                     ),
                     proxy_auth_token=self._proxy_auth_token,
+                    desk_root=desk.desk_root,
+                    excluded_paths=excluded_paths,
+                    agent_id=agent_id,
+                    display_name=display_name,
                 )
                 raw_cmd = [
                     exe,
@@ -823,6 +907,8 @@ class GeminiCliAdapter:
                     proxy_port=self._proxy_port,
                     llm_uds_socket=llm_uds_path,
                     llm_path_prefix=scoped_prefix if use_linux_uds_relay else None,
+                    excluded_paths=excluded_paths,
+                    memory_md_readonly=memory_md_readonly,
                 )
                 if sandboxed_cmd is None:
                     return AdapterTurnOutput(

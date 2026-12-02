@@ -15,6 +15,7 @@ from time import time_ns
 from typing import Any
 
 from ...errors import DomainRefused
+from ...foundation import desk_fs, git_helper
 from ...foundation.desk_fs import (
     MEMORY_SUMMARY_NOTICE,
     collect_memory_summary,
@@ -23,6 +24,7 @@ from ...foundation.desk_fs import (
 from ...foundation.storage.db import store_dir_from_connection
 from .. import access, events, inbox, interactions, ledger, timers
 from ..gateway import CompanyGateway
+from ..vault import CompanyVault
 from .protocol import CONTROL_PLANE_VERSION
 
 _AVATAR_VARIANTS = ("cobalt", "amber", "emerald", "plum", "coral", "teal")
@@ -616,6 +618,229 @@ def build_agent_detail_projection(
             ],
             "approvals": approvals,
         },
+    }
+
+
+def _classify_desk_file_kind(relpath: str) -> str:
+    if relpath == "MEMORY.md":
+        return "memory_index"
+    if relpath == "AGENTS.md":
+        return "instruction"
+    if relpath.startswith("skills/"):
+        return "skill"
+    if relpath.startswith("memory/") and relpath.count("/") == 1:
+        return "episode"
+    return "memory"
+
+
+def build_agent_desk_projection(
+    conn: sqlite3.Connection,
+    company_id: str,
+    agent_id: str,
+    *,
+    store_dir: Path | None = None,
+    vault: CompanyVault | None = None,
+    file_path: str | None = None,
+    commit_sha: str | None = None,
+) -> dict[str, Any]:
+    """Read-only Desk Explorer projection: non-restricted Desk files, scrubbed content, Git commits, and commit diffs."""
+    now = time_ns()
+    ev_seq = _latest_event_seq(conn, company_id)
+    effective_store_dir = (
+        store_dir if store_dir is not None else store_dir_from_connection(conn)
+    )
+    agent = access.find_principal(conn, company_id, agent_id)
+    if agent is None or str(agent["kind"]) != "agent":
+        raise DomainRefused(f"Unknown agent principal: {agent_id}")
+
+    def _scrub(text: str) -> str:
+        if vault is not None:
+            return vault.scrub_text(text)
+        cleaned, _n = desk_fs.scrub_secret_patterns_with_count(text)
+        return cleaned
+
+    raw_desk = str(agent.get("desk_path") or "").strip()
+    if not raw_desk:
+        return {
+            "projection": "agent-desk-v1",
+            "company_id": company_id,
+            "agent_id": agent_id,
+            "as_of_ns": now,
+            "event_seq": ev_seq,
+            "files": [],
+            "selected_file": None,
+            "commits": [],
+            "selected_commit": None,
+            "rollback_versions": [],
+        }
+
+    desk_root = resolve_desk_root(effective_store_dir, raw_desk, principal_id=agent_id)
+    scoped_paths = frozenset(desk_fs.read_scope_manifest(desk_root).keys())
+    restricted_refs: set[str] = set()
+    restricted_tks: set[str] = set()
+    for ch in interactions.list_channels(conn, company_id):
+        if str(ch.get("visibility") or "company") == "members":
+            cid_ch = str(ch["channel_id"])
+            restricted_refs.add(f"channel:{cid_ch}")
+            restricted_tks.add(
+                desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref=f"channel:{cid_ch}",
+                    payload={"channel_id": cid_ch},
+                    run_id="",
+                )
+            )
+
+    files: list[dict[str, Any]] = []
+    allowed_relpaths: set[str] = set()
+    with desk_fs.desk_lock(desk_root):
+        agents_md = desk_root / "AGENTS.md"
+        if agents_md.is_file() and not agents_md.is_symlink():
+            files.append(
+                {
+                    "path": "AGENTS.md",
+                    "bytes": int(agents_md.stat().st_size),
+                    "kind": "instruction",
+                }
+            )
+            allowed_relpaths.add("AGENTS.md")
+
+        for rel, path, _st in desk_fs.iter_memory_files(desk_root):
+            if rel in scoped_paths:
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            files.append(
+                {
+                    "path": rel,
+                    "bytes": int(path.stat().st_size),
+                    "kind": _classify_desk_file_kind(rel),
+                }
+            )
+            allowed_relpaths.add(rel)
+
+        skills_dir = desk_root / "skills"
+        if skills_dir.is_dir() and not skills_dir.is_symlink():
+            for sdir in sorted(skills_dir.iterdir(), key=lambda p: p.name):
+                if sdir.is_symlink() or not sdir.is_dir():
+                    continue
+                sfile = sdir / "SKILL.md"
+                if sfile.is_file() and not sfile.is_symlink():
+                    rel = f"skills/{sdir.name}/SKILL.md"
+                    files.append(
+                        {
+                            "path": rel,
+                            "bytes": int(sfile.stat().st_size),
+                            "kind": "skill",
+                        }
+                    )
+                    allowed_relpaths.add(rel)
+
+        # Prioritize MEMORY.md first, then curated memory/, daily logs, AGENTS.md, skills/.
+        kind_order = {
+            "memory_index": 0,
+            "memory": 1,
+            "episode": 2,
+            "instruction": 3,
+            "skill": 4,
+        }
+        files.sort(key=lambda f: (kind_order.get(str(f["kind"]), 9), str(f["path"])))
+
+        target_path = (file_path or "").strip()
+        if target_path:
+            if target_path not in allowed_relpaths:
+                raise DomainRefused(f"Desk file not accessible: {target_path!r}")
+        elif "MEMORY.md" in allowed_relpaths:
+            target_path = "MEMORY.md"
+        elif files:
+            target_path = str(files[0]["path"])
+
+        selected_file: dict[str, Any] | None = None
+        if target_path:
+            abs_target = desk_fs.resolve_contained_path(desk_root, target_path)
+            raw_content = desk_fs.read_text_strict(
+                desk_root, abs_target, label=target_path
+            )
+            if (
+                target_path.startswith("memory/")
+                and target_path.count("/") == 1
+                and target_path.endswith(".md")
+            ):
+                raw_content = desk_fs.redact_restricted_daily_episodes(
+                    raw_content,
+                    restricted_resource_refs=frozenset(restricted_refs),
+                    restricted_thread_keys=frozenset(restricted_tks),
+                )
+            scrubbed = _scrub(raw_content)
+            encoded = scrubbed.encode("utf-8", errors="replace")
+            truncated = len(encoded) > 65_536
+            if truncated:
+                scrubbed = (
+                    encoded[:65_536].decode("utf-8", errors="ignore")
+                    + "\n... [file truncated]\n"
+                )
+            selected_file = {
+                "path": target_path,
+                "kind": _classify_desk_file_kind(target_path),
+                "content": scrubbed,
+                "bytes": len(encoded),
+                "line_count": desk_fs.count_lines(scrubbed),
+                "truncated": truncated,
+            }
+
+        commits = git_helper.list_desk_commits(desk_root, limit=30)
+        for c in commits:
+            c["subject"] = _scrub(str(c.get("subject") or ""))
+        rollback_versions = git_helper.list_desk_snapshot_ids(desk_root, limit=20)
+
+        selected_commit: dict[str, Any] | None = None
+        clean_commit = (commit_sha or "").strip()
+        if clean_commit:
+            # Exclude members-scoped paths AND daily logs containing members-only episodes from raw Git diffs.
+            diff_excluded = set(scoped_paths)
+            for rel_f in allowed_relpaths:
+                if (
+                    rel_f.startswith("memory/")
+                    and rel_f.count("/") == 1
+                    and rel_f.endswith(".md")
+                ):
+                    try:
+                        daily_txt = desk_fs.read_text_strict(
+                            desk_root,
+                            desk_fs.resolve_contained_path(desk_root, rel_f),
+                            label=rel_f,
+                        )
+                        if any(
+                            desk_fs.is_restricted_daily_section(
+                                sec,
+                                restricted_resource_refs=frozenset(restricted_refs),
+                                restricted_thread_keys=frozenset(restricted_tks),
+                            )
+                            for _s, _e, sec in desk_fs.split_daily_log_sections(
+                                daily_txt
+                            )
+                        ):
+                            diff_excluded.add(rel_f)
+                    except DomainRefused:
+                        diff_excluded.add(rel_f)
+            diff_obj = git_helper.show_desk_commit_diff(
+                desk_root, clean_commit, excluded_paths=diff_excluded
+            )
+            diff_obj["subject"] = _scrub(str(diff_obj.get("subject") or ""))
+            diff_obj["diff"] = _scrub(str(diff_obj.get("diff") or ""))
+            selected_commit = diff_obj
+
+    return {
+        "projection": "agent-desk-v1",
+        "company_id": company_id,
+        "agent_id": agent_id,
+        "as_of_ns": now,
+        "event_seq": ev_seq,
+        "files": files,
+        "selected_file": selected_file,
+        "commits": commits,
+        "selected_commit": selected_commit,
+        "rollback_versions": rollback_versions,
     }
 
 

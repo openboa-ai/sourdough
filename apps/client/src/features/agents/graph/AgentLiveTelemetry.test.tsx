@@ -39,6 +39,10 @@ vi.mock("../detail/AgentDeskAuthoritySection", () => ({
   AgentDeskAuthoritySection: () => null,
 }));
 
+vi.mock("../detail/AgentDeskExplorerTab", () => ({
+  AgentDeskExplorerTab: () => null,
+}));
+
 vi.mock("../detail/AgentWorkTab", () => ({
   AgentWorkTab: () => null,
 }));

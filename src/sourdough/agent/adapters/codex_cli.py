@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +34,7 @@ from .protocol import (
 )
 
 _MCP_BRIDGE_SCRIPT = Path(__file__).resolve().with_name("mcp_bridge.py")
+_DESK_HOOK_SCRIPT = Path(__file__).resolve().with_name("desk_hook.py")
 _ISOLATION_PROFILE = "sourdough-agent"
 _ALLOWLISTED_PASSTHROUGH_ENV = ("LANG", "LC_ALL", "LC_CTYPE", "TERM")
 
@@ -48,7 +50,15 @@ def _resolve_cli_path() -> str:
     return os.pathsep.join(dict.fromkeys(p for p in parts if p))
 
 
-def _sanitized_cli_env(*, codex_home: Path, scratch_dir: Path) -> dict[str, str]:
+def _sanitized_cli_env(
+    *,
+    codex_home: Path,
+    scratch_dir: Path,
+    desk_root: Path | None = None,
+    excluded_paths: Sequence[str] = (),
+    agent_id: str = "",
+    display_name: str = "",
+) -> dict[str, str]:
     """Construct a strict allowlisted environment (zero inherited host secrets or credentials)."""
     env: dict[str, str] = {
         "PATH": _resolve_cli_path(),
@@ -56,6 +66,17 @@ def _sanitized_cli_env(*, codex_home: Path, scratch_dir: Path) -> dict[str, str]
         "CODEX_HOME": str(codex_home.resolve()),
         "TMPDIR": str(scratch_dir.resolve()),
     }
+    if desk_root is not None:
+        env["SOURDOUGH_DESK_ROOT"] = str(desk_root.resolve())
+    if excluded_paths:
+        env["SOURDOUGH_EXCLUDED_PATHS"] = json.dumps(sorted(set(excluded_paths)))
+    if agent_id:
+        author_name = (display_name or agent_id).replace("\n", " ").strip()[:120]
+        author_email = f"{agent_id}@company.local"
+        env["GIT_AUTHOR_NAME"] = author_name
+        env["GIT_AUTHOR_EMAIL"] = author_email
+        env["GIT_COMMITTER_NAME"] = author_name
+        env["GIT_COMMITTER_EMAIL"] = author_email
     for key in _ALLOWLISTED_PASSTHROUGH_ENV:
         val = os.environ.get(key)
         if val:
@@ -67,18 +88,75 @@ def _toml_str(value: str) -> str:
     return json.dumps(value)
 
 
-def confinement_arguments() -> list[str]:
-    """Return Codex CLI workspace-confinement flags matching Sourdough's Zone 1 Desk boundary."""
+def _write_codex_hooks_json(codex_home: Path) -> Path:
+    """Write vetted PreToolUse Desk guardrail hooks.json into the isolated 0o700 CODEX_HOME."""
+    hook_cmd = f"{json.dumps(sys.executable)} -I {json.dumps(str(_DESK_HOOK_SCRIPT.resolve()))}"
+    payload = {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": hook_cmd,
+                            "timeout": 10,
+                            "statusMessage": "Checking Sourdough Desk guardrails",
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    encoded = json.dumps(payload, sort_keys=True, indent=2) + "\n"
+    target = codex_home.resolve() / "hooks.json"
+    if target.is_symlink():
+        raise ValueError(f"Refused to write Codex hooks through symlink: {target}")
+    fd = os.open(
+        target,
+        os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.write(fd, encoded.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(target, 0o600)
+    return target
+
+
+def confinement_arguments(
+    *,
+    excluded_paths: Sequence[str] = (),
+    memory_md_readonly: bool = False,
+) -> list[str]:
+    """Return Codex CLI workspace-confinement flags allowing native MEMORY.md/memory/ writes while locking protected paths."""
     profile = _ISOLATION_PROFILE
+    mem_md_mode = "read" if memory_md_readonly else "write"
+    ws_entries: list[str] = [
+        '"."="read"',
+        f'"MEMORY.md"={_toml_str(mem_md_mode)}',
+        '"memory"="write"',
+        '"AGENTS.md"="read"',
+        '"skills"="read"',
+        '".git"="deny"',
+        '".harness"="deny"',
+        '".harness/sessions"="deny"',
+        '".harness/logs"="deny"',
+        '".harness/runtime"="deny"',
+        '".harness/scratch"="deny"',
+    ]
+    for rel in sorted({str(p).strip() for p in excluded_paths if str(p).strip()}):
+        ws_entries.append(f'{_toml_str(rel)}="deny"')
+    ws_table = ",".join(ws_entries)
     return [
         "-c",
         f"default_permissions={_toml_str(profile)}",
         "-c",
         (
             f'permissions.{profile}.filesystem={{":root"="deny",":minimal"="read",'
-            f'":workspace_roots"={{"."="read","memory"="deny",".harness"="deny",'
-            f'".harness/sessions"="deny",".harness/logs"="deny",".harness/versions"="deny",'
-            f'".harness/runtime"="deny",".harness/scratch"="deny"}}}}'
+            f'":workspace_roots"={{{ws_table}}}}}'
         ),
         "-c",
         f"permissions.{profile}.network.enabled=false",
@@ -172,7 +250,19 @@ class CodexCliAdapter:
             if isinstance(raw_scratch, Path)
             else (desk.desk_root / ".harness" / "scratch" / item.run_id)
         )
-        env = _sanitized_cli_env(codex_home=home, scratch_dir=scratch_dir)
+        excluded_paths = tuple(getattr(desk, "excluded_paths", ()) or ())
+        memory_md_readonly = bool(getattr(desk, "memory_md_readonly", False))
+        agent_id = str(getattr(desk, "agent_id", "") or item.agent_id)
+        display_name = str(getattr(desk, "display_name", "") or agent_id)
+        _write_codex_hooks_json(home)
+        env = _sanitized_cli_env(
+            codex_home=home,
+            scratch_dir=scratch_dir,
+            desk_root=desk.desk_root,
+            excluded_paths=excluded_paths,
+            agent_id=agent_id,
+            display_name=display_name,
+        )
         resumed_user = format_resumed_prompt(prior_messages, user_prompt)
         full_prompt = f"{system_prompt}\n\n{resumed_user}"
 
@@ -209,13 +299,19 @@ class CodexCliAdapter:
                     "exec",
                     "--json",
                     "--ignore-user-config",
+                    "--dangerously-bypass-hook-trust",
+                    "-c",
+                    "features.hooks=true",
                     "--model",
                     binding.model,
                     "--ephemeral",
                     "--skip-git-repo-check",
                     "--cd",
                     str(desk.desk_root),
-                    *confinement_arguments(),
+                    *confinement_arguments(
+                        excluded_paths=excluded_paths,
+                        memory_md_readonly=memory_md_readonly,
+                    ),
                     "-c",
                     f"mcp_servers.sourdough.command={_toml_str(sys.executable)}",
                     "-c",

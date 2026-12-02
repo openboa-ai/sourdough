@@ -337,3 +337,53 @@ export interface AgentDetailProjection {
     }>;
   };
 }
+
+export interface AgentDeskFileEntry {
+  path: string;
+  bytes: number;
+  kind: "memory_index" | "memory" | "episode" | "instruction" | "skill" | string;
+}
+
+export interface AgentDeskSelectedFile {
+  path: string;
+  kind: string;
+  content: string;
+  bytes: number;
+  line_count: number;
+  truncated: boolean;
+}
+
+export interface AgentDeskCommitItem {
+  sha: string;
+  short_sha: string;
+  committed_at: string;
+  author_name: string;
+  author_email: string;
+  subject: string;
+  refs: string[];
+}
+
+export interface AgentDeskCommitDiff {
+  sha: string;
+  short_sha: string;
+  committed_at: string;
+  author_name: string;
+  author_email: string;
+  subject: string;
+  changed_files: string[];
+  diff: string;
+  truncated: boolean;
+}
+
+export interface AgentDeskProjection {
+  projection: string;
+  company_id: string;
+  agent_id: string;
+  as_of_ns: number;
+  event_seq: number;
+  files: AgentDeskFileEntry[];
+  selected_file: AgentDeskSelectedFile | null;
+  commits: AgentDeskCommitItem[];
+  selected_commit: AgentDeskCommitDiff | null;
+  rollback_versions: string[];
+}

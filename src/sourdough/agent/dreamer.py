@@ -21,7 +21,7 @@ from time import time_ns
 from typing import Any
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
-from ..foundation import desk_fs
+from ..foundation import desk_fs, git_helper
 from ..foundation.contracts import (
     ActionHints,
     CapabilityCatalog,
@@ -41,7 +41,6 @@ from .adapters.registry import AdapterRegistry
 
 _LOGGER = get_logger("agent.dreamer")
 _PENDING_COMMIT_FILENAME = "pending_commit.json"
-_MAX_VERSION_SNAPSHOTS = 5
 _MAX_STAGED_SESSIONS = 20
 _MAX_STAGED_SESSIONS_BYTES = 2_097_152
 _SHRINKAGE_MIN_PRE_BYTES = 500
@@ -763,92 +762,8 @@ def validate_dream_staging(
     return True, "ok"
 
 
-def _create_version_backup_nolock(desk_root: Path, version_id: str) -> Path:
-    """Snapshot curated mutable memory only (daily episodic logs are immutable and never copied)."""
-    versions_root = desk_fs.ensure_private_dir(
-        desk_root / ".harness" / "versions", root_boundary=desk_root
-    )
-    backup_dir = desk_fs.ensure_private_dir(
-        versions_root / version_id, root_boundary=desk_root
-    )
-    mem_backup = desk_fs.ensure_private_dir(
-        backup_dir / "memory", root_boundary=desk_root
-    )
-    for sub in _MUTABLE_MEMORY_SUBDIRS:
-        desk_fs.ensure_private_dir(mem_backup / sub, root_boundary=desk_root)
-
-    scoped_paths = frozenset(desk_fs.read_scope_manifest(desk_root).keys())
-    for rel, path in _iter_mutable_memory_files(desk_root):
-        if rel in scoped_paths:
-            continue
-        text = desk_fs.read_text_strict(desk_root, path, label=rel)
-        # Re-enter desk_lock(desk_root) rather than nesting a distinct lock on backup_dir.
-        desk_fs.write_text_atomic(desk_root, backup_dir / rel, text)
-    return backup_dir
-
-
-def _prune_version_snapshots_nolock(
-    desk_root: Path, *, keep: int = _MAX_VERSION_SNAPSHOTS
-) -> None:
-    versions_root = desk_root / ".harness" / "versions"
-    if not versions_root.is_dir() or versions_root.is_symlink():
-        return
-    dirs = sorted(
-        (d for d in versions_root.iterdir() if d.is_dir() and not d.is_symlink()),
-        key=lambda p: p.name,
-    )
-    excess = len(dirs) - max(1, int(keep))
-    for old_dir in dirs[: max(0, excess)]:
-        shutil.rmtree(old_dir, ignore_errors=True)
-
-
-def _restore_version_snapshot_nolock(root: Path, version_id: str) -> list[str]:
-    """Restore MEMORY.md and memory/{topics,tasks,procedures}/ from .harness/versions/<version_id>/."""
-    clean_ver = desk_fs.validate_safe_name(version_id, "version_id")
-    versions_root = root / ".harness" / "versions"
-    target_ver_dir = desk_fs.resolve_contained_path(
-        root, f".harness/versions/{clean_ver}"
-    )
-    if (
-        not versions_root.is_dir()
-        or versions_root.is_symlink()
-        or not target_ver_dir.is_dir()
-        or target_ver_dir.is_symlink()
-    ):
-        raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
-
-    scoped_paths = frozenset(desk_fs.read_scope_manifest(root).keys())
-    backup_files: dict[str, str] = {}
-    for rel, path in _iter_mutable_memory_files(target_ver_dir):
-        if rel in scoped_paths:
-            continue
-        backup_files[rel] = desk_fs.read_text_strict(root, path, label=rel)
-
-    live_before = {rel for rel, _p in _iter_mutable_memory_files(root)}
-    for rel, content in sorted(backup_files.items()):
-        dest = desk_fs.resolve_contained_path(root, rel)
-        desk_fs.ensure_private_dir(dest.parent, root_boundary=root)
-        desk_fs.write_text_atomic(root, dest, content)
-
-    # Remove mutable files created after the target snapshot (never touch daily logs or members-scoped notes).
-    for rel in sorted(live_before):
-        if rel == "MEMORY.md" or rel in backup_files or rel in scoped_paths:
-            continue
-        if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
-            dest = desk_fs.resolve_contained_path(root, rel)
-            if dest.exists() and not dest.is_symlink() and dest.is_file():
-                dest.unlink()
-
-    if "MEMORY.md" not in backup_files:
-        mem_path = root / "MEMORY.md"
-        if mem_path.exists() and not mem_path.is_symlink() and mem_path.is_file():
-            desk_fs.write_text_atomic(root, mem_path, "")
-
-    return sorted(backup_files.keys())
-
-
 def _pending_commit_marker_path(root: Path) -> Path:
-    return root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+    return root / ".harness" / _PENDING_COMMIT_FILENAME
 
 
 def _clear_pending_commit_marker_nolock(root: Path) -> None:
@@ -861,7 +776,7 @@ def _clear_pending_commit_marker_nolock(root: Path) -> None:
 
 
 def _recover_incomplete_dream_commit_nolock(root: Path) -> str | None:
-    """Restore pre-commit backup if an interrupted multi-file Dream commit left a pending marker."""
+    """Restore pre-commit Git snapshot if an interrupted multi-file Dream commit left a pending marker."""
     marker = _pending_commit_marker_path(root)
     if not marker.exists() or marker.is_symlink() or not marker.is_file():
         return None
@@ -887,7 +802,7 @@ def _recover_incomplete_dream_commit_nolock(root: Path) -> str | None:
         _clear_pending_commit_marker_nolock(root)
         return None
 
-    restored = _restore_version_snapshot_nolock(root, version_id)
+    restored = desk_fs.restore_memory_from_git_ref_nolock(root, version_id)
     _clear_pending_commit_marker_nolock(root)
     log_scrubbed(
         _LOGGER,
@@ -919,7 +834,7 @@ def _atomic_commit_staging(
     occurred_at_ns: int,
     scrub_fn: Callable[[str], tuple[str, int]] | None = None,
 ) -> tuple[bool, str, str | None]:
-    """Validate staging under desk_lock, journal backup marker, and commit or roll back cleanly."""
+    """Validate staging under desk_lock, snapshot to Desk Git, and commit or roll back cleanly."""
     root = desk_root.absolute()
     stage = staging_dir.absolute()
     safe_run = desk_fs.validate_safe_name(run_id, "run_id")
@@ -940,7 +855,12 @@ def _atomic_commit_staging(
         if not ok:
             return False, reason, None
 
-        _create_version_backup_nolock(root, version_id)
+        desk_fs.create_memory_snapshot_nolock(
+            root,
+            version_id,
+            tag_prefix="snapshot",
+            message=f"desk: pre-dream snapshot ({safe_run})",
+        )
         marker_path = _pending_commit_marker_path(root)
         desk_fs.ensure_private_dir(marker_path.parent, root_boundary=root)
         desk_fs.write_text_atomic(
@@ -981,6 +901,11 @@ def _atomic_commit_staging(
                     if target.exists() and not target.is_symlink() and target.is_file():
                         target.unlink()
 
+            git_helper.commit_desk_snapshot(
+                root,
+                message=f"dream: consolidate memory ({safe_run})",
+                tag=f"dream/{version_id}",
+            )
             desk_fs.write_dream_state(
                 root,
                 {
@@ -992,7 +917,7 @@ def _atomic_commit_staging(
             _clear_pending_commit_marker_nolock(root)
         except BaseException as exc:
             try:
-                _restore_version_snapshot_nolock(root, version_id)
+                desk_fs.restore_memory_from_git_ref_nolock(root, version_id)
                 _clear_pending_commit_marker_nolock(root)
             except Exception as rb_exc:  # noqa: BLE001
                 log_scrubbed(
@@ -1014,7 +939,6 @@ def _atomic_commit_staging(
                 return False, f"commit_failed:{type(exc).__name__}", None
             raise
 
-        _prune_version_snapshots_nolock(root, keep=_MAX_VERSION_SNAPSHOTS)
     return True, "committed", version_id
 
 

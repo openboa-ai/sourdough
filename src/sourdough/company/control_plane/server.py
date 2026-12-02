@@ -431,6 +431,31 @@ class CompanyDaemon:
                             store_dir=self._store_path.parent,
                             active_shifts=live_shifts,
                         )
+                    elif name == "agent-desk":
+                        agent_id = (
+                            valid_path_segment(parts[1])
+                            if len(parts) == 2
+                            else (qs.get("agent_id") or [""])[0]
+                        )
+                        if not agent_id:
+                            self._write_json(
+                                conn,
+                                400,
+                                {"error": "agent_id is required"},
+                                deadline=deadline,
+                            )
+                            return
+                        file_path = (qs.get("path") or [None])[0]
+                        commit_sha = (qs.get("commit") or [None])[0]
+                        payload = projections.build_agent_desk_projection(
+                            rconn,
+                            self._company_id,
+                            agent_id,
+                            store_dir=self._store_path.parent,
+                            vault=self._gateway.vault,
+                            file_path=file_path,
+                            commit_sha=commit_sha,
+                        )
                     elif name == "messages":
                         payload = projections.build_messages_projection(
                             rconn, self._company_id

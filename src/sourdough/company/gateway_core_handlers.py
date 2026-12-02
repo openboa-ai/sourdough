@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..errors import AuthorizationRefused, ConflictRefused, DomainRefused
-from ..foundation import desk_fs
+from ..foundation import desk_fs, git_helper
 from ..foundation.contracts import CallerPrincipal
 from . import access, events, inbox, interactions, ledger, timers, workplace
 from .gateway_catalog import filter_approvals_for_actor
@@ -748,8 +748,8 @@ def _handle_desk_rollback_memory(ctx: CoreDispatchContext) -> CoreDispatchResult
     target_agent_id = str(ctx.args.get("agent_id") or "").strip()
     if not target_agent_id:
         raise DomainRefused("desk.rollback_memory requires non-empty agent_id")
-    version_id = desk_fs.validate_safe_name(
-        str(ctx.args.get("version_id") or "").strip(), "version_id"
+    version_id = git_helper.validate_git_ref(
+        str(ctx.args.get("version_id") or "").strip(), label="version_id"
     )
     _ = version_id
     reason = str(ctx.args.get("reason") or "").strip()

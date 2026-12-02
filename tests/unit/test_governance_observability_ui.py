@@ -181,15 +181,12 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
         self,
     ) -> None:
         """desk.rollback_memory enforces Board-only auth, running-shift conflict check, members-only preservation, and FTS5 sync."""
-        # Seed snapshot v1, newer MEMORY.md, daily log, and a members-only private topic note!
+        # Seed Desk Git snapshot v1, newer MEMORY.md, daily log, and a members-only private topic note!
         desk_fs.write_private_file(
             self.founder_desk, "MEMORY.md", "# V1 Memory\nRESTORE_TARGET_MARKER\n"
         )
-        snap_dir = self.founder_desk / ".harness" / "versions" / "1796000000_snap1"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        (snap_dir / "MEMORY.md").write_text(
-            "# V1 Memory\nRESTORE_TARGET_MARKER\n", encoding="utf-8"
-        )
+        with desk_fs.desk_lock(self.founder_desk):
+            desk_fs.create_memory_snapshot_nolock(self.founder_desk, "1796000000_snap1")
         desk_fs.write_private_file(
             self.founder_desk, "MEMORY.md", "# V2 Bad Memory\nCORRUPTED_DRIFT_MARKER\n"
         )
@@ -367,9 +364,11 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
     ) -> None:
         """In-flight desk.rollback_memory blocks shift admission until restore & index rebuild finish."""
         t0 = time_ns()
-        snap_dir = self.founder_desk / ".harness" / "versions" / "1796000001_fence"
-        snap_dir.mkdir(parents=True, exist_ok=True)
-        (snap_dir / "MEMORY.md").write_text("# Fenced\nCLEAN_FENCE\n", encoding="utf-8")
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Fenced\nCLEAN_FENCE\n"
+        )
+        with desk_fs.desk_lock(self.founder_desk):
+            desk_fs.create_memory_snapshot_nolock(self.founder_desk, "1796000001_fence")
         desk_fs.write_private_file(
             self.founder_desk, "MEMORY.md", "# Live\nSTALE_FENCE\n"
         )
@@ -460,16 +459,17 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
     ) -> None:
         """Pending recovery journal stays intact on I/O failure and stranded prepared rollbacks reconcile."""
         t0 = time_ns()
-        versions_dir = self.founder_desk / ".harness" / "versions"
-        backup_dir = versions_dir / "1796000002_backup"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        (backup_dir / "MEMORY.md").write_text(
-            "# Backup\nGOOD_BACKUP\n", encoding="utf-8"
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Backup\nGOOD_BACKUP\n"
         )
+        with desk_fs.desk_lock(self.founder_desk):
+            desk_fs.create_memory_snapshot_nolock(
+                self.founder_desk, "1796000002_backup"
+            )
         desk_fs.write_private_file(
             self.founder_desk, "MEMORY.md", "# Corrupted\nPARTIAL_WRITE\n"
         )
-        marker = versions_dir / "pending_commit.json"
+        marker = self.founder_desk / ".harness" / "pending_commit.json"
         marker.write_text(
             json.dumps({"version_id": "1796000002_backup", "operation": "rollback"}),
             encoding="utf-8",
@@ -478,7 +478,7 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
         # Simulate transient I/O failure during pending recovery -> must propagate AND preserve marker!
         with patch.object(
             desk_fs,
-            "_restore_version_snapshot_nolock",
+            "restore_memory_from_git_ref_nolock",
             side_effect=OSError("simulated disk error"),
         ):
             with self.assertRaises(OSError):
@@ -548,11 +548,11 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
     ) -> None:
         """If daemon crashes after rollback completes on disk but before SQLite settle, reconcile marks settled."""
         t0 = time_ns()
-        target_dir = self.founder_desk / ".harness" / "versions" / "1796000003_done"
-        target_dir.mkdir(parents=True, exist_ok=True)
-        (target_dir / "MEMORY.md").write_text(
-            "# Completed\nPOST_COMMIT_CRASH_TARGET\n", encoding="utf-8"
+        desk_fs.write_private_file(
+            self.founder_desk, "MEMORY.md", "# Completed\nPOST_COMMIT_CRASH_TARGET\n"
         )
+        with desk_fs.desk_lock(self.founder_desk):
+            desk_fs.create_memory_snapshot_nolock(self.founder_desk, "1796000003_done")
         desk_fs.write_private_file(
             self.founder_desk, "MEMORY.md", "# Before\nOLD_STATE\n"
         )
@@ -616,27 +616,25 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
         self,
     ) -> None:
         """Corrupt snapshot errors must never leak private Desk filenames into Board responses or receipts."""
-        bad_snap = (
-            self.founder_desk
-            / ".harness"
-            / "versions"
-            / "1796000004_corrupt"
-            / "memory"
-            / "topics"
-        )
-        bad_snap.mkdir(parents=True, exist_ok=True)
-        (bad_snap / "confidential-acquisition.md").write_bytes(b"\xff\xfe\x00\x80")
+        from sourdough.errors import DomainRefused
 
-        res = self.gateway.call(
-            self.board,
-            "desk.rollback_memory",
-            {
-                "agent_id": self.founder_id,
-                "version_id": "1796000004_corrupt",
-                "reason": "Test error sanitization",
-            },
-            call_id="cmd-rb-corrupt-snap",
-        )
+        with patch.object(
+            desk_fs,
+            "rollback_memory_snapshot",
+            side_effect=DomainRefused(
+                "Invalid UTF-8 in memory/topics/confidential-acquisition.md"
+            ),
+        ):
+            res = self.gateway.call(
+                self.board,
+                "desk.rollback_memory",
+                {
+                    "agent_id": self.founder_id,
+                    "version_id": "1796000004_corrupt",
+                    "reason": "Test error sanitization",
+                },
+                call_id="cmd-rb-corrupt-snap",
+            )
         self.assertFalse(res.ok)
         self.assertNotIn("confidential-acquisition", str(res.error_message or ""))
         row = self.conn.execute(

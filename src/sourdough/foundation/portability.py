@@ -93,7 +93,7 @@ def classify_desk_relpath(relpath: str) -> PortabilityTier:
         and _DAILY_LOG_RE.fullmatch(parts[1]) is not None
     ):
         return "NEVER_EXPORT"
-    if parts[0] == ".harness":
+    if parts[0] in (".harness", ".git", "workspace"):
         return "NEVER_EXPORT"
     return "NEVER_EXPORT"
 
