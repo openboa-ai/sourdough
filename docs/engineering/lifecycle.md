@@ -1,6 +1,6 @@
 # Engineering Delivery Lifecycle
 
-Document Class: **Normative Process Contract** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Design Conventions](../conventions.md) · [Documentation Index](../README.md)
+Document Class: **Normative Process Contract** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Code & Agentic SDLC Standards](code-standards.md) · [Design Conventions](../conventions.md) · [Documentation Index](../README.md)
 
 This document defines the mandatory specification, implementation, verification, and release controls for Sourdough engineering changes. These controls govern software delivery; routine autonomous company operations and bounded paper shifts execute unattended without engineering sign-off.
 

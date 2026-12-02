@@ -1,6 +1,6 @@
 # Specification & Design Conventions
 
-Document Class: **Normative Engineering Standard** · [System Specification (`SPEC.md`)](SPEC.md) · [Glossary](glossary.md) · [Architecture Overview](architecture.md) · [Development Lifecycle](engineering/lifecycle.md)
+Document Class: **Normative Engineering Standard** · [System Specification (`SPEC.md`)](SPEC.md) · [Code & Agentic SDLC Standards](engineering/code-standards.md) · [Glossary](glossary.md) · [Architecture Overview](architecture.md) · [Development Lifecycle](engineering/lifecycle.md)
 
 These rules govern every architecture document, feature intent, change specification, diagram, wire contract, and acceptance scenario across the repository.
 
