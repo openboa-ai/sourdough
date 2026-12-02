@@ -24,7 +24,6 @@ from . import access
 @dataclass(frozen=True)
 class CoreActionDef:
     spec: CapabilitySpec
-    is_external_write_sink: bool = False
 
 
 CORE_ACTIONS: dict[str, CoreActionDef] = {

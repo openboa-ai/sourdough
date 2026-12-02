@@ -39,6 +39,7 @@ from sourdough.company import (
     InMemoryCompanyVault,
     access,
     events,
+    dispatcher,
     inbox,
     interactions,
     llm_proxy,
@@ -96,7 +97,6 @@ class Phase1HardeningTests(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6.2-sol",
                     "adapter": "openai_api",
-                    "profile_id": "default",
                 },
             )
             emp = workplace.hire_employee(
@@ -110,7 +110,6 @@ class Phase1HardeningTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
             )
@@ -238,7 +237,7 @@ class Phase1HardeningTests(unittest.TestCase):
         route = resolve_session_route(
             item,
             CapabilityCatalog(authorized=(), requestable_actions=()),
-            RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            RuntimeBinding("scripted", "scripted", "scripted"),
             "abc",
             self.founder_desk,
         )
@@ -315,11 +314,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={},
-                correlation_id="c-p",
                 now_ns=now,
             )
             claimed_pair = inbox.claim_next_inbox_item(
@@ -525,11 +520,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev0["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={},
-                correlation_id="c-old",
                 now_ns=base_ts,
             )
             self.conn.execute(
@@ -548,10 +539,9 @@ class Phase1HardeningTests(unittest.TestCase):
                 )
                 self.conn.execute(
                     """INSERT INTO inbox (
-                           item_id, company_id, agent_id, event_id, topic, priority_tier,
-                           resource_ref, payload_json, correlation_id, causation_id, loop_depth,
+                           item_id, company_id, agent_id, event_id, priority_tier,
                            state, attempt_count, next_attempt_at_ns, created_at_ns, updated_at_ns
-                       ) VALUES (?, ?, ?, ?, 'timer:due', 1, 'timer:x', '{}', 'c', NULL, 0, 'done', 1, ?, ?, ?)""",
+                       ) VALUES (?, ?, ?, ?, 1, 'done', 1, ?, ?, ?)""",
                     (
                         f"done-{i}",
                         self.cid,
@@ -622,11 +612,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.analyst_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={},
-                correlation_id="c-c2",
                 now_ns=now,
             )
 
@@ -638,7 +624,7 @@ class Phase1HardeningTests(unittest.TestCase):
             ScriptedAdapter(lambda *_a: AdapterTurnOutput(status="completed")),
             name="scripted",
         )
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -689,7 +675,6 @@ class Phase1HardeningTests(unittest.TestCase):
                         action="dummy.send",
                         description="Send dummy request",
                         hints=ActionHints(),
-                        is_external_write_sink=True,
                         input_schema={"type": "object"},
                         connector_plugin="dummy_ext",
                         connector_operation="send",
@@ -919,7 +904,6 @@ class Phase1HardeningTests(unittest.TestCase):
                 provider="scripted",
                 model="scripted",
                 adapter="scripted",
-                profile_id="scripted",
             ),
             adapter_registry=reg,
             cancel_event=threading.Event(),
@@ -996,11 +980,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={},
-                correlation_id="c-lock",
                 now_ns=now,
             )
             self.conn.execute(
@@ -1244,7 +1224,6 @@ class Phase1HardeningTests(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6.2-sol",
                     "adapter": "company_proxy",
-                    "profile_id": "flagship",
                 },
             )
             now = time_ns()
@@ -1265,11 +1244,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="system:dream_due",
                 priority_tier=4,
-                resource_ref=f"desk:{self.founder_id}",
-                payload={"agent_id": self.founder_id},
-                correlation_id="corr-dream-model-p3",
                 now_ns=now,
             )
 
@@ -1293,7 +1268,7 @@ class Phase1HardeningTests(unittest.TestCase):
 
         reg = AdapterRegistry()
         reg.register(ScriptedAdapter(_fake_proxy_dream), name="company_proxy")
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -1398,11 +1373,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "check"},
-                correlation_id="corr-p4-iso",
                 now_ns=now,
             )
 
@@ -1413,7 +1384,7 @@ class Phase1HardeningTests(unittest.TestCase):
         reg.register(scripted, name="scripted")
         reg.register(scripted, name="openai_api")
         reg.register(scripted, name="company_proxy")
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -1434,7 +1405,9 @@ class Phase1HardeningTests(unittest.TestCase):
                 "sync_file",
                 side_effect=RuntimeError("Bearer test-fts-leak-5555 disk error"),
             ),
-            self.assertLogs("sourdough.company.inbox", level="WARNING") as fts_logs,
+            self.assertLogs(
+                "sourdough.company.dispatcher", level="WARNING"
+            ) as fts_logs,
         ):
             stepped = disp.step(now_ns=now)
         assert stepped is not None
@@ -1468,7 +1441,6 @@ class Phase1HardeningTests(unittest.TestCase):
                         "provider": "scripted",
                         "model": "scripted",
                         "adapter": "scripted",
-                        "profile_id": "default",
                     },
                     "capability_digest": "d1",
                     "authorized_actions": [],
@@ -1536,7 +1508,6 @@ class Phase1HardeningTests(unittest.TestCase):
                 "provider": "scripted",
                 "model": "scripted",
                 "adapter": "scripted",
-                "profile_id": "default",
             },
             initial_capital_minor=5_000_000,
             timer_interval_seconds=3600,
@@ -1687,11 +1658,7 @@ class Phase1HardeningTests(unittest.TestCase):
                     cid,
                     agent_id=founder_id,
                     event_id=ev["event_id"],
-                    topic="message:posted",
                     priority_tier=0,
-                    resource_ref="channel:board",
-                    payload={"body": "verify"},
-                    correlation_id="corr-p5-reloc",
                     now_ns=t0 + 20,
                 )
                 claimed2 = inbox.claim_next_inbox_item(
@@ -1750,7 +1717,6 @@ class Phase1HardeningTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 now_ns=now,
@@ -1856,11 +1822,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.analyst_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:proj-alpha",
-                payload={"body": "propose"},
-                correlation_id="corr-p5-skill",
                 now_ns=now,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -2050,7 +2012,6 @@ class Phase1HardeningTests(unittest.TestCase):
                 "provider": "scripted",
                 "model": "scripted",
                 "adapter": "scripted",
-                "profile_id": "default",
             },
             enable_trading_domain=False,
             grant_founder_trading=False,
@@ -2185,7 +2146,6 @@ class Phase1HardeningTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 now_ns=now,
@@ -2442,9 +2402,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 item=item,
                 gateway=staging_gw,
                 desk=desk,
-                binding=RuntimeBinding(
-                    "openai", "gpt-6.2-sol", "company_proxy", "default"
-                ),
+                binding=RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy"),
                 system_prompt="Dream system",
                 user_prompt="Dream user",
                 capabilities=caps,
@@ -2779,7 +2737,7 @@ class Phase1HardeningTests(unittest.TestCase):
             ),
             requestable_actions=(),
         )
-        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy", "default")
+        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy")
         timer_item = InboxItem(
             item_id="inb-timer-1",
             company_id=self.cid,
@@ -3034,9 +2992,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 item=item,
                 gateway=_NoopGatewayClient(),
                 desk=desk,
-                binding=RuntimeBinding(
-                    "anthropic", "claude-sonnet-4", "company_proxy", "default"
-                ),
+                binding=RuntimeBinding("anthropic", "claude-sonnet-4", "company_proxy"),
                 system_prompt="AGENTS",
                 user_prompt="Hello",
                 capabilities=CapabilityCatalog(authorized=(), requestable_actions=()),
@@ -3097,9 +3053,7 @@ class Phase1HardeningTests(unittest.TestCase):
         outcome = DreamRunner().run_dream_shift(
             item=item,
             desk=desk,
-            binding=RuntimeBinding(
-                "anthropic", "claude-sonnet-4", "company_proxy", "default"
-            ),
+            binding=RuntimeBinding("anthropic", "claude-sonnet-4", "company_proxy"),
             adapter_registry=reg,
             cancel_event=threading.Event(),
         )
@@ -3163,9 +3117,7 @@ class Phase1HardeningTests(unittest.TestCase):
             reg = AdapterRegistry()
             reg.register(adapter, name="company_proxy")
             runner = AgentRunner(registry=reg)
-            binding = RuntimeBinding(
-                "openai", "gpt-6.2-sol", "company_proxy", "default"
-            )
+            binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy")
 
             class _StubGateway:
                 def list_capabilities(self) -> CapabilityCatalog:
@@ -3270,21 +3222,13 @@ class Phase1HardeningTests(unittest.TestCase):
                     "approval:decided",
                     1,
                     "approval:apr-a",
-                    {
-                        "event_payload": {
-                            "request_payload": {"_origin_thread_key": alpha_key}
-                        }
-                    },
+                    {"request_payload": {"_origin_thread_key": alpha_key}},
                 ),
                 (
                     "approval:decided",
                     1,
                     "approval:apr-b",
-                    {
-                        "event_payload": {
-                            "request_payload": {"_origin_thread_key": beta_key}
-                        }
-                    },
+                    {"request_payload": {"_origin_thread_key": beta_key}},
                 ),
             ]
             for idx, (topic, tier, ref, payload) in enumerate(items_spec):
@@ -3305,11 +3249,7 @@ class Phase1HardeningTests(unittest.TestCase):
                     self.cid,
                     agent_id=self.founder_id,
                     event_id=ev["event_id"],
-                    topic=topic,
                     priority_tier=tier,
-                    resource_ref=ref,
-                    payload=payload,
-                    correlation_id=f"corr-batch-{idx}",
                     now_ns=now + idx,
                 )
 
@@ -3374,11 +3314,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_t["event_id"],
-                topic="timer:due",
                 priority_tier=0,
-                resource_ref="timer:t-1",
-                payload={"timer_id": "t-1"},
-                correlation_id="corr-t-1",
                 now_ns=now + 200,
             )
             ev_g = events.publish_event(
@@ -3398,11 +3334,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_g["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:gamma",
-                payload={"body": "gamma msg"},
-                correlation_id="corr-g-1",
                 now_ns=now + 201,
             )
             claimed_3 = inbox.claim_next_inbox_item(
@@ -3515,11 +3447,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "check"},
-                correlation_id="corr-ep-append",
                 now_ns=now,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -3769,9 +3697,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 item=item,
                 gateway=gw,
                 desk=desk,
-                binding=RuntimeBinding(
-                    "openai", "gpt-6.2-sol", "company_proxy", "default"
-                ),
+                binding=RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy"),
                 system_prompt="AGENTS",
                 user_prompt="Submit large approval",
                 capabilities=gw.list_capabilities(),
@@ -3832,11 +3758,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "check"},
-                correlation_id="corr-ep-quota",
                 now_ns=now,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -3903,7 +3825,7 @@ class Phase1HardeningTests(unittest.TestCase):
 
         desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-sess-quota")
         caps = CapabilityCatalog(authorized=(), requestable_actions=())
-        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy", "default")
+        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy")
         huge_body = "Z" * 900_000  # 900 KiB per turn (matches security repro)
         t0 = time_ns()
 
@@ -4170,7 +4092,7 @@ class Phase1HardeningTests(unittest.TestCase):
 
         desk = LocalDeskHandle.open_for_run(self.founder_desk, "run-40-approvals")
         caps = CapabilityCatalog(authorized=(), requestable_actions=())
-        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy", "default")
+        binding = RuntimeBinding("openai", "gpt-6.2-sol", "company_proxy")
         item = InboxItem(
             item_id="inb-40a-1",
             company_id=self.cid,
@@ -4302,11 +4224,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "search"},
-                correlation_id="corr-fts-dos",
                 now_ns=now,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -4391,11 +4309,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "open approval"},
-                correlation_id="corr-origin-forge",
                 now_ns=now,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -4689,7 +4603,7 @@ class Phase1HardeningTests(unittest.TestCase):
         out = DreamRunner().run_dream_shift(
             item=dream_item,
             desk=desk,
-            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            binding=RuntimeBinding("scripted", "scripted", "scripted"),
             adapter_registry=reg,
             cancel_event=threading.Event(),
         )
@@ -4739,7 +4653,7 @@ class Phase1HardeningTests(unittest.TestCase):
         out2 = DreamRunner().run_dream_shift(
             item=fc_item,
             desk=desk2,
-            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            binding=RuntimeBinding("scripted", "scripted", "scripted"),
             adapter_registry=reg2,
             cancel_event=threading.Event(),
         )
@@ -4833,7 +4747,7 @@ class Phase1HardeningTests(unittest.TestCase):
 
         reg = AdapterRegistry()
         reg.register(ScriptedAdapter(_shift_script), name="openai_api")
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -4861,11 +4775,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev1["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref=f"channel:{priv_cid}",
-                payload={"body": "secret work"},
-                correlation_id="c-priv-1",
                 now_ns=t0,
             )
         disp.step(agent_id=self.founder_id, now_ns=t0 + 1)
@@ -4903,17 +4813,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev2["event_id"],
-                topic="approval:decided",
                 priority_tier=1,
-                resource_ref="approval:apr-priv-1",
-                payload={
-                    "event_payload": {
-                        "approval_id": "apr-priv-1",
-                        "decision": "approve",
-                        "request_payload": {"_origin_thread_key": priv_key},
-                    }
-                },
-                correlation_id="c-priv-1",
                 now_ns=t0 + 10,
             )
         disp.step(agent_id=self.founder_id, now_ns=t0 + 11)
@@ -4937,11 +4837,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev3["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref=f"channel:{gen_cid}",
-                payload={"body": "public work"},
-                correlation_id="c-pub-1",
                 now_ns=t0 + 20,
             )
         disp.step(agent_id=self.founder_id, now_ns=t0 + 21)
@@ -4984,11 +4880,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_pub_q["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref=f"channel:{gen_cid}",
-                payload={"body": "search desk"},
-                correlation_id="c-pub-q",
                 now_ns=t0 + 30,
             )
             pub_claimed = inbox.claim_next_inbox_item(
@@ -5100,7 +4992,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 fencing_token=9,
             ),
             desk=d_desk,
-            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            binding=RuntimeBinding("scripted", "scripted", "scripted"),
             adapter_registry=d_reg,
             cancel_event=threading.Event(),
         )
@@ -5208,7 +5100,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 ),
                 name="openai_api",
             )
-            disp = inbox.CompanyDispatcher(
+            disp = dispatcher.CompanyDispatcher(
                 conn=self.conn,
                 company_id=self.cid,
                 gateway=self.gateway,
@@ -5235,11 +5127,7 @@ class Phase1HardeningTests(unittest.TestCase):
                     self.cid,
                     agent_id=self.founder_id,
                     event_id=ev_p["event_id"],
-                    topic="message:posted",
                     priority_tier=1,
-                    resource_ref=f"channel:{priv_cid}",
-                    payload={"body": "read large private doc"},
-                    correlation_id="c-r13-priv",
                     now_ns=t0,
                 )
             step_res = disp.step(agent_id=self.founder_id, now_ns=t0 + 1)
@@ -5274,11 +5162,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_pub["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref=f"channel:{gen_cid}",
-                payload={"body": "check desk"},
-                correlation_id="c-r13-pub",
                 now_ns=t0 + 10,
             )
             pub_claimed = inbox.claim_next_inbox_item(
@@ -5404,11 +5288,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_p2["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref=f"channel:{priv_cid}",
-                payload={"body": "re-read offload"},
-                correlation_id="c-r13-priv-2",
                 now_ns=t0 + 25,
             )
             priv_claimed2 = inbox.claim_next_inbox_item(
@@ -5530,11 +5410,7 @@ class Phase1HardeningTests(unittest.TestCase):
                     self.cid,
                     agent_id=self.founder_id,
                     event_id=ev_hi["event_id"],
-                    topic="message:posted",
                     priority_tier=0,
-                    resource_ref="company:urgent",
-                    payload={"body": "urgent tier 0 work"},
-                    correlation_id="c-r14-urgent",
                     now_ns=t0 + 5,
                 )
             return AdapterTurnOutput(status="completed", final_text="Tried to commit")
@@ -5542,7 +5418,7 @@ class Phase1HardeningTests(unittest.TestCase):
         reg = AdapterRegistry()
         reg.register(ScriptedAdapter(_dream_script), name="company_proxy")
         reg.register(ScriptedAdapter(_dream_script), name="openai_api")
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -5569,11 +5445,7 @@ class Phase1HardeningTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_dr["event_id"],
-                topic="system:dream_due",
                 priority_tier=4,
-                resource_ref=f"desk:{self.founder_id}",
-                payload={"agent_id": self.founder_id},
-                correlation_id="c-r14-dream",
                 now_ns=t0,
             )
         stepped = disp.step(agent_id=self.founder_id, now_ns=t0 + 1)

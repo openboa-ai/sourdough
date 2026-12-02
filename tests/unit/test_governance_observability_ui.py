@@ -45,7 +45,6 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
             )
         self.cid = str(boot["company"]["principal_id"])
@@ -244,11 +243,7 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="company:test",
-                payload={"body": "work"},
-                correlation_id="c-run",
                 now_ns=t0,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -395,10 +390,7 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=str(ev["event_id"]),
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "Queued while rollback executes"},
                 now_ns=t0,
             )
 
@@ -523,10 +515,7 @@ class GovernanceObservabilityUiTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=str(ev["event_id"]),
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={"body": "Wait for crash recovery"},
                 now_ns=t0 + 1,
             )
             # While stranded row is prepared, shift admission stays fenced.

@@ -128,7 +128,6 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
                 company_id="co-2b",
                 initial_capital_minor=10_000_000,
@@ -158,7 +157,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
     def test_session_resume_jit_expansion_revocation_narrowing_and_corrupt_tail(
         self,
     ) -> None:
-        binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy", "default")
+        binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy")
         t0 = 1_796_000_000_000_000_000
 
         base_caps = CapabilityCatalog(
@@ -347,9 +346,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             cost_minor=1,
             now_ns=t0 + 50,
         )
-        other_binding = RuntimeBinding(
-            "anthropic", "claude-sonnet-4", "company_proxy", "default"
-        )
+        other_binding = RuntimeBinding("anthropic", "claude-sonnet-4", "company_proxy")
         route_bind = resolve_session_route(
             _make_item(
                 topic="message:posted", run_id="run-5", resource_ref="channel:general"
@@ -483,7 +480,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
         reg.register(ScriptedAdapter(_handler_s1), name="company_proxy")
         runner = AgentRunner(registry=reg)
         desk1 = LocalDeskHandle.open_for_run(self.founder_desk, item1.run_id)
-        binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy", "default")
+        binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy")
         out1 = runner.run_item(
             item1, DirectGatewayClient(self.gw, actor1), desk1, binding
         )
@@ -698,8 +695,6 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
                     self.company_id,
                     agent_id=self.founder_id,
                     event_id=ev["event_id"],
-                    topic="message:posted",
-                    resource_ref="channel:general",
                     now_ns=ts,
                 )
                 claimed = inbox.claim_next_inbox_item(
@@ -717,7 +712,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             )
             gw_client = DirectGatewayClient(self.gw, actor)
             caps = gw_client.list_capabilities()
-            binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy", "default")
+            binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy")
 
             # Seed 2 prior turns with bulky text + open approval receipt in ch_general.jsonl.
             route_seed = resolve_session_route(
@@ -985,7 +980,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
             name="scripted",
         )
         runner = AgentRunner(registry=reg)
-        binding = RuntimeBinding("scripted", "scripted", "scripted", "default")
+        binding = RuntimeBinding("scripted", "scripted", "scripted")
         actor = CallerPrincipal(
             self.company_id, self.founder_id, "agent", run_id="r-a", fencing_token=1
         )
@@ -1091,9 +1086,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
                 ),
                 gateway=gw_client,
                 desk=LocalDeskHandle.open_for_run(desk_a, "r-ca"),
-                binding=RuntimeBinding(
-                    "openai_codex", "gpt-6-luna", "codex_cli", "default"
-                ),
+                binding=RuntimeBinding("openai_codex", "gpt-6-luna", "codex_cli"),
                 system_prompt="SYS",
                 user_prompt="CUR",
                 capabilities=gw_client.list_capabilities(),
@@ -1108,9 +1101,7 @@ class TestSessionsCompactionAndCache(unittest.TestCase):
                 ),
                 gateway=gw_client,
                 desk=LocalDeskHandle.open_for_run(desk_b, "r-cb"),
-                binding=RuntimeBinding(
-                    "openai_codex", "gpt-6-luna", "codex_cli", "default"
-                ),
+                binding=RuntimeBinding("openai_codex", "gpt-6-luna", "codex_cli"),
                 system_prompt="SYS",
                 user_prompt="CUR",
                 capabilities=gw_client.list_capabilities(),

@@ -114,8 +114,24 @@ def verify_all_tables_strict(conn: sqlite3.Connection) -> None:
         )
 
 
+@lru_cache(maxsize=1)
+def _expected_core_table_columns() -> dict[str, tuple[str, ...]]:
+    ref = sqlite3.connect(":memory:")
+    try:
+        ref.executescript(load_core_schema_sql())
+        return {
+            table: tuple(
+                str(r[1])
+                for r in ref.execute(f'PRAGMA table_info("{table}")').fetchall()
+            )
+            for table in sorted(CORE_TABLES)
+        }
+    finally:
+        ref.close()
+
+
 def verify_core_schema(conn: sqlite3.Connection) -> None:
-    """Verify all 16 Core tables exist, are STRICT, and pass FK + integrity checks."""
+    """Verify all 16 Core tables exist, are STRICT, match canonical columns, and pass FK checks."""
     rows = conn.execute(
         """SELECT name, strict
            FROM pragma_table_list
@@ -126,6 +142,15 @@ def verify_core_schema(conn: sqlite3.Connection) -> None:
     if missing:
         raise FatalSystemError(f"Missing canonical Core tables: {', '.join(missing)}")
     verify_all_tables_strict(conn)
+    for table, expected in _expected_core_table_columns().items():
+        actual = tuple(
+            str(r[1]) for r in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        )
+        if actual != expected:
+            raise FatalSystemError(
+                f"Incompatible Core schema for table '{table}': "
+                f"expected columns {list(expected)}, found {list(actual)}"
+            )
     fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
     if fk_violations:
         raise FatalSystemError(f"SQLite foreign_key_check failed: {fk_violations[:3]}")

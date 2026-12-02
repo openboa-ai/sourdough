@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ThinkingIndicator } from "@openboa/yogurt/motion-thinking-indicator";
 import {
   AgentAvatar,
@@ -37,6 +37,8 @@ import { AgentTalksTab } from "./AgentTalksTab";
 import { AgentWorkTab } from "./AgentWorkTab";
 import { detailStatusTone } from "./helpers";
 
+const LIVE_TELEMETRY_REFRESH_MS = 1500;
+
 export function AgentDetailView({ agentId }: { agentId: string }) {
   const { navigate, askCeo } = useRouter();
   const { meta } = useControlPlane();
@@ -55,6 +57,26 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
   }
 
   useEscapeBack("/agents", activeData ? activeData.profile.agent_id : agentId);
+
+  const isShiftActive = Boolean(
+    activeData &&
+      !activeData.profile.archived &&
+      (activeData.profile.live_status === "working" ||
+        activeData.profile.active_run !== null ||
+        (activeData.inbox ?? activeData.tabs.inbox_items ?? []).some(
+          (item) => item.state === "running" || item.state === "batched"
+        ))
+  );
+
+  useEffect(() => {
+    if (!isShiftActive) return;
+    const timerId = window.setInterval(() => {
+      refetch();
+    }, LIVE_TELEMETRY_REFRESH_MS);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [isShiftActive, refetch]);
 
   const approvalPredicate = useCallback(
     (q: ApprovalQuestionItem) => {
@@ -128,8 +150,17 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
     profile.archived
   );
   const activeTopic = activeRun?.topic ?? activeRun?.duty_kind ?? "shift";
+  const activeToolDetail = activeRun?.last_tool_action
+    ? ` · ${activeRun.last_tool_action}${
+        (activeRun.tool_calls_count ?? 0) > 0
+          ? ` (${activeRun.tool_calls_count} calls)`
+          : ""
+      }`
+    : activeRun?.current_phase
+      ? ` · ${activeRun.current_phase}`
+      : "";
   const taskBannerLabel = activeRun
-    ? `${profile.display_name} is executing ${activeTopic} · Fence #${activeRun.fencing_token}`
+    ? `${profile.display_name} is executing ${activeTopic}${activeToolDetail} · Fence #${activeRun.fencing_token}`
     : null;
 
   const inboxItems = activeData.inbox ?? activeData.tabs.inbox_items ?? [];

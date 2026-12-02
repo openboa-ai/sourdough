@@ -39,7 +39,6 @@ def _cmd_found(args: argparse.Namespace) -> int:
         "provider": args.founder_provider,
         "model": args.founder_model,
         "adapter": args.founder_adapter,
-        "profile_id": args.founder_profile_id,
     }
     founded = found_company_store(
         store_path=Path(args.store),
@@ -426,7 +425,6 @@ def _cmd_import_bundle(args: argparse.Namespace) -> int:
             "provider": args.provider,
             "model": args.model,
             "adapter": args.adapter,
-            "profile_id": args.profile_id,
         }
     summary = import_company_bundle_store(
         bundle_path=Path(args.bundle),
@@ -456,7 +454,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_found.add_argument("--founder-provider", default="openai_codex")
     p_found.add_argument("--founder-model", default="gpt-6.2-sol")
     p_found.add_argument("--founder-adapter", default="codex_cli")
-    p_found.add_argument("--founder-profile-id", default="default")
     p_found.add_argument("--initial-capital-minor", type=int, default=0)
     p_found.add_argument("--mandate", default=None)
     p_found.add_argument("--timer-seconds", type=int, default=900)
@@ -565,7 +562,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--provider", default=None)
     p_imp.add_argument("--model", default=None)
     p_imp.add_argument("--adapter", default=None)
-    p_imp.add_argument("--profile-id", default="default")
     p_imp.add_argument("--skip-curated-memory", action="store_true")
     p_imp.add_argument("--lease-dir", default=None)
     p_imp.set_defaults(func=_cmd_import_bundle)

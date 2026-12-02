@@ -72,17 +72,10 @@ def _sanitize_runtime_binding(raw: Any, *, label: str) -> dict[str, str]:
     adapter = _clean_single_line(
         raw.get("adapter"), field_name=f"{label}.adapter", max_len=128
     )
-    raw_profile = raw.get("profile_id")
-    profile_id = (
-        _clean_single_line(raw_profile, field_name=f"{label}.profile_id", max_len=128)
-        if raw_profile is not None and str(raw_profile).strip()
-        else "default"
-    )
     return {
         "provider": provider,
         "model": model,
         "adapter": adapter,
-        "profile_id": profile_id,
     }
 
 

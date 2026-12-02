@@ -23,7 +23,7 @@ from ...foundation.contracts import (
 )
 from ...foundation.desk_fs import ensure_private_dir
 from ..gateway_client import UdsGatewayBridgeServer
-from .cli_process import run_sandboxed_cli_process
+from .cli_process import resolve_shift_timeout_seconds, run_sandboxed_cli_process
 from .host_config import (
     agent_cli_runtime_dir,
     default_gemini_home,
@@ -658,14 +658,14 @@ class GeminiCliAdapter:
         *,
         executable: str | None = None,
         gemini_home: Path | None = None,
-        timeout_seconds: float = 180.0,
+        timeout_seconds: float | None = None,
         socket_dir: Path | None = None,
         proxy_base_url: str | None = None,
         proxy_auth_token: str | None = None,
     ) -> None:
         self._executable = executable
         self._gemini_home = gemini_home
-        self._timeout_seconds = timeout_seconds
+        self._timeout_seconds = resolve_shift_timeout_seconds(timeout_seconds)
         self._socket_dir = socket_dir
         self._proxy_host: str | None = None
         self._proxy_port: int | None = None

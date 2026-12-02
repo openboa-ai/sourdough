@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from time import time_ns
@@ -215,14 +215,44 @@ def build_meta_payload(
     }
 
 
+def _enrich_active_run(
+    running: Mapping[str, Any],
+    live_shift: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "run_id": str(running["run_id"] or ""),
+        "item_id": str(running["item_id"]),
+        "event_id": str(running["event_id"]),
+        "topic": str(running["topic"]),
+        "status": "running",
+        "fencing_token": int(running["fencing_token"] or 0),
+        "budget_ceiling_minor": 0,
+        "updated_at_ns": int(running["updated_at_ns"]),
+    }
+    if live_shift is not None and str(live_shift.get("run_id") or "") == base["run_id"]:
+        base["current_phase"] = str(live_shift.get("current_phase") or "thinking")
+        base["last_tool_action"] = live_shift.get("last_tool_action")
+        base["last_tool_ok"] = live_shift.get("last_tool_ok")
+        base["tool_calls_count"] = int(live_shift.get("tool_calls_count") or 0)
+        base["started_at_ns"] = int(live_shift.get("started_at_ns") or 0)
+        base["last_activity_at_ns"] = int(live_shift.get("last_activity_at_ns") or 0)
+    return base
+
+
 def build_agents_graph_projection(
     conn: sqlite3.Connection,
     company_id: str,
     *,
     store_dir: Path | None = None,
+    active_shifts: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
+    live_by_agent = {
+        str(s.get("agent_id") or ""): s
+        for s in active_shifts
+        if str(s.get("agent_id") or "")
+    }
     effective_store_dir = (
         store_dir.absolute()
         if store_dir is not None
@@ -291,17 +321,13 @@ def build_agents_graph_projection(
                 if q["state"] == "batched" and q.get("run_id") == running.get("run_id")
             )
             batch_suffix = f" (+{batched_count} batched)" if batched_count > 0 else ""
-            current_task = f"{running['topic']} ({running['resource_ref'] or 'company'}){batch_suffix}"
-            active_run = {
-                "run_id": str(running["run_id"] or ""),
-                "item_id": str(running["item_id"]),
-                "event_id": str(running["event_id"]),
-                "topic": str(running["topic"]),
-                "status": "running",
-                "fencing_token": int(running["fencing_token"] or 0),
-                "budget_ceiling_minor": 0,
-                "updated_at_ns": int(running["updated_at_ns"]),
-            }
+            live_shift = live_by_agent.get(aid)
+            active_run = _enrich_active_run(running, live_shift)
+            tool_action = active_run.get("last_tool_action")
+            if tool_action:
+                current_task = f"{running['topic']} · {tool_action}{batch_suffix}"
+            else:
+                current_task = f"{running['topic']} ({running['resource_ref'] or 'company'}){batch_suffix}"
         elif queued_items:
             current_task = f"{len(queued_items)} in Inbox ({queued_items[0]['topic']})"
         elif company_paused:
@@ -384,9 +410,14 @@ def build_agent_detail_projection(
     agent_id: str,
     *,
     store_dir: Path | None = None,
+    active_shifts: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     now = time_ns()
     seq = _latest_event_seq(conn, company_id)
+    live_shift = next(
+        (s for s in active_shifts if str(s.get("agent_id") or "") == agent_id),
+        None,
+    )
     effective_store_dir = (
         store_dir.absolute()
         if store_dir is not None
@@ -471,29 +502,25 @@ def build_agent_detail_projection(
             "archived": agent["status"] == "retired",
             "last_event_seq": int(agent.get("last_event_seq") or 0),
             "current_task": (
-                f"{running['topic']} ({running['resource_ref'] or 'company'})"
+                f"{running['topic']} · {live_shift['last_tool_action']}"
                 if running
-                else "Ready"
+                and live_shift is not None
+                and live_shift.get("last_tool_action")
+                and str(live_shift.get("run_id") or "") == str(running["run_id"] or "")
+                else (
+                    f"{running['topic']} ({running['resource_ref'] or 'company'})"
+                    if running
+                    else "Ready"
+                )
             ),
             "active_run": (
-                {
-                    "run_id": str(running["run_id"] or ""),
-                    "item_id": str(running["item_id"]),
-                    "event_id": str(running["event_id"]),
-                    "topic": str(running["topic"]),
-                    "status": "running",
-                    "fencing_token": int(running["fencing_token"] or 0),
-                    "budget_ceiling_minor": 0,
-                    "updated_at_ns": int(running["updated_at_ns"]),
-                }
-                if running
-                else None
+                _enrich_active_run(running, live_shift) if running else None
             ),
             "monthly_budget_minor": 0,
             "memory_summary": mem_summary,
             "published_count": len(artifacts),
             "grant_scope": ", ".join(role_names) or "direct",
-            "execution_profile": str(binding.get("profile_id") or "default"),
+            "execution_profile": str(binding.get("adapter") or "default"),
             "grant_id": str(grants[0]["grant_id"]) if grants else None,
             "archive_reason": None,
             "allocated_turns": None,
@@ -502,7 +529,6 @@ def build_agent_detail_projection(
             "provider": str(binding.get("provider") or ""),
             "model": str(binding.get("model") or ""),
             "adapter": str(binding.get("adapter") or ""),
-            "profile_id": str(binding.get("profile_id") or "default"),
             "revision": "1",
             "sandbox_backend": "isolated_desk",
             "updated_at_ns": int(agent["created_at_ns"]),
@@ -521,7 +547,7 @@ def build_agent_detail_projection(
         "timers": agent_timers,
         "subscriptions": agent_subs,
         "desk_workspace": {
-            "execution_profile": str(binding.get("profile_id") or "default"),
+            "execution_profile": str(binding.get("adapter") or "default"),
             "desk_manifest_revision": "v1",
             "memory_summary": mem_summary,
             "published_count": len(artifacts),
@@ -947,7 +973,7 @@ def build_org_projection(
             node
             | {
                 "execution_profile": str(
-                    (node.get("runtime_binding") or {}).get("profile_id") or "default"
+                    (node.get("runtime_binding") or {}).get("adapter") or "default"
                 ),
             }
             for node in graph["nodes"]

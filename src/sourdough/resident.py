@@ -10,7 +10,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from time import time_ns
+from time import monotonic, time_ns
 from typing import Any
 
 from .agent import (
@@ -31,6 +31,7 @@ from .company import (
     access,
     bundles,
     default_socket_path,
+    dispatcher,
     dreaming,
     events,
     inbox,
@@ -133,11 +134,12 @@ class ResidentCompanyService:
         self._runner: AgentRunner | None = None
         self._scheduler = timers.TimerScheduler()
         self._event_bus = events.EventBus()
-        self._dispatcher: inbox.CompanyDispatcher | None = None
+        self._dispatcher: dispatcher.CompanyDispatcher | None = None
         self._daemon: CompanyDaemon | None = None
         self._web_bridge: ClientWebBridge | None = None
         self._web_info: WebBridgeInfo | None = None
         self._stop = threading.Event()
+        self._wake_event = threading.Event()
         self._loop_thread: threading.Thread | None = None
         self._lock = threading.RLock()
 
@@ -172,10 +174,19 @@ class ResidentCompanyService:
         return self._runner
 
     @property
-    def dispatcher(self) -> inbox.CompanyDispatcher:
+    def dispatcher(self) -> dispatcher.CompanyDispatcher:
         if self._dispatcher is None:
             raise DomainRefused("ResidentCompanyService is not started")
         return self._dispatcher
+
+    def wake_loop(self) -> None:
+        """Ring the resident wakeup bell so pending events or freed worker slots dispatch immediately."""
+        self._wake_event.set()
+
+    def _snapshot_active_shifts(self) -> list[dict[str, Any]]:
+        if self._dispatcher is None:
+            return []
+        return self._dispatcher.snapshot_active_shifts()
 
     @property
     def daemon(self) -> CompanyDaemon | None:
@@ -216,6 +227,11 @@ class ResidentCompanyService:
             "last_wake_reason": self._last_wake_reason,
             "last_good_tick_at_ns": self._last_good_tick_at_ns,
             "recovered_runs_count": self._recovered_runs_count,
+            "active_workers": (
+                self._dispatcher.active_worker_count
+                if self._dispatcher is not None
+                else 0
+            ),
             "last_dream_skip_reason": self._last_dream_skip_reason,
             "memory_finalizer_error_count": (
                 self._dispatcher.memory_finalizer_error_count
@@ -454,7 +470,7 @@ class ResidentCompanyService:
         )
         self._adapter_registry = registry
         self._runner = AgentRunner(registry=registry)
-        self._dispatcher = inbox.CompanyDispatcher(
+        self._dispatcher = dispatcher.CompanyDispatcher(
             conn=conn,
             company_id=self._company_id,
             gateway=self._gateway,
@@ -464,6 +480,7 @@ class ResidentCompanyService:
             db_lock=self._lock,
             vault=self._vault,
             store_dir=self._store_dir,
+            on_worker_finished=self.wake_loop,
         )
 
         self.sync_all_agent_desks()
@@ -482,6 +499,8 @@ class ResidentCompanyService:
                 gateway=self._gateway,
                 store_key=store_key_str,
                 health_provider=self.health_snapshot,
+                active_shifts_provider=self._snapshot_active_shifts,
+                on_command_applied=self.wake_loop,
                 on_emergency_shutdown=self.request_stop,
             )
             self._daemon.start()
@@ -533,12 +552,18 @@ class ResidentCompanyService:
             return bool(check_fn(desk_root))
         return True
 
-    def tick_once(self, *, now_ns: int | None = None) -> dict[str, int]:
-        """Execute one deterministic resident tick: reconcile outbox, fire Timers, route Events, run up to one shift."""
+    def tick_once(
+        self,
+        *,
+        now_ns: int | None = None,
+        wait_for_shifts: bool = True,
+    ) -> dict[str, int]:
+        """Execute one resident tick: reconcile outbox, fire Timers, route Events, and dispatch shifts."""
         ts = now_ns if now_ns is not None else time_ns()
         timers_fired = 0
         enqueued = 0
         executed = 0
+        launched = 0
         reconciled = 0
         # Reconcile pending external outbox calls OUTSIDE self._lock so slow or hung
         # connector I/O never blocks Board Pause or emergency-shutdown commands, and isolate
@@ -651,14 +676,25 @@ class ResidentCompanyService:
                             error=safe_err,
                         )
 
-        # Run shifts OUTSIDE self._lock (bounded parallel across distinct active agents)
-        # so Control Plane & Pause commands remain instantly responsive!
-        stepped_list = self.dispatcher.step_parallel(now_ns=now_ns)
-        if stepped_list:
-            executed = len(stepped_list)
-            self._runs_executed += executed
-            self._wake_count += executed
-            self._last_wake_reason = stepped_list[-1][0].topic
+        # Run shifts OUTSIDE self._lock (persistent non-blocking async pool in resident loop,
+        # or deterministic synchronous wave when wait_for_shifts=True) so Control Plane,
+        # Timers, EventBus, and idle agents are never stalled by a slow running shift.
+        if wait_for_shifts:
+            stepped_list = self.dispatcher.step_parallel(now_ns=now_ns)
+            if stepped_list:
+                executed = len(stepped_list)
+                launched = executed
+                self._runs_executed += executed
+                self._wake_count += executed
+                self._last_wake_reason = stepped_list[-1][0].topic
+        else:
+            completed_list, launched = self.dispatcher.dispatch_async(now_ns=now_ns)
+            if launched:
+                self._wake_count += launched
+            if completed_list:
+                executed = len(completed_list)
+                self._runs_executed += executed
+                self._last_wake_reason = completed_list[-1][0].topic
 
         self._ticks_completed += 1
         self._last_tick_at_ns = ts
@@ -668,13 +704,17 @@ class ResidentCompanyService:
             "timers_fired": timers_fired,
             "enqueued": enqueued,
             "executed": executed,
+            "launched": launched,
             "reconciled": reconciled,
         }
 
     def _run_loop(self) -> None:
         while not self._stop.is_set():
+            # Clear before ticking so any wakeup arriving mid-tick (e.g. fast worker finish
+            # or Control Plane command) triggers an immediate follow-up tick instead of waiting.
+            self._wake_event.clear()
             try:
-                self.tick_once()
+                self.tick_once(wait_for_shifts=False)
             except Exception as exc:  # noqa: BLE001
                 safe_err = scrub_log_text(str(exc))
                 self._last_error = safe_err
@@ -685,18 +725,26 @@ class ResidentCompanyService:
                     company_id=self._company_id,
                     error=safe_err,
                 )
-            self._stop.wait(self._tick_interval)
+            if self._stop.is_set():
+                break
+            self._wake_event.wait(self._tick_interval)
 
     def request_stop(self) -> None:
         self._stop.set()
+        self._wake_event.set()
         if self._runner is not None:
             self._runner.request_interrupt(None)
 
     def stop(self, *, join_timeout_seconds: float | None = None) -> None:
+        deadline = (
+            monotonic() + max(0.0, float(join_timeout_seconds))
+            if join_timeout_seconds is not None
+            else None
+        )
         self.request_stop()
         # Shut down external ingress and the loopback LLM proxy first so any active shift
         # waiting on local proxy I/O unwinds promptly, while keeping SQLite and WriterLease
-        # open until the worker loop finishes settling provider cost and Inbox state.
+        # open until the worker loop and persistent async pool finish settling.
         if self._web_bridge is not None:
             self._web_bridge.stop()
             self._web_bridge = None
@@ -708,15 +756,25 @@ class ResidentCompanyService:
             self._llm_proxy.stop()
             self._llm_proxy = None
         if self._loop_thread is not None:
-            if join_timeout_seconds is None:
+            if deadline is None:
                 self._loop_thread.join()
             else:
-                self._loop_thread.join(timeout=max(0.0, float(join_timeout_seconds)))
+                self._loop_thread.join(timeout=max(0.0, deadline - monotonic()))
             if self._loop_thread.is_alive():
                 raise RuntimeError(
                     "Resident worker loop is still executing; refusing to close SQLite connection or release writer lease"
                 )
             self._loop_thread = None
+        if self._dispatcher is not None:
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            drained = self._dispatcher.shutdown(
+                interrupt_active=True,
+                timeout_seconds=remaining,
+            )
+            if drained:
+                self._runs_executed += len(drained)
+                self._last_wake_reason = drained[-1][0].topic
+            self._dispatcher = None
         if self._conn is not None:
             with self._lock:
                 try:

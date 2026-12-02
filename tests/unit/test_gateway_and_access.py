@@ -25,6 +25,7 @@ from sourdough.company import (
     InMemoryCompanyVault,
     access,
     events,
+    CompanyDispatcher,
     inbox,
     timers,
     workplace,
@@ -73,7 +74,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
                 initial_capital_minor=50_000_000,
                 now_ns=self.t0,
@@ -205,7 +205,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=("employee",),
@@ -298,7 +297,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=(restricted_role["name"],),
@@ -648,7 +646,7 @@ class TestGatewayAndAccess(unittest.TestCase):
                 item.run_id,
             )
             gw_client = DirectGatewayClient(self.gw, actor)
-            binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy", "default")
+            binding = RuntimeBinding("openai", "gpt-6-luna", "company_proxy")
 
             out = adapter.run_shift(
                 item=item,
@@ -1128,7 +1126,7 @@ class TestGatewayAndAccess(unittest.TestCase):
             os.chmod(stub, 0o700)
 
             binding = RuntimeBinding(
-                "google_gemini_cli", "gemini-2.5-flash", "gemini_cli", "default"
+                "google_gemini_cli", "gemini-2.5-flash", "gemini_cli"
             )
 
             # Fail closed when proxy is not configured.
@@ -1469,7 +1467,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=(minimal_role["name"],),
@@ -1489,7 +1486,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=("employee",),
@@ -1591,10 +1587,11 @@ class TestGatewayAndAccess(unittest.TestCase):
         self.assertEqual(outsider_msgs, [])
 
         # 3. channel.post propagates active run's loop_depth, correlation_id, and causation_id!
+        # Setting the source event's loop_depth = 5 gives the delivered inbox item loop_depth = 6.
         with write_tx(self.conn):
             self.conn.execute(
-                "UPDATE inbox SET loop_depth = 6, correlation_id = 'corr-chain-99' WHERE item_id = ?",
-                (c_out[0].item_id,),
+                "UPDATE event SET loop_depth = 5, correlation_id = 'corr-chain-99' WHERE company_id = ? AND event_id = ?",
+                (self.company_id, c_out[0].event_id),
             )
         reply = self.gw.call(
             out_actor,
@@ -1741,7 +1738,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                         "provider": "scripted",
                         "model": "gpt-6-luna",
                         "adapter": "scripted",
-                        "profile_id": "default",
                     },
                 },
                 call_id=f"c-bad-hire-{bad_pid}",
@@ -1787,7 +1783,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=(role["name"],),
@@ -1825,7 +1820,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=emp_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=emp_id
@@ -1933,10 +1927,9 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
 
-        dispatcher = inbox.CompanyDispatcher(
+        dispatcher = CompanyDispatcher(
             conn=self.conn,
             company_id=self.company_id,
             gateway=self.gw,
@@ -2138,7 +2131,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=("employee",),
@@ -2158,7 +2150,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=emp_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=emp_id
@@ -2263,7 +2254,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                         "provider": "scripted",
                         "model": "gpt-6-luna",
                         "adapter": "scripted",
-                        "profile_id": "default",
                     },
                     initial_capital_minor=10_000_000,
                 )
@@ -2374,7 +2364,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=(role["name"],),
@@ -2394,7 +2383,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=emp_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=emp_id
@@ -2656,7 +2644,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=("employee",),
@@ -2676,7 +2663,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=outsider_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=outsider_id
@@ -3024,10 +3010,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=deep_ev["event_id"],
-                topic="trading:order_filled",
-                correlation_id="corr-loop-chain",
-                causation_id=deep_ev["event_id"],
-                loop_depth=events.MAX_EVENT_LOOP_DEPTH,
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=self.founder_id
@@ -3306,7 +3288,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                         "provider": "scripted",
                         "model": "gpt-6-luna",
                         "adapter": "delayed_cost",
-                        "profile_id": "default",
                     },
                 )
         finally:
@@ -3586,7 +3567,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 role_names=(role["name"],),
@@ -3624,7 +3604,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=emp_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=emp_id
@@ -4009,7 +3988,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
             )
@@ -4027,7 +4005,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=emp_id,
                 event_id=ev["event_id"],
-                topic="timer:due",
             )
             claimed = inbox.claim_next_inbox_item(
                 self.conn, self.company_id, agent_id=emp_id
@@ -4836,7 +4813,7 @@ class TestGatewayAndAccess(unittest.TestCase):
 
         reg.register(ScriptedAdapter(_expensive_shift), name="company_proxy")
         runner = AgentRunner(registry=reg)
-        dispatcher = inbox.CompanyDispatcher(
+        dispatcher = CompanyDispatcher(
             conn=self.conn,
             company_id=self.company_id,
             gateway=self.gw,
@@ -4880,7 +4857,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=e1["event_id"],
-                topic="timer:due",
                 now_ns=self.t0 + 20,
             )
         first = dispatcher.step(agent_id=self.founder_id, now_ns=self.t0 + 30)
@@ -4905,7 +4881,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=e2["event_id"],
-                topic="timer:due",
                 now_ns=self.t0 + 40,
             )
         second = dispatcher.step(agent_id=self.founder_id, now_ns=self.t0 + 50)
@@ -5458,7 +5433,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                         "provider": "openai",
                         "model": "gpt-6-luna",
                         "adapter": "noop_test",
-                        "profile_id": "default",
                     },
                     initial_capital_minor=10_000_000,
                 )
@@ -5699,7 +5673,7 @@ class TestGatewayAndAccess(unittest.TestCase):
                     topic="message:posted",
                     producer_domain="core",
                     actor_id=self.board_id,
-                    resource_ref=f"channel:board:{idx}",
+                    resource_ref="channel:board",
                     target_ids=(self.founder_id,),
                     payload={"seq": idx},
                     occurred_at_ns=self.t0 + 30 + idx,
@@ -5709,8 +5683,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     self.company_id,
                     agent_id=self.founder_id,
                     event_id=ev["event_id"],
-                    topic="message:posted",
-                    payload={"seq": idx},
                     now_ns=self.t0 + 30 + idx,
                 )
 
@@ -5728,7 +5700,7 @@ class TestGatewayAndAccess(unittest.TestCase):
 
         reg = AdapterRegistry()
         reg.register(ScriptedAdapter(_ok_shift), name="company_proxy")
-        dispatcher = inbox.CompanyDispatcher(
+        dispatcher = CompanyDispatcher(
             conn=self.conn,
             company_id=self.company_id,
             gateway=self.gw,
@@ -5911,7 +5883,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
                 manager_id=self.founder_id,
                 hired_by=self.board_id,
@@ -5928,7 +5899,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
                 manager_id=self.founder_id,
                 hired_by=self.board_id,
@@ -5955,8 +5925,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     self.company_id,
                     agent_id=agent_id,
                     event_id=ev["event_id"],
-                    topic="board:ping",
-                    payload={"tag": tag},
                     now_ns=ts,
                 )
                 claimed = inbox.claim_next_inbox_item(
@@ -6057,7 +6025,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
                 manager_id=self.founder_id,
                 hired_by=self.board_id,
@@ -6074,7 +6041,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
                 manager_id=self.founder_id,
                 hired_by=self.board_id,
@@ -6101,8 +6067,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                     self.company_id,
                     agent_id=agent_id,
                     event_id=ev["event_id"],
-                    topic="board:ping",
-                    payload={"tag": tag},
                     now_ns=ts,
                 )
                 claimed = inbox.claim_next_inbox_item(
@@ -6593,7 +6557,6 @@ class TestGatewayAndAccess(unittest.TestCase):
                         provider="gemini",
                         model="gemini-2.5-pro",
                         adapter="company_proxy",
-                        profile_id="default",
                     ),
                     capabilities=caps,
                     system_prompt="You are a test agent.",

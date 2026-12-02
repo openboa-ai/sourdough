@@ -54,7 +54,6 @@ class ConnectedFlow(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 company_id="co-avatar-e2e",
                 initial_capital_minor=500_000,

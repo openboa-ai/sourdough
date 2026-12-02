@@ -73,8 +73,16 @@ export function AgentListTable({
   const listRows = useMemo<DataRow[]>(
     () =>
       filteredNodes.map((node) => {
-        const dutyLabel =
+        const baseDuty =
           node.active_run?.topic ?? node.active_run?.duty_kind ?? "Running shift";
+        const liveTool = node.active_run?.last_tool_action;
+        const toolCount = node.active_run?.tool_calls_count ?? 0;
+        const phase = node.active_run?.current_phase;
+        const dutyLabel = liveTool
+          ? `${baseDuty} · ${liveTool}${toolCount > 0 ? ` (${toolCount})` : ""}`
+          : phase
+            ? `${baseDuty} · ${phase}`
+            : baseDuty;
         return {
           id: node.agent_id,
           cells: {

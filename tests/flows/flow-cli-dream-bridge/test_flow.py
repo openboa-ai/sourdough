@@ -94,7 +94,6 @@ class ConnectedFlow(unittest.TestCase):
                     "provider": "openai_codex",
                     "model": "gpt-6-luna",
                     "adapter": "codex_cli",
-                    "profile_id": "default",
                 },
                 initial_capital_minor=5_000_000,
                 timer_interval_seconds=3600,

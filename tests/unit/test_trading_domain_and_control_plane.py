@@ -54,7 +54,6 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 initial_capital_minor=20_000_000,
                 enable_trading_domain=True,
@@ -181,7 +180,6 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                         cid,
                         agent_id=founder_id,
                         event_id=ev_d["event_id"],
-                        topic="timer:due",
                         now_ns=now_d,
                     )
                     claimed_d = inbox.claim_next_inbox_item(
@@ -289,7 +287,6 @@ class TestTradingDomainAndControlPlane(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 lease_dir=root / "l",
                 now_ns=t0,

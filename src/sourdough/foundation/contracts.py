@@ -299,7 +299,6 @@ class DomainActionSpec:
     action: str
     description: str
     hints: ActionHints
-    is_external_write_sink: bool
     input_schema: Mapping[str, Any]
     handler: DomainActionHandler | None = None
     connector_plugin: str | None = None
@@ -344,7 +343,6 @@ class RuntimeBinding:
     provider: str
     model: str
     adapter: str
-    profile_id: str
 
 
 @dataclass(frozen=True)

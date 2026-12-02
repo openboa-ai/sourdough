@@ -38,7 +38,6 @@ def _seed_source_company(root: Path) -> dict[str, object]:
             "provider": "openai_codex",
             "model": "gpt-6-luna",
             "adapter": "codex_cli",
-            "profile_id": "default",
         },
         founder_display_name="Alice Founder",
         founder_title="Founder & CEO",
@@ -88,7 +87,6 @@ def _seed_source_company(root: Path) -> dict[str, object]:
                     "provider": "gemini",
                     "model": "gemini-2.5-flash",
                     "adapter": "gemini_cli",
-                    "profile_id": "research",
                 },
                 store_dir=root,
                 role_names=("employee", "research_lead"),
@@ -107,7 +105,6 @@ def _seed_source_company(root: Path) -> dict[str, object]:
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=root,
                 role_names=("employee",),
@@ -358,7 +355,6 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted-v1",
                     "adapter": "scripted",
-                    "profile_id": "imported",
                 },
                 lease_dir=root / "dst_leases",
             )
@@ -563,7 +559,6 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                         "provider": "scripted",
                         "model": "scripted",
                         "adapter": "scripted",
-                        "profile_id": "default",
                     },
                     "curated_memory_paths": [],
                 }
@@ -603,7 +598,6 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                             "provider": "scripted",
                             "model": "scripted",
                             "adapter": "scripted",
-                            "profile_id": "default",
                         },
                         "curated_memory_paths": [],
                     }
@@ -637,7 +631,6 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                             "provider": "scripted",
                             "model": "scripted",
                             "adapter": "scripted",
-                            "profile_id": "default",
                         },
                         "curated_memory_paths": [],
                     }
@@ -674,7 +667,6 @@ class PortableCompanyBundlesTests(unittest.TestCase):
                         "provider": "scripted",
                         "model": "scripted",
                         "adapter": "scripted",
-                        "profile_id": "default",
                     },
                     "curated_memory_paths": [],
                 }

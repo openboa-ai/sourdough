@@ -26,7 +26,6 @@ class ConnectedFlow(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 initial_capital_minor=5_000_000,
                 timer_interval_seconds=3600,

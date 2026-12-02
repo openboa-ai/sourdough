@@ -1,8 +1,9 @@
-"""Zone 2: Company OS (Identity, Gateway+Vault, Timer, EventBus, Inbox, Interactions, Ledger, Control Plane)."""
+"""Zone 2: Company OS (Identity, Gateway+Vault, Timer, EventBus, Inbox, Dispatcher, Interactions, Ledger, Control Plane)."""
 
 from . import (
     access,
     bundles,
+    dispatcher,
     dreaming,
     events,
     inbox,
@@ -19,13 +20,16 @@ from .control_plane import (
     WebBridgeInfo,
     default_socket_path,
 )
+from .dispatcher import ActiveShiftState, CompanyDispatcher
 from .gateway import CompanyGateway
 from .llm_proxy import CompanyLLMProxy
 from .vault import CompanyVault, InMemoryCompanyVault
 
 __all__ = [
+    "ActiveShiftState",
     "ClientWebBridge",
     "CompanyDaemon",
+    "CompanyDispatcher",
     "CompanyGateway",
     "CompanyLLMProxy",
     "CompanyVault",
@@ -35,6 +39,7 @@ __all__ = [
     "access",
     "bundles",
     "default_socket_path",
+    "dispatcher",
     "dreaming",
     "events",
     "inbox",
