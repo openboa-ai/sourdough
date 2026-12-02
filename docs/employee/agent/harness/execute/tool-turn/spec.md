@@ -1,43 +1,42 @@
-# Bind a runtime turn to company tools
+# Mediate Capabilities via Code Mode & Streamable HTTP MCP
 
-Design draft · Verification **UNRUN** · Responsible component: Runtime adapter
+Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Unified ASGI Ingress & CompanyGateway` (`src/sourdough/runtime/gateway_http.py`, `src/sourdough/runtime/codemode.py`, `src/sourdough/runtime/tokens.py`, `src/sourdough/company/gateway.py`)
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.4`)](../../../../../SPEC.md#64-port-3-capability-gateway--unified-asgi-ingress-srcsourdoughruntimegateway_httppy-codemodepy-tokenspy) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
-## Boundary and dependencies
+---
 
-Resolve each tool request against its current actor generation and the responsible company or enabled business service. External operations use the company connector boundary and its current destination-scoped authorization; the harness cannot authorize a trade, change its own grants or write a financial result.
+## 1. Objective & Architectural Rationale
+- **Objective:** Enforce uniform authentication, monotonic fencing, fail-closed `Pause`, single-Grant RBAC, secret scrubbing, and idempotent receipt recording across every capability invocation originating in Plane 3—while scaling cleanly to hundreds of Core and Domain actions (`ADR-05`).
+- **Forces & Rejected Alternatives:** Direct host Unix sockets (`UdsGatewayBridgeServer`) and stdio MCP bridges break separate-server execution, multiply attack surfaces, and fail to scale when every action schema is serialized into every model turn. Inferring side effects from model text bypasses admission and creates phantom accounting.
+- **Decision:** Route all Plane 3 callbacks exclusively through **Port 3 (`Unified ASGI Ingress`)** authenticated by in-memory 256-bit `ShiftTokenRegistry`:
+  - **Code Mode RPC (`/v1/gateway/{capabilities,describe,sdk,call}`)** for progressive on-demand discovery and programmatic execution inside `SandboxRuntime`.
+  - **Streamable HTTP MCP (`/mcp`)** via `mcp` SDK `TokenVerifier`, defaulting to 3-tool `codemode` exposure with opt-in `direct` exposure.
+  - **LLM Inference Proxy (`/v1/llm/*`)** injecting provider keys solely from Plane 1 `SecretStore` and verifying `Pause` and `fencing_token` prior to upstream dispatch.
+- **Consequences & Trade-Offs:** Single L7 egress rule per instance, O(1) prompt overhead, synchronous token revocation across all protocols, and zero raw credentials inside Plane 3.
 
-A skill, plug-in, memory entry or workspace instruction may guide a proposal. None is a grant. Only the responsible company service invokes an effectful connector after its own admission checks. A runtime adapter consumes the company-issued tool manifest and relays calls; it does not select financial or other business policy.
+---
 
-Launch with provisioned consent, budget, workspace and a company-issued work/generation grant. Deliver the decision snapshot; return run ID, tool receipts, terminal status and observed usage.
+## 2. Input Contracts
+- [resume-work/recover-shift](../../../../../company/systems/work/resume-work/recover-shift/spec.md) · [adapters/register](../../adapters/register/spec.md) · [authorize-actor/check](../../../../../company/systems/authority/authorize-actor/check/spec.md) · [execute/context-pack](../context-pack/spec.md).
 
-Input contracts: [Work generation](../../../../../company/systems/work/resume-work/recover-shift/spec.md) · [Registered runtime](../../adapters/register/spec.md) · [Scoped actor](../../../../../company/systems/authority/authorize-actor/check/spec.md) · [Scoped context manifest](../context-pack/spec.md).
+---
 
-## Design decision and review
+## 3. Normative Requirements
+- `REQ-TURN-01` (**5-Stage Gateway Admission**): Every `POST /v1/gateway/call` and `/mcp` action call MUST execute through `CompanyGateway.call()`: (1) `ShiftToken` constant-time verification, `fencing_token` check, and `(company_id, call_id)` idempotency; (2) fail-closed `Pause`; (3) default-deny single-Grant RBAC; (4) secret scrubbing & budget check; (5) ACID Core/Domain commit or Boundary A/B/C external outbox.
+- `REQ-TURN-02` (**Authorization Filtering on Discovery**): `GET /v1/gateway/capabilities`, `GET /v1/gateway/describe/{action}`, and `GET /v1/gateway/sdk/{python|typescript}` MUST filter strictly to the caller's authorized `CapabilityCatalog` and return `HTTP 403` for unauthorized action descriptions.
+- `REQ-TURN-03` (**Bounded Programmatic Execution for HTTP Adapters**): When `codemode_enabled=true`, `CompanyProxyAdapter` MUST expose strictly 3 tools (`gateway_search_actions`, `gateway_describe_action`, `sandbox_execute_python`), running code inside `SandboxRuntime` (`python3 -I`) with `<= 16_384` byte bounded return output (`REQ-GW-02`).
+- `REQ-TURN-04` (**Transport Security Fail-Closed**): Startup MUST fail closed if `gateway.advertised_url` specifies plaintext `http://` for any non-local host (`REQ-GW-04`).
+- `REQ-TURN-05` (**Idempotency & Argument Digest Integrity**): Repeating a `call_id` with an identical canonical argument digest MUST return the persisted receipt; repeating a `call_id` with mutated arguments MUST fail closed without re-executing effects.
 
-Require an observed tool invocation and service-side receipt instead of inferring a tool action from model text.
+---
 
-**Concern for the responsible component:** Pin a runtime and verify unattended consent and cost bounds before accepting it. A blocked provider leaves judgment and first integration unverified.
+## 4. Falsifiable Acceptance Criteria
 
-## Functional and quality requirements
+| Case | Setup, Action & Expected Verification Oracle |
+|---|---|
+| **Code Mode & MCP Parity** | Invoke an authorized capability via `/sdk/sourdough_client.py` (`POST /v1/gateway/call`) and via Streamable HTTP `/mcp` with valid `Bearer ShiftToken`. Verify identical 5-stage admission, persisted `gateway_call` receipt, and `403` on unauthorized `describe/{action}`. |
+| **Mid-Shift Pause & Fencing** | Activate company `Pause` or advance `fencing_token` while a sandbox process is active. Verify subsequent `/v1/gateway/call`, `/mcp`, and `/v1/llm/*` requests return `HTTP 401` / `run_fenced` immediately with zero external mutations. |
+| **Idempotent Replay vs. Tampering** | Replay `POST /v1/gateway/call` with the same `call_id` and identical args (expect cached receipt, single effect) and again with mutated args (expect fail-closed conflict error). |
 
-- **FR.** Expose ordinary company tools scoped to the grant. Record unexpected consent prompts or tool failures as blocked work.
-- **NFR.** A completed turn requires a separately persisted effect receipt to establish an effect. A replacement session cannot use a revoked grant.
-
-## Acceptance and independent evidence
-
-**Oracle:** Join the provider-side turn and invocation ID to the company's authenticated tool receipt. A transcript that says an order was placed is insufficient.
-
-| Case | Setup, action and expected observation |
-| --- | --- |
-| Normal | With the board closed, witness an actual tool call and the service receipt. Preserve the Agent and work identity across a new session on the original binding. Reject a different binding before any tool receives the request. |
-| Failure or contention | Exercise a scripted peer separately. Revoking a generation before a late mutation must produce zero financial effects; a blocked prompt cannot be counted as progress. |
-
-## Operations and change review
-
-Monitor time to first tool receipt and budget exhaustion. Stop new billable turns at the ceiling while service-owned reconciliation continues.
-
-Attach observed results and unresolved cases to the tested revision. Apply the shared lifecycle for review, delivery, rollback and incident follow-up.
-
-**Tool mediation.** Validate the canonical schema and argument digest, bind provider call ID to company action ID, check current claim/grant at admission and persist the typed service receipt before returning an answer. A tool-request event is not financial evidence. Prevent unmediated native tools from reaching protected state. Test duplicate calls with changed arguments, stale callbacks, a consent prompt and a lost reply. Use the wire records in the [harness contract](../../protocol.md); closing the provider turn does not close outstanding effects.
+**Independent Oracle:** Join `gateway_call` receipts, `ShiftTokenRegistry` revocation records, and external connector invocation counts by `(company_id, agent_id, run_id, call_id)`.

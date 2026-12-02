@@ -2,7 +2,7 @@
 
 Design draft · Verification **UNRUN** · Responsible component: Company storage and recovery
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -14,7 +14,7 @@ Input contracts: [Supervisor](../../../work/resume-work/supervise/spec.md), comp
 
 Restore into an isolated shadow-staged candidate instead of overwriting the last good copy in place. Because the live company store operates in SQLite `WAL` mode (`autocommit=True` + `BEGIN IMMEDIATE`), both checkpoint snapshot creation and shadow-staged restore MUST stage via SQLite online backup, normalize the staged database to `PRAGMA journal_mode=DELETE`, verify `PRAGMA quick_check` and `PRAGMA foreign_key_check`, close the writer and confirm **zero `-wal` or `-shm` sidecar files**, and `fsync` before atomic publish.
 
-Verify checkpoint and restore cuts using a **logical watermark** (`company_id`, `schema_version`, `max_event_seq` and canonical domain digest) rather than raw SQLite file byte SHA-256, because WAL checkpointing and journal normalization can alter physical database bytes without changing logical company state. Bundle matching per-Agent Desk snapshots alongside SQLite `private_desk` revisions inside each checkpoint so restored Agents reopen consistent private files without restoring revoked mounts.
+Verify checkpoint and restore cuts using a **logical watermark** (`company_id`, `schema_version`, `max_event_seq` and canonical domain digest) rather than raw SQLite file byte SHA-256, because WAL checkpointing and journal normalization can alter physical database bytes without changing logical company state. Record matching remote `RepoStore` `/desk` `commit_sha` references alongside `AgentStateDir` state inside each checkpoint so restored Agents rehydrate consistent `/desk` revisions without restoring revoked mounts or leaking sibling instance state.
 
 The local checkpoint command requires the original company writer lease, publishes an immutable named archive without overwriting an existing destination, and records a `company.checkpoint_cut` audit event at capture. Inspection copies the verified member into a private temporary scope and validates size, digest, schema integrity, and logical watermark without promoting the archive.
 

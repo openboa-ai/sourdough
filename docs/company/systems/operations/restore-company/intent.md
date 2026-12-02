@@ -1,6 +1,6 @@
 # Recover the company when its working store is lost
 
-Design draft · [Operations, oversight and recovery](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Detect interruption and continue](../../../../capabilities.md#continuity).
 

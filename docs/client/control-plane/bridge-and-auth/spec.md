@@ -14,13 +14,13 @@ Input contracts: [Client architecture](../../architecture.md) · [Client build c
 
 ### 1. Local UDS transport and bounded HTTP/1.1 framing
 
-`CompanyDaemon` (`src/sourdough/ipc/server.py`, `src/sourdough/ipc/protocol.py`, `src/sourdough/ipc/client.py`) exposes `control-plane-v1` strictly over a local `AF_UNIX` `SOCK_STREAM` socket:
+The Control Plane (`sourdough-server`) (`src/sourdough/ipc/server.py`, `src/sourdough/ipc/protocol.py`, `src/sourdough/ipc/client.py`) exposes `control-plane-v1` strictly over a local `AF_UNIX` `SOCK_STREAM` socket:
 
 - **Socket path and private directory (`protocol.py`)**:
   - `SOCKET_PATH_LIMIT = 103` bytes (validated via `os.fsencode()`, rejecting empty paths, NUL bytes, or paths exceeding 103 bytes so macOS `sockaddr_un.sun_path` fits within 104 bytes including NUL).
   - Private socket directory enforced at `mode = 0o700`, opened via `O_RDONLY | O_DIRECTORY | O_NOFOLLOW`, verifying `S_ISDIR`, `st_uid == os.geteuid()`, and `(st_mode & 0o077) == 0`.
 - **`WriterLease`-first socket binding (`server.py`)**:
-  - `CompanyDaemon.start()` acquires `hold_company_writer(store, company_id, ...)` (`WriterLease`) **before** inspecting or unlinking any socket path.
+  - Control Plane startup (`sourdough-server`) acquires `hold_company_writer(store, company_id, ...)` (`WriterLease`) **before** inspecting or unlinking any socket path.
   - Socket bind runs under `_UMASK_LOCK` with `os.umask(0o177)` yielding `0o600`, re-verifying `S_ISSOCK`, `st_uid == os.geteuid()`, and `(st_mode & 0o077) == 0`, and unlinking owned sockets on cleanup.
 - **Mutual kernel peer verification (`extract_peer_credentials`)**:
   - **macOS (`sys.platform`)**: `getsockopt(_SOL_LOCAL=0, _LOCAL_PEERCRED=0x001, 76)` + `getsockopt(_SOL_LOCAL=0, _LOCAL_PEERPID=0x002, 4)` (`pid`).
@@ -32,7 +32,7 @@ Input contracts: [Client architecture](../../architecture.md) · [Client build c
 
 ### 2. Loopback HTTP-to-UDS bridge security (`ClientWebBridge`, `src/sourdough/ipc/web_bridge.py`)
 
-`ClientWebBridge` (`sourdough client-web`, or integrated via `sourdough run-company ... --web-port <port>`) serves the compiled React 19 + `@openboa/yogurt` bundle (`--target web`) and proxies `/api/v1/*` to `CompanyDaemon` over UDS:
+`ClientWebBridge` (`sourdough client-web`, or integrated via `sourdough run-company ... --web-port <port>`) serves the compiled React 19 + `@openboa/yogurt` bundle (`--target web`) and proxies `/api/v1/*` to the Control Plane (`sourdough-server`) over UDS:
 
 - **Loopback-only listener**: Binds strictly to `127.0.0.1:<port|ephemeral>` (never `0.0.0.0` or wildcard interfaces).
 - **Strict `Host`, `Origin`, and `Sec-Fetch-Site` pinning**: Rejects any request with mismatched `Host` (`127.0.0.1:<port>` or `localhost:<port>`) or cross-origin `Origin` / `Sec-Fetch-Site` with `403`.
@@ -41,7 +41,7 @@ Input contracts: [Client architecture](../../architecture.md) · [Client build c
 - **Bridge-owned `/api/local/pending` (`0o600` `O_NOFOLLOW` `board-pending` persistence & `403` quarantine)**:
   - `GET|PUT|POST|DELETE /api/local/pending` (`web_bridge.py:432-545`) writes `{company_id, principal_id, command_id, command_type, contract_version, preconditions, payload, label, sent_ns}` into an `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` (`0o700`) directory using atomic `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), `fsync(fd)`, and `fsync(dir_fd)`, keyed strictly by `(company_id, principal_id)`.
   - On startup recovery, if `GET /v1/commands/{command_id}?operation=...` returns `403` for a stale or foreign pending file, `ClientWebBridge` quarantines/purges the stale file cleanly so the active principal is never deadlocked.
-- **Explicit `LOCAL_PEERPID` collapse classification**: `CompanyDaemon` classifies bridge-proxied UDS calls as `bridge_session`; `board_control` requires an active `board_binding` + `role_assignment('board_control')` + authenticated bridge session + human confirmation.
+- **Explicit `LOCAL_PEERPID` collapse classification**: The Control Plane (`sourdough-server`) classifies bridge-proxied UDS calls as `bridge_session`; `board_control` requires an active `board_binding` + `role_assignment('board_control')` + authenticated bridge session + human confirmation.
 
 ### 3. Disposition of `apps/board/` v0
 

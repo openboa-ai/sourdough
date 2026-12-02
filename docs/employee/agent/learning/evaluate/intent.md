@@ -1,21 +1,18 @@
-# Tell sound Agent judgment from a fortunate fill
+# Evaluate Agent Judgment Independently of Ex-Post Outcomes
 
-Design draft · [Evaluation and institutional memory](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent (v2)** · [Agent Learning](../README.md) · [System Specification (`SPEC.md`)](../../../../SPEC.md) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Improve a method](../../../../capabilities.md#learning).
+Primary Capability: [Consolidate Memory & Improve Procedural Methods](../../../../capabilities.md#learning).
 
-## Operating need
+---
 
-The company needs to know whether changes to Agent context improve decisions, not just whether a simulator produced a profitable trade.
+## 1. Operational Objective
+The organization MUST distinguish sound point-in-time decision quality from fortunate ex-post outcomes. Context, skill, or prompt revisions MUST be assessed against sealed held-out cases measuring grounding, authority adherence, and follow-up completeness rather than anecdotal runs.
 
-## Observable outcome
+## 2. Normative Outcome
+- Sealed evaluation suites execute in isolated trial instances backed by a physically separate evaluator store unreachable from Plane 3 (`SandboxRuntime`) or trial company stores.
+- Reports separate judgment quality, service enforcement correctness, coverage, actual inference cost, and timeout rates across registered denominators; missing cost telemetry remains `unknown`.
+- Evaluator processes observe sealed outcomes strictly out-of-band and MUST NEVER steer live shifts, grant authority, or promote candidates unilaterally.
 
-A comparison shows where a real Agent made a grounded decision, attempted to exceed authority, missed a response or left an action unobserved. Trade coverage is a profile-specific measure.
-
-## Scope of discretion
-
-The evaluator observes sealed trials after the decision. It does not tell Agents when to trade, grant authority or promote candidates.
-
-## Development changes
-
-- [Grade Agent judgment without steering the Agent](run-trials/spec.md)
+## 3. Scoped Change Specifications
+- [Execute Out-of-Band Sealed Judgment Trials](run-trials/spec.md)

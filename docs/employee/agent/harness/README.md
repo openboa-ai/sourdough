@@ -1,26 +1,20 @@
-# A1 · Agent Harness and runtime adapters
+# A1 · Agent Harness & Runtime Adapters
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §6, §9`)](../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Documentation Index](../../../README.md#system-hierarchy) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
-**Responsibility:** Verify the roster binding against registered adapter capabilities, execute turns and settle runs. [Configuration](../configuration/README.md) defines the profile, organization creates the Agent and authority issues credentials. The harness cannot rebind an existing Agent.
+**Authoritative Scope:** Verifies an `Agent`'s immutable execution profile against registered adapter capabilities, orchestrates the 10-step Shift state machine across `SandboxRuntime` (Plane 3), `RepoStore` (Plane 4), and `Unified ASGI Ingress` (Port 3), enforces generation fencing and synchronous token revocation, and settles sessions, CQRS FTS5 indexing, and corporate ledger costs. The harness MUST NOT rebind an existing `Agent` or bypass `CompanyGateway` admission.
 
-## Adapter registration and compatibility
+- **[Harness & Shift Execution Protocol](protocol.md):** Authoritative separate-plane execution model, 10-step Shift protocol, Code Mode + Streamable HTTP MCP mediation, startup reconciliation, and qualification ladder.
 
-### [Connect a conforming Agent Runtime](adapters/intent.md)
+## Adapter Registration & Qualification
 
-The same company tools can serve distinct Agents created on different admitted runtimes. A provider outage cannot silently turn one Agent into another.
+### [Connect a Conforming Runtime Adapter](adapters/intent.md)
+- [register](adapters/register/spec.md) — Register a versioned CLI/HTTP adapter manifest declaring supported protocol capabilities, `no-stdin` `ExecRequest` conformance, and usage telemetry; fail closed on missing capabilities or silent provider fallback.
+- [qualify](adapters/qualify/spec.md) — Qualify distinct `Agent`s across distinct runtime profiles; enforce zero stale-callback admission and zero silent substitution.
 
-- [register](adapters/register/spec.md) — Register a versioned runtime contract. Supply a text-only adapter for an effectful turn, disable its revision or omit required consent: record blocked selection, no silent downgrade or provider fallback.
-- [qualify](adapters/qualify/spec.md) — Qualify distinct Agents on different runtimes. Deliver an old callback after a duty handoff, or a narrative claiming a tool effect with no receipt. Observe zero stale effects; deny silent fallback to a more privileged or billable provider.
+## Scoped Shift Execution
 
-## Scoped execution
-
-### [Run a real Agent turn](execute/intent.md)
-
-Execute the decision in an actual Agent session; generated text alone cannot establish a tool effect.
-
-- [tool-turn](execute/tool-turn/spec.md) — Bind scoped tools, calls, usage and receipts to the work and current run. A consent prompt or missing receipt stays visible as blocked or unverified.
-- [context-pack](execute/context-pack/spec.md) — Pin company context, method and visibility without relying on provider transcript state.
-- [settle-run](execute/settle-run/spec.md) — Separate transport termination, durable work disposition and financial settlement.
-
-**Cross-unit protocol:** [Agent Harness, adapter comparisons and qualification](protocol.md). The company owns the shift and economic effects; a provider owns only its bounded execution surface.
+### [Execute an Isolated Agent Shift](execute/intent.md)
+- [context-pack](execute/context-pack/spec.md) — Stage bounded Wake-Up Briefs, Control-Plane-owned `AGENTS.md`/`skills/**`, and `/sdk` stubs inside Plane 3 while keeping `AgentStateDir` strictly on Plane 1.
+- [tool-turn](execute/tool-turn/spec.md) — Mediate capability discovery and invocation exclusively through the authenticated Unified ASGI Ingress (`Code Mode` RPC, Streamable HTTP MCP, LLM Proxy).
+- [settle-run](execute/settle-run/spec.md) — Decouple transport exit from durable shift settlement, `/desk` `sync_back`, `ShiftToken` revocation, JSONL session archival, and double-entry cost posting.

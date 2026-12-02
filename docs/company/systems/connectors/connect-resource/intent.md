@@ -1,6 +1,6 @@
 # Connect an external resource by capability
 
-Design draft · [External resource connectors](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [External resource connectors](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Authorize and resolve an effect](../../../../capabilities.md#effects).
 

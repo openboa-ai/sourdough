@@ -1,42 +1,65 @@
-# Sourdough product intent
+# Sourdough Product & System Intent (`intent.md`)
 
-Status: Design draft for review, 2026-11-21. No operating, learning or investment result is claimed. [Company capability map](README.md) · [Development lifecycle](engineering/lifecycle.md)
+Document Class: **Normative Product Intent (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Architecture Overview](architecture.md) · [Documentation Index](README.md) · [Glossary](glossary.md) · [Development Lifecycle](engineering/lifecycle.md)
 
-## Business goal and falsifiable hypothesis
+---
 
-Earn positive long-term net return on invested capital within the mandate's risk and spending limits, without a person finding work, approving ordinary decisions or restarting the fund. Count the whole company's costs, not just trading fees. The board sets the mandate and may suspend it; live capital requires separate venue qualification, zero-position-copy migration (`positions_copied = 0`), and explicit Board promotion.
+## 1. Mission & Falsifiable Operating Hypothesis
 
-**Operating hypothesis:** Agents can do the work otherwise done by people at a quant fund, including researching, writing and maintaining deterministic trading programs. Code that places orders without a model call is still the Agent-run company's work. The business test is whether the unattended fund earns net returns. For a proposed change, the question is whether the company's next operating revision improves on its current one, not whether an Agent beats code. Keep the incumbent when a change has no demonstrated benefit. A stronger model may compete as a new Agent; it neither inherits authority nor counts as improvement without evidence.
+### 1.1 Organizational Mission
+Sourdough is an autonomous operating system for an AI-staffed company. The platform separates an **industry-neutral Core Company OS**—owning institutional identity, governance mandates, authorization boundaries, work orchestration, personal and shared workspaces, double-entry corporate accounting, and durable external obligations—from **pluggable Business Domain plugins**, beginning with quantitative trading (`trading`).
 
-| Question | Evidence that answers it | What it cannot establish |
-| --- | --- | --- |
-| Can it trade, then operate unattended over time? | First observe the [Agent's paper fill](engineering/flow-delivery/goal-01-04.md); later qualify the  [Founder shift](acceptance/first-shift/spec.md) and a separate [hired-Agent paper run](acceptance/hired-agent-continuity/spec.md): own research, fill, service loss, reconciliation, next judgment. | Good judgment on every occasion or positive return. |
-| Does the company get better at improving its work? | [Recursive learning comparison](acceptance/recursive-learning/spec.md): compare a revised improvement procedure with a frozen one on new problems at matched budgets. | A better model, a lucky trade or a larger memory is not evidence of RSI. |
-| Does the fund earn money, and is the proposed change better? | [Net-return comparison](acceptance/net-return/spec.md): report absolute company-net results; compare the candidate with the frozen incumbent under the same risk constraints. Cash is an opportunity-cost reference. | A profitable incumbent need not be replaced; a smaller loss is not a profit. Paper is not realized live performance. |
+For the initial `trading` domain, the business objective is to earn positive long-term **company-net return** on invested capital within Board-established risk and operating-cost bounds, without continuous human work assignment, routine trade approval, or manual crash recovery. Company-net accounting MUST include all corporate operating costs (model inference, data feeds, infrastructure, and execution fees), not merely gross trading P&L.
 
-## A company that can work while its board is away
+### 1.2 Falsifiable Operating Hypothesis
+The operating hypothesis is that autonomous employee `Agent`s—operating under strict server-enforced authority, kernel-isolated execution, and durable institutional custody—can perform the research, software engineering, risk supervision, and operational judgment traditionally performed by human staff at a quantitative investment firm, including authoring and supervising deterministic trading programs.
 
-Sourdough operates a company under a standing mandate. [Company](company/README.md) describes continuing purpose, ownership and obligations. [Employee](employee/README.md) describes who takes responsibility and exercises judgment. Company systems implement the former; an Agent realizes the latter. Its first business profile is a quantitative hedge fund whose Agents pursue investment returns. The [common operating systems](README.md#system-hierarchy) owns Agent identity, work, resources, accounting, finance and operations even when the investment profile is absent. A due obligation can start a new shift while the board is offline. Market observations become an additional trigger when the fund profile is installed.
+- **Attribution of Deterministic Execution:** Company-owned programs executing admitted orders without per-order model inference remain outputs of the autonomous organization, subject to the same admission, ledger, and reconciliation invariants.
+- **Evidence Over Assertion:** Organizing a firm around autonomous employees is the hypothesis, not the proven outcome. Any proposed operational, strategic, or procedural revision MUST outperform the frozen incumbent under matched risk and budget constraints before replacing it. Substituting a stronger foundation model creates a distinct employee candidate; it neither inherits authority nor constitutes proof of systematic self-improvement without comparative evidence.
 
-On returning, the board should be able to ask who accepted a duty, what evidence they had, what changed or was deliberately left alone, and who acts next. For the fund specifically: It should be able to find the market evidence an Agent had at decision time, why the company traded or waited, what the venue actually filled, the resulting exposure and costs, and who or what will act next. If an order is still unresolved, the board should see the uncertainty, its effect on available risk and the company's next reconciliation attempt.
+---
 
-## The first proof: one Agent paper trade
+## 2. Design Principles Governing Product Realization
 
-One company starts with one founding Agent, a due duty and bounded paper authority. Supply a usable paper price; a fixed quote is sufficient. The Agent uses its own scoped tool to submit an order. Both its grant and the paper destination are checked at the point of use.
+Every structural choice in [SPEC.md](SPEC.md) follows directly from five operational requirements of an unattended autonomous organization:
 
-The first demonstrable result is a linked Agent request, paper order, confirmed fill and booked position from the connected system. Stop there. A hold does not demonstrate the trading path. Current-market data, further decisions, recovery, strategy quality and positive returns are separate later claims. See the [first Goal](engineering/flow-delivery/goal-01-04.md).
+| Requirement | Operational Force | Normative System Consequence |
+|---|---|---|
+| **Unattended Institutional Continuity** | Interactive sessions close, operator workstations sleep, and processes crash mid-action. | Authoritative state, authorization, and recovery MUST reside in a headless `Single-Writer ACID Actor` (**Plane 1: Control Plane**). The optional Board Client MUST NOT be a runtime dependency (`ADR-01`, `ADR-07`). |
+| **Environment Parity & Multi-Instance Isolation** | Operating independent company instances concurrently on one host or across clusters without state or credential bleed is mandatory for safe verification and rollout. | Sourdough MUST ship as **Immutable OCI Artifacts** with **Externalized Configuration** (`deploy/`) and **Zero Ambient Host State**, eliminating deployment-environment code branches and host-global paths or secret stores (`ADR-02`, `ADR-06`). |
+| **Fail-Closed Execution Containment** | Autonomous employees execute arbitrary scripts, toolchains, and CLI agents against company workflows. | All untrusted employee compute MUST execute across a separate network/process namespace behind kernel-enforced `SandboxRuntime` boundaries (**Plane 3: Execution Plane**), with zero shared host filesystem mounts, zero raw secrets, and default-deny L7 egress (`ADR-03`). |
+| **Durable Custody Independent of Compute** | Containers are ephemeral, hosts fail, and employees are hired, reassigned, or retired. | Remote Git hosting (`RepoStore`, **Plane 4**) MUST serve as Single Source of Truth for `/desk` and `/workspace`, while `StateStore` retains authoritative obligations, accounting, and audit lineage. A successor recovers company assets and pending duties without inheriting another employee's private credentials or local machine (`ADR-04`). |
+| **Scalable, Mediated Capability Access** | Autonomous organizations grow to hundreds of internal and domain capabilities while remaining bounded by model context and latency limits. | All Execution-Plane callbacks MUST traverse one authenticated **Unified ASGI Ingress** supporting Progressive Capability Discovery (`Code Mode`), Streamable HTTP MCP, and proxied inference under short-lived, instantaneously revocable `ShiftToken`s (`ADR-05`). |
 
-## What belongs to the company
+---
 
-The company retains custody of workspaces, shared repositories, strategy revisions, budgets, operational records and delegated access. People or Agents may change assignments. A successor can recover the same assets and obligations from the company even if the original Agent's computer or model session is gone.
+## 3. Institutional Custody vs. Employee Execution
 
-The company decides whether a need calls for research, reassignment, a program or a hire. An HR function, a developer and a risk specialist are possible outcomes of those decisions. The first Agent can operate alone. In a larger company, an Agent can have a dedicated computer, collaborate on company code, or supervise a program that trades within its own grant.
+Sourdough enforces an unambiguous ownership boundary between the **Company** (continuing legal/operational entity) and the **Employee** (`Agent`, accountable decision-maker):
 
-## Scope of the first proof
+1. **Company Custody:** The Company permanently owns its `Charter`, principals, `Role`/`Grant` policy, `Pause` holds, double-entry `Ledger`, `Inbox` leases, `Channel` history, `Approval` records, published `Artifact`s, `/desk` and `/workspace` repositories, external `Connector` credentials, and open external obligations.
+2. **Employee Accountability:** Each `Agent` operates under an explicit `principal_id` and pinned execution profile (`runtime`, `adapter`, `provider`, `model`). Restarting a container or resuming a session on the same binding preserves the `Agent`; assigning a different execution profile creates a distinct `Agent` requiring an explicit, recorded handoff to transfer duties.
+3. **Auditability Upon Board Return:** When the `Board` inspects the organization after unattended operation, authoritative Control Plane projections MUST answer: who claimed each duty, what point-in-time evidence was available, which action or justified inaction was chosen, what external venue or service independently confirmed, what costs and exposures resulted, and who owns the next scheduled obligation or unresolved reconciliation.
 
-- Run one company locally against one independently observable simulated instrument. Exercise the normal product entry point, real Agent Runtime, risk check, paper execution and booked position together.
-- Preserve the Agent across sessions only on its original execution profile. Another runtime means another Agent; company records and outstanding obligations survive a handoff. Define the same authority and record boundaries for a later server deployment.
-- Record enough evidence now to evaluate later strategy, skill and memory changes. The local MVP runs company programs across synthetic `agent_sandbox` and `company_paper` tiers; Board-approved, qualification-locked `company_live` execution (`positions_copied = 0` via `execution_environment_binding`) is gated behind separate venue qualification and explicit Board promotion. Dedicated per-Agent hardware and model-weight training remain separate extensions.
-- Binance BTC futures is the target market. Product and account selection, live risk limits, credentials and live activation require explicit Board promotion and separate venue qualification; the first environment starts with synthetic funds and an isolated simulated venue.
+---
 
-This first proof is necessary but not sufficient. Keep the [broader company acceptance suite](README.md#integration-and-completion), including staffing, custody, strategy programs and client controls. Its coverage is not a prerequisite for starting a bounded paper comparison once the fund can operate safely and close complete books. Do not claim an untested capability, or make management machinery a condition for measuring the business.
+## 4. Falsifiable Proof Hierarchy & Non-Claims
+
+Architectural intent and passing unit tests do not establish economic or operational proof. Claims are strictly tiered and independently verifiable:
+
+| Verification Tier | Falsifiable Question | Independent Verification Oracle | Explicitly Not Established |
+|---|---|---|---|
+| **Tier 1: Runtime Isolation & Core Contracts** | Do the 4-Plane topology, 5 Pluggable Ports, `RuntimeConfig` CAS, fail-closed `SandboxRuntime`, `RepoStore` sync, and multi-instance isolation hold under faults? | Offline deterministic contract suite (`$0` CI via `tests/fakes/`) followed by live co-located `OpenShell` / `Docker` canary runs ([SPEC.md §10](SPEC.md#10-falsifiable-qualification-matrix--phased-delivery)). | Strategy edge, model judgment quality, or financial profitability. |
+| **Tier 2: Unattended Continuity & Recovery** | Can an autonomous employee research, admit a bounded paper action, survive abrupt Control Plane crash mid-flight, reconcile exactly once, and execute its next judgment unattended? | [First connected paper trade](engineering/flow-delivery/goal-01-04.md), [Founder resilience trial](acceptance/first-shift/spec.md), and [Hired-Agent continuity trial](acceptance/hired-agent-continuity/spec.md). | Optimal decision quality across regimes or positive net return. |
+| **Tier 3: Company-Net Economics** | Does the unattended organization earn positive return after all trading and corporate operating costs, and does a candidate operating revision outperform the frozen incumbent? | [Net-return evaluation](acceptance/net-return/spec.md) comparing candidate against frozen incumbent under identical risk bounds, complete cost coverage, and cash opportunity-cost reference. | A smaller loss is not profitability; simulated paper performance is not realized live execution. |
+| **Tier 4: Recursive Procedural Improvement (RSI)** | Does a revised improvement procedure generate measurably superior skills or methods on unseen held-out tasks at matched budgets? | [Recursive learning evaluation](acceptance/recursive-learning/spec.md) comparing revised vs. frozen improvement procedures on disjoint held-out benchmarks. | Model upgrades, larger memory volume, or a single profitable trading window do not prove RSI. |
+
+---
+
+## 5. Initial Business Domain Scope (`trading`)
+
+When the opt-in `trading` `DomainPlugin` is active:
+
+- **Three-Tier Execution Isolation:** Trading state is strictly partitioned across `agent_sandbox` (per-agent experimental book), `company_paper` (company-level simulated execution against synthetic or read-only live market observations), and `company_live` (real external venue execution). Reading live market data MUST NEVER grant live order authority.
+- **Live Capital Promotion Gate:** Promoting a strategy or account to `company_live` MUST remain blocked until independent [venue qualification](company/profiles/quant/trading/venue-qualification/intent.md), zero-position-copy migration (`positions_copied = 0`), clean open-order state, and explicit `Board` promotion are recorded. Binance BTC futures is the initial external target market; initial qualification runs exclusively against isolated synthetic funds and simulated venues.
+- **Core Independence Invariant:** Core Company OS workflows—founding, hiring, RBAC, messaging, approvals, `/desk` and `/workspace` custody, accounting, and crash recovery—MUST pass completely with zero trading domain plugins installed.

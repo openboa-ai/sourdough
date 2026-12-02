@@ -2,7 +2,7 @@
 
 Design draft · Verification **UNRUN** · Responsible component: Scheduler
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -14,14 +14,14 @@ Input contracts: [Persist the founding charter](../../../organization/found-comp
 
 ## Design decision and review
 
-Keep a renewable monotonic claim generation (`fencing_token` in `work_runs`) inside the unified `CompanyRuntime` instead of trusting a provider session ID after restart. Partial unique indexes on `work_runs` enforce at most one active `running` execution per `agent_id` (protecting Desk integrity) and per `work_item_id` (preventing duplicate concurrent work). Long waits transition a run to a zero-compute durable `waiting` state (`wait_until_ns` and/or `wait_event_key`) so execution slots are released without holding worker threads or processes.
+Keep a renewable monotonic claim generation (`fencing_token` in `inbox`, advanced via `principal.next_fencing_token`) inside Plane 1 (`Control Plane`) paired with the in-memory `ShiftTokenRegistry` instead of trusting a provider session ID after restart. A partial unique index on `inbox` enforces at most one active `'running'` shift per `agent_id` (protecting Single-Writer `/desk` integrity). Long waits transition a shift to a zero-compute durable `'waiting'` state releasing the execution slot without holding worker threads or sandbox compute.
 
-**Concern for the responsible component:** Confirm every mutating tool and domain commit verifies `WHERE run_id = ? AND fencing_token = ? AND status = 'running'`, not only the scheduler's completion endpoint.
+**Concern for the responsible component:** Confirm every mutating Gateway call and domain commit verifies both active `ShiftToken` validity and current `(run_id, fencing_token)` under `inbox`, not only the settlement endpoint.
 
 ## Functional and quality requirements
 
-- **FR.** Reclaim an expired or demonstrably dead claim by atomically incrementing `fencing_token` under `CompanyRuntime` startup recovery (after acquiring `WriterLease`, sweeping expired `work_runs` leases, fencing prior tokens and reconciling `in_flight` rows in `external_actions` by original `idempotency_key` before admitting new risk). Replay existing receipts before allowing further actions.
-- **FR.** Release execution slots cleanly on durable waits (`status = 'waiting'`) and transition back to `queued` atomically when `now >= wait_until_ns` or a matching domain event commits, while enforcing anti-self-wake (an Agent's own message never wakes that Agent).
+- **FR.** On Control Plane startup recovery—after acquiring `WriterLease` (`flock`)—initialize an empty `ShiftTokenRegistry` (invalidating 100% of pre-crash shift tokens), execute `reclaim_expired_runs()` (incrementing `fencing_token` and requeuing expired `inbox` leases), invoke `SandboxRuntime.reconcile_instance(instance_id)` (cancelling orphaned remote executions and deleting leaked ephemeral sandboxes strictly within this instance's scope), and reconcile `in_flight` rows in `gateway_call` by original `(company_id, call_id)` before admitting new risk.
+- **FR.** Release execution slots cleanly on durable waits (`state = 'waiting'`) and re-enqueue atomically when due `Timer` or matching `EventBus` events commit, enforcing anti-self-wake and `loop_depth < 6`.
 - **NFR.** Only the current `fencing_token` can complete or mutate a work item. Sequence timestamps separately for process exit, restart and work resumption.
 
 ## Acceptance and independent evidence

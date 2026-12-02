@@ -1,22 +1,16 @@
-# A3 · Agent Learning and evaluation
+# A3 · Agent Learning, Consolidation & Evaluation
 
-Design draft · [Company and quant architecture](../../../README.md#system-hierarchy) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Documentation Index](../../../README.md#system-hierarchy) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
-**Responsibility:** Owns the Agent learning loop: propose a candidate, evaluate evidence, adopt for an authorized audience and observe the effective revision in a later run. A personal note does not become a company method by being shared. Resource custody remains with company resources and adoption authority with grants. This capability does not update model weights.
+**Authoritative Scope:** Governs asynchronous memory consolidation shifts (`system:dream_due` via standard `SandboxRuntime` + `RepoStore`), evidence-backed procedural candidate distillation (`ADD` / `PATCH` / `DEPRECATE`), physically isolated held-out judgment evaluation, three-stage pre-commit gating (`pass^k`), audience-scoped adoption, and contamination-safe lineage DAG quarantine rollback. This subsystem MUST NOT mutate model weights, bypass `CompanyGateway` authority, or alter authoritative ledger records.
 
-## Agent evaluation
+## Held-Out Judgment Evaluation
 
-### [Evaluate Agent judgment](evaluate/intent.md)
+### [Evaluate Agent Judgment Independently of Ex-Post Outcomes](evaluate/intent.md)
+- [run-trials](evaluate/run-trials/spec.md) — Execute sealed, out-of-band trials in a physically separate evaluator store with matched budgets, deterministic environment graders, and position-swapped blind pairwise judging.
 
-Assess grounding, authority and follow-up independently of a domain score such as profit.
+## Procedural Method Distillation & Promotion
 
-- [run-trials](evaluate/run-trials/spec.md) — Use sealed cases and matched budgets to compare Agent configurations. Score grounding, authority and follow-up; keep failures and missed trials.
-
-## Candidate and adopted methods
-
-### [Improve a reusable method from evidence](methods/intent.md)
-
-Convert experience into an evaluated candidate without widening authority or changing the books.
-
-- [distill](methods/distill/spec.md) — Draft a scoped revision linked to original observations and outcomes, preserving uncertainty and source access.
-- [evaluate](methods/evaluate/spec.md) — Compare candidate and incumbent on held-out cases. Record adoption or rejection and retain a working rollback target.
+### [Distill, Gate & Adopt Procedural Methods](methods/intent.md)
+- [distill](methods/distill/spec.md) — Draft itemized, content-addressed method deltas (`ADD`, `PATCH`, `DEPRECATE`) linked to authoritative receipts and filtered through a private-to-shared redaction gate.
+- [evaluate](methods/evaluate/spec.md) — Enforce the 3-stage pre-commit gate (negative triggers, behavioral harmlessness, `pass^k` with `k >= 3`), audience-scoped adoption, and lineage DAG quarantine rollback.

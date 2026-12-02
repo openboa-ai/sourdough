@@ -1,41 +1,38 @@
-# Draft an evidence-backed memory correction
+# Distill an Evidence-Backed Itemized Method Delta
 
-Design draft · Verification **UNRUN** · Responsible component: Learning service
+Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Learning & Consolidation Service` (`src/sourdough/agent/dreamer.py`)
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §8`)](../../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
-## Boundary and dependencies
+---
 
-Compare an Agent note with a decision, tool receipt and observed outcome. Save a candidate with source references, intended audience, uncertainty and superseded revision.
+## 1. Objective & Architectural Rationale
+- **Objective:** Convert observed shift errors, receipts, and session signals into auditable, modular candidate procedural updates without corrupting active instructions, dropping prior edge-case fixes, or leaking private `/desk` material to broader audiences.
+- **Forces & Rejected Alternatives:** Monolithic prompt rewrites silently erase unrelated edge-case rules and cannot trace causal lineage when a regression occurs. Editing live `skills/**` or `AGENTS.md` directly during a shift bypasses pre-commit gating and violates Control Plane projection ownership (`REQ-DESK-01`).
+- **Decision:** Model every candidate revision as a content-addressed **itemized method delta** (`ADD`, `PATCH`, or `DEPRECATE`) carrying `(method_id, revision_sha256, delta_kind, trigger_spec, audience_scope, parent_method_ids, active_snapshot_id, source_refs, uncertainty, superseded_revision, status)` where `status ∈ {candidate, active, quarantined, retired}`. Execute scheduled consolidation (`system:dream_due`) through the standard `SandboxRuntime` + `RepoStore` shift pipeline (`REQ-DESK-04`), enforcing an explicit **private-to-shared redaction gate** before any candidate derived from private `/desk` evidence enters `project` or `company` evaluation.
+- **Consequences & Trade-Offs:** Preserves exact provenance DAGs required for quarantine rollback and prevents silent regressions; requires structured delta metadata rather than free-form prompt overwrites.
 
-Input contracts: [Record a decision and its next condition](../../../../../company/systems/work/discover-work/decide/spec.md) · [Assign an isolated company workspace](../../../../../company/systems/resources/company-assets/assign/spec.md).
+---
 
-## Design decision and review
+## 2. Input Contracts
+- [discover-work/decide](../../../../../company/systems/work/discover-work/decide/spec.md) · [company-assets/assign](../../../../../company/systems/resources/company-assets/assign/spec.md) · [desk/reopen](../../../desk/reopen/spec.md).
 
-Publish an evidence-linked, content-addressed **itemized method delta** (`ADD`, `PATCH` or `DEPRECATE`) instead of directly editing the Agent's active memory or performing monolithic prompt rewrites that drop prior edge-case fixes. Each method item records `method_id`, `revision_sha256`, `delta_kind` (`ADD | PATCH | DEPRECATE`), `trigger_spec`, `audience_scope` (`one Agent | project | company`), `parent_method_ids`, `active_snapshot_id`, source references, uncertainty, superseded revision and `status` (`candidate | active | quarantined | retired`). Retaining `parent_method_ids` and `active_snapshot_id` builds the provenance DAG required for contamination-safe quarantine rollback.
+---
 
-**Concern for the responsible component:** Recheck source access when retrieving a note; company ownership does not authorize every Agent to read the original work. Enforce an explicit **private-to-shared redaction gate** before a candidate distilled from private Desk material can enter `project` or `company` evaluation.
+## 3. Normative Requirements
+- `REQ-DISTILL-01` (**Itemized Provenance Schema**): Every drafted candidate MUST persist `method_id`, `revision_sha256`, `delta_kind` (`ADD | PATCH | DEPRECATE`), `trigger_spec`, `audience_scope` (`one Agent | project | company`), `parent_method_ids`, `active_snapshot_id`, authoritative `source_refs`, explicit `uncertainty`, and `status = 'candidate'`. Drafting MUST NOT mutate any `active` method revision.
+- `REQ-DISTILL-02` (**Standard Consolidation Shift Execution**): `system:dream_due` consolidation MUST run inside `SandboxRuntime`, staging redacted Plane 1 `AgentStateDir` session summaries read-only under `/tmp/dream_input/` via `write_file()` and persisting curated `/desk` memory via standard `RepoStore` commits (`REQ-DESK-04`).
+- `REQ-DISTILL-03` (**Private-to-Shared Redaction Gate**): Any candidate moving from `one Agent` private `/desk` sources into `project` or `company` `audience_scope` MUST pass an audited redaction gate that strips secrets and restricted source excerpts; merely relabeling `audience_scope` MUST fail closed.
+- `REQ-DISTILL-04` (**Meta-Procedure Provenance**): Candidates modifying an improvement procedure MUST record predecessor procedure digest, `parent_method_ids`, `active_snapshot_id`, prior attempts (including rejections), falsifiers, and evaluation conditions referencing authoritative company records.
+- `REQ-DISTILL-05` (**Fact Immutability**): A distilled note or candidate MUST NEVER overwrite venue fills, `journal` postings, or `gateway_call` receipts, nor transfer private `/desk` ACLs.
 
-## Functional and quality requirements
+---
 
-- **FR.** Store personal, project and company methods as atomic itemized deltas (`ADD`, `PATCH`, `DEPRECATE`) under explicit `audience_scope` (`one Agent | project | company`). A candidate stays separate from the active method until it clears pre-commit evaluation and adoption.
-- **FR.** For an improvement-procedure candidate, retain the predecessor procedure, `parent_method_ids`, `active_snapshot_id`, earlier attempted changes (including rejections), predicted versus observed effects, evaluation conditions and the proposed change in how the next candidate will be produced. Reference the company-owned record, not hidden model state.
-- **FR.** Pass any candidate crossing from `one Agent` private Desk evidence to `project` or `company` `audience_scope` through an audited private-to-shared redaction gate that strips or withholds restricted source content before wider evaluation.
-- **NFR.** A summary cannot overwrite venue or ledger facts or transfer private workspace access.
+## 4. Falsifiable Acceptance Criteria
 
-## Acceptance and independent evidence
+| Case | Setup, Action & Expected Verification Oracle |
+|---|---|
+| **Grounded Candidate Drafting** | Draft a candidate correcting a misinterpreted duty offer (or partial fill in trading) referencing the authoritative receipt. Verify candidate records full provenance DAG metadata while the currently `active` method revision remains unchanged. |
+| **Missing Source & Redaction Gate** | Remove the cited receipt and attempt drafting (expect explicit disputed/uncertain status rather than factual assertion). Attempt widening a private `/desk` candidate to `company` without passing the redaction gate (expect fail-closed denial). |
 
-**Oracle:** Resolve each candidate statement back to source records under the intended reader's grant. Compare the live method revision before and after drafting; it must not change.
-
-| Case | Setup, action and expected observation |
-| --- | --- |
-| Normal | Correct a note that mistakes a work offer for an accepted duty using the actual work receipt. In the quant case correct a claimed full fill from the partial-fill evidence. Neither edits the live method. |
-| Failure or contention | Remove the original receipt. Preserve a disputed claim for follow-up instead of adopting a correction as fact. |
-
-## Operations and change review
-
-Track disputed and unsupported candidates. Quarantine an incorrect active note by revision.
-
-Attach observed results and unresolved cases to the tested revision. Apply the shared lifecycle for review, delivery, rollback and incident follow-up.
-
-**Scope at drafting:** record intended audience (one Agent, project or company), allowed source access, proposed use and what would falsify the claim. A candidate from private material cannot be broadened by merely relabeling the audience; redact or withhold restricted content before wider evaluation.
+**Independent Oracle:** Inspect candidate records, `RepoStore` commit lineage, active method snapshot digests before/after drafting, and redaction gate audit logs.

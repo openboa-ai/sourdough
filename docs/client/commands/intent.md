@@ -16,7 +16,7 @@ The client submits an explicit authorized request through `ControlledInlineConfi
 
 A visible button or optimistic state is not a permission or an applied revision. The control plane authorizes; the domain owner enforces.
 
-Humans access company state and submit company control only through Client. `CompanyDaemon` exposes `12` supported commands (`8` Core Company OS commands + `4` Trading plugin commands registered by `TradingDomainPlugin` and rejected with HTTP `422` when `"trading"` is absent):
+Humans access company state and submit company control only through Client. The Control Plane (`sourdough-server`) exposes `12` supported commands (`8` Core Company OS commands + `4` Trading plugin commands registered by `TradingDomainPlugin` and rejected with HTTP `422` when `"trading"` is absent):
 
 - **Core Company OS (`8`):** `register_owner` (`rbac-command-v1`), `submit_decision_answer` (`decision-command-v1`), `send_ceo_message` (`ceo-chat-command-v1`, strictly to `ceo_agent_id`), `pause_company` / `resume_company` (`restriction-command-v1`, with `execution:*` / `trading_risk_pause` gated `422` when `"trading"` is absent), `interrupt_run` / `cancel_work` (`work-command-v1`), and `cut_checkpoint` (`checkpoint-command-v1`). Routine employee retirement and offboarding custody remain CEO-delegated under `retirement.py` and read-only in `/reports` (zero Board `retire_employee` write command).
 - **Trading Domain (`4`, gated on `"trading"`):** `activate_strategy_release` / `rollback_strategy_deployment` (`strategy-command-v1`) and `promote_execution_environment` / `demote_live_environment` (`execution-tier-command-v1`), plus `TradingRestrictionGuard` (`<= 15s` quote freshness check) on `execution:*` resume.

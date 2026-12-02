@@ -1,6 +1,6 @@
 # Archive a departed Agent permanently
 
-Design draft · [Company mandate and organization](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Archive a departed Agent](../../../../capabilities.md#departure).
 

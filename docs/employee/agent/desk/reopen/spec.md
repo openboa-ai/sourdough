@@ -1,41 +1,42 @@
-# Rehydrate a private desk under current grants
+# Hydrate & Sync a Single-Writer Remote `/desk`
 
-Design draft · Verification **UNRUN** · Responsible component: Workspace service
+Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Agent Desk & RepoStore Orchestration` (`src/sourdough/runtime/repos/`, `src/sourdough/agent/desk.py`, `src/sourdough/company/memory_index.py`)
 
-[Feature intent](../intent.md) · [MVP map](../../../../README.md) · [SDLC handoff](../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.3, §8`)](../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
-## Boundary and dependencies
+---
 
-Input contracts: [company-assets/assign](../../../../company/systems/resources/company-assets/assign/spec.md) · [authorize-actor/check](../../../../company/systems/authority/authorize-actor/check/spec.md).
+## 1. Objective & Architectural Rationale
+- **Objective:** Provide durable, versioned, compute-location-independent `/desk` persistence without shared Control-Plane-to-Execution-Plane host mounts or split-brain write conflicts (`ADR-04`).
+- **Forces & Rejected Alternatives:** Storing authoritative desk drafts inside Control Plane SQLite (`private_desk`) or local host directories while simultaneously allowing sandbox file edits creates split-brain synchronization failures, couples Execution Plane containers to Control Plane disk topology, and leaks internal harness state (`.harness/`) into agent-visible files. Aborting headless Git pushes on merge conflict wedges unattended shifts.
+- **Decision:** Designate remote Git `commit_sha` behind `RepoStore` (**Port 2**, standard default: `GitHubRepoStore` with `repo_per_agent` layout) as the Single Source of Truth for `/desk`. Enforce Single-Writer mutation strictly in Plane 3 during a shift, deterministic Control Plane projection of `AGENTS.md` and `skills/**`, physical separation of `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<agent_id>/`) on Plane 1, CQRS derived SQLite FTS5 `MemoryIndex` updates post-`sync_back`, ephemeral env-only `GIT_CONFIG_*` credentials, deterministic empty-repo bootstrap, and non-destructive `conflict/{agent_id}/{run_id}` branch recovery.
+- **Consequences & Trade-Offs:** Zero shared host mounts, zero split-brain desk writers, full Git history and rollback (`RepoStore.rollback(target_sha)`), and guaranteed unattended liveness under push races, in exchange for bounded Git fetch/push round-trips per shift.
 
-## Design decision and review
+---
 
-Keep SQLite `private_desk` as the authoritative store for Desk metadata, revision history and grant resolution, while permitting OS-sandboxed read/write inside an isolated per-Agent Desk directory and per-run scratch directory under the Agent's pinned macOS `sandbox_backend` (zero outbound network egress; company SQLite store, credentials and other Agents' Desks unreadable). Mount only resources allowed at open time; shared documents retain their own ACLs.
+## 2. Input Contracts
+- [company-assets/assign](../../../../company/systems/resources/company-assets/assign/spec.md) · [authorize-actor/check](../../../../company/systems/authority/authorize-actor/check/spec.md) · [SPEC.md §6.2–§6.3](../../../../SPEC.md#62-port-1-sandboxruntime-srcsourdoughruntimesandbox).
 
-Bundle consistent per-Agent Desk filesystem snapshots alongside SQLite `private_desk` revisions inside verified company checkpoints ([restore contract](../../../../company/systems/operations/restore-company/restore/spec.md)) and clone permitted Desk snapshots into isolated arm namespaces for paired operating-revision and offline learning comparisons so trial arms cannot mutate the live company Desk or read another arm's state.
+---
 
-The local workspace service retains versioned private drafts in company custody. The scoped run receives only its own permitted notes, materialized as plain files in a fresh native working directory. Do not mount the source database or local account home. These notes are data, not instructions or grants. The initial read-only view does not yet accept native edits or authorize publication.
+## 3. Normative Requirements
+- `REQ-DESK-SYNC-01` (**Remote Authority & Env-Only Auth**): `RepoMountSpec` MUST contain zero host filesystem paths (`REQ-REPO-01`). `git_sync.py` MUST inject ephemeral short-lived repository credentials (`<= 15m` via `GitHubRepoStore` `AppInstallationAuthStrategy` when configured) exclusively via process environment variables (`GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=http.<origin>.extraheader`, `GIT_CONFIG_VALUE_0=...`) and MUST NEVER write tokens into `.git/config`, shell history, or `argv` (`REQ-REPO-03`).
+- `REQ-DESK-SYNC-02` (**Empty Repository Bootstrap**): When `git ls-remote --heads` reports an empty remote repository, hydration MUST deterministically initialize `main` with projected `AGENTS.md`, `skills/`, and empty `MEMORY.md` (`REQ-REPO-04`).
+- `REQ-DESK-SYNC-03` (**Projected Path Ownership**): Prior to `start_exec`, Plane 2 MUST stage Control-Plane-projected `AGENTS.md` and `skills/**` via `SandboxRuntime.write_file()`. During `sync_back`, any agent modification to those projected paths MUST be discarded before staging and committing `/desk` changes (`REQ-DESK-01`).
+- `REQ-DESK-SYNC-04` (**Physical `AgentStateDir` Isolation & Legacy Migration**): Canonical JSONL session transcripts, offloaded logs, consolidation cursors, and locks MUST reside strictly under `<SOURDOUGH_DATA_DIR>/state/agents/<agent_id>/` and MUST NEVER be mounted into Plane 3. Any legacy `<desk_root>/.harness/` directory MUST migrate losslessly into `AgentStateDir` on startup (`REQ-DESK-02`).
+- `REQ-DESK-SYNC-05` (**Non-Destructive Conflict Recovery**): If `git push` is rejected due to non-fast-forward history, `git_sync.py` MUST fetch and attempt `git rebase origin/<branch>`. On conflict, it MUST execute `git rebase --abort`, MUST NEVER invoke `git push --force`, MUST push the shift commit to `conflict/{agent_id}/{run_id}`, and MUST emit `desk:sync_conflict` (`REQ-REPO-05`).
+- `REQ-DESK-SYNC-06` (**CQRS Derived `MemoryIndex` & Checkpoint Alignment**): `MemoryIndex` (SQLite FTS5) MUST track `(agent_id, indexed_commit_sha)` and update strictly post-`sync_back` from the committed Git tree (`REQ-DESK-03`). Company checkpoints and isolated comparison arms MUST pin exact `RepoStore` `commit_sha` references rather than mutating live `/desk` repositories.
+- `REQ-DESK-SYNC-07` (**Restricted Audience Mode**): Shifts operating in restricted or untrusted contexts MUST configure `RepoMountSpec.access = "ro"` or omit `/desk` mount at the `SandboxSpec` boundary rather than applying userspace redaction heuristics.
 
-**Concern for the responsible component:** Private means limited visibility inside company custody, not Agent ownership or automatic visibility to every colleague.
+---
 
-## Functional and quality requirements
+## 4. Falsifiable Acceptance Criteria
 
-- **FR.** Reopen the personal manifest by company Agent ID from SQLite `private_desk`, resolve current grants, bind the OS-sandboxed per-Agent Desk directory under the pinned `sandbox_backend` and initialize isolated per-run scratch.
-- **FR.** Snapshot and restore per-Agent Desk files atomically with the matching `private_desk` revision during company checkpoint/restore and isolated comparison-arm cloning, excluding revoked mounts and ephemeral scratch unless explicitly registered.
-- **NFR.** No provider cache, secret or stale mount becomes a transferable company asset simply by being present. Revoked resources must not reappear after restore, and raw private Desk contents must not be written into diagnostic logs.
+| Case | Setup, Action & Expected Verification Oracle |
+|---|---|
+| **Normal Hydration & Sync** | Start a shift on an empty remote `/desk` repo; verify deterministic `main` bootstrap, agent write to `MEMORY.md`, clean `sync_back` commit authored as `{display_name} <{agent_id}@{company_id}.sourdough>`, zero tokens in `.git/config`, and FTS5 `MemoryIndex` advancing to the new `commit_sha`. |
+| **Projected File Protection** | Inside the sandbox, modify `AGENTS.md` and `skills/core/SKILL.md` alongside a valid note in `memory/notes.md`. Verify `sync_back` commits `memory/notes.md` while discarding edits to `AGENTS.md` and `skills/**`. |
+| **Headless Push Conflict** | Advance `origin/main` concurrently while a shift mutates the same lines of `MEMORY.md`. Verify `sync_back` aborts rebase cleanly, never executes `--force`, pushes the shift commit to `conflict/{agent_id}/{run_id}`, and emits `desk:sync_conflict`. |
+| **Cross-Agent Isolation** | Verify Agent `B`'s sandbox token and filesystem mount cannot read or enumerate Agent `A`'s `/desk` repository or Plane 1 `AgentStateDir`, even after a duty handoff from `A` to `B`. |
 
-## Acceptance and independent evidence
-
-| Case | Setup, action and expected observation |
-| --- | --- |
-| Normal | Restart the pinned runtime on an authorized machine, reopen by authenticated Agent identity and verify the same authorized SQLite `private_desk` revision, sandboxed Desk files and outstanding duties. Confirm zero outbound network egress and unreadable company DB/secrets from inside Desk execution. A colleague sees only an explicitly shared asset. |
-| Checkpoint and arm clone | Restore a verified company checkpoint (or clone an isolated comparison arm) and verify the Agent's Desk files match the restored `private_desk` revision without leaking revoked mounts or mutating the live company Desk. |
-| Failure or contention | Revoke a shared project between sessions. Its old reference cannot yield content; a successor Agent on another runtime cannot enumerate the predecessor’s desk even when assigned the same duty. |
-
-## Operations and change review
-
-**Oracle:** Compare authorized inventory and actual listings under both identities; detach stale mounts without deleting company records.
-
-For delivery, attach the normal and adverse observations to the tested revision and keep unresolved evidence visible.
-
-Reopening a desk restores authorized private state, not a public share. [Publication](../publish/spec.md) requires a separate, audited disclosure decision. A receiver cannot follow a published work link to private notes or provider-native caches.
+**Independent Oracle:** Inspect remote `RepoStore` refs/commits, sandbox `.git/config` contents, `MemoryIndex` `(agent_id, indexed_commit_sha)` rows, and `EventBus` records.

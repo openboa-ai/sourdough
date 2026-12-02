@@ -8,7 +8,7 @@ Review draft · Verification **NOT_RUN** · Owners: Work and Quant admission
 
 The first company start can already produce a first fill and a separate position review. Do not enable trading in that review tool. Add a distinct, policy-eligible paper trading duty. The company owns the timer, scope and risk gate; the Agent reads the current position and available evidence and chooses whether to research, hold or propose an order. If its proposal is accepted, use the existing account reservation, destination and books, not a second order path. There is no approval prompt per duty or order.
 
-The normal evidence uses one local synthetic paper account and its declared clock and observations. It grants no live order path, production data requirement, new subscription or NautilusTrader compatibility claim. Research-backed execution and post-fill recovery keep the separate [founder episode](../../../../../../acceptance/first-shift/spec.md).
+The normal evidence uses one local synthetic paper account and its declared clock and observations. It grants no live order path, production data requirement, new subscription or external execution-engine compatibility claim. Research-backed execution and post-fill recovery keep the separate [founder episode](../../../../../../acceptance/first-shift/spec.md).
 
 ## Design decisions
 

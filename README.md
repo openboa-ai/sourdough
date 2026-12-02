@@ -4,47 +4,43 @@
 
 put the dough to work
 
-Sourdough is an OpenBoa project combining an industry-neutral **Core Company OS**—mandates, authority, work scheduling, staffing, private agent desks, corporate accounting, checkpoints, and an optional Board Client—with pluggable business domain modules beginning with **Trading** (research, 3-tier execution across `agent_sandbox`, `company_paper`, and Board-approved `company_live`, and cost-inclusive net return).
+Sourdough is an autonomous operating system for AI-staffed organizations. It combines an industry-neutral **Core Company OS**—institutional identity, single-grant authorization, fail-closed pause controls, actor inboxes, timers and event routing, channels, governance approvals, remote Git-backed desks and workspaces, double-entry corporate accounting, and crash reconciliation—with pluggable business domain plugins beginning with **Trading** (`agent_sandbox`, `company_paper`, and Board-promoted `company_live` execution with cost-inclusive net-return accounting).
 
-Start with the [architecture overview](docs/architecture.md) and the [Core Company OS and Trading cleanup spec](docs/engineering/flow-core-domain-cleanup/spec.md) for the two-layer boundary, or the [first Goal](docs/engineering/flow-delivery/goal-01-04.md) for the initial connected Agent trade slice. The [roadmap](docs/engineering/development-roadmap.md) and [work packages](docs/engineering/work-packages.md) track milestones and component ownership.
+---
 
-The Trading domain objective is long-term net return on capital without day-to-day human operation. Organizing a quant fund around Agents is the hypothesis, not the outcome. Start with the [mandate and three independent tests](docs/intent.md).
+## Canonical Documentation
 
-Start with the [company, Agent and quant hierarchy and operating diagrams](docs/company-agent-quant.md), and [Company](docs/company/README.md) and [Employee](docs/employee/README.md) for the organizational model. Use the [architecture atlas](docs/views.md) to choose a view, the [functional map](docs/capabilities.md) to find a business outcome, or the [ownership map](docs/README.md#system-hierarchy) to find who can change a record. The [glossary](docs/glossary.md) defines shared terms, and the [founder resilience trial](docs/acceptance/first-shift/spec.md) specifies how research, paper execution and crash recovery work together.
+| Document | Scope |
+|---|---|
+| **[System Specification (`docs/SPEC.md`)](docs/SPEC.md)** | Authoritative v2 specification: Architectural Decision Records (`ADR-01`..`ADR-07`), 4-Plane topology, 5 Pluggable Infrastructure Ports, immutable OCI packaging, `RuntimeConfig` CAS/RFC 7396 contract, single-writer `/desk` + CQRS FTS5 read-model, 10-step Shift state machine, and qualification matrix. |
+| **[Product & System Intent (`docs/intent.md`)](docs/intent.md)** | Organizational mission, falsifiable operating hypothesis, custody invariants, four-tier proof hierarchy, and `trading` domain promotion boundaries. |
+| **[Architecture Overview (`docs/architecture.md`)](docs/architecture.md)** | Structural summary of the 4-Plane runtime, ownership boundaries, and authority invariants. |
+| **[Implementation Architecture (`docs/engineering/implementation-architecture.md`)](docs/engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifacts, hash-pinned dependency contract, and storage transaction rules. |
+| **[Agent Harness Protocol (`docs/employee/agent/harness/protocol.md`)](docs/employee/agent/harness/protocol.md)** | Separate-plane Execution Plane model, 10-step Shift protocol, Code Mode + Streamable HTTP MCP mediation, and startup reconciliation. |
+| **[Glossary (`docs/glossary.md`)](docs/glossary.md)** | Stratified Domain Layer vs. Systems & Infrastructure vocabulary. |
+| **[Documentation Index (`docs/README.md`)](docs/README.md)** | Full navigation across [Architecture Views](docs/views.md), [Capabilities](docs/capabilities.md), [Operating Model](docs/company-agent-quant.md), [Roadmap](docs/engineering/development-roadmap.md), and [Work Packages](docs/engineering/work-packages.md). |
 
-See [Contributing](CONTRIBUTING.md) for branch names, pull requests, and the repository checks. Report security issues through [private vulnerability reporting](SECURITY.md).
+---
 
-## UI development with Yogurt
+## Architecture Summary
 
-The Board Client web application in [apps/client](apps/client) uses `@openboa/yogurt` (`0.2.0-local.1`) and `@ui-sdk/react` (`0.1.0-beta.13`) for its components, tokens, and composition rules. Its [Yogurt configuration](apps/client/yogurt.config.json) declares the web UI surface.
+Sourdough is packaged as **immutable OCI artifacts** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **externalized configuration and secret injection** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, pluggable `SecretStore`) and **zero ambient host state**:
 
-### Install and build the Board Client
+1. **Plane 1 — Control Plane (`sourdough-server`):** Single-Writer ACID Actor owning `StateStore` (16 `STRICT` Core tables + opt-in domain tables), 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, CQRS derived FTS5 `MemoryIndex`, and the **Unified ASGI Ingress** (`/v1/gateway/*` Code Mode RPC, `/mcp` Streamable HTTP MCP, `/v1/llm/*` LLM Proxy).
+2. **Plane 2 — Orchestration Plane (`CompanyDispatcher` + `AgentRunner`):** Embedded async worker pool behind database-free and host-path-free contracts, extractable into stateless workers.
+3. **Plane 3 — Execution Plane (`SandboxRuntime`):** Separate-namespace, fail-closed isolated execution (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback; cloud sandboxes) with zero host filesystem mounts, zero raw secrets, and default-deny L7 egress.
+4. **Plane 4 — Repository Plane (`RepoStore`):** Remote-first Git (`GitHubRepoStore` default) serving as Single Source of Truth for per-agent `/desk` and shared `/workspace` repositories.
 
-For Web, `apps/client/package.json` pins `@openboa/yogurt` to `./vendor/openboa-yogurt-0.2.0-local.1.tgz`. Pack that exact local archive from a reviewed `openboa-ai/yogurt` checkout and copy it into `apps/client/vendor/` before installing dependencies:
+---
 
-```sh
-# From your local yogurt repository checkout:
-cd packages/yogurt
-npm ci
-npm run build
-npm pack
-cp openboa-yogurt-0.2.0-local.1.tgz <sourdough-repo>/apps/client/vendor/
+## Optional Board Client
 
-# From this repository:
-cd apps/client
-npm ci
-npm run typecheck
-npm run check:yogurt
-npm run build
-```
+The Board Client SPA in [apps/client](apps/client) is an optional presentation tier consuming versioned Control Plane APIs (`config.get`, `config.patch`, projections, commands). Autonomous company operation, shift execution, and crash reconciliation MUST function completely without the client installed or connected.
 
-Run the unified company service with the local Board Client web bridge, or connect `client-web` to a standalone `CompanyDaemon` Unix socket:
+For client architecture and build instructions (`React 19`, `@openboa/yogurt`, `@ui-sdk/react`), see [Board Client Overview](docs/client/README.md), [Client Architecture](docs/client/architecture.md), and [Client Build Contract](docs/client/build.md).
 
-```sh
-# Unified service + loopback web bridge:
-sourdough run-company <store> --company-id <company-id> --web-port 0
+---
 
-# Standalone daemon + web bridge:
-sourdough serve-company-daemon <store> --company-id <company-id> --socket <daemon-socket-path>
-sourdough client-web --socket <daemon-socket-path>
-```
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions, pull request scopes, and required CI checks. Report security issues through [SECURITY.md](SECURITY.md).

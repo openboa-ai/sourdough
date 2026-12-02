@@ -1,28 +1,23 @@
-# Turn an observed mistake into a tested improvement
+# Distill, Gate & Adopt Procedural Methods
 
-Design draft · [Evaluation and institutional memory](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent (v2)** · [Agent Learning](../README.md) · [System Specification (`SPEC.md §8`)](../../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Improve a method](../../../../capabilities.md#learning).
+Primary Capability: [Consolidate Memory & Improve Procedural Methods](../../../../capabilities.md#learning).
 
-## Operating need
+---
 
-The company should remember mistakes and measure whether a change helps a later Agent make better judgments.
+## 1. Operational Objective
+Autonomous employees MUST be able to distill recurring operational lessons—during reviews or scheduled consolidation shifts (`system:dream_due`)—into bounded, evidence-backed procedural candidates that undergo rigorous held-out verification before authorized adoption or contamination-safe rollback.
 
-## Observable outcome
+## 2. Normative Outcome
+- Scheduled consolidation (`system:dream_due`) executes as a standard shift through `SandboxRuntime` + `RepoStore`, staging redacted session summaries read-only under `/tmp/dream_input/` and committing curated `/desk` updates via standard Git (`REQ-DESK-04`).
+- Candidate procedural revisions are drafted as itemized deltas (`ADD`, `PATCH`, `DEPRECATE`) citing authoritative receipts, pass the 3-stage pre-commit gate (`pass^k`, `k >= 3`), and activate strictly within an authorized `audience_scope` (`one Agent | project | company`).
+- Reverting a defective active method quarantines descendant methods in its provenance DAG and demonstrates observable restoration on a subsequent shift ([L1 Learning](../../../../acceptance/episodes.md#l1-learning)).
 
-A scoped memory or skill candidate cites a witnessed episode, is compared with the incumbent and is adopted only within a distinct promotion grant. A fresh Agent shift must use the adopted revision; rollback is observable on a later shift. See [L1](../../../../acceptance/episodes.md#l1-learning).
+## 3. Non-Authority & RSI Distinction
+- Consolidation and drafting NEVER widen `Grant`s, mutate ledger records, or promote private `/desk` material to wider audiences without an audited redaction gate and explicit promotion Grant.
+- Updating a work method differs strictly from improving the meta-procedure that generates methods; only the separate [recursive learning evaluation](../../../../acceptance/recursive-learning/spec.md) establishes RSI claims.
 
-## Scope of discretion
-
-Agents propose changes during a review or idle-time dreaming. Policy and risk grants remain controlled by the authority service.
-
-A change may target either a work method or the procedure used to diagnose and produce better work methods. Record which one changed. Only the [recursive learning comparison](../../../../acceptance/recursive-learning/spec.md) tests the second claim; it is independent of any business profile.
-
-Functional verification, economic performance and transfer of an improvement procedure have distinct owners and verdicts. A candidate memory or persuasive explanation is not itself recursive improvement; this document specifies evaluation rather than claiming an implemented RSI capability.
-
-## Development changes
-
-- [Draft an evidence-backed memory correction](distill/spec.md)
-- [Compare, adopt or revert a method](evaluate/spec.md)
-
-Review this intent against the company outcome above. Evidence for implementation, regression and operating behavior belongs to the individual changes; cross-feature acceptance belongs to the company map.
+## 4. Scoped Change Specifications
+- [Distill an Evidence-Backed Itemized Method Delta](distill/spec.md)
+- [Gate, Adopt & Quarantine-Rollback Procedural Methods](evaluate/spec.md)

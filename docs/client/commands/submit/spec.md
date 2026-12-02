@@ -14,7 +14,7 @@ Input contracts: [Event stream, runtime wakeups, and typed commands](../../contr
 
 ## Design decision and review
 
-Submit commands over `CompanyDaemon`'s versioned HTTP/1.1 + JSON + NDJSON Unix domain socket Control Plane (`POST /v1/commands` with `Idempotency-Key` matching `command_id` and typed multi-field `preconditions` stored in `command_receipt.preconditions_json`, plus `GET /v1/commands/{command_id}?operation=<command_type>` scoped to the authenticated `(principal, operation)`).
+Submit commands over the Control Plane's versioned HTTP/1.1 + JSON + NDJSON Unix domain socket Control Plane (`POST /v1/commands` with `Idempotency-Key` matching `command_id` and typed multi-field `preconditions` stored in `command_receipt.preconditions_json`, plus `GET /v1/commands/{command_id}?operation=<command_type>` scoped to the authenticated `(principal, operation)`).
 
 ### 1. Supported Command Registry (`12` Commands: `8` Core + `4` Trading Plugin)
 

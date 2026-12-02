@@ -1,6 +1,6 @@
 # Identify an actor and authorize an action
 
-Design draft · [Identity and authority](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Identity and authority](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Set direction and inspect it](../../../../capabilities.md#mandate).
 

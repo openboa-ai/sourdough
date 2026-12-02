@@ -1,12 +1,12 @@
-# Company
+# Company (Domain Core)
 
-[Employee](../employee/README.md) · [Business situations](../capabilities.md) · [Implementing systems](systems/README.md)
+Document Class: **Normative Domain Overview (v2)** · [System Specification (`SPEC.md §5`)](../SPEC.md#5-core-company-os-primitives--authoritative-schema) · [Employee](../employee/README.md) · [Capability Catalog](../capabilities.md) · [Implementing Systems](systems/README.md)
 
-The company is the continuing organization. It holds a mandate, employs workers, owns assets and records, and remains accountable for unresolved duties. The board sets direction and delegates limits; it does not run ordinary shifts.
+The **Company** is the persistent institutional entity realized in Plane 1 (`Control Plane`, `sourdough-server`). It permanently owns the `Company Charter`, principal identities, single-grant RBAC policies, fail-closed `Pause` holds, durable `Artifact`s, double-entry corporate `Ledger`, and external obligations. The `Board` sets direction and delegates limits; autonomous employees execute shifts unattended with zero client connectivity.
 
-- **Provide direction and capacity.** Decide what the company may do and afford, and whether a staffing need warrants hiring, reassignment, automation or waiting.
-- **Maintain responsibility.** Record who accepted each duty, who can authorize an effect, who holds an asset and who must act next. Authority can end while an obligation remains.
-- **Continue and account.** Preserve outcomes when workers or processes change, reconcile actuals and report what is known or still uncertain.
-- **Specialize when necessary.** The [quant profile](profiles/quant/README.md) adds investment evidence, risk rules and return measures. The company does not need it to staff work, collaborate, manage operating funds or recover.
+- **Direction & Authority:** Record the `Charter`, enforce single-Grant RBAC (`zero cross-grant splicing`), and apply whole-company or scoped `Pause` fail-closed.
+- **Work & Custody:** Track `Inbox` leases, `Timer`s, `Event Bus` routing, `Channel`/`Message` streams, governance `Approval`s, and asset `owner_epoch` custody. Revoking an employee's authority terminates future mutations without erasing company obligations.
+- **Stewardship & Continuity:** Post balanced double-entry accounting entries (`SUM(amount_minor) = 0` per `tx_id`), run `Startup Reconciliation`, and reconcile uncertain external effects strictly by original idempotency key.
+- **Pluggable Domains:** Opt-in `DomainPlugin` packs (beginning with the [Trading / Quant Domain](profiles/quant/README.md)) extend the 16 `STRICT` Core tables declaratively without coupling Core Company OS to any single industry.
 
-The [systems](systems/README.md) implement company responsibilities. The [Agent](../employee/agent/README.md) implements the employee side. Neither is a new organizational actor alongside Company and Employee.
+The [Core Company Systems](systems/README.md) implement institutional responsibilities; the [Agent Subsystem](../employee/agent/README.md) implements employee execution across Planes 2–4.

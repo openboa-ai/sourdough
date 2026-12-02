@@ -2,7 +2,7 @@
 
 Design draft · [Board Client](README.md) · [Client architecture](architecture.md) · [Client screens and navigation](inspect/screens/spec.md) · [Agents & Activity](inspect/office-floor-map/spec.md) · [Company Messages](governance/ceo-direct-line/spec.md) · [Flow observability](inspect/flow-observability/spec.md) · [Command submission](commands/submit/spec.md)
 
-This walkthrough specifies ten concrete end-to-end operational scenarios across the implemented Modular IA (`Approvals`, dynamic `Trading`, `Company`, `System`), `ClientWebBridge`, `CompanyDaemon`, and `ResidentCompanyService`. Cross-check against [Acceptance episodes](../acceptance/episodes.md) and [Hired-Agent paper walkthrough](../acceptance/hired-agent-continuity/paper-walkthrough.md).
+This walkthrough specifies ten concrete end-to-end operational scenarios across the implemented Modular IA (`Approvals`, dynamic `Trading`, `Company`, `System`), `ClientWebBridge`, the Control Plane (`sourdough-server`), and `ResidentCompanyService`. Cross-check against [Acceptance episodes](../acceptance/episodes.md) and [Hired-Agent paper walkthrough](../acceptance/hired-agent-continuity/paper-walkthrough.md).
 
 ---
 
@@ -15,7 +15,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
 
 1. **Discovery:** Client opens on `/` -> `GET /v1/meta` returns `{company_id, store_key, schema_version: 1, active_domains: ["core"], board_access: {bootstrap_locked: true, bootstrap_challenge: ...}}`. `App.tsx` renders `<BootstrapView />` on `/bootstrap`, locking non-bootstrap commands.
 2. **Challenge & Confirmation:** Operator enters principal binding details and confirms `"Register Owner Binding"`. UI mounts `ControlledInlineConfirm` (`SDKButton` rejecting `details?.source === "agent"`, `data-agent-confirm="Register owner binding"`) contrasting *What changes* (enrolls owner principal with `board_control`) vs *What stays untouched* (charter and autonomous runtime remain intact), with `company_id`, `store_key`, `charter_revision`, and `bootstrap_challenge` collapsed under `"Technical details"` (`OwnerProof` secrets stay outside DOM and logs).
-3. **Commit (`POST /v1/commands` `register_owner`):** On human confirm, `ClientWebBridge` persists `0o600` `O_NOFOLLOW` `/api/local/pending` scoped to `(company_id, principal_id)` -> submits `POST /v1/commands` with `Idempotency-Key = command_id`. `CompanyDaemon` atomically consumes the challenge, inserts `board_binding` (`binding_revision = 1`) + `role_assignment` (`board_control`) + `command_receipt(applied)` + `audit_event`, clears `bootstrap_locked`, and notifies `/v1/events`. UI deletes the pending file, transitions `CommandLifecycle` to `applied` in inline `CommandOutboxPanel`, refreshes `GET /v1/meta`, and routes `/` -> `/agents` (when `"trading"` is absent) or `TradingDeskView` (when `"trading"` is installed).
+3. **Commit (`POST /v1/commands` `register_owner`):** On human confirm, `ClientWebBridge` persists `0o600` `O_NOFOLLOW` `/api/local/pending` scoped to `(company_id, principal_id)` -> submits `POST /v1/commands` with `Idempotency-Key = command_id`. The Control Plane (`sourdough-server`) atomically consumes the challenge, inserts `board_binding` (`binding_revision = 1`) + `role_assignment` (`board_control`) + `command_receipt(applied)` + `audit_event`, clears `bootstrap_locked`, and notifies `/v1/events`. UI deletes the pending file, transitions `CommandLifecycle` to `applied` in inline `CommandOutboxPanel`, refreshes `GET /v1/meta`, and routes `/` -> `/agents` (when `"trading"` is absent) or `TradingDeskView` (when `"trading"` is installed).
 
 - **Verifiable Assertions:** Two concurrent bootstrap attempts yield at most one `board_binding` (`binding_revision = 1`); `OwnerProof` never appears in DOM/storage.
 
@@ -30,7 +30,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
 
 1. **Dual-Entry Approval Card (`/approvals/:questionId` or inline `ContextualApprovalCard`):** Client renders plain-language summary, quantified impact (`impact`), linked evidence, `respond_by_ns` deadline, and equal-weight **`Approve`**, **`Decline`**, and **`"Ask CEO about this item"`** actions.
 2. **Contextual Ask CEO:** Clicking `"Ask CEO about this item"` transitions in-place (zero right drawer) to `/messages?context_kind=decision_question&context_id=<question_id>` with a pinned read-only **Context Attachment Card** (`status = "open"`, zero inline `Approve` button) and posts a directional message via `send_ceo_message` (`ceo-chat-command-v1`). After `ceo.respond_message` commits the reply and triggers `/v1/events`, the Board navigates back to `/approvals/:questionId`.
-3. **Confirm & Commit (`POST /v1/commands` `submit_decision_answer`):** Authenticated `board_control` principal confirms `Approve` via `ControlledInlineConfirm` (`data-agent-confirm`). `CompanyDaemon` atomically records the answer, invokes `ResidentCompanyService` (`board.apply_decision`), and updates `decision_question.application_status`.
+3. **Confirm & Commit (`POST /v1/commands` `submit_decision_answer`):** Authenticated `board_control` principal confirms `Approve` via `ControlledInlineConfirm` (`data-agent-confirm`). The Control Plane (`sourdough-server`) atomically records the answer, invokes `ResidentCompanyService` (`board.apply_decision`), and updates `decision_question.application_status`.
 4. **Fail-Closed Refusal Branch (`application_status = 'failed'`):** If a prerequisite changed between nomination and approval (e.g., an active `restriction_cause` or open `trading_book_order` blocks `live_promotion`), `board.apply_decision` catches `ExecutionTierRefused` / `DomainActionRefused`, keeps `company_live` inactive, and commits `decision_question.application_status = 'failed'` (permitted by `08_board_client.sql`) with the exact failure reason surfaced in `ApprovalsView` and `TradingDeskView`.
 5. **Separate Application vs Onboarding Readiness (`/reports` & `/agents`):** Hiring approvals keep application status separate from `hire_onboarding.state` (`provisioning -> blocked -> ready -> accepted`).
 
@@ -41,7 +41,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
 ## Scenario 3: Scoped Restrictions (`/controls`), Competing Causes & Trading `15s` Quote Freshness Resume
 
 - **Flows covered:** Flow 11, Flow 03, Flow 05
-- **Actors & Preconditions:** Authenticated `board_control` principal; Trading domain installed (`"trading" in active_domains`) with an active `execution_environment_binding` (`paper` or `live`).
+- **Actors & Preconditions:** Authenticated `board_control` principal; Trading domain installed (`"trading" in active_domains`) with an active trading execution-tier bindings (`paper` or `live`).
 
 ### Step-by-step state transitions
 
@@ -91,7 +91,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
 ## Scenario 6: Symmetric `TradingDeskView` (`/`, `/trading/live`, `/trading/paper`), `OrderTraceView` (`/orders/:orderId`), `promote_live` & Shadow Benchmark
 
 - **Flows covered:** Flow 03, Flow 04, Flow 07, Flow 08, Flow 11, Paper-to-Live Migration, Unified Trading Desk
-- **Actors & Preconditions:** Trading domain installed (`"trading" in active_domains`); `N >= 1` `company_paper` bindings and/or an active `company_live` binding in `execution_environment_binding`.
+- **Actors & Preconditions:** Trading domain installed (`"trading" in active_domains`); `N >= 1` `company_paper` bindings and/or an active `company_live` binding in trading execution-tier bindings.
 
 ### Step-by-step state transitions
 
@@ -100,7 +100,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
    - `/trading/paper` queries `GET /v1/projections/trading-desk?environment=paper&book_id=...`, supporting switching between concurrent `company_paper` books and aggregate view.
    - Both modes render the identical 4-KPI top band, `PortfolioChart` (`0%` / `$0` baseline with `null`-gap breaks), `pnl_reconciliation_bridge` (`"Unavailable"` / `"No reading"` when close data is missing — never `$0.00` or `0.00%`), `open_positions`, and grouped `execution_tape` (`cancel != flat`).
 2. **Board-Approved Migration & `promote_live` (`promote_execution_environment` / `live_promotion`):** After `live_promotion` succeeds (or direct `promote_execution_environment` under `execution-tier-command-v1`), `trading_live_migration_record` records `positions_copied = 0`, `company_live` activates flat at `0.0%`, `environment_promotion_record.action === "promote_live"` renders as a success event in `TradingDeskView`, and the linked `shadow` paper book overlays on Live's `PortfolioChart` via `shadow_benchmark`.
-3. **Full-Screen Causal Order Trace (`/orders/:orderId?env=${mode}`, `order-trace-v1`):** Clicking any `execution_tape` row transitions in-place (zero `Y.Sheet`) to `OrderTraceView` reading `trading_book_order`, `trading_book_fill`, `trading_fee_delivery`, `trading_book_position`, `execution_environment_binding`, `work_runs`, `external_actions`, and `shared_publication`, with `Ask CEO` (`kind: "trading_order"`) and environment-aware back-links (`/trading/live`, `/trading/paper`, or `/agents/:actorId` for `agent_sandbox`).
+3. **Full-Screen Causal Order Trace (`/orders/:orderId?env=${mode}`, `order-trace-v1`):** Clicking any `execution_tape` row transitions in-place (zero `Y.Sheet`) to `OrderTraceView` reading `trading_book_order`, `trading_book_fill`, `trading_fee_delivery`, `trading_book_position`, trading execution-tier bindings, `inbox` shift runs, `external_actions`, and `shared_publication`, with `Ask CEO` (`kind: "trading_order"`) and environment-aware back-links (`/trading/live`, `/trading/paper`, or `/agents/:actorId` for `agent_sandbox`).
 
 - **Verifiable Assertions:** `paper` and `live` capital never commingle; `positions_copied = 0`; `rec.action === "promote_live"` renders as a promotion success; missing accounting close renders `"Unavailable"` / `"No reading"` rather than `0`.
 
@@ -153,7 +153,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
 2. **Agent Detail Drill-Down (`/agents/:agentId`, `agent-detail-v1`):** Selecting an agent transitions in-place (zero `Y.Sheet`) with `<nav aria-label="Breadcrumb">` and tabs: `Work Activity` (with `interrupt_run` / `cancel_work`), `Interactions & Talks` (read-only `project_message`, zero non-CEO Board composer), `Published Reports` (`shared_publication` excerpts), `Peer Requests & Handoffs`, and conditional **`Trading Sandbox`** tab shown only when `"trading.agent_sandbox"` / `"quant.agent_sandbox"` or sandbox portfolio activity is present (`trading_book_*` with `environment = 'agent_sandbox'`). Back/`Escape` restores focus to the originating agent node/row.
 3. **CEO-Executed Retirement & Read-Only Board Custody Audit (`/reports`, `org-v1`):** CEO executes `retirement.py` (`TERMINATION_SCOPE = "retire-agent"`); `/reports` renders `"Managed by CEO · Board view is read-only"` above `delegated_hr_custody` with zero Board `retire_employee` writes.
 
-- **Verifiable Assertions:** Private `.desk/drafts/` bodies never appear in UI projections; `project_message` never creates `work_items`; zero non-CEO Board chat composer exists; `/reports` offboarding custody ledger is strictly read-only.
+- **Verifiable Assertions:** Private `.desk/drafts/` bodies never appear in UI projections; `project_message` never creates `inbox` work records; zero non-CEO Board chat composer exists; `/reports` offboarding custody ledger is strictly read-only.
 
 ---
 
@@ -165,7 +165,7 @@ This walkthrough specifies ten concrete end-to-end operational scenarios across 
 ### Step-by-step state transitions
 
 1. **Core-Only Navigation & Redirect (`/` -> `/agents`):** `domains/registry.ts` finds zero active `DomainModule` entries (`homeMode = "core_only"`). Visiting `/` redirects (`replace: true`) to `/agents`; the sidebar renders only `Approvals`, `Company` (`Agents`, `Messages`, `Finance`, `Reports`), and `System` (`Controls`, `Backups`, `Audit`, `Settings`), omitting `Trading` completely.
-2. **Core-Only View Honesty & Daemon Exclusion:** `AppShell` header renders its strict 4 slots (`Brand`, `Approvals`, `⌘K`, `Theme Toggle`) with zero `"Paper"` badge and zero trading risk CTAs. `FinanceView` shows core GL balances/journals/closes without trading statements; `RestrictionsView` omits `trading_risk` controls; `CompanyDaemon` returns `404` on `/v1/projections/trading-desk`, `/v1/projections/orders/*`, `/v1/projections/strategies` and `422` on Trading commands.
+2. **Core-Only View Honesty & Daemon Exclusion:** `AppShell` header renders its strict 4 slots (`Brand`, `Approvals`, `⌘K`, `Theme Toggle`) with zero `"Paper"` badge and zero trading risk CTAs. `FinanceView` shows core GL balances/journals/closes without trading statements; `RestrictionsView` omits `trading_risk` controls; the Control Plane (`sourdough-server`) returns `404` on `/v1/projections/trading-desk`, `/v1/projections/orders/*`, `/v1/projections/strategies` and `422` on Trading commands.
 3. **`SidebarFooter` Diagnostics Reachability:** Clicking the `SidebarFooter` `<Status>` button (`data-focus-id="sidebar-diagnostics-trigger"`) navigates directly to `/audit?tab=daemon` from any viewport or collapsed sidebar state without adding a fifth header slot.
 
 - **Verifiable Assertions:** Core-only companies operate with zero trading tables, zero `$0.00` trading placeholders, zero Trading nav/commands, and clean `/agents` landing.

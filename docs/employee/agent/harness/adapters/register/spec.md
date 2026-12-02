@@ -1,35 +1,36 @@
-# Register a versioned runtime contract
+# Register a Versioned Runtime Adapter Manifest
 
-Design draft · Verification **UNRUN** · Responsible component: Runtime registry
+Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Adapter Registry` (`src/sourdough/agent/adapters/`)
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.2, §6.4`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
-## Boundary and dependencies
+---
 
-Input contracts: [authorize-actor/check](../../../../../company/systems/authority/authorize-actor/check/spec.md).
+## 1. Objective & Architectural Rationale
+- **Objective:** Expose a deterministic, versioned manifest for each CLI or HTTP model adapter so profile composition and shift dispatch validate compatibility before acquiring sandboxes or incurring inference spend.
+- **Forces & Rejected Alternatives:** Allowing adapters to execute ad-hoc subprocess probing, mutate OS sandbox profiles directly, or silently downgrade to fallback models creates uncontrolled host side effects and breaks identity pinning.
+- **Decision:** Require every adapter to register a pure, immutable manifest declaring `(adapter_id, adapter_revision, supported_providers, supported_models, transport_mode, supports_codemode, supports_streamable_http_mcp, supports_no_stdin_exec, usage_reporting)`. All execution isolation and ingress authentication remain owned exclusively by `SandboxRuntime` and `Unified ASGI Ingress`.
+- **Consequences & Trade-Offs:** Adapters stay thin protocol translators with zero `sqlite3`, zero `SecretStore`, and zero OS-confinement logic; incompatible capability requests fail closed before launch.
 
-## Design decision and review
+---
 
-Register adapter identity, revision, protocol versions, start/cancel, native resume or fresh-context recovery, scoped tool calling, usage reporting and isolation constraints. Publish supported runtime/model combinations and constraints. Configuration chooses a combination before creation; at run time the harness checks the exact bound choice against capabilities and budget. It must not select a substitute.
+## 2. Input Contracts
+- [authorize-actor/check](../../../../../company/systems/authority/authorize-actor/check/spec.md) · [Harness Protocol](../../protocol.md).
 
-**Concern for the responsible component:** Registering a local or remote adapter is not evidence that it can perform the duty. Unsupported capability means ineligible for the requested job.
+---
 
-## Functional and quality requirements
+## 3. Normative Requirements
+- `REQ-ADP-REG-01`: Registering an adapter manifest MUST be side-effect-free (zero container launches, zero model API calls, zero credential reads) and MUST grant neither a company principal nor spending authority.
+- `REQ-ADP-REG-02`: Every registered adapter MUST conform to the explicit-`argv`, `no-stdin` `ExecRequest` contract (`REQ-SBX-02`) and authenticate exclusively via `SOURDOUGH_GATEWAY_URL` + `SOURDOUGH_SHIFT_TOKEN` (`REQ-GW-01`..`REQ-GW-03`).
+- `REQ-ADP-REG-03`: Requesting an effectful shift on an adapter that lacks required tool/Code Mode capability, is disabled, or lacks required unattended consent MUST fail closed with an explicit `blocked` disposition and MUST NOT silently substitute another adapter or provider.
 
-- **FR.** Return an immutable adapter revision and job eligibility reasons. Do not launch a provider during registration.
-- **NFR.** Registration grants neither a company identity nor credential or spending authority. Reject incompatible versions or missing mandatory capabilities before launching.
+---
 
-## Acceptance and independent evidence
+## 4. Falsifiable Acceptance Criteria
 
-| Case | Setup, action and expected observation |
-| --- | --- |
-| Normal | Register two differently shaped adapter manifests with the same core contract; admit the requested compatible combination; reject a model not supported by its adapter. |
-| Failure or contention | Supply a text-only adapter for an effectful turn, disable its revision or omit required consent: record blocked selection, no silent downgrade or provider fallback. |
+| Case | Setup, Action & Expected Verification Oracle |
+|---|---|
+| **Pure Registration** | Register a versioned adapter manifest and inspect supported `(provider, model)` pairs. Verify deterministic manifest digest, zero network calls, zero `SandboxRuntime` calls, and zero granted authority. |
+| **Capability Mismatch Denial** | Submit a tool-requiring shift targeting a text-only or disabled adapter revision. Verify admission fails closed (`blocked`) with zero fallback substitution and zero inference charges. |
 
-## Operations and change review
-
-**Oracle:** Compare registry selection to the sealed requirements and backend start count. Pin or withdraw the revision on drift.
-
-For delivery, attach the normal and adverse observations to the tested revision and keep unresolved evidence visible.
-
-**Admission profile:** Pin transport, provider destination, schema versions, effective native-tool policy, isolation evidence, usage coverage, cancellation behavior and approved cost path. An otherwise compatible adapter with unmediated access to protected resources is not eligible for effectful work. Return explicit reasons for ineligibility; do not silently fall back to another provider.
+**Independent Oracle:** Inspect registry manifest snapshots, admission refusal logs, and `SandboxRuntime` invocation counters (must equal `0` on refused launch).

@@ -1,75 +1,124 @@
-# Implementation architecture
+# Implementation Architecture
 
-**Scope:** a local company that can complete its first Agent-originated paper trade with the Board Client absent and scale across all company, quant, control-plane, change-management and learning flows under one unified runtime and storage kernel. This document fixes how modules fit together. The [responsibility map](../company-agent-quant.md) names the owners; each [unit spec](work-packages.md) defines its behavior. Design is not evidence of a working system.
+Document Class: **Normative Implementation Specification (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Architecture Overview](../architecture.md) · [Glossary](../glossary.md)
 
-## What runs where
+This document maps [SPEC.md](../SPEC.md) onto Sourdough's Python package boundaries, immutable OCI packaging layout (`deploy/`), hash-locked supply-chain dependencies, storage transaction discipline, and retired pre-v2 mechanisms.
+
+---
+
+## 1. Repository & Package Topology
 
 ```text
-Human → Board Client (sourdough client-web via ClientWebBridge, React 19 + @openboa/yogurt) ──► Local UDS Control Plane (/v1/*)
-                                                  │
-┌─ Sourdough ResidentCompanyService + CompanyDaemon (single WriterLease) ───┐
-│ Control Plane: peer cred + board_binding + scoped roles → command_receipt │
-│ Unified Scheduler: DutyRegistry + 3-entity Work kernel (items/runs/conds) │
-│ Two-Plane Agent Harness: Outer Capability Broker ↔ Inner Sandboxed Desk   │
-│ Core Company OS (52 tables): Org, Authority, Work, Comms, Assets,         │
-│   Finance, Accounting GL, Ops, Evidence Review, Board Client              │
-│ Pluggable DomainPlugin Modules (8 seams): Opt-in Trading (16 tables)      │
-│ Authoritative SQLite Store (WAL, STRICT, canonical v1 packs, audit_event) │
-└───────────────────────────────────────────────────────────────────────────┘
-Harness Host ↔ pinned runtime adapter ↔ Agent runtime (judgment, no DB access)
-Trading ↔ outbox / connector ↔ Separate Managed Paper Venue Process (sender_lease .writer-lock)
-Evaluator ↔ Physically Separate Evaluator SQLite Store (out-of-band offline evaluation, Flow 13)
+sourdough/
+├── deploy/                               # Immutable OCI packaging & declarative deployment manifests
+│   ├── control-plane.Dockerfile          # Plane 1 + embedded Plane 2 OCI image (sourdough-server)
+│   ├── agent-sandbox.Dockerfile          # Plane 3 portable OCI image (sourdough-agent)
+│   ├── docker-compose.yml                # Single-host stack orchestration (volume, secrets, network, ingress)
+│   └── .env.example                      # Externalized deploy-time bindings (instance_id, ports, volume, secret paths)
+├── src/sourdough/
+│   ├── foundation/                       # Tier 0: Typed DTOs/Protocols, errors, scrubbing, SQLite kernel (core.sql)
+│   ├── runtime/                          # Pluggable Infrastructure Ports (Zero sqlite3 / SecretStore internals)
+│   │   ├── config.py                     # RuntimeConfig (Pydantic v2, base_hash CAS, RFC 7396, replace_paths, sentinel)
+│   │   ├── tokens.py                     # In-memory ShiftTokenRegistry (CSPRNG 256-bit, SHA-256 digests, instant revoke)
+│   │   ├── codemode.py                   # Progressive discovery (search/describe), .pyi/.d.ts stubs, sourdough_client.py
+│   │   ├── gateway_http.py               # Unified ASGI Ingress (Starlette + mcp + uvicorn: /v1/gateway/*, /mcp, /v1/llm/*)
+│   │   ├── sandbox/                      # Port 1: SandboxRuntime (REQ-SBX-01..05)
+│   │   │   ├── protocol.py               # 8-method SandboxRuntime Protocol, SandboxSpec, explicit-argv no-stdin ExecRequest
+│   │   │   ├── openshell.py              # OpenShellSandboxRuntime (openshell gRPC/Protobuf — default)
+│   │   │   ├── docker.py                 # DockerSandboxRuntime (docker SDK — hardened OCI fallback)
+│   │   │   └── registry.py               # Isolated-only fail-closed SandboxRuntimeRegistry
+│   │   └── repos/                        # Port 2: RepoStore (REQ-REPO-01..05)
+│   │       ├── protocol.py               # Remote-first RepoStore Protocol (zero host-path fields)
+│   │       ├── github.py                 # GitHubRepoStore (githubkit — standard default)
+│   │       ├── git_sync.py               # Env-only GIT_CONFIG_* auth, empty-repo bootstrap, non-destructive conflict branches
+│   │       ├── local_git.py              # Opt-in air-gapped LocalGitRepoStore
+│   │       └── registry.py               # RepoStoreRegistry (default: github)
+│   ├── agent/                            # Plane 2 Orchestration & Adapters (Zero sqlite3, Zero SecretStore)
+│   │   ├── desk.py                       # AgentStateDir layout, legacy .harness/ migration, AGENTS.md/skills projection
+│   │   ├── sessions.py                   # Canonical JSONL session store under <data_dir>/state/agents/<id>/sessions/
+│   │   ├── dreamer.py                    # Consolidation Shift prompt & staged session reader (standard Sandbox+Git flow)
+│   │   ├── runner.py                     # 10-step Shift state machine (SandboxRuntime + RepoStore + Unified Ingress)
+│   │   └── adapters/                     # Thin CLI/HTTP protocol translators (codex_cli, gemini_cli, proxy_http)
+│   ├── company/                          # Plane 1 Control Plane (Single-Writer ACID Actor)
+│   │   ├── access.py                     # Principal, Role, Single-Grant RBAC, Fail-Closed Pause
+│   │   ├── gateway.py                    # 5-stage CompanyGateway admission + Boundary A/B/C external outbox
+│   │   ├── gateway_core_handlers.py      # Table-driven Core Gateway handlers (incl. desk.log/diff, workspace.*)
+│   │   ├── vault.py                      # Port 5: Pluggable SecretStore (File / Env / Scoped Keychain / KMS)
+│   │   ├── inbox.py                      # Single Actor Inbox + atomic sibling event batching + Work Lease
+│   │   ├── dispatcher.py                 # Async worker pool + ShiftToken wiring + Startup Reconciliation
+│   │   ├── events.py / timers.py         # Pure Event-first TimerScheduler & EventBus
+│   │   ├── interactions.py / ledger.py   # Channels, Messages, Approvals, Artifacts, Double-Entry Journal
+│   │   ├── memory_index.py               # CQRS Derived FTS5 Read-Model keyed by (agent_id, indexed_commit_sha)
+│   │   ├── llm_proxy.py                  # Plane 1 LLM Inference Proxy (mounted on Unified ASGI Ingress /v1/llm/*)
+│   │   └── control_plane/                # Versioned Board Admin API (projections, commands, config.get/config.patch)
+│   ├── external/                         # External Zone: Secret-less Connectors & declarative DomainPlugin packs
+│   └── resident.py / cli.py              # Composition Root wiring SOURDOUGH_DATA_DIR & 5 Infrastructure Ports
+├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes Control Plane API only)
+└── tests/
+    ├── fakes/                            # Test-only doubles (FakeSandboxRuntime, fake SDK clients — MUST NOT be imported by src/)
+    ├── unit/                             # Deterministic offline unit & contract suite ($0 CI)
+    └── flows/                            # Connected end-to-end flow suites
 ```
 
-The entry point (`sourdough run-company`) wires enabled modules into one local Python `ResidentCompanyService` + `CompanyDaemon` supervised under `WriterLease`, replacing separate per-scenario worker loops. Core Company OS (`core` SQL pack and core Python modules) maintains zero direct imports or hardcoded assumptions about Trading; domain modules attach through the 8-seam `DomainPlugin` contract (`src/sourdough/runtime/domains.py`). Within a domain, call the owning module's typed operation directly. Domain decisions take typed values; they do not import UI code, SQL rows or a provider SDK. The consumer defines the narrow interface it needs; the SQLite, Agent or venue adapter implements it. Only add an interface where an effect, a second implementation or an independent test requires one. No internal HTTP hops, generic repository per table, or external message broker.
+---
 
-The base company can start and assign work without any domain module installed (`installed_domains = {'core'}`). Opt-in Trading (`installed_domains` `'trading'`) may call company capabilities; Core Company OS work does not import order types or trading symbols. A conversation can notify another Agent, but only an [accepted handoff](../company/systems/work/collaborate/handoff/spec.md) changes the duty owner. Likewise an Agent can request a trade, but cannot write a position. These rules hold even when modules share a process.
+## 2. Package Dependency & Boundary Enforcement
 
-### Unified runtime and two-process paper venue
+| Package | Permitted Internal Imports | Prohibited Dependencies |
+|---|---|---|
+| `foundation/` | Python standard library | `runtime/`, `agent/`, `company/`, `external/`, `resident`, `cli` |
+| `runtime/` | `foundation/`, `errors`, core ASGI/MCP/config packages (`mcp`, `starlette`, `uvicorn`, `pydantic`), lazy optional SDKs (`openshell`, `docker`, `githubkit`) | `company/`, `external/`, `resident`, `cli`, `sqlite3`, raw secret persistence |
+| `agent/` | `foundation/`, `runtime/`, `errors` | `company/`, `external/`, `resident`, `cli`, `sqlite3`, `SecretStore`, ambient host paths |
+| `company/` | `foundation/`, `runtime/` (protocols/config/tokens/ingress), `errors` | `agent/`, `external/`, `resident`, `cli`, hardcoded domain logic, direct sandbox SDK imports |
+| `external/` | `foundation/`, `errors` | `runtime/`, `agent/`, `company/`, `resident`, `cli`, `SecretStore`, RBAC evaluation, schedulers |
+| `resident`, `cli` | All tiers (Composition Root) | Business authorization decisions, hardcoded deployment-environment mode switches, ambient host directories |
 
-- **Unified `ResidentCompanyService`, `DomainPlugin` seams, and `DutyRegistry`:** Every scheduled unit executes through one durable queue (`work_runs`) and a `DutyRegistry` where Core registers only `ceo.respond_message` and `board.apply_decision`, while `TradingDomainPlugin` registers domain duty descriptors (`quant.agent_sandbox`, `trading.agent_sandbox`, `quant.paper_decision`, `quant.reconcile`) plus tool, decision-action, restore-guard, abandoned-work, work-timeline, IPC projection/command, and CLI hooks.
-- **Three-entity Work kernel:**
-  - `work_items` owns durable duties, ownership and disposition.
-  - `work_runs` owns execution claims with partial unique indexes permitting at most one active `running` run per `agent_id` and per `work_item_id`, monotonic `fencing_token` incremented on every claim and verified on every domain write, an **anti-self-wake** rule (an Agent's own message or status comment never wakes that Agent), and **zero-compute durable waits** (`status = 'waiting'` with `wait_until_ns` or `wait_event_key`, releasing execution slots until due time or a matching domain event).
-  - `work_responsibilities` and `work_conditions` own standing responsibilities and time/event triggers with `condition_revision` and `(source_identity, condition_revision)` deduplication before creating eligible work.
-- **Two-process paper venue boundary:** The company-managed paper execution worker (pinned `nautilus_trader==1.231.0`) remains in a **separate process** from `ResidentCompanyService`, protected by `sender_lease` (`.writer-lock`) and bounded rotating activation segments (8–600 seconds) with explicit drain margins, guarded by `IndependentProcessGuard`. Loss or restart of `ResidentCompanyService` never wipes the venue journal, and startup recovery reconciles `in_flight` `external_actions` by original `idempotency_key` before admitting new risk.
+---
 
-## SQLite storage kernel and canonical v1 schema
+## 3. Verified Dependency Stack & Hash-Locked Supply-Chain Contract
 
-- **Single-writer connection (`open_writer`):** Open via Python 3.14 `sqlite3.connect(path, autocommit=True)` only after verifying `WriterLease` and confirming the store is not retired. Set `PRAGMA busy_timeout` **before** enabling `PRAGMA journal_mode=WAL`, then apply `PRAGMA synchronous=FULL`, `PRAGMA foreign_keys=ON`, `PRAGMA trusted_schema=OFF`, `PRAGMA journal_size_limit`, and `PRAGMA temp_store=MEMORY`. Every mutation runs inside an explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` block.
-- **Read pool (`open_reader`):** Open with URI `mode=ro` and `autocommit=True`, applying `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout`. Keep read transactions short and close them immediately to prevent WAL checkpoint starvation.
-- **Canonical v1 modular domain schema packs:** Bundled canonical `v1` SQL packs live under `storage/schema/v1/{core,trading}/*.sql` (`52` `STRICT` core tables across `core/01..08.sql` + `16` `STRICT` trading tables across `trading/01..03.sql`, `68` tables total; unified `execution_environment_binding` + `trading_book_{order,fill,position,valuation}` across `agent_sandbox`, `paper`, and `live`, with legacy duplicate tables retired). Every initialized company store stamps `PRAGMA user_version = 1` and records activated packs in `installed_domains(domain, schema_version, pack_sha256, sqlite_schema_sha256, activated_at_ns) STRICT`. Founding installs only `core` (`trading_*` tables remain absent until `enable_domain_v1(conn, "trading")` is activated explicitly inside `BEGIN IMMEDIATE`, with `canonical_domain_name` normalizing legacy `"paper"` input to `"trading"`). Opening any non-empty store whose `PRAGMA user_version != 1` or whose live `sqlite_schema` / `installed_domains` digests do not match the bundled canonical `v1` definition **fails closed** until upgraded via `sourdough migrate-store`. Incremental forward migrations (`v2+`) begin only after the complete working v1 product is assembled.
-- **Kernel audit, receipts and outbox:** Every state-changing transaction atomically commits (1) authoritative domain table changes, (2) `command_receipt` finalization (including persisted `conflicting_revision` denials and typed multi-field `preconditions_json` when control-plane initiated), (3) append-only `audit_event` rows protected by `BEFORE UPDATE` and `BEFORE DELETE` abort triggers, and (4) `external_actions` outbox entries for effects executed strictly outside the write transaction.
-- **WAL checkpointing, backup normalization and logical cut verification:** Run periodic `PRAGMA wal_checkpoint(PASSIVE)` during runtime maintenance and `PRAGMA wal_checkpoint(TRUNCATE)` with `PRAGMA optimize` on clean shutdown. Both checkpoint snapshots and shadow-staged restores MUST stage via SQLite online backup, normalize the staged file to `PRAGMA journal_mode=DELETE`, verify `PRAGMA quick_check` and `PRAGMA foreign_key_check`, close the writer and confirm **zero `-wal` or `-shm` sidecars**, `fsync` before atomic publish, and verify cut equivalence via a **logical watermark** (`company_id`, `schema_version`, `max_event_seq`, canonical domain digest) rather than raw file byte SHA-256.
+Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation (`.github/workflows/repository.yml`: `pip install --require-hashes -r requirements-dev.lock` followed by `pip install --no-build-isolation --no-deps .`).
 
-## Interfaces and trust
+### 3.1 Core & Optional Extras (`pyproject.toml`)
 
-- **Human and Local UDS Control Plane:** The daemon exposes a versioned HTTP/1.1 + JSON + NDJSON API over a local Unix domain socket (`/v1/meta`, `/v1/projections/{name}`, `/v1/events`, `/v1/commands`, `/v1/commands/{command_id}`), bound **only while holding `WriterLease`**, in a `0o700` user-private directory with `0o600` socket permissions and a macOS path strictly under 104 bytes. Every connection verifies kernel peer credentials (`LOCAL_PEERCRED`/`LOCAL_PEERPID`) combined with an explicit company-enrolled `board_binding` and scoped [role assignments](../company/systems/authority/authorize-actor/manage-roles/spec.md) (`board_viewer` vs `board_control`; fail-closed when unbound). A local connection alone is never identity or authority.
-- **Projections and commands:** `CompanyDaemon` exposes `18` `/v1/*` routes (`GET /v1/meta`, `14` `GET /v1/projections/*` endpoints across `15` contract revisions—`work-timeline` `v1`/`v2`, `10` Core client projections, and `3` domain-gated Trading projections—plus `GET /v1/events`, `POST /v1/commands`, and `GET /v1/commands/{command_id}`). `/v1/projections/{name}` serves ACL-filtered on-demand `open_reader()` indexed queries. `POST /v1/commands` requires `Idempotency-Key` and typed multi-field `preconditions_json` (supporting `8` Core commands + `4` Trading plugin commands gated `422` when `"trading"` is absent), persists `conflicting_revision` denials in `command_receipt`, and scopes `GET /v1/commands/{command_id}` to the authenticated `(principal, operation)`. For `resume_company` (`restriction-command-v1`) clearing Trading `execution:*` restrictions, `TradingRestrictionGuard` verifies zero open orders, zero unresolved live external actions, and `<= 15s` quote freshness before committing inside `BEGIN IMMEDIATE`.
-- **Board Client (`sourdough client-web` & `apps/board/` v0 disposition):** The [Board Client](../client/architecture.md) (React 19 + `@openboa/yogurt` `0.2.0-local.1`, built per [the client build contract](../client/build.md)) supersedes the minimal read-only Zig `0.16.0` `apps/board/` v0 GPU-surface directory and consumes only the versioned local UDS Control Plane via `ClientWebBridge` (`sourdough client-web`, loopback `127.0.0.1` HTTP-to-UDS bridge), never the SQLite store and never per-click CLI spawning. Separate **Data State** from **Link State** so routine refreshes and transient disconnects never blank-wipe the last verified projection while locking mutations fail-closed. The bridge `/api/local/pending` endpoint stores `(company_id, principal_id)` `0o600` `O_NOFOLLOW` `board-pending` state **only for already-transmitted unknown requests** for `GET /v1/commands/{command_id}?operation=...` lookup, never offline queued mutations for automatic replay.
-- **Agent (Two-Plane Harness):** The [harness](../employee/agent/harness/protocol.md) enforces two strict planes. The trusted **Outer Capability Broker** binds `run_id`, `company_id`, `agent_id`, `fencing_token`, capability scope and budget ceiling server-side and mediates every company tool call with atomic receipts. The **Inner Sandboxed Desk** runs workspace tools under the Agent's pinned immutable `sandbox_backend` (local macOS, no automatic fallback), permitting R/W only inside the per-Agent Desk and per-run scratch directories with zero outbound network egress and unreadable company SQLite store and credentials. SQLite `private_desk` remains metadata and revision authority. Desk content, provider output and connector responses are data, not grants. No SDK hook, prompt, Client setting or company program can bypass admission. Bind paper execution separately from price data; never fall back to a live destination.
+| Group | Pinned Constraints | License | Role |
+|---|---|---|---|
+| **Core (`[project.dependencies]`)** | `mcp>=2.3.0,<3` (includes `starlette`, `pydantic`), `uvicorn>=0.55.0,<1` | MIT / BSD | Unified ASGI Ingress (`Port 3`), Streamable HTTP MCP, `TokenVerifier`, Pydantic v2 `RuntimeConfig` & JSON Schema |
+| **Extra `openshell`** | `openshell>=0.1.11,<1` | Apache-2.0 | Default `SandboxRuntime` backend (gRPC `SandboxClient`, typed Protobuf `SandboxPolicy`) |
+| **Extra `docker`** | `docker>=7.2.0,<8` | Apache-2.0 | Hardened OCI fallback `SandboxRuntime` backend |
+| **Extra `github`** | `githubkit>=0.17.1,<1` | MIT | Standard remote `RepoStore` backend (`AppInstallationAuthStrategy` / `TokenAuthStrategy`, REST & Git Data APIs) |
+| **Extra `all`** | `sourdough[openshell,docker,github]` | — | Full packaged runtime extras bundle |
 
-## One owner per fact, one commit per local transition
+### 3.2 Lazy Optional SDK Imports & Lockfile Discipline
+- Optional backend modules (`openshell.py`, `docker.py`, `github.py`) MUST import third-party SDKs lazily inside the adapter class or factory so installing one extra never breaks imports for unrelated backends.
+- Selecting a backend in `config.json` whose extra is absent MUST cause `is_available()` to return `(False, "<diagnostic install hint>")` and fail closed (`REQ-SBX-01`).
+- Every dependency addition or version update MUST regenerate `requirements-dev.lock` with SHA-256 wheel and source hashes prior to merge.
 
-| Transition | Commit boundary | What stays outside |
-| --- | --- | --- |
-| [Found company](../company/systems/organization/found-company/bootstrap/spec.md) | Company, founder, grant, first duty and founding receipt together. | Opening an existing store is not founding. No model call or account creation in this transaction. |
-| [Admit order](../company/profiles/quant/trading/admit-intent/reserve/spec.md) | Under account serialization, check scope and limits; commit frozen terms, submission identity, outbox row and subledger reservation together. | Dispatch only after commit. Never hold a write transaction during a model, network or venue call. |
-| [Book fill](../company/profiles/quant/fund-books/book-fills/post/spec.md) | Only the subledger posts the identified fill, fee and remaining reservation, and records the pending accounting source together. | The destination owns fill and position evidence; the company may retain immutable observations for work and accounting. The [general-ledger bridge](../company/profiles/quant/fund-books/book-fills/journal-source/spec.md) delivers the source separately; a late accounting receipt cannot trigger another order. |
+---
 
-Enforce identities with scoped unique keys and relationships with checked foreign keys on every store connection. Compare immutable terms on replay, not just the key. Exact prices, amounts and quantities carry units and representable precision; reject ambiguous inputs before dispatch. Preserve source time and first availability separately when a decision uses dated evidence. Logs, balances cached by Risk, and Client projections are not alternative books.
+## 4. Storage Kernel & Transactional Concurrency Contract
 
-**Example:** after the destination acknowledges an order, the company loses the reply. Retain the reservation and look up the original submission identity; a timeout is neither a rejection nor permission to send again. Two deliveries of the same fill must leave one posting. A different fill under the same order is not a duplicate. These are local correctness rules, not a claim that the later crash drill passed.
+- **SQLite `StateStore` (`REQ-STATE-01..03`):**
+  - Plane 1 MUST acquire an exclusive `WriterLease` (`flock` at `<SOURDOUGH_DATA_DIR>/run/writer.lock`) prior to opening the single-writer connection.
+  - Initialization MUST apply `PRAGMA busy_timeout`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAGMA foreign_keys=ON`, `PRAGMA trusted_schema=OFF`, `STRICT` tables across all 16 Core tables (`core.sql`), and explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions.
+  - Read-only projections MUST open independent `mode=ro` connections with `PRAGMA query_only=ON`.
+- **I/O Exclusion From Write Transactions:**
+  - Write transactions MUST NOT remain open across model inference, sandbox `start_exec`, remote Git network I/O, or external connector dispatch.
+  - External effects MUST follow Boundary A (`in_flight` `gateway_call` + reservation commit) -> Boundary B (outside transaction: secret-less `Connector` invocation with single-consumption `MaskedSecret`) -> Boundary C (new transaction: ledger settlement, domain event emission, receipt completion).
+- **CQRS Derived Read-Model (`MemoryIndex`, `REQ-DESK-03`):**
+  - SQLite FTS5 indexing tracks `(agent_id, indexed_commit_sha)` and MUST update strictly after `RepoStore` `sync_back` completes; it MUST NEVER serve as a competing write authority for `/desk`.
 
-## Change, operate and verify
+---
 
-| Concern | Decision and evidence at the point of change |
-| --- | --- |
-| Data and release compatibility | Stamp the company store with its identity, canonical `installed_domains` digests and `PRAGMA user_version = 1` at founding. Refuse a missing expected store, any `PRAGMA user_version != 1` or any live `sqlite_schema` digest mismatch before scheduling work. Pre-release schema refinements update the canonical `v1` SQL packs directly with zero incremental migration shims; post-v1 schema upgrades (`v2+`) will require an ordered SQL migration, a WAL-normalized checkpoint (`journal_mode=DELETE`, zero sidecars) and an upgrade test from the prior release. Reopen any checkpoint or restore candidate and compare identity, logical watermark, outstanding work and economic records. Roll back a binary only if it can read **and safely write** the effective schema; never rewind external effects by restoring an old file. [Restore contract](../company/systems/operations/restore-company/restore/spec.md) |
-| Bounded operation | Start with one company, founder, paper account and instrument in the acceptance run. Give each turn a deadline, turn cap and authorized spend limit; bound store waits and connector attempts. At the bound, retain the duty or unresolved effect; do not spin, spawn another worker or retry an uncertain write. Revisit concurrency or process placement only when measured queue age or lock waits violate a duty's declared bound. |
-| Diagnosis and data handling | Correlate company, Agent, duty/run, fencing token, action, destination order/fill and booking receipt. Report the last completed step, reason and next owner; absence of a receipt is not success. Log identifiers, revisions, timing and dispositions; **never log hidden model reasoning, secrets or raw private Desk contents**. Context compaction and tool-output offloading must **never evict open-effect receipts or active grant checks**. Diagnostic logs may expire; they must not be the only copy of a receipt needed to settle a duty or the books. |
-| Dependencies and code quality | At first use or upgrade, the adapter owner verifies the pinned release's public interface and runs the smallest contract test against it. A fixture verifies the consumer, not the installed SDK. Reuse the company interface across paper, replay and authorized external modes, not the destination binding or assumptions about fills. Do not add a framework for a hypothetical second deployment. |
+## 5. Retired Pre-v2 Mechanisms & Architectural Replacements
 
-**Review the change, not a universal checklist.** For each unit, name the changed owner and consumer, one invariant it must preserve, and the observation that would disprove it. A schema or public-contract change also names its compatibility path. Reuse the owning spec and PR; do not create a parallel design record.
+Consolidating isolation, repository custody, secret custody, and ingress into five pluggable infrastructure ports permanently retires legacy host-coupled mechanisms:
 
-**Order of proof:** deterministic CI checks the changed transition; the integrated [first-trade Goal](flow-delivery/goal-01-04.md) additionally needs one actual Agent request → independent paper fill → booked position on the same candidate. Subsequent shifts and fault recovery, measured net return, then comparison with the incumbent and separate RSI evaluation stay in their [own milestones](development-roadmap.md). A green test or profitable trade alone proves none of those later claims.
+| Retired Pre-v2 Mechanism | Authoritative v2 Replacement | Governing ADR |
+|---|---|---|
+| Per-run `AF_UNIX` `UdsGatewayBridgeServer` & `mcp_bridge.py` stdio relay | Single per-instance Unified ASGI Ingress (`gateway_http.py`: `/v1/gateway/*`, `/mcp`, `/v1/llm/*`) | `ADR-05` |
+| Per-adapter OS confinement (Seatbelt `.sb` generation, `_UdsToTcpRelayServer` in `gemini_cli.py`, TOML path restrictions in `codex_cli.py`) | Kernel-enforced `SandboxRuntime` (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback) | `ADR-03` |
+| `.harness/` nested inside `/desk` & `.harness/versions/` file-copy snapshots | Physical `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<id>/`) + remote Git `RepoStore` (`rollback(target_sha)`) | `ADR-04` |
+| Hardcoded `~/Library/Application Support/Sourdough` & global OS Keychain service name | Mounted `SOURDOUGH_DATA_DIR` (`/data`) + pluggable `SecretStore` (`/run/secrets/*`, Env, Scoped Keychain, KMS) | `ADR-02`, `ADR-06` |
+| Custom userspace filesystem policing, `scope_manifest.json`, quarantine folders, or polling watchdogs | Kernel/container confinement in `SandboxRuntime` + Single-Writer `/desk` + `RepoMountSpec.access = "ro"` when restricted | `ADR-03`, `ADR-04` |
+| Monolithic `52`-table v1 schema, `WorkKernel`, `DutyRegistry`, `work_items`/`work_runs`, and `NautilusTrader` host coupling | 7-Primitive / 16-`STRICT`-table Core Company OS (`inbox`, `timer`, `event`, `subscription`, `gateway_call`) + declarative `DomainPlugin` packs | `ADR-01` |

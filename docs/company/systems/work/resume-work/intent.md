@@ -1,6 +1,6 @@
 # Recover a due or interrupted shift
 
-Design draft · [Work and Agent communication](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Work and Agent communication](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Detect interruption and continue](../../../../capabilities.md#continuity).
 

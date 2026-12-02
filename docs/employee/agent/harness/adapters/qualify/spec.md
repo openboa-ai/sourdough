@@ -1,35 +1,37 @@
-# Qualify distinct Agents on different runtimes
+# Qualify Distinct Agents Across Conforming Adapters
 
-Design draft · Verification **UNRUN** · Responsible component: Runtime integration
+Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Runtime Integration Qualification` (`src/sourdough/agent/`)
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §9, §10`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
-## Boundary and dependencies
+---
 
-Input contracts: [adapters/register](../register/spec.md) · [execute/tool-turn](../../execute/tool-turn/spec.md) · [accepted duty handoff](../../../../../company/systems/work/collaborate/handoff/spec.md).
+## 1. Objective & Architectural Rationale
+- **Objective:** Prove independently that each registered adapter conforms to the 10-step Shift protocol, preserves distinct `Agent` identities across handoffs, respects `ShiftToken` fencing, and reports cost coverage truthfully.
+- **Forces & Rejected Alternatives:** Treating static documentation or offline mock tests as proof of real CLI/API adapter compatibility masks consent prompts, broken MCP auth headers, or unnormalized usage accounting until production shifts fail.
+- **Decision:** Separate qualification into three explicit, non-substitutable tiers ([Harness Protocol §5](../../protocol.md#5-qualification-ladder)): offline contract conformance (`$0` CI via `tests/fakes/`), live isolated sandbox canaries (`OpenShell` / `Docker`), and live model-backed continuity including cross-Agent handoff.
+- **Consequences & Trade-Offs:** Only empirically observed `(adapter, provider, model, sandbox_runtime)` bindings may be marked qualified; missing usage telemetry stays `unknown`, never coerced to zero.
 
-## Design decision and review
+---
 
-Normalize lifecycle, usage and typed tool events without normalizing away actor identity. Qualify profiles independently. Reopening A on its pinned profile is recovery; moving a company duty to B is a recorded handoff.
+## 2. Input Contracts
+- [adapters/register](../register/spec.md) · [execute/tool-turn](../../execute/tool-turn/spec.md) · [collaborate/handoff](../../../../../company/systems/work/collaborate/handoff/spec.md).
 
-**Concern for the responsible component:** Registering a local or remote adapter is not evidence that it can perform the duty. Unsupported capability means ineligible for the requested job.
+---
 
-## Functional and quality requirements
+## 3. Normative Requirements
+- `REQ-ADP-QUAL-01`: Qualification results MUST record `offline_conformance`, `live_sandbox_canary`, `live_model_shift`, and `cross_agent_handoff` as separate boolean/structured dispositions; passing one tier MUST NOT imply another.
+- `REQ-ADP-QUAL-02`: Replaying a stale `ShiftToken` or obsolete `fencing_token` callback from `Agent A` after shift completion or handoff to `Agent B` MUST return `HTTP 401` or `run_fenced` with zero state mutations.
+- `REQ-ADP-QUAL-03`: Unreported provider token or cost usage MUST be recorded as `unknown`, NEVER normalized to `0`.
+- `REQ-ADP-QUAL-04`: A model narrative claiming an external action occurred MUST NOT be accepted as evidence without a persisted `CompanyGateway` (`gateway_call`) receipt.
 
-- **FR.** Report fixture compatibility, actual execution on each profile and explicit succession as separate results. Record both Agent IDs, profile references, original effect IDs and accepted work ownership.
-- **NFR.** A provider timeout or a new session cannot reissue an unknown effect. Recover the company receipt first; mark unavailable usage unknown, never zero.
+---
 
-## Acceptance and independent evidence
+## 4. Falsifiable Acceptance Criteria
 
-| Case | Setup, action and expected observation |
-| --- | --- |
-| Normal | Create A and B on distinct qualified runtime/model profiles. Observe A’s real tool call. Fence its work claim, transfer an outstanding duty with scoped references, and observe B accept it under B’s own grant. History still credits A; no order is submitted twice. |
-| Failure or contention | Attempt to launch A on B’s profile, replay A’s callback after fencing, or open A’s private desk as B. Expect denial, zero unauthorized effects and no copied grants. If handoff is incomplete the company retains a visible duty. |
+| Case | Setup, Action & Expected Verification Oracle |
+|---|---|
+| **Distinct-Agent Handoff** | Provision `Agent A` and `Agent B` on distinct qualified profiles. Observe `Agent A` execute an authorized Gateway action, fence `A`'s lease, transfer an open duty to `B`, and observe `B` accept under `B`'s own Grant. Verify attribution preserves `A`'s historical work and zero duplicate external effects occur. |
+| **Fencing & Cross-Profile Denial** | Attempt to launch `Agent A` on `Agent B`'s profile, replay `A`'s revoked `ShiftToken`, or open `A`'s `/desk` repo as `B`. Verify fail-closed denial (`401`/`403`), zero mutations, and zero copied Grants. |
 
-## Operations and change review
-
-**Oracle:** Grade contract fixtures, each actual runtime and actual cross-runtime handover separately. Only observed configurations can be advertised as supported.
-
-For delivery, attach the normal and adverse observations to the tested revision and keep unresolved evidence visible.
-
-Run the [common discrimination tests](../../protocol.md#qualification-ladder-and-delivery-order) on each adapter revision. Qualify one genuine runtime first; a second is required only for a portability claim, not the first trading demo. Retain separate outcomes for conformance, actual single-runtime behavior, observed distinct-Agent handoff and cost coverage.
+**Independent Oracle:** Join `StateStore` (`gateway_call`, `inbox`, `journal`), `RepoStore` commits, and `ShiftTokenRegistry` denial telemetry by `(agent_id, run_id, fencing_token)`.

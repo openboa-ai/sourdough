@@ -2,7 +2,7 @@
 
 Design draft · Verification **UNRUN** · Responsible component: Quant performance service
 
-[Feature intent](../intent.md) · [MVP map](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
+[Feature intent](../intent.md) · [Documentation Index](../../../../../../README.md) · [SDLC handoff](../../../../../../engineering/lifecycle.md)
 
 ## Boundary and dependencies
 
@@ -12,7 +12,7 @@ Input contracts: [fund-economics/close-period](../close-period/spec.md) · [acco
 
 ## Design decision and review
 
-Use time-weighted return (TWR) for the proposed synthetic MVP, not a balance delta or profit divided by a convenient balance. Value immediately before and after every external flow in deterministic event order. For each flow-free interval r = ending pre-flow NAV / starting post-flow NAV − 1; geometrically link (1+r) across intervals and adjacent reporting periods, subtracting one at the end. No averaging of percentages.
+Use time-weighted return (TWR) for the initial synthetic paper evaluation, not a balance delta or profit divided by a convenient balance. Value immediately before and after every external flow in deterministic event order. For each flow-free interval r = ending pre-flow NAV / starting post-flow NAV − 1; geometrically link (1+r) across intervals and adjacent reporting periods, subtracting one at the end. No averaging of percentages.
 
 **Concern for the responsible component:** A fee already included in a mark or receipt must not be subtracted again. Apply the same policy across periods; source correction invalidates dependent cumulative revisions. This is a product measurement convention, not a compliance claim.
 

@@ -1,129 +1,157 @@
-# Company and Employee: eight architecture views
+# Sourdough Architecture Atlas: Eight Views
 
-[Business hierarchy](README.md#system-hierarchy) · [Situation catalog](capabilities.md) · [Worked paper-fund example](acceptance/hired-agent-continuity/paper-walkthrough.md)
+Document Class: **Normative Architecture Views (v2)** · [System Specification (`SPEC.md`)](SPEC.md) · [Documentation Index](README.md#system-hierarchy) · [Capability Catalog](capabilities.md) · [Worked Paper-Fund Walkthrough](acceptance/hired-agent-continuity/paper-walkthrough.md)
 
-Read each situation at three levels: **Company and Employee** describe who is responsible and what must remain true; **company systems and Agent** implement those responsibilities; **business profiles and fixtures** supply specialized rules and observations. The eight views below are lenses on the same model, not eight additional layers.
+Each operational scenario MUST be analyzed at three distinct strata: **Domain Semantics** (`Company` and `Employee` accountability), **Platform Systems** (Core Company OS and `Agent` execution planes), and **Optional Business Domains & Verification Fixtures** (pluggable `DomainPlugin` rules and test oracles). The eight views below represent analytical lenses over one authoritative specification ([SPEC.md](SPEC.md)), not separate requirement owners.
 
-## Company model
+---
 
-**1 · Meaning.** The company owns the mandate, assets and outstanding obligations. An employee exercises judgment and answers for accepted duties. Neither is defined by the software that runs it.
+## 1. Meaning View — Organizational Semantics
+
+The `Company` permanently owns the `Charter`, assets, accounting books, and external obligations. An `Employee` (`Agent`) accepts duties, exercises judgment within delegated authority, and answers for outcomes. Neither is defined by ephemeral compute infrastructure.
 
 ```mermaid
 flowchart TD
-    Board["Board"] -->|sets standing mandate| Company["Company"]
-    Company -->|employs and delegates to| Employee["Employee"]
-    Company -->|operates through| Systems["Company systems"]
-    Employee -->|realized in software by| Agent["Agent"]
-    Agent -->|uses scoped company interfaces| Systems
-    Profile["Optional business profile"] -->|specializes selected operations| Systems
+    Board["Board (Human Governance)"] -->|"establishes Charter & Grants"| Company["Company (Domain Core)"]
+    Company -->|"employs & delegates to"| Employee["Employee"]
+    Company -->|"enforces policy via"| Systems["Control Plane (Core Company OS)"]
+    Employee -->|"realized in software by"| Agent["Agent (Pinned Execution Profile)"]
+    Agent -->|"invokes mediated capabilities"| Systems
+    Domain["Optional DomainPlugin (e.g., trading)"] -->|"attaches declarative schemas & actions"| Systems
 ```
 
-## Business capabilities
+---
 
-**2 · Situations.** An unmet obligation creates a choice, not an automatic hire or operation. Other situations, such as learning, retirement or reporting, can start independently; the [catalog](capabilities.md) maps every feature.
+## 2. Capability View — Operational Situations
+
+An unmet organizational obligation yields a bounded decision rather than an automatic hire or external mutation. Every situation maps to an owning specification in the [Capability Catalog](capabilities.md).
 
 ```mermaid
 flowchart TD
-    Need["Company need or employee observation"] --> Choice{"Who should act?"}
-    Choice -->|existing capacity| Assign["Offer or select a duty"]
-    Choice -->|capacity missing| Staff["Compare staffing alternatives"]
+    Need["Company event, timer, or employee observation"] --> Choice{"Capacity & authority evaluation"}
+    Choice -->|"existing capacity"| Assign["Claim or route Inbox duty"]
+    Choice -->|"capacity deficit"| Staff["Evaluate staffing options (do, automate, hire)"]
     Staff --> Assign
-    Choice -->|not warranted now| Defer["Record reason and next review"]
-    Assign --> Judge["Employee examines evidence"]
-    Judge --> Result["Produce work, request a change, hand off or wait"]
+    Choice -->|"inaction justified"| Defer["Record disposition & arm follow-up Timer"]
+    Assign --> Judge["Employee shift examines evidence"]
+    Judge --> Result["Produce artifact, invoke Gateway effect, hand off, or wait"]
 ```
 
-## Decision and write authority
+---
 
-**3 · Authority.** Business authorship is not write authority over a resource. The employee can recommend a change; a named system must decide whether to admit it.
+## 3. Authority View — Admission & Write Control
+
+Authorship of a proposal or narrative NEVER confers write authority. Every state mutation and external effect MUST pass through the 5-stage `CompanyGateway` (`Auth/Fencing/Idempotency` -> `Pause` -> `Single-Grant RBAC` -> `Scrubbing/Budget` -> `ACID Commit or Outbox`).
 
 ```mermaid
 flowchart LR
-    Company["Company mandate"] --> Grant["Authority: current scoped grant"]
-    Employee["Employee"] -->|accepts| Duty["Work: accountable duty"]
-    Employee -->|authors| Decision["Decision or work product"]
-    Grant --> Gate["Owning system: admission"]
-    Decision -->|only if an effect is needed| Gate
-    Gate -->|denied or committed| Record["Authoritative disposition"]
+    Charter["Company Charter & Grants"] --> Gate["Plane 1: CompanyGateway (5-Stage Admission)"]
+    Pause["Pause State (Fail-Closed)"] --> Gate
+    Employee["Employee Shift (Bearer ShiftToken)"] -->|"proposes action"| Gate
+    Gate -->|"denied"| Audit["Authoritative Denial Receipt"]
+    Gate -->|"admitted"| Record["ACID StateStore Commit or Boundary A/B/C Outbox"]
 ```
 
-## Logical components and interfaces
+---
 
-**4 · Software.** Company systems expose work, resource and authority contracts. The employee is implemented by an Agent, not by a session, tool, or provider. The optional client consumes service contracts, not vice versa.
+## 4. Software View — Four Planes & Five Infrastructure Ports
+
+Logical software boundaries isolate trusted Control Plane custody (Plane 1) from untrusted employee execution (Plane 3) across an authenticated network boundary (`ADR-01`, `ADR-03`, `ADR-05`).
 
 ```mermaid
 flowchart TD
-    Work["Company Work"] -->|claimed duty| Harness["Agent Harness"]
-    Config["Bound Agent configuration"] --> Harness
-    Desk["Agent Desk and approved methods"] --> Harness
-    Harness <-->|scoped turn and tool requests| Runtime["Assigned runtime"]
-    Harness -->|request under current grant| Owner["Owning company or profile system"]
-    Owner -->|only when external access is needed| Connector["Resource connector"]
-    UI["Optional client"] -->|query or explicit command| API["Service APIs"]
+    Core["Plane 1: Control Plane (sourdough-server)\nStateStore · CompanyGateway · SecretStore · RuntimeConfig · Unified ASGI Ingress"]
+    Orch["Plane 2: Orchestration Plane\nCompanyDispatcher + AgentRunner (DB-Free Contracts)"]
+    Sbx["Plane 3: Execution Plane (SandboxRuntime)\nOpenShell (Default) | Docker OCI | Cloud Sandbox"]
+    Repo["Plane 4: Repository Plane (RepoStore)\nGitHub (Default) | GenericGit | Cloud Artifacts"]
+    Ext["Secret-less Connectors & DomainPlugins"]
+    Client["Optional Board Client SPA (Decoupled Presentation Tier)"]
+
+    Core <-->|"Work Lease & ShiftToken Lifecycle"| Orch
+    Orch -->|"Control RPC (gRPC / OCI API / Cloud HTTP)"| Sbx
+    Sbx -->|"HTTP/HTTPS + Bearer ShiftToken\n(/v1/gateway/*, /mcp, /v1/llm/*)"| Core
+    Sbx -.->|"git fetch / commit / push (Env-Only GIT_CONFIG_*)"| Repo
+    Core -->|"Boundary B Dispatch (MaskedSecret)"| Ext
+    Client -.->|"Versioned Control Plane API (config.get/patch, Projections, Commands)"| Core
 ```
 
-## Session recovery versus succession
+---
 
-**5 · Behavior.** The same duty can be resumed; a later duty is not a retry. When the worker changes, responsibility transfers only on an authorized handoff.
+## 5. Behavior View — Shift Recovery vs. Succession
+
+Resuming an interrupted shift on the same `Agent` binding differs fundamentally from transferring accountability to a successor `Agent`. Obsolete leases and tokens MUST be fenced monotonically (`fencing_token++`, empty `ShiftTokenRegistry`) before any retry executes.
 
 ```mermaid
 flowchart TD
-    Due["Need or due condition"] --> Claim["Accept or claim duty"]
-    Claim --> Choice["Judge available evidence"]
-    Choice --> Saved["Record disposition and next responsibility"]
-    Saved --> Later["Distinct later duty when due"]
-    Claim -->|interruption| Restore["Recover original facts and fence stale claim"]
-    Restore -->|original Agent and binding| Claim
-    Restore -->|unavailable| Transfer["Keep owner pending or offer explicit handoff"]
-    Transfer -->|successor accepts| New["Different employee, retained attribution"]
+    Due["Due Event in Actor Inbox"] --> Claim["Atomic Work Lease + fencing_token++"]
+    Claim --> Exec["Isolated Shift in SandboxRuntime"]
+    Exec -->|"normal exit"| Sync["sync_back (/desk Git commit/push) + Settle Ledger & FTS5"]
+    Sync --> Later["Subsequent Distinct Shift When Due"]
+    Exec -->|"Pause / crash / timeout"| Fence["Revoke ShiftToken + ExecHandle.kill() + Startup Reconciliation"]
+    Fence -->|"original Agent binding active"| Claim
+    Fence -->|"original Agent retired/unavailable"| Handoff["Explicit Recorded Handoff to Eligible Successor"]
+    Handoff --> New["Distinct Agent Identity, Retained Historical Attribution"]
 ```
 
-## Records and lineage
+---
 
-**6 · Information.** Stable references explain a result without copying an employee's private desk. There need not be a remote action. The owner of a specialized record interprets its contents; Work holds the reference.
+## 6. Information View — Authoritative Lineage & Derived Read-Models
+
+Every authoritative fact has one writer (`StateStore` for Core/Domain records; `RepoStore` `commit_sha` for `/desk` and `/workspace`). `MemoryIndex` (SQLite FTS5) and Control Plane projections are non-authoritative derived read-models.
 
 ```mermaid
 flowchart TD
-    Mandate["Mandate and grant revision"] --> Duty["Duty, employee and generation"]
-    Input["Available evidence and revision"] --> Decision["Employee decision and reasons"]
-    Duty --> Decision
-    Decision --> Result["Work product, effect receipt or reason for waiting"]
-    Result --> Later["Later duty and fresh decision"]
-    Decision -->|next condition| Later
-    Result --> Read["Authorized projection with source coverage"]
+    Auth["Charter, Grant Revision & Fencing Token"] --> Shift["Shift Record (run_id, agent_id, inbox batch)"]
+    Inputs["Point-in-Time Evidence & /desk commit_sha"] --> Decision["Shift Decision & Tool Calls (gateway_call)"]
+    Shift --> Decision
+    Decision --> Effects["Committed /desk SHA, Ledger Journal, External Outbox Receipt"]
+    Effects --> Derived["CQRS Derived Read-Models (FTS5 MemoryIndex & Control Plane Projections)"]
+    Effects --> Next["Next Armed Timer / Follow-Up Shift"]
 ```
 
-## Local fault boundaries
+---
 
-**7 · Deployment.** The employee is not a process. Losing a turn, losing the service, losing the store and retiring an employee have different recovery owners. External systems have independent truth only where the duty actually uses one.
+## 7. Deployment View — Immutable OCI Packaging & Fault Boundaries
+
+Sourdough ships as **Immutable OCI Artifacts** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **Externalized Configuration** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, `SecretStore` binding, ingress port/route, `instance_id` sandbox scope) enforcing **Zero Ambient Host State** and **Multi-Instance Isolation** (`ADR-02`).
 
 ```mermaid
 flowchart LR
-    Sup["Product supervisor"] -->|relaunches| Service["Company service process"]
-    Service --> Store[("Durable company store")]
-    Service <-->|bounded turn| Runtime["Agent runtime"]
-    Service <-->|optional connector| Resource["Independently owned resource"]
-    Client["Optional client"] -.->|no operating dependency| Service
+  subgraph HOST["Single Host (Docker Compose) or Cluster (Kubernetes / Cloud IaC)"]
+    subgraph INST["Deployed Instance (Scoped by instance_id)"]
+      CP["sourdough-server Container\nPlane 1 + Embedded Plane 2\nMounted /data Volume & /run/secrets/*"]
+      SBX["SandboxRuntime Daemon / Cluster\nOpenShell (Default) | Docker | Cloud"]
+      AGENT["sourdough-agent Container\nRead-Only Root · Non-Root · Default-Deny L7 Egress"]
+      CP -->|"Control RPC"| SBX
+      SBX --- AGENT
+      AGENT -->|"HTTPS / Local Ingress + Bearer ShiftToken"| CP
+    end
+  end
+  GIT["Remote RepoStore (GitHub Default)"]
+  EXT["External Venues & Connectors"]
+  UI["Optional Board Client (Zero Runtime Dependency)"]
+
+  AGENT -.->|"Ephemeral Env-Only Git Auth"| GIT
+  CP -->|"MaskedSecret-Injected Calls"| EXT
+  UI -.->|"Versioned Control Plane API"| CP
 ```
 
-## Quality scenarios
+Crash domains remain cleanly separated:
+- **Execution Plane failure:** Container exit or cgroup OOM kills only the sandbox; Control Plane revokes `ShiftToken`, settles failure, and preserves authoritative `StateStore` and prior `RepoStore` commits.
+- **Control Plane restart:** Empty in-memory `ShiftTokenRegistry` invalidates 100% of pre-crash tokens; `reclaim_expired_runs()` increments `fencing_token`; `SandboxRuntime.reconcile_instance(instance_id)` cancels orphaned executions and deletes leaked ephemeral sandboxes strictly within the instance's scope.
+- **Sibling instance teardown:** Because volumes, secrets, ingress bindings, repository targets, and `instance_id` labels are disjoint, destroying instance `B` produces zero observable effect on instance `A`.
 
-**8 · Evidence.** Select a situation first, then choose its oracle and failure cut. A staffing test needs proof of first-duty acceptance; an advisory duty can succeed with zero external writes. Outcome evidence must come from the record owner, not the Agent's narrative or the UI.
+---
+
+## 8. Verification View — Falsifiable Evidence Oracles
+
+Verification MUST bind a situation to an independent authoritative oracle rather than model transcripts, process exit codes, or rendered UI state ([SPEC.md §10](SPEC.md#10-falsifiable-qualification-matrix--phased-delivery)).
 
 ```mermaid
 flowchart LR
-    Situation["Business situation and allowed alternatives"] --> Invariant["Named owner and invariant"]
-    Invariant --> Test["Binding: fixture, oracle and observation window"]
-    Test --> Observation["Actual action or justified inaction"]
-    Observation --> Compare{"Independent evidence matches?"}
-    Compare -->|yes| Scoped["Pass for this binding only"]
-    Compare -->|missing or contradictory| Gap["Incomplete or failed with retained evidence"]
+    Req["Normative Requirement (REQ-* / Acceptance Spec)"] --> Bound["Binding: Offline Fake Double OR Live Isolated Canary"]
+    Bound --> Run["Execute Normal, Adverse, Concurrency & Crash Cases"]
+    Run --> Oracle{"Authoritative StateStore / RepoStore / External Oracle Matches?"}
+    Oracle -->|"yes"| Pass["Qualified Strictly for Tested Binding"]
+    Oracle -->|"no or missing signal"| Fail["Failed / Blocked With Retained Evidence"]
 ```
-
-## Follow one decision across views
-
-For example, when an employee leaves, the organizational change is the end of delegated responsibility. Authority owns the cutoff, Work owns any transfer, and Resources owns custody. The Agent's last process exit establishes none of them. Verify the effective cutoff, who accepted pending duties, and which assets remain accessible, using the [offboarding episode](acceptance/episodes.md#o1-offboarding).
-
-For a different question, compare the [generic newly hired employee continuity contract](acceptance/hired-agent-continuity/spec.md) with its [eight-view paper binding](acceptance/hired-agent-continuity/paper-walkthrough.md) and the separate [founder integration](acceptance/first-shift/spec.md#first-integration-run). A local assessment and an independently committed external action have different crash witnesses; the employee's obligation to use the verified result on a later duty is the same.
-
-These are design views, not observed product behavior.

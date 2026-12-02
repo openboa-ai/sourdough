@@ -1,6 +1,6 @@
 # Bind the fund to its simulated account
 
-Design draft · [Trade execution, market risk and venues](../README.md) · [Company MVP map](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Design draft · [Trade execution, market risk and venues](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
 Business situation: [Authorize and resolve an effect](../../../../../capabilities.md#effects).
 

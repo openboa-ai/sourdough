@@ -1,6 +1,6 @@
 # Inspect what the company actually did
 
-Design draft · [Positions, fund performance and investment reporting](../README.md) · [Company MVP map](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Design draft · [Positions, fund performance and investment reporting](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
 Business situation: [Explain what happened](../../../../../capabilities.md#accountability).
 

@@ -1,42 +1,30 @@
-# Development lifecycle for the Sourdough design set
+# Engineering Delivery Lifecycle
 
-Status: proposed process for these changes. This page owns the shared handoff. Each [feature](../README.md) provides its intent, scoped change, test oracle and operating signal. These are development controls. Board approval of ordinary Agent work or individual simulated trades is outside this workflow.
+Document Class: **Normative Process Contract (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Design Conventions](../conventions.md) · [Documentation Index](../README.md)
 
-## Handoff by stage
+This document defines the mandatory specification, implementation, verification, and release controls for Sourdough engineering changes. These controls govern software delivery; routine autonomous company operations and bounded paper shifts execute unattended without engineering sign-off.
 
-This matrix applies to the product intent, first integration and every linked feature/change. Draft origin: product-owner request; drafted with a coding assistant on 2026-11-20. No reviewer acceptance, delivery permission or third-party compliance certification is claimed. The product owner can correct each intent before accepting its spec. Repository protections apply at every stage.
+---
 
-| Stage and practice | Application to each change | Evidence and responsibility |
-| --- | --- | --- |
-| Plan · capture the desired outcome | Use the feature's intent, affected actors, objective, constraints, excluded scope and observable outcome. | Product owner records the exact reviewed revision and decision or a reason to revise. |
-| Design · combine requirements and design | Link one change to its intent. Specify interface, authority, durability, failures, alternatives, NFR and acceptance. Flag incompatible policies before dependent work. | Spec reviewer records accepted revision, open issues, affected owners and allowed scope. The intent/spec pair and this process identify the applicable guidance. |
-| Build · plan against the accepted spec | Prepare a scoped implementation plan with entry point, paths, dependency order, highest-risk seam, tests and fallback. Describe any new decision. | Implementation owner attaches the reviewed plan to the change record before dependent code edits. |
-| Build · project instructions | Point implementers to project instructions, contribution rules, normal entry points and adjacent accepted contracts. Keep durable requirements in their owning spec. | Record checkout revision and effective guidance in the change record. Use the repository's existing instruction mechanism. |
-| Build · reusable skills | Package a repeated procedure only when its inputs, permissions and expected output are known. Test and version the skill independently. | Owner records applied skill versions or that no special skill was required. Financial authority stays server-enforced. |
-| Build · parallel work | Let independent owners implement adapter, domain and UI contracts in separate workspaces. Name one owner for the connected outcome. | Each assignment names touched paths, example data and dependency. The integration owner supplies the same-company actual trace. |
-| Test · close the feedback loop | Run the spec's positive and adverse cases from normal entry points, compare against independent expected values, inspect failures and rerun on the actual candidate. | Test owner records build, fixture, commands, expectations, observations and unrun branches. UI changes also retain running-screen evidence. |
-| Test · continuous evaluation | Re-run affected regression and held-out judgment cases when prompts, model, grants, skills, tools or harness change. Keep baseline and candidate budgets comparable. | CI runs deterministic checks. Run authorized real-runtime evaluations separately if CI lacks consent or budget. Link both records and retain failed attempts. |
-| Deploy · independent change review | Request AI-assisted diff review on each candidate PR; keep required independent human review, especially for financial effects, authority, credentials and release controls. | PR owner records findings, dispositions, actual candidate revision and existing required checks. A missed or unavailable reviewer is not a pass. |
-| Deploy · enforcement at sensitive actions | Use the effective repository protections and explicit service permissions. Review changes to controls and risky actions at the proper authority boundary. | Record what enforced the decision and its receipt. A prompt or a proposed hook is not proof that enforcement ran. |
-| Deploy · delivery and rollback | Qualify the approved build in its scoped environment, check required CI and post-merge behavior. Identify rollback revision, custody of outstanding work and expected observation after rollback. | Delivery owner records actual target, artifact and observed outcome. Publishing, testnet access and live trading require their own authority. |
-| Maintain · feed observations back | Track the signal named in each spec. On breach contain the affected scope, retain source evidence, assign investigation and open or amend a linked intent. | Incident owner records actual impact, last good revision, recovery evidence and a regression case. Recurring scans or on-call automation need scoped access and ownership. |
+## 1. Stage-Gated Delivery Controls
 
-## Review checklist
+Every substantive engineering change MUST progress through explicit, evidence-linked stages:
 
-A feature is ready to plan when a reviewer can reproduce its normal, denied and recovery outcomes from the named inputs and state who owns the open obligation. Before implementing, record the author, date, intent/spec revisions, relevant generation or review inputs, unresolved concerns and the acceptance decision. In implementation and delivery records use exact revisions, reviewer, check results, environment and evidence links. Track time to reviewed intent/spec, late requirement changes, regressions found before delivery, and time from incident to verified recovery without substituting these measures for product acceptance.
+| Stage | Normative Requirement | Required Artifact & Accountability |
+|---|---|---|
+| **1. Intent & Boundary Definition** | Capture organizational objective, affected actors/planes, authority and data boundaries, excluded scope, and falsifiable acceptance criteria. | Reviewed `intent.md` or update to [SPEC.md](../SPEC.md) with explicit disposition recorded prior to dependent code edits. |
+| **2. Specification & ADR Review** | Document interface contracts, RFC 2119 invariants, ADR rationale (`Objective` -> `Forces & Rejected Alternatives` -> `Decision` -> `Consequences & Trade-Offs`), failure/recovery semantics, and independent acceptance oracles. | Accepted `spec.md` linked to its owning intent and requirements (`REQ-*`). Boundary regressions MUST return to specification review before implementation. |
+| **3. Scoped Implementation Planning** | Define entry points, package dependency compliance ([Implementation Architecture §2](implementation-architecture.md#2-package-dependency--boundary-enforcement)), migration/compatibility handling, verification stubs, and rollback path. | Reviewed implementation plan mapped to exact repository paths and verification targets. |
+| **4. Isolated Implementation & Supply-Chain Discipline** | Execute changes in an isolated worktree without polluting unrelated work. Any dependency change MUST regenerate hash-pinned `requirements-dev.lock` and keep optional SDK imports lazy. | Clean topic branch conforming to repository naming and hygiene checks (`ruff`, `gitleaks`, hash-verified lockfile). |
+| **5. Deterministic & Live Verification** | Execute offline contract tests (`$0` CI via `tests/fakes/`) covering normal, denied, concurrency, and crash-recovery branches. Run live sandbox or model-backed canaries separately under explicit budget ceilings. | Recorded candidate SHA, exact commands, expected vs. observed outcomes, and explicit disclosure of any unrun verification tiers. |
+| **6. Independent Change Review & Release** | Verify required CI gates and independent review—mandatory for authority, secret custody, sandbox isolation, financial accounting, and release packaging changes. | Merged PR with exact verified head SHA, rollback target, and observed post-deployment signal. |
+| **7. Post-Delivery Observation & Incident Feedback** | Compare operational telemetry against expected invariants. On breach, contain the affected scope, retain authoritative evidence, add a regression test, and amend the owning specification if boundaries changed. | Incident record linking root cause, containment, regression coverage, and corrective change. |
 
-Use scoped, bounded development permissions; retain existing protections for releases and credentials. New automation, provider spend, production activation or a paid dependency needs its own authority. A review draft carries no implementation acceptance, CI, provider execution or deployment receipt. All feature verification starts **UNRUN**.
+---
 
-## Change record for each spec
+## 2. Evidence & Non-Substitution Rules
 
-Use the owning domain, feature and unit as the change key. Link intent, spec, implementation, tests and acceptance by their current repository paths. FR and NFR identify the requirements; Normal and Failure identify the independent cases. Refer to the [conventions](../conventions.md) and [glossary](../glossary.md) for canonical names. Cross-feature claims also need the [integrated demonstration](../README.md#integration-and-completion).
-
-| Checkpoint | Minimum entry to retain |
-| --- | --- |
-| Intent → spec | Product-owner disposition and exact revisions, design inputs and applicable brand/UX, security or financial constraints. Identify any skill and version actually used, or record none. The responsible component named in each spec owns its flagged concern. Record its resolution, owner or blocking dependency. |
-| Spec → build plan | Human product owner accepts the scope after consulting the relevant policy or technical owner. Record a read-only planning pass, proposed files, compatibility/migration, boundaries, dependency stubs, first failing test and rollback. Do not edit implementation on a draft. |
-| Plan → candidate | Pin instructions for the actual client, reusable skills and approved tools. Isolate parallel sessions; one owner assembles the working product. A worktree, hook or model cannot grant itself new authority. |
-| Candidate → release | Separate deterministic checks, held-out model evaluations and system observation. Record exact build, automated and human review, effective enforcement hook or equivalent protected gate, rollback test and deployment destination. A proposed AI review, hook, eval job or delivery pipeline is not an installed control. |
-| Release → next intent | Compare the spec's signal with its predeclared expected range on a real observation window. Link the incident, diagnosis, assigned owner, containment, recovery observation and resulting regression or new intent. Preserve unknowns and failed attempts. |
-
-For example, if a recovered fill is posted twice, the ledger owner contains new dependent risk and retains the two company entries and one venue fill. A corrective intent starts with that discrepancy. A fixed build is checked against the duplicate-delivery case, then the same-company crash run, before anyone claims recovery. The board neither manually repairs the books nor triggers the next shift.
+1. **Approval Is Not Execution:** Accepting a specification, merging a branch, or passing a build MUST NOT be reported as operational qualification.
+2. **Authoritative Oracles Only:** Acceptance claims MUST rely on authoritative records (`StateStore`, `RepoStore` commit lineage, kernel/sandbox exit observations, or independent external venue receipts)—never solely on model transcripts, exit code `0`, or rendered client UI.
+3. **Deterministic vs. Real-Runtime Separation:** Offline test doubles (`tests/fakes/`) verify structural and protocol invariants at `$0` CI cost. They MUST NOT be represented as live sandbox isolation or live model qualification.
+4. **Immutable Historical Records:** Published historical change records (`docs/engineering/flow-*/spec.md`) and baseline manifests (`baseline-v1.*.sha256`) MUST remain unmodified as historical provenance; new architectural authority flows strictly through v2 specifications.
