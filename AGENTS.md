@@ -1,8 +1,17 @@
-# Working on Sourdough
+# Working on Sourdough (Navigation Map)
 
-Write repository documentation in English. Use the [glossary](docs/glossary.md) for domain terms. The development model implements Sourdough; the employee Agent makes the trading decision. No development plugin is required.
+Write all repository documentation and code in English. Use the [Glossary](docs/glossary.md) for domain and systems terms. No development plugin is required.
 
-1. Read the [first Goal](docs/engineering/flow-delivery/goal-01-04.md), [roadmap](docs/engineering/development-roadmap.md) and the [owning spec](docs/engineering/work-packages.md) for the current change.
-2. Follow the [implementation and review guide](docs/engineering/flow-delivery/guide.md). Give each observable change its own PR; the flow Issue links the constituent PRs.
-3. Apply the [delivery contract](docs/engineering/flow-delivery/spec.md) and [contribution rules](CONTRIBUTING.md). Never infer permission, a product pass or delivery from a label, a branch or a green CI badge.
-4. When opening a ready PR authorized for delivery, request [automatic squash merge](docs/engineering/flow-delivery/guide.md#automatic-merge) rather than handing the merge button to the user.
+## Authoritative Entry Points
+
+1. **System Architecture & Ports:** [docs/SPEC.md](docs/SPEC.md) — Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`), `ADR-01`..`ADR-07`, 5 Pluggable Ports, `RuntimeConfig`, and 10-step Shift lifecycle.
+2. **Code Quality & Agentic SDLC Loop:** [docs/engineering/code-standards.md](docs/engineering/code-standards.md) — Acyclic package boundaries, Functional Core / Imperative Shell, `UnitOfWork`, 4 mechanical CI gates (`ruff`, strict typing, AST architecture guard, `pytest` + Port Contracts), deterministic vs. non-deterministic verification, and single-slice SDLC handoff discipline.
+3. **Package Layout & Dependencies:** [docs/engineering/implementation-architecture.md](docs/engineering/implementation-architecture.md) — `src/sourdough/` boundaries, `deploy/` one-command Compose / OCI packaging, and hash-locked dependencies.
+4. **Roadmap & Delivery Governance:** [docs/engineering/development-roadmap.md](docs/engineering/development-roadmap.md) · [docs/engineering/lifecycle.md](docs/engineering/lifecycle.md) · [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Working Rules
+
+- Confirm the scoped `spec.md` and `REQ-*` boundaries before mutating `src/`.
+- Never bypass CI gates, weaken rulesets, import database drivers (`sqlite3`/`sqlalchemy`) outside `foundation/storage/`, or mount raw credentials into Plane 2 sandboxes.
+- Treat agent prose and exit code `0` as unverified until backed by authoritative state transitions (`StateStore`, `RepoStore`, or external receipts).
+- Keep historical records (`docs/engineering/flow-*/spec.md`, `baseline-v1.*.sha256`) immutable.
