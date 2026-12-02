@@ -25,21 +25,21 @@ flowchart LR
   Board["Board (Human Principal)\nOptional Board Client / CLI"] <-->|"Versioned Control Plane API\n(Projections, Commands, config.get/patch)"| P1
   subgraph P1["Plane 1: Control Plane (sourdough-server — Single-Writer Control Plane)"]
     Core["Core Company OS + Shift Orchestration\nIdentity/RBAC/Pause · Gateway · Inbox · Dispatcher/Runner\nTimer & Event Bus · Interactions · Ledger"]
-    Ports["Pluggable Control-Plane Ports\n• StateStore (SQLite | Durable Actor | PostgreSQL)\n• SecretStore (/run/secrets | Env | KMS | Scoped Keychain)\n• RuntimeConfig (/data/config.json, CAS & RFC 7396)\n• Control Plane Proxy (/v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*)"]
+    Ports["Pluggable Control-Plane Ports\n• StateStore (SQLAlchemy 2.0 Core + Alembic: SQLite | PostgreSQL | Swappable Actor SQLite)\n• SecretStore (/run/secrets | Env | KMS | Scoped Keychain)\n• RuntimeConfig (/data/config.json, CAS & RFC 7396)\n• Control Plane Proxy (/v1/gateway/*, /mcp, /v1/llm/{provider}/*, /v1/git/*)"]
     Core --- Ports
   end
   P1 -->|"Control RPC (gRPC / OCI API / Cloud HTTP)"| P2["Plane 2: Execution Plane\n(SandboxRuntime: OpenShell Default | Docker OCI | Cloud)\nIsolated OCI Container (/desk, /workspace, /sdk — Default-Deny Egress)"]
   P2 -->|"Code Mode · MCP · LLM · Git Smart HTTP (/v1/git/*)\nEphemeral Bearer ShiftToken ONLY (Zero Secrets, Zero Direct Internet)"| P1
   P1 <-->|"Git Smart HTTP Upstream (SecretStore Auth) & PR Publish"| P3["Plane 3: Repository Plane\n(RepoStore: GitHub Default | GenericGit | Cloud Artifacts)"]
-  P1 -->|"Authorized MaskedSecret-Injected Calls"| Ext["External Services\n(Connectors & Domain Venues)"]
+  P1 -->|"Authorized MaskedSecret-Injected Calls"| Ext["External Zone\n(Connectors & Isolated Domain Execution Engines)"]
 ```
 
 | Architectural Surface | Authoritative Ownership | Isolation & Portability Invariant | Governing ADR |
 |---|---|---|---|
-| **Plane 1: Control Plane** | `StateStore`, 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, derived FTS5 `MemoryIndex`, `Shift Orchestration` (`CompanyDispatcher` + `AgentRunner`), and `Control Plane Proxy` (including `/v1/git/*` Git Proxy (Git Smart HTTP)). | `Single-Writer Control Plane` per deployed instance; identical locally and in the cloud. Mediates 100% of external service, LLM, and Git traffic; MUST NOT share host filesystems with Plane 2 or depend on an active Client. | `ADR-01`, `ADR-04`, `ADR-05`, `ADR-06` |
-| **Plane 2: Execution Plane** | Untrusted employee code, CLI tools, and Code Mode script execution inside kernel-isolated OCI containers/microVMs (`OpenShell` default, `Docker` OCI fallback, or cloud sandboxes). | Pure isolated sandbox with default-deny egress: zero host mounts, zero raw or upstream Git secrets, zero direct internet access, and strictly ONE L7 egress rule (`advertised_url` Ingress). Fails closed when unavailable. | `ADR-03`, `ADR-04` |
+| **Plane 1: Control Plane** | `StateStore` (`SQLAlchemy 2.0 Core + Alembic` or swappable actor store), 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, derived FTS5 `MemoryIndex`, `Shift Orchestration` (`CompanyDispatcher` + `AgentRunner`), and `Control Plane Proxy` (Code Mode, MCP, per-provider transparent LLM Proxy, and `/v1/git/*` Git Proxy). | `Single-Writer Control Plane` per deployed instance; identical locally and in the cloud. Mediates 100% of external service, LLM, and Git traffic; MUST NOT share host filesystems with Plane 2 or depend on an active Client. | `ADR-01`, `ADR-04`, `ADR-05`, `ADR-06` |
+| **Plane 2: Execution Plane** | Untrusted employee code, CLI-first coding agents (`Codex CLI`, `Claude Code`, `Gemini CLI`), and Code Mode script execution inside kernel-isolated OCI containers/microVMs (`OpenShell` default, `Docker` via restricted socket proxy, or cloud sandboxes). | Pure isolated sandbox with default-deny egress: zero host mounts, zero raw or upstream Git/LLM secrets, zero direct internet access, and strictly ONE L7 egress rule (`advertised_url`). Fails closed when unavailable. | `ADR-03`, `ADR-04` |
 | **Plane 3: Repository Plane** | Remote Git hosting (`GitHubRepoStore` default) for per-agent `/desk` and shared `/workspace` repositories. | Single Source of Truth for agent files; eliminates split-brain writes and enables compute-location-independent portability. | `ADR-04` |
-| **External Connectors & Domain Plugins** | Secret-less protocol `Connector` adapters and pure declarative `DomainPlugin` packs (`schema_pack`, `actions`, `skills`, `event_topics`, `projections`). | Zero RBAC logic, zero LLM loops, zero schedulers; receive single-consumption `MaskedSecret` strictly from `CompanyGateway` during Boundary B dispatch. | `ADR-01`, `ADR-06` |
+| **External Zone (Connectors, Plugins & Execution Engines)** | Secret-less protocol `Connector` adapters, pure declarative `DomainPlugin` packs, and isolated external domain execution engines (such as an external trading execution engine for the opt-in `trading` plugin). | Zero RBAC logic, zero LLM loops, zero schedulers, and zero imports inside Core Company OS; connectors receive single-consumption `MaskedSecret` strictly from `CompanyGateway` during Boundary B dispatch. | `ADR-01`, `ADR-06` |
 
 ---
 

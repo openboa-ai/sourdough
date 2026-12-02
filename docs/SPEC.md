@@ -89,12 +89,12 @@ flowchart TB
     subgraph P1["Plane 1: Control Plane (sourdough-server — Single-Writer Control Plane)"]
       CORE["Core Company OS (16 STRICT Tables + Opt-In Domain Packs)\nIdentity · RBAC · Pause · Outbox · Actor Inbox · Timers · Event Bus · Interactions · Ledger"]
       ORCH["Shift Orchestration Module (CompanyDispatcher + AgentRunner)\nInternal DB-Free Boundary · Lease, Token & Sandbox Lifecycle"]
-      STATE["Port 4: StateStore\nSQLite WAL/STRICT (/data/company.sqlite) | Durable Actor SQLite | PostgreSQL"]
+      STATE["Port 4: StateStore (Protocol)\nSQLAlchemy 2.0 Core + Alembic (SQLite WAL | PostgreSQL) | Swappable Durable Actor SQLite"]
       SECRETS["Port 5: SecretStore\nFileSecretStore (/run/secrets/*) | EnvSecretStore | Scoped Keychain | Cloud KMS"]
       CFG["RuntimeConfig (/data/config.json)\nPydantic v2 · base_hash CAS · RFC 7396 · replace_paths · SecretRef"]
       ASTATE["AgentStateDir (/data/state/agents/<agent_id>/)\nCanonical JSONL Sessions · Offloaded Logs · Consolidation Cursor (Never Mounted in Plane 2)"]
       FTS["Derived Search Index: MemoryIndex (FTS5)\nKeyed by (agent_id, indexed_commit_sha) · Updated Post-sync_back"]
-      INGRESS["Port 3: Control Plane Proxy (Single Port :8000 — ONLY Egress Endpoint Allowed for Plane 2)\n• /v1/gateway/{capabilities,describe,sdk,call}  [Code Mode RPC]\n• /mcp                                          [Streamable HTTP MCP: codemode | direct]\n• /v1/llm/*                                     [LLM Inference Proxy]\n• /v1/git/{desk|workspace}.git/*                [Git Proxy (Git Smart HTTP) + Ref Policy]\nAuth: In-Memory ShiftTokenRegistry (CSPRNG 256-bit, SHA-256 Digest, Constant-Time Verify)"]
+      INGRESS["Port 3: Control Plane Proxy (Single Port :8000 — ONLY Egress Endpoint Allowed for Plane 2)\n• /v1/gateway/{capabilities,describe,sdk,call}  [Code Mode RPC]\n• /mcp                                          [Streamable HTTP MCP: codemode | direct]\n• /v1/llm/{provider}/*                          [Transparent LLM Proxy: Subscription OAuth & API Keys]\n• /v1/git/{desk|workspace}.git/*                [Git Proxy (Git Smart HTTP) + Ref Policy]\nAuth: In-Memory ShiftTokenRegistry (CSPRNG 256-bit, SHA-256 Digest, Constant-Time Verify)"]
       CORE --- ORCH
       CORE --- STATE
       CORE --- SECRETS
@@ -105,12 +105,12 @@ flowchart TB
     end
 
     subgraph P2["Plane 2: Execution Plane — Isolated Sandbox (Default-Deny Egress) (Port 1: SandboxRuntime)"]
-      RT["OpenShellSandboxRuntime (Default: gRPC/Protobuf, Scoped Workspace)\nDockerSandboxRuntime (OCI Fallback) | Cloud Sandbox Backends"]
+      RT["OpenShellSandboxRuntime (Default: gRPC/Protobuf, Scoped Workspace)\nDockerSandboxRuntime (OCI Fallback via Restricted Socket Proxy) | Cloud Sandbox Backends"]
       subgraph BOX["Isolated OCI Sandbox (sourdough-agent — Zero Upstream Secrets, Zero Direct Internet)"]
         DESK["/desk (Git Working Tree — Harness Sync via /v1/git/desk.git)"]
         WS["/workspace (Shared Checkout — Native git CLI via /v1/git/workspace.git)"]
         SDK["/sdk (sourdough_client.py + capabilities.pyi)"]
-        AGENT["Employee Workload (CLI / Code-Mode Executor)"]
+        AGENT["Employee Workload (CLI-First Coding Agents | Optional Lightweight API Adapter)"]
         AGENT --- DESK
         AGENT --- WS
         AGENT --- SDK
@@ -123,7 +123,7 @@ flowchart TB
     REPO["GitHubRepoStore (Standard Default via githubkit)\nSwappable: GenericGit | Cloud Artifact Git | Opt-In LocalGit"]
   end
 
-  EXT["External Services (Connectors & Domain Venues)"]
+  EXT["External Zone (Secret-Less Connectors & Isolated Domain Execution Engines)"]
 
   ORCH -->|"Control RPC (gRPC / OCI API / Cloud HTTP)"| RT
   AGENT -->|"HTTP/HTTPS + Bearer ShiftToken to advertised_url ONLY\n(Code Mode · MCP · LLM · Git Smart HTTP — Single L7 Egress Rule)"| INGRESS
@@ -136,9 +136,13 @@ flowchart TB
 ## 4. Packaging, Storage Layout & Multi-Instance Isolation
 
 ### 4.1 Immutable Deployment Artifacts (`deploy/`)
-- `deploy/control-plane.Dockerfile` builds the immutable `sourdough-server` OCI image (Plane 1: Core Company OS, Shift Orchestration, and Control Plane Proxy).
-- `deploy/agent-sandbox.Dockerfile` builds the immutable `sourdough-agent` OCI image (Plane 2 portable workload container shared across `OpenShell`, `Docker`, Kubernetes, and managed cloud container runtimes).
-- `deploy/docker-compose.yml` and `deploy/.env.example` provide declarative single-host stack orchestration wiring persistent data volume, secret mounts, isolated bridge network, ingress port mapping, and sandbox runtime connectivity.
+- `deploy/control-plane.Dockerfile` builds the immutable `sourdough-server` OCI image (Plane 1: Core Company OS, Shift Orchestration, Alembic schema migrations, and Control Plane Proxy).
+- `deploy/agent-sandbox.Dockerfile` builds the immutable `sourdough-agent` OCI image (Plane 2 portable workload container pre-packaging supported coding agent CLIs, `git`, `python3`, and `/sdk`, shared across `OpenShell`, `Docker`, Kubernetes, and managed cloud container runtimes).
+- `deploy/docker-compose.yml` and `deploy/.env.example` provide **one-command local infrastructure provisioning** (`docker compose -f deploy/docker-compose.yml up -d`) wiring:
+  1. **Two strictly separated networks:** `sourdough_egress` (outbound internet permitted — Plane 1 only) and `sourdough_sandbox_internal` (`internal: true` — zero direct internet; Plane 2 sandboxes attach exclusively here with Plane 1 `:8000` as their sole reachable endpoint).
+  2. **Plane 1 (`sourdough-server`):** Mounted `SOURDOUGH_DATA_DIR=/data` volume, `/run/secrets/*` mounts, automatic schema migration on startup, and `/healthz` readiness healthcheck.
+  3. **Sandbox Backend:** Default `OpenShell` gateway (Docker driver) OR hardened `Docker` fallback via a **restricted Docker socket proxy sidecar** (`CONTAINERS`/`NETWORKS`/`IMAGES` only; `PRIVILEGED=0`, `VOLUMES=0`, `HOST=0` — raw `/var/run/docker.sock` MUST NOT be mounted directly into `sourdough-server`).
+  4. **Opt-In Compose Profiles:** `--profile postgres` (local PostgreSQL matching cloud deployments) and `--profile trading` (external isolated trading execution engine container in the External Zone, zero coupling to Core OS).
 
 ### 4.2 Mounted Data Volume Layout (`SOURDOUGH_DATA_DIR`, default `/data`)
 Control Plane processes MUST store all persistent local state strictly inside `SOURDOUGH_DATA_DIR` (`0o700`) and MUST NOT read or write ambient host directories (`~/Library/Application Support/Sourdough`, `~/.sourdough`, `/tmp/sourdough.sock`):
@@ -179,7 +183,7 @@ Sourdough retains its industry-neutral **7-Primitive Core Company OS** persisted
 | 4 | **Timer & Event Bus** | `timer`, `event`, `subscription` | Pure Event-first wake pipeline: one-shot `follow_up` and recurring `schedule` timers (with automatic Pause catch-up coalescing) publish `timer:due` to the append-only `event` log. `EventBus.route()` advances one `principal.last_event_seq` offset per agent, enforces anti-self-wake and `loop_depth < 6`, and routes `target_ids` or authorized stateless `subscription` matches (bare `*` prohibited) into `inbox`. |
 | 5 | **Interaction** | `channel`, `message`, `approval`, `artifact` | Unified `Message` stream (`channel.post` -> `message:posted`; DM auto-addressing & `@mention` extraction); governance-only `Approval` (`permission` JIT Grant + `board_approval` with `deferred_action`/`deferred_args` and `request_payload` echo on `approval:decided`); Copy-on-Publish `Artifact` with `owner_epoch` CAS transfer. |
 | 6 | **Ledger** | `journal` | Double-entry balanced accounting (`SUM(amount_minor) = 0` per `tx_id`) for inference spend, connector fees, capital, and settlements. |
-| 7 | **External Plugin** | `connector`, `domain_plugin` | Secret-less pure protocol `Connector` adapters receiving ephemeral `MaskedSecret` strictly from `CompanyGateway`; pure declarative `Domain` packs (`schema_pack`, `actions`, `skills`, `event_topics`, `projections`) with zero RBAC, zero LLM loops, and zero schedulers. |
+| 7 | **External Plugin** | `connector`, `domain_plugin` | Secret-less pure protocol `Connector` adapters receiving ephemeral `MaskedSecret` strictly from `CompanyGateway`; pure declarative `Domain` packs (`schema_pack`, `actions`, `skills`, `event_topics`, `projections`) with zero RBAC, zero LLM loops, and zero schedulers. Specialized domain execution engines (such as an isolated external trading engine for the opt-in `trading` plugin) run strictly in the **External Zone** as separate processes/containers behind `Connector` + Boundary A/B/C idempotency with zero imports or host coupling inside Core Company OS. |
 
 ---
 
@@ -189,13 +193,13 @@ All infrastructure implementations reside under `src/sourdough/runtime/` (plus `
 
 ### 6.1 Port Portability Matrix
 
-| Port | Default Packaged Stack | Distributed Edge / Durable-Actor Target | Kubernetes Cluster Target |
+| Port | Local Base (`Docker Compose`) | AWS EKS (`Kubernetes`) | Cloudflare (`Workers + Containers`) |
 |---|---|---|---|
-| **Port 1: `SandboxRuntime`** | `OpenShellSandboxRuntime` (`openshell` gRPC; `DockerSandboxRuntime` OCI fallback) | Managed Cloud OCI Sandbox Containers (`no-stdin` exec) | `OpenShellSandboxRuntime` (`cluster=<k8s-gateway>`) |
-| **Port 2: `RepoStore`** | `GitHubRepoStore` (`githubkit`; opt-in `LocalGitRepoStore` for offline deployments) | `GitHubRepoStore` or Cloud Git-Compatible Artifact Store | `GitHubRepoStore` or `GenericGitRepoStore` (GitLab / Forgejo / Gitea) |
-| **Port 3: `Control Plane Proxy`** | Control Plane Proxy (`Starlette` + `mcp` + `uvicorn` + `httpx`) | Edge Worker Code Mode Isolate/RPC + Streamable HTTP MCP + Git Proxy | HTTPS Control Plane Proxy + mTLS / OpenShell L7 Policy |
-| **Port 4: `StateStore`** | `SQLite` (WAL, `STRICT`, `BEGIN IMMEDIATE`) | Durable Actor SQLite (1 Actor per Instance) | `PostgreSQL` (Dedicated Schema/Database per Instance) |
-| **Port 5: `SecretStore`** | `FileSecretStore` (`/run/secrets/*`) / `EnvSecretStore` / Scoped `KeychainSecretStore` | Cloud Worker Secrets / KMS | Kubernetes Mounted Secrets / Cloud KMS / HashiCorp Vault |
+| **Port 1: `SandboxRuntime`** | `OpenShell` (Docker driver) or `Docker` (restricted socket proxy + `internal: true` network) | `OpenShell` (Kubernetes driver) or Kubernetes Agent Sandbox CRD + `gVisor`/`Kata` + `Cilium` L7 Policy | Managed Cloud OCI Containers / Sandbox SDK (`no-stdin` exec) |
+| **Port 2: `RepoStore`** | `GitHubRepoStore` (`githubkit`; opt-in `LocalGitRepoStore` for offline deployments) | `GitHubRepoStore` or `GenericGitRepoStore` (GitLab / Forgejo / Gitea) | `GitHubRepoStore` or Cloud Git-Compatible Artifact Store |
+| **Port 3: `Control Plane Proxy`** | Plane 1 ASGI (`Starlette` + `mcp` + `uvicorn` + `httpx`) | Plane 1 ASGI Pod + HTTPS/mTLS Ingress + L7 Policy | Edge Worker / Durable Object implementing the identical HTTP/MCP/LLM/Git Proxy contract |
+| **Port 4: `StateStore`** | `SQLAlchemy 2.0 Core + Alembic` -> `SQLite` (WAL, `BEGIN IMMEDIATE`) or `--profile postgres` | Identical `SQLAlchemy 2.0 Core + Alembic` -> `PostgreSQL` (Amazon RDS / Aurora) | Swappable `StateStore` adapter -> Durable Object SQLite (or Hyperdrive + PostgreSQL) |
+| **Port 5: `SecretStore`** | `FileSecretStore` (`/run/secrets/*`) / `EnvSecretStore` / Scoped `KeychainSecretStore` | AWS Secrets Manager + External Secrets Operator / IRSA (`/run/secrets/*` mount, zero code change) | Cloud Worker Secrets / Secrets Store adapter |
 
 ### 6.2 Port 1: `SandboxRuntime` (`src/sourdough/runtime/sandbox/`)
 
@@ -272,7 +276,7 @@ class SandboxRuntime(Protocol):
 - `REQ-SBX-01`: Production `SandboxRuntimeRegistry` MUST register exclusively kernel-isolated backends (`openshell` default, `docker` OCI fallback, or qualified cloud backends) and MUST fail closed (`DomainRefused`) when the configured backend is unavailable.
 - `REQ-SBX-02`: `ExecRequest` MUST use explicit `argv`, explicit `cwd`, and explicit `env`, and MUST NOT require `stdin` streaming. Shift prompt inputs MUST be staged via `write_file()`.
 - `REQ-SBX-03`: `OpenShellSandboxRuntime` MUST connect via the official `openshell` gRPC SDK, scope sandboxes to the configured workspace (`sourdough.instance_id`, `sourdough.company_id`, `sourdough.agent_id`, `sourdough.policy_sha` labels), map `SandboxPolicy` to typed Protobuf `SandboxPolicy` (`FilesystemPolicy`, `LandlockPolicy`, non-root `ProcessPolicy`, default-deny `NetworkPolicyRule`), and await `wait_deleted(expected_sandbox_id=...)` before replacing a policy-divergent sandbox.
-- `REQ-SBX-04`: `DockerSandboxRuntime` MUST enforce `read_only=True`, `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `pids_limit`, `mem_limit`, `nano_cpus`, bounded `/tmp` `tmpfs`, and `sourdough.instance_id` labels using `deploy/agent-sandbox.Dockerfile`.
+- `REQ-SBX-04`: `DockerSandboxRuntime` MUST connect through a restricted Docker socket proxy (limiting operations strictly to container/network/image lifecycle with `PRIVILEGED=0` and host bind mounts disabled; never mounting raw `/var/run/docker.sock` directly into Plane 1), attach Plane 2 containers exclusively to an `internal: true` network with Plane 1 as the sole reachable gateway, and enforce `read_only=True`, `cap_drop=["ALL"]`, `security_opt=["no-new-privileges:true"]`, `pids_limit`, `mem_limit`, `nano_cpus`, bounded `/tmp` `tmpfs`, and `sourdough.instance_id` labels using `deploy/agent-sandbox.Dockerfile`.
 - `REQ-SBX-05`: `ExecHandle.kill()` MUST terminate the remote sandbox process group, not merely cancel local wait loops.
 
 ### 6.3 Port 2: `RepoStore` (`src/sourdough/runtime/repos/`)
@@ -298,18 +302,19 @@ A single `Starlette` + `mcp` + `uvicorn` ASGI server per deployed instance conso
 | `GET /v1/gateway/sdk/{python\|typescript}` | Code Mode Stubs | Generates typed `.pyi` / `.d.ts` stubs scoped strictly to authorized actions, cached by `capability_digest`. |
 | `POST /v1/gateway/call` | Code Mode RPC | Executes `{"action", "args", "call_id", "idempotency_key"}` through `CompanyGateway.call()`'s 5-stage pipeline. |
 | `POST /mcp` | Streamable HTTP MCP (`mcp` SDK) | Authenticated via `TokenVerifier`. `exposure="codemode"` (default) exposes 3 fixed tools (`gateway__search_actions`, `gateway__describe_action`, `gateway__call_action`); `exposure="direct"` exposes individual authorized actions. |
-| `POST /v1/llm/*` | LLM Inference Proxy | Injects provider API keys solely from Plane 1 `SecretStore` and enforces `Pause` and `fencing_token` prior to upstream inference. |
+| `POST /v1/llm/{provider}/*` | Per-Provider Transparent LLM Reverse Proxy (`httpx`) | Transparently forwards native provider API payloads and SSE streams without cross-provider format translation (preserving provider-native features), supporting subscription OAuth CLI credentials (default) and API keys / external LLM gateways (opt-in via `config.json` upstream URL & `SecretStore` ref). Enforces `ShiftToken`, `Pause`, and `fencing_token` prior to upstream dispatch and records usage telemetry to `Ledger`. |
 | `GET\|POST /v1/git/{desk\|workspace}.git/*` | Git Proxy (Git Smart HTTP) (`info/refs`, `git-upload-pack`, `git-receive-pack`) | Verifies `ShiftToken`, `fencing_token`, `Pause`, mount `access` (`ro`/`rw`), and ref/branch policy before streaming upstream to `RepoStore` with Plane 1 `SecretStore` credentials (or serving `LocalGitRepoStore` directly). |
 
 **Normative Requirements:**
-- `REQ-GW-01`: CLI/sandbox-native adapters MUST stage `/sdk/sourdough_client.py` (stdlib-only, reading strictly `SOURDOUGH_GATEWAY_URL` and `SOURDOUGH_SHIFT_TOKEN`) and `/sdk/capabilities.pyi` inside the sandbox.
-- `REQ-GW-02`: HTTP API adapters (`CompanyProxyAdapter`) MUST expose at most 3 fixed Code Mode tools (`gateway_search_actions`, `gateway_describe_action`, `sandbox_execute_python`) when `codemode_enabled=true`. `sandbox_execute_python` MUST execute inside `SandboxRuntime` (`["python3", "-I", "/tmp/run_<call_id>.py"]`) and bound returned stdout/stderr to `<= 16_384` bytes (head+tail truncation), persisting untruncated output strictly to `AgentStateDir/logs/<run_id>/`.
+- `REQ-GW-01` (**CLI-First Execution & SDK Staging**): Primary execution adapters MUST run unmodified frontier coding agent CLIs inside Plane 2 (`codex_cli`, `claude_cli`, `gemini_cli`) rather than re-implementing custom tool loops or custom context compaction in Sourdough, staging `/sdk/sourdough_client.py` (stdlib-only, reading strictly `SOURDOUGH_GATEWAY_URL` and `SOURDOUGH_SHIFT_TOKEN`) and `/sdk/capabilities.pyi` inside the sandbox.
+- `REQ-GW-02` (**Optional Lightweight API Adapter**): Opt-in lightweight API execution adapters MAY wrap a minimal external agent core when CLI execution is not selected, exposing at most 3 fixed Code Mode tools (`gateway_search_actions`, `gateway_describe_action`, `sandbox_execute_python`) when `codemode_enabled=true`. `sandbox_execute_python` MUST execute inside `SandboxRuntime` (`["python3", "-I", "/tmp/run_<call_id>.py"]`) and bound returned stdout/stderr to `<= 16_384` bytes (head+tail truncation), persisting untruncated output strictly to `AgentStateDir/logs/<run_id>/`.
 - `REQ-GW-03`: `ShiftTokenRegistry` MUST mint 256-bit CSPRNG Bearer tokens (`secrets.token_urlsafe(32)`), store ONLY SHA-256 digests in memory bound to `(instance_id, company_id, agent_id, run_id, fencing_token, expires_at_ns)`, verify via `hmac.compare_digest`, and revoke synchronously on shift completion, timeout, `Pause`, or retirement.
 - `REQ-GW-04`: `GatewayConfig` MUST separate listener binding (`bind_host`, `bind_port`) from sandbox callback addressing (`advertised_url`). Startup MUST fail closed if `advertised_url` uses plaintext `http://` for any host outside local container-gateway addresses (`localhost`, `127.0.0.1`, `control-plane`, `host.docker.internal`, `host.openshell.internal`).
+- `REQ-GW-05` (**Transparent Per-Provider LLM Proxy & Sentinel Substitution**): Plane 2 MUST NEVER receive raw subscription OAuth refresh tokens or provider API keys; CLIs inside Plane 2 authenticate to `/v1/llm/{provider}/*` using only the ephemeral sentinel `ShiftToken`, and Plane 1 substitutes the provider's active credential from `SecretStore` strictly outside Plane 2 without translating provider wire formats.
 
 ### 6.5 Port 4: `StateStore` (`src/sourdough/foundation/storage/`)
-- `REQ-STATE-01`: Single-writer SQLite instances MUST acquire exclusive `flock` (`<SOURDOUGH_DATA_DIR>/run/writer.lock`) and enforce `PRAGMA busy_timeout`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAGMA foreign_keys=ON`, `PRAGMA trusted_schema=OFF`, `STRICT` tables, and explicit `BEGIN IMMEDIATE` transactions.
-- `REQ-STATE-02`: Packages `src/sourdough/runtime/` and `src/sourdough/agent/` MUST NOT import `sqlite3` or read `StateStore` files directly.
+- `REQ-STATE-01` (**Port Isolation & Standard `SQLAlchemy 2.0 Core + Alembic` Backend**): All authoritative persistence MUST sit behind a narrow `StateStore` Port Protocol so Core Company OS modules remain completely database-agnostic across local SQLite, cloud PostgreSQL (AWS RDS/Aurora, Neon, Cloud SQL), and swappable cloud actor stores (e.g., Cloudflare Durable Object SQLite). The standard Python implementation MUST use **`SQLAlchemy 2.0 Core`** (explicit typed tables and SQL expressions, zero ORM lazy-loading magic) paired with **`Alembic`** versioned migrations. Single-writer SQLite instances MUST acquire exclusive `flock` (`<SOURDOUGH_DATA_DIR>/run/writer.lock`) and enforce `PRAGMA busy_timeout`, `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=FULL`, `PRAGMA foreign_keys=ON`, `PRAGMA trusted_schema=OFF`, `STRICT` tables, and explicit `BEGIN IMMEDIATE` transactions.
+- `REQ-STATE-02` (**Strict Import Boundary Guardrail**): Packages `src/sourdough/company/`, `src/sourdough/runtime/`, and `src/sourdough/agent/` MUST NOT import `sqlite3` or `sqlalchemy` directly or read database files outside `foundation/storage/` (enforced automatically by CI architecture tests).
 - `REQ-STATE-03`: Write transactions MUST NOT remain open across model inference, sandbox execution, remote Git I/O, or external connector calls.
 
 ### 6.6 Port 5: `SecretStore` (`src/sourdough/company/vault.py`)
@@ -467,7 +472,7 @@ Design conformance is proven only by objective execution evidence:
 
 | Phase | Deliverable Scope | Mandatory Verification Oracle |
 |---|---|---|
-| **Phase 1: Core 5-Port Runtime & Packaging** *(Zero Client UI edits)* | Hash-locked dependencies (`mcp`, `uvicorn`, extras `openshell`, `docker`, `github`); `deploy/` OCI & Compose packaging; `RuntimeConfig` + `config.get`/`config.patch`; `SandboxRuntime` (`OpenShell` default, `Docker` fallback, fail-closed); `RepoStore` (`GitHub` default, `git_sync.py`, opt-in `LocalGit`); Control Plane Proxy (Code Mode + MCP + LLM Proxy + Git Proxy + `ShiftTokenRegistry`); `SecretStore` (`/run/secrets`, Env, Scoped Keychain); `AgentStateDir` + Derived `MemoryIndex` + Consolidation Shift + `Startup Reconciliation`. | Deterministic offline CI suite (`$0` via `tests/fakes/`): verifies `REQ-SBX-01..05`, `REQ-REPO-01..06`, `REQ-GW-01..04`, `REQ-STATE-01..03`, `REQ-SEC-01..02`, `REQ-CFG-01..05`, `REQ-DESK-01..04`, 10-step recovery, and concurrent multi-instance isolation. |
+| **Phase 1: Core 5-Port Runtime & Packaging** *(Zero Client UI edits)* | Hash-locked dependencies (`mcp`, `uvicorn`, `httpx`, `sqlalchemy`, `alembic`, extras `openshell`, `docker`, `github`, `postgres`); one-command `deploy/` OCI & two-network Compose packaging (with restricted Docker socket proxy and opt-in `--profile postgres`); `RuntimeConfig` + `config.get`/`config.patch`; `StateStore` Port (`SQLAlchemy 2.0 Core + Alembic`, 16 Core tables); `SecretStore` (`/run/secrets`, Env, Scoped Keychain); `SandboxRuntime` (`OpenShell` default, `Docker` fallback, fail-closed); `RepoStore` (`GitHub` default, `git_sync.py`, opt-in `LocalGit`); Control Plane Proxy (Code Mode + MCP + per-provider transparent LLM Proxy + Git Proxy + `ShiftTokenRegistry`); CLI-first adapters (`codex_cli`, `claude_cli`, `gemini_cli`); `AgentStateDir` + Derived `MemoryIndex` + Consolidation Shift + `Startup Reconciliation`; CI import-boundary tests & Port Contract Test Suites. | Deterministic offline CI suite (`$0` via `tests/fakes/` and `tests/contracts/`): verifies `REQ-SBX-01..05`, `REQ-REPO-01..06`, `REQ-GW-01..05`, `REQ-STATE-01..03`, `REQ-SEC-01..02`, `REQ-CFG-01..05`, `REQ-DESK-01..04`, zero cross-layer import violations, 10-step recovery, and concurrent multi-instance isolation. |
 | **Phase 2: Live Isolated Canaries & Shared `/workspace`** | Shared `/workspace` multi-agent branch collaboration, `workspace.publish`, `team.situation`. | Live canary execution deploying two co-located instances via `deploy/docker-compose.yml` against real `OpenShell` sandboxes: proves host DB denial, cross-instance & peer `/desk` denial, unauthorized L7 egress denial, cgroup enforcement, Code Mode + remote GitHub sync, and non-interference on sibling teardown. |
 | **Phase 3: Optional Board Client UI** | Schema-driven `SettingsView` consuming `config.get`/`config.patch` and read-only Desk/Workspace Explorer consuming `RepoStore` APIs. | Frontend Vitest suite + live API contract tests confirming Data/Link state separation and CAS conflict handling. |
 | **Phase 4: Cluster & Cloud IaC Packs** | Kubernetes Helm/manifests (`deploy/cloud/k8s/`) and Edge/Durable-Actor manifests (`deploy/cloud/edge/`). | Deployment qualification proving identical 5-port runtime behavior with zero business-logic changes. |
