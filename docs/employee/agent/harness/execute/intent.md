@@ -1,27 +1,20 @@
-# Run the actual Agent with limited tools
+# Execute an Isolated Agent Shift
 
-Design draft · [Agent execution and runtime adapters](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent (v2)** · [Agent Harness](../README.md) · [System Specification (`SPEC.md §9`)](../../../../SPEC.md#9-deterministic-shift-execution-lifecycle--recovery-semantics) · [Development Lifecycle](../../../../engineering/lifecycle.md)
 
-Business situation: [Choose and perform work](../../../../capabilities.md#judgment).
+Primary Capability: [Claim Duties & Execute Isolated Shifts](../../../../capabilities.md#judgment).
 
-## Operating need
+---
 
-A real Agent must be able to inspect records and make an authenticated tool call when the board is offline.
+## 1. Operational Objective
+An autonomous employee MUST be able to claim a due `Inbox` obligation, inspect authorized company records, execute scripts or Code Mode calls inside a kernel-isolated sandbox, commit personal `/desk` progress, and settle session and ledger records completely unattended while the `Board` is offline.
 
-## Observable outcome
+## 2. Normative Outcome
+- Each shift executes the deterministic 10-step Shift state machine ([Harness Protocol](../protocol.md)) inside `SandboxRuntime` (Plane 3) with zero host filesystem mounts, zero raw company secrets, and one authenticated `Unified ASGI Ingress` callback channel (`Bearer ShiftToken`).
+- Every state mutation and external side effect produces an independently persisted `CompanyGateway` (`gateway_call`) receipt; raw model text or process exit code `0` NEVER establishes a domain effect.
+- Mid-shift `Pause`, retirement, timeout, or Control Plane crash synchronously revokes active `ShiftToken`s, terminates sandbox process groups, and leaves authoritative company state and external obligations recoverable without human repair.
 
-The company prepares a bounded context, observes a real provider start and typed tool request, persists the independent effect receipt, and settles work and usage separately. Session replacement must preserve duties without carrying over revoked access. See the [harness protocol](../protocol.md).
-
-## Scope of discretion
-
-Local and remote runtimes may connect through the same port after qualification. A new session can serve the original Agent only on its recorded binding. A different runtime requires a distinct Agent; a provider string or session ID alone identifies neither. No named adapter is assumed to work.
-
-The Agent can request company-system changes, research, resource access or external operations within its grant. The harness mediates the request and current identity; it does not approve changes, expand authority or write the domain result.
-
-## Development changes
-
-- [Bind a runtime turn to company tools](tool-turn/spec.md)
-- [Prepare a bounded Agent context pack](context-pack/spec.md)
-- [Settle a turn without losing its obligations](settle-run/spec.md)
-
-Review this intent against the company outcome above. Evidence for implementation, regression and operating behavior belongs to the individual changes; cross-feature acceptance belongs to the company map.
+## 3. Scoped Change Specifications
+- [Stage Bounded Shift Context, Projected Files & SDK](context-pack/spec.md)
+- [Mediate Capabilities via Code Mode & Streamable HTTP MCP](tool-turn/spec.md)
+- [Settle Shift Outputs, `/desk` Sync & Corporate Ledger](settle-run/spec.md)

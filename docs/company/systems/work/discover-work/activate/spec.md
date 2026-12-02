@@ -23,12 +23,12 @@ Scheduled continuation and discovery use the same Work scheduler but different i
                            ↑                                      |
                            └──── decision, work or next check ────┘
 
-Use the unified `CompanyRuntime`, `DutyRegistry` and three-entity Work kernel in the authoritative SQLite store:
-- `work_items` owns durable duties, ownership and disposition.
-- `work_runs` owns execution claims with partial unique indexes permitting at most one active `running` execution per `agent_id` and per `work_item_id`, monotonic `fencing_token`, an **anti-self-wake** invariant (an Agent's own message or status comment never triggers a wake for the same `agent_id`), and **zero-compute durable waits** (`status = 'waiting'` with `wait_until_ns` and/or `wait_event_key`, releasing execution slots until due time or a matching domain event).
-- `work_responsibilities` and `work_conditions` own standing responsibilities and time/event triggers with `condition_revision` and `(source_identity, condition_revision)` deduplication before creating eligible work.
+Use Plane 1's pure Event-first scheduling primitives in the 16 `STRICT` Core tables (`core.sql`):
+- `timer` produces `timer:due` events (`follow_up` one-shot or recurring `schedule` with automatic `Pause` catch-up coalescing) without mutating `inbox` directly.
+- `event` and `subscription` route due events via `EventBus.route()`, advancing `principal.last_event_seq`, enforcing **anti-self-wake** and `loop_depth < 6`, prohibiting bare `*` subscriptions, and enqueuing authorized matches into each employee's single Actor `inbox`.
+- `inbox` enforces `UNIQUE(company_id, agent_id, event_id)`, a partial unique index permitting at most one active `'running'` shift per `agent_id`, atomic sibling event batching up to `max_batch_size`, monotonic `fencing_token`, and zero-compute `'waiting'` yields releasing the active execution slot until a matching event or timer fires.
 
-Start with one-shot time conditions and one typed internal event: a committed revision of a designated shared asset. Do not create separate per-scenario worker loops, another Work queue, a provider-native schedule, a process per Agent, or an external broker. The typed event is a reference to company data; the asset service remains its authority. External connectors and recurring schedules use the same `DutyRegistry` and Work kernel interface, not a parallel execution path.
+Start with one-shot time conditions and typed internal domain events (such as a committed shared `Artifact` or `workspace:published`). MUST NOT introduce parallel scenario worker loops, secondary work queues, provider-native schedulers, or external brokers; all external connectors and recurring schedules enter exclusively through `TimerScheduler` -> `EventBus` -> `inbox`.
 
 ## Requirements
 

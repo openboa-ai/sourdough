@@ -11,7 +11,7 @@ Provide the dynamically mounted **Trading** domain views (`TRADING_DOMAIN_MODULE
 - **`OrderTraceView`:** Mounted at `/orders/:orderId` (`?env=live|paper`), backed by `GET /v1/projections/orders/{order_id}` (`order-trace-v1`).
 - **`StrategiesView`:** Mounted at `/trading/strategies`, backed by `GET /v1/projections/strategies` (`strategies-v1`).
 
-When `"trading"` is absent from `active_domains` (core-only company), `TRADING_DOMAIN_MODULE` is not mounted, `/` redirects (`replace: true`) to `/agents`, and Trading projections return `404` on `CompanyDaemon`.
+When `"trading"` is absent from `active_domains` (core-only company), `TRADING_DOMAIN_MODULE` is not mounted, `/` redirects (`replace: true`) to `/agents`, and Trading projections return `404` on the Control Plane (`sourdough-server`).
 
 Input contracts: [Base presentation](../present/spec.md) · [3-tier execution environment boundary](../../control-plane/paper-boundary/spec.md) · [Quant trace projection](../../../company/profiles/quant/fund-books/decision-trace/project/spec.md) · [Return projection](../../../company/profiles/quant/fund-books/fund-economics/projection/spec.md) · [Strategy comparison](../../../company/profiles/quant/investments/research/compare-operating-revisions/spec.md). These are public service contracts, not imports of service implementations.
 
@@ -19,7 +19,7 @@ Input contracts: [Base presentation](../present/spec.md) · [3-tier execution en
 
 ### 1. Symmetric 3-tier isolation & Live Standby vs Active Live
 
-- **No cross-tier commingling:** `trading-desk-v1` strictly scopes `environment` to `"live"` or `"paper"` (`400` otherwise), reading unified `execution_environment_binding` + `trading_book_{order,fill,position,valuation}` rows isolated by composite `(binding_id, environment)` foreign keys. Paper capital, Live capital, and Tier 1 `agent_sandbox` capital never sum or mix.
+- **No cross-tier commingling:** `trading-desk-v1` strictly scopes `environment` to `"live"` or `"paper"` (`400` otherwise), reading unified trading execution-tier bindings + `trading_book_{order,fill,position,valuation}` rows isolated by composite `(binding_id, environment)` foreign keys. Paper capital, Live capital, and Tier 1 `agent_sandbox` capital never sum or mix.
 - **Multi-book Paper switching (`/trading/paper`):** Operators can inspect all concurrent `company_paper` books or filter to a specific `book_id` (`?environment=paper&book_id=...`).
 - **Live Execution Standby vs Active Live (`/`, `/trading/live`):** When no `company_live` binding is active yet, `TradingDeskView(mode="live")` renders `Live Execution Standby` with a flat `0%` baseline chart, eligible `live_candidates` (`governance.paper_soak_ready` alongside backward-compatible `company_paper_soak_ready`, matching `PASS` `venue_qualification_receipt`, server-computed `promotion_payload_hash`), and `ContextualApprovalCard` for nominated `live_promotion` questions.
 - **Board-gated promotion (`promote_live`) & `Shadow Benchmark`:** When promoted (`positions_copied = 0`), `TradingDeskView` renders `environment_promotion_record.action === "promote_live"` as a promotion success event, starts Live flat at `0.0%`, and overlays the source `shadow` paper book onto Live's `PortfolioChart` via `shadow_benchmark`. Live controls (`promote_execution_environment`, `demote_live_environment`) confirm inline via `ControlledInlineConfirm`.
@@ -34,7 +34,7 @@ Both `Live Trading` and `Paper Trading` render the identical 4-KPI top band (`ta
 
 - **Grouped `execution_tape` & `cancel != flat`:** Renders `Ordered`, `Filled`, `Remaining Open` (`0` once terminal), `Order Status`, `Released Reservation`, and `Resulting Net Position` (`> 0` highlighted when partial fills remain open after remainder cancellation).
 - **Order trace links:** Each `execution_tape` row links to `/orders/${encodeURIComponent(o.order_id)}?env=${mode}` (zero right slide-over drawers).
-- **`OrderTraceView` (`/orders/:orderId`, `order-trace-v1`):** Displays causal lineage across `trading_book_order`, `trading_book_fill`, `trading_fee_delivery`, `trading_book_position`, `execution_environment_binding`, `work_runs`, `external_actions`, and `shared_publication` for `paper`, `live`, and `agent_sandbox` orders. Uses `back_link` (`/trading/live`, `/trading/paper`, or `/agents/{actor_id}`) and `"Ask CEO"` (`AskContext` kind `"trading_order"` -> `/messages?context_kind=trading_order&context_id=...`), restoring keyboard focus on Back/`Escape`.
+- **`OrderTraceView` (`/orders/:orderId`, `order-trace-v1`):** Displays causal lineage across `trading_book_order`, `trading_book_fill`, `trading_fee_delivery`, `trading_book_position`, trading execution-tier bindings, `inbox` shift runs, `external_actions`, and `shared_publication` for `paper`, `live`, and `agent_sandbox` orders. Uses `back_link` (`/trading/live`, `/trading/paper`, or `/agents/{actor_id}`) and `"Ask CEO"` (`AskContext` kind `"trading_order"` -> `/messages?context_kind=trading_order&context_id=...`), restoring keyboard focus on Back/`Escape`.
 
 ### 4. `StrategiesView` (`/trading/strategies`, `strategies-v1`)
 

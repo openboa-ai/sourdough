@@ -30,7 +30,7 @@ Input contracts: [Base presentation](../present/spec.md) · [Client architecture
   - Header: Agent name, Role Badge, live status, `"Ask CEO about this agent"` -> `/messages?context_kind=agent&context_id=...`, and inline-confirmed emergency controls (`interrupt_run` / `cancel_work` via `ControlledInlineConfirm` for `board_control`).
   - Overview Cards: **`Desk & Workspace`** (opaque draft count, published report count) and **`Authority, Permissions & Budget`** (active `standing_grant`, monthly AI budget, turn ceiling).
 - **Individual Activity Tabs (`4` Core Tabs + Conditional `Trading Sandbox` Tab)**:
-  1. **`Work Activity`**: `work_items`, `work_runs`, `fencing_token`, `.desk/logs/` metadata, and `work_conditions`.
+  1. **`Work Activity`**: `inbox` shifts and leases, `fencing_token`, `.desk/logs/` metadata, and `work_conditions`.
   2. **`Interactions & Talks`**: Read-only view of `project_message` threads (badged `"Discussion only · Does not assign or accept work"`, zero non-CEO Board chat composer).
   3. **`Published Reports`**: `shared_publication` excerpts authored by this Agent (`"Unavailable"` when audience lacks access).
   4. **`Peer Requests & Handoffs`**: Open/resolved `work_peer_requests` and `work_handoff` records.

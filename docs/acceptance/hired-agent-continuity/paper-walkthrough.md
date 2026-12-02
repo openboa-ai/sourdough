@@ -162,7 +162,7 @@ A matching finding ID alone is insufficient: independently reproduce F and check
 
 ```mermaid
 flowchart TD
-    subgraph Host["Local MVP host"]
+    subgraph Host["Single-Host Deployed Instance"]
         S["Supervisor survives"] -->|relaunch after observed exit| C["Company service process: Org, Work, Harness, Quant"]
         C -->|exclusive writer| Store[("Company store survives: H, A/P, W1, F, O, next condition")]
         UI["Optional client closed"] -.->|not required| C

@@ -1,433 +1,226 @@
-# Company, Agent and fund responsibilities
+# Company, Employee & Trading Domain Operating Model
 
-Design draft. All product and integration tests: **NOT_RUN**. [Product intent](intent.md) · [Feature ownership](README.md#system-hierarchy) · [Design conventions](conventions.md).
+Document Class: **Normative Operating Flows (v2)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](SPEC.md) · [Product Intent](intent.md) · [Documentation Index](README.md#system-hierarchy) · [Design Conventions](conventions.md)
 
-**Purpose:** Earn long-term company-net returns within delegated risk and cost limits, without daily human operation. An Agent-native company is the hypothesis. These boundaries do not prescribe departments or deployment units. The diagrams describe contracts, not observed behavior; linked intents and specs own the requirements.
+This document maps the operational interactions across the industry-neutral **Core Company OS**, **Employee (`Agent`) Execution**, and the opt-in **Trading (`trading`) `DomainPlugin`**. All infrastructure isolation, port interfaces, and recovery guarantees are governed normatively by [SPEC.md](SPEC.md).
 
-## System boundaries and connections
+---
 
-Employee roles, fund systems and the number of managed programs are illustrative. Agent-created artifacts belong to their business function and the company. People act through the Client; the company works without it.
+## 1. Domain & Plane Responsibility Map
+
+Employee roles and domain plugins are declarative and illustrative; Core Company OS MUST execute completely with zero optional domain packs mounted. Humans observe and govern through the optional Board Client or CLI, while autonomous shifts run headlessly inside isolated sandboxes.
 
 ```mermaid
 flowchart TB
-    Human["Human board"]
-    subgraph SD["Sourdough"]
-        Client["Client: queries and controls"]
-        subgraph Staff["Employee Agent and private workspace"]
-            Agent["Agent: judgment and execution"]
-            Harness["Harness: context and tool mediation"]
-            Desk["Private desk and learning"]
-            Agent <-->|context and requests| Harness
-            Agent <-->|artifacts and experience| Desk
+    Board["Board (Human Governance)"]
+    Client["Optional Board Client / CLI\n(Versioned Control Plane API Consumer)"]
+
+    subgraph P1["Plane 1: Control Plane (sourdough-server — Single-Writer ACID Actor)"]
+        subgraph CORE["Core Company OS (16 STRICT Tables)"]
+            Auth["Identity, Single-Grant RBAC & Fail-Closed Pause"]
+            GW["5-Stage CompanyGateway & Boundary A/B/C Outbox"]
+            Inbox["Actor Inbox, Timers & Event Bus"]
+            Interact["Channels, Messages, Approvals & Artifacts"]
+            Ledger["Double-Entry Corporate Ledger (journal)"]
+            Ops["Operations, Checkpoints & Startup Reconciliation"]
         end
-        subgraph Common["Core Company OS systems"]
-            Interface["Query and command interface (DomainPlugin gated)"]
-            Org["Organization and roster"]
-            Auth["Delegation and authority"]
-            Work["Work, shifts and handoffs"]
-            Comms["Conversation, review and notices"]
-            Docs["Shared documents and policies"]
-            Resource["Resources and access"]
-            Assets["Company assets and revisions"]
-            Finance["Finance and budgets"]
-            Accounting["Accounting and close"]
-            Verify["Independent verification"]
-            Ops["Operations, change and recovery"]
-            Registry["External connection registry"]
-            Gateway["Connector dispatch and receipt"]
+        subgraph PORTS["Control-Plane Infrastructure Ports"]
+            Ingress["Unified ASGI Ingress (/v1/gateway/*, /mcp, /v1/llm/*)\n+ In-Memory ShiftTokenRegistry"]
+            Config["RuntimeConfig (CAS / RFC 7396) & SecretStore (MaskedSecret)"]
+            State["StateStore + AgentStateDir + CQRS FTS5 MemoryIndex"]
         end
-        subgraph Fund["Trading domain module (opt-in 'trading' pack)"]
-            Research["Market observations and investment research"]
-            Strategy["Strategy candidates and active revisions"]
-            Risk["Account grants and trading risk"]
-            Ledger["Unified trading_book_* ledger & execution_environment_binding"]
-            Execution["3-tier execution (agent_sandbox, company_paper, company_live) & reconciliation"]
-            Performance["Performance and net return"]
-        end
-        subgraph Managed["Company-managed software"]
-            NT["Managed NautilusTrader instance"]
+        subgraph TRADING["Opt-In DomainPlugin: trading (Declarative Schema, Actions & Projections)"]
+            Research["Market Snapshots & Research"]
+            Strategy["Strategy Candidates & Active Revisions"]
+            Risk["Risk Limits & 3-Tier Execution Admission\n(agent_sandbox | company_paper | company_live)"]
+            Subledger["Trading Subledger & Net-Return Attribution"]
         end
     end
-    subgraph External["Externally operated systems"]
-        Binance["Binance: markets and live accounts"]
-        Providers["Models, data, repositories and billing"]
-        Maint["Product maintenance, issues and releases"]
+
+    subgraph P3["Plane 3: Execution Plane (SandboxRuntime — Isolated OCI Container)"]
+        Agent["Employee Workload (CLI / Code Mode Executor)"]
+        Desk["/desk (Single-Writer Git Working Tree)"]
+        WS["/workspace (Shared Feature-Branch Checkout)"]
+        SDK["/sdk (sourdough_client.py + capabilities.pyi)"]
+        Agent --- Desk
+        Agent --- WS
+        Agent --- SDK
     end
-    Human <-->|queries and controls| Client
-    Client <-->|queries and commands| Interface
-    Interface -->|check authority| Auth
-    Interface -->|route command| Org
-    Interface -->|route command| Ops
-    Interface -->|trading controls| Risk
-    Org -->|delegate role| Auth
-    Auth -->|effective grant| Harness
-    Auth -->|authority at invocation| Gateway
-    Registry -->|connection definition| Gateway
-    Agent <-->|owner and next shift| Work
-    Agent <-->|conversation and review| Comms
-    Agent -->|request resource| Resource
-    Resource <-->|grant and allocation| Auth
-    Resource <-->|budget and allocation| Finance
-    Resource -->|allocate desk| Desk
-    Desk -->|publish selected work| Docs
-    Desk -->|register candidate| Assets
-    Assets -->|candidate for verification| Verify
-    Verify -->|verification result| Ops
-    Ops -->|operating notice| Comms
-    Ops -->|recovery obligation| Work
-    Harness <-->|external tools| Gateway
-    Agent <-->|hypothesis and evaluation| Research
-    Agent -->|Strategy candidate| Strategy
-    Agent -->|direct order| Risk
-    Research -->|research evidence| Strategy
-    Strategy -->|candidate verification| Verify
-    Ops -->|activate revision| Strategy
-    Strategy -->|program order| Risk
-    Risk -->|request reservation| Ledger
-    Ledger -->|confirm reservation| Execution
-    Execution <-->|execute and query| NT
-    Execution <-->|query source record| Gateway
-    Execution -->|reconciled result| Ledger
-    Research <-->|query data| Gateway
-    NT <-->|data and execution| Gateway
-    Ops -->|configure, start and recover| NT
-    Gateway <-->|market and account| Binance
-    Gateway <-->|data and tasks| Providers
-    Gateway <-->|issues and releases| Maint
-    Gateway -->|cost receipt| Accounting
-    Ledger -->|investment P&L| Performance
-    Accounting -->|company costs| Performance
-    Performance -->|evaluate performance| Agent
+
+    subgraph P4["Plane 4: Repository Plane (RepoStore)"]
+        Git["Remote Git Hosting (GitHub Default)"]
+    end
+
+    subgraph EXT["External Services (Secret-less Connectors)"]
+        Venue["Simulated & External Venues (e.g., Binance)"]
+        Providers["Model Inference, Data Feeds & Maintenance APIs"]
+    end
+
+    Board <--> Client
+    Client -.->|"Projections, Commands, config.get/patch"| P1
+    Agent -->|"Bearer ShiftToken ONLY (Zero Secrets, Zero Host FS)"| Ingress
+    Ingress --> GW
+    GW --> Auth
+    GW --> Inbox
+    GW --> Interact
+    GW --> Ledger
+    GW --> TRADING
+    GW -->|"MaskedSecret-Injected Connector Calls"| EXT
+    Agent -.->|"Env-Only GIT_CONFIG_* Auth"| Git
+    P1 -.->|"Remote Read/Diff & Gateway-Gated workspace.publish"| Git
 ```
 
-The connector controls external access. Registration does not grant permission to query or act. Risk-increasing orders require a durable order and reservation, domain admission, dispatch-time authority and a current sender. Paper and live accounts are separate bindings; reading a live price never grants live execution.
+---
 
-```mermaid
-flowchart LR
-    Research["Research finding"] --> Candidate["Strategy candidate"] --> Verify["Backtest and verify"] --> Active["Active revision"] --> Program["Strategy program"]
-    Agent["Agent"] -->|direct order| Risk["Authority and risk checks"]
-    Program -->|order request| Risk
-    Risk --> Reserve["Original order and reservation"] --> Dispatch["Dispatch-time check"] --> Venue["Permitted destination"]
-```
-
-A direct order does not require an activated strategy. A program's execution grant is not its author's grant. Replay and forward paper use the same company controls but distinct environments and source records.
-
-```mermaid
-flowchart LR
-    Fill["Independent fill record"] --> Crash["Company process stops"] --> Restart["Supervisor restarts company"] --> Fence["Fence previous sender"] --> Lookup["Look up original order"]
-    Lookup -->|confirmed| Book["Reconcile books"] --> Duty["Next shift"] --> Agent["New decision by the same Agent"]
-    Lookup -->|unknown| Hold["Hold affected new risk"] --> Lookup
-```
-
-Source durability and the NautilusTrader integration require qualification; neither implies building another trading engine. Founder and hired-Agent resilience are separate later tests. [Founder resilience](acceptance/first-shift/spec.md) · [Hired-Agent continuity](acceptance/hired-agent-continuity/spec.md) · [Execution parity](acceptance/execution-parity/spec.md).
-
-```mermaid
-flowchart LR
-    Observe["Observe operations and performance"] --> Agent["Agent"] --> Candidate["Candidate improvement"]
-    Candidate --> Functional["Functional and recovery tests"]
-    Candidate --> Economic["Compare operating net returns"]
-    Candidate --> Learning["Evaluate transfer to new tasks"]
-    Functional --> Decision["Owner decides whether to adopt"]
-    Economic --> Decision
-    Learning --> Decision
-    Decision --> Work["Follow-up work"]
-```
-
-Measure initial paper return after costs before comparing a candidate under matched conditions. Functional success, paper performance and improvement of a learning procedure require different evidence. Missing costs or marks remain unknown. [RSI evaluation](acceptance/recursive-learning/spec.md).
-
-## Responsibility hierarchy
+## 2. Responsibility Hierarchy
 
 ```text
 Sourdough
-├─ Company — owns purpose, mandate, assets, records and obligations
-│  ├─ Common systems
-│  │  ├─ Organization: founding, hiring, roles, offboarding
-│  │  ├─ Authority: identity, delegation, revocation
-│  │  ├─ Work: discovery, shifts, ownership, next action
-│  │  ├─ Collaboration: conversations, sharing, handoffs
-│  │  ├─ Resources: desks, company code and data, custody and access
-│  │  ├─ Connectors: bounded access to markets, venues and other services
-│  │  ├─ Finance: budgets, available funds, cost reservations
-│  │  ├─ Accounting: actual costs, cash flows, company books
-│  │  └─ Operations: observation, incident handling, restart and recovery
-│  └─ Quant systems — the business the company conducts
-│     ├─ Market observation: prices, accounts and as-of times
-│     ├─ Investment research: hypotheses, experiments, strategy evaluation
-│     ├─ Portfolio: target positions and capital allocation
-│     ├─ Strategy operations: company-owned trading code and revisions
-│     ├─ Trading and risk: admit, send, cancel and reconcile original orders
-│     └─ Investment books: fills, positions, net assets and returns
-└─ Employee
-   └─ Agent — the software actor that performs the employee's work
-      ├─ Configuration: pinned runtime and model at creation
-      ├─ Harness: context, run and tool mediation
-      ├─ Desk: scoped personal workspace
-      └─ Learning: experience, candidates, evaluation and adoption
+├─ Plane 1: Control Plane (Core Company OS — 16 STRICT Tables)
+│  ├─ Identity & Policy: principals, roles, single-grant RBAC, fail-closed Pause
+│  ├─ Capability Gateway: 5-stage admission, Boundary A/B/C transactional outbox
+│  ├─ Actor Inbox, Timers & Event Bus: event-first wake scheduling, atomic batching, work leases
+│  ├─ Interactions: channels, messages, governance approvals, copy-on-publish artifacts
+│  ├─ Corporate Ledger: double-entry balanced accounting for all company costs and flows
+│  ├─ Infrastructure Ports: StateStore, SecretStore, RuntimeConfig, Unified ASGI Ingress
+│  └─ Opt-In DomainPlugin (`trading`)
+│     ├─ Market observation: point-in-time snapshots, availability timestamps, missingness
+│     ├─ Investment research: reproducible hypotheses, isolated experiments, backtests
+│     ├─ Portfolio & strategy: target exposure, verified strategy code revisions
+│     ├─ Risk & 3-tier execution: admission, reservations, cancellation, reconciliation
+│     └─ Fund books: venue fills, positions, valuations, company-net return
+├─ Plane 2: Orchestration Plane (CompanyDispatcher + AgentRunner)
+├─ Plane 3: Execution Plane (SandboxRuntime: OpenShell default | Docker OCI | Cloud)
+│  └─ Employee Agent: pinned execution profile, isolated /desk, /workspace, Code Mode SDK
+└─ Plane 4: Repository Plane (RepoStore: GitHub default | GenericGit | Cloud Artifacts)
 ```
 
-Company and Employee are organizational subjects. Finance manages company budgets; portfolio management addresses investment exposure. The Agent judges; the system enforces risk. The board sets the mandate and may intervene, but does not approve ordinary shifts. The Client reads projections and submits authorized controls. Common systems work without trading schemas. The investment book is the sole writer for account reservations and positions; the venue owns the fill record.
+---
 
-## Resource allocation and change control
+## 3. Core Organizational Flows
 
-```mermaid
-flowchart LR
-    Agent["Agent"] -->|request resource| Resource["Resource management"]
-    Resource -->|check authority| Authority["Authority"]
-    Resource -->|check budget| Finance["Finance"]
-    Authority -->|decision| Resource
-    Finance -->|decision| Resource
-    Resource -->|allocate or revoke| Desk["Workspace and connections"]
-    Agent -->|propose change| Assets["Company assets"]
-    Assets -->|candidate revision| Verify["Independent verification"]
-    Verify -->|verification result| Ops["Operations"]
-    Ops -->|activate or restore| System["Company business system"]
-    Ops -->|status notice| Comms["Internal communications"]
-    Comms -->|result| Agent
-```
-
-A request, a budget decision, a grant and an allocation are distinct records. Agents can improve business systems and authorized extensions; proposing, independently verifying and activating a change are separate responsibilities. [Resource allocation](company/systems/resources/provision-resource/intent.md) · [Company change](company/systems/operations/manage-change/intent.md).
-
-## Product maintenance and updates
-
-```mermaid
-flowchart LR
-    Agent["Agent"] -->|defect and evidence| Work["Company work"]
-    Work -->|check disclosure scope| Ops["Company operations"]
-    Ops -->|change request| Connector["External connector"]
-    Connector <-->|issues and releases| Maint["External maintainer"]
-    Connector -->|release details| Ops
-    Ops -->|check source and compatibility| Update["Apply update and verify rollback"]
-    Update -->|application result| Comms["Internal communications"]
-    Comms -->|outcome for duty owner| Work
-```
-
-Request foundation changes from the maintainer. Issue closure, release publication, local installation and retesting the original defect are distinct. Operate within the standing mandate without the Client; escalate out-of-scope decisions to a human through it. [Maintenance request](company/systems/operations/request-maintenance/intent.md).
-
-## 1. Hiring
+### 3.1 Staffing & Hiring
+Hiring creates a distinct `Agent` identity under an explicit staffing `Grant` and operating budget. Changing an employee's execution profile (`runtime`, `adapter`, `provider`, `model`) creates a new `Agent`, never an alias for an existing principal.
 
 ```mermaid
 flowchart TD
-    Need["Identify a company need"]
-    Judge["Incumbent Agent: do the work, write code, delegate or hire"]
-    Choice{"Is a hire necessary?"}
-    Other["Choose an alternative and record the next check"]
-    Check["Company: check hiring grant and budget"]
-    Create["Company: record new Agent ID, role, grant and budget"]
-    Desk["Company: provision desk and first duty"]
-    Accept["New Agent reads and accepts duty"]
-    Work["First shift starts"]
-    Need --> Judge --> Choice
-    Choice -->|no| Other
-    Choice -->|yes| Check
-    Check -->|no grant or budget| Other
-    Check -->|allowed| Create --> Desk --> Accept --> Work
+    Need["Organizational obligation or capacity deficit"] --> Eval["Incumbent evaluates: execute, automate, delegate, hire, or defer"]
+    Eval -->|"alternative chosen"| Defer["Record disposition & next follow-up Timer"]
+    Eval -->|"hire selected"| Gate["CompanyGateway verifies hiring Grant & budget"]
+    Gate -->|"denied"| Defer
+    Gate -->|"admitted"| Create["Mint Agent principal, immutable profile, Grants & /desk repository"]
+    Create --> Wake["Route onboarding event to new Agent Inbox"]
+    Wake --> First["New Agent claims and completes first isolated Shift"]
 ```
 
-The company records identity and grants. Agents judge staffing needs and decide whether to accept work. A different runtime or model creates a distinct Agent. Roles are not preallocated. [Staffing decision](company/systems/organization/organize-work/intent.md) · [Hiring](company/systems/organization/hire/intent.md) · [Create identity](company/systems/organization/hire/issue-grant/spec.md) · [Accept duty](company/systems/organization/hire/onboard/spec.md) · [H1 hiring](acceptance/episodes.md#h1-hiring) · [Hired-Agent continuity](acceptance/hired-agent-continuity/spec.md).
+Owning specs: [Staffing decision](company/systems/organization/organize-work/intent.md) · [Hire](company/systems/organization/hire/intent.md) · [Agent Configuration](employee/agent/configuration/intent.md) · [H1 Hiring](acceptance/episodes.md#h1-hiring).
 
-## 2. Individual work
+### 3.2 Autonomous Shift Execution & Single-Writer `/desk`
+During a shift, only Plane 3 mutates `/desk`; Control Plane retains authoritative ownership of `AGENTS.md` and `skills/**` projections and updates the CQRS derived FTS5 `MemoryIndex` strictly post-`sync_back`.
 
 ```mermaid
 flowchart TD
-    Wake["Due shift or new observation"]
-    Context["Company provides mandate, grants and open duties"]
-    Inspect["Agent inspects company state and permitted data"]
-    Choose{"What needs attention?"}
-    Act["Research, draft or develop"]
-    Wait["Record why waiting is appropriate"]
-    Desk["Save work to private desk"]
-    Result["Record result and next action on duty"]
-    Next["Resume on the next trigger"]
-    Wake --> Context --> Inspect --> Choose
-    Choose -->|act| Act --> Desk --> Result
-    Choose -->|wait| Wait --> Result
-    Result --> Next --> Context
+    Wake["Due Timer, Message, or Domain Event"] --> Lease["Atomic Inbox Work Lease + fencing_token++"]
+    Lease --> Provision["Mint ShiftToken & RepoToken -> acquire(SandboxSpec) -> sync /desk & /workspace"]
+    Provision --> Turn["Execute bounded shift via Code Mode / Streamable HTTP MCP"]
+    Turn --> Commit["sync_back: discard projected edits, commit & push /desk (or conflict/{agent_id}/{run_id})"]
+    Commit --> Settle["Revoke ShiftToken -> persist JSONL in AgentStateDir -> update FTS5 -> settle Ledger"]
+    Settle --> Next["Arm next Timer or yield on pending Approval"]
 ```
 
-The company retains the duty and next trigger; the Agent chooses an action. Desk privacy restricts access; it does not transfer company ownership. [Discover work](company/systems/work/discover-work/intent.md) · [Decide](company/systems/work/discover-work/decide/spec.md) · [Agent desk](employee/agent/desk/intent.md) · [Reopen desk](employee/agent/desk/reopen/spec.md) · [W1 personal work](acceptance/episodes.md#w1-personal-work).
+Owning specs: [Harness Protocol](employee/agent/harness/protocol.md) · [Discover work](company/systems/work/discover-work/intent.md) · [Agent Desk](employee/agent/desk/intent.md) · [W1 Personal work](acceptance/episodes.md#w1-personal-work).
 
-## 3. Collaboration
+### 3.3 Collaboration, Shared `/workspace` & Accountable Handoffs
+Message delivery, private `/desk` publication, `/workspace` pull requests, and duty handoff acceptance are distinct authoritative facts. Responsibility remains with Agent A until an authorized Agent B explicitly accepts the handoff.
 
 ```mermaid
 flowchart LR
-    A["Agent A: research or development"]
-    Draft["Private draft"]
-    Share["Approved shared artifact"]
-    Message["Conversation: question, explanation or request"]
-    Offer["Offer handoff"]
-    B["Agent B inspects context and considers handoff"]
-    Accept{"Has B accepted?"}
-    OwnedA["A retains responsibility"]
-    OwnedB["B owns the next duty"]
-    Complete["Company records result and follow-up"]
-    A --> Draft --> Share --> B
-    A --> Message --> B
-    A --> Offer --> B --> Accept
-    Accept -->|no| OwnedA
-    Accept -->|yes| OwnedB --> Complete
+    A["Agent A (Isolated Sandbox)"] -->|"private notes"| DeskA["/desk (Private Git Repo)"]
+    DeskA -->|"explicit desk.publish"| Art["Shared Company Artifact"]
+    A -->|"feature branch agent/{id}/{slug}"| WS["/workspace (Shared Git Repo)"]
+    WS -->|"Gateway workspace.publish"| PR["Verified PR / Merge + workspace:published"]
+    A -->|"channel.post"| Msg["Scoped Channel Message"]
+    A -->|"handoff offer"| B["Agent B"]
+    B --> Accept{"Explicit acceptance?"}
+    Accept -->|"no"| HoldA["Agent A retains ownership"]
+    Accept -->|"yes"| HoldB["Agent B owns next Shift"]
 ```
 
-Sharing an artifact, receiving a message and accepting a duty are different events. A keeps responsibility until B accepts; there is then one accountable owner. [Conversations](company/systems/work/conversations/intent.md) · [Publish](employee/agent/desk/publish/spec.md) · [Collaborate](company/systems/work/collaborate/intent.md) · [Handoff](company/systems/work/collaborate/handoff/spec.md) · [W1 personal work](acceptance/episodes.md#w1-personal-work).
+Owning specs: [Conversations](company/systems/work/conversations/intent.md) · [Desk publish](employee/agent/desk/publish/spec.md) · [Collaborate](company/systems/work/collaborate/intent.md) · [SPEC.md §8](SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace).
 
-## 4. Trading
+### 3.4 Offboarding & Custody Transfer
+Offboarding terminates future authority immediately (revoking active `ShiftToken`s and `Grant`s and incrementing `fencing_token`) while preserving company custody of `/desk` history, artifacts, and unresolved external obligations.
 
 ```mermaid
 flowchart TD
-    Market["Market observation: time and missing data"]
-    Research["Agent: research, hypothesis and judgment"]
-    Program["Company strategy code or direct Agent decision"]
-    Decision{"Hold or order?"}
-    Hold["Record reason and next condition"]
-    Risk["Risk: check grant, limits and exposure"]
-    Denied["Record denial reason"]
-    Reserve["Book reservation and original order ID (trading_book_order)"]
-    Connector["Company connector sends admitted orders to bound environment"]
-    Venue["Bound venue (agent_sandbox, paper, or Board-promoted live): accept, fill or reject"]
-    Ledger["Post trading_book_fill, trading_book_position, trading_book_valuation and remaining reservation"]
-    Market --> Research --> Program --> Decision
-    Decision -->|hold| Hold
-    Decision -->|order| Risk
-    Risk -->|denied| Denied
-    Risk -->|allowed| Reserve --> Connector --> Venue
-    Venue -->|confirmed venue facts| Ledger
+    Req["Offboarding request"] --> Gate{"Valid revocation Grant?"}
+    Gate -->|"absent"| Deny["Deny and retain current Grants"]
+    Gate -->|"present"| Fence["Revoke ShiftToken & Grants; fence active runs"]
+    Fence --> Audit["Inventory open duties, assets & unresolved external effects"]
+    Audit --> Succ{"Eligible successor or company recovery owner assigned?"}
+    Succ -->|"absent"| Pending["Hold offboarding pending; schedule follow-up"]
+    Succ -->|"present"| Transfer["Transfer custody via owner_epoch CAS without exposing private credentials"]
+    Transfer --> Retired["Archive Agent; retain historical attribution & audit trail"]
 ```
 
-Direct Agent orders and company programs pass the same risk admission. Risk decides eligibility; the unified `trading_book_*` ledger—keyed by composite `(binding_id, environment)` foreign keys on `execution_environment_binding` across `agent_sandbox`, `company_paper`, and Board-approved `company_live`—records orders, fills, positions, and valuations without commingling tiers. A venue fill and its company posting are separate facts. The first delivery ends when the Agent's first paper fill reaches the books. [Market observation](company/profiles/quant/investments/market-snapshot/intent.md) · [Research](company/profiles/quant/investments/research/intent.md) · [Order admission](company/profiles/quant/trading/admit-intent/reserve/spec.md) · [Book fill](company/profiles/quant/fund-books/book-fills/post/spec.md) · [Founder resilience](acceptance/first-shift/spec.md#first-integration-run).
+Owning specs: [Offboard](company/systems/organization/offboard/intent.md) · [Fence access](company/systems/organization/offboard/fence/spec.md) · [Settle custody](company/systems/organization/offboard/settle-custody/spec.md) · [O1 Offboarding](acceptance/episodes.md#o1-offboarding).
 
-Reconcile venue-originated account changes against their source. If a position or origin is uncertain, hold affected new risk and keep the investigation open. Never attribute an external effect to an Agent without evidence or invent a balancing fill. [Reconcile external effects](company/profiles/quant/trading/recover-order/reconcile-external/spec.md).
+---
 
-### One trading core, distinct execution environments
+## 4. Trading Domain Flows (`trading` `DomainPlugin`)
+
+### 4.1 Order Admission & Three-Tier Execution Isolation
+Direct employee order intents and deterministic company strategy programs pass through identical risk admission and Boundary A/B/C outbox dispatch. Execution tiers remain strictly isolated:
+- **Tier 1 (`agent_sandbox`):** Isolated per-agent experimental book.
+- **Tier 2 (`company_paper`):** Company-level simulated execution against synthetic or read-only current market feeds.
+- **Tier 3 (`company_live`):** Real external venue execution gated behind independent venue qualification, `positions_copied = 0` clean migration, and explicit `Board` promotion.
+
+```mermaid
+flowchart TD
+    Obs["Point-in-Time Market Snapshot (with availability timestamp & gaps)"] --> Judge["Agent Judgment or Active Strategy Program"]
+    Judge --> Decision{"Hold or Order Intent?"}
+    Decision -->|"hold"| Wait["Record rationale & next review condition"]
+    Decision -->|"order"| Admit["CompanyGateway + Trading Risk Admission (Grant, Pause, Limits, Tier Isolation)"]
+    Admit -->|"denied"| Reject["Persist authoritative denial receipt"]
+    Admit -->|"admitted"| Outbox["Boundary A: Commit in_flight gateway_call + Risk Reservation"]
+    Outbox --> Dispatch["Boundary B: Secret-less Venue Connector (MaskedSecret)"]
+    Dispatch --> Venue["Bound Venue (agent_sandbox | company_paper | Board-promoted company_live)"]
+    Venue -->|"confirmed venue evidence"| Settle["Boundary C: Post Fill, Position, Valuation & Double-Entry Ledger"]
+```
+
+Owning specs: [Market snapshot](company/profiles/quant/investments/market-snapshot/intent.md) · [Admit order](company/profiles/quant/trading/admit-intent/intent.md) · [Execution environment](company/profiles/quant/trading/execution-environment/intent.md) · [Book fills](company/profiles/quant/fund-books/book-fills/intent.md) · [Execution parity](acceptance/execution-parity/spec.md).
+
+### 4.2 Crash Recovery & Original-Key Reconciliation
+When the Control Plane crashes after dispatching an order but prior to receiving the fill confirmation, startup reconciliation MUST fence stale writers, query the external venue strictly by the original order identity, book confirmed fills exactly once, and resume unattended shifts without Board intervention.
+
+```mermaid
+flowchart TD
+    Send["Boundary B dispatches original order"] --> Fill["Independent venue commits fill"]
+    Fill --> Crash["Control Plane crashes before Boundary C"]
+    Crash --> Boot["Restart: Empty ShiftTokenRegistry + reclaim_expired_runs() + reconcile_instance()"]
+    Boot --> Lookup["Query venue strictly by original order identity (zero blind retry)"]
+    Lookup --> Known{"Outcome independently confirmed?"}
+    Known -->|"unknown"| Hold["Preserve risk reservation & hold dependent new risk"]
+    Hold --> Lookup
+    Known -->|"confirmed"| Book["Post fill & double-entry ledger exactly once"]
+    Book --> Next["Route event to Agent Inbox for next unattended Shift"]
+```
+
+Owning specs: [Recover order](company/profiles/quant/trading/recover-order/intent.md) · [Resume work](company/systems/work/resume-work/intent.md) · [Founder first shift](acceptance/first-shift/spec.md) · [Hired-Agent continuity](acceptance/hired-agent-continuity/spec.md).
+
+### 4.3 Cost-Inclusive Company-Net Return & Procedural Learning
+Company-net return combines trading P&L with all corporate operating expenses (inference, data feeds, infrastructure, fees). Missing cost or valuation coverage MUST report `unknown`. Candidate procedural or strategic changes MUST prove improvement under matched budgets on held-out cases before adoption.
 
 ```mermaid
 flowchart LR
-    Strategy["Common strategy, authority, risk, order and trading_book_* contracts"]
-    Past["Historical data at a fixed cutoff"] --> Replay["Backtest: simulated clock and fills"]
-    Sandbox["Tier 1 agent_sandbox: isolated per-agent sandbox book"]
-    Current["Current market data: read only"] --> Paper["Tier 2 company_paper: multi-book simulated execution"]
-    Strategy --> Replay
-    Strategy --> Sandbox
-    Strategy --> Paper
-    Strategy --> Test["External test venue: venue_qualification_receipt"]
-    Strategy --> Live["Tier 3 company_live: Board-promoted via live_promotion (positions_copied = 0)"]
-    Replay --> Results["Environment-isolated trading_book_* results, costs and uncertainty"]
-    Sandbox --> Results
-    Paper --> Results
-    Test --> Results
-    Live --> Results
+    Fills["Reconciled Venue Fills & Fees"] --> Cov{"Complete source coverage?"}
+    Costs["Corporate Ledger Actuals (Inference, Data, Infra)"] --> Cov
+    Marks["Valuation Marks at Common Cutoff"] --> Cov
+    Cov -->|"incomplete"| Unk["Report unknown company-net result + missing source owner"]
+    Cov -->|"complete"| Net["Compute company-net P&L & return net of external flows"]
+    Net --> Review["Employee reviews outcomes; proposes candidate method/strategy"]
+    Review --> Eval["Held-out comparison vs. frozen incumbent at matched budget"]
+    Eval --> Adopt["Authorized adoption with rollback target OR rejection"]
 ```
 
-Current data is a read-only source binding; the order destination is a separate `execution_environment_binding`. Tier 1 `agent_sandbox`, Tier 2 `company_paper` (supporting concurrent multi-book deployments and shadow benchmarks), and Tier 3 `company_live` all persist into the unified `trading_book_{order,fill,position,valuation}` ledger isolated by `(binding_id, environment)`. Promoting `company_paper` to `company_live` requires passing `venue_qualification_receipt`, soak evidence, clean open orders/external actions, and explicit Board approval (`environment_promotion_record.action IN ('promote_live', 'suspend_live', 'demote_to_paper')` with `trading_live_migration_record.positions_copied = 0`). Recent testnet timestamps do not prove production liquidity or price parity. [Backtest](company/profiles/quant/investments/backtest/replay/spec.md) · [Forward paper](company/profiles/quant/trading/live-paper/run/spec.md) · [Execution binding](company/profiles/quant/trading/execution-environment/bind/spec.md) · [Parity test](acceptance/execution-parity/spec.md).
-
-The company provisions, configures and operates the selected runtime and uses its backtest, paper and execution functions. Sourdough owns authority, idempotency, retry and eventual recovery rather than implementing the trading engine. Selection does not mean a runtime is installed or qualified. [Runtime setup](company/profiles/quant/trading/execution-environment/launch/spec.md) · [Engine qualification](company/profiles/quant/trading/execution-environment/qualify-engine/spec.md).
-
-```mermaid
-flowchart LR
-    Agent["Agent or service configures within grant"]
-    Config["Company validates and persists version, mode, market, strategy and account"]
-    Supervise["Company provisions, starts, observes and restarts runtime"]
-    Runtime["Trading runtime: data, backtest, paper and live modes"]
-    Control["Company: authority, risk, order identity and recovery"]
-    Gateway["Company connector"]
-    External["Market data and paper or external venue"]
-    Agent --> Config --> Supervise --> Runtime
-    Runtime -->|request and result| Control
-    Control -->|permitted operation| Runtime
-    Runtime <-->|permitted request| Gateway
-    Control <-->|query source record| Gateway
-    Gateway <-->|bound destination| External
-```
-
-The Client may display configuration and status but need not be open. A running process is not evidence of a trading or recovery result.
-
-## 5. Recovery qualification
-
-```mermaid
-flowchart TD
-    Send["Company dispatches original order"]
-    Fill["Paper venue fills order"]
-    Crash["Company exits before receiving fill"]
-    Restart["Independent supervisor restarts company"]
-    Load["Reload unresolved order and reservation"]
-    Query["Query venue by original order ID"]
-    Known{"Is the outcome confirmed?"}
-    Unknown["Keep reservation and query again"]
-    Book["Book confirmed fill exactly once"]
-    Wake["Next shift for the same Agent"]
-    Decide["Read recovered position and decide"]
-    Send --> Fill --> Crash --> Restart --> Load --> Query --> Known
-    Known -->|no| Unknown --> Query
-    Known -->|yes| Book --> Wake --> Decide
-```
-
-Restart, reconciliation and subsequent work must not require a board or Client command in this later trial. Preserve the reservation while the outcome is unknown. Persist the fill and pending accounting handoff together. A new execution profile requires a distinct Agent and an explicit handoff. [Supervision](company/systems/work/resume-work/supervise/spec.md) · [Order reconciliation](company/profiles/quant/trading/recover-order/reconcile/spec.md) · [Accounting handoff](company/profiles/quant/fund-books/book-fills/journal-source/spec.md) · [Founder resilience](acceptance/first-shift/spec.md) · [Hired-Agent continuity](acceptance/hired-agent-continuity/spec.md).
-
-## 6. Learning and RSI
-
-```mermaid
-flowchart TD
-    Work["Work, trading and failure outcomes"]
-    Review["Agent examines expected versus observed outcomes"]
-    Candidate["Memory, method or strategy candidate"]
-    Eval["Compare incumbent and candidate on isolated cases"]
-    Pass{"Do authority, safety and evaluation criteria pass?"}
-    Reject["Reject candidate and keep incumbent"]
-    Adopt["Authorized adoption: record version and rollback target"]
-    Shift["Observe use on a later real shift"]
-    Regression{"Was there a regression?"}
-    Rollback["Restore prior method"]
-    Continue["Continue observing"]
-    RSI["Separate RSI trial: does the procedure produce better methods on new problems?"]
-    Work --> Review --> Candidate --> Eval --> Pass
-    Pass -->|no| Reject
-    Pass -->|yes| Adopt --> Shift --> Regression
-    Regression -->|yes| Rollback
-    Regression -->|no| Continue
-    Review --> RSI
-```
-
-Improving one method is different from improving how methods are produced on new tasks. Agent Learning owns candidates and evaluation; company authority limits adoption. [Learning methods](employee/agent/learning/methods/intent.md) · [Evaluate and adopt](employee/agent/learning/methods/evaluate/spec.md) · [L1 learning](acceptance/episodes.md#l1-learning) · [RSI trial](acceptance/recursive-learning/spec.md).
-
-## 7. Net return
-
-```mermaid
-flowchart LR
-    Venue["Venue facts: fills, fees, funding and cash flows"]
-    Position["Investment book: positions and trading P&L"]
-    Costs["Company accounting: model, data and infrastructure costs"]
-    Marks["Marks and valuation at a common cutoff"]
-    Coverage{"Is coverage complete?"}
-    Unknown["Unknown company-net result; name missing inputs and owner"]
-    Net["Calculate net P&L and return apart from external cash flows"]
-    Client["Client reads projection"]
-    Review["Agent interprets results and decides"]
-    Venue --> Position --> Coverage
-    Costs --> Coverage
-    Marks --> Coverage
-    Coverage -->|no| Unknown --> Client
-    Coverage -->|yes| Net --> Client
-    Net --> Review
-    Unknown --> Review
-```
-
-Gross trading profit of 12 less trading costs of 4 gives trading P&L of +8. With company operating costs of 10 the company result is −2. Without cost evidence, company-net return is unknown. The Client displays the company projection; it does not calculate an independent result. [Accounting](company/systems/accounting/accounting-close/intent.md) · [Fund economics](company/profiles/quant/fund-books/fund-economics/intent.md) · [Reconcile inputs](company/profiles/quant/fund-books/fund-economics/reconcile-sources/spec.md) · [Total return](company/profiles/quant/fund-books/fund-economics/total-return/spec.md) · [P1 total return](acceptance/episodes.md#p1-total-return).
-
-## 8. Offboarding and transfer
-
-```mermaid
-flowchart TD
-    Need["Agent identifies a staffing adjustment"] --> Grant{"Valid revocation grant?"}
-    Grant -->|absent| Deny["Deny and retain grants"]
-    Grant -->|present| Fence["Fence new work and old runs"]
-    Fence --> Inventory["Inventory duties, assets and uncertain effects"]
-    Inventory --> Owner{"Accepted successor or company recovery owner?"}
-    Owner -->|absent| Pending["Offboarding pending; keep follow-up"]
-    Owner -->|present| Transfer["Transfer custody and duties without copying private access"]
-    Transfer --> Settle["Owners reconcile outstanding orders and fills"]
-    Settle --> Retired["Retire once fencing and custody are confirmed"]
-```
-
-Revocation ends the employee's authority, not the company's obligations. [Offboarding](company/systems/organization/offboard/intent.md) · [Fence access](company/systems/organization/offboard/fence/spec.md) · [Settle custody](company/systems/organization/offboard/settle-custody/spec.md) · [O1 offboarding](acceptance/episodes.md#o1-offboarding).
-
-## Order of delivery and evidence
-
-First demonstrate one Agent order, paper fill and booked position. Later verify continuous trading and qualify the founder and newly hired Agent in separate fault trials. Measure initial company-net return prospectively, then compare the candidate and incumbent in a new matched window. RSI is separate and does not block measuring return. [Integration and acceptance](README.md#integration-and-completion) · [Evidence order](README.md#build-and-evidence-order).
+Owning specs: [Fund economics](company/profiles/quant/fund-books/fund-economics/intent.md) · [Net-return evaluation](acceptance/net-return/spec.md) · [Agent Learning](employee/agent/learning/README.md) · [Recursive learning evaluation](acceptance/recursive-learning/spec.md).

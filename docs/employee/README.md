@@ -1,14 +1,14 @@
-# Employee
+# Employee (Domain Accountability Model)
 
-[Company](../company/README.md) · [Business situations](../capabilities.md) · [Software realization: Agent](agent/README.md)
+Document Class: **Normative Domain Overview (v2)** · [System Specification (`SPEC.md`)](../SPEC.md) · [Company](../company/README.md) · [Capability Catalog](../capabilities.md) · [Software Realization: Agent](agent/README.md)
 
-An employee is the organizational participant who accepts duties, exercises judgment within delegated limits and answers for results. A role describes responsibility, not permission. The company owns the assets, records and outstanding obligations.
+An **Employee** is an organizational participant who accepts duties, exercises bounded judgment within delegated `Grant`s, and answers for outcomes. A `Role` describes standing responsibility; it NEVER confers authorization. The `Company` retains permanent custody of all assets, repositories, accounting books, and unresolved external obligations.
 
-| Situation | Employee responsibility | Company responsibility |
-| --- | --- | --- |
-| Join or take on a role | Accept a first duty within scope. | Justify the staffing choice and record actual grants and allocation; a roster entry does not prove readiness. |
-| Work and collaborate | Choose an approach, keep a scoped working set, publish selectively and accept or decline handoffs. | Preserve authoritative work, custody and audience records. Delivery does not transfer a duty. |
-| Learn | Propose and evaluate a method; personal use does not set company policy. | Preserve trial evidence and enforce the scope of adoption. |
-| Recover, hand off or leave | Resume verified work or hand it to a separately authorized successor. Historical authorship stays put. | Fence obsolete writers, settle custody and retain an owner for unfinished work. |
+| Operational Situation | Employee Responsibility | Company Responsibility (Plane 1: Control Plane) |
+|---|---|---|
+| **Staffing & Onboarding** | Claim and complete a first bounded shift within granted scope. | Record staffing rationale, mint `Agent` principal and immutable execution profile, issue scoped `Grant`s, and provision remote `/desk`. |
+| **Execution & Collaboration** | Exercise judgment inside `SandboxRuntime`, maintain `/desk`, collaborate on `/workspace` feature branches, publish explicitly selected artifacts, and accept or decline handoffs. | Enforce 5-stage `CompanyGateway` admission, own `AGENTS.md`/`skills/**` projections, gate `workspace.publish`, and maintain authoritative `Channel` and custody lineage. |
+| **Consolidation & Learning** | Distill session signals during scheduled consolidation shifts (`system:dream_due`) and propose evidence-backed procedural candidates. | Execute out-of-band held-out evaluation and enforce audience-scoped adoption grants and lineage DAG rollback. |
+| **Recovery, Succession & Offboarding** | Resume interrupted shifts under the original binding or transfer duties via explicit handoff while preserving historical attribution. | Revoke active `ShiftToken`s, increment `fencing_token`, run `Startup Reconciliation`, settle custody, and retain active owners for unresolved external effects. |
 
-In Sourdough an **Agent** realizes the employee. The employment record refers to its existing Agent ID; this view introduces no extra employee ID, table or service. Configuration, Harness, Desk and Learning belong under Agent. Restarting a session on the same binding may preserve the Agent; another runtime means another Agent, even when the role stays the same.
+In Sourdough, an **`Agent`** is the software realization of an Employee. No secondary employee identifier or parallel directory exists. Restarting a sandbox or session on the same pinned execution profile preserves the `Agent`; assigning a different execution profile creates a distinct `Agent` requiring an explicit, recorded handoff.

@@ -1,24 +1,23 @@
-# Reopen an Agent's personal workspace
+# Reopen an Agent's Personal Desk & Publish Selected Outputs
 
-Design draft · [Agent Desk](README.md) · [Company MVP map](../../../README.md) · [Development lifecycle](../../../engineering/lifecycle.md)
+Document Class: **Normative Feature Intent (v2)** · [Agent Desk](README.md) · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Development Lifecycle](../../../engineering/lifecycle.md)
 
-Business situation: [Work alone or with others](../../../capabilities.md#collaboration).
+Primary Capability: [Persist Personal `/desk` & Collaborate on Shared `/workspace`](../../../capabilities.md#collaboration).
 
-## Operating need
+---
 
-A model transcript or a machine home directory is not the Agent's durable desk.
+## 1. Operational Objective
+Ephemeral sandbox filesystems, model transcripts, and ambient host home directories MUST NOT serve as an employee's durable working set. Every `Agent` requires a version-controlled, company-owned personal `/desk` backed by remote Git hosting (`RepoStore`, `ADR-04`) so work survives container destruction, host restarts, and cloud migration without shared host mounts.
 
-## Observable outcome
+## 2. Normative Outcome
+- On each shift, the Control Plane provisions a clean remote Git working tree at `/desk` inside Plane 3 (`SandboxRuntime`) using ephemeral env-only credentials (`GIT_CONFIG_*`), keeping `AgentStateDir` (JSONL sessions, offloaded logs, consolidation cursors) strictly on Plane 1 outside the sandbox.
+- Only Plane 3 mutates `/desk` during a shift (Single-Writer invariant); Control Plane retains authoritative ownership over deterministically projected `AGENTS.md` and `skills/**` files.
+- Private `/desk` content remains inaccessible to peer `Agent`s until explicitly disclosed via copy-on-publish (`desk.publish`) or shared `/workspace` feature-branch promotion (`workspace.publish`). See [W1 Personal Work](../../../acceptance/episodes.md#w1-personal-work).
 
-The same Agent can recover permitted private notes and duties in a fresh session on its original runtime binding, then publish only an authorized selection to a shared company project. See [W1](../../../acceptance/episodes.md#w1-personal-work).
+## 3. Non-Authority & Privacy Constraints
+- Privacy denotes scoped visibility within Company custody, NEVER employee ownership or implicit visibility to peers.
+- Publishing a selected excerpt or opening a `/workspace` pull request NEVER transfers duty ownership, `Grant`s, or private `/desk` read access; explicit duty transfers remain governed by Work handoffs.
 
-## Scope of discretion
-
-Private means limited visibility inside company custody, not Agent ownership or automatic visibility to every colleague.
-
-Publication to a company project is an authorized, explicit selection, not an assignment of work or a transfer of custody; the separate Work handoff records acceptance.
-
-## Development changes
-
-- [Rehydrate a private desk under current grants](reopen/spec.md)
-- [Publish a selected private work product](publish/spec.md)
+## 4. Scoped Change Specifications
+- [Hydrate & Sync a Single-Writer Remote `/desk`](reopen/spec.md)
+- [Publish a Bounded Private Selection or Shared `/workspace` Change](publish/spec.md)

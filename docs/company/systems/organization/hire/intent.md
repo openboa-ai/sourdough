@@ -1,6 +1,6 @@
 # Hire within a delegated grant
 
-Design draft · [Company mandate and organization](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Company mandate and organization](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Match capacity to an obligation](../../../../capabilities.md#staffing).
 

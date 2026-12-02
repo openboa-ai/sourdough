@@ -1,6 +1,6 @@
 # Evaluate a company strategy on historical observations
 
-Design draft · [Quant research and portfolio management](../README.md) · [Company MVP map](../../../../../README.md)
+Design draft · [Quant research and portfolio management](../README.md) · [Documentation Index](../../../../../README.md)
 
 Business situation: [Choose and perform work](../../../../../capabilities.md#judgment).
 

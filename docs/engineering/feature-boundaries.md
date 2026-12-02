@@ -1,87 +1,102 @@
-# Feature purpose, boundaries and observable outcomes
+# Feature Purpose, Ownership Boundaries & Observable Outcomes
 
-Design inventory · Product and acceptance evidence **UNRUN** · [System map](../README.md#system-hierarchy) · [Business situations](../capabilities.md) · [Conventions](../conventions.md)
+Document Class: **Normative Boundary Inventory (v2)** · [System Specification (`SPEC.md`)](../SPEC.md) · [Documentation Index](../README.md#system-hierarchy) · [Capability Catalog](../capabilities.md) · [Design Conventions](../conventions.md)
 
-This inventory traces every feature intent to its purpose and outcome. The linked intent owns the feature contract and lists its development-unit specs; each spec owns its detailed inputs, authority, failure behavior and acceptance evidence. The rows do not create additional writers, requirements or processes. A single case here cannot replace a spec's adverse cases. All examples are design expectations, not observed results.
+This inventory maps each feature intent and runtime port to its authoritative owner, enforcement boundary, and observable outcome. Authoritative requirements reside in [SPEC.md](../SPEC.md) and each linked `intent.md` / `spec.md`. Rows in this table MUST NOT introduce parallel writers or override linked specifications.
 
-## Company: organization and authority
+---
 
-| Feature | Purpose and boundary | Observable outcome |
-| --- | --- | --- |
-| [Found company](../company/systems/organization/found-company/intent.md) | Organization retains the mandate; Client submits human control, not direct mutations. | One founded company has a durable charter; an authorized amendment produces the effective revision. |
-| [Staff work](../company/systems/organization/organize-work/intent.md) | Judge whether to do, delegate, automate, hire or wait; a title is not a grant. | A staffing decision cites a need and leaves a bounded next action. |
-| [Hire](../company/systems/organization/hire/intent.md) | Create an Agent under a staffing grant and provision its initial work. | A distinct Agent accepts a first duty with only its authorized access. |
-| [Offboard](../company/systems/organization/offboard/intent.md) | End access while custody and unresolved work stay with the company. | The former Agent is fenced and duties and company assets remain accountable. |
-| [Authorize](../company/systems/authority/authorize-actor/intent.md) | Authority owns actor binding and effective grants, not the business result. | A current actor may perform only its granted operation; cross-company or stale access is denied. |
-| [Revoke](../company/systems/authority/revoke-access/intent.md) | End new authority without erasing admitted effects. | An old grant cannot cause a new mutation; in-flight obligations retain a recovery owner. |
+## 1. Platform Infrastructure Ports (`SPEC.md §4, §6–§9`)
 
-## Company: work, resources and external connections
+| Infrastructure Surface | Authoritative Boundary | Observable Outcome |
+|---|---|---|
+| [OCI Packaging & Externalized Binding](../SPEC.md#4-packaging-storage-layout--multi-instance-isolation) | Immutable `sourdough-server` & `sourdough-agent` OCI images; zero ambient host state. | Two co-located instances operate with disjoint `/data` volumes, secrets, ingress ports, repositories, and `instance_id` sandboxes; tearing down one produces zero effect on the sibling. |
+| [RuntimeConfig & SecretStore](../SPEC.md#7-runtimeconfig-sourdough_data_dirconfigjson-specification) | Pydantic v2 `extra="forbid"`, `base_hash` CAS, RFC 7396 Merge Patch + `replace_paths`, `SecretRef`, and pluggable `SecretStore`. | Stale patches fail `409 Conflict`; unintended array shrinkages and `__SOURDOUGH_REDACTED__` literals fail closed; zero raw secrets persist outside `SecretStore`. |
+| [`SandboxRuntime` (Port 1)](../SPEC.md#62-port-1-sandboxruntime-srcsourdoughruntimesandbox) | Kernel-isolated Plane 3 (`OpenShell` default, `Docker` OCI fallback, cloud sandboxes); explicit-`argv`, `no-stdin` `ExecRequest`. | Unavailable runtime fails closed; host DB, `SecretStore`, `AgentStateDir`, peer `/desk`, and unauthorized L7 egress are denied at the kernel boundary. |
+| [`RepoStore` & Single-Writer `/desk` (Port 2)](../SPEC.md#63-port-2-repostore-srcsourdoughruntimerepos) | Remote Git hosting (`GitHub` default) as Single Source of Truth; env-only `GIT_CONFIG_*` auth; CQRS FTS5 `MemoryIndex`. | Empty repositories bootstrap deterministically; agent edits to `AGENTS.md`/`skills/**` are discarded on `sync_back`; merge conflicts push to `conflict/{agent_id}/{run_id}` without `--force`. |
+| [Unified ASGI Ingress & Code Mode (Port 3)](../SPEC.md#64-port-3-capability-gateway--unified-asgi-ingress-srcsourdoughruntimegateway_httppy-codemodepy-tokenspy) | Single per-instance ASGI server (`/v1/gateway/*`, `/mcp`, `/v1/llm/*`) authenticated by in-memory `ShiftTokenRegistry`. | Constant baseline prompt footprint via progressive discovery; synchronous `401` revocation on `Pause`, timeout, retirement, or Control Plane restart. |
 
-| Feature | Purpose and boundary | Observable outcome |
-| --- | --- | --- |
-| [Discover work](../company/systems/work/discover-work/intent.md) | The Agent chooses its action; Work records the decision and next condition. | A decision or justified wait is durable and a later wake is armed. |
-| [Resume work](../company/systems/work/resume-work/intent.md) | Supervisor restarts the company; Work fences obsolete claims. | One current claimant resumes, followed by a distinct later duty without Client. |
-| [Converse](../company/systems/work/conversations/intent.md) | Preserve scoped dialogue and notices; a message is not a command or acceptance. | Authorized recipients can retrieve the thread without acquiring its attachments or duties automatically. |
-| [Handoff](../company/systems/work/collaborate/intent.md) | Work owns responsibility; asset custody and access have separate owners. | The original owner remains responsible until an eligible successor accepts. |
-| [Company assets](../company/systems/resources/company-assets/intent.md) | Resources owns asset custody and assignment, not effective grants or accepted duties. | An authorized successor finds the same company asset while another private desk stays inaccessible. |
-| [Provision resource](../company/systems/resources/provision-resource/intent.md) | Join authority, budget and the existing assignment; do not create a second asset record. | An allowed Agent can use its scoped resource; denial or retirement prevents new access. |
-| [External connection](../company/systems/connectors/connect-resource/intent.md) | Bind and transport scoped operations; the destination and domain own external facts and meaning. | A read-only source works without write authority; an uncertain write stays tied to its original identity. |
+---
 
-## Company: money and operations
+## 2. Core Company OS: Organization, Authority, Work & Custody
 
-| Feature | Purpose and boundary | Observable outcome |
-| --- | --- | --- |
-| [Budget](../company/systems/finance/capital-budget/intent.md) | Finance owns spending limits and commitments, not booked actuals. | Concurrent requests cannot spend the same available budget. |
-| [Treasury](../company/systems/finance/treasury/intent.md) | Forecast liquidity from commitments and accounting actuals without moving cash. | A projected shortfall is visible and an obligation is not counted twice. |
-| [General ledger](../company/systems/accounting/general-ledger/intent.md) | Accounting owns journaled company economic events. | One source produces one balanced posting; correction preserves its history. |
-| [Accounting close](../company/systems/accounting/accounting-close/intent.md) | Reconcile company books against source evidence, independently of risk admission. | A discrepancy or missing source prevents a falsely complete close. |
-| [Company change](../company/systems/operations/manage-change/intent.md) | Operations supervises independently checked changes; the domain owner records the effective version. | An authorized, verified company asset runs under its recorded revision or remains safely unactivated. |
-| [Maintenance request](../company/systems/operations/request-maintenance/intent.md) | Track external product repair without giving the maintainer control of the company. | Issue, release, local application and original-defect verification have distinct dispositions. |
-| [Monitor company](../company/systems/operations/monitor-company/intent.md) | Operations detects and contains incidents; it cannot fabricate domain facts. | An affected scope has an owner, next check and independently supported closure. |
-| [Restore company](../company/systems/operations/restore-company/intent.md) | Restore the original company's durable identity and obligations after store loss. | A verified restore fences the old writer; missing evidence blocks dependent effects. |
-| [Work timeline](../company/systems/operations/work-timeline/intent.md) | Project authorized work history without modifying it. | A reader sees the as-of work record and coverage; the query starts no work. |
+| Feature | Purpose & Boundary | Observable Outcome |
+|---|---|---|
+| [Found company](../company/systems/organization/found-company/intent.md) | Organization owns the durable `Company Charter`; governance mutations require explicit authorized commands. | One founded company retains a durable Charter; authorized amendments advance the effective revision. |
+| [Staff work](../company/systems/organization/organize-work/intent.md) | Evaluate whether to execute, delegate, automate, hire, or defer; a role title confers no Grant. | A staffing decision records rationale and a bounded next action. |
+| [Hire](../company/systems/organization/hire/intent.md) | Mint an `Agent` principal under a staffing Grant, bind its immutable profile, and provision `/desk`. | A distinct `Agent` accepts and completes its first shift strictly within granted scope. |
+| [Offboard](../company/systems/organization/offboard/intent.md) | Revoke active `ShiftToken`s and `Grant`s while preserving custody and unresolved company obligations. | Obsolete runs are fenced immediately; duties, `/desk` history, and artifacts remain under company custody. |
+| [Authorize](../company/systems/authority/authorize-actor/intent.md) | Authority owns principal bindings and single-Grant RBAC (`zero cross-grant splicing`). | Only authorized principals execute granted actions; cross-company, paused, or stale-fencing calls fail closed. |
+| [Revoke](../company/systems/authority/revoke-access/intent.md) | Terminate future authority without erasing already-admitted external obligations. | Revoked Grants produce zero new mutations while in-flight effects retain an active reconciliation owner. |
+| [Discover work](../company/systems/work/discover-work/intent.md) | Actor `Inbox` and `EventBus` wake employees; employee exercises judgment and records disposition. | Decisions or justified waits persist durably with armed follow-up `Timer`s. |
+| [Resume work](../company/systems/work/resume-work/intent.md) | Control Plane restart fences expired leases (`fencing_token++`) and runs `reconcile_instance()`. | One current claimant resumes cleanly without Board Client intervention. |
+| [Converse](../company/systems/work/conversations/intent.md) | Scoped `Channel` / `Message` stream (`channel.post` -> `message:posted`). | Delivery wakes addressed recipients without conferring Grants or transferring duty ownership. |
+| [Handoff](../company/systems/work/collaborate/intent.md) | Explicit duty transfer distinct from messaging and asset sharing. | Original owner retains accountability until an eligible successor explicitly accepts. |
+| [Company assets](../company/systems/resources/company-assets/intent.md) | Asset custody and `owner_epoch` CAS transfer distinct from private `/desk` visibility. | Authorized successors access shared `Artifact`s without exposing peer private `/desk` repositories. |
+| [Provision resource](../company/systems/resources/provision-resource/intent.md) | Join authority, budget, and existing asset assignment without duplicating records. | Permitted Agents access scoped resources; denial or retirement revokes new access. |
+| [External connection](../company/systems/connectors/connect-resource/intent.md) | Secret-less `Connector` adapters receiving one-shot `MaskedSecret` strictly during Boundary B dispatch. | Read-only sources never confer write authority; uncertain writes reconcile strictly by original idempotency identity. |
 
-## Agent
+---
 
-| Feature | Purpose and boundary | Observable outcome |
-| --- | --- | --- |
-| [Configure Agent](../employee/agent/configuration/intent.md) | Bind a new Agent to a runtime/model choice; configuration is not hiring or a grant. | Restart preserves the binding; a different binding denotes a different Agent. |
-| [Agent desk](../employee/agent/desk/intent.md) | Give an Agent scoped private work on company assets, with explicit publication. | The Agent reopens its own work and shares only the selected authorized output. |
-| [Runtime adapters](../employee/agent/harness/adapters/intent.md) | Admit compatible runtime choices without equating a session with Agent identity. | A qualified binding serves the correct Agent; a mismatched binding is rejected. |
-| [Agent execution](../employee/agent/harness/execute/intent.md) | Harness supplies context and mediates tools; the Agent judges and domain services own effects. | A real bounded turn uses current authority and settles or retains its duty. |
-| [Evaluate judgment](../employee/agent/learning/evaluate/intent.md) | Assess the decision available at the time, not the luck of a later fill. | An independent evaluation records evidence, uncertainty and the observed decision. |
-| [Improve methods](../employee/agent/learning/methods/intent.md) | Compare and adopt work-method changes within audience grants. | A tested method is adopted or rejected and a later shift demonstrates use or rollback. |
+## 3. Core Company OS: Finance, Accounting & Operations
 
-## Fund: investment and trading
+| Feature | Purpose & Boundary | Observable Outcome |
+|---|---|---|
+| [Budget](../company/systems/finance/capital-budget/intent.md) | Finance owns spending limits and atomic reservations, distinct from booked actuals. | Concurrent requests cannot double-spend available budget headroom. |
+| [Treasury](../company/systems/finance/treasury/intent.md) | Forecast liquidity from commitments and ledger actuals without initiating transfers. | Projected shortfalls surface without double-counting obligations. |
+| [General ledger](../company/systems/accounting/general-ledger/intent.md) | Double-entry corporate `journal` (`SUM(amount_minor) = 0` per `tx_id`). | Each economic source posts once cleanly; adjustments preserve full audit history. |
+| [Accounting close](../company/systems/accounting/accounting-close/intent.md) | Reconcile corporate books independently against authoritative source evidence. | Discrepancies or missing sources block a falsely complete period close. |
+| [Company change](../company/systems/operations/manage-change/intent.md) | Separate independent verification from authorized domain activation. | Verified company revisions activate under recorded lineage or remain safely inactive. |
+| [Maintenance request](../company/systems/operations/request-maintenance/intent.md) | Track external product repair without delegating Control Plane authority externally. | Issue filing, release publication, local deployment, and defect retest retain distinct dispositions. |
+| [Monitor company](../company/systems/operations/monitor-company/intent.md) | Detect and contain operational incidents without fabricating domain facts. | Affected scopes retain explicit owners, follow-ups, and evidence-backed closure. |
+| [Restore company](../company/systems/operations/restore-company/intent.md) | Restore durable Control Plane state and verify repository commit alignment after store loss. | Verified restore fences obsolete writers and blocks dependent effects when source evidence is missing. |
+| [Work timeline](../company/systems/operations/work-timeline/intent.md) | Read-only projection of authorized shift and event lineage. | Queries return `as_of_ns` projections with coverage indicators without triggering mutations or shifts. |
 
-| Feature | Purpose and boundary | Observable outcome |
-| --- | --- | --- |
-| [Market snapshot](../company/profiles/quant/investments/market-snapshot/intent.md) | Record what data was available at a cut, including gaps. | A later correction cannot be presented as information known earlier. |
-| [Research](../company/profiles/quant/investments/research/intent.md) | Agent tests an investment hypothesis; research does not authorize trades. | A reproducible finding or negative result cites available evidence and costs. |
-| [Backtest](../company/profiles/quant/investments/backtest/intent.md) | Replay historical observations and strategy under an isolated environment. | Pinned inputs reproduce a result with explicit fill and cost assumptions. |
-| [Portfolio target](../company/profiles/quant/investments/portfolio-target/intent.md) | Represent desired exposure separately from actual positions. | A target's delta accounts for existing positions and pending commitments. |
-| [Strategy program](../company/profiles/quant/investments/strategy/intent.md) | Register and activate company code; authorship and order authority differ. | A verified active revision proposes orders under its own grant and can be fenced. |
-| [Paper account](../company/profiles/quant/trading/paper-account/intent.md) | Bind a fund to a scoped simulated account. | Restart reopens the same account without granting live order access. |
-| [Risk control](../company/profiles/quant/trading/board-control/intent.md) | Apply authorized mandate changes without routine human approval of orders. | New risk is suspended at the recorded revision while existing effects are reconciled. |
-| [Admit order](../company/profiles/quant/trading/admit-intent/intent.md) | Risk admits eligible Agent or program requests; investment ledger owns reservation. | Concurrent orders cannot consume the same headroom and a retry reuses its identity. |
-| [Execution environment](../company/profiles/quant/trading/execution-environment/intent.md) | Company configures and supervises the selected trading runtime under common controls. | Backtest, paper and separately authorized live bindings remain isolated and share company invariants. |
-| [Live paper](../company/profiles/quant/trading/live-paper/intent.md) | Run virtual orders on current production market observations. | Market reads use actual current data while no real order destination is reachable. |
-| [Simulated venue](../company/profiles/quant/trading/simulated-venue/intent.md) | Supply an independently observable simulated order and fill source. | Its committed fill remains observable after the company process dies. |
-| [Cancel order](../company/profiles/quant/trading/cancel-order/intent.md) | Cancel the original remaining quantity; a reply alone does not establish all fills. | Only the proven unfilled reservation is released after late fills are reconciled. |
-| [Recover order](../company/profiles/quant/trading/recover-order/intent.md) | Reconcile the original external identity without reissuing an unknown order. | A confirmed fill is posted once or affected risk remains reserved with a recovery duty. |
-| [Qualify venue](../company/profiles/quant/trading/venue-qualification/intent.md) | Observe actual external adapter behavior separately from simulator claims. | Each authorized testnet behavior is observed, unsupported or unrun; none implies live approval. |
+---
 
-## Fund books and Client
+## 4. Employee / Agent Subsystem
 
-| Feature | Purpose and boundary | Observable outcome |
-| --- | --- | --- |
-| [Book fills](../company/profiles/quant/fund-books/book-fills/intent.md) | Investment ledger owns positions and reservations; accounting owns corporate entries. | A repeated source fill changes the position and mapped economic source once. |
-| [Fund economics](../company/profiles/quant/fund-books/fund-economics/intent.md) | Combine reconciled investment results, costs, marks and external flows. | Company-net performance is complete only with covered sources; missing costs remain unknown. |
-| [Decision trace](../company/profiles/quant/fund-books/decision-trace/intent.md) | Explain a financial effect from domain evidence without changing it. | A reader sees the decision, source fill, resulting position and gaps at a named revision. |
-| [Client inspection](../client/inspect/intent.md) | Present authorized Trading desk (`live` & `paper`), Agent activity/detail (`Graph \| List`), and Core company projections without owning operational state or drawers. | Closing the Client does not stop work; reading emits no control command. |
-| [Client governance](../client/governance/intent.md) | Enforce strict 1:1 Board ↔ CEO dialogue (`/messages`), dual-entry `/approvals`, `/controls`, and read-only CEO-delegated HR custody (`/reports`). | Board 1:1 chat routes solely to CEO; routine offboarding stays CEO-delegated with zero Board `retire_employee` writes. |
-| [Client command](../client/commands/intent.md) | Submit explicit Board governance and Trading commands (`8` Core + `4` Trading plugin) through inline confirmation (`ControlledInlineConfirm`) to the owning service. | The Client distinguishes submitted, unknown, and effective receipts (`CommandOutboxPanel`) and locks non-CEO 1:1 messaging. |
-| [Local control plane](../client/control-plane/intent.md) | Serve single-writer-guarded UDS projections (`14` endpoints / `15` contract revisions across `18` `/v1/*` routes), RBAC, NDJSON events, idempotent commands, and 3-tier execution boundaries (`agent_sandbox`, `paper`, Board-promoted `live`). | Control-plane enforcement stays in `CompanyDaemon` with Trading routes/commands gated `404`/`422`; company operation does not require Client connection. |
-| [Client design system](../client/design-system/intent.md) | Align Board Client UI presentation, layout grammar, agent confirmation gates, and missing-data charts with `@openboa/yogurt` (`0.2.0-local.1`). | Presentation choices remain strictly inside Client UI without modifying Python/SQLite domain owners. |
+| Feature | Purpose & Boundary | Observable Outcome |
+|---|---|---|
+| [Configure Agent](../employee/agent/configuration/intent.md) | Bind a new `Agent` to an immutable execution profile (`runtime`, `adapter`, `provider`, `model`, `SandboxRuntime` policy). | Restarts preserve the binding; changing profile fields produces a distinct `Agent` identity. |
+| [Agent desk](../employee/agent/desk/intent.md) | Remote Git-backed personal `/desk` with Single-Writer shift discipline and explicit publication. | Shifts reopen committed `/desk` state cleanly and publish only explicitly selected artifacts. |
+| [Runtime adapters](../employee/agent/harness/adapters/intent.md) | Thin CLI/HTTP protocol translators over `SandboxRuntime` and Unified ASGI Ingress. | Qualified adapters execute strictly for their bound `Agent`; unavailable or mismatched profiles fail closed. |
+| [Agent execution](../employee/agent/harness/execute/intent.md) | 10-step Shift state machine enforcing token fencing, Code Mode / MCP mediation, and settlement. | Bounded shifts mediate all mutations through `CompanyGateway` and settle sessions, FTS5, and ledger atomically. |
+| [Evaluate judgment](../employee/agent/learning/evaluate/intent.md) | Assess point-in-time decision quality rather than ex-post market luck. | Independent evaluations record available evidence, uncertainty, and observed choices. |
+| [Improve methods](../employee/agent/learning/methods/intent.md) | Distill, benchmark, and adopt procedural changes within delegated audience Grants. | Tested revisions are promoted with rollback SHAs or rejected on held-out regression. |
 
-The product [intent](../intent.md) defines net-return purpose and the Agent-native hypothesis; it is not a feature with a separate development unit. Cross-domain [acceptance](../README.md#integration-and-completion) retains founder, hired-Agent, trading parity, net-return and recursive-learning evidence separately. The founder and hired-Agent paper paths each require one uninterrupted research, fill, post-fill crash, automatic recovery and same-Agent next-decision attempt. No row establishes product readiness or actual profitability.
+---
+
+## 5. Opt-In Trading Domain (`trading` `DomainPlugin`)
+
+| Feature | Purpose & Boundary | Observable Outcome |
+|---|---|---|
+| [Market snapshot](../company/profiles/quant/investments/market-snapshot/intent.md) | Seal point-in-time observations with availability timestamps and missingness. | Retroactive corrections never contaminate earlier decision inputs. |
+| [Research](../company/profiles/quant/investments/research/intent.md) | Conduct reproducible hypothesis testing without conferring trade authority. | Findings and negative results cite pinned inputs and full cost assumptions. |
+| [Backtest](../company/profiles/quant/investments/backtest/replay/spec.md) | Replay pinned historical series under isolated simulated fill and cost models. | Pinned inputs reproduce deterministic metrics with explicit assumptions. |
+| [Portfolio target](../company/profiles/quant/investments/portfolio-target/intent.md) | Represent target exposure separately from realized positions and reservations. | Target deltas reconcile existing holdings and in-flight orders accurately. |
+| [Strategy program](../company/profiles/quant/investments/strategy/intent.md) | Register and activate deterministic strategy code under its own execution Grant. | Verified active revisions submit intents through identical risk admission and can be fenced independently. |
+| [Paper account](../company/profiles/quant/trading/paper-account/intent.md) | Bind a scoped simulated account without granting external live authority. | Restarts rebind the same account with zero live venue reachability. |
+| [Risk control](../company/profiles/quant/trading/board-control/intent.md) | Apply Board-authorized trading risk suspensions immediately. | New risk halts at the recorded revision while reconciliation of open obligations continues. |
+| [Admit order](../company/profiles/quant/trading/admit-intent/intent.md) | Enforce risk limits and atomic headroom reservation prior to Boundary B dispatch. | Concurrent intents cannot oversubscribe headroom; retries preserve original order identity. |
+| [Execution environment](../company/profiles/quant/trading/execution-environment/intent.md) | Enforce strict three-tier isolation (`agent_sandbox`, `company_paper`, Board-promoted `company_live`). | Tiers never commingle books; `company_live` promotion enforces `positions_copied = 0` and venue qualification. |
+| [Live paper](../company/profiles/quant/trading/live-paper/intent.md) | Execute simulated orders against read-only current market feeds. | Live market reads operate without any reachable live order destination. |
+| [Simulated venue](../company/profiles/quant/trading/simulated-venue/intent.md) | Provide an independently observable simulated order and fill record. | Committed fills survive abrupt Control Plane crashes for reconciliation verification. |
+| [Cancel order](../company/profiles/quant/trading/cancel-order/intent.md) | Cancel remaining open quantity while awaiting full fill reconciliation. | Only proven unfilled reservations release after late fill coverage is verified. |
+| [Recover order](../company/profiles/quant/trading/recover-order/intent.md) | Reconcile uncertain submissions strictly by original external order identity. | Confirmed fills post once; unknown states retain reservations and schedule follow-up checks. |
+| [Qualify venue](../company/profiles/quant/trading/venue-qualification/intent.md) | Independently observe external testnet adapter behaviors before any live promotion. | Observed, unsupported, and unrun venue behaviors remain explicitly classified. |
+| [Book fills](../company/profiles/quant/fund-books/book-fills/intent.md) | Post reconciled venue fills to trading subledger and corporate ledger exactly once. | Duplicate venue callbacks produce zero duplicate position or ledger mutations. |
+| [Fund economics](../company/profiles/quant/fund-books/fund-economics/intent.md) | Combine trading P&L, corporate operating costs, valuation marks, and external cash flows. | Complete source coverage yields company-net return; missing sources explicitly report `unknown`. |
+| [Decision trace](../company/profiles/quant/fund-books/decision-trace/intent.md) | Join decision lineage, fills, positions, and gaps read-only. | Readers inspect full as-of provenance without inducing side effects. |
+
+---
+
+## 6. Optional Board Client (`apps/client/` — Phase 3)
+
+| Feature | Purpose & Boundary | Observable Outcome |
+|---|---|---|
+| [Client inspection](../client/inspect/intent.md) | Render authorized Core Company OS and dynamic `trading` projections without owning truth. | Closing the client leaves autonomous operations unaffected; reads emit zero commands. |
+| [Client governance](../client/governance/intent.md) | Present Board approvals, risk controls, CEO dialogue, and read-only HR custody. | Board 1:1 messaging routes strictly to CEO; routine offboarding stays CEO-delegated. |
+| [Client command](../client/commands/intent.md) | Submit explicit confirmed governance commands and `config.patch` mutations to the Control Plane. | Outbox distinguishes submitted, unknown, applied, and denied receipts across restarts. |
+| [Control Plane API consumption](../client/control-plane/intent.md) | Consume versioned Control Plane projections, NDJSON event streams, `config.get`/`config.patch`, and `RepoStore` read APIs. | Enforcement remains strictly inside Plane 1 (`sourdough-server`); domain routes gate cleanly when plugins are absent. |
+| [Client design system](../client/design-system/intent.md) | Bind UI components, layout grammar, and confirmation gates to `@openboa/yogurt` and `@ui-sdk/react`. | Visual rules remain isolated in `apps/client/` with zero backend coupling. |

@@ -1,6 +1,6 @@
 # Choose the next useful job
 
-Design draft · [Work and Agent communication](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Work and Agent communication](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Choose and perform work](../../../../capabilities.md#judgment).
 

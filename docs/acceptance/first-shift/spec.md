@@ -1,6 +1,6 @@
 # Founder resilience after the first paper trade
 
-Status: Design draft for review, 2026-11-20. [Product intent](../../intent.md) · [Full MVP map and acceptance](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md). Product tests are unrun.
+Status: Design draft for review, 2026-11-20. [Product intent](../../intent.md) · [Documentation Index & Acceptance](../../README.md) · [Development lifecycle](../../engineering/lifecycle.md). Product tests are unrun.
 
 ## Founder continuity outcome
 
@@ -50,7 +50,7 @@ The first workload is one local company, one founder, one synthetic instrument a
 | Agent | Finds and prioritizes work. Chooses research, hold or trade. May assign or hire within an explicit grant. | Decision, decision-time inputs, proposed action and next condition |
 | Sourdough company service | Owns durable state, wakes Agents, authenticates actors, applies policy, routes orders, reconciles results and serves the board view. | Work and run history, risk decisions, order and position ledger |
 | Agent Runtime | Executes a company-scoped Agent turn through the [runtime adapter port](../../employee/agent/harness/adapters/intent.md). Conformance is tested per runtime; no provider is required by the company identity or assumed qualified. | Run identity, start and termination facts, authenticated tool receipts |
-| Company strategy program | In the broader MVP, generates intents under a company-owned deployment identity and pinned version. A maintainer can hand custody to a successor. | Deployment, accountable Agent, input and intent references |
+| Company strategy program | In the broader platform, generates intents under a company-owned deployment identity and pinned version. A maintainer can hand custody to a successor. | Deployment, accountable Agent, input and intent references |
 | Venue | The independent simulator owns the first integration's order, fill and account history. A Binance adapter needs separate testnet qualification before any claim about the external venue. | Independently queryable venue history with stable order and fill identifiers |
 
 ```mermaid
@@ -164,8 +164,6 @@ The local service owns writes and runs independently of the UI. A future server 
 Use one linear synthetic BTC contract sized at 0.001 BTC, integer order quantities, zero starting position, no open orders, and a five-contract absolute exposure limit including outstanding orders. For the trade observation the execution price is 50,000 synthetic USD per BTC. Charge 4 basis points on absolute filled notional, once per fill; funding is zero during this fixture. Supply sufficient synthetic collateral. These are fixed test inputs, independent of future Binance product terms.
 
 The observer computes expected position from signed venue fills and fees from the declared terms, independently of the company ledger, venue projection and client presentation. For example, starting flat, a five-contract buy with a two-contract fill yields **+2 contracts (0.002 BTC), 3 contracts open and reserved, and USD 0.04 in fees**. Replaying that fill leaves all three values unchanged. The mandatory run uses the Agent's actual authorized side and quantity; this worked example belongs to the partial-fill regression.
-
-<a id="mandatory-mvp-run"></a>
 
 <a id="first-integration-run"></a>
 

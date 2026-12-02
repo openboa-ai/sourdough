@@ -6,7 +6,7 @@ Design draft · Verification **UNRUN** · Responsible component: Control Plane E
 
 ## Boundary and dependencies
 
-Define the `GET /v1/events` redacted NDJSON stream, `ResidentCompanyService` + `CompanyDaemon.notify_commit` post-commit wakeup wiring and `audit_event` emissions across Core Company OS and Trading modules, `Interrupt` / `Approval` / `Digest` routing classification, CEO-only 1:1 `send_ceo_message`, CEO-delegated offboarding boundary (`retirement.py`, zero Board `retire_employee` write command), and the `12`-command `POST /v1/commands` and `GET /v1/commands/{command_id}?operation=...` contract (`8` Core + `4` Trading plugin commands gated `422` when absent).
+Define the `GET /v1/events` redacted NDJSON stream, `ResidentCompanyService` + Control Plane `notify_commit` post-commit wakeup wiring and `audit_event` emissions across Core Company OS and Trading modules, `Interrupt` / `Approval` / `Digest` routing classification, CEO-only 1:1 `send_ceo_message`, CEO-delegated offboarding boundary (`retirement.py`, zero Board `retire_employee` write command), and the `12`-command `POST /v1/commands` and `GET /v1/commands/{command_id}?operation=...` contract (`8` Core + `4` Trading plugin commands gated `422` when absent).
 
 Input contracts: [Transport, loopback bridge, and role authorization](../bridge-and-auth/spec.md) · [Command submission](../../commands/submit/spec.md) · [Board control](../../../company/profiles/quant/trading/board-control/apply-control/spec.md) · [Offboard](../../../company/systems/organization/offboard/intent.md). These are public service contracts, not imports of client UI packages.
 
@@ -21,7 +21,7 @@ Input contracts: [Transport, loopback bridge, and role authorization](../bridge-
 
 ### 2. `ResidentCompanyService` wakeups & `audit_event` emissions
 
-- **Unified `WriterLease` & `notify_commit` (`src/sourdough/runtime/resident.py`)**: `ResidentCompanyService` hosts `CompanyDaemon` (which holds `WriterLease` and `write_lock`) and runs `CompanyRuntime.step_with_writer(writer, tx_lock=daemon.write_lock, on_commit=daemon.notify_commit)`. Every SQLite commit in `ResidentCompanyService` or `CompanyDaemon` triggers `_event_cond.notify_all()` immediately, while Board command commits wake `ResidentCompanyService` (`sync_board_triggers`) without polling delay.
+- **Unified `WriterLease` & `notify_commit` (`src/sourdough/runtime/resident.py`)**: `ResidentCompanyService` hosts the Control Plane (`sourdough-server`) (which holds `WriterLease` and `write_lock`) and runs `CompanyRuntime.step_with_writer(writer, tx_lock=daemon.write_lock, on_commit=daemon.notify_commit)`. Every SQLite commit in `ResidentCompanyService` or the Control Plane (`sourdough-server`) triggers `_event_cond.notify_all()` immediately, while Board command commits wake `ResidentCompanyService` (`sync_board_triggers`) without polling delay.
 - **Core + Domain `audit_event` hygiene**: All state-changing Core (`company`, `board_control`, `work_kernel`, `staffing`, `onboarding`, `retirement`, `conversations`, `general_ledger`, `checkpoint`, `company_restore`) and Trading (`trading/*` emitting `domain="trading"`) transactions call `storage/kernel.py:append_audit_event` inside `BEGIN IMMEDIATE` `write_tx`.
 - **Anti-fatigue routing (`Interrupt` / `Approval` / `Digest`)**:
   - **`Interrupt` (`Notice[urgent]` below 4-slot header + `/controls`)**: Active `restriction_cause` rows, active `CommandOutboxPanel` states (`unknown`, `not_found_retry_choice`, `denied`), `401`/`403` security wipes, and transient disconnect stale state.
@@ -53,7 +53,7 @@ Input contracts: [Transport, loopback bridge, and role authorization](../bridge-
 | **Core** | `pause_company` | `restriction-command-v1` | `board_control` | `{charter_revision, restriction_id, expected_restriction_revision}` | `board_control.py`: inserts active `restriction_cause`; `server.py:1222-1235` rejects `execution:*` / `trading_risk_pause` with `422` unless `"trading"` is installed. |
 | **Core** | `resume_company` | `restriction-command-v1` | `board_control` | `{charter_revision, restriction_id, expected_restriction_revision}` | `board_control.py` + `TradingRestrictionGuard` (`src/sourdough/trading/risk.py:91-208`): clearing `execution:*` requires zero open `trading_book_order`, zero unresolved `external_actions` for `live`, and `<= 15s` quote freshness. Clearing one `restriction_id` leaves competing stops active. |
 | **Core** | `interrupt_run` | `work-command-v1` | `board_control` | `{run_id, expected_fencing_token}` | `runtime/work_kernel.py`: fences active `work_run` (`work.run_fenced`). |
-| **Core** | `cancel_work` | `work-command-v1` | `board_control` | `{work_item_id, expected_state}` | `runtime/work_kernel.py`: cancels single `work_items` row under state precondition. |
+| **Core** | `cancel_work` | `work-command-v1` | `board_control` | `{work_item_id, expected_state}` | `runtime/work_kernel.py`: cancels single `inbox` work records row under state precondition. |
 | **Core** | `cut_checkpoint` | `checkpoint-command-v1` | `board_control` | `{charter_revision}` | `storage/checkpoint.py`: acquires `WriterLease`, writes WAL-normalized `0o600` `sourdough-checkpoint-v2` archive. |
 | **Trading** | `activate_strategy_release` | `strategy-command-v1` | `board_control` + `"trading"` | `{binding_revision, expected_active_deployment_id?}` | `src/sourdough/trading/commands.py`: activates `trading_strategy_release` (`!= owner_agent_id`, `PROMOTE` required); returns `422` when `"trading"` absent. |
 | **Trading** | `rollback_strategy_deployment` | `strategy-command-v1` | `board_control` + `"trading"` | `{expected_active_deployment_id}` | `src/sourdough/trading/commands.py`: forward-rolls back to prior release while preserving open `trading_book_order` / `trading_book_fill` rows. |
@@ -66,7 +66,7 @@ Routine employee retirement is **not** a Board `POST /v1/commands` mutation. Und
 
 ## Functional and quality requirements
 
-- **FR.** Stream redacted 7-field `audit_event` NDJSON rows on `GET /v1/events`, wire `ResidentCompanyService` `on_commit` wakeups to `CompanyDaemon.notify_commit()`, and enforce Core vs Trading command gating (`422` when `"trading"` is absent).
+- **FR.** Stream redacted 7-field `audit_event` NDJSON rows on `GET /v1/events`, wire `ResidentCompanyService` `on_commit` wakeups to `Control Plane.notify_commit()`, and enforce Core vs Trading command gating (`422` when `"trading"` is absent).
 - **FR.** Enforce `(principal_id, operation)` scoping on `GET /v1/commands/{command_id}?operation=...`, CEO-only validation on `send_ceo_message`, `TradingRestrictionGuard` (`<= 15s` quote freshness) on `execution:*` resume, and zero Board `retire_employee` writes.
 - **NFR.** Serialize conflicting mutations via `WriterLease` + `BEGIN IMMEDIATE` and keep Core IPC modules free of direct Trading imports.
 

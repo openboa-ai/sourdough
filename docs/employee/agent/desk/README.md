@@ -1,14 +1,10 @@
-# A2 · Agent Desk
+# A2 · Agent Desk & Workspace Custody
 
-[System map](../../../README.md#system-hierarchy) · [Glossary](../../../glossary.md)
+Document Class: **Normative Subsystem Index (v2)** · [System Specification (`SPEC.md §8`)](../../../SPEC.md#8-single-writer-desk-cqrs-memoryindex-consolidation--workspace) · [Documentation Index](../../../README.md#system-hierarchy) · [Glossary](../../../glossary.md)
 
-**Responsibility:** Resolve one Agent’s permitted working set, preserve private drafts and publish only explicitly shared revisions under current grants. Company custody survives a runtime loss. Only the original Agent on its bound profile reopens its private desk; a successor needs an explicit scoped share. Company resource custody remains independent.
+**Authoritative Scope:** Governs Single-Writer remote Git `/desk` working trees (`RepoStore`), physical separation of `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<agent_id>/`), CQRS derived FTS5 `MemoryIndex` synchronization, explicit copy-on-publish to shared company `Artifact`s, and shared `/workspace` feature-branch collaboration. Company custody survives container loss and host migration.
 
-## Agent-private working set
+### [Reopen an Agent's Personal Desk & Publish Selected Outputs](intent.md)
 
-### [Reopen an Agent's personal workspace](intent.md)
-
-A model transcript or a machine home directory is not the Agent's durable desk.
-
-- [reopen](reopen/spec.md) — Rehydrate a private desk under current grants. Revoke a shared project between sessions. Its old reference cannot yield content; another Agent cannot enumerate the desk.
-- [publish](publish/spec.md) — Create a scoped shared revision without publishing the desk or inheriting unrelated access.
+- [reopen](reopen/spec.md) — Hydrate an `Agent`'s remote Git `/desk` working tree inside `SandboxRuntime`, enforce projected-file ownership (`AGENTS.md`, `skills/**`), preserve `AgentStateDir` strictly on Plane 1, update CQRS `MemoryIndex` post-`sync_back`, and resolve headless push conflicts non-destructively (`conflict/{agent_id}/{run_id}`).
+- [publish](publish/spec.md) — Copy-on-publish an explicitly bounded, sanitized `/desk` selection to a shared company `Artifact`, or promote `/workspace` feature-branch changes through Gateway-authorized `workspace.publish`.

@@ -1,6 +1,6 @@
 # Run forward paper trading on current market data
 
-Design draft · [Trading, risk and venues](../README.md) · [Company MVP map](../../../../../README.md)
+Design draft · [Trading, risk and venues](../README.md) · [Documentation Index](../../../../../README.md)
 
 Business situation: [Choose and perform work](../../../../../capabilities.md#judgment) and [authorize an effect](../../../../../capabilities.md#effects).
 

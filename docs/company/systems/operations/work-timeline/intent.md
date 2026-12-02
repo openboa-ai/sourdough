@@ -1,6 +1,6 @@
 # Inspect company work without a finance profile
 
-Design draft · [Operations, oversight and recovery](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Operations, oversight and recovery](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Explain what happened](../../../../capabilities.md#accountability).
 

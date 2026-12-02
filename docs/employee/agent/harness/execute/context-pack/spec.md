@@ -1,46 +1,39 @@
-# Prepare a bounded Agent context pack
+# Stage Bounded Shift Context, Projected Files & SDK
 
-Design draft · Verification **UNRUN** · Responsible component: Harness context service
+Document Class: **Normative Change Specification (v2)** · Conventions: RFC 2119 · Responsible Component: `Shift Context & Projection Builder` (`src/sourdough/agent/desk.py`, `src/sourdough/agent/runner.py`, `src/sourdough/runtime/codemode.py`)
 
-[Feature intent](../intent.md) · [MVP map](../../../../../README.md) · [SDLC handoff](../../../../../engineering/lifecycle.md)
+[Feature Intent](../intent.md) · [System Specification (`SPEC.md §6.4, §8, §9`)](../../../../../SPEC.md) · [Development Lifecycle](../../../../../engineering/lifecycle.md)
 
-## Boundary and dependencies
+---
 
-For the current claim build a versioned manifest: mandate, Agent, work/generation, trigger, open duties and receipts, authorized evidence refs/cuts, active method revisions, allowed tools, workspace handles, budget and omissions. Optional resources resolve through scoped ports; bootstrap context does not require a complete Agent desktop.
+## 1. Objective & Architectural Rationale
+- **Objective:** Deliver deterministic, bounded shift inputs—mandate summary, current Grants, open obligations, `AGENTS.md`, `skills/**`, and `/sdk` capability stubs—into Plane 3 without leaking Control Plane state, secrets, future evaluation labels, or O(N) full tool JSON schemas into model prompts (`ADR-04`, `ADR-05`).
+- **Forces & Rejected Alternatives:** Relying on mutable provider-managed conversation state or mounting host directories into the execution environment causes silent context drift, host state leakage, and inability to resume across container replacements. Serializing every authorized JSON tool schema into the initial prompt inflates token usage linearly with capability count.
+- **Decision:** Stage all shift inputs explicitly via `SandboxRuntime.write_file()` prior to `start_exec`: (1) Control-Plane-projected `AGENTS.md` and `skills/**` inside `/desk`, (2) `/sdk/sourdough_client.py` and `/sdk/capabilities.pyi` (scoped strictly to the caller's authorized `CapabilityCatalog`), and (3) a bounded `/tmp/shift_prompt.md` Wake-Up Brief (`no-stdin` parity, `REQ-SBX-02`). Keep canonical JSONL session history and offloaded logs strictly inside Plane 1 `AgentStateDir` (`REQ-DESK-02`).
+- **Consequences & Trade-Offs:** Identical prompt staging across `OpenShell`, `Docker`, and cloud sandboxes; O(1) baseline tool footprint; complete recovery from fresh sandboxes without relying on provider transcripts.
 
-Input contracts: [authorize-actor/check](../../../../../company/systems/authority/authorize-actor/check/spec.md) · [resume-work/recover-shift](../../../../../company/systems/work/resume-work/recover-shift/spec.md). A first claim may have no prior decision; where a decision or effect already exists, consume its durable receipt via [discover-work/decide](../../../../../company/systems/work/discover-work/decide/spec.md) before authorizing dependent effects. The decision is an output of the Agent turn, not a prerequisite for starting the first turn.
+---
 
-## Design decision and review
+## 2. Input Contracts
+- [authorize-actor/check](../../../../../company/systems/authority/authorize-actor/check/spec.md) · [resume-work/recover-shift](../../../../../company/systems/work/resume-work/recover-shift/spec.md) · [discover-work/decide](../../../../../company/systems/work/discover-work/decide/spec.md). A first shift MAY start with zero prior decisions.
 
-A native transcript may accelerate a turn but never overrides authoritative company records. Build a fresh compact Wake-Up Brief with lazy hydration on replacement, keeping the stable prefix (mandate, role rules, fixed admitted tool schemas) separate from trailing dynamic observations, and reconstruct durable decisions before considering further work. When multi-step turns approach context limits, apply two-stage compaction: first offload oversized tool outputs to per-run scratch/Desk log files with a bounded summary reference, then summarize completed turns into a structured state checkpoint.
+---
 
-The durable Desk and ephemeral run are separate. The Desk supplies company-owned, Agent-private drafts and references isolated under the Agent's own Desk directory outside `company.sqlite`. A context pack may select company-approved instruction, skill and plug-in revisions and authorized memory; it does not import the developer's home, user configuration or credentials. Treat notes and ordinary retrieved content as data, not operating instructions. Installing or selecting an extension does not grant tools, secret access or permission to publish from a private Desk.
+## 3. Normative Requirements
+- `REQ-CTX-01` (**Priority Budgeting & Mandatory Fields**): `/tmp/shift_prompt.md` MUST fit within declared token/byte ceilings, reserving capacity first for Company Charter summary, active Grants summary, unresolved external effect receipts, claimed `Inbox` batch events, and authorized evidence IDs. Optional history MUST drop with explicit omission notices; if mandatory facts cannot fit or verify, dependent actions MUST fail closed.
+- `REQ-CTX-02` (**Compaction & Offloading Safety**): Multi-turn output offloading (`<= 16_384` bytes returned inline; untruncated output persisted to Plane 1 `AgentStateDir/logs/<run_id>/`) and structured session compaction MUST NEVER evict open external-effect receipts, active Grant/Pause boundaries, or unresolved obligations.
+- `REQ-CTX-03` (**Data vs. Instruction Separation**): Retrieved channel messages, `/desk` notes, shared artifacts, and external documents MUST be framed strictly as untrusted data, NEVER as executable authority grants.
+- `REQ-CTX-04` (**Zero Sensitive Leakage**): Staged files and diagnostic logs MUST omit secrets (`SecretStore.scrub_text()`), future evaluation labels, revoked resource references, peer `/desk` paths, and hidden model reasoning traces.
+- `REQ-CTX-05` (**Projected File Integrity**): `AGENTS.md` and `skills/**` projected into `/desk` remain Control-Plane-owned; any modification inside Plane 3 MUST be discarded during `sync_back` (`REQ-DESK-01`).
 
-For the first company-only consumer, the company work service supplies the instruction and an explicit manifest of named tools, argument schemas and the terminal receipt. The Harness validates the current claim, binds the manifest to the original Agent's Desk, and rejects stale or unlisted calls before forwarding them. The runtime adapter translates that manifest without knowing the business workflow. Existing role-specific routes remain compatibility paths until separately migrated; this slice does not load executable plug-ins.
+---
 
-An existing company manager may seal a bounded deliverable for an already scheduled project assessment review before the duty is claimed. The brief identifies that duty, its assigned Agent, and one project; it is not inferred from the previous result, a message, or a document. An exact repeat is idempotent; replacement under the same duty is refused. The current claim receives its own brief in the company instruction, separate from optional draft and evidence data. If the authorizing grant or project membership is no longer current, reject an already prepared manifest before disclosure and omit the brief from a fresh pack. A publication, later follow-up or handoff does not inherit the prior brief automatically.
+## 4. Falsifiable Acceptance Criteria
 
-**Concern for the responsible component:** Mark retrieved messages, notes and documents as data. Omit future outcomes, evaluation labels, secrets, inaccessible references and revoked instructions. Never persist hidden model reasoning, secrets or raw private Desk contents in diagnostic logs.
+| Case | Setup, Action & Expected Verification Oracle |
+|---|---|
+| **Fresh-Sandbox Hydration** | Launch a shift in a brand-new sandbox with zero provider session cache. Verify staged `/tmp/shift_prompt.md`, projected `AGENTS.md`/`skills/**`, `/sdk/sourdough_client.py`, and `/sdk/capabilities.pyi` match the authoritative Control Plane state and authorized `CapabilityCatalog`. |
+| **Compaction & Revocation Safety** | Inject oversized intermediate outputs and revoke a resource Grant mid-shift. Verify stdout/stderr returns bounded `<= 16_384` bytes while full logs persist in Plane 1 `AgentStateDir`, open external receipts survive compaction, and post-revocation Gateway reads fail `403`. |
+| **First-Shift Bootstrap** | Assemble a founder's first shift with zero prior decisions. Verify clean launch and execution without artificial prerequisite failure. |
 
-## Functional and quality requirements
-
-- **FR.** Bound the pack by the declared token/time limit. Reserve space first for mandate, current grants, unresolved effects, obligations and evidence IDs. Drop optional context with an explicit omission reason. If required facts cannot fit or be verified, block the dependent action.
-- **FR.** Tool-output offloading and structured context compaction must **never** evict open-effect receipts, active grant or authority checks, mandate limits or unresolved obligations.
-- **NFR.** Return manifest digest and effective method revision for audit without exposing private content, secrets or hidden model reasoning in diagnostic logs. Never broaden visibility to make handover or compaction succeed.
-
-## Acceptance and independent evidence
-
-| Case | Setup, action and expected observation |
-| --- | --- |
-| Normal | Rehydrate a new session of the original pinned runtime on the same Agent duty with no provider session. Compare required fields, granted references, omissions and active method with company records. |
-| Failure or contention | Remove access after pack creation; the later tool read must still deny it. Oversize optional history, tool-output offloading and structured compaction cannot evict an open-effect receipt or grant check; diagnostic logs contain zero hidden model reasoning, secrets or raw private Desk contents. |
-| First claim | Assemble the founder's first context from its founding receipt, current claim and grants with no previous decision. Start a real bounded turn and observe its new decision; missing prior decision alone must not block it. |
-| System capability | Run a company-only duty through the manifest transport. Observe exactly the registered tool schemas in the process, one service-owned receipt, and denial of an invented tool or mismatched Desk/run. Substitute a different registered tool set without editing the adapter. Model judgment quality is a later evaluation. |
-| Continuing company work | In one bounded activation, run an assessment and successive due reviews through the same Harness. Each review reads its authorized result and commits a decision with the next due responsibility. Verify a distinct run, the same Agent and Desk binding, and no market or execution tools. The activation limit does not erase future work. |
-| Scoped document assignment | Seal a different deliverable on each of two scheduled reviews under an existing management grant. Only the assigned Agent's manifest gets its own brief; replay leaves one record, a changed deliverable or unprivileged grant is denied, and source documents never become instructions. Remove project membership and verify the old brief and associated project tools are omitted. |
-
-**Oracle:** Compare independently sealed ACL, duty and artifact inventories with what the runtime actually received. Exercise [W1](../../../../../acceptance/episodes.md#w1-personal-work) and [L1](../../../../../acceptance/episodes.md#l1-learning).
-
-## Operations and change review
-
-Track blocked hydration, stale manifests and omission counts. Disable a defective context builder without replaying external actions; see the [harness contract](../../protocol.md).
+**Independent Oracle:** Inspect staged file digests inside Plane 3, `AgentStateDir` logs on Plane 1, and `CompanyGateway` refusal records. Exercise [W1](../../../../../acceptance/episodes.md#w1-personal-work) and [L1](../../../../../acceptance/episodes.md#l1-learning).

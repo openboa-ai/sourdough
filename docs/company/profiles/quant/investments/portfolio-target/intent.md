@@ -1,6 +1,6 @@
 # Convert proposals into a shared portfolio target
 
-Design draft · [Quant research and portfolio management](../README.md) · [Company MVP map](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Design draft · [Quant research and portfolio management](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
 Business situation: [Choose and perform work](../../../../../capabilities.md#judgment).
 

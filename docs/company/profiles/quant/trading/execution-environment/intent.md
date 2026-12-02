@@ -1,12 +1,12 @@
 # Use one trading system with isolated environment bindings
 
-Design draft · [Trading, risk and venues](../README.md) · [Company MVP map](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
+Design draft · [Trading, risk and venues](../README.md) · [Documentation Index](../../../../../README.md) · [Development lifecycle](../../../../../engineering/lifecycle.md)
 
 Business situation: [Authorize and resolve an effect](../../../../../capabilities.md#effects).
 
 ## Operating need
 
-The company must research, decide, admit, dispatch, reconcile, book and report through the same trading system whether its destination is simulated or real. NautilusTrader is the selected planned trading runtime for market data, strategies, historical backtests, simulated execution and the exchange adapter. Sourdough launches, configures, observes and stops the runtime; it does not build another matching, backtesting or trading engine merely to run it. An Agent or company program uses the same contracts; it does not change its strategy logic to bypass controls for a different destination.
+The company MUST research, decide, admit, dispatch, reconcile, book, and report through one unified `trading` `DomainPlugin` contract regardless of whether the execution tier is `agent_sandbox`, `company_paper`, or Board-promoted `company_live`. A pluggable, company-supervised trading execution runtime handles market data, backtests, simulated execution, and external exchange protocol translation behind secret-less `Connector`s. Sourdough owns authority, risk admission, Boundary A/B/C idempotency, ledger settlement, and crash reconciliation without coupling Core Company OS to any single third-party trading engine. An Agent or deterministic strategy program traverses identical admission controls across all tiers.
 
 ## Observable outcome
 

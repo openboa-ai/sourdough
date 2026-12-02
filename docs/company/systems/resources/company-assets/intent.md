@@ -1,6 +1,6 @@
 # Give Agents durable company-owned workspaces
 
-Design draft · [Company resources and personal workspaces](../README.md) · [Company MVP map](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
+Design draft · [Company resources and personal workspaces](../README.md) · [Documentation Index](../../../../README.md) · [Development lifecycle](../../../../engineering/lifecycle.md)
 
 Business situation: [Work alone or with others](../../../../capabilities.md#collaboration).
 
