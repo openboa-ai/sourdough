@@ -147,7 +147,55 @@ describe("AgentDeskExplorerTab", () => {
         })
       );
     });
+    // Selected file & commit reset after rollback so deleted notes are never refetched with stale ?path=...
+    await waitFor(() => {
+      expect(mockUseProjection).toHaveBeenLastCalledWith(
+        "agent-desk/agent-founder",
+        { enabled: true }
+      );
+    });
     expect(onAfterRollback).toHaveBeenCalled();
+  });
+
+  it("auto-clears stale file selection when projection returns an error for an inaccessible path", async () => {
+    mockUseProjection.mockImplementation((path: string) => {
+      if (path.includes("path=")) {
+        return {
+          data: SAMPLE_DESK_PROJECTION,
+          loading: false,
+          error: "Desk file not accessible: 'memory/topics/risk.md'",
+          etag: '"desk-1"',
+          notModifiedCount: 0,
+          refetch: vi.fn(),
+        };
+      }
+      return {
+        data: SAMPLE_DESK_PROJECTION,
+        loading: false,
+        error: null,
+        etag: '"desk-2"',
+        notModifiedCount: 0,
+        refetch: vi.fn(),
+      };
+    });
+
+    render(
+      <AgentDeskExplorerTab
+        agentId="agent-founder"
+        agentDisplayName="Founder"
+        eventSeq={12}
+        shiftRunning={false}
+        archived={false}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "memory/topics/risk.md" }));
+    await waitFor(() => {
+      expect(mockUseProjection).toHaveBeenLastCalledWith(
+        "agent-desk/agent-founder",
+        { enabled: true }
+      );
+    });
   });
 
   it("disables Roll Back Here while an employee shift is actively running", () => {

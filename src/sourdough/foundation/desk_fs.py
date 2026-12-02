@@ -50,6 +50,9 @@ HARNESS_LOG_MAX_RUN_FILES = 32
 HARNESS_LOG_MAX_RUN_BYTES = 2_097_152
 HARNESS_LOG_MAX_DESK_FILES = 256
 HARNESS_LOG_MAX_DESK_BYTES = 8_388_608
+QUARANTINE_MAX_FILE_BYTES = 262_144
+QUARANTINE_MAX_DESK_FILES = 32
+QUARANTINE_MAX_DESK_BYTES = 1_048_576
 SESSION_RECORD_MAX_BYTES = 262_144
 SESSION_FILE_MAX_BYTES = 2_097_152
 SESSION_TOTAL_ACTIVE_MAX_BYTES = 8_388_608
@@ -1079,6 +1082,7 @@ def create_memory_snapshot_nolock(
     clean_tag = git_helper.validate_git_ref(
         f"{tag_prefix}/{clean_ver}", label="git_tag"
     )
+    _recover_stale_restricted_shift_nolock(desk_root)
     scoped_paths = frozenset(read_scope_manifest(desk_root).keys())
     sha = git_helper.commit_desk_snapshot(
         desk_root,
@@ -1484,6 +1488,7 @@ def rollback_memory_snapshot(
 
     with desk_lock(root):
         _recover_pending_commit_nolock(root)
+        _recover_stale_restricted_shift_nolock(root)
 
         target_sha = git_helper.resolve_desk_git_ref(root, clean_ver)
         is_legacy_target = False
@@ -1641,15 +1646,74 @@ def _read_bounded_prefix_lossy_nolock(path: Path, *, max_bytes: int = 262_144) -
     return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _prune_quarantine_nolock(root: Path) -> int:
+    """Enforce strict byte & file caps on .harness/quarantine/ so invalid native writes can never exhaust disk."""
+    q_dir = root / ".harness" / "quarantine"
+    if not q_dir.exists() or q_dir.is_symlink() or not q_dir.is_dir():
+        return 0
+    pruned = 0
+    entries: list[tuple[int, str, Path, int]] = []
+    for child in q_dir.iterdir():
+        try:
+            st = os.lstat(child)
+        except OSError:
+            continue
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_size > QUARANTINE_MAX_FILE_BYTES
+        ):
+            try:
+                if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+                pruned += 1
+            except OSError:
+                pass
+            continue
+        entries.append((int(st.st_mtime_ns), child.name, child, int(st.st_size)))
+
+    # Keep newest entries within QUARANTINE_MAX_DESK_FILES and QUARANTINE_MAX_DESK_BYTES.
+    entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+    kept_files = 0
+    kept_bytes = 0
+    for _mtime, _name, fp, size in entries:
+        if (
+            kept_files < QUARANTINE_MAX_DESK_FILES
+            and kept_bytes + size <= QUARANTINE_MAX_DESK_BYTES
+        ):
+            kept_files += 1
+            kept_bytes += size
+        else:
+            try:
+                fp.unlink(missing_ok=True)
+                pruned += 1
+            except OSError:
+                pass
+    return pruned
+
+
 def _quarantine_file_nolock(root: Path, path: Path, rel: str) -> None:
-    """Move an invalid/unreadable/non-md file out of memory/ into .harness/quarantine/ so it never enters Desk Git."""
+    """Remove an invalid/unreadable/non-md file from memory/, deleting oversized blobs immediately and bounding .harness/quarantine/."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_size > QUARANTINE_MAX_FILE_BYTES
+    ):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
     q_dir = ensure_private_dir(root / ".harness" / "quarantine", root_boundary=root)
     safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", rel)[:80] or "file"
     dest = q_dir / f"{time_ns()}_{safe_base}"
     try:
-        if path.is_symlink():
-            path.unlink(missing_ok=True)
-            return
         os.replace(path, dest)
         try:
             os.chmod(dest, 0o600)
@@ -1660,6 +1724,7 @@ def _quarantine_file_nolock(root: Path, path: Path, rel: str) -> None:
             path.unlink(missing_ok=True)
         except OSError:
             pass
+    _prune_quarantine_nolock(root)
 
 
 def snapshot_memory_digests(desk_root: Path) -> dict[str, str]:
@@ -2545,6 +2610,7 @@ def prune_harness_artifacts(desk_root: Path, *, keep: int = 50) -> int:
         _, _, ep_pruned = _prune_episode_logs_nolock(root)
         pruned += ep_pruned
         pruned += enforce_session_storage_quotas_nolock(root)
+        pruned += _prune_quarantine_nolock(root)
 
     return pruned
 
@@ -2567,6 +2633,9 @@ __all__ = [
     "MEMORY_MD_TRUNCATION_MARKER",
     "MEMORY_SUMMARY_NOTICE",
     "MEMORY_TOTAL_MAX_BYTES",
+    "QUARANTINE_MAX_DESK_BYTES",
+    "QUARANTINE_MAX_DESK_FILES",
+    "QUARANTINE_MAX_FILE_BYTES",
     "READ_MAX_LINES",
     "SAFE_NAME_RE",
     "SEARCH_MAX_LIMIT",

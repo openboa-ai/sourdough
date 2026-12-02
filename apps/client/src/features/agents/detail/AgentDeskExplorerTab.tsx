@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   Button,
@@ -74,6 +74,13 @@ export function AgentDeskExplorerTab({
 
   const { data, loading, error, refetch } =
     useProjection<AgentDeskProjection>(projectionPath, { enabled: active });
+
+  useEffect(() => {
+    if (error && (selectedPath !== null || selectedCommitSha !== null)) {
+      setSelectedPath(null);
+      setSelectedCommitSha(null);
+    }
+  }, [error, selectedPath, selectedCommitSha]);
 
   const rollbackDecision = useMemo<InlineConfirmDecision | null>(() => {
     if (!rollbackTarget) return null;
@@ -322,8 +329,14 @@ export function AgentDeskExplorerTab({
                             lifecycle === "accepted" ||
                             lifecycle === "unknown"
                           ) {
+                            const hadSelection =
+                              selectedPath !== null || selectedCommitSha !== null;
                             setRollbackTarget(null);
-                            refetch();
+                            setSelectedPath(null);
+                            setSelectedCommitSha(null);
+                            if (!hadSelection) {
+                              refetch();
+                            }
                             onAfterRollback?.();
                           }
                         }}

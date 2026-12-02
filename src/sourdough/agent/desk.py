@@ -163,8 +163,9 @@ def project_desk_files(
             company_charter=company_charter,
         )
         desk_fs.write_text_atomic(root, root / "AGENTS.md", agents_md)
-        # Recover any interrupted Dream/rollback journal (including legacy .harness/versions/) BEFORE initializing Git!
+        # Recover any interrupted Dream/rollback journal and stale crashed restricted-shift writes BEFORE initializing Git!
         desk_fs.recover_pending_memory_commit(root)
+        desk_fs.recover_stale_restricted_shift_guard(root)
         git_helper.commit_desk_snapshot(
             root,
             message="desk: project harness files",

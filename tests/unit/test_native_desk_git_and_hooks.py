@@ -2086,6 +2086,187 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             self.assertNotIn(vault_tok, final_txt)
             self.assertNotIn(fake_pat, final_txt)
 
+    def test_pr221_r7_rollback_recovers_stale_restricted_shift_before_pre_rollback_snapshot(
+        self,
+    ) -> None:
+        """PR #221 R7 Security P1: rollback recovers & scopes stale crashed restricted-shift notes BEFORE creating its pre-rollback snapshot."""
+        from sourdough.agent.desk import project_desk_files
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Rollback Crash Scope Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-rb-crash",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                cid = str(founded["company"]["principal_id"])
+                fid = str(founded["founder"]["principal_id"])
+                board = CallerPrincipal(
+                    cid, str(founded["board"]["principal_id"]), "board"
+                )
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Rollback Crash Scope Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                desk_fs.write_private_file(founder_desk, "MEMORY.md", "# Clean V1\n")
+                sha_v1 = git_helper.commit_desk_snapshot(
+                    founder_desk,
+                    message="clean v1",
+                    author_name="Founder",
+                    author_email=f"{fid}@company.local",
+                )
+                assert sha_v1 is not None
+
+                # Simulate crash mid-members-only-shift leaving an unfinalized private native note!
+                pre_dm = desk_fs.snapshot_memory_digests(founder_desk)
+                desk_fs.begin_restricted_shift_guard(
+                    founder_desk,
+                    run_id="run-dm-crashed",
+                    scope_thread_key="ch_dm_crash_rb",
+                    pre_shift_digests=pre_dm,
+                )
+                (founder_desk / "memory" / "topics" / "crashed-dm.md").write_text(
+                    "CRASHED_DM_SECRET_FOR_ROLLBACK\n", encoding="utf-8"
+                )
+
+                # Board rolls back BEFORE any next shift is claimed!
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                rb = gw.call(
+                    board,
+                    "desk.rollback_memory",
+                    {
+                        "agent_id": fid,
+                        "version_id": sha_v1,
+                        "reason": "Rollback right after crash",
+                    },
+                    call_id="cmd-rb-after-crash-1",
+                )
+                self.assertTrue(rb.ok, rb)
+                self.assertEqual(
+                    desk_fs.read_scope_manifest(founder_desk).get(
+                        "memory/topics/crashed-dm.md"
+                    ),
+                    "ch_dm_crash_rb",
+                )
+                # Inspect EVERY commit in Desk Git history: NONE may contain crashed-dm.md or its secret!
+                for c in git_helper.list_desk_commits(founder_desk, limit=20):
+                    proj = projections.build_agent_desk_projection(
+                        conn,
+                        cid,
+                        fid,
+                        store_dir=root,
+                        commit_sha=c["sha"],
+                    )
+                    sel = proj["selected_commit"]
+                    assert sel is not None
+                    self.assertNotIn(
+                        "memory/topics/crashed-dm.md", sel["changed_files"]
+                    )
+                    self.assertNotIn("CRASHED_DM_SECRET_FOR_ROLLBACK", sel["diff"])
+            finally:
+                conn.close()
+
+    def test_pr221_r7_rlimit_fsize_blocks_oversized_cli_writes_and_quarantine_reclaims_space(
+        self,
+    ) -> None:
+        """PR #221 R7 Security P1: RLIMIT_FSIZE bounds CLI child writes, hook blocks allocation commands, and oversized invalid files are deleted instead of kept in quarantine."""
+        import threading
+
+        from sourdough.agent.adapters.cli_process import run_sandboxed_cli_process
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            desk = root / "desk"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+
+            # 1. OS RLIMIT_FSIZE prevents a child process from allocating > max_file_bytes (e.g., 100 MiB sparse/write).
+            target = desk / "memory" / "topics" / "fill.md"
+            probe = (
+                "import errno, sys\n"
+                f"p = {str(target)!r}\n"
+                "try:\n"
+                "    with open(p, 'wb') as f:\n"
+                "        f.truncate(100 * 1024 * 1024)\n"
+                "        f.write(b'x' * (2 * 1024 * 1024))\n"
+                "    sys.exit(0)\n"
+                "except OSError as exc:\n"
+                "    print(f'BLOCKED_OS:{exc.errno}')\n"
+                "    sys.exit(42)\n"
+            )
+            proc_res = run_sandboxed_cli_process(
+                [sys.executable, "-c", probe],
+                cwd=desk,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                cancel_event=threading.Event(),
+                timeout_seconds=10.0,
+                max_file_bytes=1_048_576,
+            )
+            self.assertNotEqual(proc_res.returncode, 0)
+            if target.exists():
+                self.assertLessEqual(target.stat().st_size, 1_048_576)
+                target.unlink()
+
+            # 2. Desk hook blocks size-amplifying shell commands like fallocate/truncate/dd.
+            r_falloc = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "shell_command",
+                    "tool_input": {
+                        "command": "fallocate -l 100G memory/topics/fill.md"
+                    },
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_falloc.returncode, 2)
+
+            # 3. Oversized (> 256 KiB) invalid file is unlinked immediately rather than stored intact in .harness/quarantine/.
+            (desk / "memory" / "topics" / "giant.bin").write_bytes(b"Z" * 400_000)
+            # And 40 small invalid files are capped to QUARANTINE_MAX_DESK_FILES (32) and QUARANTINE_MAX_DESK_BYTES (1 MiB).
+            for i in range(40):
+                (desk / "memory" / "topics" / f"stray-{i:02d}.bin").write_bytes(
+                    b"S" * 1024
+                )
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=lambda s: s,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: quarantine cap",
+            )
+            self.assertIn("memory/topics/giant.bin", res["quarantined_files"])
+            q_dir = desk / ".harness" / "quarantine"
+            q_files = list(q_dir.iterdir()) if q_dir.is_dir() else []
+            self.assertLessEqual(len(q_files), desk_fs.QUARANTINE_MAX_DESK_FILES)
+            self.assertLessEqual(
+                sum(p.stat().st_size for p in q_files),
+                desk_fs.QUARANTINE_MAX_DESK_BYTES,
+            )
+            # Giant 400 KiB blob must NOT exist inside .harness/quarantine/!
+            self.assertFalse(any("giant.bin" in p.name for p in q_files))
+
 
 if __name__ == "__main__":
     unittest.main()

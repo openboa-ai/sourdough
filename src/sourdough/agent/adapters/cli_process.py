@@ -7,14 +7,21 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    resource = None  # type: ignore[assignment]
 
 DEFAULT_SHIFT_TIMEOUT_SECONDS = 300.0
 MIN_SHIFT_TIMEOUT_SECONDS = 10.0
 MAX_SHIFT_TIMEOUT_SECONDS = 900.0
 SHIFT_TIMEOUT_ENV_VAR = "SOURDOUGH_SHIFT_TIMEOUT_SECONDS"
+# Kernel RLIMIT_FSIZE cap (16 MiB) preventing size-amplifying commands (fallocate/truncate/dd) from exhausting disk.
+DEFAULT_CLI_MAX_FILE_BYTES = 16 * 1024 * 1024
 
 
 def resolve_shift_timeout_seconds(explicit: float | None = None) -> float:
@@ -62,6 +69,30 @@ def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> None:
             pass
 
 
+def _build_fsize_preexec(max_file_bytes: int | None) -> Callable[[], None] | None:
+    if (
+        resource is None
+        or max_file_bytes is None
+        or max_file_bytes <= 0
+        or not hasattr(resource, "RLIMIT_FSIZE")
+    ):
+        return None
+    cap = int(max_file_bytes)
+
+    def _apply_rlimit() -> None:
+        try:
+            _cur_soft, cur_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+            if cur_hard == resource.RLIM_INFINITY or cap < cur_hard:
+                target_hard = cap
+            else:
+                target_hard = cur_hard
+            resource.setrlimit(resource.RLIMIT_FSIZE, (target_hard, target_hard))
+        except (OSError, ValueError):
+            pass
+
+    return _apply_rlimit
+
+
 def run_sandboxed_cli_process(
     cmd: Sequence[str],
     *,
@@ -70,8 +101,10 @@ def run_sandboxed_cli_process(
     cancel_event: threading.Event,
     timeout_seconds: float,
     stdin_text: str | None = None,
+    max_file_bytes: int | None = DEFAULT_CLI_MAX_FILE_BYTES,
 ) -> CliProcessResult:
-    """Spawn a CLI subprocess in its own process group with monotonic deadline and clean teardown."""
+    """Spawn a CLI subprocess in its own process group with RLIMIT_FSIZE cap, monotonic deadline, and clean teardown."""
+    preexec_fn = _build_fsize_preexec(max_file_bytes)
     try:
         proc = subprocess.Popen(
             list(cmd),
@@ -83,6 +116,7 @@ def run_sandboxed_cli_process(
             text=True,
             encoding="utf-8",
             start_new_session=True,
+            preexec_fn=preexec_fn,
         )
     except OSError as exc:
         return CliProcessResult(

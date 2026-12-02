@@ -152,6 +152,14 @@ def evaluate_hook_payload(
                 False,
                 "Direct manipulation of personal Desk .git internals is blocked.",
             )
+        if re.search(
+            r"(^|[;&|\s])(fallocate|truncate|mkfile|dd)\b|/dev/(zero|urandom)\b",
+            cmd_text,
+        ):
+            return (
+                False,
+                "Disk-amplifying file allocation commands are blocked inside the employee Desk.",
+            )
         if _contains_secret(cmd_text):
             return False, "Secret pattern detected in command; never embed raw secrets."
         return True, ""
