@@ -23,7 +23,7 @@ import {
   type DataColumn,
   type DataRow,
 } from "@openboa/yogurt";
-import { normalizeAvatarVariant } from "../../api/avatar";
+import { normalizeAvatarState, normalizeAvatarVariant } from "../../api/avatar";
 import type {
   AgentsGraphProjection,
   OrgProjection,
@@ -307,10 +307,11 @@ export function OrgReportsView() {
                     <List label="Company agents" divided>
                       {filteredRoster.map((agent) => {
                         const graphNode = graphById.get(agent.agent_id);
-                        const derivedAvatarState =
+                        const derivedAvatarState = normalizeAvatarState(
                           graphNode?.avatar_state ??
-                          agent.avatar_state ??
-                          (agent.archived ? "done" : "ready");
+                            agent.avatar_state ??
+                            (agent.archived ? "done" : "ready")
+                        );
                         const derivedLiveStatus =
                           graphNode?.live_status ??
                           agent.live_status ??

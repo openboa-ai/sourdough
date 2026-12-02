@@ -17,7 +17,7 @@ import {
   type DataColumn,
   type DataRow,
 } from "@openboa/yogurt";
-import { normalizeAvatarVariant } from "../../../api/avatar";
+import { normalizeAvatarState, normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentDetailProjection, ApprovalQuestionItem } from "../../../api/types";
 import { useProjection } from "../../../api/useProjection";
 import {
@@ -203,7 +203,7 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
         leading={
           <AgentAvatar
             agent={normalizeAvatarVariant(profile.avatar_variant)}
-            state={profile.avatar_state}
+            state={normalizeAvatarState(profile.avatar_state)}
             size={40}
             label={profile.display_name}
           />

@@ -14,7 +14,7 @@ import {
   type DataColumn,
   type DataRow,
 } from "@openboa/yogurt";
-import { normalizeAvatarVariant } from "../../../api/avatar";
+import { normalizeAvatarState, normalizeAvatarVariant } from "../../../api/avatar";
 import type { AgentNodeItem } from "../../../api/types";
 import { formatLiveStatusLabel, formatMinorCurrency } from "../../../lib/format";
 import { statusToneFor, type StatusFilter } from "./layout";
@@ -84,7 +84,7 @@ export function AgentListTable({
                   id: node.agent_id,
                   name: node.display_name,
                   role: node.role_label,
-                  state: node.avatar_state,
+                  state: normalizeAvatarState(node.avatar_state),
                   art: normalizeAvatarVariant(node.avatar_variant),
                   preview: node.grant_scope,
                 }}
