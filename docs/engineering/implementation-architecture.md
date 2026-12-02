@@ -24,7 +24,7 @@ sourdough/
 │   │   ├── codemode.py                   # On-demand tool discovery (search/describe), .pyi/.d.ts stubs, sourdough_client.py
 │   │   ├── llm_proxy.py                  # Per-provider transparent LLM Reverse Proxy (/v1/llm/{provider}/*: httpx passthrough, subscription OAuth & API key injection, usage metering)
 │   │   ├── git_proxy.py                  # Git Proxy (Git Smart HTTP) (/v1/git/{agent|company}.git/*): ShiftToken auth, pkt-line ref/branch policy, SecretStore injection
-│   │   ├── gateway_http.py               # Control Plane Proxy (Starlette + mcp + uvicorn + httpx: /v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*)
+│   │   ├── gateway_http.py               # Control Plane Proxy (Starlette + mcp + uvicorn + httpx: /v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*, /v1/webhooks/*)
 │   │   ├── sandbox/                      # Port 1: SandboxRuntime (REQ-SBX-01..05)
 │   │   │   ├── protocol.py               # 8-method SandboxRuntime Protocol, SandboxSpec, explicit-argv no-stdin ExecRequest
 │   │   │   ├── openshell.py              # OpenShellSandboxRuntime (openshell gRPC/Protobuf — default)
@@ -37,7 +37,7 @@ sourdough/
 │   │   │   ├── local_git.py              # Opt-in offline LocalGitRepoStore
 │   │   │   └── registry.py               # RepoStoreRegistry (default: github)
 │   │   └── events/                       # Port 6: EventTransport (Pure MQ — Zero AI Company OS domain logic, REQ-EVT-02..03)
-│   │       ├── protocol.py               # EventEnvelope (dot-delimited subjects, dedupe_key) & EventTransport Protocol
+│   │       ├── protocol.py               # EventEnvelope (dot-delimited topics, dedupe_key) & EventTransport Protocol
 │   │       ├── sql.py                    # SqlEventTransport (local default, zero extra infra)
 │   │       ├── nats.py                   # NatsJetStreamTransport (nats-py, JetStream Stream, Nats-Msg-Id, durable pull consumer)
 │   │       └── registry.py               # EventTransportRegistry (default: sql; opt-in: nats)
@@ -50,17 +50,19 @@ sourdough/
 │   ├── company/                          # Plane 1 Control Plane (1 Instance = 1 Company; StateStore Protocol only — zero direct DB driver imports)
 │   │   ├── agents.py                     # AI employee registry (agents table, fencing_token, execution_profile_ref)
 │   │   ├── access/                       # Dynamic Policy Engine (policies, policy_statements, policy_bindings, Permissions Boundary, pure evaluator)
-│   │   ├── circuit_breaker.py            # External operational Service Circuit Breaker (Pause — strictly separate from IAM)
-│   │   ├── wake/                         # AI OS Wake Layer (above Port 6 EventTransport): TimerScheduler (croniter), SubscriptionRouter, InboxCoordinator, ShiftTracker
-│   │   ├── gateway.py                    # Capability Gateway admission pipeline & Boundary A/B/C dispatch
+│   │   ├── pause.py                      # External Operational Pause / Kill Switch (strictly separate from IAM)
+│   │   ├── events/                       # EventRouter (above Port 6 EventTransport: event_subscriptions, loop_depth, rate-limit, idempotent inbox enqueue)
+│   │   ├── scheduler/                    # TimerScheduler (croniter), InboxCoordinator (single-shift lock & batching), ShiftTracker
+│   │   ├── gateway.py                    # ActionGateway admission pipeline (Pause -> Policy -> internal handler or ConnectorService)
 │   │   ├── handlers/                     # Focused domain action handler modules (zero monolithic gateway god-files)
+│   │   ├── connectors/                   # ConnectorService (OAuth 2.1 / SecretStore injection, SSRF allowlist, connector_outbox, webhook dispatch)
 │   │   ├── vault.py                      # Port 5: Pluggable SecretStore (File / Env / Scoped Keychain / KMS)
 │   │   ├── dispatcher.py                 # Async shift dispatcher + ShiftToken wiring + Startup Reconciliation
-│   │   ├── collab/                       # Domain-Neutral Collaboration Layer (Part 2 LOCKED: channels, channel_members, messages, work_items, work_dependencies)
+│   │   ├── collab/                       # Domain-Neutral Collaboration Layer (channels, channel_members, messages, work_items, work_dependencies)
 │   │   ├── ledger/                       # Two-Phase Double-Entry Ledger (Part 4 pending review)
 │   │   ├── memory_index.py               # Derived FTS5 Search Index keyed by (agent_id, indexed_commit_sha)
 │   │   └── control_plane/                # Versioned Board Admin API (projections, commands, config.get/config.patch)
-│   ├── external/                         # External Zone: Secret-less Connectors, declarative DomainPlugin packs, external engine adapters
+│   ├── external/                         # Stateless, Secret-Less ConnectorAdapter Layer (protocol.py, registry.py, built-in mcp.py & http_webhook.py, custom adapters)
 │   └── resident.py / cli.py              # Composition Root wiring SOURDOUGH_DATA_DIR & 6 Infrastructure Ports
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes Control Plane API only)
 └── tests/
@@ -81,8 +83,8 @@ All package import boundaries below MUST be enforced automatically in CI (`tests
 | `foundation/` | Python standard library; `foundation/storage/` ONLY MAY import `sqlalchemy` and `alembic` | `runtime/`, `agent/`, `company/`, `external/`, `resident`, `cli` |
 | `runtime/` | `foundation/`, `errors`, core ASGI/MCP/HTTP/config packages (`mcp`, `starlette`, `uvicorn`, `httpx`, `pydantic`), lazy optional SDKs (`openshell`, `docker`, `githubkit`, `nats-py`) | `company/`, `external/`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, raw secret persistence |
 | `agent/` | `foundation/`, `runtime/`, `errors` | `company/`, `external/`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, `SecretStore`, ambient host paths |
-| `company/` | `foundation/` (`StateStore` Protocol & DTOs only), `runtime/` (protocols/config/tokens/proxy/events), `croniter`, `errors` | `agent/`, `external/`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, hardcoded domain logic, direct sandbox/Git/MQ-broker/trading SDK imports |
-| `external/` | `foundation/`, `errors` | `runtime/`, `agent/`, `company/`, `resident`, `cli`, `SecretStore`, RBAC evaluation, schedulers |
+| `company/` | `foundation/` (`StateStore` Protocol & DTOs only), `runtime/` (protocols/config/tokens/proxy/events), `external/protocol` (abstract `ConnectorAdapter` Protocol & DTOs only), `croniter`, `errors` | `agent/`, `external/adapters`, `resident`, `cli`, `sqlite3`, `sqlalchemy`, hardcoded domain logic, direct sandbox/Git/MQ-broker/external-service SDK imports |
+| `external/` | `foundation/`, `errors`, protocol client packages (`mcp`, `httpx`, `pydantic`) | `runtime/`, `agent/`, `company/`, `resident`, `cli`, `SecretStore`, policy evaluation, schedulers, `sqlite3`, `sqlalchemy` |
 | `resident`, `cli` | All tiers (Composition Root) | Business authorization decisions, hardcoded deployment-environment mode switches, ambient host directories |
 
 ---
@@ -119,7 +121,7 @@ Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation 
   - Read-only projections MUST open independent read-only connections (`mode=ro`, `PRAGMA query_only=ON` on SQLite; `READ ONLY` transactions on PostgreSQL).
 - **I/O Exclusion From Write Transactions:**
   - Write transactions MUST NOT remain open across model inference, sandbox `start_exec`, remote Git network I/O, or external connector dispatch.
-  - External effects MUST follow Boundary A (outbox + pending hold commit) -> Boundary B (outside transaction: secret-less `Connector` invocation with single-consumption `MaskedSecret`) -> Boundary C (new transaction: ledger settlement, domain event emission, receipt completion).
+  - External side effects marked `outbox_required` MUST follow Transactional Outbox (`Prepare`: commit `connector_outbox` `pending` + optional ledger hold -> `Dispatch`: invoke `ConnectorAdapter` outside transaction with single-consumption `MaskedSecret` -> `Finalize / Reconcile`: new transaction committing outcome, settling ledger, and emitting domain events).
 - **Derived Search Index (`MemoryIndex`, `REQ-AGENT-03`):**
   - SQLite FTS5 indexing tracks `(agent_id, indexed_commit_sha)` and MUST update strictly after `RepoStore` `sync_back` completes; it MUST NEVER serve as a competing write authority for `/agent`.
 
@@ -131,9 +133,9 @@ Consolidating isolation, repository custody, secret custody, event transport, an
 
 | Retired Legacy Mechanism | Authoritative Replacement | Governing ADR |
 |---|---|---|
-| Per-run `AF_UNIX` `UdsGatewayBridgeServer` & `mcp_bridge.py` stdio relay | Single per-instance Control Plane Proxy (`gateway_http.py`: `/v1/gateway/*`, `/mcp`, `/v1/llm/*`, `/v1/git/*`) | `ADR-05` |
+| Per-run `AF_UNIX` `UdsGatewayBridgeServer` & `mcp_bridge.py` stdio relay | Single per-instance Control Plane Proxy (`gateway_http.py`: `/v1/gateway/*`, `/mcp`, `/v1/llm/*`, `/v1/git/*`, `/v1/webhooks/*`) | `ADR-05`, `ADR-13` |
 | Per-adapter OS confinement (Seatbelt `.sb` generation, `_UdsToTcpRelayServer` in `gemini_cli.py`, TOML path restrictions in `codex_cli.py`) | Kernel-enforced `SandboxRuntime` (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback) | `ADR-03` |
 | `.harness/` nested inside `/desk`, `.harness/versions/` file-copy snapshots, and `/desk` + `/workspace` naming | Physical `AgentStateDir` (`<SOURDOUGH_DATA_DIR>/state/agents/<id>/`) + remote Git `/agent` & `/company` (`RepoStore.rollback(target_sha)`) | `ADR-04`, `ADR-09` |
 | Hardcoded `~/Library/Application Support/Sourdough` & global OS Keychain service name | Mounted `SOURDOUGH_DATA_DIR` (`/data`) + pluggable `SecretStore` (`/run/secrets/*`, Env, Scoped Keychain, KMS) | `ADR-02`, `ADR-06` |
 | Custom userspace filesystem policing, `scope_manifest.json`, quarantine folders, or polling watchdogs | Kernel/container confinement in `SandboxRuntime` + Single-Writer `/agent` + `RepoMountSpec.access = "ro"` when restricted | `ADR-03`, `ADR-04` |
-| Multi-tenant `company_id`, legacy `principals`, fixed role enums, `artifact` table + `/data/artifacts/`, legacy `16`-table `core.sql`, per-agent `event_cursors`, dedicated `approvals` workflow engine, and complex 2-step handoff state machines | Single-company instance (`ADR-08`), strict Git vs. ACID DB partition (`ADR-09`), 3-table dynamic Policy Engine (`policies`, `policy_statements`, `policy_bindings` with `Permissions Boundary`, `ADR-10`), external `Pause` circuit breaker, Port 6 `EventTransport` below AI OS Wake Layer (`ADR-11`), and 5-table domain-neutral Collaboration Layer (`ADR-12`) | `ADR-08`..`ADR-12` |
+| Multi-tenant `company_id`, legacy `principals`, fixed role enums, `artifact` table + `/data/artifacts/`, legacy `16`-table `core.sql`, per-agent `event_cursors`, dedicated `approvals` workflow engine, complex 2-step handoff state machines, and `DomainPlugin` schema injection | Single-company instance (`ADR-08`), strict Git vs. ACID DB partition (`ADR-09`), 3-table dynamic Policy Engine (`policies`, `policy_statements`, `policy_bindings` with `grant\|boundary`, `ADR-10`), external `Operational Pause (Kill Switch)`, Port 6 `EventTransport` below `Event Router` & `Scheduler` (`ADR-11`), 5-table domain-neutral Collaboration Layer (`ADR-12`), and stateless `ConnectorAdapter` + `ConnectorService` (`ADR-13`) | `ADR-08`..`ADR-13` |
