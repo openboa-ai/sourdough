@@ -524,10 +524,12 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             self.assertIn("memory/topics/huge.md", res["quarantined_files"])
             self.assertIn("memory/topics/raw.bin", res["quarantined_files"])
 
-            # MEMORY.md is bounded and completely scrubbed on disk and in Git HEAD.
+            # MEMORY.md is bounded strictly <= 200 lines & <= 24_576 bytes and completely scrubbed on disk and in Git HEAD.
             final_mem = (desk / "MEMORY.md").read_text(encoding="utf-8")
             self.assertLessEqual(desk_fs.count_lines(final_mem), 200)
-            self.assertLessEqual(len(final_mem.encode("utf-8")), 24_576 + 16)
+            self.assertLessEqual(
+                len(final_mem.encode("utf-8")), desk_fs.MEMORY_MD_MAX_BYTES
+            )
             self.assertNotIn(canary, final_mem)
             self.assertFalse((desk / "memory" / "topics" / "huge.md").exists())
             self.assertFalse((desk / "memory" / "topics" / "raw.bin").exists())
@@ -1835,6 +1837,188 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
                 self.assertNotIn("VLT_BOUNDARY_PREFIX_", sel["diff"])
             finally:
                 conn.close()
+
+    def test_pr221_r5_crashed_restricted_shift_guard_recovered_before_next_restricted_shift(
+        self,
+    ) -> None:
+        """PR #221 R5 P1: a crashed members-only shift's active guard is recovered and scoped BEFORE the next shift computes exclusions or replaces the guard."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AgentRunner,
+            LocalDeskHandle,
+            ScriptedAdapter,
+        )
+        from sourdough.agent.adapters.protocol import AdapterTurnOutput
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.company import CompanyDispatcher, events, inbox, interactions
+
+        observed_excluded_ch_b: list[tuple[str, ...]] = []
+
+        def _handler_b(_item, _gw, desk, _binding, _caps) -> AdapterTurnOutput:
+            observed_excluded_ch_b.append(tuple(getattr(desk, "excluded_paths", ())))
+            return AdapterTurnOutput(status="completed", final_text="ok-b")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Crash Guard Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-crash-guard",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    for ch_id, name in (
+                        ("dm:alpha", "Alpha DM"),
+                        ("dm:beta", "Beta DM"),
+                    ):
+                        interactions.ensure_channel(
+                            conn,
+                            cid,
+                            channel_id=ch_id,
+                            kind="direct",
+                            name=name,
+                            visibility="members",
+                            members=("board-owner", fid),
+                            created_by="board-owner",
+                            now_ns=t0 + 1,
+                        )
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Crash Guard Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                # 1. Simulate members-only shift in dm:alpha starting, writing a native private note, and CRASHING before finalization!
+                tk_alpha = desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref="channel:dm:alpha",
+                    payload={"channel_id": "dm:alpha"},
+                    run_id="",
+                )
+                pre_alpha = desk_fs.snapshot_memory_digests(founder_desk)
+                desk_fs.begin_restricted_shift_guard(
+                    founder_desk,
+                    run_id="run-alpha-crashed",
+                    scope_thread_key=tk_alpha,
+                    pre_shift_digests=pre_alpha,
+                )
+                (founder_desk / "memory" / "topics" / "alpha-secret.md").write_text(
+                    "ALPHA_CRASH_SECRET_999\n", encoding="utf-8"
+                )
+                # Also verify direct successive begin_restricted_shift_guard recovers alpha-secret.md first!
+                # Now run a normal dm:beta shift through CompanyDispatcher.
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler_b))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    store_dir=root,
+                )
+                with write_tx(conn):
+                    ev_b = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:dm:beta",
+                        payload={"channel_id": "dm:beta", "body": "beta work"},
+                        occurred_at_ns=t0 + 2,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev_b["event_id"]),
+                        now_ns=t0 + 2,
+                    )
+                disp.step(agent_id=fid, now_ns=t0 + 3)
+
+                # dm:beta shift MUST have excluded memory/topics/alpha-secret.md!
+                self.assertIn(
+                    "memory/topics/alpha-secret.md", observed_excluded_ch_b[-1]
+                )
+                # scope_manifest MUST own memory/topics/alpha-secret.md under tk_alpha!
+                self.assertEqual(
+                    desk_fs.read_scope_manifest(founder_desk).get(
+                        "memory/topics/alpha-secret.md"
+                    ),
+                    tk_alpha,
+                )
+                # And ALPHA_CRASH_SECRET_999 MUST NEVER be committed to Git HEAD!
+                self.assertNotIn(
+                    "alpha-secret.md",
+                    git_helper.run_git(founder_desk, "ls-files").stdout,
+                )
+                self.assertNotIn(
+                    "ALPHA_CRASH_SECRET_999",
+                    git_helper.run_git(founder_desk, "show", "HEAD").stdout,
+                )
+            finally:
+                conn.close()
+
+    def test_pr221_r5_memory_md_exact_24576_byte_cap_passes_dream_validation(
+        self,
+    ) -> None:
+        """PR #221 R5 P2: truncating a 30,000-byte single-line MEMORY.md stays strictly <= 24,576 bytes including trailing newline so Dreaming passes."""
+        from sourdough.agent.dreamer import (
+            _prepare_staging_snapshot,
+            validate_dream_staging,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            (desk / "MEMORY.md").write_text("A" * 30_000, encoding="utf-8")
+
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=lambda s: s,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: exact 24576 cap",
+            )
+            self.assertTrue(res["capped_memory_md"])
+            raw = (desk / "MEMORY.md").read_bytes()
+            self.assertLessEqual(len(raw), desk_fs.MEMORY_MD_MAX_BYTES)
+            self.assertEqual(len(raw), desk_fs.MEMORY_MD_MAX_BYTES)
+
+            staging = desk / ".harness" / "dream_staging_cap_test"
+            b_hashes, pre_bytes, pre_daily, _ep, _sess = _prepare_staging_snapshot(
+                desk, staging, last_dream_at_ns=0
+            )
+            ok, reason = validate_dream_staging(
+                desk,
+                staging,
+                baseline_hashes=b_hashes,
+                pre_non_task_bytes=pre_bytes,
+                pre_daily_sizes=pre_daily,
+            )
+            self.assertTrue(ok, f"Dream staging unexpectedly failed: {reason}")
 
 
 if __name__ == "__main__":

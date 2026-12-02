@@ -1296,6 +1296,81 @@ def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) 
                 pass
 
 
+def _recover_stale_restricted_shift_nolock(root: Path) -> list[str]:
+    """Recover any unfinalized members-only shift left by a crash: scope drifted curated notes & clear the guard."""
+    stale = read_active_restricted_shift_guard(root)
+    if stale is None:
+        return []
+    stale_tk = str(stale.get("scope_thread_key") or "").strip()
+    raw_digests = stale.get("pre_shift_digests")
+    stale_digests: Mapping[str, str] = (
+        {str(k): str(v) for k, v in raw_digests.items()}
+        if isinstance(raw_digests, Mapping)
+        else {}
+    )
+    recovered: list[str] = []
+    if stale_tk:
+        try:
+            clean_tk = validate_safe_name(stale_tk, "scope_thread_key")
+        except DomainRefused:
+            clean_tk = ""
+        if clean_tk:
+            # Quarantine any non-canonical files left under memory/ by the crashed restricted shift.
+            mem_dir = root / "memory"
+            if mem_dir.is_dir() and not mem_dir.is_symlink():
+                for dirpath, dirnames, filenames in os.walk(mem_dir, followlinks=False):
+                    dp = Path(dirpath)
+                    dirnames[:] = [
+                        d for d in sorted(dirnames) if not (dp / d).is_symlink()
+                    ]
+                    for fname in sorted(filenames):
+                        fpath = dp / fname
+                        rel = fpath.relative_to(root).as_posix()
+                        is_canon = False
+                        if (
+                            not fpath.is_symlink()
+                            and fpath.is_file()
+                            and fname.endswith(".md")
+                        ):
+                            try:
+                                validate_memory_relpath(rel, mode="read")
+                                is_canon = True
+                            except DomainRefused:
+                                is_canon = False
+                        if not is_canon:
+                            _quarantine_file_nolock(root, fpath, rel)
+            for rel, path, _st in iter_memory_files(root):
+                if rel == "MEMORY.md" or not any(
+                    rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
+                ):
+                    continue
+                cur_digest = _sha256_regular_file_nolock(path)
+                if rel not in stale_digests or cur_digest != stale_digests[rel]:
+                    record_file_scope(root, rel, clean_tk)
+                    recovered.append(rel)
+                    if (root / ".git").is_dir():
+                        git_helper.run_git(
+                            root,
+                            "rm",
+                            "--cached",
+                            "--ignore-unmatch",
+                            "--",
+                            rel,
+                            check=False,
+                        )
+    _clear_active_restricted_shift_nolock(root)
+    return recovered
+
+
+def recover_stale_restricted_shift_guard(desk_root: Path) -> list[str]:
+    """Recover and scope any unfinalized native writes from a crashed prior members-only shift."""
+    root = desk_root.absolute()
+    if not _active_restricted_shift_path(root).exists():
+        return []
+    with desk_lock(root):
+        return _recover_stale_restricted_shift_nolock(root)
+
+
 def begin_restricted_shift_guard(
     desk_root: Path,
     *,
@@ -1303,16 +1378,17 @@ def begin_restricted_shift_guard(
     scope_thread_key: str,
     pre_shift_digests: Mapping[str, str],
 ) -> None:
-    """Record pre-shift curated-memory digests before a members-only shift so concurrent readers hide unfinalized writes."""
+    """Record pre-shift curated-memory digests before a members-only shift (recovering any crashed prior guard first)."""
     clean_tk = validate_safe_name(scope_thread_key, "scope_thread_key")
     root = desk_root.absolute()
     guard_path = _active_restricted_shift_path(root)
-    payload = {
-        "run_id": str(run_id),
-        "scope_thread_key": clean_tk,
-        "pre_shift_digests": {str(k): str(v) for k, v in pre_shift_digests.items()},
-    }
     with desk_lock(root):
+        _recover_stale_restricted_shift_nolock(root)
+        payload = {
+            "run_id": str(run_id),
+            "scope_thread_key": clean_tk,
+            "pre_shift_digests": {str(k): str(v) for k, v in pre_shift_digests.items()},
+        }
         _atomic_write_bytes_nolock(
             guard_path,
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -1477,21 +1553,25 @@ def _truncate_memory_md_text(text: str) -> tuple[str, bool]:
     raw_bytes = text.encode("utf-8")
     if len(lines) <= MEMORY_MD_MAX_LINES and len(raw_bytes) <= MEMORY_MD_MAX_BYTES:
         return text, False
+    # Reserve 1 byte for the trailing newline so finalized MEMORY.md is strictly <= MEMORY_MD_MAX_BYTES.
+    budget = MEMORY_MD_MAX_BYTES - 1
     kept: list[str] = []
     used = 0
     for line in lines[:MEMORY_MD_MAX_LINES]:
         sep = 1 if kept else 0
         lb = line.encode("utf-8")
-        if used + sep + len(lb) <= MEMORY_MD_MAX_BYTES:
+        if used + sep + len(lb) <= budget:
             kept.append(line)
             used += sep + len(lb)
         else:
-            rem = MEMORY_MD_MAX_BYTES - used - sep
+            rem = budget - used - sep
             if rem > 0:
                 part = lb[:rem].decode("utf-8", errors="ignore")
                 if part:
                     kept.append(part)
             break
+    if not kept:
+        return "", True
     return "\n".join(kept) + "\n", True
 
 
@@ -2492,6 +2572,7 @@ __all__ = [
     "record_file_scope",
     "record_redacted_history_path",
     "recover_pending_memory_commit",
+    "recover_stale_restricted_shift_guard",
     "redact_restricted_daily_episodes",
     "remove_file_scope",
     "remove_file_scope_prefix",

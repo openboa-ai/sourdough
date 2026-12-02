@@ -570,6 +570,8 @@ class CompanyDispatcher:
                 except DomainRefused:
                     desk_path = None
             if desk_path is not None:
+                # Recover any unfinalized restricted shift guard from a prior crash BEFORE computing channel exclusions!
+                desk_fs.recover_stale_restricted_shift_guard(desk_path)
                 sc_kind, sc_tk, _sc_ref = resolve_item_channel_scope(
                     self._conn,
                     self._company_id,
