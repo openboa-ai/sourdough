@@ -96,13 +96,23 @@ def _desk_curated_quota_exceeded(desk_root: Path | None) -> str | None:
         if not sub_dir.is_dir() or sub_dir.is_symlink():
             continue
         for dirpath, dirnames, filenames in os.walk(sub_dir, followlinks=False):
-            dirnames[:] = [d for d in dirnames if not (Path(dirpath) / d).is_symlink()]
+            dp = Path(dirpath)
+            kept_dirs: list[str] = []
+            for dname in dirnames:
+                sub_p = dp / dname
+                total_files += 1
+                if total_files > _MEMORY_CURATED_MAX_FILES:
+                    return (
+                        "Desk curated memory quota exceeded (max 256 entries / 4 MiB); "
+                        "consolidate or remove notes before writing more files."
+                    )
+                if not sub_p.is_symlink():
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
             for fname in filenames:
-                fp = Path(dirpath) / fname
+                fp = dp / fname
                 try:
-                    if fp.is_symlink():
-                        continue
-                    st = fp.stat()
+                    st = os.lstat(fp)
                 except OSError:
                     continue
                 total_files += 1
@@ -112,7 +122,7 @@ def _desk_curated_quota_exceeded(desk_root: Path | None) -> str | None:
                     or total_bytes > _MEMORY_CURATED_MAX_BYTES
                 ):
                     return (
-                        "Desk curated memory quota exceeded (max 256 files / 4 MiB); "
+                        "Desk curated memory quota exceeded (max 256 entries / 4 MiB); "
                         "consolidate or remove notes before writing more files."
                     )
     return None

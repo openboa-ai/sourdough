@@ -60,51 +60,69 @@ class CliProcessResult:
         return "".join(self.stdout_lines)
 
 
-def _measure_watched_paths(paths: Sequence[Path]) -> tuple[int, int]:
-    """Return (total_bytes, total_files) across watched paths without following symlinks."""
+def _measure_watched_paths(
+    paths: Sequence[Path],
+    *,
+    stop_bytes: int | None = None,
+    stop_entries: int | None = None,
+) -> tuple[int, int]:
+    """Return (total_bytes, total_entries) across watched paths, counting EVERY dir, file, symlink, and hardlink."""
     total_bytes = 0
-    total_files = 0
-    seen_inodes: set[tuple[int, int]] = set()
+    total_entries = 0
+    seen_data_inodes: set[tuple[int, int]] = set()
+    seen_dir_inodes: set[tuple[int, int]] = set()
     stack: list[Path] = []
+
+    def _hit_stop() -> bool:
+        return (stop_bytes is not None and total_bytes > stop_bytes) or (
+            stop_entries is not None and total_entries > stop_entries
+        )
+
     for raw_p in paths:
         try:
             st = os.lstat(raw_p)
         except OSError:
             continue
-        if os.path.islink(raw_p):
-            continue
+        is_link = os.path.islink(raw_p)
+        total_entries += 1
         key = (st.st_dev, st.st_ino)
-        if key in seen_inodes:
-            continue
-        seen_inodes.add(key)
-        if raw_p.is_dir():
-            stack.append(raw_p)
+        if not is_link and raw_p.is_dir():
+            if key not in seen_dir_inodes:
+                seen_dir_inodes.add(key)
+                stack.append(raw_p)
         else:
-            total_files += 1
-            total_bytes += int(st.st_size)
+            if key not in seen_data_inodes:
+                seen_data_inodes.add(key)
+                total_bytes += int(st.st_size)
+        if _hit_stop():
+            return total_bytes, total_entries
+
     while stack:
         cur = stack.pop()
         try:
             with os.scandir(cur) as it:
                 for entry in it:
                     try:
-                        if entry.is_symlink():
-                            continue
+                        is_link = entry.is_symlink()
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
+                    # Count every directory entry (regular files, subdirs, symlinks, and hardlinks) against inode quota.
+                    total_entries += 1
                     key = (st.st_dev, st.st_ino)
-                    if key in seen_inodes:
-                        continue
-                    seen_inodes.add(key)
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
+                    if not is_link and entry.is_dir(follow_symlinks=False):
+                        if key not in seen_dir_inodes:
+                            seen_dir_inodes.add(key)
+                            stack.append(Path(entry.path))
                     else:
-                        total_files += 1
-                        total_bytes += int(st.st_size)
+                        if key not in seen_data_inodes:
+                            seen_data_inodes.add(key)
+                            total_bytes += int(st.st_size)
+                    if _hit_stop():
+                        return total_bytes, total_entries
         except OSError:
             continue
-    return total_bytes, total_files
+    return total_bytes, total_entries
 
 
 def _signal_process_group(proc: subprocess.Popen[str], sig: int) -> None:
@@ -165,23 +183,34 @@ def run_sandboxed_cli_process(
     watched = tuple(p.resolve() for p in quota_watch_dirs)
     base_bytes, base_files = _measure_watched_paths(watched) if watched else (0, 0)
 
+    byte_stop: int | None = None
+    if max_shift_delta_bytes is not None:
+        byte_stop = base_bytes + max_shift_delta_bytes
+    if max_aggregate_bytes is not None:
+        byte_stop = (
+            max_aggregate_bytes
+            if byte_stop is None
+            else min(byte_stop, max_aggregate_bytes)
+        )
+    entry_stop: int | None = None
+    if max_shift_delta_files is not None:
+        entry_stop = base_files + max_shift_delta_files
+    if max_aggregate_files is not None:
+        entry_stop = (
+            max_aggregate_files
+            if entry_stop is None
+            else min(entry_stop, max_aggregate_files)
+        )
+
     def _is_quota_exceeded() -> bool:
         if not watched:
             return False
-        cur_bytes, cur_files = _measure_watched_paths(watched)
-        if (
-            max_shift_delta_bytes is not None
-            and (cur_bytes - base_bytes) > max_shift_delta_bytes
-        ):
+        cur_bytes, cur_files = _measure_watched_paths(
+            watched, stop_bytes=byte_stop, stop_entries=entry_stop
+        )
+        if byte_stop is not None and cur_bytes > byte_stop:
             return True
-        if (
-            max_shift_delta_files is not None
-            and (cur_files - base_files) > max_shift_delta_files
-        ):
-            return True
-        if max_aggregate_bytes is not None and cur_bytes > max_aggregate_bytes:
-            return True
-        if max_aggregate_files is not None and cur_files > max_aggregate_files:
+        if entry_stop is not None and cur_files > entry_stop:
             return True
         return False
 

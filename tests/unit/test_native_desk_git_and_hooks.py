@@ -2593,6 +2593,78 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             finally:
                 conn.close()
 
+    def test_pr221_r10_quota_watchdog_and_hook_count_directories_symlinks_and_hardlinks(
+        self,
+    ) -> None:
+        """PR #221 R10 Security P1: aggregate Desk quota counts empty subdirs, symlinks, and hardlinks so inode exhaustion is stopped."""
+        import threading
+
+        from sourdough.agent.adapters.cli_process import run_sandboxed_cli_process
+
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            topics = desk / "memory" / "topics"
+            topics.mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+
+            # 1. Watchdog flags quota_exceeded on empty-directory flood even with tight 1-file / 1-byte limits!
+            mkdir_loop = (
+                "from pathlib import Path\n"
+                f"d = Path({str(topics.resolve())!r})\n"
+                "for i in range(400):\n"
+                "    (d / f'dir-{i:04d}').mkdir(exist_ok=True)\n"
+            )
+            res_dirs = run_sandboxed_cli_process(
+                [sys.executable, "-c", mkdir_loop],
+                cwd=desk,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                cancel_event=threading.Event(),
+                timeout_seconds=10.0,
+                quota_watch_dirs=(desk / "memory",),
+                max_shift_delta_bytes=1,
+                max_shift_delta_files=1,
+            )
+            self.assertTrue(res_dirs.quota_exceeded)
+
+            # 2. Desk hook also rejects writes/shell commands once > 256 subdirs/symlinks/hardlinks exist under memory/topics/.
+            for i in range(260):
+                (topics / f"sub-{i:04d}").mkdir(exist_ok=True)
+            r_hook = _run_hook(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "shell_command",
+                    "tool_input": {"command": "mkdir memory/topics/more"},
+                },
+                desk_root=desk,
+            )
+            self.assertEqual(r_hook.returncode, 2)
+            self.assertIn("quota exceeded", r_hook.stdout)
+
+            # 3. Hardlinks & symlinks also count toward entry quota in watchdog, and reclaim_excess_native_writes cleans subdirs!
+            desk_fs.reclaim_excess_native_writes(desk)
+            self.assertEqual(list(topics.iterdir()), [])
+            seed = topics / "seed.md"
+            seed.write_text("hi\n", encoding="utf-8")
+            link_loop = (
+                "import os\n"
+                "from pathlib import Path\n"
+                f"d = Path({str(topics.resolve())!r})\n"
+                "src = d / 'seed.md'\n"
+                "for i in range(20):\n"
+                "    os.link(src, d / f'hl-{i}.md')\n"
+                "    os.symlink(src, d / f'sl-{i}.md')\n"
+            )
+            res_links = run_sandboxed_cli_process(
+                [sys.executable, "-c", link_loop],
+                cwd=desk,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                cancel_event=threading.Event(),
+                timeout_seconds=10.0,
+                quota_watch_dirs=(desk / "memory",),
+                max_shift_delta_files=5,
+            )
+            self.assertTrue(res_links.quota_exceeded)
+
 
 if __name__ == "__main__":
     unittest.main()
