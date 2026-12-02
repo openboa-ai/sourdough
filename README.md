@@ -26,15 +26,15 @@ Sourdough is an autonomous operating system for AI-staffed organizations. It com
 
 Sourdough is packaged as **immutable OCI images** (`deploy/control-plane.Dockerfile`, `deploy/agent-sandbox.Dockerfile`) with **externalized configuration and secret injection** (`SOURDOUGH_DATA_DIR`, mounted `config.json`, pluggable `SecretStore`) and **zero ambient host state**:
 
-1. **Plane 1 — Control Plane (`sourdough-server`):** Single-Writer Control Plane owning `StateStore` (16 `STRICT` Core tables + opt-in domain tables), 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, derived FTS5 `MemoryIndex`, Shift Orchestration (`CompanyDispatcher` + `AgentRunner`), and the **Control Plane Proxy** (`/v1/gateway/*` Code Mode RPC, `/mcp` Streamable HTTP MCP, `/v1/llm/*` LLM Proxy, `/v1/git/*` Git Proxy (Git Smart HTTP)).
-2. **Plane 2 — Execution Plane (`SandboxRuntime` / `sourdough-agent`):** Single-egress, fail-closed isolated execution leaf (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback; cloud sandboxes) with zero host filesystem mounts, zero upstream credentials, zero direct internet access, and strictly one L7 egress endpoint (`Plane 1` Ingress).
+1. **Plane 1 — Control Plane (`sourdough-server`):** Single-Writer Control Plane owning `StateStore` (`SQLAlchemy 2.0 Core + Alembic` across 16 Core tables + opt-in domain tables, or swappable cloud actor storage), 5-stage `CompanyGateway`, `SecretStore`, `RuntimeConfig`, `AgentStateDir`, derived FTS5 `MemoryIndex`, Shift Orchestration (`CompanyDispatcher` + `AgentRunner`), and the **Control Plane Proxy** (`/v1/gateway/*` Code Mode RPC, `/mcp` Streamable HTTP MCP, `/v1/llm/{provider}/*` Per-Provider Transparent LLM Proxy, `/v1/git/*` Git Proxy (Git Smart HTTP)).
+2. **Plane 2 — Execution Plane (`SandboxRuntime` / `sourdough-agent`):** Fail-closed **Isolated Sandbox** with **Default-Deny Egress** (`OpenShellSandboxRuntime` default; `DockerSandboxRuntime` OCI fallback via restricted socket proxy; cloud sandboxes) with zero host filesystem mounts, zero upstream credentials, zero direct internet access, and strictly one L7 egress endpoint (Plane 1's `Control Plane Proxy`).
 3. **Plane 3 — Repository Plane (`RepoStore`):** Remote-first Git (`GitHubRepoStore` default) mediated exclusively through Plane 1's Git Proxy (Git Smart HTTP) and serving as Single Source of Truth for per-agent `/desk` and shared `/workspace` repositories.
 
 ---
 
 ## Optional Board Client
 
-The Board Client SPA in [apps/client](apps/client) is an optional presentation tier consuming versioned Control Plane APIs (`config.get`, `config.patch`, projections, commands). Autonomous company operation, shift execution, and crash reconciliation MUST function completely without the client installed or connected.
+The Board Client SPA (`apps/client/`, deferred to Phase 3 under `ADR-07`) is an optional presentation tier consuming versioned Control Plane APIs (`config.get`, `config.patch`, projections, commands). Autonomous company operation, shift execution, and crash reconciliation MUST function completely without the client installed or connected.
 
 For client architecture and build instructions (`React 19`, `@openboa/yogurt`, `@ui-sdk/react`), see [Board Client Overview](docs/client/README.md), [Client Architecture](docs/client/architecture.md), and [Client Build Contract](docs/client/build.md).
 
