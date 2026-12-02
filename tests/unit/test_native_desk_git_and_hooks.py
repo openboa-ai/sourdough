@@ -391,6 +391,335 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             self.assertIn("web_fetch", gem_cfg["tools"]["exclude"])
             self.assertIn("BeforeTool", gem_cfg["hooks"])
 
+    def test_pr221_r1_central_scope_exclusions_on_project_desk_and_redacted_history_after_delete(
+        self,
+    ) -> None:
+        """PR #221 R1 P1 + Security P2: project_desk_files excludes scoped notes centrally and redacted_history survives delete."""
+        from sourdough.agent.desk import project_desk_files
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            desk = root / "desks" / "agent-1"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            (desk / "memory" / "topics" / "priv-note.md").write_text(
+                "TOP_SECRET_DM_PAYLOAD_111\n", encoding="utf-8"
+            )
+            (desk / "memory" / "topics" / "pub-note.md").write_text(
+                "PUBLIC_NOTE_222\n", encoding="utf-8"
+            )
+            desk_fs.record_file_scope(
+                desk, "memory/topics/priv-note.md", "ch_members_alpha"
+            )
+
+            # First Desk Git initialization via project_desk_files MUST NOT stage or commit priv-note.md!
+            project_desk_files(
+                desk,
+                company_name="Upgrade Co",
+                agent_id="agent-1",
+                display_name="Agent One",
+                title="Engineer",
+                role_names=("employee",),
+                installed_domains=(),
+            )
+            tracked = git_helper.run_git(desk, "ls-files").stdout
+            self.assertNotIn("priv-note.md", tracked)
+            self.assertIn("pub-note.md", tracked)
+            head_show = git_helper.run_git(desk, "show", "HEAD").stdout
+            self.assertNotIn("TOP_SECRET_DM_PAYLOAD_111", head_show)
+
+            # Deleting scope entry still retains historical redaction path.
+            desk_fs.remove_file_scope(desk, "memory/topics/priv-note.md")
+            self.assertNotIn(
+                "memory/topics/priv-note.md", desk_fs.read_scope_manifest(desk)
+            )
+            self.assertIn(
+                "memory/topics/priv-note.md",
+                desk_fs.read_redacted_history_paths(desk),
+            )
+
+    def test_pr221_r1_modifying_existing_shared_note_during_members_shift_scopes_and_untracks_it(
+        self,
+    ) -> None:
+        """PR #221 R1 P1: editing an existing company-scoped note during a members-only shift scopes & untracks it."""
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            shared = desk / "memory" / "topics" / "shared-note.md"
+            shared.write_text("# Shared V1\nPUBLIC_ORIGINAL\n", encoding="utf-8")
+            git_helper.commit_desk_snapshot(
+                desk,
+                message="initial shared",
+                author_name="Founder",
+                author_email="agent-founder@company.local",
+            )
+            self.assertIn(
+                "memory/topics/shared-note.md",
+                git_helper.run_git(desk, "ls-files").stdout,
+            )
+
+            pre_digests = desk_fs.snapshot_memory_digests(desk)
+            # Members-only shift natively overwrites the existing company-scoped note!
+            shared.write_text(
+                "# Shared V2\nCONFIDENTIAL_DM_EDIT_999\n", encoding="utf-8"
+            )
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=lambda s: s,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: members edit",
+                pre_shift_digests=pre_digests,
+                restricted_scope_thread_key="ch_dm_secret_123",
+            )
+            self.assertIn("memory/topics/shared-note.md", res["newly_scoped_files"])
+            self.assertEqual(
+                desk_fs.read_scope_manifest(desk).get("memory/topics/shared-note.md"),
+                "ch_dm_secret_123",
+            )
+            # Untracked from Git index and private text NEVER committed to HEAD!
+            self.assertNotIn(
+                "memory/topics/shared-note.md",
+                git_helper.run_git(desk, "ls-files").stdout,
+            )
+            self.assertNotIn(
+                "CONFIDENTIAL_DM_EDIT_999",
+                git_helper.run_git(desk, "show", "HEAD").stdout,
+            )
+
+    def test_pr221_r1_oversized_memory_md_bounded_and_unreadable_memory_file_quarantined(
+        self,
+    ) -> None:
+        """PR #221 R1 P2: >4 MiB MEMORY.md is scrubbed & capped; oversized/non-md memory/ files are quarantined."""
+        canary = "-".join(("oversized", "secret", "canary", "7788"))
+        vault = InMemoryCompanyVault({"keychain:big": canary})
+
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            # > 4 MiB MEMORY.md containing secret in prefix AND tail.
+            big_mem = (f"- line with {canary}\n" * 300) + ("x" * 4_300_000) + canary
+            (desk / "MEMORY.md").write_text(big_mem, encoding="utf-8")
+            # > 4 MiB topic note + non-.md binary file inside memory/topics/.
+            (desk / "memory" / "topics" / "huge.md").write_text(
+                ("y" * 4_300_000) + canary, encoding="utf-8"
+            )
+            (desk / "memory" / "topics" / "raw.bin").write_bytes(
+                b"\xff\xfe\x00" + canary.encode()
+            )
+
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=vault.scrub_text,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: oversized test",
+            )
+            self.assertTrue(res["capped_memory_md"])
+            self.assertIn("memory/topics/huge.md", res["quarantined_files"])
+            self.assertIn("memory/topics/raw.bin", res["quarantined_files"])
+
+            # MEMORY.md is bounded and completely scrubbed on disk and in Git HEAD.
+            final_mem = (desk / "MEMORY.md").read_text(encoding="utf-8")
+            self.assertLessEqual(desk_fs.count_lines(final_mem), 200)
+            self.assertLessEqual(len(final_mem.encode("utf-8")), 24_576 + 16)
+            self.assertNotIn(canary, final_mem)
+            self.assertFalse((desk / "memory" / "topics" / "huge.md").exists())
+            self.assertFalse((desk / "memory" / "topics" / "raw.bin").exists())
+            head_dump = git_helper.run_git(desk, "show", "HEAD").stdout
+            self.assertNotIn(canary, head_dump)
+
+    def test_pr221_r1_legacy_versions_pending_commit_journal_recovered_before_git_init(
+        self,
+    ) -> None:
+        """PR #221 R1 P2: pre-PR-2 .harness/versions/pending_commit.json is recovered before Desk Git init."""
+        from sourdough.agent.desk import project_desk_files
+
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            legacy_snap = desk / ".harness" / "versions" / "1796000099_legacy"
+            (legacy_snap / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (legacy_snap / "MEMORY.md").write_text(
+                "# Good Legacy Index\n", encoding="utf-8"
+            )
+            (legacy_snap / "memory" / "topics" / "keep.md").write_text(
+                "GOOD_LEGACY_TOPIC\n", encoding="utf-8"
+            )
+            # Simulate crashed mid-write state on disk + legacy pending marker.
+            (desk / "MEMORY.md").write_text(
+                "# Half Written Corrupt\n", encoding="utf-8"
+            )
+            (desk / "memory" / "topics" / "stray.md").write_text(
+                "STRAY_CRASH_FILE\n", encoding="utf-8"
+            )
+            legacy_marker = desk / ".harness" / "versions" / "pending_commit.json"
+            legacy_marker.write_text(
+                json.dumps({"version_id": "1796000099_legacy", "run_id": "r-old"}),
+                encoding="utf-8",
+            )
+
+            project_desk_files(
+                desk,
+                company_name="Legacy Upgrade Co",
+                agent_id="agent-founder",
+                display_name="Founder",
+                title="CEO",
+                role_names=("founder",),
+                installed_domains=(),
+            )
+            self.assertFalse(legacy_marker.exists())
+            self.assertEqual(
+                (desk / "MEMORY.md").read_text(encoding="utf-8"),
+                "# Good Legacy Index\n",
+            )
+            self.assertEqual(
+                (desk / "memory" / "topics" / "keep.md").read_text(encoding="utf-8"),
+                "GOOD_LEGACY_TOPIC\n",
+            )
+            self.assertFalse((desk / "memory" / "topics" / "stray.md").exists())
+            # Desk Git initial commit contains the RECOVERED state, never the corrupted half-write!
+            head_mem = git_helper.run_git(desk, "show", "HEAD:MEMORY.md").stdout
+            self.assertEqual(head_mem, "# Good Legacy Index\n")
+
+    def test_pr221_r1_restricted_daily_episode_excluded_from_native_sandbox_access(
+        self,
+    ) -> None:
+        """PR #221 R1 P1: daily logs containing unauthorized restricted episodes are added to excluded_paths for OS sandboxes."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AgentRunner,
+            LocalDeskHandle,
+            ScriptedAdapter,
+        )
+        from sourdough.agent.adapters.protocol import AdapterTurnOutput
+        from sourdough.company import CompanyDispatcher, events, inbox, interactions
+
+        observed_excluded: list[tuple[str, ...]] = []
+
+        def _handler(_item, _gw, desk, _binding, _caps) -> AdapterTurnOutput:
+            observed_excluded.append(tuple(getattr(desk, "excluded_paths", ())))
+            return AdapterTurnOutput(status="completed", final_text="ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Daily Scope Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-daily-scope",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    interactions.ensure_channel(
+                        conn,
+                        cid,
+                        channel_id="dm:secret-room",
+                        kind="direct",
+                        name="Secret Room",
+                        visibility="members",
+                        members=("board-owner", fid),
+                        created_by="board-owner",
+                        now_ns=t0 + 1,
+                    )
+                founder_desk = root / "desks" / fid
+                from sourdough.agent.desk import project_desk_files
+
+                project_desk_files(
+                    founder_desk,
+                    company_name="Daily Scope Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                # Write a daily log containing a members-only episode for dm:secret-room.
+                dm_tk = desk_fs.derive_thread_key(
+                    topic="message:posted",
+                    resource_ref="channel:dm:secret-room",
+                    payload={"channel_id": "dm:secret-room"},
+                    run_id="",
+                )
+                desk_fs.write_private_file(
+                    founder_desk,
+                    "memory/2026-12-02.md",
+                    f"## [01:00:00Z] run-dm\n- Event: `message:posted` · Origin: `{dm_tk}` · Resource: `channel:dm:secret-room`\n- Scope: members-only\n",
+                )
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    store_dir=root,
+                )
+
+                # 1. Company-wide shift MUST exclude memory/2026-12-02.md from native OS reads!
+                with write_tx(conn):
+                    ev1 = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:general",
+                        payload={"channel_id": "general", "body": "public check"},
+                        occurred_at_ns=t0 + 2,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev1["event_id"]),
+                        now_ns=t0 + 2,
+                    )
+                disp.step(agent_id=fid, now_ns=t0 + 3)
+                self.assertIn("memory/2026-12-02.md", observed_excluded[-1])
+
+                # 2. Authorized dm:secret-room shift does NOT exclude its own daily episode file!
+                with write_tx(conn):
+                    ev2 = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:dm:secret-room",
+                        payload={"channel_id": "dm:secret-room", "body": "dm check"},
+                        occurred_at_ns=t0 + 4,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev2["event_id"]),
+                        now_ns=t0 + 4,
+                    )
+                disp.step(agent_id=fid, now_ns=t0 + 5)
+                self.assertNotIn("memory/2026-12-02.md", observed_excluded[-1])
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -796,8 +796,10 @@ def build_agent_desk_projection(
         selected_commit: dict[str, Any] | None = None
         clean_commit = (commit_sha or "").strip()
         if clean_commit:
-            # Exclude members-scoped paths AND daily logs containing members-only episodes from raw Git diffs.
-            diff_excluded = set(scoped_paths)
+            # Exclude current & historically members-scoped paths AND daily logs containing members-only episodes from raw Git diffs.
+            diff_excluded = set(scoped_paths) | desk_fs.read_redacted_history_paths(
+                desk_root
+            )
             for rel_f in allowed_relpaths:
                 if (
                     rel_f.startswith("memory/")

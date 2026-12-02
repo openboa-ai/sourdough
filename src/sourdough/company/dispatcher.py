@@ -38,6 +38,7 @@ from ..foundation.contracts import (
 )
 from ..foundation.logging_utils import get_logger, log_scrubbed
 from ..foundation.storage.db import store_dir_from_connection, write_tx
+from . import interactions
 from .access import activate_pause, get_principal, is_paused
 from .inbox import (
     DEFAULT_AGENT_DAILY_INFERENCE_QUOTA_MINOR,
@@ -324,7 +325,7 @@ class CompanyDispatcher:
         occurred_at_ns: int,
         restricted_scope_thread_key: str | None = None,
         display_name: str = "",
-        pre_shift_files: set[str] | None = None,
+        pre_shift_digests: Mapping[str, str] | None = None,
     ) -> None:
         """Fault-isolated Zone 2 post-shift finalizer: episode append, native Desk scrub/cap/Git commit, FTS5 sync, Dream counter."""
         if not raw_desk_path:
@@ -388,7 +389,7 @@ class CompanyDispatcher:
                 agent_id=item.agent_id,
                 display_name=display_name or item.agent_id,
                 shift_label=f"shift: {item.topic} ({item.run_id})",
-                pre_shift_files=pre_shift_files,
+                pre_shift_digests=pre_shift_digests,
                 restricted_scope_thread_key=restricted_scope_thread_key,
             )
         except Exception as exc:  # noqa: BLE001
@@ -577,13 +578,44 @@ class CompanyDispatcher:
                 )
                 memory_md_readonly = sc_kind == "members"
                 manifest = desk_fs.read_scope_manifest(desk_path)
-                excluded_desk_paths = tuple(
-                    sorted(
-                        rel
-                        for rel, owner_tk in manifest.items()
-                        if not (sc_kind == "members" and sc_tk == owner_tk)
-                    )
-                )
+                excluded_set = {
+                    rel
+                    for rel, owner_tk in manifest.items()
+                    if not (sc_kind == "members" and sc_tk == owner_tk)
+                }
+                # Also deny raw OS filesystem reads of daily logs containing restricted episodes unauthorized for this shift.
+                restricted_refs: set[str] = set()
+                restricted_tks: set[str] = set()
+                for ch in interactions.list_channels(self._conn, self._company_id):
+                    if str(ch.get("visibility") or "company") == "members":
+                        cid_ch = str(ch["channel_id"])
+                        restricted_refs.add(f"channel:{cid_ch}")
+                        restricted_tks.add(
+                            desk_fs.derive_thread_key(
+                                topic="message:posted",
+                                resource_ref=f"channel:{cid_ch}",
+                                payload={"channel_id": cid_ch},
+                                run_id="",
+                            )
+                        )
+                allowed_daily_tk = sc_tk if sc_kind == "members" else None
+                for rel_d, dpath, _dst in desk_fs.iter_episode_files(desk_path):
+                    try:
+                        dtext = desk_fs.read_text_strict(desk_path, dpath, label=rel_d)
+                    except DomainRefused:
+                        excluded_set.add(rel_d)
+                        continue
+                    if any(
+                        desk_fs.is_restricted_daily_section(
+                            sec,
+                            restricted_resource_refs=frozenset(restricted_refs),
+                            restricted_thread_keys=frozenset(restricted_tks),
+                            allowed_thread_key=allowed_daily_tk,
+                        )
+                        for _s, _e, sec in desk_fs.split_daily_log_sections(dtext)
+                    ):
+                        excluded_set.add(rel_d)
+                excluded_desk_paths = tuple(sorted(excluded_set))
 
             claimed_contexts.append(
                 _ClaimedShiftContext(
@@ -711,8 +743,8 @@ class CompanyDispatcher:
             dream_preempt_thread.start()
 
         outcome: RunOutcome | None = None
-        pre_shift_files: set[str] | None = (
-            desk_fs.snapshot_memory_relpaths(desk_path)
+        pre_shift_digests: dict[str, str] | None = (
+            desk_fs.snapshot_memory_digests(desk_path)
             if desk_path is not None and item.topic != "system:dream_due"
             else None
         )
@@ -892,7 +924,7 @@ class CompanyDispatcher:
                     occurred_at_ns=settle_ts,
                     restricted_scope_thread_key=restricted_scope_tk,
                     display_name=ctx.display_name,
-                    pre_shift_files=pre_shift_files,
+                    pre_shift_digests=pre_shift_digests,
                 )
         return item, outcome
 

@@ -1076,15 +1076,65 @@ def _pending_commit_path(root: Path) -> Path:
     return root / ".harness" / _PENDING_COMMIT_FILENAME
 
 
+def _legacy_pending_commit_path(root: Path) -> Path:
+    return root / ".harness" / "versions" / _PENDING_COMMIT_FILENAME
+
+
 def _rollback_receipt_path(root: Path) -> Path:
     return root / ".harness" / _LAST_ROLLBACK_RECEIPT_FILENAME
 
 
+def _restore_legacy_version_dir_nolock(root: Path, version_id: str) -> list[str]:
+    """One-time crash recovery for pre-Git .harness/versions/<version_id>/ snapshots."""
+    clean_ver = validate_safe_name(version_id, "version_id")
+    versions_root = root / ".harness" / "versions"
+    target_ver_dir = resolve_contained_path(root, f".harness/versions/{clean_ver}")
+    if (
+        not versions_root.is_dir()
+        or versions_root.is_symlink()
+        or not target_ver_dir.is_dir()
+        or target_ver_dir.is_symlink()
+    ):
+        raise DomainRefused(f"Unknown Dream memory snapshot version: {clean_ver!r}")
+    scoped_paths = frozenset(read_scope_manifest(root).keys())
+    backup_files: dict[str, str] = {}
+    for rel, path in _iter_mutable_relpaths_nolock(target_ver_dir):
+        if rel in scoped_paths:
+            continue
+        backup_files[rel] = read_text_strict(root, path, label=rel)
+    live_before = {rel for rel, _p in _iter_mutable_relpaths_nolock(root)}
+    for rel, content in sorted(backup_files.items()):
+        dest = resolve_contained_path(root, rel)
+        ensure_private_dir(dest.parent, root_boundary=root)
+        write_text_atomic(root, dest, content)
+    for rel in sorted(live_before):
+        if rel == "MEMORY.md" or rel in backup_files or rel in scoped_paths:
+            continue
+        if any(rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS):
+            dest = resolve_contained_path(root, rel)
+            if dest.exists() and not dest.is_symlink() and dest.is_file():
+                dest.unlink()
+    if "MEMORY.md" not in backup_files:
+        mem_path = root / "MEMORY.md"
+        if mem_path.exists() and not mem_path.is_symlink() and mem_path.is_file():
+            write_text_atomic(root, mem_path, "")
+    return sorted(backup_files.keys())
+
+
 def _recover_pending_commit_nolock(root: Path) -> str | None:
-    """Restore pre-commit Git snapshot if an interrupted Dream or rollback left a pending journal."""
+    """Restore pre-commit snapshot (Desk Git or legacy .harness/versions/) if an interrupted commit left a pending journal."""
     marker = _pending_commit_path(root)
+    is_legacy = False
     if not marker.exists() or marker.is_symlink() or not marker.is_file():
-        return None
+        legacy_marker = _legacy_pending_commit_path(root)
+        if (
+            not legacy_marker.exists()
+            or legacy_marker.is_symlink()
+            or not legacy_marker.is_file()
+        ):
+            return None
+        marker = legacy_marker
+        is_legacy = True
     try:
         raw_m = read_text_strict(root, marker, label=_PENDING_COMMIT_FILENAME)
         parsed_m = json.loads(raw_m)
@@ -1109,7 +1159,10 @@ def _recover_pending_commit_nolock(root: Path) -> str | None:
             pass
         return None
 
-    restore_memory_from_git_ref_nolock(root, pend_ver)
+    if is_legacy:
+        _restore_legacy_version_dir_nolock(root, pend_ver)
+    else:
+        restore_memory_from_git_ref_nolock(root, pend_ver)
     try:
         if marker.exists() and not marker.is_symlink():
             marker.unlink()
@@ -1119,10 +1172,12 @@ def _recover_pending_commit_nolock(root: Path) -> str | None:
 
 
 def recover_pending_memory_commit(desk_root: Path) -> str | None:
-    """Acquire desk_lock and recover any interrupted Dream or rollback pending journal."""
+    """Acquire desk_lock and recover any interrupted Dream or rollback pending journal (Git or legacy)."""
     root = desk_root.absolute()
-    marker = _pending_commit_path(root)
-    if not marker.exists():
+    if (
+        not _pending_commit_path(root).exists()
+        and not _legacy_pending_commit_path(root).exists()
+    ):
         return None
     with desk_lock(root):
         return _recover_pending_commit_nolock(root)
@@ -1281,13 +1336,88 @@ def _truncate_memory_md_text(text: str) -> tuple[str, bool]:
     return "\n".join(kept) + "\n", True
 
 
-def snapshot_memory_relpaths(desk_root: Path) -> set[str]:
-    """Capture current Desk memory relative paths before a shift starts."""
+def _sha256_regular_file_nolock(path: Path) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return None
+    h = sha256()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            h.update(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return h.hexdigest()
+
+
+def _read_bounded_prefix_lossy_nolock(path: Path, *, max_bytes: int = 262_144) -> str:
+    """Read up to max_bytes from a regular file via O_NOFOLLOW (for oversized MEMORY.md recovery)."""
+    fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise DomainRefused("MEMORY.md must be a non-hardlinked regular file")
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            block = os.read(fd, min(65_536, remaining))
+            if not block:
+                break
+            chunks.append(block)
+            remaining -= len(block)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def _quarantine_file_nolock(root: Path, path: Path, rel: str) -> None:
+    """Move an invalid/unreadable/non-md file out of memory/ into .harness/quarantine/ so it never enters Desk Git."""
+    q_dir = ensure_private_dir(root / ".harness" / "quarantine", root_boundary=root)
+    safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", rel)[:80] or "file"
+    dest = q_dir / f"{time_ns()}_{safe_base}"
+    try:
+        if path.is_symlink():
+            path.unlink(missing_ok=True)
+            return
+        os.replace(path, dest)
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def snapshot_memory_digests(desk_root: Path) -> dict[str, str]:
+    """Capture current Desk memory relative paths and SHA-256 digests before a shift starts."""
     root = desk_root.absolute()
     if not root.is_dir() or root.is_symlink():
-        return set()
+        return {}
+    out: dict[str, str] = {}
     with desk_lock(root):
-        return {rel for rel, _p, _st in iter_memory_files(root)}
+        for rel, path, _st in iter_memory_files(root):
+            digest = _sha256_regular_file_nolock(path)
+            if digest is not None:
+                out[rel] = digest
+    return out
+
+
+def snapshot_memory_relpaths(desk_root: Path) -> set[str]:
+    """Capture current Desk memory relative paths before a shift starts."""
+    return set(snapshot_memory_digests(desk_root).keys())
 
 
 def finalize_native_desk_writes(
@@ -1298,48 +1428,107 @@ def finalize_native_desk_writes(
     display_name: str,
     shift_label: str,
     pre_shift_files: set[str] | frozenset[str] | None = None,
+    pre_shift_digests: Mapping[str, str] | None = None,
     restricted_scope_thread_key: str | None = None,
 ) -> dict[str, Any]:
-    """Zone 2 post-shift Desk finalizer: scrub secrets, enforce MEMORY.md cap, tag scopes, and commit Desk Git."""
+    """Zone 2 post-shift Desk finalizer: scrub secrets, cap MEMORY.md, quarantine invalid files, tag scopes, commit Desk Git."""
     root = desk_root.absolute()
     scrubbed_files: list[str] = []
     capped_memory_md = False
     newly_scoped_files: list[str] = []
+    quarantined_files: list[str] = []
     author_email = (
         f"{agent_id}@company.local" if agent_id else "sourdough@company.local"
     )
     author_name = (display_name or agent_id or "Sourdough").strip()
 
     with desk_lock(root):
-        current_files = iter_memory_files(root)
-        current_rels = {rel for rel, _p, _st in current_files}
-        for rel, path, _st in current_files:
-            if path.is_symlink() or not path.is_file():
-                continue
+        # 1. Validate/scrub/cap MEMORY.md even when oversized (>4 MiB) or invalid UTF-8.
+        mem_md = root / "MEMORY.md"
+        if mem_md.is_symlink():
+            _quarantine_file_nolock(root, mem_md, "MEMORY.md")
+            write_text_atomic(root, mem_md, "")
+            quarantined_files.append("MEMORY.md")
+        elif mem_md.exists() and mem_md.is_file():
             try:
-                os.chmod(path, 0o600)
+                os.chmod(mem_md, 0o600)
             except OSError:
                 pass
+            oversized_or_lossy = False
             try:
-                raw_text = read_text_strict(root, path, label=rel)
+                raw_mem = read_text_strict(root, mem_md, label="MEMORY.md")
             except DomainRefused:
-                continue
-            updated = scrub_fn(raw_text)
-            if updated != raw_text:
-                scrubbed_files.append(rel)
-            if rel == "MEMORY.md":
-                bounded, truncated = _truncate_memory_md_text(updated)
-                if truncated:
-                    capped_memory_md = True
-                    updated = bounded
-            if updated != raw_text:
-                write_text_atomic(root, path, updated)
+                oversized_or_lossy = True
+                raw_mem = _read_bounded_prefix_lossy_nolock(mem_md)
+            updated_mem = scrub_fn(raw_mem)
+            if updated_mem != raw_mem:
+                scrubbed_files.append("MEMORY.md")
+            bounded_mem, truncated_mem = _truncate_memory_md_text(updated_mem)
+            if truncated_mem or oversized_or_lossy:
+                capped_memory_md = True
+                updated_mem = bounded_mem
+            if updated_mem != raw_mem or oversized_or_lossy:
+                write_text_atomic(root, mem_md, updated_mem)
 
-        if restricted_scope_thread_key and pre_shift_files is not None:
-            for rel in sorted(current_rels - set(pre_shift_files)):
-                if rel != "MEMORY.md" and any(
+        # 2. Walk every file under memory/: quarantine symlinks, non-.md, oversized/corrupt files; scrub valid .md files.
+        mem_dir = root / "memory"
+        if mem_dir.is_dir() and not mem_dir.is_symlink():
+            for dirpath, dirnames, filenames in os.walk(mem_dir, followlinks=False):
+                dp = Path(dirpath)
+                kept_dirs: list[str] = []
+                for dname in sorted(dirnames):
+                    sub = dp / dname
+                    if sub.is_symlink():
+                        sub.unlink(missing_ok=True)
+                    else:
+                        kept_dirs.append(dname)
+                dirnames[:] = kept_dirs
+                for fname in sorted(filenames):
+                    fpath = dp / fname
+                    rel = fpath.relative_to(root).as_posix()
+                    if (
+                        fpath.is_symlink()
+                        or not fpath.is_file()
+                        or not fname.endswith(".md")
+                    ):
+                        _quarantine_file_nolock(root, fpath, rel)
+                        quarantined_files.append(rel)
+                        continue
+                    try:
+                        os.chmod(fpath, 0o600)
+                    except OSError:
+                        pass
+                    try:
+                        raw_text = read_text_strict(root, fpath, label=rel)
+                    except DomainRefused:
+                        _quarantine_file_nolock(root, fpath, rel)
+                        quarantined_files.append(rel)
+                        continue
+                    updated = scrub_fn(raw_text)
+                    if updated != raw_text:
+                        scrubbed_files.append(rel)
+                        write_text_atomic(root, fpath, updated)
+
+        # 3. Scope ALL newly created OR modified curated memory files during members-only shifts.
+        if restricted_scope_thread_key and (
+            pre_shift_digests is not None or pre_shift_files is not None
+        ):
+            for rel, path, _st in iter_memory_files(root):
+                if rel == "MEMORY.md" or not any(
                     rel.startswith(f"memory/{sub}/") for sub in _MUTABLE_MEMORY_SUBDIRS
                 ):
+                    continue
+                is_new_or_modified = False
+                if pre_shift_digests is not None:
+                    cur_digest = _sha256_regular_file_nolock(path)
+                    if (
+                        rel not in pre_shift_digests
+                        or cur_digest != pre_shift_digests[rel]
+                    ):
+                        is_new_or_modified = True
+                elif pre_shift_files is not None and rel not in pre_shift_files:
+                    is_new_or_modified = True
+                if is_new_or_modified:
                     record_file_scope(root, rel, restricted_scope_thread_key)
                     newly_scoped_files.append(rel)
 
@@ -1357,7 +1546,14 @@ def finalize_native_desk_writes(
         "scrubbed_files": scrubbed_files,
         "capped_memory_md": capped_memory_md,
         "newly_scoped_files": newly_scoped_files,
-        "changed": bool(commit_sha or scrubbed_files or capped_memory_md),
+        "quarantined_files": quarantined_files,
+        "changed": bool(
+            commit_sha
+            or scrubbed_files
+            or capped_memory_md
+            or quarantined_files
+            or newly_scoped_files
+        ),
     }
 
 
@@ -1440,6 +1636,7 @@ _DREAM_STATE_RELPATH = ".harness/dream_state.json"
 
 
 _SCOPE_MANIFEST_FILENAME = "scope_manifest.json"
+_REDACTED_HISTORY_FILENAME = "redacted_history.json"
 _RESTRICTED_EPISODE_STUB = (
     "## [REDACTED] restricted members-only channel episode omitted from this scope\n"
 )
@@ -1563,6 +1760,41 @@ def read_scope_manifest(desk_root: Path) -> dict[str, str]:
         }
 
 
+def read_redacted_history_paths(desk_root: Path) -> set[str]:
+    """Read append-only history of Desk paths that were ever members-scoped (.harness/redacted_history.json)."""
+    root = desk_root.absolute()
+    hist_path = root / ".harness" / _REDACTED_HISTORY_FILENAME
+    with desk_lock(root):
+        if not hist_path.exists() or hist_path.is_symlink() or not hist_path.is_file():
+            return set()
+        try:
+            parsed = json.loads(
+                read_text_strict(
+                    root, hist_path, label=f".harness/{_REDACTED_HISTORY_FILENAME}"
+                )
+            )
+        except (DomainRefused, OSError, json.JSONDecodeError):
+            return set()
+        if not isinstance(parsed, list):
+            return set()
+        return {str(x).strip() for x in parsed if isinstance(x, str) and x.strip()}
+
+
+def _record_redacted_history_nolock(root: Path, relpaths: set[str]) -> None:
+    if not relpaths:
+        return
+    hist_path = root / ".harness" / _REDACTED_HISTORY_FILENAME
+    existing = read_redacted_history_paths(root)
+    merged = sorted(existing | {str(p).strip() for p in relpaths if str(p).strip()})
+    if len(merged) == len(existing):
+        return
+    _atomic_write_bytes_nolock(
+        hist_path,
+        json.dumps(merged, separators=(",", ":")).encode("utf-8"),
+        desk_root=root,
+    )
+
+
 def record_file_scope(desk_root: Path, relpath: str, scope_thread_key: str) -> None:
     """Persist restricted members-only channel provenance for a Desk file under desk_lock."""
     clean_tk = validate_safe_name(scope_thread_key, "scope_thread_key")
@@ -1576,16 +1808,18 @@ def record_file_scope(desk_root: Path, relpath: str, scope_thread_key: str) -> N
             json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8"),
             desk_root=root,
         )
+        _record_redacted_history_nolock(root, {str(relpath)})
 
 
 def remove_file_scope(desk_root: Path, relpath: str) -> None:
-    """Remove a deleted Desk file from .harness/scope_manifest.json if present."""
+    """Remove a deleted Desk file from .harness/scope_manifest.json while retaining its historical redaction record."""
     root = desk_root.absolute()
     manifest_path = root / ".harness" / _SCOPE_MANIFEST_FILENAME
     with desk_lock(root):
         manifest = read_scope_manifest(root)
         if relpath not in manifest:
             return
+        _record_redacted_history_nolock(root, {str(relpath)})
         manifest.pop(relpath, None)
         _atomic_write_bytes_nolock(
             manifest_path,
@@ -1595,16 +1829,18 @@ def remove_file_scope(desk_root: Path, relpath: str) -> None:
 
 
 def remove_file_scope_prefix(desk_root: Path, prefix: str) -> None:
-    """Remove all entries starting with prefix from .harness/scope_manifest.json if present."""
+    """Remove all entries starting with prefix from .harness/scope_manifest.json while retaining historical redaction."""
     if not prefix:
         return
     root = desk_root.absolute()
     manifest_path = root / ".harness" / _SCOPE_MANIFEST_FILENAME
     with desk_lock(root):
         manifest = read_scope_manifest(root)
-        kept = {k: v for k, v in manifest.items() if not k.startswith(prefix)}
-        if len(kept) == len(manifest):
+        removed = {k for k in manifest if k.startswith(prefix)}
+        if not removed:
             return
+        _record_redacted_history_nolock(root, removed)
+        kept = {k: v for k, v in manifest.items() if not k.startswith(prefix)}
         _atomic_write_bytes_nolock(
             manifest_path,
             json.dumps(kept, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -1623,12 +1859,22 @@ def read_dream_state(desk_root: Path) -> dict[str, Any]:
     if not root.exists() or root.is_symlink() or not root.is_dir():
         return default
     state_path = root / _DREAM_STATE_RELPATH
+    legacy_state_path = root / ".harness" / "versions" / "dream_state.json"
     with desk_lock(root):
-        if not state_path.exists() or state_path.is_symlink():
+        chosen_path = (
+            state_path
+            if state_path.exists() and not state_path.is_symlink()
+            else (
+                legacy_state_path
+                if legacy_state_path.exists() and not legacy_state_path.is_symlink()
+                else None
+            )
+        )
+        if chosen_path is None:
             return default
         try:
             raw, _st = _read_regular_bytes_nolock(
-                state_path, label="dream_state.json", max_bytes=65_536
+                chosen_path, label="dream_state.json", max_bytes=65_536
             )
             parsed = json.loads(raw.decode("utf-8"))
         except (DomainRefused, json.JSONDecodeError, UnicodeDecodeError):
@@ -1984,6 +2230,7 @@ __all__ = [
     "read_dream_state",
     "read_last_rollback_receipt",
     "read_private_file",
+    "read_redacted_history_paths",
     "read_scope_manifest",
     "read_text_strict",
     "record_file_scope",
@@ -1995,6 +2242,7 @@ __all__ = [
     "restore_memory_from_git_ref_nolock",
     "rollback_memory_snapshot",
     "scrub_secret_patterns_with_count",
+    "snapshot_memory_digests",
     "snapshot_memory_relpaths",
     "split_daily_log_sections",
     "strip_invisible_control_chars",

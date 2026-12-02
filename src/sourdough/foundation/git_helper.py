@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -135,6 +136,32 @@ def _has_head_commit(root: Path) -> bool:
     return res.returncode == 0
 
 
+def _read_desk_scope_exclusions(root: Path) -> set[str]:
+    """Fail-closed read of .harness/scope_manifest.json so private notes are NEVER committed to Desk Git."""
+    manifest_path = root / ".harness" / "scope_manifest.json"
+    if not manifest_path.exists():
+        return set()
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise DomainRefused(
+            "Invalid .harness/scope_manifest.json; refusing Desk Git staging"
+        )
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DomainRefused(
+            "Unreadable .harness/scope_manifest.json; refusing Desk Git staging"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise DomainRefused(
+            "Malformed .harness/scope_manifest.json; refusing Desk Git staging"
+        )
+    return {
+        str(k).strip()
+        for k in parsed.keys()
+        if isinstance(k, str) and k.strip() and not str(k).strip().startswith("-")
+    }
+
+
 def _stage_desk_paths(
     root: Path,
     paths: Sequence[str] | None = None,
@@ -151,11 +178,26 @@ def _stage_desk_paths(
             continue
         if p.exists() or any(t == rel or t.startswith(f"{rel}/") for t in tracked):
             to_stage.append(rel)
+    all_excluded = _read_desk_scope_exclusions(root) | {
+        str(p).strip()
+        for p in excluded_paths
+        if isinstance(p, str) and p.strip() and not p.strip().startswith("-")
+    }
+    tracked_excluded = sorted(rel for rel in all_excluded if rel in tracked)
+    if tracked_excluded:
+        run_git(
+            root,
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+            *tracked_excluded,
+            check=False,
+        )
     excludes = [
         f":(exclude){rel}"
-        for rel in sorted({str(p).strip() for p in excluded_paths if str(p).strip()})
-        if not str(rel).startswith("-")
-        and any(rel == r or rel.startswith(f"{r}/") for r in to_stage)
+        for rel in sorted(all_excluded)
+        if any(rel == r or rel.startswith(f"{r}/") for r in to_stage)
     ]
     if to_stage:
         run_git(root, "add", "-A", "--", *to_stage, *excludes)

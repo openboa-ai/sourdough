@@ -776,51 +776,29 @@ def _clear_pending_commit_marker_nolock(root: Path) -> None:
 
 
 def _recover_incomplete_dream_commit_nolock(root: Path) -> str | None:
-    """Restore pre-commit Git snapshot if an interrupted multi-file Dream commit left a pending marker."""
-    marker = _pending_commit_marker_path(root)
-    if not marker.exists() or marker.is_symlink() or not marker.is_file():
-        return None
-    try:
-        raw = desk_fs.read_text_strict(root, marker, label=_PENDING_COMMIT_FILENAME)
-        parsed = json.loads(raw)
-        version_id = (
-            str(parsed.get("version_id") or "").strip()
-            if isinstance(parsed, Mapping)
-            else ""
-        )
-    except (DomainRefused, OSError, json.JSONDecodeError) as exc:
+    """Restore pre-commit snapshot (Desk Git or legacy .harness/versions/) if an interrupted commit left a pending marker."""
+    recovered = desk_fs._recover_pending_commit_nolock(root)  # noqa: SLF001
+    if recovered is not None:
         log_scrubbed(
             _LOGGER,
             logging.WARNING,
-            "dream_pending_commit_marker_unreadable",
-            error=str(exc),
+            "dream_incomplete_commit_recovered",
+            version_id=recovered,
         )
-        _clear_pending_commit_marker_nolock(root)
-        return None
-
-    if not version_id:
-        _clear_pending_commit_marker_nolock(root)
-        return None
-
-    restored = desk_fs.restore_memory_from_git_ref_nolock(root, version_id)
-    _clear_pending_commit_marker_nolock(root)
-    log_scrubbed(
-        _LOGGER,
-        logging.WARNING,
-        "dream_incomplete_commit_recovered",
-        version_id=version_id,
-        restored_files=len(restored),
-    )
-    return version_id
+    return recovered
 
 
 def recover_incomplete_dream_commit(desk_root: Path) -> str | None:
-    """Fast-path startup/reopen recovery for interrupted multi-file Dream commits."""
-    root = desk_root.absolute()
-    if not _pending_commit_marker_path(root).exists():
-        return None
-    with desk_fs.desk_lock(root):
-        return _recover_incomplete_dream_commit_nolock(root)
+    """Fast-path startup/reopen recovery for interrupted multi-file Dream or rollback commits (Git or legacy)."""
+    recovered = desk_fs.recover_pending_memory_commit(desk_root)
+    if recovered is not None:
+        log_scrubbed(
+            _LOGGER,
+            logging.WARNING,
+            "dream_incomplete_commit_recovered",
+            version_id=recovered,
+        )
+    return recovered
 
 
 def _atomic_commit_staging(
