@@ -17,7 +17,6 @@ CREATE TABLE principal (
     desk_path            TEXT,
     next_fencing_token   INTEGER NOT NULL DEFAULT 1 CHECK (next_fencing_token >= 1),
     last_event_seq       INTEGER NOT NULL DEFAULT 0 CHECK (last_event_seq >= 0),
-    metadata_json        TEXT NOT NULL DEFAULT '{}',
     created_at_ns        INTEGER NOT NULL,
     retired_at_ns        INTEGER
 ) STRICT;
@@ -268,7 +267,7 @@ CREATE INDEX idx_subscription_agent
     ON subscription(company_id, agent_id, enabled);
 
 -- ============================================================================
--- 3. AGENT INBOX (Single Actor Mailbox per Agent; Desk is FS, Runner is stateless)
+-- 3. AGENT INBOX (Zone 2 Delivery Queue & Lease Lock per Agent; event is SSOT)
 -- Every inbox item references a committed Event row; at most one item per (agent, event).
 -- Multiple due items for the same agent batch under one run_id (1 'running' + sibling 'batched').
 -- ============================================================================
@@ -278,14 +277,8 @@ CREATE TABLE inbox (
     company_id           TEXT NOT NULL REFERENCES principal(principal_id),
     agent_id             TEXT NOT NULL REFERENCES principal(principal_id),
     event_id             TEXT NOT NULL,
-    topic                TEXT NOT NULL,
     priority_tier        INTEGER NOT NULL CHECK (priority_tier BETWEEN 0 AND 4),
     state                TEXT NOT NULL CHECK (state IN ('queued', 'running', 'batched', 'waiting', 'done', 'failed', 'cancelled', 'dead_letter')) DEFAULT 'queued',
-    resource_ref         TEXT NOT NULL DEFAULT '',
-    payload_json         TEXT NOT NULL DEFAULT '{}',
-    correlation_id       TEXT NOT NULL,
-    causation_id         TEXT,
-    loop_depth           INTEGER NOT NULL DEFAULT 0,
     attempt_count        INTEGER NOT NULL DEFAULT 0,
     next_attempt_at_ns   INTEGER NOT NULL,
     run_id               TEXT,
@@ -308,8 +301,8 @@ CREATE INDEX idx_inbox_run
     WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_inbox_company_state_priority
     ON inbox(company_id, state, priority_tier);
-CREATE INDEX IF NOT EXISTS idx_inbox_company_topic_created
-    ON inbox(company_id, topic, created_at_ns);
+CREATE INDEX IF NOT EXISTS idx_inbox_company_event
+    ON inbox(company_id, event_id);
 
 -- ============================================================================
 -- 6. LEDGER (journal)
@@ -350,7 +343,6 @@ CREATE TABLE connector (
     environment             TEXT NOT NULL CHECK (environment IN ('sandbox', 'external_test', 'live', 'internal')),
     endpoint_allowlist_json TEXT NOT NULL DEFAULT '[]',
     vault_key_ref           TEXT,
-    rate_limit_json         TEXT NOT NULL DEFAULT '{}',
     budget_limit_minor      INTEGER,
     status                  TEXT NOT NULL CHECK (status IN ('active', 'disabled')) DEFAULT 'active',
     created_at_ns           INTEGER NOT NULL,

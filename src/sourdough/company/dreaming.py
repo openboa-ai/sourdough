@@ -75,11 +75,13 @@ def _check_company_wide_idle_gates(
 
     company_day_row = conn.execute(
         """SELECT COUNT(*) AS n
-             FROM inbox
-            WHERE company_id = ?
-              AND topic = ?
-              AND created_at_ns >= ?
-              AND state != 'cancelled'""",
+             FROM inbox i
+             JOIN event e
+               ON e.company_id = i.company_id AND e.event_id = i.event_id
+            WHERE i.company_id = ?
+              AND e.topic = ?
+              AND i.created_at_ns >= ?
+              AND i.state != 'cancelled'""",
         (company_id, DREAM_TOPIC, since_ns),
     ).fetchone()
     if (
@@ -128,12 +130,14 @@ def _check_agent_sql_gates(
 
     agent_day_row = conn.execute(
         """SELECT COUNT(*) AS n
-             FROM inbox
-            WHERE company_id = ?
-              AND agent_id = ?
-              AND topic = ?
-              AND created_at_ns >= ?
-              AND state != 'cancelled'""",
+             FROM inbox i
+             JOIN event e
+               ON e.company_id = i.company_id AND e.event_id = i.event_id
+            WHERE i.company_id = ?
+              AND i.agent_id = ?
+              AND e.topic = ?
+              AND i.created_at_ns >= ?
+              AND i.state != 'cancelled'""",
         (company_id, agent_id, DREAM_TOPIC, since_ns),
     ).fetchone()
     if agent_day_row is not None and int(agent_day_row["n"]) >= DREAM_MAX_AGENT_PER_DAY:

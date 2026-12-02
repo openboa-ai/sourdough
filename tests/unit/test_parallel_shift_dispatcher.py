@@ -22,6 +22,7 @@ from sourdough.company import (
     InMemoryCompanyVault,
     access,
     events,
+    CompanyDispatcher,
     inbox,
     interactions,
     ledger,
@@ -123,7 +124,6 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 company_id="co-par",
                 initial_capital_minor=initial_capital_minor,
@@ -145,7 +145,6 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=root,
                 role_names=("employee",),
@@ -168,7 +167,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                     company_charter=spec["company_charter"],
                 )
 
-        dispatcher = inbox.CompanyDispatcher(
+        dispatcher = CompanyDispatcher(
             conn=conn,
             company_id=cid,
             gateway=gateway,
@@ -256,10 +255,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid,
                             agent_id=str(aid),
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=1,
-                            resource_ref="channel:general",
-                            payload={"body": f"Task {idx} for {aid}"},
                             now_ns=t0 + 10 + idx,
                         )
 
@@ -334,10 +330,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid,
                             agent_id="agent-founder",
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=1,
-                            resource_ref=cref,
-                            payload={"body": f"Msg {idx}"},
                             now_ns=t0 + 10 + idx,
                         )
                 wave1 = env["dispatcher"].step_parallel(max_workers=4, now_ns=t0 + 20)
@@ -362,10 +355,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                         cid,
                         agent_id="agent-founder",
                         event_id=str(ev_t1["event_id"]),
-                        topic="message:posted",
                         priority_tier=1,
-                        resource_ref="channel:general",
-                        payload={"body": "Urgent tier 1"},
                         now_ns=t0 + 40,
                     )
                     for idx, aid in enumerate(("agent-founder", "agent-worker")):
@@ -383,10 +373,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid,
                             agent_id=aid,
                             event_id=str(ev_d["event_id"]),
-                            topic="system:dream_due",
                             priority_tier=4,
-                            resource_ref=f"desk:{aid}",
-                            payload={"reason": "idle"},
                             now_ns=t0 + 41 + idx,
                         )
 
@@ -459,10 +446,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid,
                             agent_id=str(aid),
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=1,
-                            resource_ref="channel:general",
-                            payload={"body": f"Work {idx}"},
                             now_ns=t0 + 10 + idx,
                         )
 
@@ -512,7 +496,6 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                     "provider": "openai",
                     "model": "gpt-6-luna",
                     "adapter": "company_proxy",
-                    "profile_id": "default",
                 },
             )
             conn = env["conn"]
@@ -535,10 +518,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid,
                             agent_id=str(aid),
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=1,
-                            resource_ref="channel:general",
-                            payload={"body": f"Zero cash {idx}"},
                             now_ns=t0 + 10 + idx,
                         )
                 res = env["dispatcher"].step_parallel(max_workers=2, now_ns=t0 + 20)
@@ -601,10 +581,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid2,
                             agent_id=aid,
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=1,
-                            resource_ref="channel:general",
-                            payload={"body": f"Quota check {idx}"},
                             now_ns=t0 + 10 + idx,
                         )
                 res2 = env2["dispatcher"].step_parallel(max_workers=2, now_ns=t0 + 20)
@@ -665,10 +642,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                             cid3,
                             agent_id=aid,
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=1,
-                            resource_ref="channel:general",
-                            payload={"body": f"Post-spend {idx}"},
                             now_ns=t0 + 10 + idx,
                         )
                 res3 = env3["dispatcher"].step_parallel(max_workers=2)
@@ -710,10 +684,7 @@ class ParallelShiftDispatcherTests(unittest.TestCase):
                         cid,
                         agent_id="agent-founder",
                         event_id=str(ev["event_id"]),
-                        topic="message:posted",
                         priority_tier=1,
-                        resource_ref="channel:general",
-                        payload={"body": "Early cancel test"},
                         now_ns=t0 + 10,
                     )
                     claimed = env["dispatcher"]._claim_shifts_locked(  # noqa: SLF001

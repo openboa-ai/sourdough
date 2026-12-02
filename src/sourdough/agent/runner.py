@@ -317,7 +317,6 @@ def runtime_binding_from_mapping(raw: Mapping[str, Any]) -> RuntimeBinding:
     provider = str(raw.get("provider") or "").strip()
     model = str(raw.get("model") or "").strip()
     adapter = str(raw.get("adapter") or "").strip()
-    profile_id = str(raw.get("profile_id") or "default").strip()
     if not provider or not model or not adapter:
         raise DomainRefused(
             "runtime_binding requires non-empty provider, model, and adapter"
@@ -326,7 +325,6 @@ def runtime_binding_from_mapping(raw: Mapping[str, Any]) -> RuntimeBinding:
         provider=provider,
         model=model,
         adapter=adapter,
-        profile_id=profile_id,
     )
 
 

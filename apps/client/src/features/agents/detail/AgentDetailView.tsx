@@ -128,8 +128,17 @@ export function AgentDetailView({ agentId }: { agentId: string }) {
     profile.archived
   );
   const activeTopic = activeRun?.topic ?? activeRun?.duty_kind ?? "shift";
+  const activeToolDetail = activeRun?.last_tool_action
+    ? ` · ${activeRun.last_tool_action}${
+        (activeRun.tool_calls_count ?? 0) > 0
+          ? ` (${activeRun.tool_calls_count} calls)`
+          : ""
+      }`
+    : activeRun?.current_phase
+      ? ` · ${activeRun.current_phase}`
+      : "";
   const taskBannerLabel = activeRun
-    ? `${profile.display_name} is executing ${activeTopic} · Fence #${activeRun.fencing_token}`
+    ? `${profile.display_name} is executing ${activeTopic}${activeToolDetail} · Fence #${activeRun.fencing_token}`
     : null;
 
   const inboxItems = activeData.inbox ?? activeData.tabs.inbox_items ?? [];

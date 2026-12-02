@@ -194,7 +194,6 @@ class CompanyGateway:
         endpoint_allowlist: Sequence[str] = (),
         vault_key_ref: str | None = None,
         budget_limit_minor: int | None = None,
-        rate_limit: Mapping[str, Any] | None = None,
         now_ns: int | None = None,
     ) -> dict[str, Any]:
         if environment not in ("sandbox", "external_test", "live", "internal"):
@@ -210,23 +209,18 @@ class CompanyGateway:
                 (company_id, plugin_name, environment),
             ).fetchone()
             allowlist_json = json.dumps(list(endpoint_allowlist), separators=(",", ":"))
-            rate_json = json.dumps(
-                dict(rate_limit or {}), sort_keys=True, separators=(",", ":")
-            )
             if existing is not None:
                 cid = str(existing["connector_id"])
                 self._conn.execute(
                     """UPDATE connector
                           SET endpoint_allowlist_json = ?,
                               vault_key_ref = ?,
-                              rate_limit_json = ?,
                               budget_limit_minor = ?,
                               status = 'active'
                         WHERE company_id = ? AND connector_id = ?""",
                     (
                         allowlist_json,
                         vault_key_ref,
-                        rate_json,
                         budget_limit_minor,
                         company_id,
                         cid,
@@ -237,9 +231,9 @@ class CompanyGateway:
                 self._conn.execute(
                     """INSERT INTO connector (
                            connector_id, company_id, plugin_name, environment,
-                           endpoint_allowlist_json, vault_key_ref, rate_limit_json,
+                           endpoint_allowlist_json, vault_key_ref,
                            budget_limit_minor, status, created_at_ns
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)""",
                     (
                         cid,
                         company_id,
@@ -247,7 +241,6 @@ class CompanyGateway:
                         environment,
                         allowlist_json,
                         vault_key_ref,
-                        rate_json,
                         budget_limit_minor,
                         ts,
                     ),

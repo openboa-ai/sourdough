@@ -24,7 +24,7 @@ from sourdough.agent.adapters.protocol import AdapterTurnOutput
 from sourdough.agent.adapters.registry import AdapterRegistry, ScriptedAdapter
 from sourdough.agent.desk import LocalDeskHandle, project_desk_files
 from sourdough.agent.runner import AgentRunner
-from sourdough.company import events, inbox, workplace
+from sourdough.company import events, CompanyDispatcher, inbox, workplace
 from sourdough.company.control_plane.projections import (
     build_agent_detail_projection,
     build_agents_graph_projection,
@@ -78,7 +78,6 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 company_id="co-mem",
                 initial_capital_minor=10_000_000,
@@ -127,8 +126,6 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 self.company_id,
                 agent_id=aid,
                 event_id=ev["event_id"],
-                topic="board:ping",
-                payload={"tag": tag},
                 now_ns=ts,
             )
             claimed = inbox.claim_next_inbox_item(
@@ -692,7 +689,7 @@ class TestDeskMemoryAndFts(unittest.TestCase):
         reg = AdapterRegistry()
         reg.register(ScriptedAdapter(_scripted_handler))
         runner = AgentRunner(registry=reg)
-        dispatcher = inbox.CompanyDispatcher(
+        dispatcher = CompanyDispatcher(
             conn=self.conn,
             company_id=self.company_id,
             gateway=self.gw,
@@ -722,9 +719,6 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=ev["event_id"],
-                topic="board:ping",
-                resource_ref="channel:board",
-                correlation_id="corr-ep-1",
                 now_ns=fixed_ts_ns,
             )
 
@@ -922,7 +916,6 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=ev1["event_id"],
-                topic="board:ping",
                 priority_tier=1,
                 now_ns=ts,
             )
@@ -931,7 +924,6 @@ class TestDeskMemoryAndFts(unittest.TestCase):
                 self.company_id,
                 agent_id=self.founder_id,
                 event_id=ev4["event_id"],
-                topic="system:dream_due",
                 priority_tier=4,
                 now_ns=ts,
             )

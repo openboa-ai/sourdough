@@ -101,7 +101,6 @@ class TradingDomain:
                 action="trading.quote.read",
                 description="Fetch current read-only market quote for an instrument (e.g. BTC-USDT).",
                 hints=ActionHints(read_only=True, idempotent=True),
-                is_external_write_sink=False,
                 input_schema={
                     "type": "object",
                     "properties": {"instrument_id": {"type": "string"}},
@@ -115,7 +114,6 @@ class TradingDomain:
                 action="trading.book.open",
                 description="Open a named trading book in sandbox, external_test, or live environment.",
                 hints=ActionHints(read_only=False),
-                is_external_write_sink=False,
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -136,7 +134,6 @@ class TradingDomain:
                 action="trading.book.read",
                 description="Read trading books, open positions, and recent orders/fills.",
                 hints=ActionHints(read_only=True, idempotent=True),
-                is_external_write_sink=False,
                 input_schema={
                     "type": "object",
                     "properties": {"book_id": {"type": "string"}},
@@ -148,7 +145,6 @@ class TradingDomain:
                 action="trading.order.submit",
                 description="Submit a buy or sell order via two-phase Gateway + Venue Connector settlement.",
                 hints=ActionHints(read_only=False, open_world=True),
-                is_external_write_sink=True,
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -172,7 +168,6 @@ class TradingDomain:
                 action="trading.order.cancel",
                 description="Cancel a non-filled trading order.",
                 hints=ActionHints(read_only=False),
-                is_external_write_sink=False,
                 input_schema={
                     "type": "object",
                     "properties": {"order_id": {"type": "string"}},
@@ -185,7 +180,6 @@ class TradingDomain:
                 action="trading.reconcile",
                 description="Verify trading book position consistency and emit trading:reconciled.",
                 hints=ActionHints(read_only=False, idempotent=True),
-                is_external_write_sink=False,
                 input_schema={
                     "type": "object",
                     "properties": {"book_id": {"type": "string"}},

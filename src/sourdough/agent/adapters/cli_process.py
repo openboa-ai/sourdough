@@ -11,6 +11,27 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+DEFAULT_SHIFT_TIMEOUT_SECONDS = 300.0
+MIN_SHIFT_TIMEOUT_SECONDS = 10.0
+MAX_SHIFT_TIMEOUT_SECONDS = 900.0
+SHIFT_TIMEOUT_ENV_VAR = "SOURDOUGH_SHIFT_TIMEOUT_SECONDS"
+
+
+def resolve_shift_timeout_seconds(explicit: float | None = None) -> float:
+    """Resolve CLI shift timeout: explicit arg (if set), else bounded env override, else 300s."""
+    if explicit is not None:
+        return max(0.05, float(explicit))
+    raw = os.environ.get(SHIFT_TIMEOUT_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_SHIFT_TIMEOUT_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return DEFAULT_SHIFT_TIMEOUT_SECONDS
+    if parsed != parsed:  # NaN guard
+        return DEFAULT_SHIFT_TIMEOUT_SECONDS
+    return max(MIN_SHIFT_TIMEOUT_SECONDS, min(MAX_SHIFT_TIMEOUT_SECONDS, parsed))
+
 
 @dataclass(frozen=True)
 class CliProcessResult:
@@ -180,4 +201,12 @@ def run_sandboxed_cli_process(
     )
 
 
-__all__ = ["CliProcessResult", "run_sandboxed_cli_process"]
+__all__ = [
+    "CliProcessResult",
+    "DEFAULT_SHIFT_TIMEOUT_SECONDS",
+    "MAX_SHIFT_TIMEOUT_SECONDS",
+    "MIN_SHIFT_TIMEOUT_SECONDS",
+    "SHIFT_TIMEOUT_ENV_VAR",
+    "resolve_shift_timeout_seconds",
+    "run_sandboxed_cli_process",
+]

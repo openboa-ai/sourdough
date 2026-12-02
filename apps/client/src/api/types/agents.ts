@@ -107,6 +107,12 @@ export interface AgentNodeItem {
     fencing_token: number;
     budget_ceiling_minor: number;
     updated_at_ns: number;
+    current_phase?: "starting" | "thinking" | "tool_call" | "settling" | string;
+    last_tool_action?: string | null;
+    last_tool_ok?: boolean | null;
+    tool_calls_count?: number;
+    started_at_ns?: number;
+    last_activity_at_ns?: number;
   } | null;
   monthly_budget_minor: number;
   memory_summary: AgentMemorySummary;
@@ -180,7 +186,6 @@ export interface AgentRuntimeBindingItem {
   adapter?: string;
   revision: string;
   sandbox_backend: string;
-  profile_id: string;
   updated_at_ns: number;
 }
 

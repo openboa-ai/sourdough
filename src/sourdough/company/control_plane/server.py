@@ -69,6 +69,8 @@ class CompanyDaemon:
         gateway: CompanyGateway,
         store_key: str,
         health_provider: Callable[[], Mapping[str, Any]] | None = None,
+        active_shifts_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        on_command_applied: Callable[[], None] | None = None,
         on_emergency_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self._store_path = store_path.absolute()
@@ -78,6 +80,8 @@ class CompanyDaemon:
         self._gateway = gateway
         self._store_key = store_key
         self._health_provider = health_provider
+        self._active_shifts_provider = active_shifts_provider
+        self._on_command_applied = on_command_applied
         self._on_emergency_shutdown = on_emergency_shutdown
         self._incarnation_id = f"inc-{uuid4().hex[:12]}"
         self._sock: socket.socket | None = None
@@ -394,11 +398,17 @@ class CompanyDaemon:
             else:
                 name = parts[0]
                 with scoped_reader(self._store_path) as rconn:
+                    live_shifts = (
+                        self._active_shifts_provider()
+                        if self._active_shifts_provider is not None
+                        else ()
+                    )
                     if name == "agents-graph":
                         payload = projections.build_agents_graph_projection(
                             rconn,
                             self._company_id,
                             store_dir=self._store_path.parent,
+                            active_shifts=live_shifts,
                         )
                     elif name in ("agent-detail", "agents"):
                         agent_id = (
@@ -419,6 +429,7 @@ class CompanyDaemon:
                             self._company_id,
                             agent_id,
                             store_dir=self._store_path.parent,
+                            active_shifts=live_shifts,
                         )
                     elif name == "messages":
                         payload = projections.build_messages_projection(
@@ -580,6 +591,11 @@ class CompanyDaemon:
                 threading.Thread(
                     target=self._on_emergency_shutdown, daemon=True
                 ).start()
+        elif resp.ok and self._on_command_applied is not None:
+            try:
+                self._on_command_applied()
+            except Exception:  # noqa: BLE001
+                pass
 
         receipt = {
             "status": "found",

@@ -28,6 +28,7 @@ from sourdough.company import (
     access,
     dreaming,
     events,
+    dispatcher,
     inbox,
     interactions,
     workplace,
@@ -148,7 +149,6 @@ class CliDreamBridgeTests(unittest.TestCase):
                     "provider": "openai_codex",
                     "model": "gpt-6-luna",
                     "adapter": "codex_cli",
-                    "profile_id": "default",
                 },
             )
         self.cid = str(boot["company"]["principal_id"])
@@ -239,7 +239,7 @@ class CliDreamBridgeTests(unittest.TestCase):
 
         reg = AdapterRegistry()
         reg.register(adapter, name="codex_cli")
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -334,7 +334,7 @@ class CliDreamBridgeTests(unittest.TestCase):
             ),
             name="company_proxy",
         )
-        binding = RuntimeBinding("openai_codex", "gpt-6-luna", "codex_cli", "default")
+        binding = RuntimeBinding("openai_codex", "gpt-6-luna", "codex_cli")
         with mock.patch(
             "sourdough.agent.adapters.codex_cli.find_cli_executable",
             return_value=None,
@@ -358,9 +358,7 @@ class CliDreamBridgeTests(unittest.TestCase):
         g_reg = AdapterRegistry()
         g_reg.register(g_ready, name="gemini_cli")
         g_resolved = _resolve_dream_binding(
-            RuntimeBinding(
-                "google_gemini_cli", "gemini-2.5-flash", "gemini_cli", "default"
-            ),
+            RuntimeBinding("google_gemini_cli", "gemini-2.5-flash", "gemini_cli"),
             adapter_registry=g_reg,
             desk_root=self.founder_desk,
         )
@@ -376,7 +374,6 @@ class CliDreamBridgeTests(unittest.TestCase):
                     "provider": "google_gemini_cli",
                     "model": "gemini-2.5-flash",
                     "adapter": "gemini_cli",
-                    "profile_id": "default",
                 },
             )
         g_ok_nokey, g_reason_nokey = dreaming.evaluate_dream_eligibility(
@@ -415,7 +412,7 @@ class CliDreamBridgeTests(unittest.TestCase):
         )
         reg = AdapterRegistry()
         reg.register(adapter, name="codex_cli")
-        disp = inbox.CompanyDispatcher(
+        disp = dispatcher.CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -442,11 +439,7 @@ class CliDreamBridgeTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_d["event_id"],
-                topic=dreaming.DREAM_TOPIC,
                 priority_tier=4,
-                resource_ref=f"desk:{self.founder_id}",
-                payload={"agent_id": self.founder_id},
-                correlation_id="c-cli-preempt",
                 now_ns=t0,
             )
 
@@ -470,11 +463,7 @@ class CliDreamBridgeTests(unittest.TestCase):
                     self.cid,
                     agent_id=self.founder_id,
                     event_id=ev_u["event_id"],
-                    topic="message:posted",
                     priority_tier=0,
-                    resource_ref="company:urgent",
-                    payload={"body": "stop dream now"},
-                    correlation_id="c-urgent-cli",
                     now_ns=t0 + 100,
                 )
 

@@ -50,7 +50,6 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 now_ns=self.t0,
             )
@@ -129,7 +128,6 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 principal_id="agent-alice",
@@ -336,7 +334,6 @@ class TestTimersEventsInboxAndPause(unittest.TestCase):
                     "provider": "scripted",
                     "model": "gpt-6-luna",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
                 principal_id="agent-bob",

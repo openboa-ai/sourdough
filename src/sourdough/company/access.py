@@ -79,7 +79,6 @@ def create_principal(
     runtime_binding: Mapping[str, Any] | None = None,
     desk_path: str | None = None,
     last_event_seq: int = 0,
-    metadata: Mapping[str, Any] | None = None,
     now_ns: int | None = None,
 ) -> dict[str, Any]:
     pid = validate_principal_id(principal_id or uuid4().hex, "principal_id")
@@ -88,18 +87,20 @@ def create_principal(
     if not name:
         raise DomainRefused("display_name must be non-empty")
     ts = now_ns if now_ns is not None else time_ns()
-    binding_json = (
-        json.dumps(dict(runtime_binding), sort_keys=True, separators=(",", ":"))
-        if runtime_binding is not None
-        else None
-    )
-    meta_json = json.dumps(dict(metadata or {}), sort_keys=True, separators=(",", ":"))
+    binding_json: str | None = None
+    if runtime_binding is not None:
+        normalized = {
+            "provider": str(runtime_binding.get("provider") or "").strip(),
+            "model": str(runtime_binding.get("model") or "").strip(),
+            "adapter": str(runtime_binding.get("adapter") or "").strip(),
+        }
+        binding_json = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
     conn.execute(
         """INSERT INTO principal (
                principal_id, company_id, kind, display_name, title, manager_id,
                status, runtime_binding_json, desk_path, next_fencing_token,
-               last_event_seq, metadata_json, created_at_ns, retired_at_ns
-           ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, ?, ?, ?, NULL)""",
+               last_event_seq, created_at_ns, retired_at_ns
+           ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, 1, ?, ?, NULL)""",
         (
             pid,
             company_id,
@@ -110,7 +111,6 @@ def create_principal(
             binding_json,
             desk_path,
             max(0, int(last_event_seq)),
-            meta_json,
             ts,
         ),
     )
@@ -189,7 +189,6 @@ def update_runtime_binding(
     provider = str(runtime_binding.get("provider") or "").strip()
     model = str(runtime_binding.get("model") or "").strip()
     adapter = str(runtime_binding.get("adapter") or "").strip()
-    profile_id = str(runtime_binding.get("profile_id") or "default").strip()
     if not provider or not model or not adapter:
         raise DomainRefused(
             "runtime_binding requires non-empty provider, model, and adapter"
@@ -198,7 +197,6 @@ def update_runtime_binding(
         "provider": provider,
         "model": model,
         "adapter": adapter,
-        "profile_id": profile_id,
     }
     cur = conn.execute(
         """UPDATE principal
@@ -240,7 +238,6 @@ def _principal_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     raw_binding = data.get("runtime_binding_json")
     data["runtime_binding"] = json.loads(raw_binding) if raw_binding else None
-    data["metadata"] = json.loads(data.get("metadata_json") or "{}")
     return data
 
 

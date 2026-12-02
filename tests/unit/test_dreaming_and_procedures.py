@@ -33,6 +33,7 @@ from sourdough.company import (
     access,
     dreaming,
     events,
+    CompanyDispatcher,
     inbox,
     interactions,
     timers,
@@ -74,7 +75,6 @@ class DreamingAndProceduresTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
             )
             emp = workplace.hire_employee(
@@ -88,7 +88,6 @@ class DreamingAndProceduresTests(unittest.TestCase):
                     "provider": "scripted",
                     "model": "scripted",
                     "adapter": "scripted",
-                    "profile_id": "default",
                 },
                 store_dir=self.root,
             )
@@ -156,11 +155,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 self.cid,
                 agent_id=agent_id,
                 event_id=ev["event_id"],
-                topic=topic,
                 priority_tier=priority_tier,
-                resource_ref=f"desk:{agent_id}",
-                payload={"event_id": ev["event_id"]},
-                correlation_id=f"corr-{agent_id}",
                 now_ns=now,
             )
             claimed_pair = inbox.claim_next_inbox_item(
@@ -243,11 +238,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.analyst_id,
                 event_id=ev1["event_id"],
-                topic="message:posted",
                 priority_tier=1,
-                resource_ref="channel:general",
-                payload={},
-                correlation_id="c-wait",
                 now_ns=base_ns,
             )
         ok, reason = dreaming.evaluate_dream_eligibility(
@@ -298,7 +289,6 @@ class DreamingAndProceduresTests(unittest.TestCase):
                     "provider": "openai_codex",
                     "model": "gpt-6.2-sol",
                     "adapter": "codex_cli",
-                    "profile_id": "default",
                 },
             )
         ok, reason = dreaming.evaluate_dream_eligibility(
@@ -330,7 +320,9 @@ class DreamingAndProceduresTests(unittest.TestCase):
             )
         self.assertEqual(enqueued_agent, self.founder_id)
         dream_rows = self.conn.execute(
-            "SELECT * FROM inbox WHERE company_id = ? AND topic = 'system:dream_due'",
+            """SELECT i.* FROM inbox i
+                 JOIN event e ON e.company_id = i.company_id AND e.event_id = i.event_id
+                WHERE i.company_id = ? AND e.topic = 'system:dream_due'""",
             (self.cid,),
         ).fetchall()
         self.assertEqual(len(dream_rows), 1)
@@ -355,11 +347,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 self.cid,
                 agent_id=self.founder_id,
                 event_id=ev_hi["event_id"],
-                topic="message:posted",
                 priority_tier=0,
-                resource_ref="channel:general",
-                payload={},
-                correlation_id="c-hi",
                 now_ns=eligible_ts + 1,
             )
             claimed_hi_pair = inbox.claim_next_inbox_item(
@@ -371,7 +359,9 @@ class DreamingAndProceduresTests(unittest.TestCase):
         self.assertEqual(len(claimed_hi.bundled_events), 1)
         # Dream item remains queued separately, not co-batched.
         still_queued = self.conn.execute(
-            "SELECT state FROM inbox WHERE company_id = ? AND topic = 'system:dream_due'",
+            """SELECT i.state FROM inbox i
+                 JOIN event e ON e.company_id = i.company_id AND e.event_id = i.event_id
+                WHERE i.company_id = ? AND e.topic = 'system:dream_due'""",
             (self.cid,),
         ).fetchone()
         self.assertEqual(still_queued["state"], "queued")
@@ -400,7 +390,6 @@ class DreamingAndProceduresTests(unittest.TestCase):
                         "provider": "openai_codex",
                         "model": "gpt-6.2-sol",
                         "adapter": "codex_cli",
-                        "profile_id": "default",
                     },
                 )
         finally:
@@ -508,11 +497,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                     cid,
                     agent_id=founder_id,
                     event_id=ev_n["event_id"],
-                    topic="message:posted",
                     priority_tier=1,
-                    resource_ref="channel:general",
-                    payload={},
-                    correlation_id="c-tier1",
                     now_ns=base_ts,
                 )
                 normal_pair = inbox.claim_next_inbox_item(
@@ -533,7 +518,6 @@ class DreamingAndProceduresTests(unittest.TestCase):
                     provider="openai",
                     model="gpt-6-luna",
                     adapter="company_proxy",
-                    profile_id="default",
                 ),
                 system_prompt="sys",
                 user_prompt="hi",
@@ -711,7 +695,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
         reg = AdapterRegistry()
         reg.register(ScriptedAdapter(_dream_script))
         runner = AgentRunner(registry=reg)
-        dispatcher = inbox.CompanyDispatcher(
+        dispatcher = CompanyDispatcher(
             conn=self.conn,
             company_id=self.cid,
             gateway=self.gateway,
@@ -853,7 +837,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 fencing_token=1,
             ),
             desk=desk_h,
-            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            binding=RuntimeBinding("scripted", "scripted", "scripted"),
             adapter_registry=reg,
             cancel_event=threading.Event(),
         )
@@ -903,7 +887,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 fencing_token=2,
             ),
             desk=desk_h2,
-            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            binding=RuntimeBinding("scripted", "scripted", "scripted"),
             adapter_registry=reg2,
             cancel_event=threading.Event(),
         )
@@ -957,7 +941,7 @@ class DreamingAndProceduresTests(unittest.TestCase):
                 fencing_token=3,
             ),
             desk=desk_h3,
-            binding=RuntimeBinding("scripted", "scripted", "scripted", "default"),
+            binding=RuntimeBinding("scripted", "scripted", "scripted"),
             adapter_registry=reg3,
             cancel_event=cancel,
         )

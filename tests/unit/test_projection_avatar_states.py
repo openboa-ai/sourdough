@@ -66,7 +66,6 @@ class ProjectionAvatarStatesTests(unittest.TestCase):
                             "provider": "scripted",
                             "model": "scripted",
                             "adapter": "scripted",
-                            "profile_id": "default",
                         },
                         company_id="co-avatar",
                         initial_capital_minor=500_000,
@@ -108,10 +107,7 @@ class ProjectionAvatarStatesTests(unittest.TestCase):
                         cid,
                         agent_id=founder_id,
                         event_id=str(ev["event_id"]),
-                        topic="message:posted",
                         priority_tier=0,
-                        resource_ref="channel:board",
-                        payload={"body": "Wake founder"},
                         now_ns=t0 + 1,
                     )
                     claimed = inbox.claim_next_inbox_item(
@@ -168,7 +164,6 @@ class ProjectionAvatarStatesTests(unittest.TestCase):
                             "provider": "scripted",
                             "model": "scripted",
                             "adapter": "scripted",
-                            "profile_id": "default",
                         },
                         company_id="co-active-filter",
                         initial_capital_minor=500_000,
@@ -194,10 +189,7 @@ class ProjectionAvatarStatesTests(unittest.TestCase):
                             cid,
                             agent_id=founder_id,
                             event_id=str(ev["event_id"]),
-                            topic="message:posted",
                             priority_tier=0,
-                            resource_ref="channel:board",
-                            payload={"body": f"Done {i}"},
                             now_ns=ts,
                         )
                         claimed = inbox.claim_next_inbox_item(
@@ -236,10 +228,7 @@ class ProjectionAvatarStatesTests(unittest.TestCase):
                         cid,
                         agent_id=founder_id,
                         event_id=str(ev_run["event_id"]),
-                        topic="timer:fired",
                         priority_tier=1,
-                        resource_ref=f"agent:{founder_id}",
-                        payload={"reason": "heartbeat"},
                         now_ns=run_ts,
                     )
                     active_claim = inbox.claim_next_inbox_item(

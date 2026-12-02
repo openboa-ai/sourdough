@@ -248,7 +248,6 @@ def run_smoke(
                 "provider": resolved_provider,
                 "model": clean_model,
                 "adapter": resolved_adapter,
-                "profile_id": "smoke",
             },
             initial_capital_minor=clean_capital,
             timer_interval_seconds=3600,
@@ -370,10 +369,12 @@ def run_smoke(
                     (cid,),
                 ).fetchall()
                 inbox_rows = svc.conn.execute(
-                    """SELECT topic, priority_tier, state, last_error
-                         FROM inbox
-                        WHERE company_id = ?
-                        ORDER BY created_at_ns ASC, item_id ASC""",
+                    """SELECT e.topic, i.priority_tier, i.state, i.last_error
+                         FROM inbox i
+                         JOIN event e
+                           ON e.company_id = i.company_id AND e.event_id = i.event_id
+                        WHERE i.company_id = ?
+                        ORDER BY i.created_at_ns ASC, i.item_id ASC""",
                     (cid,),
                 ).fetchall()
 

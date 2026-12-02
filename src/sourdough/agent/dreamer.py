@@ -143,14 +143,12 @@ def _resolve_dream_binding(
                     provider=binding.provider,
                     model=binding.model,
                     adapter=raw_adapter,
-                    profile_id=binding.profile_id,
                 )
     norm_provider = _normalize_dream_provider(binding.provider)
     return RuntimeBinding(
         provider=norm_provider,
         model=binding.model,
         adapter="company_proxy",
-        profile_id=binding.profile_id,
     )
 
 

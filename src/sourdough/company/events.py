@@ -554,21 +554,7 @@ class EventBus:
                     company_id,
                     agent_id=agent_id,
                     event_id=str(ev["event_id"]),
-                    topic=ev_topic,
                     priority_tier=priority_tier,
-                    resource_ref=ev_resource or f"event:{ev['event_id']}",
-                    payload={
-                        "event_id": str(ev["event_id"]),
-                        "event_seq": seq,
-                        "topic": ev_topic,
-                        "producer_domain": str(ev["producer_domain"]),
-                        "actor_id": ev_actor,
-                        "target_ids": ev_targets,
-                        "event_payload": ev_payload,
-                    },
-                    correlation_id=str(ev["correlation_id"]),
-                    causation_id=str(ev["event_id"]),
-                    loop_depth=ev_depth + 1,
                     now_ns=ts,
                 )
                 if res is not None:
