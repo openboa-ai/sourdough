@@ -390,6 +390,9 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             self.assertIn("write_file", gem_cfg["tools"]["core"])
             self.assertIn("web_fetch", gem_cfg["tools"]["exclude"])
             self.assertIn("BeforeTool", gem_cfg["hooks"])
+            self.assertEqual(
+                gem_cfg["hooks"]["BeforeTool"][0]["hooks"][0]["timeout"], 10000
+            )
 
     def test_pr221_r1_central_scope_exclusions_on_project_desk_and_redacted_history_after_delete(
         self,
@@ -976,6 +979,356 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
                 desk_root=desk,
             )
             self.assertEqual(r_read_daily.returncode, 0, r_read_daily.stderr)
+
+    def test_pr221_r3_mid_shift_native_write_during_members_shift_hidden_from_projection(
+        self,
+    ) -> None:
+        """PR #221 R3 P1: unfinalized native notes written during an active members-only shift stay hidden from build_agent_desk_projection."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AgentRunner,
+            LocalDeskHandle,
+            ScriptedAdapter,
+        )
+        from sourdough.agent.adapters.protocol import AdapterTurnOutput
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.company import CompanyDispatcher, events, inbox, interactions
+
+        mid_shift_checks: list[str] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Mid Shift Scope Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-mid-shift",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    interactions.ensure_channel(
+                        conn,
+                        cid,
+                        channel_id="dm:exec-only",
+                        kind="direct",
+                        name="Exec Only",
+                        visibility="members",
+                        members=("board-owner", fid),
+                        created_by="board-owner",
+                        now_ns=t0 + 1,
+                    )
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Mid Shift Scope Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                desk_fs.write_private_file(
+                    founder_desk, "memory/topics/public-live.md", "# Public V1\n"
+                )
+                git_helper.commit_desk_snapshot(
+                    founder_desk,
+                    message="baseline public",
+                    author_name="Founder",
+                    author_email=f"{fid}@company.local",
+                )
+
+                def _handler(_item, _gw, _desk, _binding, _caps) -> AdapterTurnOutput:
+                    # Simulate native CLI writing a brand-new private note AND mutating an existing note MID-SHIFT!
+                    (founder_desk / "memory" / "topics" / "private-live.md").write_text(
+                        "MID_SHIFT_DM_SECRET\n", encoding="utf-8"
+                    )
+                    (founder_desk / "memory" / "topics" / "public-live.md").write_text(
+                        "# Public V2\nMID_SHIFT_MUTATED_SECRET\n", encoding="utf-8"
+                    )
+                    # Concurrent Control Plane projection read BEFORE shift ends MUST NOT expose either file!
+                    proj_mid = projections.build_agent_desk_projection(
+                        conn, cid, fid, store_dir=root
+                    )
+                    mid_paths = {f["path"] for f in proj_mid["files"]}
+                    assert "memory/topics/private-live.md" not in mid_paths
+                    assert "memory/topics/public-live.md" not in mid_paths
+                    assert "MEMORY.md" in mid_paths
+                    try:
+                        projections.build_agent_desk_projection(
+                            conn,
+                            cid,
+                            fid,
+                            store_dir=root,
+                            file_path="memory/topics/private-live.md",
+                        )
+                    except DomainRefused:
+                        mid_shift_checks.append("refused_new")
+                    try:
+                        projections.build_agent_desk_projection(
+                            conn,
+                            cid,
+                            fid,
+                            store_dir=root,
+                            file_path="memory/topics/public-live.md",
+                        )
+                    except DomainRefused:
+                        mid_shift_checks.append("refused_mutated")
+                    return AdapterTurnOutput(status="completed", final_text="done")
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    store_dir=root,
+                )
+                with write_tx(conn):
+                    ev = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:dm:exec-only",
+                        payload={"channel_id": "dm:exec-only", "body": "secret"},
+                        occurred_at_ns=t0 + 2,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 2,
+                    )
+                disp.step(agent_id=fid, now_ns=t0 + 3)
+                self.assertEqual(mid_shift_checks, ["refused_new", "refused_mutated"])
+                # Guard cleared cleanly after finalization, while scope_manifest keeps both hidden.
+                self.assertIsNone(
+                    desk_fs.read_active_restricted_shift_guard(founder_desk)
+                )
+                manifest = desk_fs.read_scope_manifest(founder_desk)
+                self.assertIn("memory/topics/private-live.md", manifest)
+                self.assertIn("memory/topics/public-live.md", manifest)
+
+                # Also verify SQLite-only running shift fallback (without active_restricted_shift.json).
+                with write_tx(conn):
+                    ev2 = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:dm:exec-only",
+                        payload={"channel_id": "dm:exec-only", "body": "secret2"},
+                        occurred_at_ns=t0 + 10,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev2["event_id"]),
+                        now_ns=t0 + 10,
+                    )
+                    claimed = inbox.claim_next_inbox_item(
+                        conn, cid, agent_id=fid, now_ns=t0 + 11
+                    )
+                    self.assertIsNotNone(claimed)
+                (founder_desk / "memory" / "topics" / "direct-running.md").write_text(
+                    "DIRECT_SQLITE_RUNNING_SECRET\n", encoding="utf-8"
+                )
+                with self.assertRaises(DomainRefused):
+                    projections.build_agent_desk_projection(
+                        conn,
+                        cid,
+                        fid,
+                        store_dir=root,
+                        file_path="memory/topics/direct-running.md",
+                    )
+            finally:
+                conn.close()
+
+    def test_pr221_r3_legacy_rollback_receipt_recovered_and_cleared(self) -> None:
+        """PR #221 R3 P2: legacy .harness/versions/last_rollback_receipt.json settles prepared rollback during reconcile_outbox."""
+        from sourdough.agent.desk import project_desk_files
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Legacy Receipt Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-legacy-rcpt",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                cid = str(founded["company"]["principal_id"])
+                fid = str(founded["founder"]["principal_id"])
+                board_id = str(founded["board"]["principal_id"])
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Legacy Receipt Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+                # Insert a prepared desk.rollback_memory gateway_call (simulating crash after disk commit, before SQLite settle).
+                call_id = "call-legacy-rb-1"
+                with write_tx(conn):
+                    conn.execute(
+                        """INSERT INTO gateway_call (
+                               company_id, call_id, actor_id, run_id, action, resource_ref,
+                               decision, effect_state, dispatch_count, idempotency_key,
+                               request_redacted_json, response_redacted_json, error_code,
+                               created_at_ns, updated_at_ns
+                           ) VALUES (?, ?, ?, NULL, 'desk.rollback_memory', ?,
+                                     'allow', 'prepared', 0, NULL, ?, NULL, NULL, ?, ?)""",
+                        (
+                            cid,
+                            call_id,
+                            board_id,
+                            f"desk:{fid}",
+                            json.dumps(
+                                {
+                                    "agent_id": fid,
+                                    "version_id": "v-legacy-1",
+                                    "reason": "Crash after legacy rollback commit",
+                                }
+                            ),
+                            t0 + 1,
+                            t0 + 1,
+                        ),
+                    )
+                # Place the completed rollback receipt ONLY at the legacy pre-PR-2 path!
+                legacy_dir = founder_desk / ".harness" / "versions"
+                legacy_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+                legacy_rcpt = legacy_dir / "last_rollback_receipt.json"
+                legacy_rcpt.write_text(
+                    json.dumps(
+                        {
+                            "call_id": call_id,
+                            "version_id": "v-legacy-1",
+                            "restored_files": ["MEMORY.md"],
+                            "committed_at_ns": t0 + 2,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                parsed = desk_fs.read_last_rollback_receipt(founder_desk)
+                self.assertIsNotNone(parsed)
+                assert parsed is not None
+                self.assertEqual(parsed["call_id"], call_id)
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reconciled = gw.reconcile_outbox(cid)
+                self.assertEqual(len(reconciled), 1)
+                self.assertEqual(reconciled[0]["status"], "settled")
+                row = conn.execute(
+                    "SELECT effect_state, error_code FROM gateway_call WHERE call_id = ?",
+                    (call_id,),
+                ).fetchone()
+                self.assertIsNotNone(row)
+                assert row is not None
+                self.assertEqual(str(row["effect_state"]), "settled")
+                self.assertIsNone(row["error_code"])
+                self.assertFalse(legacy_rcpt.exists())
+            finally:
+                conn.close()
+
+    def test_pr221_r3_aggregate_curated_memory_quotas_enforced_on_native_writes(
+        self,
+    ) -> None:
+        """PR #221 R3 P2: finalize_native_desk_writes enforces per-file (64 KiB) and aggregate (256 files / 4 MiB) curated quotas so Dreaming stays unblocked."""
+        from sourdough.agent.dreamer import (
+            _prepare_staging_snapshot,
+            validate_dream_staging,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            desk = Path(td) / "desk"
+            (desk / "memory" / "topics").mkdir(parents=True, mode=0o700)
+            (desk / ".harness").mkdir(parents=True, mode=0o700)
+            (desk / "MEMORY.md").write_text("# Index\n", encoding="utf-8")
+            git_helper.ensure_desk_git_repo(
+                desk,
+                author_name="Founder",
+                author_email="agent-founder@company.local",
+            )
+            pre_digests = desk_fs.snapshot_memory_digests(desk)
+
+            # Native shift creates 257 small canonical notes (plus MEMORY.md = 258 > 256) AND one 70 KiB file!
+            for idx in range(257):
+                (desk / "memory" / "topics" / f"n-{idx:03d}.md").write_text(
+                    f"# Note {idx}\nsmall note\n", encoding="utf-8"
+                )
+            (desk / "memory" / "topics" / "too-big.md").write_text(
+                "A" * (desk_fs.MEMORY_FILE_MAX_BYTES + 1024), encoding="utf-8"
+            )
+
+            res = desk_fs.finalize_native_desk_writes(
+                desk,
+                scrub_fn=lambda s: s,
+                agent_id="agent-founder",
+                display_name="Founder",
+                shift_label="shift: quota test",
+                pre_shift_digests=pre_digests,
+                restricted_scope_thread_key="ch_dm_quota_1",
+            )
+            self.assertIn("memory/topics/too-big.md", res["quarantined_files"])
+            self.assertGreaterEqual(len(res["quarantined_files"]), 3)
+
+            mutable_after = desk_fs.iter_mutable_memory_files(desk)
+            self.assertLessEqual(len(mutable_after), desk_fs.MEMORY_MAX_FILES)
+            self.assertLessEqual(
+                sum(int(st.st_size) for _r, _p, st in mutable_after),
+                desk_fs.MEMORY_TOTAL_MAX_BYTES,
+            )
+
+            # Unchanged Dream staging passes pre-commit validation instead of failing memory_file_count_exceeded!
+            staging = desk / ".harness" / "dream_staging_test"
+            b_hashes, pre_bytes, pre_daily, _ep, _sess = _prepare_staging_snapshot(
+                desk, staging, last_dream_at_ns=0
+            )
+            ok, reason = validate_dream_staging(
+                desk,
+                staging,
+                baseline_hashes=b_hashes,
+                pre_non_task_bytes=pre_bytes,
+                pre_daily_sizes=pre_daily,
+            )
+            self.assertTrue(ok, f"Dream staging unexpectedly failed: {reason}")
 
 
 if __name__ == "__main__":

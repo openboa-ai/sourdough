@@ -580,7 +580,7 @@ def _write_isolated_gemini_settings(
                         {
                             "type": "command",
                             "command": hook_cmd,
-                            "timeout": 10,
+                            "timeout": 10000,
                         }
                     ],
                 }

@@ -163,6 +163,7 @@ class _ClaimedShiftContext:
     display_name: str = ""
     excluded_desk_paths: tuple[str, ...] = ()
     memory_md_readonly: bool = False
+    restricted_scope_thread_key: str | None = None
 
 
 class CompanyDispatcher:
@@ -558,6 +559,7 @@ class CompanyDispatcher:
             desk_path: Path | None = None
             excluded_desk_paths: tuple[str, ...] = ()
             memory_md_readonly = False
+            restricted_scope_tk_claim: str | None = None
             if raw_desk_path:
                 try:
                     desk_path = desk_fs.resolve_desk_root(
@@ -577,6 +579,7 @@ class CompanyDispatcher:
                     bundled_events=item.bundled_events,
                 )
                 memory_md_readonly = sc_kind == "members"
+                restricted_scope_tk_claim = sc_tk if sc_kind == "members" else None
                 manifest = desk_fs.read_scope_manifest(desk_path)
                 excluded_set = {
                     rel
@@ -628,6 +631,7 @@ class CompanyDispatcher:
                     display_name=str(principal.get("display_name") or item.agent_id),
                     excluded_desk_paths=excluded_desk_paths,
                     memory_md_readonly=memory_md_readonly,
+                    restricted_scope_thread_key=restricted_scope_tk_claim,
                 )
             )
             if item.priority_tier == 4:
@@ -748,6 +752,17 @@ class CompanyDispatcher:
             if desk_path is not None and item.topic != "system:dream_due"
             else None
         )
+        if (
+            desk_path is not None
+            and ctx.restricted_scope_thread_key
+            and pre_shift_digests is not None
+        ):
+            desk_fs.begin_restricted_shift_guard(
+                desk_path,
+                run_id=item.run_id,
+                scope_thread_key=ctx.restricted_scope_thread_key,
+                pre_shift_digests=pre_shift_digests,
+            )
         try:
             self._update_shift_state(item.run_id, phase="thinking")
             if desk_path is None:

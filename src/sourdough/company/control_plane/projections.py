@@ -24,6 +24,7 @@ from ...foundation.desk_fs import (
 from ...foundation.storage.db import store_dir_from_connection
 from .. import access, events, inbox, interactions, ledger, timers
 from ..gateway import CompanyGateway
+from ..memory_index import resolve_item_channel_scope
 from ..vault import CompanyVault
 from .protocol import CONTROL_PLANE_VERSION
 
@@ -675,7 +676,6 @@ def build_agent_desk_projection(
         }
 
     desk_root = resolve_desk_root(effective_store_dir, raw_desk, principal_id=agent_id)
-    scoped_paths = frozenset(desk_fs.read_scope_manifest(desk_root).keys())
     restricted_refs: set[str] = set()
     restricted_tks: set[str] = set()
     for ch in interactions.list_channels(conn, company_id):
@@ -691,9 +691,62 @@ def build_agent_desk_projection(
                 )
             )
 
+    running_items = inbox.list_inbox(
+        conn,
+        company_id,
+        agent_id=agent_id,
+        states=("running", "batched"),
+        limit=20,
+    )
+    has_running_members_shift = False
+    for r in running_items:
+        pl = r.get("payload") if isinstance(r.get("payload"), Mapping) else {}
+        ev_pl = (
+            pl.get("event_payload")
+            if isinstance(pl.get("event_payload"), Mapping)
+            else {}
+        )
+        sc_k, _sc_tk, _sc_ref = resolve_item_channel_scope(
+            conn,
+            company_id,
+            topic=str(r.get("topic") or ""),
+            resource_ref=str(r.get("resource_ref") or ""),
+            payload=pl,
+            bundled_events=(
+                (
+                    {
+                        "topic": str(r.get("topic") or ""),
+                        "resource_ref": str(r.get("resource_ref") or ""),
+                        "payload": ev_pl,
+                    },
+                )
+                if ev_pl
+                else ()
+            ),
+        )
+        if sc_k == "members":
+            has_running_members_shift = True
+            break
+
     files: list[dict[str, Any]] = []
     allowed_relpaths: set[str] = set()
     with desk_fs.desk_lock(desk_root):
+        scoped_paths = frozenset(desk_fs.read_scope_manifest(desk_root).keys())
+        active_guard = desk_fs.read_active_restricted_shift_guard(desk_root)
+        guard_digests: Mapping[str, str] | None = None
+        if active_guard is not None and isinstance(
+            active_guard.get("pre_shift_digests"), Mapping
+        ):
+            guard_digests = active_guard["pre_shift_digests"]
+        head_curated: dict[str, str] | None = None
+        if guard_digests is None and has_running_members_shift:
+            try:
+                _head_sha, head_curated = git_helper.read_tree_curated_files(
+                    desk_root, "HEAD", excluded_paths=scoped_paths
+                )
+            except DomainRefused:
+                head_curated = {}
+
         agents_md = desk_root / "AGENTS.md"
         if agents_md.is_file() and not agents_md.is_symlink():
             files.append(
@@ -710,6 +763,26 @@ def build_agent_desk_projection(
                 continue
             if path.is_symlink() or not path.is_file():
                 continue
+            is_curated = rel == "MEMORY.md" or any(
+                rel.startswith(f"memory/{sub}/")
+                for sub in ("topics", "tasks", "procedures")
+            )
+            if is_curated and guard_digests is not None:
+                try:
+                    cur_sha = desk_fs.file_sha256(desk_root, rel)
+                except (DomainRefused, OSError):
+                    continue
+                if rel not in guard_digests or cur_sha != guard_digests.get(rel):
+                    continue
+            elif is_curated and head_curated is not None:
+                if rel not in head_curated:
+                    continue
+                try:
+                    live_txt = desk_fs.read_text_strict(desk_root, path, label=rel)
+                except DomainRefused:
+                    continue
+                if live_txt != head_curated[rel]:
+                    continue
             files.append(
                 {
                     "path": rel,

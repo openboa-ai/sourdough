@@ -985,6 +985,7 @@ def list_desk_tree(
 _MUTABLE_MEMORY_SUBDIRS = ("topics", "tasks", "procedures")
 _PENDING_COMMIT_FILENAME = "pending_commit.json"
 _LAST_ROLLBACK_RECEIPT_FILENAME = "last_rollback_receipt.json"
+_ACTIVE_RESTRICTED_SHIFT_FILENAME = "active_restricted_shift.json"
 
 
 def list_memory_version_ids(desk_root: Path, *, limit: int = 10) -> list[str]:
@@ -1082,6 +1083,14 @@ def _legacy_pending_commit_path(root: Path) -> Path:
 
 def _rollback_receipt_path(root: Path) -> Path:
     return root / ".harness" / _LAST_ROLLBACK_RECEIPT_FILENAME
+
+
+def _legacy_rollback_receipt_path(root: Path) -> Path:
+    return root / ".harness" / "versions" / _LAST_ROLLBACK_RECEIPT_FILENAME
+
+
+def _active_restricted_shift_path(root: Path) -> Path:
+    return root / ".harness" / _ACTIVE_RESTRICTED_SHIFT_FILENAME
 
 
 def _restore_legacy_version_dir_nolock(root: Path, version_id: str) -> list[str]:
@@ -1183,10 +1192,7 @@ def recover_pending_memory_commit(desk_root: Path) -> str | None:
         return _recover_pending_commit_nolock(root)
 
 
-def read_last_rollback_receipt(desk_root: Path) -> dict[str, Any] | None:
-    """Read the durable rollback completion record if present under .harness/."""
-    root = desk_root.absolute()
-    receipt_path = _rollback_receipt_path(root)
+def _read_rollback_receipt_at(root: Path, receipt_path: Path) -> dict[str, Any] | None:
     if (
         not receipt_path.exists()
         or receipt_path.is_symlink()
@@ -1203,22 +1209,113 @@ def read_last_rollback_receipt(desk_root: Path) -> dict[str, Any] | None:
         return None
 
 
-def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) -> None:
-    """Remove the durable rollback completion record (optionally only if call_id matches)."""
+def read_last_rollback_receipt(desk_root: Path) -> dict[str, Any] | None:
+    """Read the durable rollback completion record from .harness/ (falling back to legacy .harness/versions/)."""
     root = desk_root.absolute()
-    receipt_path = _rollback_receipt_path(root)
-    if not receipt_path.exists() or receipt_path.is_symlink():
+    for receipt_path in (
+        _rollback_receipt_path(root),
+        _legacy_rollback_receipt_path(root),
+    ):
+        parsed = _read_rollback_receipt_at(root, receipt_path)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) -> None:
+    """Remove durable rollback completion records (new and legacy locations; optionally matching call_id)."""
+    root = desk_root.absolute()
+    candidates = (
+        _rollback_receipt_path(root),
+        _legacy_rollback_receipt_path(root),
+    )
+    if not any(p.exists() and not p.is_symlink() for p in candidates):
         return
     with desk_lock(root):
-        if call_id is not None:
-            existing = read_last_rollback_receipt(root)
-            if existing is not None and str(existing.get("call_id") or "") != call_id:
-                return
-        try:
-            if receipt_path.exists() and not receipt_path.is_symlink():
+        for receipt_path in candidates:
+            if not receipt_path.exists() or receipt_path.is_symlink():
+                continue
+            if call_id is not None:
+                existing = _read_rollback_receipt_at(root, receipt_path)
+                if (
+                    existing is not None
+                    and str(existing.get("call_id") or "") != call_id
+                ):
+                    continue
+            try:
                 receipt_path.unlink()
-        except OSError:
-            pass
+            except OSError:
+                pass
+
+
+def begin_restricted_shift_guard(
+    desk_root: Path,
+    *,
+    run_id: str,
+    scope_thread_key: str,
+    pre_shift_digests: Mapping[str, str],
+) -> None:
+    """Record pre-shift curated-memory digests before a members-only shift so concurrent readers hide unfinalized writes."""
+    clean_tk = validate_safe_name(scope_thread_key, "scope_thread_key")
+    root = desk_root.absolute()
+    guard_path = _active_restricted_shift_path(root)
+    payload = {
+        "run_id": str(run_id),
+        "scope_thread_key": clean_tk,
+        "pre_shift_digests": {str(k): str(v) for k, v in pre_shift_digests.items()},
+    }
+    with desk_lock(root):
+        _atomic_write_bytes_nolock(
+            guard_path,
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+            desk_root=root,
+        )
+
+
+def read_active_restricted_shift_guard(desk_root: Path) -> dict[str, Any] | None:
+    """Return active/unfinalized members-only shift guard metadata if present under .harness/."""
+    root = desk_root.absolute()
+    guard_path = _active_restricted_shift_path(root)
+    if not guard_path.exists() or guard_path.is_symlink() or not guard_path.is_file():
+        return None
+    try:
+        raw = read_text_strict(
+            root, guard_path, label=_ACTIVE_RESTRICTED_SHIFT_FILENAME
+        )
+        parsed = json.loads(raw)
+        if not isinstance(parsed, Mapping):
+            return None
+        return dict(parsed)
+    except (DomainRefused, OSError, json.JSONDecodeError):
+        return None
+
+
+def _clear_active_restricted_shift_nolock(
+    root: Path, *, run_id: str | None = None
+) -> None:
+    guard_path = _active_restricted_shift_path(root)
+    if not guard_path.exists() or guard_path.is_symlink():
+        return
+    if run_id is not None:
+        existing = read_active_restricted_shift_guard(root)
+        if existing is not None and str(existing.get("run_id") or "") != run_id:
+            return
+    try:
+        guard_path.unlink()
+    except OSError:
+        pass
+
+
+def clear_active_restricted_shift_guard(
+    desk_root: Path, *, run_id: str | None = None
+) -> None:
+    """Remove the active members-only shift guard under desk_lock."""
+    root = desk_root.absolute()
+    guard_path = _active_restricted_shift_path(root)
+    if not guard_path.exists() or guard_path.is_symlink():
+        return
+    with desk_lock(root):
+        _clear_active_restricted_shift_nolock(root, run_id=run_id)
 
 
 def rollback_memory_snapshot(
@@ -1518,6 +1615,17 @@ def finalize_native_desk_writes(
                         quarantined_files.append(rel)
                         continue
                     updated = scrub_fn(raw_text)
+                    is_curated_subdir = any(
+                        rel.startswith(f"memory/{sub}/")
+                        for sub in _MUTABLE_MEMORY_SUBDIRS
+                    )
+                    if (
+                        is_curated_subdir
+                        and len(updated.encode("utf-8")) > MEMORY_FILE_MAX_BYTES
+                    ):
+                        _quarantine_file_nolock(root, fpath, rel)
+                        quarantined_files.append(rel)
+                        continue
                     if updated != raw_text:
                         scrubbed_files.append(rel)
                         write_text_atomic(root, fpath, updated)
@@ -1527,9 +1635,62 @@ def finalize_native_desk_writes(
                 except OSError:
                     pass
 
-        # 3. Scope ALL newly created OR modified curated memory files during members-only shifts.
-        if restricted_scope_thread_key and (
-            pre_shift_digests is not None or pre_shift_files is not None
+        # 2b. Enforce aggregate curated-memory quotas (MEMORY_MAX_FILES=256, MEMORY_TOTAL_MAX_BYTES=4 MiB)
+        # so native writes cannot leave ordinary desk.write() or Dream staging permanently blocked.
+        mutable_entries = iter_mutable_memory_files(root)
+        cur_count = len(mutable_entries)
+        cur_bytes = sum(int(st.st_size) for _r, _p, st in mutable_entries)
+        if cur_count > MEMORY_MAX_FILES or cur_bytes > MEMORY_TOTAL_MAX_BYTES:
+            existing_scoped = frozenset(read_scope_manifest(root).keys())
+            candidates: list[tuple[int, int, str, Path, int]] = []
+            for rel, path, st in mutable_entries:
+                if rel == "MEMORY.md":
+                    continue
+                size = int(st.st_size)
+                if pre_shift_digests is not None and rel not in pre_shift_digests:
+                    tier = 0
+                elif (
+                    pre_shift_digests is not None
+                    and rel in pre_shift_digests
+                    and _sha256_regular_file_nolock(path) != pre_shift_digests[rel]
+                ):
+                    tier = 1
+                elif rel not in existing_scoped:
+                    tier = 2
+                else:
+                    tier = 3
+                candidates.append((tier, size, rel, path, size))
+            # Prefer quarantining newest/lexicographically last shift-created files first, then largest shift-modified files.
+            candidates.sort(key=lambda c: c[2], reverse=True)
+            candidates.sort(key=lambda c: (c[0], -c[1]))
+            for _tier, _sz, rel, path, size in candidates:
+                if (
+                    cur_count <= MEMORY_MAX_FILES
+                    and cur_bytes <= MEMORY_TOTAL_MAX_BYTES
+                ):
+                    break
+                _quarantine_file_nolock(root, path, rel)
+                quarantined_files.append(rel)
+                cur_count -= 1
+                cur_bytes = max(0, cur_bytes - size)
+
+        # 3. Scope ALL newly created OR modified curated memory files during members-only shifts
+        # (including recovering any unfinalized active_restricted_shift guard left by a crashed shift).
+        stale_guard = read_active_restricted_shift_guard(root)
+        effective_scope_tk = restricted_scope_thread_key
+        effective_digests = pre_shift_digests
+        if (
+            not effective_scope_tk
+            and stale_guard is not None
+            and isinstance(stale_guard.get("scope_thread_key"), str)
+            and stale_guard["scope_thread_key"].strip()
+        ):
+            effective_scope_tk = stale_guard["scope_thread_key"].strip()
+            raw_gd = stale_guard.get("pre_shift_digests")
+            if isinstance(raw_gd, Mapping):
+                effective_digests = {str(k): str(v) for k, v in raw_gd.items()}
+        if effective_scope_tk and (
+            effective_digests is not None or pre_shift_files is not None
         ):
             for rel, path, _st in iter_memory_files(root):
                 if rel == "MEMORY.md" or not any(
@@ -1537,18 +1698,20 @@ def finalize_native_desk_writes(
                 ):
                     continue
                 is_new_or_modified = False
-                if pre_shift_digests is not None:
+                if effective_digests is not None:
                     cur_digest = _sha256_regular_file_nolock(path)
                     if (
-                        rel not in pre_shift_digests
-                        or cur_digest != pre_shift_digests[rel]
+                        rel not in effective_digests
+                        or cur_digest != effective_digests[rel]
                     ):
                         is_new_or_modified = True
                 elif pre_shift_files is not None and rel not in pre_shift_files:
                     is_new_or_modified = True
                 if is_new_or_modified:
-                    record_file_scope(root, rel, restricted_scope_thread_key)
+                    record_file_scope(root, rel, effective_scope_tk)
                     newly_scoped_files.append(rel)
+        # Clear active_restricted_shift guard atomically under desk_lock ONLY AFTER scope_manifest.json is updated.
+        _clear_active_restricted_shift_nolock(root)
 
         scoped_paths = frozenset(read_scope_manifest(root).keys())
         commit_sha = git_helper.commit_desk_snapshot(
@@ -2234,6 +2397,8 @@ __all__ = [
     "SESSION_TOTAL_ARCHIVE_MAX_BYTES",
     "SLUG_RE",
     "append_private_file",
+    "begin_restricted_shift_guard",
+    "clear_active_restricted_shift_guard",
     "clear_last_rollback_receipt",
     "collect_memory_summary",
     "count_lines",
@@ -2255,6 +2420,7 @@ __all__ = [
     "list_memory_version_ids",
     "pattern_subsumes",
     "prune_harness_artifacts",
+    "read_active_restricted_shift_guard",
     "read_dream_state",
     "read_last_rollback_receipt",
     "read_private_file",
