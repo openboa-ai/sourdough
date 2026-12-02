@@ -4,10 +4,11 @@ Write all repository documentation and code in English. Use the [Glossary](docs/
 
 ## Authoritative Entry Points
 
-1. **System Architecture & Ports:** [docs/SPEC.md](docs/SPEC.md) — Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`), `ADR-01`..`ADR-07`, 5 Pluggable Ports, `RuntimeConfig`, and 10-step Shift lifecycle.
-2. **Code Quality & Agentic SDLC Loop:** [docs/engineering/code-standards.md](docs/engineering/code-standards.md) — Acyclic package boundaries, Functional Core / Imperative Shell, `UnitOfWork`, 4 mechanical CI gates (`ruff`, strict typing, AST architecture guard, `pytest` + Port Contracts), deterministic vs. non-deterministic verification, and single-slice SDLC handoff discipline.
-3. **Package Layout & Dependencies:** [docs/engineering/implementation-architecture.md](docs/engineering/implementation-architecture.md) — `src/sourdough/` boundaries, `deploy/` one-command Compose / OCI packaging, and hash-locked dependencies.
-4. **Roadmap & Delivery Governance:** [docs/engineering/development-roadmap.md](docs/engineering/development-roadmap.md) · [docs/engineering/lifecycle.md](docs/engineering/lifecycle.md) · [CONTRIBUTING.md](CONTRIBUTING.md).
+1. **System Architecture & Ports:** [docs/SPEC.md](docs/SPEC.md) — Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`), `ADR-01`..`ADR-11`, 6 Pluggable Ports (incl. Port 6 `EventTransport`), `RuntimeConfig`, and Shift lifecycle.
+2. **Core Company OS Zero-Base Design:** [docs/engineering/core-os-design.md](docs/engineering/core-os-design.md) — `1 Instance = 1 Company`, `/agent` & `/company` Git vs. ACID DB partition, dynamic 3-table Policy Engine + `Permissions Boundary`, external `Pause` circuit breaker, two-layer `EventTransport` + AI OS Wake Spine, and queued Part 2–5 component reviews.
+3. **Code Quality & Agentic SDLC Loop:** [docs/engineering/code-standards.md](docs/engineering/code-standards.md) — Acyclic package boundaries, Functional Core / Imperative Shell, `UnitOfWork`, 4 mechanical CI gates (`ruff`, strict typing, AST architecture guard, `pytest` + Port Contracts), deterministic vs. non-deterministic verification, and single-slice SDLC handoff discipline.
+4. **Package Layout & Dependencies:** [docs/engineering/implementation-architecture.md](docs/engineering/implementation-architecture.md) — `src/sourdough/` boundaries, `deploy/` one-command Compose / OCI packaging, and hash-locked dependencies.
+5. **Roadmap & Delivery Governance:** [docs/engineering/development-roadmap.md](docs/engineering/development-roadmap.md) · [docs/engineering/lifecycle.md](docs/engineering/lifecycle.md) · [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Working Rules
 

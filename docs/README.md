@@ -8,9 +8,10 @@ Document Class: **Canonical Navigation Map** · Start with **[System Specificati
 
 | Document | Normative Scope |
 |---|---|
-| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-07`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 7-Primitive / 16-`STRICT`-table Core Company OS, 5 Pluggable Infrastructure Ports, `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/desk` + derived FTS5 search index, Shift state machine, and qualification matrix. |
+| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-11`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 6 Pluggable Infrastructure Ports (incl. Port 6 `EventTransport`), `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/agent` & shared `/company`, Shift state machine, and qualification matrix. |
+| **[`engineering/core-os-design.md`](engineering/core-os-design.md)** | **Zero-Base Core Company OS Design:** Component-by-component normative design record (`1 Instance = 1 Company`, Git vs. ACID DB single-owner partition, dynamic 3-table Policy Engine + `Permissions Boundary`, external `Pause` circuit breaker, two-layer `EventTransport` + AI OS Wake Spine, and queued Part 2–5 reviews). |
 | **[`intent.md`](intent.md)** | **Authoritative Product Intent:** Organizational mission, falsifiable operating hypothesis, custody vs. compute boundaries, four-tier proof hierarchy, and `trading` domain promotion gates. |
-| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-07` onto the Three-Plane runtime, ownership boundaries, and authority invariants. |
+| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-11` onto the Three-Plane runtime, 6 pluggable ports, ownership boundaries, and authority invariants. |
 | **[`engineering/implementation-architecture.md`](engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifact layout, hash-pinned dependency contract, storage transaction rules, and retired legacy mechanisms. |
 | **[`engineering/code-standards.md`](engineering/code-standards.md)** | Code-level design patterns, 4 mechanical CI gates (`ruff`, strict typing, AST boundary guard, `pytest`/contracts/`hypothesis`), dual deterministic vs. non-deterministic discipline, and the agentic SDLC loop. |
 | **[`employee/agent/harness/protocol.md`](employee/agent/harness/protocol.md)** | Separate-plane Execution Plane contract, 10-step Shift execution protocol, Code Mode + Streamable HTTP MCP mediation, startup reconciliation, and adapter qualification ladder. |
@@ -27,12 +28,12 @@ Sourdough enforces strict separation between **Domain Layer semantics** (what th
 
 ```text
 Sourdough
-├─ Plane 1: Control Plane (sourdough-server — Single-Writer Control Plane)
-│  ├─ Core Company OS (16 STRICT tables): Identity/RBAC/Pause, Gateway, Inbox, Timer & Event Bus, Interactions, Ledger
+├─ Plane 1: Control Plane (sourdough-server — 1 Instance = 1 Company, Single-Writer Control Plane)
+│  ├─ Core Company OS (Zero-Base Modular Core — engineering/core-os-design.md): Agents, Dynamic Policy Engine (Boundary + Bindings), External Pause Circuit Breaker, AI OS Wake Layer, Collaboration, Outbox, Ledger
 │  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner — internal DB-free module boundary)
-│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore, RuntimeConfig, Control Plane Proxy
+│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore, EventTransport (Port 6), RuntimeConfig, Control Plane Proxy
 │  └─ Opt-in Domain Plugins (declarative DomainPlugin contract; e.g., trading)
-├─ Plane 2: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes)
+├─ Plane 2: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes; mounts /agent & /company)
 ├─ Plane 3: Repository Plane (RepoStore — GitHub default | GenericGit | Cloud Artifacts)
 └─ Optional Presentation Tier: Board Client SPA (decoupled consumer of Control Plane APIs; deferred to Phase 3)
 ```
