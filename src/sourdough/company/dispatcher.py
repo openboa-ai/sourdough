@@ -760,6 +760,7 @@ class CompanyDispatcher:
             if desk_path is not None and item.topic != "system:dream_due"
             else None
         )
+        restricted_live_marked = False
         if (
             desk_path is not None
             and ctx.restricted_scope_thread_key
@@ -771,6 +772,8 @@ class CompanyDispatcher:
                 scope_thread_key=ctx.restricted_scope_thread_key,
                 pre_shift_digests=pre_shift_digests,
             )
+            desk_fs.mark_restricted_shift_live(desk_path, item.run_id)
+            restricted_live_marked = True
         try:
             self._update_shift_state(item.run_id, phase="thinking")
             if desk_path is None:
@@ -937,18 +940,22 @@ class CompanyDispatcher:
             for sibling_rid in sibling_interrupted_runs:
                 self._signal_runner_interrupt(sibling_rid)
             if desk_path is not None:
-                self._finalize_shift_memory_best_effort(
-                    item=item,
-                    outcome=outcome,
-                    committed_done=committed_done,
-                    raw_desk_path=raw_desk_path,
-                    desk_path=desk_path,
-                    resolved_store_dir=ctx.resolved_store_dir,
-                    occurred_at_ns=settle_ts,
-                    restricted_scope_thread_key=restricted_scope_tk,
-                    display_name=ctx.display_name,
-                    pre_shift_digests=pre_shift_digests,
-                )
+                try:
+                    self._finalize_shift_memory_best_effort(
+                        item=item,
+                        outcome=outcome,
+                        committed_done=committed_done,
+                        raw_desk_path=raw_desk_path,
+                        desk_path=desk_path,
+                        resolved_store_dir=ctx.resolved_store_dir,
+                        occurred_at_ns=settle_ts,
+                        restricted_scope_thread_key=restricted_scope_tk,
+                        display_name=ctx.display_name,
+                        pre_shift_digests=pre_shift_digests,
+                    )
+                finally:
+                    if restricted_live_marked:
+                        desk_fs.unmark_restricted_shift_live(desk_path, item.run_id)
         return item, outcome
 
     def reap_completed(self) -> list[tuple[InboxItem, RunOutcome]]:

@@ -163,9 +163,13 @@ def project_desk_files(
             company_charter=company_charter,
         )
         desk_fs.write_text_atomic(root, root / "AGENTS.md", agents_md)
-        # Recover any interrupted Dream/rollback journal and stale crashed restricted-shift writes BEFORE initializing Git!
+        # Recover any interrupted Dream/rollback journal (including legacy .harness/versions/) BEFORE initializing Git!
         desk_fs.recover_pending_memory_commit(root)
-        desk_fs.recover_stale_restricted_shift_guard(root)
+        # Preserve any active live restricted-shift guard; only recover crashed guards and only stage harness-owned
+        # files when Desk Git is already initialized so live role/grant reprojections never commit unfinalized notes.
+        had_git = (root / ".git").is_dir()
+        if not had_git:
+            desk_fs.recover_stale_restricted_shift_guard(root)
         git_helper.commit_desk_snapshot(
             root,
             message="desk: project harness files",
@@ -173,6 +177,7 @@ def project_desk_files(
             author_email=f"{agent_id}@company.local"
             if agent_id
             else "sourdough@company.local",
+            paths=(".gitignore", "AGENTS.md", "skills") if had_git else None,
         )
         return root
 

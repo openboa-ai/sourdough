@@ -2267,6 +2267,169 @@ class TestNativeDeskGitAndHooks(unittest.TestCase):
             # Giant 400 KiB blob must NOT exist inside .harness/quarantine/!
             self.assertFalse(any("giant.bin" in p.name for p in q_files))
 
+    def test_pr221_r8_live_desk_reprojection_preserves_active_guard_and_never_commits_unfinalized_note(
+        self,
+    ) -> None:
+        """PR #221 R8 P1: two harness reprojections around a live members-only shift's native write preserve the live guard and never commit or expose the note."""
+        from sourdough.agent import (
+            AdapterRegistry,
+            AgentRunner,
+            LocalDeskHandle,
+            ScriptedAdapter,
+        )
+        from sourdough.agent.adapters.protocol import AdapterTurnOutput
+        from sourdough.agent.desk import project_desk_files
+        from sourdough.company import CompanyDispatcher, events, inbox, interactions
+
+        checks: list[str] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "company.sqlite"
+            t0 = time_ns()
+            conn = open_writer(store)
+            try:
+                initialize_core_schema(conn)
+                with write_tx(conn):
+                    founded = workplace.found_company(
+                        conn,
+                        company_name="Reproj Live Guard Co",
+                        store_dir=root,
+                        founder_runtime_binding={
+                            "provider": "scripted",
+                            "model": "scripted",
+                            "adapter": "scripted",
+                        },
+                        company_id="co-reproj-guard",
+                        initial_capital_minor=500_000,
+                        now_ns=t0,
+                    )
+                    cid = str(founded["company"]["principal_id"])
+                    fid = str(founded["founder"]["principal_id"])
+                    interactions.ensure_channel(
+                        conn,
+                        cid,
+                        channel_id="dm:live-reproj",
+                        kind="direct",
+                        name="Live Reproj DM",
+                        visibility="members",
+                        members=("board-owner", fid),
+                        created_by="board-owner",
+                        now_ns=t0 + 1,
+                    )
+                founder_desk = root / "desks" / fid
+                project_desk_files(
+                    founder_desk,
+                    company_name="Reproj Live Guard Co",
+                    agent_id=fid,
+                    display_name="Founder",
+                    title="CEO",
+                    role_names=("founder",),
+                    installed_domains=(),
+                )
+
+                def _handler(_item, _gw, _desk, _binding, _caps) -> AdapterTurnOutput:
+                    # Reprojection #1 (e.g. grant/role update mid-shift) MUST preserve the live guard!
+                    project_desk_files(
+                        founder_desk,
+                        company_name="Reproj Live Guard Co",
+                        agent_id=fid,
+                        display_name="Founder",
+                        title="CEO & Director",
+                        role_names=("founder",),
+                        installed_domains=(),
+                    )
+                    assert (
+                        desk_fs.read_active_restricted_shift_guard(founder_desk)
+                        is not None
+                    )
+                    # Even an explicit recover_stale_restricted_shift_guard() while live MUST preserve the guard!
+                    assert (
+                        desk_fs.recover_stale_restricted_shift_guard(founder_desk) == []
+                    )
+                    assert (
+                        desk_fs.read_active_restricted_shift_guard(founder_desk)
+                        is not None
+                    )
+
+                    # Employee natively writes a private note during the members-only shift.
+                    (
+                        founder_desk / "memory" / "topics" / "reproj-secret.md"
+                    ).write_text("LIVE_REPROJ_DM_SECRET_888\n", encoding="utf-8")
+
+                    # Reprojection #2 MUST ONLY commit harness files (.gitignore/AGENTS.md/skills), NEVER reproj-secret.md!
+                    project_desk_files(
+                        founder_desk,
+                        company_name="Reproj Live Guard Co",
+                        agent_id=fid,
+                        display_name="Founder",
+                        title="CEO & Chair",
+                        role_names=("founder",),
+                        installed_domains=(),
+                    )
+                    assert (
+                        "reproj-secret.md"
+                        not in git_helper.run_git(founder_desk, "ls-files").stdout
+                    )
+                    assert (
+                        "LIVE_REPROJ_DM_SECRET_888"
+                        not in git_helper.run_git(founder_desk, "show", "HEAD").stdout
+                    )
+                    try:
+                        projections.build_agent_desk_projection(
+                            conn,
+                            cid,
+                            fid,
+                            store_dir=root,
+                            file_path="memory/topics/reproj-secret.md",
+                        )
+                    except DomainRefused:
+                        checks.append("hidden_mid_shift")
+                    return AdapterTurnOutput(status="completed", final_text="ok")
+
+                gw = CompanyGateway(
+                    conn=conn, store_dir=root, vault=InMemoryCompanyVault()
+                )
+                reg = AdapterRegistry()
+                reg.register(ScriptedAdapter(_handler))
+                disp = CompanyDispatcher(
+                    conn=conn,
+                    company_id=cid,
+                    gateway=gw,
+                    runner=AgentRunner(registry=reg),
+                    desk_opener=LocalDeskHandle.open_for_run,
+                    store_dir=root,
+                )
+                with write_tx(conn):
+                    ev = events.publish_event(
+                        conn,
+                        cid,
+                        topic="message:posted",
+                        producer_domain="core",
+                        resource_ref="channel:dm:live-reproj",
+                        payload={"channel_id": "dm:live-reproj", "body": "dm"},
+                        occurred_at_ns=t0 + 2,
+                    )
+                    inbox.enqueue_inbox_item(
+                        conn,
+                        cid,
+                        agent_id=fid,
+                        event_id=str(ev["event_id"]),
+                        now_ns=t0 + 2,
+                    )
+                disp.step(agent_id=fid, now_ns=t0 + 3)
+                self.assertEqual(checks, ["hidden_mid_shift"])
+                self.assertIn(
+                    "memory/topics/reproj-secret.md",
+                    desk_fs.read_scope_manifest(founder_desk),
+                )
+                self.assertNotIn(
+                    "reproj-secret.md",
+                    git_helper.run_git(founder_desk, "ls-files").stdout,
+                )
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,6 +79,8 @@ _DESK_LOCKS_GUARD = threading.Lock()
 _DESK_LOCKS: weakref.WeakValueDictionary[str, _CrossProcessDeskLock] = (
     weakref.WeakValueDictionary()
 )
+_LIVE_RESTRICTED_SHIFTS_LOCK = threading.Lock()
+_LIVE_RESTRICTED_SHIFTS: set[tuple[str, str]] = set()
 
 
 class _CrossProcessDeskLock:
@@ -1300,14 +1302,42 @@ def clear_last_rollback_receipt(desk_root: Path, *, call_id: str | None = None) 
                 pass
 
 
+def mark_restricted_shift_live(desk_root: Path, run_id: str) -> None:
+    """Mark a restricted shift as actively executing on a live worker thread in this process."""
+    key = (str(desk_root.resolve()), str(run_id))
+    with _LIVE_RESTRICTED_SHIFTS_LOCK:
+        _LIVE_RESTRICTED_SHIFTS.add(key)
+
+
+def unmark_restricted_shift_live(desk_root: Path, run_id: str) -> None:
+    """Unmark a restricted shift once its execution thread exits."""
+    key = (str(desk_root.resolve()), str(run_id))
+    with _LIVE_RESTRICTED_SHIFTS_LOCK:
+        _LIVE_RESTRICTED_SHIFTS.discard(key)
+
+
+def _is_restricted_shift_guard_live(root: Path, stale: Mapping[str, Any]) -> bool:
+    run_id = str(stale.get("run_id") or "").strip()
+    if not run_id:
+        return False
+    guard_pid = stale.get("pid")
+    if isinstance(guard_pid, int) and guard_pid != os.getpid():
+        return False
+    key = (str(root.resolve()), run_id)
+    with _LIVE_RESTRICTED_SHIFTS_LOCK:
+        return key in _LIVE_RESTRICTED_SHIFTS
+
+
 def _recover_stale_restricted_shift_nolock(
     root: Path,
     *,
     scrub_fn: Callable[[str], str] | None = None,
 ) -> list[str]:
-    """Recover any unfinalized members-only shift left by a crash: scrub & scope drifted curated notes, then clear the guard."""
+    """Recover any unfinalized members-only shift left by a crash (strictly preserving live in-flight guards)."""
     stale = read_active_restricted_shift_guard(root)
     if stale is None:
+        return []
+    if _is_restricted_shift_guard_live(root, stale):
         return []
     stale_tk = str(stale.get("scope_thread_key") or "").strip()
     raw_digests = stale.get("pre_shift_digests")
@@ -1412,6 +1442,7 @@ def begin_restricted_shift_guard(
         _recover_stale_restricted_shift_nolock(root)
         payload = {
             "run_id": str(run_id),
+            "pid": os.getpid(),
             "scope_thread_key": clean_tk,
             "pre_shift_digests": {str(k): str(v) for k, v in pre_shift_digests.items()},
         }
@@ -2666,6 +2697,7 @@ __all__ = [
     "iter_mutable_memory_files",
     "list_desk_tree",
     "list_memory_version_ids",
+    "mark_restricted_shift_live",
     "pattern_subsumes",
     "prune_harness_artifacts",
     "read_active_restricted_shift_guard",
@@ -2690,6 +2722,7 @@ __all__ = [
     "snapshot_memory_relpaths",
     "split_daily_log_sections",
     "strip_invisible_control_chars",
+    "unmark_restricted_shift_live",
     "validate_daily_log_filename",
     "validate_memory_relpath",
     "validate_safe_name",
