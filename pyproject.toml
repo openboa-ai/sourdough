@@ -6,23 +6,3 @@ build-backend = "setuptools.build_meta"
 name = "sourdough"
 version = "0.1.0"
 requires-python = ">=3.14"
-
-[project.scripts]
-sourdough = "sourdough.cli:main"
-
-[project.entry-points."sourdough.domains"]
-trading = "sourdough.external.domains.trading.plugin:TradingDomain"
-
-[tool.setuptools.package-data]
-sourdough = [
-    "foundation/storage/core.sql",
-    "foundation/storage/memory_fts.sql",
-    "agent/default_skills/*.md",
-]
-"sourdough.foundation.storage" = [
-    "core.sql",
-    "memory_fts.sql",
-]
-"sourdough.agent" = [
-    "default_skills/*.md",
-]
