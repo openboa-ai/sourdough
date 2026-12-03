@@ -1,0 +1,109 @@
+"""Shared pure raw-body webhook HMAC signature & replay-window verification for external/."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from typing import Literal
+
+from sourdough.foundation.contracts.connector import AuthContext, RawWebhookRequest
+from sourdough.foundation.errors import UnauthorizedError
+
+WebhookPreset = Literal[
+    "standard_webhooks",
+    "stripe_v1",
+    "github_sha256",
+    "hmac_sha256_header",
+]
+
+
+def header_get(headers: Mapping[str, str], name: str) -> str:
+    """Case-insensitive HTTP header lookup returning empty string if absent."""
+    low = name.lower()
+    for key, val in headers.items():
+        if key.lower() == low:
+            return val
+    return ""
+
+
+def check_replay_window(ts_raw: str, received_at_ns: int, window_seconds: int) -> str:
+    """Validate Unix-second webhook timestamp against replay window (<= window_seconds)."""
+    if not ts_raw or not ts_raw.strip().lstrip("-").isdigit():
+        raise UnauthorizedError("Missing or invalid webhook timestamp header.")
+    ts_s = int(ts_raw.strip())
+    now_s = received_at_ns // 1_000_000_000
+    if abs(now_s - ts_s) > window_seconds:
+        raise UnauthorizedError(f"Webhook timestamp outside {window_seconds}s replay window.")
+    return str(ts_s)
+
+
+def verify_webhook_signature(
+    *,
+    preset: WebhookPreset,
+    raw_request: RawWebhookRequest,
+    auth: AuthContext,
+    signature_header: str = "x-signature-256",
+    timestamp_header: str = "x-timestamp",
+    replay_window_seconds: int = 300,
+) -> str:
+    """Verify raw-body HMAC webhook signature and return a deterministic dedupe key."""
+    if preset == "standard_webhooks":
+        wid = header_get(raw_request.headers, "webhook-id")
+        ts = check_replay_window(
+            header_get(raw_request.headers, "webhook-timestamp"),
+            raw_request.received_at_ns,
+            replay_window_seconds,
+        )
+        sigs = [
+            s.split(",", 1)[1]
+            for s in header_get(raw_request.headers, "webhook-signature").split()
+            if s.startswith("v1,")
+        ]
+        signed = f"{wid}.{ts}.".encode() + raw_request.raw_body
+        if not wid or not any(auth.verify_hmac_sha256(signed, sig) for sig in sigs):
+            raise UnauthorizedError("Invalid standard_webhooks signature.")
+        return wid
+
+    if preset == "stripe_v1":
+        parts = dict(
+            p.split("=", 1)
+            for p in header_get(raw_request.headers, "stripe-signature").split(",")
+            if "=" in p
+        )
+        ts = check_replay_window(
+            parts.get("t", ""),
+            raw_request.received_at_ns,
+            replay_window_seconds,
+        )
+        signed = f"{ts}.".encode() + raw_request.raw_body
+        if not auth.verify_hmac_sha256(signed, parts.get("v1", "")):
+            raise UnauthorizedError("Invalid stripe_v1 webhook signature.")
+        return f"stripe:{ts}:{hashlib.sha256(raw_request.raw_body).hexdigest()[:16]}"
+
+    if preset == "github_sha256":
+        sig = header_get(raw_request.headers, "x-hub-signature-256").removeprefix("sha256=")
+        if not auth.verify_hmac_sha256(raw_request.raw_body, sig):
+            raise UnauthorizedError("Invalid github_sha256 webhook signature.")
+        return (
+            header_get(raw_request.headers, "x-github-delivery")
+            or hashlib.sha256(raw_request.raw_body).hexdigest()
+        )
+
+    sig = header_get(raw_request.headers, signature_header).removeprefix("sha256=")
+    ts_raw = header_get(raw_request.headers, timestamp_header)
+    if ts_raw:
+        checked_ts = check_replay_window(ts_raw, raw_request.received_at_ns, replay_window_seconds)
+        signed = f"{checked_ts}.".encode() + raw_request.raw_body
+    else:
+        signed = raw_request.raw_body
+    if not auth.verify_hmac_sha256(signed, sig):
+        raise UnauthorizedError("Invalid hmac_sha256_header webhook signature.")
+    return hashlib.sha256(raw_request.raw_body).hexdigest()
+
+
+__all__ = [
+    "WebhookPreset",
+    "check_replay_window",
+    "header_get",
+    "verify_webhook_signature",
+]

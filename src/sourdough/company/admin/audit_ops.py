@@ -1,0 +1,372 @@
+"""Board :8080 repo audit/rollback, shift transcript inspection & 3-mode steer (ADR-33)."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.execution import SessionStore
+from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state_models import InboxItemRecord, ShiftRecord
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.errors import (
+    NotFoundError,
+    PreconditionFailedError,
+    ValidationFailedError,
+)
+from sourdough.foundation.scrubbing import scrub_value
+
+MAX_REPO_TEXT_BYTES = 256 * 1024
+_AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
+
+
+def _safe_utf8_slice(raw: bytes, cap: int) -> tuple[str, bool]:
+    if b"\x00" in raw[:8192]:
+        raise ValidationFailedError("Binary file cannot be displayed as UTF-8 text.")
+    truncated = len(raw) > cap
+    chunk = raw[:cap]
+    if truncated:
+        for trim in range(4):
+            end = len(chunk) - trim
+            try:
+                return chunk[:end].decode("utf-8"), True
+            except UnicodeDecodeError:
+                continue
+    try:
+        return chunk.decode("utf-8"), truncated
+    except UnicodeDecodeError as exc:
+        raise ValidationFailedError("File is not valid UTF-8 text.") from exc
+
+
+def _serialize_shift(shift: ShiftRecord) -> dict[str, Any]:
+    return {
+        "shift_id": shift.shift_id,
+        "agent_id": shift.agent_id,
+        "fencing_token": shift.fencing_token,
+        "status": shift.status,
+        "error_code": shift.error_code,
+        "sandbox_id": shift.sandbox_id,
+        "repo_before_sha": shift.repo_before_sha,
+        "repo_after_sha": shift.repo_after_sha,
+        "started_at_ns": shift.started_at_ns,
+        "finished_at_ns": shift.finished_at_ns,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class AdminAuditDeps:
+    """Bounded dependencies wired into CompanyAdminAuditOps."""
+
+    state: StateStore
+    repo: RepoStore
+    transport: EventTransport | None = None
+    sessions: SessionStore | None = None
+    audit: AuditService | None = None
+    revoke_shift_token: Callable[[str], bool] | None = None
+    interrupt_shift: Callable[[str, str], Awaitable[bool]] | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+
+
+class CompanyAdminAuditOps:
+    """Implements AdminAuditHandler (:8080 /repos/*, /shifts*, /agents/{id}/steer)."""
+
+    def __init__(self, deps: AdminAuditDeps) -> None:
+        self._deps = deps
+        self._clock: Clock = deps.clock or SystemClock()
+        self._ids: IdGenerator = deps.ids or UuidIdGenerator()
+
+    async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> Mapping[str, Any]:
+        entries = self._deps.repo.list_files(ref=ref, prefix=prefix)
+        return {
+            "ref": ref,
+            "prefix": prefix,
+            "files": [
+                {"path": e.path, "kind": e.kind, "size_bytes": e.size_bytes} for e in entries
+            ],
+        }
+
+    async def read_repo_file(self, path: str, *, ref: str = "main") -> Mapping[str, Any]:
+        clean = path.strip().lstrip("/")
+        if not clean or ".." in clean.split("/"):
+            raise ValidationFailedError("Invalid repository file path.")
+        raw = self._deps.repo.read_file(clean, ref=ref)
+        content, truncated = _safe_utf8_slice(raw, MAX_REPO_TEXT_BYTES)
+        return {
+            "path": clean,
+            "ref": ref,
+            "content": content,
+            "size_bytes": len(raw),
+            "truncated": truncated,
+        }
+
+    async def list_repo_log(
+        self, *, ref: str = "main", path: str = "", limit: int = 20
+    ) -> Mapping[str, Any]:
+        bounded = max(1, min(limit, 100))
+        commits = self._deps.repo.log(ref=ref, path=path, limit=bounded)
+        return {
+            "ref": ref,
+            "path": path,
+            "commits": [
+                {
+                    "sha": c.sha,
+                    "author_name": c.author_name,
+                    "author_email": c.author_email,
+                    "timestamp_ns": c.timestamp_ns,
+                    "subject": c.subject,
+                }
+                for c in commits
+            ],
+        }
+
+    async def diff_repo(self, base: str, head: str, *, path: str = "") -> Mapping[str, Any]:
+        if not base.strip() or not head.strip():
+            raise ValidationFailedError("Repo diff requires non-empty 'base' and 'head' refs.")
+        raw_diff = self._deps.repo.diff(base.strip(), head.strip(), path=path)
+        encoded = raw_diff.encode("utf-8")
+        truncated = len(encoded) > MAX_REPO_TEXT_BYTES
+        diff_text = (
+            encoded[:MAX_REPO_TEXT_BYTES].decode("utf-8", errors="ignore")
+            if truncated
+            else raw_diff
+        )
+        return {
+            "base": base.strip(),
+            "head": head.strip(),
+            "path": path,
+            "diff": diff_text,
+            "truncated": truncated,
+        }
+
+    async def rollback_agent_repo(
+        self,
+        agent_id: str,
+        *,
+        target_sha: str,
+        reason: str = "",
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]:
+        if not _AGENT_ID_RE.match(agent_id):
+            raise ValidationFailedError(f"Invalid agent_id '{agent_id}'.")
+        sha = target_sha.strip()
+        if not _SHA_RE.match(sha):
+            raise ValidationFailedError("Rollback requires a valid hex commit SHA 'target_sha'.")
+        with self._deps.state.begin_read() as ro:
+            agent = ro.agents.get(agent_id)
+        if agent is None:
+            raise NotFoundError(f"Agent '{agent_id}' not found.")
+        expected_prefix = f"agents/{agent_id}"
+        if agent.agent_dir.strip("/") != expected_prefix:
+            raise PreconditionFailedError(
+                f"Agent directory '{agent.agent_dir}' does not match scoped '{expected_prefix}'."
+            )
+        commit_sha = self._deps.repo.rollback(
+            path_prefix=expected_prefix,
+            target_sha=sha,
+            actor_name=actor_id,
+            actor_email="board@sourdough.local",
+            reason=reason,
+        )
+        if self._deps.audit is not None:
+            self._deps.audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="repo.rollback",
+                    resource=f"repo:{expected_prefix}",
+                    outcome="allowed",
+                    reason_code="board_rollback",
+                    metadata={
+                        "agent_id": agent_id,
+                        "target_sha": sha,
+                        "commit_sha": commit_sha,
+                        "reason": reason,
+                    },
+                )
+            )
+        return {
+            "agent_id": agent_id,
+            "path_prefix": expected_prefix,
+            "commit_sha": commit_sha,
+            "target_sha": sha,
+        }
+
+    async def list_shifts(
+        self, *, agent_id: str | None = None, limit: int = 30
+    ) -> Mapping[str, Any]:
+        bounded = max(1, min(limit, 200))
+        with self._deps.state.begin_read() as ro:
+            shifts = ro.scheduler.list_shifts(agent_id=agent_id, limit=bounded)
+        return {"shifts": [_serialize_shift(s) for s in shifts]}
+
+    async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]:
+        with self._deps.state.begin_read() as ro:
+            shift = ro.scheduler.get_shift(shift_id)
+            if shift is None:
+                raise NotFoundError(f"Shift '{shift_id}' not found.")
+            audit_rows = ro.audit.list_entries(shift_id=shift_id, limit=200)
+            usage_rows = ro.ledger.list_usage(shift_id=shift_id, limit=50)
+
+        session_rows = (
+            self._deps.sessions.read_shift(shift.agent_id, shift_id)
+            if self._deps.sessions is not None
+            else ()
+        )
+        return {
+            "shift": _serialize_shift(shift),
+            "session_entries": [
+                {
+                    "shift_id": rec.shift_id,
+                    "agent_id": rec.agent_id,
+                    "occurred_at_ns": rec.occurred_at_ns,
+                    "kind": rec.kind,
+                    "data": scrub_value(dict(rec.data)),
+                }
+                for rec in session_rows
+            ],
+            "audit_entries": [
+                {
+                    "audit_id": a.audit_id,
+                    "occurred_at_ns": a.occurred_at_ns,
+                    "actor_id": a.actor_id,
+                    "action": a.action,
+                    "resource": a.resource,
+                    "outcome": a.outcome,
+                    "reason_code": a.reason_code,
+                    "trace_id": a.trace_id,
+                    "metadata": json.loads(a.metadata_redacted_json or "{}"),
+                }
+                for a in audit_rows
+            ],
+            "usage": [
+                {
+                    "usage_id": u.usage_id,
+                    "provider": u.provider,
+                    "model": u.model,
+                    "billing_mode": u.billing_mode,
+                    "request_count": u.request_count,
+                    "input_tokens": u.input_tokens,
+                    "output_tokens": u.output_tokens,
+                    "cached_tokens": u.cached_tokens,
+                    "reasoning_tokens": u.reasoning_tokens,
+                    "cost_minor": u.cost_minor,
+                    "currency": u.currency,
+                    "minor_exponent": u.minor_exponent,
+                }
+                for u in usage_rows
+            ],
+        }
+
+    async def steer_agent(
+        self,
+        agent_id: str,
+        *,
+        mode: str,
+        message: str,
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]:
+        if mode not in {"follow_up", "interrupt_redirect"}:
+            raise ValidationFailedError("Steer mode must be 'follow_up' or 'interrupt_redirect'.")
+        clean_msg = message.strip()
+        if not clean_msg:
+            raise ValidationFailedError("Steer message cannot be empty.")
+
+        now_ns = self._clock.now_ns()
+        event_id = self._ids.new_id("ev")
+        item_id = self._ids.new_id("inb")
+        payload_dict = scrub_value(
+            {
+                "mode": mode,
+                "message": clean_msg,
+                "actor_id": actor_id,
+                "source": "board",
+            }
+        )
+
+        with self._deps.state.begin_write() as uow:
+            agent = uow.agents.get(agent_id)
+            if agent is None:
+                raise NotFoundError(f"Agent '{agent_id}' not found.")
+            if agent.status != "active":
+                raise PreconditionFailedError(f"Agent '{agent_id}' is not active.")
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    item_id=item_id,
+                    agent_id=agent_id,
+                    event_id=event_id,
+                    topic="board.steer",
+                    event_payload_json=json.dumps(payload_dict, sort_keys=True, ensure_ascii=False),
+                    priority=0,
+                    state="queued",
+                    attempt_count=0,
+                    next_attempt_at_ns=now_ns,
+                    created_at_ns=now_ns,
+                    updated_at_ns=now_ns,
+                )
+            )
+            running = uow.scheduler.get_running_shift(agent_id)
+            uow.commit()
+
+        interrupted_shift_id: str | None = None
+        interrupted = False
+        if mode == "interrupt_redirect" and running is not None:
+            interrupted_shift_id = running.shift_id
+            if self._deps.revoke_shift_token is not None:
+                self._deps.revoke_shift_token(running.shift_id)
+            if self._deps.interrupt_shift is not None:
+                interrupted = await self._deps.interrupt_shift(agent_id, running.shift_id)
+
+        if self._deps.transport is not None:
+            await self._deps.transport.publish(
+                EventEnvelope(
+                    event_id=event_id,
+                    topic="board.steer",
+                    source="board",
+                    actor_id=actor_id,
+                    resource_ref=f"agent:{agent_id}",
+                    target_ids=(),
+                    dedupe_key=f"steer:{event_id}",
+                    occurred_at_ns=now_ns,
+                    payload={
+                        **payload_dict,
+                        "agent_id": agent_id,
+                        "inbox_item_id": item_id,
+                        "interrupted_shift_id": interrupted_shift_id,
+                        "interrupted": interrupted,
+                    },
+                )
+            )
+
+        if self._deps.audit is not None:
+            self._deps.audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="agent.steer",
+                    resource=f"agent:{agent_id}",
+                    outcome="allowed",
+                    reason_code=mode,
+                    metadata={
+                        "inbox_item_id": item_id,
+                        "interrupted_shift_id": interrupted_shift_id,
+                        "interrupted": interrupted,
+                    },
+                )
+            )
+
+        return {
+            "agent_id": agent_id,
+            "mode": mode,
+            "inbox_item_id": item_id,
+            "interrupted_shift_id": interrupted_shift_id,
+            "interrupted": interrupted,
+        }
+
+
+__all__ = ["MAX_REPO_TEXT_BYTES", "AdminAuditDeps", "CompanyAdminAuditOps"]

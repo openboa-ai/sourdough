@@ -1,0 +1,380 @@
+"""Unit tests for WP-P3.1: :8080 auth/CORS/SPA, AdminEventHub SSE, AuthContext & webhooks."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import pathlib
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Any
+
+import pytest
+from starlette.testclient import TestClient
+from tests.fakes.events import FakeEventTransport
+
+from sourdough.company.admin.events import AdminEventHub
+from sourdough.company.connectors.auth import SecretStoreAuthContext
+from sourdough.external.webhook_verify import verify_webhook_signature
+from sourdough.foundation.contracts.connector import RawWebhookRequest
+from sourdough.foundation.contracts.events import EventEnvelope
+from sourdough.foundation.contracts.proxy import (
+    ActionCallRequest,
+    ActionCallResult,
+    ActionDescriptor,
+    AdminSseEvent,
+    WebhookDispatchResult,
+)
+from sourdough.foundation.contracts.secrets import MaskedSecret
+from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
+from sourdough.runtime.proxy import (
+    AdminIngressDeps,
+    AdminSecurityConfig,
+    create_admin_ingress_app,
+)
+
+
+class _DictSecretStore:
+    store_name = "memory"
+
+    def __init__(self, data: Mapping[str, str]) -> None:
+        self._data = dict(data)
+
+    def has_secret(self, secret_ref: str) -> bool:
+        return secret_ref in self._data
+
+    def resolve_secret(self, secret_ref: str) -> MaskedSecret:
+        return MaskedSecret(self._data[secret_ref])
+
+    def put_secret(self, key: str, secret: str) -> str:
+        self._data[key] = secret
+        return key
+
+    def delete_secret(self, key: str) -> bool:
+        return self._data.pop(key, None) is not None
+
+
+class _FakeDispatcher:
+    async def list_actions(
+        self, actor_id: str, *, query: str | None = None, namespace: str | None = None
+    ) -> Sequence[ActionDescriptor]:
+        del actor_id, query, namespace
+        return ()
+
+    async def describe_action(self, actor_id: str, action: str) -> ActionDescriptor:
+        del actor_id, action
+        raise AssertionError("not used")
+
+    async def call_action(self, request: ActionCallRequest) -> ActionCallResult:
+        return ActionCallResult(action=request.action, data={"ok": True})
+
+
+class _FakeAdmin:
+    def __init__(self, hub: AdminEventHub | None = None) -> None:
+        self._hub = hub
+
+    async def health(self) -> Mapping[str, Any]:
+        return {"ok": True, "service": "sourdough-server"}
+
+    async def status(self) -> Mapping[str, Any]:
+        return {"instance_id": "test", "agent_count": 0}
+
+    async def get_config(self) -> Mapping[str, Any]:
+        return {"config": {}, "base_hash": "h1", "json_schema": {}, "env_overrides": {}}
+
+    async def patch_config(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        base_hash: str,
+        replace_paths: Sequence[str] = (),
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]:
+        del patch, base_hash, replace_paths, actor_id
+        return {}
+
+    async def fetch_connector_view(
+        self,
+        connector_name: str,
+        view_id: str,
+        *,
+        params: Mapping[str, Any],
+        refresh: bool = False,
+    ) -> Mapping[str, Any]:
+        del connector_name, view_id, params, refresh
+        return {"layout": "metrics", "data": {}}
+
+    async def stream_events(
+        self, *, last_event_id: str | None = None
+    ) -> AsyncIterator[AdminSseEvent]:
+        if self._hub is None:
+            return
+        async for ev in self._hub.subscribe(last_event_id=last_event_id):
+            yield ev
+
+
+class _FakeWebhookIngress:
+    async def handle_webhook(
+        self,
+        connector_name: str,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+        received_at_ns: int,
+    ) -> WebhookDispatchResult:
+        del connector_name, headers, raw_body, received_at_ns
+        return WebhookDispatchResult(accepted_events=1, deduplicated_events=0)
+
+
+def test_admin_bearer_auth_cors_and_spa_hosting(tmp_path: pathlib.Path) -> None:
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>Sourdough Client</body></html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    app = create_admin_ingress_app(
+        AdminIngressDeps(
+            admin=_FakeAdmin(),
+            dispatcher=_FakeDispatcher(),
+            webhook_ingress=_FakeWebhookIngress(),
+            security=AdminSecurityConfig(
+                admin_token="top-secret-admin-token",
+                cors_origins=("https://board.example.com",),
+                client_dist_dir=dist,
+            ),
+        )
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8080") as client:
+        # /healthz and /v1/webhooks/* remain exempt from Admin Bearer token.
+        assert client.get("/healthz").status_code == 200
+        assert client.post("/v1/webhooks/billing", content=b"{}").status_code == 202
+
+        # Missing token, wrong token, or URL query token MUST fail closed with RFC 9457 401.
+        unauth = client.get("/v1/admin/status", headers={"Origin": "zero://app"})
+        assert unauth.status_code == 401
+        assert unauth.headers["content-type"].startswith("application/problem+json")
+        assert unauth.json()["code"] == "unauthorized"
+        assert unauth.headers["access-control-allow-origin"] == "zero://app"
+
+        query_leak = client.get("/v1/admin/status?token=top-secret-admin-token")
+        assert query_leak.status_code == 401
+
+        wrong = client.get("/v1/admin/status", headers={"Authorization": "Bearer wrong"})
+        assert wrong.status_code == 401
+
+        # Valid Bearer succeeds and CORS allows zero://app, loopback, and configured origins.
+        auth_headers = {"Authorization": "Bearer top-secret-admin-token"}
+        ok = client.get(
+            "/v1/admin/status",
+            headers={**auth_headers, "Origin": "https://board.example.com"},
+        )
+        assert ok.status_code == 200
+        assert ok.headers["access-control-allow-origin"] == "https://board.example.com"
+
+        preflight = client.options(
+            "/v1/admin/events/stream",
+            headers={
+                "Origin": "http://127.0.0.1:5173",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization, Last-Event-ID",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
+
+        # SPA static assets & HTML5 fallback serve without admin token; /v1/* never falls back.
+        assert "Sourdough Client" in client.get("/").text
+        assert "Sourdough Client" in client.get("/work/items/123").text
+        assert "console.log('ok')" in client.get("/assets/app.js").text
+        assert client.get("/v1/unknown-api", headers=auth_headers).status_code == 404
+
+
+async def _read_sse_heartbeat_and_live(hub: AdminEventHub, transport: FakeEventTransport) -> str:
+    app = create_admin_ingress_app(
+        AdminIngressDeps(
+            admin=_FakeAdmin(hub=hub),
+            dispatcher=_FakeDispatcher(),
+            sse_heartbeat_seconds=0.04,
+        )
+    )
+    chunks: list[str] = []
+    disconnected = asyncio.Event()
+    received_live = asyncio.Event()
+
+    async def _receive() -> dict[str, Any]:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(message: Mapping[str, Any]) -> None:
+        if message["type"] == "http.response.body":
+            body = bytes(message.get("body", b"")).decode("utf-8")
+            if body:
+                chunks.append(body)
+                joined = "".join(chunks)
+                if joined.count(": heartbeat") >= 2 and "id: ev-live" in joined:
+                    received_live.set()
+                    disconnected.set()
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/v1/admin/events/stream",
+        "raw_path": b"/v1/admin/events/stream",
+        "query_string": b"",
+        "headers": [(b"last-event-id", b"ev-1")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8080),
+    }
+    task = asyncio.create_task(app(scope, _receive, _send))
+    await asyncio.sleep(0.06)
+    await transport.publish(
+        EventEnvelope(
+            event_id="ev-live",
+            topic="connector.broker.fill",
+            source="connector.broker",
+            actor_id="system",
+            resource_ref="connector:broker",
+            dedupe_key="d-live",
+            occurred_at_ns=300,
+            payload={"authorization": "Bearer supersecretvalue123456"},
+        )
+    )
+    await asyncio.wait_for(received_live.wait(), timeout=2.0)
+    await asyncio.wait_for(task, timeout=2.0)
+    return "".join(chunks)
+
+
+def test_admin_event_hub_single_consumer_replay_scrubbing_and_heartbeat() -> None:
+    async def _run() -> None:
+        transport = FakeEventTransport()
+        hub = AdminEventHub(transport, ring_size=50, subscriber_queue_size=4)
+        await hub.start()
+        try:
+            await transport.publish(
+                EventEnvelope(
+                    event_id="ev-1",
+                    topic="message.posted",
+                    source="core.collab",
+                    actor_id="agent:ceo",
+                    resource_ref="channel:general",
+                    dedupe_key="d1",
+                    occurred_at_ns=100,
+                    payload={"body": "Hello", "token": "sk-" + "0" * 24},
+                )
+            )
+            await transport.publish(
+                EventEnvelope(
+                    event_id="ev-2",
+                    topic="work.created",
+                    source="core.collab",
+                    actor_id="agent:ceo",
+                    resource_ref="work:w1",
+                    dedupe_key="d2",
+                    occurred_at_ns=200,
+                    payload={"title": "Audit"},
+                )
+            )
+            await asyncio.sleep(0.05)
+
+            assert [ev.event_id for ev in hub.replay_since("ev-1")] == ["ev-2"]
+            assert hub.replay_since(None) == []
+
+            slow_iter = hub.subscribe(last_event_id="ev-1").__aiter__()
+            first = await asyncio.wait_for(slow_iter.__anext__(), timeout=1.0)
+            assert first.event_id == "ev-2"
+            for idx in range(3, 10):
+                hub.publish_local(
+                    AdminSseEvent(event_id=f"ev-{idx}", event_type="work.updated", data={"i": idx})
+                )
+            nxt = await asyncio.wait_for(slow_iter.__anext__(), timeout=1.0)
+            assert nxt.event_id == "ev-6"
+            await slow_iter.aclose()  # type: ignore[attr-defined]
+
+            stream_text = await _read_sse_heartbeat_and_live(hub, transport)
+            assert ": heartbeat" in stream_text
+            assert "id: ev-2" in stream_text
+            assert "event: connector.broker.fill" in stream_text
+            assert "supersecretvalue123456" not in stream_text
+        finally:
+            await hub.stop()
+
+    asyncio.run(_run())
+
+
+def test_opaque_multi_header_and_hmac_signing_auth_context() -> None:
+    store = _DictSecretStore(
+        {
+            "file:multi": json.dumps(
+                {"api_key": "PK123", "api_secret": "SK456", "signing_key": "hmac-k1"}
+            ),
+            "file:plain": "plain-secret-key",
+        }
+    )
+    ctx = SecretStoreAuthContext(auth_kind="hmac", secret_store=store, secret_ref="file:multi")
+    headers: dict[str, str] = {}
+    ctx.apply_outbound_headers(
+        headers,
+        header_map={"APCA-API-KEY-ID": "api_key", "APCA-API-SECRET-KEY": "api_secret"},
+    )
+    assert headers == {"APCA-API-KEY-ID": "PK123", "APCA-API-SECRET-KEY": "SK456"}
+
+    with pytest.raises(ValidationFailedError):
+        ctx.apply_outbound_headers({}, header_map={"X-Missing": "nonexistent"})
+
+    sig = ctx.sign_hmac_sha256(b"payload-bytes", secret_field="signing_key")
+    expected = hmac.new(b"hmac-k1", b"payload-bytes", hashlib.sha256).hexdigest()
+    assert sig == expected
+
+    plain_ctx = SecretStoreAuthContext(
+        auth_kind="hmac", secret_store=store, secret_ref="file:plain"
+    )
+    assert (
+        plain_ctx.sign_hmac_sha256(b"abc")
+        == hmac.new(b"plain-secret-key", b"abc", hashlib.sha256).hexdigest()
+    )
+
+    empty_ctx = SecretStoreAuthContext(auth_kind="none", secret_store=store, secret_ref=None)
+    with pytest.raises(UnauthorizedError):
+        empty_ctx.sign_hmac_sha256(b"abc")
+
+
+def test_shared_webhook_verify_presets_and_replay_window() -> None:
+    import base64
+
+    fixture_key = "whsec_" + base64.b64encode(b"fixture-webhook-key").decode("ascii")
+    store = _DictSecretStore({"file:wh": fixture_key})
+    auth = SecretStoreAuthContext(auth_kind="hmac", secret_store=store, secret_ref="file:wh")
+    body = b'{"type":"deploy.succeeded","id":"dep_1"}'
+    now_s = 1_700_000_000
+    now_ns = now_s * 1_000_000_000
+
+    # github_sha256
+    gh_sig = auth.sign_hmac_sha256(body)
+    key = verify_webhook_signature(
+        preset="github_sha256",
+        raw_request=RawWebhookRequest(
+            headers={"x-hub-signature-256": f"sha256={gh_sig}", "x-github-delivery": "deliv-1"},
+            raw_body=body,
+            received_at_ns=now_ns,
+        ),
+        auth=auth,
+    )
+    assert key == "deliv-1"
+
+    # stripe_v1 replay window fail-closed
+    old_ts = now_s - 600
+    old_sig = auth.sign_hmac_sha256(f"{old_ts}.".encode() + body)
+    with pytest.raises(UnauthorizedError, match="replay window"):
+        verify_webhook_signature(
+            preset="stripe_v1",
+            raw_request=RawWebhookRequest(
+                headers={"stripe-signature": f"t={old_ts},v1={old_sig}"},
+                raw_body=body,
+                received_at_ns=now_ns,
+            ),
+            auth=auth,
+        )

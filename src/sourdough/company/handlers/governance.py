@@ -72,6 +72,7 @@ async def _agent_list(req: ActionCallRequest, *, agents: AgentService) -> Mappin
                 "agent_id": a.agent_id,
                 "display_name": a.display_name,
                 "agent_dir": a.agent_dir,
+                "mission": a.mission,
                 "adapter": a.adapter,
                 "provider": a.provider,
                 "execution_profile_ref": a.execution_profile_ref,

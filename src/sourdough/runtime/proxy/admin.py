@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -13,14 +15,17 @@ from starlette.responses import JSONResponse, StreamingResponse
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionDispatcher,
+    AdminAuditHandler,
     AdminHandler,
     AdminOpsHandler,
+    AdminSseEvent,
     ConnectorAdminHandler,
     WebhookIngress,
 )
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
 from sourdough.foundation.telemetry import current_trace_id
+from sourdough.runtime.proxy.admin_security import AdminSecurityConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,8 +35,11 @@ class AdminIngressDeps:
     admin: AdminHandler
     dispatcher: ActionDispatcher
     admin_ops: AdminOpsHandler | None = None
+    admin_audit: AdminAuditHandler | None = None
     connector_admin: ConnectorAdminHandler | None = None
     webhook_ingress: WebhookIngress | None = None
+    security: AdminSecurityConfig | None = None
+    sse_heartbeat_seconds: float = 15.0
     clock: Clock = field(default_factory=SystemClock)
 
 
@@ -118,14 +126,49 @@ async def handle_admin_action_call(request: Request, deps: AdminIngressDeps) -> 
 
 async def handle_sse_stream(request: Request, deps: AdminIngressDeps) -> StreamingResponse:
     last_id = request.headers.get("last-event-id")
+    heartbeat = max(0.02, float(deps.sse_heartbeat_seconds))
 
     async def _gen() -> AsyncIterator[str]:
         yield ": heartbeat\n\n"
-        async for ev in deps.admin.stream_events(last_event_id=last_id):
-            payload = json.dumps(dict(ev.data), ensure_ascii=False)
-            yield f"id: {ev.event_id}\nevent: {ev.event_type}\ndata: {payload}\n\n"
+        it = deps.admin.stream_events(last_event_id=last_id).__aiter__()
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+        async def _pull() -> AdminSseEvent:
+            return await it.__anext__()
+
+        pending: asyncio.Task[AdminSseEvent] | None = None
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                if pending is None:
+                    pending = asyncio.create_task(_pull())
+                done, _ = await asyncio.wait({pending}, timeout=heartbeat)
+                if not done:
+                    yield ": heartbeat\n\n"
+                    continue
+                task = pending
+                pending = None
+                try:
+                    ev = task.result()
+                except StopAsyncIteration:
+                    break
+                payload = json.dumps(dict(ev.data), ensure_ascii=False)
+                yield f"id: {ev.event_id}\nevent: {ev.event_type}\ndata: {payload}\n\n"
+        finally:
+            if pending is not None:
+                pending.cancel()
+                with contextlib.suppress(BaseException):
+                    await pending
+            aclose = getattr(it, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(BaseException):
+                    await aclose()
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 async def handle_connector_view(request: Request, deps: AdminIngressDeps) -> JSONResponse:

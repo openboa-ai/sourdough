@@ -85,13 +85,16 @@ async def _read(req: ActionCallRequest, *, messenger: MessengerService) -> Mappi
             limit=limit,
             advance_cursor=bool(req.args.get("advance_cursor", True)),
         )
+    elif mode == "history":
+        cid = require_str(req.args, "channel_id")
+        msgs = messenger.read_history(channel_id=cid, limit=limit)
     elif mode == "thread":
         root_id = optional_int(req.args, "thread_root_id")
         if root_id is None:
             raise ValidationFailedError("collab.read mode='thread' requires 'thread_root_id'.")
         msgs = messenger.read_thread(thread_root_id=root_id, limit=limit)
     else:
-        raise ValidationFailedError("collab.read mode must be 'unread' or 'thread'.")
+        raise ValidationFailedError("collab.read mode must be 'unread', 'history', or 'thread'.")
     return {
         "messages": [
             {
@@ -102,6 +105,7 @@ async def _read(req: ActionCallRequest, *, messenger: MessengerService) -> Mappi
                 "body": m.body,
                 "mentions": json.loads(m.mentions_json),
                 "links": json.loads(m.links_json),
+                "created_at_ns": m.created_at_ns,
             }
             for m in msgs
         ]

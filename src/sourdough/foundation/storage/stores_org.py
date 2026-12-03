@@ -350,6 +350,7 @@ class SqlAuditStore:
         actor_id: str | None = None,
         outcome: AuditOutcome | None = None,
         trace_id: str | None = None,
+        shift_id: str | None = None,
         limit: int = 50,
     ) -> Sequence[AuditLogRecord]:
         stmt = sa.select(audit_log_table).order_by(audit_log_table.c.occurred_at_ns.desc())
@@ -359,5 +360,7 @@ class SqlAuditStore:
             stmt = stmt.where(audit_log_table.c.outcome == outcome)
         if trace_id is not None:
             stmt = stmt.where(audit_log_table.c.trace_id == trace_id)
+        if shift_id is not None:
+            stmt = stmt.where(audit_log_table.c.shift_id == shift_id)
         stmt = stmt.limit(max(1, min(limit, 500)))
         return [_row_to_audit(r) for r in self._conn.execute(stmt).mappings()]

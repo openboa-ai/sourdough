@@ -81,6 +81,8 @@ class SessionStore(Protocol):
 
     def read_recent(self, agent_id: str, *, limit: int = 50) -> Sequence[SessionRecord]: ...
 
+    def read_shift(self, agent_id: str, shift_id: str) -> Sequence[SessionRecord]: ...
+
 
 class AgentAdapter(Protocol):
     """Extensible harness execution adapter (Phase 1 default: unified AcpAdapter via acpx)."""

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sourdough.company.admin.bootstrap import BootstrapDeps, BootstrapRequest, run_bootstrap
+from sourdough.company.admin.events import AdminEventHub
 from sourdough.company.admin.export import build_portable_export
 from sourdough.company.connectors import ConnectorService, RegisterConnectorInput
 from sourdough.company.pause import OperationalPauseService
@@ -33,6 +34,7 @@ class AdminHandlerDeps:
     pause: OperationalPauseService
     connectors: ConnectorService
     bootstrap_deps: BootstrapDeps
+    event_hub: AdminEventHub | None = None
 
 
 class CompanyAdminHandler:
@@ -138,6 +140,9 @@ class CompanyAdminHandler:
             connector_name, view_id, params=params, refresh=refresh
         )
 
+    async def list_connector_catalog(self) -> Mapping[str, Any]:
+        return {"adapters": self._deps.connectors.list_catalog()}
+
     async def list_connectors(self) -> Mapping[str, Any]:
         return {
             "connectors": [
@@ -149,6 +154,7 @@ class CompanyAdminHandler:
                     "auth_kind": c.auth_kind,
                     "inbound_mode": c.inbound_mode,
                     "status": c.status,
+                    "views": self._deps.connectors.list_connector_views(c.adapter_type),
                 }
                 for c in self._deps.connectors.list_connectors()
             ]
@@ -221,10 +227,21 @@ class CompanyAdminHandler:
     async def delete_connector(self, name: str) -> Mapping[str, Any]:
         return {"name": name, "deleted": self._deps.connectors.delete_connector(name)}
 
+    async def reconcile_connector(
+        self,
+        name: str,
+        *,
+        idempotency_key: str,
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]:
+        return await self._deps.connectors.reconcile_outbox(
+            name, idempotency_key=idempotency_key, actor_id=actor_id
+        )
+
     async def stream_events(
         self, *, last_event_id: str | None = None
     ) -> AsyncIterator[AdminSseEvent]:
-        del last_event_id
-        empty: tuple[AdminSseEvent, ...] = ()
-        for ev in empty:
+        if self._deps.event_hub is None:
+            return
+        async for ev in self._deps.event_hub.subscribe(last_event_id=last_event_id):
             yield ev
