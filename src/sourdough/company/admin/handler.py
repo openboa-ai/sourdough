@@ -9,12 +9,18 @@ from typing import Any
 
 from sourdough.company.admin.bootstrap import BootstrapDeps, BootstrapRequest, run_bootstrap
 from sourdough.company.admin.export import build_portable_export
-from sourdough.company.connectors import ConnectorService
+from sourdough.company.connectors import ConnectorService, RegisterConnectorInput
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state_models import (
+    ConnectorAuthKind,
+    ConnectorEnv,
+    ConnectorInboundMode,
+)
+from sourdough.foundation.errors import ValidationFailedError
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +137,89 @@ class CompanyAdminHandler:
         return await self._deps.connectors.fetch_view(
             connector_name, view_id, params=params, refresh=refresh
         )
+
+    async def list_connectors(self) -> Mapping[str, Any]:
+        return {
+            "connectors": [
+                {
+                    "connector_id": c.connector_id,
+                    "name": c.name,
+                    "adapter_type": c.adapter_type,
+                    "environment": c.environment,
+                    "auth_kind": c.auth_kind,
+                    "inbound_mode": c.inbound_mode,
+                    "status": c.status,
+                }
+                for c in self._deps.connectors.list_connectors()
+            ]
+        }
+
+    async def register_connector(
+        self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]:
+        name = str(payload.get("name") or "").strip()
+        adapter_type = str(payload.get("adapter_type") or "").strip()
+        env_raw = str(payload.get("environment") or "sandbox").strip()
+        if not name or not adapter_type:
+            raise ValidationFailedError(
+                "Connector registration requires 'name' and 'adapter_type'."
+            )
+        if env_raw not in {"sandbox", "test", "live"}:
+            raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
+        auth_raw = str(payload.get("auth_kind") or "none").strip()
+        if auth_raw not in {"none", "bearer", "oauth2", "hmac"}:
+            raise ValidationFailedError(f"Invalid connector auth_kind '{auth_raw}'.")
+        in_raw = str(payload.get("inbound_mode") or "none").strip()
+        if in_raw not in {"none", "webhook", "poll"}:
+            raise ValidationFailedError(f"Invalid connector inbound_mode '{in_raw}'.")
+        env: ConnectorEnv = env_raw  # type: ignore[assignment]
+        auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
+        inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
+        rec = self._deps.connectors.register_connector(
+            RegisterConnectorInput(
+                name=name,
+                adapter_type=adapter_type,
+                environment=env,
+                config=dict(payload.get("config") or {}),
+                auth_kind=auth_kind,
+                inbound_mode=inbound_mode,
+                secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,
+                webhook_secret_ref=(
+                    str(payload["webhook_secret_ref"])
+                    if payload.get("webhook_secret_ref")
+                    else None
+                ),
+                call_policy=dict(payload.get("call_policy") or {}),
+            )
+        )
+        synced: list[str] = []
+        if payload.get("auto_sync", True):
+            specs = await self._deps.connectors.sync_actions(rec.name, actor_id=actor_id)
+            synced = [f"connector.{rec.name}.{s.name}" for s in specs]
+        return {
+            "connector_id": rec.connector_id,
+            "name": rec.name,
+            "adapter_type": rec.adapter_type,
+            "environment": rec.environment,
+            "status": rec.status,
+            "actions": synced,
+        }
+
+    async def sync_connector(
+        self, name: str, *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]:
+        specs = await self._deps.connectors.sync_actions(name, actor_id=actor_id)
+        return {
+            "name": name,
+            "actions": [f"connector.{name}.{s.name}" for s in specs],
+        }
+
+    async def test_connector(self, name: str) -> Mapping[str, Any]:
+        status = await self._deps.connectors.test_connector(name)
+        return {"name": name, "ok": status.ok, "detail": status.detail}
+
+    async def delete_connector(self, name: str) -> Mapping[str, Any]:
+        return {"name": name, "deleted": self._deps.connectors.delete_connector(name)}
 
     async def stream_events(
         self, *, last_event_id: str | None = None

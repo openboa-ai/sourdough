@@ -196,3 +196,21 @@ class AdminOpsHandler(Protocol):
     async def resume_pause(
         self, scope: str, *, reason: str = "", actor_id: str = "board:owner"
     ) -> Mapping[str, Any]: ...
+
+
+class ConnectorAdminHandler(Protocol):
+    """Board connector lifecycle routes (:8080 /v1/admin/connectors*)."""
+
+    async def list_connectors(self) -> Mapping[str, Any]: ...
+
+    async def register_connector(
+        self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def sync_connector(
+        self, name: str, *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def test_connector(self, name: str) -> Mapping[str, Any]: ...
+
+    async def delete_connector(self, name: str) -> Mapping[str, Any]: ...
