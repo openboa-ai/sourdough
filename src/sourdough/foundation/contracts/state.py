@@ -237,13 +237,20 @@ class LedgerStore(Protocol):
 class UnitOfWork(Protocol):
     """Transactional unit of work composing all 7 bounded-context Stores."""
 
-    agents: AgentStore
-    policies: PolicyStore
-    scheduler: SchedulerStore
-    collab: CollabStore
-    connectors: ConnectorStore
-    audit: AuditStore
-    ledger: LedgerStore
+    @property
+    def agents(self) -> AgentStore: ...
+    @property
+    def policies(self) -> PolicyStore: ...
+    @property
+    def scheduler(self) -> SchedulerStore: ...
+    @property
+    def collab(self) -> CollabStore: ...
+    @property
+    def connectors(self) -> ConnectorStore: ...
+    @property
+    def audit(self) -> AuditStore: ...
+    @property
+    def ledger(self) -> LedgerStore: ...
 
     def __enter__(self) -> UnitOfWork: ...
     def __exit__(

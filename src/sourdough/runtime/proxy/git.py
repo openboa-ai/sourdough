@@ -1,0 +1,124 @@
+"""Single-Repo Git Smart HTTP Proxy (/v1/git/repo.git/*) backed by git http-backend."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import pathlib
+import subprocess
+import threading
+from dataclasses import dataclass
+
+from starlette.requests import Request
+from starlette.responses import Response
+
+from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
+from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError, SourdoughError
+from sourdough.runtime.proxy.actions import authenticate_shift, error_response
+from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+
+def _parse_cgi_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
+    sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"
+    head_bytes, _, body = raw.partition(sep)
+    status = 200
+    headers: dict[str, str] = {}
+    for line in head_bytes.decode("latin-1").splitlines():
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        key_clean = key.strip()
+        val_clean = val.strip()
+        if key_clean.lower() == "status":
+            code_str = val_clean.split(" ", 1)[0]
+            if code_str.isdigit():
+                status = int(code_str)
+        else:
+            headers[key_clean] = val_clean
+    return status, headers, body
+
+
+@dataclass(frozen=True, slots=True)
+class _GitCgiCall:
+    bare_repo_path: pathlib.Path
+    method: str
+    path_info: str
+    query_string: str
+    content_type: str
+    body: bytes
+    principal: ShiftPrincipal
+    default_branch: str
+
+
+def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes]:
+    env = {
+        **os.environ,
+        "GIT_PROJECT_ROOT": str(call.bare_repo_path.parent),
+        "GIT_HTTP_EXPORT_ALL": "1",
+        "PATH_INFO": f"/{call.bare_repo_path.name}/{call.path_info.lstrip('/')}",
+        "REQUEST_METHOD": call.method,
+        "QUERY_STRING": call.query_string,
+        "CONTENT_TYPE": call.content_type,
+        "CONTENT_LENGTH": str(len(call.body)),
+        "REMOTE_USER": call.principal.agent_id,
+        "SOURDOUGH_PUSH_AGENT_ID": call.principal.agent_id,
+        "SOURDOUGH_PUSH_AGENT_DIR": call.principal.agent_dir or f"agents/{call.principal.agent_id}",
+        "SOURDOUGH_PUSH_ACCESS": call.principal.repo_access,
+        "SOURDOUGH_PUSH_CONSOLIDATION": "1" if call.principal.is_consolidation else "0",
+        "SOURDOUGH_PUSH_SHIFT_ID": call.principal.shift_id,
+        "SOURDOUGH_DEFAULT_BRANCH": call.default_branch,
+    }
+    proc = subprocess.run(
+        ["git", "http-backend"],
+        input=call.body,
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0 and not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise PreconditionFailedError(f"git http-backend failed: {err}")
+    return _parse_cgi_response(proc.stdout)
+
+
+async def handle_git_proxy(
+    request: Request,
+    *,
+    bare_repo_path: pathlib.Path,
+    repo_write_lock: threading.Lock,
+    tokens: ShiftTokenRegistry,
+    pause_guard: PauseGuard | None,
+    default_branch: str = "main",
+) -> Response:
+    """Serve Git Smart HTTP with ShiftToken auth, concurrent reads, and serialized writes."""
+    try:
+        principal = authenticate_shift(request, tokens, pause_guard)
+        subpath = str(request.path_params.get("path", "")).lstrip("/")
+        query = request.url.query
+        is_write = subpath.endswith("git-receive-pack") or "service=git-receive-pack" in query
+        if is_write and principal.repo_access != "rw":
+            raise PolicyDeniedError(
+                "Repository mount is read-only for this shift.",
+                hint="Read-only shifts cannot push to /v1/git/repo.git.",
+            )
+        call = _GitCgiCall(
+            bare_repo_path=bare_repo_path,
+            method=request.method,
+            path_info=subpath,
+            query_string=query,
+            content_type=request.headers.get("content-type", ""),
+            body=await request.body(),
+            principal=principal,
+            default_branch=default_branch,
+        )
+
+        def _invoke() -> tuple[int, dict[str, str], bytes]:
+            if is_write:
+                with repo_write_lock:
+                    return _run_git_http_backend(call)
+            return _run_git_http_backend(call)
+
+        status, headers, payload = await asyncio.to_thread(_invoke)
+        return Response(content=payload, status_code=status, headers=headers)
+    except SourdoughError as exc:
+        return error_response(exc)
