@@ -26,6 +26,10 @@ services:
   docker-proxy:
     image: tecnativa/docker-socket-proxy:0.3.0
     restart: unless-stopped
+    entrypoint:
+      - sh
+      - -c
+      - "sed 's/$${BIND_CONFIG}/:2375/g' /usr/local/etc/haproxy/haproxy.cfg.template > /tmp/haproxy.cfg && exec haproxy -W -db -f /tmp/haproxy.cfg"
     environment:
       CONTAINERS: 1
       NETWORKS: 1
@@ -45,8 +49,16 @@ services:
     networks:
       - sourdough_docker_ctl
     read_only: true
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
       - /run:size=16m,noexec,nosuid,nodev
+      - /tmp:size=16m,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2375/_ping | grep -q OK"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
 
   # Plane 1: Single-Writer Control Plane (sourdough-server)
   control-plane:
@@ -56,12 +68,15 @@ services:
     image: sourdough-server:${SOURDOUGH_IMAGE_TAG:-dev}
     restart: unless-stopped
     depends_on:
-      - docker-proxy
+      docker-proxy:
+        condition: service_healthy
     environment:
       SOURDOUGH_INSTANCE_ID: ${SOURDOUGH_INSTANCE_ID:-sourdough-main}
       SOURDOUGH_DATA_DIR: /data
       SOURDOUGH_SANDBOX_RUNTIME: ${SOURDOUGH_SANDBOX_RUNTIME:-docker}
+      SOURDOUGH_SANDBOX_IMAGE: ${SOURDOUGH_SANDBOX_IMAGE:-sourdough-agent:dev}
       SOURDOUGH_DOCKER_PROXY_URL: http://docker-proxy:2375
+      SOURDOUGH_DOCKER_NETWORK: ${SOURDOUGH_INSTANCE_ID:-sourdough-main}_sourdough_sandbox_internal
       SOURDOUGH_ADMIN_BIND_HOST: control-plane-admin
       SOURDOUGH_SANDBOX_PROXY_BIND_HOST: control-plane-sandbox
       SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX: ${SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX:-1}

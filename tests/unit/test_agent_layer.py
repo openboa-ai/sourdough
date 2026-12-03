@@ -71,14 +71,18 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None
             shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=True
         )
         assert "--ttl" in warm_req.argv and "0" in warm_req.argv
+        assert "--approve-all" in warm_req.argv
+        assert "--model" in warm_req.argv and "gpt-6-luna" in warm_req.argv
         assert "--mcp-config" not in warm_req.argv
         assert warm_req.cwd == "/repo/agents/ceo"
-        assert "prompt" in warm_req.argv
+        assert "prompt" in warm_req.argv and "--file" in warm_req.argv
+        assert warm_req.env["GIT_CONFIG_COUNT"] == "1"
+        assert warm_req.env["GIT_AUTHOR_NAME"] == "CEO"
 
         fresh_req = adapter.build_exec_request(
             shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=False
         )
-        assert "sessions" in fresh_req.argv and "new" in fresh_req.argv
+        assert "exec" in fresh_req.argv and "--file" in fresh_req.argv
 
         cancel_req = adapter.build_cancel_request(shift)
         assert "cancel" in cancel_req.argv

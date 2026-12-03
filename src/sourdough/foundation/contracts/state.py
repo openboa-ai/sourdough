@@ -109,6 +109,7 @@ class SchedulerStore(Protocol):
         updated_at_ns: int,
     ) -> None: ...
     def enqueue_inbox_idempotent(self, item: InboxItemRecord) -> bool: ...
+    def list_due_agent_ids(self, *, now_ns: int, limit: int = 32) -> Sequence[str]: ...
     def claim_next_batch(
         self,
         agent_id: str,
@@ -128,6 +129,13 @@ class SchedulerStore(Protocol):
         last_error: str | None = None,
     ) -> int: ...
     def insert_shift(self, shift: ShiftRecord) -> None: ...
+    def set_shift_metadata(
+        self,
+        shift_id: str,
+        *,
+        sandbox_id: str | None = None,
+        repo_before_sha: str | None = None,
+    ) -> None: ...
     def finish_shift(
         self,
         shift_id: str,

@@ -252,6 +252,11 @@ class CompanyDispatcher:
             "done" if result.status == "succeeded" else "queued"
         )
         with self._state.begin_write() as uow:
+            uow.scheduler.set_shift_metadata(
+                shift_id,
+                sandbox_id=result.sandbox_id,
+                repo_before_sha=result.repo_before_sha,
+            )
             uow.scheduler.finish_shift(
                 shift_id,
                 status=result.status,

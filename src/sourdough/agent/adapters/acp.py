@@ -63,10 +63,21 @@ class AcpAdapter:
 
     def _provider_env(self, shift: ShiftExecutionInput) -> dict[str, str]:
         base = shift.gateway_url.rstrip("/")
+        author_name = shift.repo_mount.git_author_name or shift.display_name or shift.agent_id
+        author_email = (
+            shift.repo_mount.git_author_email or f"{shift.agent_id}@{shift.instance_id}.sourdough"
+        )
         env = {
             "SOURDOUGH_GATEWAY_URL": base,
             "SOURDOUGH_SHIFT_TOKEN": shift.shift_token,
             "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{shift.repo_mount.proxy_url}.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: Bearer {shift.shift_token}",
+            "GIT_AUTHOR_NAME": author_name,
+            "GIT_AUTHOR_EMAIL": author_email,
+            "GIT_COMMITTER_NAME": author_name,
+            "GIT_COMMITTER_EMAIL": author_email,
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         }
         if shift.provider == "openai_codex":
@@ -94,16 +105,19 @@ class AcpAdapter:
             "acpx",
             "--ttl",
             "0",
+            "--approve-all",
             "--format",
             "json",
-            target,
+            "--model",
+            shift.model,
         ]
-        if shift.reset_session or not warm_sandbox:
-            argv.extend(["sessions", "new", "-s", "main", "--prompt-file", prompt_path])
-        else:
-            argv.extend(["prompt", "-s", "main", "--prompt-file", prompt_path])
         if shift.provider == "anthropic_claude":
-            argv.extend(["--append-system-prompt-file", "/tmp/sourdough/system.md"])
+            argv.extend(["--append-system-prompt", render_layer1_system_md(shift).decode("utf-8")])
+        argv.append(target)
+        if shift.reset_session or not warm_sandbox:
+            argv.extend(["exec", "--file", prompt_path])
+        else:
+            argv.extend(["prompt", "-s", "main", "--file", prompt_path])
         return ExecRequest(
             argv=tuple(argv),
             cwd=cwd,

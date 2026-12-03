@@ -1,0 +1,271 @@
+"""Minimal httpx-backed Docker Engine HTTP client for restricted socket proxies."""
+
+from __future__ import annotations
+
+import json
+import struct
+from collections.abc import Mapping
+from typing import Any
+
+import httpx
+
+_DEMUX_HEADER_LEN = 8
+
+
+def demux_docker_stream(raw: bytes) -> tuple[bytes, bytes]:
+    """Demultiplex Docker Engine 8-byte framed stdout/stderr streams cleanly."""
+    if not raw:
+        return b"", b""
+    stdout_parts: list[bytes] = []
+    stderr_parts: list[bytes] = []
+    pos = 0
+    total = len(raw)
+    while pos + _DEMUX_HEADER_LEN <= total:
+        stream_type = raw[pos]
+        if stream_type not in (1, 2) or raw[pos + 1 : pos + 4] != b"\x00\x00\x00":
+            stdout_parts.append(raw[pos:])
+            return b"".join(stdout_parts), b"".join(stderr_parts)
+        frame_len = int(struct.unpack(">I", raw[pos + 4 : pos + 8])[0])
+        end = pos + _DEMUX_HEADER_LEN + frame_len
+        if end > total:
+            stdout_parts.append(raw[pos:])
+            return b"".join(stdout_parts), b"".join(stderr_parts)
+        chunk = raw[pos + _DEMUX_HEADER_LEN : end]
+        if stream_type == 1:
+            stdout_parts.append(chunk)
+        else:
+            stderr_parts.append(chunk)
+        pos = end
+    if pos < total:
+        stdout_parts.append(raw[pos:])
+    return b"".join(stdout_parts), b"".join(stderr_parts)
+
+
+def _parse_mem_limit(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    raw = str(value).strip().lower()
+    if raw.endswith("m"):
+        return int(raw[:-1]) * 1024 * 1024
+    if raw.endswith("g"):
+        return int(raw[:-1]) * 1024 * 1024 * 1024
+    return int(raw)
+
+
+def _normalize_filters(filters: Mapping[str, Any] | None) -> dict[str, list[str]]:
+    if not filters:
+        return {}
+    out: dict[str, list[str]] = {}
+    for key, val in filters.items():
+        if isinstance(val, list | tuple):
+            out[key] = [str(v) for v in val]
+        else:
+            out[key] = [str(val)]
+    return out
+
+
+class _HttpDockerApi:
+    """Low-level Docker Engine HTTP exec adapter matching docker-py .api methods."""
+
+    def __init__(self, base_url: str, *, timeout: float = 300.0) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._timeout = timeout
+
+    def exec_create(
+        self,
+        cid: str,
+        *,
+        cmd: list[str],
+        workdir: str | None = None,
+        environment: Mapping[str, str] | None = None,
+        stdin: bool = False,
+        tty: bool = False,
+    ) -> dict[str, Any]:
+        env_list = [f"{k}={v}" for k, v in (environment or {}).items()]
+        payload: dict[str, Any] = {
+            "AttachStdout": True,
+            "AttachStderr": True,
+            "AttachStdin": stdin,
+            "Tty": tty,
+            "Cmd": list(cmd),
+            "Env": env_list,
+        }
+        if workdir:
+            payload["WorkingDir"] = workdir
+        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+            resp = client.post(f"/containers/{cid}/exec", json=payload)
+            resp.raise_for_status()
+            return dict(resp.json())
+
+    def exec_start(
+        self,
+        exec_id: str,
+        *,
+        demux: bool = True,
+        stream: bool = False,
+    ) -> tuple[bytes, bytes] | bytes:
+        del stream
+        with httpx.Client(base_url=self._base_url, timeout=self._timeout) as client:
+            resp = client.post(
+                f"/exec/{exec_id}/start",
+                json={"Detach": False, "Tty": False},
+                headers={"Connection": "close"},
+            )
+            resp.raise_for_status()
+            raw = resp.content
+        if demux:
+            return demux_docker_stream(raw)
+        return raw
+
+    def exec_inspect(self, exec_id: str) -> dict[str, Any]:
+        with httpx.Client(base_url=self._base_url, timeout=15.0) as client:
+            resp = client.get(f"/exec/{exec_id}/json")
+            resp.raise_for_status()
+            return dict(resp.json())
+
+
+class _HttpContainer:
+    """Container handle wrapping Docker Engine HTTP container endpoints."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api: _HttpDockerApi,
+        *,
+        cid: str,
+        status: str,
+        labels: Mapping[str, str],
+    ) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._api = api
+        self.id = cid
+        self.status = status
+        self.labels = dict(labels)
+
+    def remove(self, *, force: bool = False) -> None:
+        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+            resp = client.delete(
+                f"/containers/{self.id}",
+                params={"force": "true" if force else "false"},
+            )
+            if resp.status_code != 404:
+                resp.raise_for_status()
+
+    def exec_run(self, cmd: list[str]) -> tuple[int, bytes]:
+        created = self._api.exec_create(self.id, cmd=cmd, stdin=False, tty=False)
+        exec_id = str(created["Id"])
+        out = self._api.exec_start(exec_id, demux=True, stream=False)
+        inspect = self._api.exec_inspect(exec_id)
+        exit_code = int(inspect.get("ExitCode", 0))
+        if isinstance(out, tuple):
+            return exit_code, out[0] + out[1]
+        return exit_code, out
+
+    def put_archive(self, path: str, data: bytes) -> bool:
+        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+            resp = client.put(
+                f"/containers/{self.id}/archive",
+                params={"path": path},
+                content=data,
+                headers={"Content-Type": "application/x-tar"},
+            )
+            resp.raise_for_status()
+        return True
+
+
+class _HttpContainers:
+    """Collection adapter matching docker-py .containers.{list,run,get}."""
+
+    def __init__(self, base_url: str, api: _HttpDockerApi) -> None:
+        self._base_url = base_url.rstrip("/")
+        self._api = api
+
+    def list(
+        self,
+        *,
+        all: bool = False,
+        filters: Mapping[str, Any] | None = None,
+    ) -> list[_HttpContainer]:
+        params: dict[str, str] = {"all": "true" if all else "false"}
+        norm = _normalize_filters(filters)
+        if norm:
+            params["filters"] = json.dumps(norm)
+        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
+            resp = client.get("/containers/json", params=params)
+            resp.raise_for_status()
+            rows = resp.json()
+        result: list[_HttpContainer] = []
+        for row in rows:
+            cid = str(row.get("Id", ""))
+            state = str(row.get("State", "unknown"))
+            labels = row.get("Labels") or {}
+            result.append(
+                _HttpContainer(self._base_url, self._api, cid=cid, status=state, labels=labels)
+            )
+        return result
+
+    def get(self, cid: str) -> _HttpContainer:
+        with httpx.Client(base_url=self._base_url, timeout=15.0) as client:
+            resp = client.get(f"/containers/{cid}/json")
+            resp.raise_for_status()
+            data = resp.json()
+        state = str((data.get("State") or {}).get("Status", "unknown"))
+        labels = (data.get("Config") or {}).get("Labels") or {}
+        return _HttpContainer(
+            self._base_url, self._api, cid=str(data.get("Id", cid)), status=state, labels=labels
+        )
+
+    def run(self, image: str, **kwargs: Any) -> _HttpContainer:
+        host_cfg: dict[str, Any] = {
+            "NetworkMode": kwargs.get("network") or "bridge",
+            "ReadonlyRootfs": bool(kwargs.get("read_only", True)),
+            "CapDrop": list(kwargs.get("cap_drop") or []),
+            "SecurityOpt": list(kwargs.get("security_opt") or []),
+            "PidsLimit": kwargs.get("pids_limit"),
+            "NanoCpus": kwargs.get("nano_cpus"),
+            "Tmpfs": dict(kwargs.get("tmpfs") or {}),
+        }
+        mem_bytes = _parse_mem_limit(kwargs.get("mem_limit"))
+        if mem_bytes is not None:
+            host_cfg["Memory"] = mem_bytes
+        body: dict[str, Any] = {
+            "Image": image,
+            "Cmd": list(kwargs.get("command") or ["sleep", "infinity"]),
+            "Labels": dict(kwargs.get("labels") or {}),
+            "HostConfig": {k: v for k, v in host_cfg.items() if v is not None},
+        }
+        params: dict[str, str] = {}
+        name = kwargs.get("name")
+        if name:
+            params["name"] = str(name)
+        with httpx.Client(base_url=self._base_url, timeout=60.0) as client:
+            created = client.post("/containers/create", params=params, json=body)
+            created.raise_for_status()
+            cid = str(created.json()["Id"])
+            started = client.post(f"/containers/{cid}/start")
+            if started.status_code not in (204, 304):
+                started.raise_for_status()
+        return _HttpContainer(
+            self._base_url,
+            self._api,
+            cid=cid,
+            status="running",
+            labels=body["Labels"],
+        )
+
+
+class HttpDockerClient:
+    """Zero-extra-dependency Docker Engine HTTP client speaking over restricted socket proxy."""
+
+    def __init__(self, *, base_url: str) -> None:
+        self._base_url = base_url.rstrip("/")
+        self.api = _HttpDockerApi(self._base_url)
+        self.containers = _HttpContainers(self._base_url, self.api)
+
+    def ping(self) -> bool:
+        with httpx.Client(base_url=self._base_url, timeout=5.0) as client:
+            resp = client.get("/_ping")
+            resp.raise_for_status()
+        return True

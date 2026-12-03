@@ -50,7 +50,27 @@ class _GitCgiCall:
     default_branch: str
 
 
+def _resolve_verified_hooks_dir(bare_repo_path: pathlib.Path) -> pathlib.Path | None:
+    """Resolve and verify executable pre-receive hook path; fail closed on missing/noexec."""
+    override = os.environ.get("SOURDOUGH_HOOKS_PATH", "").strip()
+    hooks_dir = pathlib.Path(override) if override else bare_repo_path / "hooks"
+    hook = hooks_dir / "pre-receive"
+    if not hook.is_file() or not os.access(hook, os.X_OK):
+        raise PreconditionFailedError(
+            f"Git pre-receive policy hook missing or non-executable at '{hook}'.",
+            hint="Refusing push (fail-closed) until pre-receive hook is executable.",
+        )
+    st_noexec = getattr(os, "ST_NOEXEC", 0)
+    if st_noexec and hasattr(os, "statvfs") and (os.statvfs(hook).f_flag & st_noexec):
+        raise PreconditionFailedError(
+            f"Git pre-receive hook '{hook}' resides on a noexec mount.",
+            hint="Use an executable hooks filesystem or configure SOURDOUGH_HOOKS_PATH.",
+        )
+    return hooks_dir if override else None
+
+
 def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes]:
+    hooks_override = _resolve_verified_hooks_dir(call.bare_repo_path)
     env = {
         **os.environ,
         "GIT_PROJECT_ROOT": str(call.bare_repo_path.parent),
@@ -68,6 +88,10 @@ def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes
         "SOURDOUGH_PUSH_SHIFT_ID": call.principal.shift_id,
         "SOURDOUGH_DEFAULT_BRANCH": call.default_branch,
     }
+    if hooks_override is not None:
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "core.hooksPath"
+        env["GIT_CONFIG_VALUE_0"] = str(hooks_override)
     proc = subprocess.run(
         ["git", "http-backend"],
         input=call.body,
