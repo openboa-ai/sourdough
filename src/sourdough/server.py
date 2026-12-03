@@ -71,10 +71,12 @@ from sourdough.runtime.sandbox import create_sandbox_runtime
 from sourdough.runtime.secrets import create_secret_store
 
 _DEFAULT_PROVIDER_META: dict[str, tuple[str, str, str]] = {
-    "openai_codex": ("https://api.openai.com", "Authorization", "Bearer "),
+    "openai_codex": ("https://api.openai.com/v1", "Authorization", "Bearer "),
     "anthropic_claude": ("https://api.anthropic.com", "x-api-key", ""),
     "google_gemini": ("https://generativelanguage.googleapis.com", "x-goog-api-key", ""),
 }
+
+_CODEX_SUBSCRIPTION_BASE_URL = "https://chatgpt.com/backend-api/codex"
 
 
 @dataclass
@@ -120,9 +122,14 @@ def _resolve_llm_endpoint(cfg: RuntimeConfig, provider: str) -> ProviderEndpoint
         return None
     for profile in cfg.execution_profiles.values():
         if profile.provider == provider:
+            base_url = (
+                _CODEX_SUBSCRIPTION_BASE_URL
+                if provider == "openai_codex" and profile.auth_mode == "subscription_oauth"
+                else defaults[0]
+            )
             return ProviderEndpoint(
                 provider=provider,
-                upstream_base_url=defaults[0],
+                upstream_base_url=base_url,
                 secret_ref=profile.secret_ref,
                 auth_header=defaults[1],
                 auth_prefix=defaults[2],

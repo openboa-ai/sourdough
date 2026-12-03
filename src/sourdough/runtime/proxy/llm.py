@@ -1,16 +1,14 @@
-"""Transparent per-provider LLM Proxy with Plane 1 OAuth refresh lock & usage accumulation."""
+"""Transparent per-provider LLM Proxy with Plane 1 OAuth refresh lock, SSE streaming & usage."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
 
 import httpx
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import Response, StreamingResponse
 
 from sourdough.foundation.contracts.proxy import PauseGuard, UsageRecordInput, UsageSink
 from sourdough.foundation.contracts.secrets import SecretStore
@@ -18,7 +16,18 @@ from sourdough.foundation.contracts.state_models import BillingMode
 from sourdough.foundation.errors import NotFoundError, SourdoughError
 from sourdough.foundation.telemetry import inject_traceparent
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
+from sourdough.runtime.proxy.llm_codec import (
+    ProviderEndpoint,
+    extract_tokens,
+    extract_tokens_from_body,
+    normalize_upstream_body,
+    parse_credential_headers,
+)
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+_extract_tokens = extract_tokens
+_normalize_upstream_body = normalize_upstream_body
+_parse_credential_headers = parse_credential_headers
 
 _HOP_BY_HOP = frozenset(
     {
@@ -32,23 +41,14 @@ _HOP_BY_HOP = frozenset(
         "transfer-encoding",
         "upgrade",
         "content-length",
+        "content-encoding",
+        "accept-encoding",
         "authorization",
         "x-api-key",
         "x-goog-api-key",
+        "chatgpt-account-id",
     }
 )
-
-
-@dataclass(frozen=True, slots=True)
-class ProviderEndpoint:
-    """Upstream provider routing, auth header normalization, and SecretRef binding."""
-
-    provider: str
-    upstream_base_url: str
-    secret_ref: str
-    auth_header: str = "Authorization"
-    auth_prefix: str = "Bearer "
-    billing_mode: BillingMode = "subscription"
 
 
 @dataclass
@@ -65,56 +65,15 @@ class _UsageTotals:
     reasoning_tokens: int = 0
 
 
-def _extract_tokens(payload: Any) -> tuple[str, int, int, int, int]:
-    if not isinstance(payload, dict):
-        return "unknown", 0, 0, 0, 0
-    raw_resp = payload.get("response")
-    inner: dict[str, Any] = raw_resp if isinstance(raw_resp, dict) else payload
-    model = str(inner.get("model") or payload.get("model") or "unknown")
-    usage = inner.get("usage") or inner.get("usageMetadata") or payload.get("usage")
-    if not isinstance(usage, dict):
-        return model, 0, 0, 0, 0
-    in_tok = int(
-        usage.get("input_tokens")
-        or usage.get("prompt_tokens")
-        or usage.get("promptTokenCount")
-        or 0
-    )
-    out_tok = int(
-        usage.get("output_tokens")
-        or usage.get("completion_tokens")
-        or usage.get("candidatesTokenCount")
-        or 0
-    )
-    cached = int(usage.get("cache_read_input_tokens") or usage.get("cachedContentTokenCount") or 0)
-    reasoning = int(usage.get("reasoning_tokens") or 0)
-    return model, in_tok, out_tok, cached, reasoning
-
-
-def _extract_tokens_from_body(body: bytes) -> tuple[str, int, int, int, int] | None:
-    text = body.decode("utf-8", errors="ignore").strip()
-    if not text:
-        return None
-    try:
-        return _extract_tokens(json.loads(text))
-    except json.JSONDecodeError:
-        pass
-    # SSE stream fallback: scan data: JSON frames for the final usage summary.
-    best: tuple[str, int, int, int, int] | None = None
-    for line in text.splitlines():
-        if not line.startswith("data:"):
-            continue
-        chunk = line[5:].strip()
-        if not chunk or chunk == "[DONE]":
-            continue
-        try:
-            parsed = json.loads(chunk)
-        except json.JSONDecodeError:
-            continue
-        candidate = _extract_tokens(parsed)
-        if candidate[1] or candidate[2] or best is None:
-            best = candidate
-    return best
+@dataclass(frozen=True, slots=True)
+class _StreamRequest:
+    method: str
+    url: str
+    headers: dict[str, str]
+    content: bytes
+    agent_id: str
+    shift_id: str
+    endpoint: ProviderEndpoint
 
 
 class LlmProxyService:
@@ -166,7 +125,7 @@ class LlmProxyService:
         endpoint: ProviderEndpoint,
         body: bytes,
     ) -> None:
-        extracted = _extract_tokens_from_body(body)
+        extracted = extract_tokens_from_body(body)
         if extracted is None:
             return
         model, in_tok, out_tok, cached, reasoning = extracted
@@ -209,6 +168,53 @@ class LlmProxyService:
                 self._usage_sink.record_shift_usage(rec)
         return flushed
 
+    async def _build_upstream_headers(
+        self, request: Request, endpoint: ProviderEndpoint, *, force_refresh: bool
+    ) -> dict[str, str]:
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP}
+        headers["Accept-Encoding"] = "identity"
+        inject_traceparent(headers)
+        cred = await self._resolve_credential(endpoint, force_refresh=force_refresh)
+        headers.update(parse_credential_headers(endpoint, cred))
+        return headers
+
+    async def _stream_live_response(self, req_spec: _StreamRequest) -> Response:
+        client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=30.0))
+        req = client.build_request(
+            req_spec.method, req_spec.url, headers=req_spec.headers, content=req_spec.content
+        )
+        resp = await client.send(req, stream=True)
+        out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
+        media_type = resp.headers.get("content-type") or (
+            "text/event-stream"
+            if "text/event-stream" in req_spec.headers.get("accept", "")
+            else None
+        )
+        chunks: list[bytes] = []
+
+        async def _iter() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in resp.aiter_bytes():
+                    chunks.append(chunk)
+                    yield chunk
+            finally:
+                if resp.status_code < 400:
+                    self._record_turn(
+                        agent_id=req_spec.agent_id,
+                        shift_id=req_spec.shift_id,
+                        endpoint=req_spec.endpoint,
+                        body=b"".join(chunks),
+                    )
+                await resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            _iter(),
+            status_code=resp.status_code,
+            headers=out_headers,
+            media_type=media_type,
+        )
+
     async def handle_proxy_request(
         self,
         request: Request,
@@ -225,17 +231,30 @@ class LlmProxyService:
             subpath = str(request.path_params.get("path", "")).lstrip("/")
             query = f"?{request.url.query}" if request.url.query else ""
             upstream_url = f"{endpoint.upstream_base_url.rstrip('/')}/{subpath}{query}"
-            raw_body = await request.body()
+            raw_body = normalize_upstream_body(endpoint, await request.body())
+            headers = await self._build_upstream_headers(request, endpoint, force_refresh=False)
 
-            headers = {k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP}
-            inject_traceparent(headers)
-            cred = await self._resolve_credential(endpoint, force_refresh=False)
-            headers[endpoint.auth_header] = f"{endpoint.auth_prefix}{cred}"
+            wants_stream = (
+                self._http is None
+                and self._oauth_refresher is None
+                and "text/event-stream" in request.headers.get("accept", "").lower()
+            )
+            if wants_stream:
+                return await self._stream_live_response(
+                    _StreamRequest(
+                        method=request.method,
+                        url=upstream_url,
+                        headers=headers,
+                        content=raw_body,
+                        agent_id=principal.agent_id,
+                        shift_id=principal.shift_id,
+                        endpoint=endpoint,
+                    )
+                )
 
             resp = await self._send(request.method, upstream_url, headers, raw_body)
             if resp.status_code == 401 and self._oauth_refresher is not None:
-                cred = await self._resolve_credential(endpoint, force_refresh=True)
-                headers[endpoint.auth_header] = f"{endpoint.auth_prefix}{cred}"
+                headers = await self._build_upstream_headers(request, endpoint, force_refresh=True)
                 resp = await self._send(request.method, upstream_url, headers, raw_body)
 
             if resp.status_code < 400:
@@ -255,5 +274,8 @@ class LlmProxyService:
     ) -> httpx.Response:
         if self._http is not None:
             return await self._http.request(method, url, headers=headers, content=content)
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=180.0) as client:
             return await client.request(method, url, headers=headers, content=content)
+
+
+__all__ = ["LlmProxyService", "ProviderEndpoint"]
