@@ -6,13 +6,21 @@ import base64
 import hashlib
 import hmac
 import json
+from collections.abc import Mapping
 from typing import Literal
 
 from sourdough.foundation.contracts.secrets import SecretStore
+from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
+
+
+def _secret_key_bytes(secret: str) -> bytes:
+    if secret.startswith("whsec_"):
+        return base64.b64decode(secret.removeprefix("whsec_"))
+    return secret.encode("utf-8")
 
 
 class SecretStoreAuthContext:
-    """Implements AuthContext with Bearer injection and multi-secret HMAC rotation ring."""
+    """Implements AuthContext with Bearer/multi-header injection & opaque HMAC sign/verify."""
 
     def __init__(
         self,
@@ -39,8 +47,43 @@ class SecretStoreAuthContext:
                 pass
         return [raw]
 
-    def apply_outbound_headers(self, headers: dict[str, str]) -> None:
-        if self.auth_kind in {"bearer", "oauth2"} and self._secret_ref:
+    def _resolve_json_object(self) -> dict[str, str]:
+        if not self._secret_ref:
+            raise UnauthorizedError("Connector secret_ref is not configured.")
+        raw = self._secrets.resolve_secret(self._secret_ref).reveal()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValidationFailedError(
+                "Connector secret must be a JSON object when using structured header/field access."
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise ValidationFailedError("Connector secret JSON value must be an object.")
+        out: dict[str, str] = {}
+        for k, v in parsed.items():
+            if isinstance(k, str) and isinstance(v, str):
+                out[k] = v
+        return out
+
+    def apply_outbound_headers(
+        self,
+        headers: dict[str, str],
+        *,
+        header_map: Mapping[str, str] | None = None,
+    ) -> None:
+        if not self._secret_ref:
+            return
+        if header_map is not None:
+            secret_fields = self._resolve_json_object()
+            for header_name, field_name in header_map.items():
+                val = secret_fields.get(field_name)
+                if not val:
+                    raise ValidationFailedError(
+                        f"Connector secret missing required field '{field_name}'."
+                    )
+                headers[header_name] = val
+            return
+        if self.auth_kind in {"bearer", "oauth2"}:
             token = self._secrets.resolve_secret(self._secret_ref).reveal()
             headers["Authorization"] = f"Bearer {token}"
 
@@ -49,13 +92,7 @@ class SecretStoreAuthContext:
         if not expected_hex_digest:
             return False
         for secret in self._resolve_ring():
-            # Support standard_webhooks 'whsec_<b64>' keys as well as plain UTF-8 secrets.
-            key_bytes = (
-                base64.b64decode(secret.removeprefix("whsec_"))
-                if secret.startswith("whsec_")
-                else secret.encode("utf-8")
-            )
-            digest = hmac.new(key_bytes, payload, hashlib.sha256).digest()
+            digest = hmac.new(_secret_key_bytes(secret), payload, hashlib.sha256).digest()
             hex_cand = digest.hex()
             b64_cand = base64.b64encode(digest).decode("ascii")
             if hmac.compare_digest(hex_cand, expected_hex_digest) or hmac.compare_digest(
@@ -63,3 +100,26 @@ class SecretStoreAuthContext:
             ):
                 return True
         return False
+
+    def sign_hmac_sha256(
+        self,
+        payload: bytes,
+        *,
+        secret_field: str | None = None,
+    ) -> str:
+        """Compute lowercase hex HMAC-SHA256 opaquely inside Plane 1 (ADR-34)."""
+        if not self._secret_ref:
+            raise UnauthorizedError("Connector secret_ref is not configured for HMAC signing.")
+        if secret_field is not None:
+            secret_fields = self._resolve_json_object()
+            secret = secret_fields.get(secret_field)
+            if not secret:
+                raise ValidationFailedError(
+                    f"Connector secret missing required signing field '{secret_field}'."
+                )
+        else:
+            ring = self._resolve_ring()
+            if not ring:
+                raise UnauthorizedError("Connector secret ring is empty.")
+            secret = ring[0]
+        return hmac.new(_secret_key_bytes(secret), payload, hashlib.sha256).hexdigest()

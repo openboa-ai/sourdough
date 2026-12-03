@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.connectors.auth import SecretStoreAuthContext
+from sourdough.company.connectors.catalog import describe_adapter_catalog, describe_adapter_views
 from sourdough.company.connectors.http_client import DnsResolver, PinnedSsrfHttpClient, SsrfPolicy
 from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
@@ -20,6 +21,7 @@ from sourdough.company.connectors.outbox import (
     compute_request_hash,
     frame_untrusted_result,
     invoke_via_outbox,
+    reconcile_outbox_record,
 )
 from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
@@ -166,6 +168,13 @@ class ConnectorService:
             uow.commit()
         return rec
 
+    def list_catalog(self) -> list[dict[str, Any]]:
+        return describe_adapter_catalog(self._adapters)
+
+    def list_connector_views(self, adapter_type: str) -> list[dict[str, str]]:
+        adapter = self._adapters.get(adapter_type)
+        return describe_adapter_views(adapter) if adapter is not None else []
+
     def list_connectors(self) -> Sequence[ConnectorRecord]:
         with self._state.begin_read() as ro:
             return ro.connectors.list_connectors()
@@ -243,23 +252,12 @@ class ConnectorService:
         cached = self._cached_actions.get(rec.name)
         if cached is not None:
             return cached
-        if rec.adapter_type != "http_webhook":
+        adapter = self._adapters.get(rec.adapter_type)
+        static_fn = getattr(adapter, "static_actions", None)
+        if adapter is None or not callable(static_fn):
             return ()
-        raw_cfg = json.loads(rec.config_json) if rec.config_json else {}
-        outbound = raw_cfg.get("outbound_actions")
-        if not isinstance(outbound, dict):
-            return ()
-        specs = [
-            ConnectorActionSpec(
-                name=str(name),
-                summary=str(val.get("summary", "Invoke configured HTTP JSON endpoint.")),
-                input_schema=dict(val.get("input_schema") or {"type": "object"}),
-                read_only_hint=bool(val.get("read_only", False)),
-                destructive_hint=not bool(val.get("read_only", False)),
-            )
-            for name, val in sorted(outbound.items())
-            if isinstance(val, dict)
-        ]
+        cfg = self._parse_config(rec, adapter)
+        specs = list(static_fn(cfg))
         self._cached_actions[rec.name] = specs
         return specs
 
@@ -339,9 +337,7 @@ class ConnectorService:
         rec = self.get_connector(conn_name)
         adapter = self._adapter_for(rec.adapter_type)
         cfg = self._parse_config(rec, adapter)
-        spec = next(
-            (s for s in self._cached_actions.get(conn_name, ()) if s.name == act_name), None
-        )
+        spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
         is_read_only = bool(spec.read_only_hint) if spec is not None else False
         if request.dry_run:
             return {
@@ -385,6 +381,32 @@ class ConnectorService:
                 act_name=act_name,
             ),
             request=request,
+        )
+
+    async def reconcile_outbox(
+        self,
+        name: str,
+        *,
+        idempotency_key: str,
+        actor_id: str = "board:owner",
+    ) -> dict[str, Any]:
+        rec = self.get_connector(name)
+        adapter = self._adapter_for(rec.adapter_type)
+        cfg = self._parse_config(rec, adapter)
+        return await reconcile_outbox_record(
+            state=self._state,
+            clock=self._clock,
+            target=OutboxCallTarget(
+                rec=rec,
+                adapter=adapter,
+                cfg=cfg,
+                http=self._build_http(rec),
+                auth=self._build_auth(rec),
+                act_name="reconcile",
+            ),
+            idempotency_key=idempotency_key,
+            actor_id=actor_id,
+            audit=self._audit,
         )
 
     async def handle_webhook(

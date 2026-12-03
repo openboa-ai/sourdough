@@ -9,6 +9,7 @@ import pathlib
 import socket
 import threading
 from dataclasses import dataclass
+from typing import Protocol
 
 import uvicorn
 from starlette.applications import Starlette
@@ -37,16 +38,37 @@ from sourdough.runtime.proxy.admin import (
     handle_status,
     handle_webhook,
 )
+from sourdough.runtime.proxy.admin_audit import (
+    handle_agent_steer,
+    handle_list_shifts,
+    handle_repo_agent_rollback,
+    handle_repo_diff,
+    handle_repo_file,
+    handle_repo_files,
+    handle_repo_log,
+    handle_shift_transcript,
+)
 from sourdough.runtime.proxy.admin_connectors import (
     handle_delete_connector,
+    handle_list_connector_catalog,
     handle_list_connectors,
+    handle_reconcile_connector,
     handle_register_connector,
     handle_sync_connector,
     handle_test_connector,
 )
+from sourdough.runtime.proxy.admin_security import (
+    AdminSecurityConfig,
+    build_admin_middleware,
+    build_spa_route,
+)
 from sourdough.runtime.proxy.git import handle_git_proxy
 from sourdough.runtime.proxy.llm import LlmProxyService
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+
+class _AdminHandlerFn(Protocol):
+    async def __call__(self, request: Request, deps: AdminIngressDeps) -> Response: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,84 +129,47 @@ def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
     return Starlette(routes=routes)
 
 
+_ADMIN_ROUTE_SPECS: tuple[tuple[str, _AdminHandlerFn, str], ...] = (
+    ("/healthz", handle_healthz, "GET"),
+    ("/v1/admin/status", handle_status, "GET"),
+    ("/v1/admin/config", handle_get_config, "GET"),
+    ("/v1/admin/config", handle_patch_config, "PATCH"),
+    ("/v1/admin/bootstrap", handle_bootstrap, "POST"),
+    ("/v1/admin/export", handle_export, "POST"),
+    ("/v1/admin/pause", handle_pause_engage, "POST"),
+    ("/v1/admin/pause/{scope:path}", handle_pause_resume, "DELETE"),
+    ("/v1/admin/connectors/catalog", handle_list_connector_catalog, "GET"),
+    ("/v1/admin/connectors", handle_list_connectors, "GET"),
+    ("/v1/admin/connectors", handle_register_connector, "POST"),
+    ("/v1/admin/connectors/{name:str}/sync", handle_sync_connector, "POST"),
+    ("/v1/admin/connectors/{name:str}/test", handle_test_connector, "POST"),
+    ("/v1/admin/connectors/{name:str}/reconcile", handle_reconcile_connector, "POST"),
+    ("/v1/admin/connectors/{name:str}", handle_delete_connector, "DELETE"),
+    ("/v1/admin/repos/files", handle_repo_files, "GET"),
+    ("/v1/admin/repos/file", handle_repo_file, "GET"),
+    ("/v1/admin/repos/log", handle_repo_log, "GET"),
+    ("/v1/admin/repos/diff", handle_repo_diff, "GET"),
+    ("/v1/admin/repos/agents/{agent_id:str}/rollback", handle_repo_agent_rollback, "POST"),
+    ("/v1/admin/shifts", handle_list_shifts, "GET"),
+    ("/v1/admin/shifts/{shift_id:str}/transcript", handle_shift_transcript, "GET"),
+    ("/v1/admin/agents/{agent_id:str}/steer", handle_agent_steer, "POST"),
+    ("/v1/admin/actions/call", handle_admin_action_call, "POST"),
+    ("/v1/admin/events/stream", handle_sse_stream, "GET"),
+    ("/v1/connectors/{name:str}/views/{view_id:str}", handle_connector_view, "GET"),
+    ("/v1/webhooks/{name:str}", handle_webhook, "POST"),
+)
+
+
 def create_admin_ingress_app(deps: AdminIngressDeps) -> Starlette:
-    """Build :8080 admin_ingress ASGI app (Board/CLI, SSE, Webhooks, Read-Through Views)."""
+    """Build :8080 admin_ingress ASGI app (Board/CLI, SSE, Audit, Webhooks, Views & SPA)."""
     routes = [
-        Route("/healthz", functools.partial(handle_healthz, deps=deps), methods=["GET"]),
-        Route("/v1/admin/status", functools.partial(handle_status, deps=deps), methods=["GET"]),
-        Route("/v1/admin/config", functools.partial(handle_get_config, deps=deps), methods=["GET"]),
-        Route(
-            "/v1/admin/config",
-            functools.partial(handle_patch_config, deps=deps),
-            methods=["PATCH"],
-        ),
-        Route(
-            "/v1/admin/bootstrap",
-            functools.partial(handle_bootstrap, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/export",
-            functools.partial(handle_export, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/pause",
-            functools.partial(handle_pause_engage, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/pause/{scope:path}",
-            functools.partial(handle_pause_resume, deps=deps),
-            methods=["DELETE"],
-        ),
-        Route(
-            "/v1/admin/connectors",
-            functools.partial(handle_list_connectors, deps=deps),
-            methods=["GET"],
-        ),
-        Route(
-            "/v1/admin/connectors",
-            functools.partial(handle_register_connector, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/connectors/{name:str}/sync",
-            functools.partial(handle_sync_connector, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/connectors/{name:str}/test",
-            functools.partial(handle_test_connector, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/connectors/{name:str}",
-            functools.partial(handle_delete_connector, deps=deps),
-            methods=["DELETE"],
-        ),
-        Route(
-            "/v1/admin/actions/call",
-            functools.partial(handle_admin_action_call, deps=deps),
-            methods=["POST"],
-        ),
-        Route(
-            "/v1/admin/events/stream",
-            functools.partial(handle_sse_stream, deps=deps),
-            methods=["GET"],
-        ),
-        Route(
-            "/v1/connectors/{name:str}/views/{view_id:str}",
-            functools.partial(handle_connector_view, deps=deps),
-            methods=["GET"],
-        ),
-        Route(
-            "/v1/webhooks/{name:str}",
-            functools.partial(handle_webhook, deps=deps),
-            methods=["POST"],
-        ),
+        Route(path, functools.partial(fn, deps=deps), methods=[method])
+        for path, fn, method in _ADMIN_ROUTE_SPECS
     ]
-    return Starlette(routes=routes)
+    sec = deps.security or AdminSecurityConfig()
+    if sec.client_dist_dir is not None:
+        routes.append(build_spa_route(sec.client_dist_dir))
+    return Starlette(routes=routes, middleware=build_admin_middleware(sec))
 
 
 def _resolve_bind_host(host: str) -> str:
@@ -229,6 +214,7 @@ class DualListenerServer:
 
 __all__ = [
     "AdminIngressDeps",
+    "AdminSecurityConfig",
     "DualListenerServer",
     "SandboxProxyDeps",
     "create_admin_ingress_app",

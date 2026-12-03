@@ -14,11 +14,14 @@ from sourdough.agent.runner import AgentShiftRunner, GitPushResult
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     ActionGateway,
+    AdminAuditDeps,
+    AdminEventHub,
     AdminHandlerDeps,
     AgentService,
     AgentServiceHooks,
     AuditService,
     BootstrapDeps,
+    CompanyAdminAuditOps,
     CompanyAdminHandler,
     CompanyDispatcher,
     ConnectorService,
@@ -53,6 +56,7 @@ from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry,
 from sourdough.runtime.events import create_event_transport
 from sourdough.runtime.proxy import (
     AdminIngressDeps,
+    AdminSecurityConfig,
     DualListenerServer,
     LlmProxyService,
     ProviderEndpoint,
@@ -60,6 +64,7 @@ from sourdough.runtime.proxy import (
     ShiftTokenRegistry,
     create_admin_ingress_app,
     create_sandbox_proxy_app,
+    parse_cors_origins,
 )
 from sourdough.runtime.repos import (
     LocalGitRepoStore,
@@ -103,6 +108,7 @@ class ControlPlaneRuntime:
     timer_scheduler: TimerScheduler
     dispatcher: CompanyDispatcher
     orchestrator: ControlPlaneOrchestrator
+    event_hub: AdminEventHub
     server: DualListenerServer
 
 
@@ -183,6 +189,21 @@ def _init_ports(
     return config_mgr, state, secrets, repo, sandbox, events
 
 
+def _resolve_admin_security(cfg: RuntimeConfig, secrets: SecretStore) -> AdminSecurityConfig:
+    token = (os.environ.get("SOURDOUGH_ADMIN_TOKEN") or "").strip() or None
+    if token is None:
+        with contextlib.suppress(Exception):
+            resolved = secrets.resolve_secret(f"{cfg.secrets.backend}:admin_token").reveal().strip()
+            token = resolved or None
+    dist_raw = (os.environ.get("SOURDOUGH_CLIENT_DIST") or "").strip()
+    dist_dir = pathlib.Path(dist_raw) if dist_raw else None
+    return AdminSecurityConfig(
+        admin_token=token,
+        cors_origins=parse_cors_origins(os.environ.get("SOURDOUGH_CORS_ORIGINS")),
+        client_dist_dir=dist_dir,
+    )
+
+
 def build_control_plane(
     data_dir: pathlib.Path,
     *,
@@ -246,10 +267,11 @@ def build_control_plane(
     gateway = ActionGateway(
         catalog=catalog, policies=policies, pause=pause, connector_bridge=connectors
     )
+    sessions = JsonlSessionStore(data_dir)
     runner = AgentShiftRunner(
         sandbox=sandbox,
         adapter=AcpAdapter(),
-        sessions=JsonlSessionStore(data_dir),
+        sessions=sessions,
         git_pull=lambda rt, h, m, tok: sync_repo_in_sandbox(rt, h, m, shift_token=tok),
         git_push=_git_push_adapter,
     )
@@ -288,6 +310,7 @@ def build_control_plane(
         )
     )
     write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()
+    event_hub = AdminEventHub(events)
     admin_handler = CompanyAdminHandler(
         AdminHandlerDeps(
             config_mgr=config_mgr,
@@ -304,6 +327,18 @@ def build_control_plane(
                 timers=timer_scheduler,
                 audit=audit,
             ),
+            event_hub=event_hub,
+        )
+    )
+    admin_audit = CompanyAdminAuditOps(
+        AdminAuditDeps(
+            state=state,
+            repo=repo,
+            transport=events,
+            sessions=sessions,
+            audit=audit,
+            revoke_shift_token=tokens.revoke_shift,
+            interrupt_shift=runner.interrupt_shift,
         )
     )
     sandbox_app = create_sandbox_proxy_app(
@@ -321,9 +356,11 @@ def build_control_plane(
         AdminIngressDeps(
             admin=admin_handler,
             admin_ops=admin_handler,
+            admin_audit=admin_audit,
             connector_admin=admin_handler,
             dispatcher=gateway,
             webhook_ingress=connectors,
+            security=_resolve_admin_security(cfg, secrets),
         )
     )
     server = DualListenerServer(
@@ -353,13 +390,18 @@ def build_control_plane(
         timer_scheduler=timer_scheduler,
         dispatcher=company_dispatcher,
         orchestrator=orchestrator,
+        event_hub=event_hub,
         server=server,
     )
 
 
 async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bool) -> None:
+    await runtime.event_hub.start()
     if not run_loop:
-        await runtime.server.serve()
+        try:
+            await runtime.server.serve()
+        finally:
+            await runtime.event_hub.stop()
         return
     stop_event = asyncio.Event()
     loop_task = asyncio.create_task(runtime.orchestrator.run(stop_event), name="sourdough-loop")
@@ -369,6 +411,8 @@ async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bo
         stop_event.set()
         with contextlib.suppress(Exception):
             await loop_task
+        with contextlib.suppress(Exception):
+            await runtime.event_hub.stop()
 
 
 def main() -> int:

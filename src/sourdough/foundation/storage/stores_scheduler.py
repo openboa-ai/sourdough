@@ -81,6 +81,22 @@ def _row_to_inbox(row: RowMapping) -> InboxItemRecord:
     )
 
 
+def _row_to_shift(row: RowMapping) -> ShiftRecord:
+    return ShiftRecord(
+        shift_id=row["shift_id"],
+        agent_id=row["agent_id"],
+        fencing_token=int(row["fencing_token"]),
+        execution_profile_snapshot_json=row["execution_profile_snapshot_json"],
+        status=row["status"],
+        started_at_ns=int(row["started_at_ns"]),
+        sandbox_id=row["sandbox_id"],
+        repo_before_sha=row["repo_before_sha"],
+        repo_after_sha=row["repo_after_sha"],
+        error_code=row["error_code"],
+        finished_at_ns=int(row["finished_at_ns"]) if row["finished_at_ns"] is not None else None,
+    )
+
+
 class SqlSchedulerStore:
     def __init__(self, conn: Connection) -> None:
         self._conn = conn
@@ -417,6 +433,28 @@ class SqlSchedulerStore:
                 error_code=error_code,
             )
         )
+
+    def get_shift(self, shift_id: str) -> ShiftRecord | None:
+        stmt = sa.select(shifts_table).where(shifts_table.c.shift_id == shift_id)
+        row = self._conn.execute(stmt).mappings().first()
+        return _row_to_shift(row) if row is not None else None
+
+    def list_shifts(self, *, agent_id: str | None = None, limit: int = 30) -> Sequence[ShiftRecord]:
+        stmt = sa.select(shifts_table).order_by(shifts_table.c.started_at_ns.desc())
+        if agent_id is not None:
+            stmt = stmt.where(shifts_table.c.agent_id == agent_id)
+        stmt = stmt.limit(max(1, min(limit, 200)))
+        return [_row_to_shift(r) for r in self._conn.execute(stmt).mappings()]
+
+    def get_running_shift(self, agent_id: str) -> ShiftRecord | None:
+        stmt = (
+            sa.select(shifts_table)
+            .where(shifts_table.c.agent_id == agent_id, shifts_table.c.status == "running")
+            .order_by(shifts_table.c.started_at_ns.desc())
+            .limit(1)
+        )
+        row = self._conn.execute(stmt).mappings().first()
+        return _row_to_shift(row) if row is not None else None
 
     def reclaim_expired_shifts(self, *, now_ns: int) -> Sequence[str]:
         expired = list(

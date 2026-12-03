@@ -1,14 +1,14 @@
-"""Lean built-in HttpWebhookAdapter (<= 150 LOC, zero REST DSL, raw-body HMAC & replay window)."""
+"""Lean built-in HttpWebhookAdapter (zero REST DSL, shared raw-body HMAC & replay window)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sourdough.external.webhook_verify import WebhookPreset, header_get, verify_webhook_signature
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,
@@ -41,9 +41,7 @@ class OutboundJsonAction(BaseModel):
 
 class HttpWebhookConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    webhook_preset: Literal[
-        "standard_webhooks", "stripe_v1", "github_sha256", "hmac_sha256_header"
-    ] = "standard_webhooks"
+    webhook_preset: WebhookPreset = "standard_webhooks"
     signature_header: str = "x-signature-256"
     timestamp_header: str = "x-timestamp"
     replay_window_seconds: int = Field(default=300, ge=1, le=3600)
@@ -51,68 +49,8 @@ class HttpWebhookConfig(BaseModel):
     outbound_actions: dict[str, OutboundJsonAction] = Field(default_factory=dict)
 
 
-def _hget(headers: Mapping[str, str], name: str) -> str:
-    low = name.lower()
-    for k, v in headers.items():
-        if k.lower() == low:
-            return v
-    return ""
-
-
-def _check_replay(ts_raw: str, received_at_ns: int, window_s: int) -> str:
-    if not ts_raw or not ts_raw.strip().lstrip("-").isdigit():
-        raise UnauthorizedError("Missing or invalid webhook timestamp header.")
-    ts_s = int(ts_raw.strip())
-    now_s = received_at_ns // 1_000_000_000
-    if abs(now_s - ts_s) > window_s:
-        raise UnauthorizedError(f"Webhook timestamp outside {window_s}s replay window.")
-    return str(ts_s)
-
-
-def _verify_webhook_sig(cfg: HttpWebhookConfig, req: RawWebhookRequest, auth: AuthContext) -> str:
-    if cfg.webhook_preset == "standard_webhooks":
-        wid = _hget(req.headers, "webhook-id")
-        ts = _check_replay(
-            _hget(req.headers, "webhook-timestamp"), req.received_at_ns, cfg.replay_window_seconds
-        )
-        sigs = [
-            s.split(",", 1)[1]
-            for s in _hget(req.headers, "webhook-signature").split()
-            if s.startswith("v1,")
-        ]
-        signed = f"{wid}.{ts}.".encode() + req.raw_body
-        if not wid or not any(auth.verify_hmac_sha256(signed, sig) for sig in sigs):
-            raise UnauthorizedError("Invalid standard_webhooks signature.")
-        return wid
-    if cfg.webhook_preset == "stripe_v1":
-        parts = dict(
-            p.split("=", 1) for p in _hget(req.headers, "stripe-signature").split(",") if "=" in p
-        )
-        ts = _check_replay(parts.get("t", ""), req.received_at_ns, cfg.replay_window_seconds)
-        signed = f"{ts}.".encode() + req.raw_body
-        if not auth.verify_hmac_sha256(signed, parts.get("v1", "")):
-            raise UnauthorizedError("Invalid stripe_v1 webhook signature.")
-        return f"stripe:{ts}:{hashlib.sha256(req.raw_body).hexdigest()[:16]}"
-    if cfg.webhook_preset == "github_sha256":
-        sig = _hget(req.headers, "x-hub-signature-256").removeprefix("sha256=")
-        if not auth.verify_hmac_sha256(req.raw_body, sig):
-            raise UnauthorizedError("Invalid github_sha256 webhook signature.")
-        return _hget(req.headers, "x-github-delivery") or hashlib.sha256(req.raw_body).hexdigest()
-    sig = _hget(req.headers, cfg.signature_header).removeprefix("sha256=")
-    ts_raw = _hget(req.headers, cfg.timestamp_header)
-    signed = (
-        req.raw_body
-        if not ts_raw
-        else f"{_check_replay(ts_raw, req.received_at_ns, cfg.replay_window_seconds)}.".encode()
-        + req.raw_body
-    )
-    if not auth.verify_hmac_sha256(signed, sig):
-        raise UnauthorizedError("Invalid hmac_sha256_header webhook signature.")
-    return hashlib.sha256(req.raw_body).hexdigest()
-
-
 class HttpWebhookAdapter:
-    """Built-in stateless HttpWebhookAdapter strictly outside company/ (ADR-26)."""
+    """Built-in stateless HttpWebhookAdapter strictly outside company/ (ADR-26, ADR-34)."""
 
     adapter_type = "http_webhook"
     capabilities = ConnectorCapabilities(
@@ -124,6 +62,20 @@ class HttpWebhookAdapter:
 
     def oauth_config(self) -> OAuthConfig | None:
         return None
+
+    def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]:
+        """Return deterministic config-declared actions for restart hydration (ADR-34)."""
+        assert isinstance(config, HttpWebhookConfig)
+        return [
+            ConnectorActionSpec(
+                name=name,
+                summary=spec.summary,
+                input_schema=dict(spec.input_schema),
+                read_only_hint=spec.read_only,
+                destructive_hint=not spec.read_only,
+            )
+            for name, spec in sorted(config.outbound_actions.items())
+        ]
 
     async def health_check(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
@@ -141,17 +93,7 @@ class HttpWebhookAdapter:
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> Sequence[ConnectorActionSpec]:
         del http, auth
-        assert isinstance(config, HttpWebhookConfig)
-        return [
-            ConnectorActionSpec(
-                name=name,
-                summary=spec.summary,
-                input_schema=dict(spec.input_schema),
-                read_only_hint=spec.read_only,
-                destructive_hint=not spec.read_only,
-            )
-            for name, spec in sorted(config.outbound_actions.items())
-        ]
+        return self.static_actions(config)
 
     async def invoke(
         self,
@@ -209,7 +151,14 @@ class HttpWebhookAdapter:
         assert isinstance(config, HttpWebhookConfig)
         if webhook_auth is None:
             raise UnauthorizedError("Webhook connector requires configured webhook_secret_ref.")
-        dedupe_key = _verify_webhook_sig(config, raw_request, webhook_auth)
+        dedupe_key = verify_webhook_signature(
+            preset=config.webhook_preset,
+            raw_request=raw_request,
+            auth=webhook_auth,
+            signature_header=config.signature_header,
+            timestamp_header=config.timestamp_header,
+            replay_window_seconds=config.replay_window_seconds,
+        )
         try:
             payload = (
                 json.loads(raw_request.raw_body.decode("utf-8")) if raw_request.raw_body else {}
@@ -220,7 +169,7 @@ class HttpWebhookAdapter:
             payload = {"value": payload}
         ev_type = str(
             payload.get("type")
-            or _hget(raw_request.headers, "x-github-event")
+            or header_get(raw_request.headers, "x-github-event")
             or "webhook.received"
         )
         return (

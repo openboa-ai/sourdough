@@ -259,6 +259,17 @@ class SqlCollabStore:
         )
         return [_row_to_message(r) for r in self._conn.execute(stmt).mappings()]
 
+    def list_recent_messages(self, channel_id: str, *, limit: int = 50) -> Sequence[MessageRecord]:
+        stmt = (
+            sa.select(messages_table)
+            .where(messages_table.c.channel_id == channel_id)
+            .order_by(messages_table.c.message_id.desc())
+            .limit(max(1, min(limit, 200)))
+        )
+        rows = list(self._conn.execute(stmt).mappings())
+        rows.reverse()
+        return [_row_to_message(r) for r in rows]
+
     def list_thread_messages(
         self, thread_root_id: int, *, limit: int = 50
     ) -> Sequence[MessageRecord]:

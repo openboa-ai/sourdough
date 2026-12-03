@@ -55,9 +55,21 @@ class AuthContext(Protocol):
 
     auth_kind: Literal["none", "bearer", "oauth2", "hmac"]
 
-    def apply_outbound_headers(self, headers: dict[str, str]) -> None: ...
+    def apply_outbound_headers(
+        self,
+        headers: dict[str, str],
+        *,
+        header_map: Mapping[str, str] | None = None,
+    ) -> None: ...
 
     def verify_hmac_sha256(self, payload: bytes, expected_hex_digest: str) -> bool: ...
+
+    def sign_hmac_sha256(
+        self,
+        payload: bytes,
+        *,
+        secret_field: str | None = None,
+    ) -> str: ...
 
 
 @dataclass(frozen=True, slots=True)

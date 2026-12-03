@@ -224,6 +224,8 @@ async def _ledger_transactions(req: ActionCallRequest, *, state: StateStore) -> 
                 "actor_id": t.actor_id,
                 "source_ref": t.source_ref,
                 "idempotency_key": t.idempotency_key,
+                "created_at_ns": t.created_at_ns,
+                "posted_at_ns": t.posted_at_ns,
             }
             for t in page
         ],

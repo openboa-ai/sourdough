@@ -342,9 +342,13 @@ class SqlLedgerStore:
         )
         return True
 
-    def list_usage(self, *, agent_id: str | None = None, limit: int = 50) -> Sequence[UsageRecord]:
+    def list_usage(
+        self, *, agent_id: str | None = None, shift_id: str | None = None, limit: int = 50
+    ) -> Sequence[UsageRecord]:
         stmt = sa.select(usage_records_table).order_by(usage_records_table.c.recorded_at_ns.desc())
         if agent_id is not None:
             stmt = stmt.where(usage_records_table.c.agent_id == agent_id)
+        if shift_id is not None:
+            stmt = stmt.where(usage_records_table.c.shift_id == shift_id)
         stmt = stmt.limit(max(1, min(limit, 500)))
         return [_row_to_usage(r) for r in self._conn.execute(stmt).mappings()]

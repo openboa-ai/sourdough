@@ -45,17 +45,32 @@ class JsonlSessionStore:
         files = sorted(state_dir.sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
         records: list[SessionRecord] = []
         for path in files:
-            for raw in path.read_text(encoding="utf-8").splitlines():
-                if not raw.strip():
-                    continue
-                row = json.loads(raw)
-                records.append(
-                    SessionRecord(
-                        shift_id=str(row["shift_id"]),
-                        agent_id=str(row["agent_id"]),
-                        occurred_at_ns=int(row["occurred_at_ns"]),
-                        kind=row["kind"],
-                        data=row.get("data") or {},
-                    )
-                )
+            records.extend(self._read_file(path))
         return records[-max(1, limit) :]
+
+    def read_shift(self, agent_id: str, shift_id: str) -> Sequence[SessionRecord]:
+        if not shift_id or "/" in shift_id or "\\" in shift_id or ".." in shift_id:
+            return ()
+        state_dir = AgentStateDir(self._data_dir, agent_id)
+        path = state_dir.sessions_dir / f"{shift_id}.jsonl"
+        if not path.is_file():
+            return ()
+        return self._read_file(path)
+
+    @staticmethod
+    def _read_file(path: pathlib.Path) -> list[SessionRecord]:
+        records: list[SessionRecord] = []
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            if not raw.strip():
+                continue
+            row = json.loads(raw)
+            records.append(
+                SessionRecord(
+                    shift_id=str(row["shift_id"]),
+                    agent_id=str(row["agent_id"]),
+                    occurred_at_ns=int(row["occurred_at_ns"]),
+                    kind=row["kind"],
+                    data=row.get("data") or {},
+                )
+            )
+        return records

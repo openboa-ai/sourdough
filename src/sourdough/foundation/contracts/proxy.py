@@ -201,6 +201,8 @@ class AdminOpsHandler(Protocol):
 class ConnectorAdminHandler(Protocol):
     """Board connector lifecycle routes (:8080 /v1/admin/connectors*)."""
 
+    async def list_connector_catalog(self) -> Mapping[str, Any]: ...
+
     async def list_connectors(self) -> Mapping[str, Any]: ...
 
     async def register_connector(
@@ -214,3 +216,47 @@ class ConnectorAdminHandler(Protocol):
     async def test_connector(self, name: str) -> Mapping[str, Any]: ...
 
     async def delete_connector(self, name: str) -> Mapping[str, Any]: ...
+
+    async def reconcile_connector(
+        self, name: str, *, idempotency_key: str, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+
+class AdminAuditHandler(Protocol):
+    """Board repo audit/rollback, shift transcript & operator steer routes (:8080)."""
+
+    async def list_repo_files(
+        self, *, ref: str = "main", prefix: str = ""
+    ) -> Mapping[str, Any]: ...
+
+    async def read_repo_file(self, path: str, *, ref: str = "main") -> Mapping[str, Any]: ...
+
+    async def list_repo_log(
+        self, *, ref: str = "main", path: str = "", limit: int = 20
+    ) -> Mapping[str, Any]: ...
+
+    async def diff_repo(self, base: str, head: str, *, path: str = "") -> Mapping[str, Any]: ...
+
+    async def rollback_agent_repo(
+        self,
+        agent_id: str,
+        *,
+        target_sha: str,
+        reason: str = "",
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...
+
+    async def list_shifts(
+        self, *, agent_id: str | None = None, limit: int = 30
+    ) -> Mapping[str, Any]: ...
+
+    async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]: ...
+
+    async def steer_agent(
+        self,
+        agent_id: str,
+        *,
+        mode: str,
+        message: str,
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...

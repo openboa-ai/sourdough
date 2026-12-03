@@ -10,6 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,
@@ -18,13 +19,22 @@ from sourdough.foundation.contracts.connector import (
     InvokeFailed,
     InvokeSucceeded,
     InvokeUnknown,
+    ReconcileConfirmedFailed,
+    ReconcileConfirmedSucceeded,
+    ReconcileNotFound,
+    ReconcileStillPending,
+    ReconcileUnsupported,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import ConnectorOutboxRecord, ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator
-from sourdough.foundation.errors import OutcomeUnknownError, PreconditionFailedError
+from sourdough.foundation.errors import (
+    NotFoundError,
+    OutcomeUnknownError,
+    PreconditionFailedError,
+)
 from sourdough.foundation.scrubbing import scrub_value
 
 MAX_CONNECTOR_RESPONSE_BYTES = 24 * 1024
@@ -214,3 +224,136 @@ async def _finalize_outbox(
         )
         uow.commit()
     raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
+
+
+def _apply_reconcile_outcome(
+    *,
+    state: StateStore,
+    ob: ConnectorOutboxRecord,
+    outcome: (
+        ReconcileConfirmedSucceeded
+        | ReconcileConfirmedFailed
+        | ReconcileNotFound
+        | ReconcileStillPending
+    ),
+    now_ns: int,
+) -> tuple[str, str | None, str]:
+    new_state = ob.state
+    ext_ref = ob.external_ref_id
+    detail = ""
+    if isinstance(outcome, ReconcileConfirmedSucceeded):
+        new_state = "succeeded"
+        ext_ref = outcome.external_ref_id or ob.external_ref_id
+        safe_receipt = scrub_value(dict(outcome.data))
+        with state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id,
+                state="succeeded",
+                updated_at_ns=now_ns,
+                external_ref_id=ext_ref,
+                receipt_redacted_json=json.dumps(safe_receipt, sort_keys=True),
+            )
+            uow.commit()
+    elif isinstance(outcome, ReconcileConfirmedFailed):
+        new_state = "failed"
+        detail = outcome.message
+        with state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id, state="failed", updated_at_ns=now_ns, error_code=outcome.error_code
+            )
+            uow.commit()
+    elif isinstance(outcome, ReconcileNotFound):
+        new_state = "failed"
+        with state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id, state="failed", updated_at_ns=now_ns, error_code="not_found_external"
+            )
+            uow.commit()
+    else:
+        new_state = "outcome_unknown"
+        with state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id,
+                state="outcome_unknown",
+                updated_at_ns=now_ns,
+                error_code="still_pending",
+            )
+            uow.commit()
+    return new_state, ext_ref, detail
+
+
+async def reconcile_outbox_record(
+    *,
+    state: StateStore,
+    clock: Clock,
+    target: OutboxCallTarget,
+    idempotency_key: str,
+    actor_id: str,
+    audit: AuditService | None = None,
+) -> dict[str, Any]:
+    """Query-first reconcile() transitioning an outcome_unknown outbox row (ADR-34)."""
+    rec = target.rec
+    with state.begin_read() as ro:
+        ob = ro.connectors.get_outbox_by_key(idempotency_key)
+    if ob is None or ob.connector_id != rec.connector_id:
+        raise NotFoundError(
+            f"Outbox record for idempotency_key '{idempotency_key}' "
+            f"not found on connector '{rec.name}'."
+        )
+    if ob.state in {"succeeded", "failed"}:
+        return {
+            "outbox_id": ob.outbox_id,
+            "connector": rec.name,
+            "idempotency_key": idempotency_key,
+            "outcome": "already_terminal",
+            "state": ob.state,
+            "external_ref_id": ob.external_ref_id,
+        }
+
+    outcome = await target.adapter.reconcile(
+        target.cfg, idempotency_key, http=target.http, auth=target.auth
+    )
+    if isinstance(outcome, ReconcileUnsupported):
+        if audit is not None:
+            audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action=f"connector.{rec.name}.reconcile",
+                    resource=f"outbox:{ob.outbox_id}",
+                    outcome="denied",
+                    reason_code="reconcile_unsupported",
+                    metadata={"idempotency_key": idempotency_key, "reason": outcome.reason},
+                )
+            )
+        raise PreconditionFailedError(
+            outcome.reason or f"Connector '{rec.name}' does not support reconcile().",
+            hint="Verify external state manually and resolve via Board governance.",
+        )
+
+    new_state, ext_ref, detail = _apply_reconcile_outcome(
+        state=state, ob=ob, outcome=outcome, now_ns=clock.now_ns()
+    )
+    if audit is not None:
+        audit.record(
+            AuditEventInput(
+                actor_id=actor_id,
+                action=f"connector.{rec.name}.reconcile",
+                resource=f"outbox:{ob.outbox_id}",
+                outcome="allowed",
+                reason_code=outcome.kind,
+                metadata={
+                    "idempotency_key": idempotency_key,
+                    "new_state": new_state,
+                    "external_ref_id": ext_ref,
+                },
+            )
+        )
+    return {
+        "outbox_id": ob.outbox_id,
+        "connector": rec.name,
+        "idempotency_key": idempotency_key,
+        "outcome": outcome.kind,
+        "state": new_state,
+        "external_ref_id": ext_ref,
+        "detail": detail,
+    }

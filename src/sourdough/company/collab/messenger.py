@@ -156,6 +156,16 @@ class MessengerService:
             uow.commit()
             return msgs
 
+    def read_history(self, *, channel_id: str, limit: int = 50) -> Sequence[MessageRecord]:
+        """Fetch recent channel messages without advancing any member read cursor."""
+        with self._state.begin_read() as ro:
+            ch = ro.collab.get_channel(channel_id)
+            if ch is None:
+                ch = ro.collab.get_channel_by_name(channel_id.lstrip("#"))
+            if ch is None:
+                raise NotFoundError(f"Channel '{channel_id}' not found.")
+            return ro.collab.list_recent_messages(ch.channel_id, limit=limit)
+
     def read_thread(self, *, thread_root_id: int, limit: int = 50) -> Sequence[MessageRecord]:
         """Fetch a single-level thread (root + direct replies, REQ-COL-02)."""
         with self._state.begin_read() as ro:
