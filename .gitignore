@@ -30,3 +30,6 @@ htmlcov/
 /apps/client/dist/
 /apps/client/.vite/
 /apps/client/vendor/*.tgz
+
+# Async black-box eval run artifacts
+/evals/runs/

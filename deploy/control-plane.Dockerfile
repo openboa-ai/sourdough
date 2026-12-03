@@ -33,6 +33,7 @@ RUN apt-get update \
     && chown -R 1000:1000 /data
 
 COPY --from=builder /opt/venv /opt/venv
+COPY templates /opt/templates
 
 USER 1000:1000
 WORKDIR /data
@@ -40,6 +41,6 @@ WORKDIR /data
 EXPOSE 8000 8080
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
+    CMD python -c "import os, urllib.request; h = os.environ.get('SOURDOUGH_ADMIN_BIND_HOST', '127.0.0.1'); urllib.request.urlopen(f'http://{h}:8080/healthz', timeout=3)"
 
 ENTRYPOINT ["python", "-m", "sourdough.server"]

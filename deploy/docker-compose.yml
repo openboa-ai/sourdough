@@ -60,7 +60,11 @@ services:
     environment:
       SOURDOUGH_INSTANCE_ID: ${SOURDOUGH_INSTANCE_ID:-sourdough-main}
       SOURDOUGH_DATA_DIR: /data
+      SOURDOUGH_SANDBOX_RUNTIME: ${SOURDOUGH_SANDBOX_RUNTIME:-docker}
       SOURDOUGH_DOCKER_PROXY_URL: http://docker-proxy:2375
+      SOURDOUGH_ADMIN_BIND_HOST: control-plane-admin
+      SOURDOUGH_SANDBOX_PROXY_BIND_HOST: control-plane-sandbox
+      SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX: ${SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX:-1}
       DATABASE_URL: ${DATABASE_URL:-}
       NATS_URL: ${NATS_URL:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -71,9 +75,14 @@ services:
       - sourdough_data:/data
       - ${SOURDOUGH_SECRETS_DIR:-./secrets}:/run/secrets:ro
     networks:
-      - sourdough_egress
-      - sourdough_sandbox_internal
-      - sourdough_docker_ctl
+      sourdough_egress:
+        aliases:
+          - control-plane-admin
+      sourdough_sandbox_internal:
+        aliases:
+          - control-plane
+          - control-plane-sandbox
+      sourdough_docker_ctl: {}
     read_only: true
     tmpfs:
       - /tmp:size=128m,noexec,nosuid,nodev
