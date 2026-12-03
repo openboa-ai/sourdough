@@ -1,6 +1,6 @@
 # Development Work Packages & Specification Ownership
 
-Document Class: **Normative Work-Package Map** · [System Specification (`SPEC.md`)](../SPEC.md) · [Core OS Zero-Base Design](core-os-design.md) · [Agent Internal Architecture](agent-design.md) · [Agent Interface & Admin API](interface-design.md) · [External Connectors & Data Sources](connector-design.md) · [Development Roadmap](development-roadmap.md) · [Implementation Architecture](implementation-architecture.md) · [Code Standards](code-standards.md)
+Document Class: **Normative Work-Package Map** · [System Specification (`SPEC.md`)](../SPEC.md) · [Core OS Zero-Base Design](core-os-design.md) · [Agent Internal Architecture](agent-design.md) · [Agent Interface & Admin API](interface-design.md) · [External Connectors & Data Sources](connector-design.md) · [AI-Native SDLC & Evals](eval-design.md) · [Development Roadmap](development-roadmap.md) · [Implementation Architecture](implementation-architecture.md) · [Code Standards](code-standards.md)
 
 Each work package below maps concrete, single-slice PR deliverables to its authoritative specification and verification oracle.
 
@@ -42,10 +42,10 @@ Each work package below maps concrete, single-slice PR deliverables to its autho
 
 ---
 
-## Phase 2 · Live Isolated Canaries & Shared Company Collaboration
+## Phase 2 · Live Isolated Canaries, Shared Collaboration & Async `evals/` MVE
 
-- **Governing Spec:** [SPEC.md §8, §10](../SPEC.md#10-falsifiable-qualification-matrix--phased-delivery) · [Shift Protocol §5](shift-protocol.md#5-qualification-ladder)
-- **Deliverables:** Multi-agent `work/<id>/<slug>` collaboration in `/repo` with employee Git authorship, native `pre-receive` path enforcement, `ActionGateway`-gated `company.publish` (`propose`/`merge` on `LocalGitRepoStore` & PR/CI on `GitHubRepoStore`) + `company.status`, co-located two-instance `docker-compose.yml` live `OpenShell` / `Docker` canary suite (verifying TCP denial from Plane 2 to `:8080` and `403` sibling write denial), and lightweight-tier live model continuity check.
+- **Governing Spec:** [SPEC.md §8, §10](../SPEC.md#10-falsifiable-qualification-matrix--phased-delivery) · [AI-Native SDLC & Evals](eval-design.md) · [Shift Protocol §5](shift-protocol.md#5-qualification-ladder)
+- **Deliverables:** Multi-agent `work/<id>/<slug>` collaboration in `/repo` with employee Git authorship, native `pre-receive` path enforcement, `ActionGateway`-gated `company.publish` (`propose`/`merge` on `LocalGitRepoStore` & PR/CI on `GitHubRepoStore`) + `company.status`, co-located two-instance `docker-compose.yml` live `OpenShell` / `Docker` canary suite (verifying TCP denial from Plane 2 to `:8080` and `403` sibling write denial), lightweight-tier live model continuity check, and the lean non-blocking black-box `evals/` MVE (`0` `src/sourdough/` imports: 3–5 crisp binary scenarios + `evals/simulators/` + `--max-cost-usd`/`--max-turns` caps + `report.json`).
 
 ---
 

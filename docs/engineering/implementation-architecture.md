@@ -1,6 +1,6 @@
 # Implementation Architecture
 
-Document Class: **Normative Implementation Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Core OS Zero-Base Design](core-os-design.md) · [Agent Internal Architecture](agent-design.md) · [Agent Interface & Admin API](interface-design.md) · [External Connectors & Data Sources](connector-design.md) · [Architecture Overview](../architecture.md) · [Code Standards](code-standards.md) · [Glossary](../glossary.md)
+Document Class: **Normative Implementation Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Core OS Zero-Base Design](core-os-design.md) · [Agent Internal Architecture](agent-design.md) · [Agent Interface & Admin API](interface-design.md) · [External Connectors & Data Sources](connector-design.md) · [AI-Native SDLC & Evals](eval-design.md) · [Architecture Overview](../architecture.md) · [Code Standards](code-standards.md) · [Glossary](../glossary.md)
 
 This document maps [SPEC.md](../SPEC.md), [core-os-design.md](core-os-design.md), [agent-design.md](agent-design.md), and [interface-design.md](interface-design.md) onto Sourdough's strict Dependency Inversion (DIP) Python package topology, immutable OCI packaging layout (`deploy/`), hash-locked supply-chain dependencies, and storage transaction rules.
 
@@ -72,11 +72,12 @@ sourdough/
 │   └── server.py / cli.py                # Tier 2: Single Composition Root (server.py) & thin operator CLI (cli.py talking strictly to :8080 / control.sock)
 ├── templates/founding/                   # External Role-Free Day-0 Starter Bundle (team.yaml + starter CHARTER/AGENTS/agents/{ceo,finance}; never duplicated in live /repo)
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; external widgets under src/external/)
-└── tests/
-    ├── fakes/                            # Test-only doubles (FakeSandboxRuntime, FakeEventTransport, fake SDK clients — MUST NOT be imported by src/)
-    ├── contracts/                        # Shared Contract Test Suites for all 5 Ports + ConnectorAdapter (StateStore, SecretStore, SandboxRuntime, RepoStore, EventTransport, ConnectorAdapter)
-    ├── unit/                             # Deterministic offline unit suite + AST import-boundary guard (test_architecture.py)
-    └── flows/                            # Connected end-to-end pytest flow suites
+├── tests/
+│   ├── fakes/                            # Test-only doubles (FakeSandboxRuntime, FakeEventTransport, fake SDK clients — MUST NOT be imported by src/)
+│   ├── contracts/                        # Shared Contract Test Suites for all 5 Ports + ConnectorAdapter (StateStore, SecretStore, SandboxRuntime, RepoStore, EventTransport, ConnectorAdapter)
+│   ├── unit/                             # Deterministic offline unit suite + AST import-boundary guard (test_architecture.py)
+│   └── flows/                            # Connected end-to-end pytest flow suites
+└── evals/                                # Phase 2 external black-box async North-Star eval workbench (0 imports from src/sourdough/; simulators/, scenarios/, runs/report.json; never PR-blocking)
 ```
 
 ---
@@ -93,7 +94,8 @@ All package import boundaries below MUST be enforced automatically in CI (`tests
 | `agent/` | `foundation/` (excluding `foundation/storage/` and `foundation/contracts/secrets`) | `sdk/`, `runtime/`, `company/`, `external/`, `server`, `cli`, `sqlite3`, `sqlalchemy`, `SecretStore`, ambient host paths |
 | `company/` | `foundation/` (excluding `foundation/storage/`), `croniter` | `sdk/`, `runtime/`, `agent/`, **`external/` (100% prohibited)**, `server`, `cli`, `sqlite3`, `sqlalchemy`, hardcoded domain logic, direct sandbox/Git/MQ-broker/external-service SDK imports |
 | `external/` | `foundation/contracts/connector`, `foundation/errors`, `pydantic`, lazy optional protocol SDKs (e.g., `mcp` extra) | `sdk/`, `runtime/`, `agent/`, **`company/` (100% prohibited)**, `server`, `cli`, raw unguarded `httpx` outbound sockets (MUST use injected SSRF-enforcing `HttpClient`), `SecretStore`, `MaskedSecret`, `sqlite3`, `sqlalchemy` |
-| `server`, `cli` | `server.py`: all tiers + `importlib.metadata.entry_points("sourdough.connectors")`; `cli.py`: `:8080` Admin HTTP / `control.sock` client only (zero direct writable SQLite connections, `REQ-API-08`) | Business authorization decisions, hardcoded deployment-environment mode switches, ambient host directories |
+| `server`, `cli` | `server.py`: all tiers + `importlib.metadata.entry_points("sourdough.connectors")`; `cli.py`: `:8080` Admin HTTP / `control.sock` client only (zero direct writable SQLite connections, `REQ-API-08`) | Business authorization decisions, hardcoded deployment-environment mode switches, ambient host directories, `evals/` |
+| `evals/` | Python stdlib, HTTP/CLI test helpers, loopback service simulators (`evals/simulators/`) interacting strictly via public CLI / `:8080` Admin API / Git / read-only DB inspection (`REQ-EVAL-01`) | **Any `src/sourdough/` import (100% prohibited)**; conversely `src/sourdough/` MUST NEVER import `evals/` |
 
 ---
 

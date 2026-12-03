@@ -42,7 +42,7 @@ Every document and API MUST preserve the vocabulary boundary defined in [Glossar
 
 - **Flat, Authoritative Canonical Suite:** Start from the [Documentation Index](README.md):
   - `docs/`: Top-level product intent, master system specification (`SPEC.md`), architecture summary, glossary, and conventions.
-  - `docs/engineering/`: Core Company OS design (`core-os-design.md`), agent internal architecture (`agent-design.md`), agent interface & Admin API (`interface-design.md`), external connectors & data sources (`connector-design.md`), package & dependency architecture (`implementation-architecture.md`), Shift protocol (`shift-protocol.md`), code & CI standards (`code-standards.md`), delivery lifecycle (`lifecycle.md`), roadmap (`development-roadmap.md`), and work packages (`work-packages.md`).
+  - `docs/engineering/`: Core Company OS design (`core-os-design.md`), agent internal architecture (`agent-design.md`), agent interface & Admin API (`interface-design.md`), external connectors & data sources (`connector-design.md`), AI-native SDLC verification & North-Star evaluation (`eval-design.md`), package & dependency architecture (`implementation-architecture.md`), Shift protocol (`shift-protocol.md`), code & CI standards (`code-standards.md`), delivery lifecycle (`lifecycle.md`), roadmap (`development-roadmap.md`), and work packages (`work-packages.md`).
   - Future change specs live under `docs/engineering/<change>/spec.md`, strictly referencing master contracts by link without duplicating schemas or introducing domain coupling into Core.
   - Domain-specific example configurations or compose overlays live outside Core `docs/` (e.g., `examples/`).
 
