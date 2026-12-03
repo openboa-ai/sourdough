@@ -1,0 +1,296 @@
+"""Port 2 default LocalGitRepoStore backed by Plane 1 bare /data/repo.git + pre-receive gate."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import Mapping, Sequence
+
+from sourdough.foundation.contracts.repos import (
+    PublishRequest,
+    PublishResult,
+    RepoCommit,
+    RepoFileEntry,
+    UpstreamAuth,
+)
+from sourdough.foundation.errors import (
+    NotFoundError,
+    PolicyDeniedError,
+    PreconditionFailedError,
+    ValidationFailedError,
+)
+from sourdough.runtime.repos.pre_receive import render_pre_receive_hook, touches_tier3_paths
+
+
+class LocalGitRepoStore:
+    """Zero-friction Plane 1 bare Git repository store (ADR-22; zero host mounts in Plane 2)."""
+
+    backend_name = "local"
+
+    def __init__(self, bare_repo_path: pathlib.Path, *, default_branch: str = "main") -> None:
+        self.bare_repo_path = bare_repo_path
+        self.default_branch = default_branch
+        self.repo_write_lock = threading.Lock()
+
+    def _git(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: pathlib.Path | None = None,
+        env_extra: Mapping[str, str] | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env_extra or {})}
+        return subprocess.run(
+            ["git", *args],
+            cwd=self.bare_repo_path if cwd is None else cwd,
+            env=env,
+            capture_output=True,
+            check=check,
+        )
+
+    def _install_pre_receive_hook(self) -> None:
+        hook_path = self.bare_repo_path / "hooks" / "pre-receive"
+        hook_path.parent.mkdir(parents=True, exist_ok=True)
+        hook_path.write_text(render_pre_receive_hook(sys.executable), encoding="utf-8")
+        os.chmod(hook_path, 0o755)
+
+    def _commit_and_push(
+        self,
+        wt: pathlib.Path,
+        *,
+        author_name: str,
+        author_email: str,
+        message: str,
+        allow_empty: bool = False,
+    ) -> str:
+        cmd = ["-c", f"user.name={author_name}", "-c", f"user.email={author_email}", "commit"]
+        if allow_empty:
+            cmd.append("--allow-empty")
+        cmd.extend(["-m", message])
+        self._git(cmd, cwd=wt)
+        self._git(
+            ["push", "origin", self.default_branch],
+            cwd=wt,
+            env_extra={"SOURDOUGH_BYPASS_HOOK": "1"},
+        )
+        return self._git(["rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8").strip()
+
+    def is_available(self) -> tuple[bool, str | None]:
+        if shutil.which("git") is None:
+            return False, "git binary not found in PATH."
+        return True, None
+
+    def resolve_upstream_auth(self) -> UpstreamAuth | None:
+        return None
+
+    def ensure_repo(
+        self,
+        *,
+        initial_files: Mapping[str, bytes] | None = None,
+        author_name: str = "Sourdough Control Plane",
+        author_email: str = "system@sourdough.local",
+    ) -> str:
+        with self.repo_write_lock:
+            if not (self.bare_repo_path / "HEAD").exists():
+                self.bare_repo_path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self._git(["init", "--bare", f"--initial-branch={self.default_branch}"])
+                self._git(["config", "http.receivepack", "true"])
+            self._install_pre_receive_hook()
+
+            head = self._git(["rev-parse", "--verify", self.default_branch], check=False)
+            if head.returncode == 0:
+                return head.stdout.decode("utf-8").strip()
+
+            files = dict(initial_files or {"CHARTER.md": b"# Company Charter\n"})
+            with tempfile.TemporaryDirectory() as tmp:
+                wt = pathlib.Path(tmp) / "init"
+                self._git(["clone", str(self.bare_repo_path), str(wt)], cwd=pathlib.Path(tmp))
+                self._git(["checkout", "-b", self.default_branch], cwd=wt)
+                for rel_path, content in sorted(files.items()):
+                    dest = wt / rel_path
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(content)
+                self._git(["add", "."], cwd=wt)
+                return self._commit_and_push(
+                    wt,
+                    author_name=author_name,
+                    author_email=author_email,
+                    message="chore(repo): initialize company repository",
+                )
+
+    def list_files(self, *, ref: str = "main", prefix: str = "") -> Sequence[RepoFileEntry]:
+        args = ["ls-tree", "-r", "-l", ref]
+        if prefix:
+            args.append(prefix.strip("/"))
+        res = self._git(args, check=False)
+        if res.returncode != 0:
+            return ()
+        entries: list[RepoFileEntry] = []
+        for line in res.stdout.decode("utf-8").splitlines():
+            meta, _, path = line.partition("\t")
+            parts = meta.split()
+            if len(parts) >= 4 and path:
+                size = int(parts[3]) if parts[3].isdigit() else 0
+                entries.append(RepoFileEntry(path=path, kind="file", size_bytes=size))
+        return entries
+
+    def read_file(self, path: str, *, ref: str = "main") -> bytes:
+        clean = path.lstrip("/")
+        res = self._git(["show", f"{ref}:{clean}"], check=False)
+        if res.returncode != 0:
+            raise NotFoundError(f"File '{clean}' not found at ref '{ref}'.")
+        return res.stdout
+
+    def log(self, *, ref: str = "main", path: str = "", limit: int = 20) -> Sequence[RepoCommit]:
+        fmt = "%H%x1f%an%x1f%ae%x1f%at%x1f%s"
+        args = ["log", f"-n{max(1, min(limit, 100))}", f"--format={fmt}", ref]
+        if path:
+            args.extend(["--", path.lstrip("/")])
+        res = self._git(args, check=False)
+        if res.returncode != 0:
+            return ()
+        commits: list[RepoCommit] = []
+        for line in res.stdout.decode("utf-8").splitlines():
+            parts = line.split("\x1f")
+            if len(parts) == 5:
+                commits.append(
+                    RepoCommit(
+                        sha=parts[0],
+                        author_name=parts[1],
+                        author_email=parts[2],
+                        timestamp_ns=int(parts[3]) * 1_000_000_000,
+                        subject=parts[4],
+                    )
+                )
+        return commits
+
+    def diff(self, base_ref: str, head_ref: str, *, path: str = "") -> str:
+        args = ["diff", f"{base_ref}..{head_ref}"]
+        if path:
+            args.extend(["--", path.lstrip("/")])
+        res = self._git(args, check=False)
+        if res.returncode != 0:
+            raise NotFoundError(f"Could not compute diff for '{base_ref}..{head_ref}'.")
+        return res.stdout.decode("utf-8", errors="replace")
+
+    def rollback(
+        self,
+        *,
+        path_prefix: str,
+        target_sha: str,
+        actor_name: str,
+        actor_email: str,
+        reason: str = "",
+    ) -> str:
+        clean = path_prefix.strip("/")
+        if not clean:
+            raise ValidationFailedError("rollback requires a non-empty path_prefix.")
+        with self.repo_write_lock, tempfile.TemporaryDirectory() as tmp:
+            wt = pathlib.Path(tmp) / "rb"
+            self._git(
+                ["clone", "--branch", self.default_branch, str(self.bare_repo_path), str(wt)],
+                cwd=pathlib.Path(tmp),
+            )
+            if (
+                self._git(["checkout", target_sha, "--", clean], cwd=wt, check=False).returncode
+                != 0
+            ):
+                raise NotFoundError(f"Rollback target '{target_sha}' or path '{clean}' not found.")
+            self._git(["add", clean], cwd=wt)
+            msg = f"revert(repo): rollback {clean} to {target_sha[:8]}"
+            if reason:
+                msg = f"{msg} ({reason})"
+            return self._commit_and_push(
+                wt,
+                author_name=actor_name,
+                author_email=actor_email,
+                message=msg,
+                allow_empty=True,
+            )
+
+    def publish_change(self, request: PublishRequest) -> PublishResult:
+        if not request.branch.startswith("work/"):
+            raise ValidationFailedError(f"Branch '{request.branch}' must start with 'work/<id>/'.")
+        if (
+            self._git(
+                ["rev-parse", "--verify", f"refs/heads/{request.branch}"], check=False
+            ).returncode
+            != 0
+        ):
+            raise NotFoundError(f"Feature branch '{request.branch}' does not exist.")
+
+        changed_raw = self._git(
+            ["diff", "--name-only", f"{self.default_branch}..{request.branch}"]
+        ).stdout.decode("utf-8")
+        changed_files = tuple(p for p in changed_raw.splitlines() if p)
+        if not changed_files:
+            raise PreconditionFailedError(f"Branch '{request.branch}' has no diff against main.")
+
+        parts = request.branch.split("/")
+        branch_owner = f"agent:{parts[1]}" if len(parts) >= 2 else ""
+        if (
+            request.mode == "merge"
+            and touches_tier3_paths(changed_files)
+            and request.actor_id == branch_owner
+        ):
+            raise PolicyDeniedError(
+                "Self-merge is prohibited on Tier 3 files "
+                "(CHARTER.md, AGENTS.md, .agents/skills/).",
+                hint=(
+                    "Request an independent peer reviewer or Board "
+                    "to run company.publish(mode='merge')."
+                ),
+            )
+        if request.dry_run or request.mode == "propose":
+            return PublishResult(
+                status="dry_run" if request.dry_run else "proposed",
+                branch=request.branch,
+                base_branch=self.default_branch,
+                changed_files=changed_files,
+            )
+
+        with self.repo_write_lock, tempfile.TemporaryDirectory() as tmp:
+            wt = pathlib.Path(tmp) / "merge"
+            self._git(
+                ["clone", "--branch", self.default_branch, str(self.bare_repo_path), str(wt)],
+                cwd=pathlib.Path(tmp),
+            )
+            merge = self._git(
+                [
+                    "-c",
+                    f"user.name={request.actor_id}",
+                    "-c",
+                    "user.email=reviewer@sourdough.local",
+                    "merge",
+                    "--no-ff",
+                    f"origin/{request.branch}",
+                    "-m",
+                    request.title or f"merge: {request.branch}",
+                ],
+                cwd=wt,
+                check=False,
+            )
+            if merge.returncode != 0:
+                raise PreconditionFailedError(
+                    f"Merge conflict merging '{request.branch}' into '{self.default_branch}'.",
+                    hint="Rebase the feature branch onto main before retrying company.publish.",
+                )
+            self._git(
+                ["push", "origin", self.default_branch],
+                cwd=wt,
+                env_extra={"SOURDOUGH_BYPASS_HOOK": "1"},
+            )
+            sha = self._git(["rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8").strip()
+            return PublishResult(
+                status="merged",
+                branch=request.branch,
+                base_branch=self.default_branch,
+                commit_sha=sha,
+                changed_files=changed_files,
+            )
