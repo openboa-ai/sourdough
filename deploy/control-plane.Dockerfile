@@ -22,14 +22,17 @@ FROM python:3.14.2-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
-    SOURDOUGH_DATA_DIR="/data"
+    SOURDOUGH_DATA_DIR="/data" \
+    SOURDOUGH_HOOKS_PATH="/opt/sourdough-hooks"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 sourdough \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/sh sourdough \
-    && mkdir -p /data /run/secrets \
+    && mkdir -p /data /run/secrets /opt/sourdough-hooks \
+    && printf '#!/opt/venv/bin/python\nimport sys\nfrom sourdough.runtime.repos.pre_receive import run_hook_from_stdin\nsys.exit(run_hook_from_stdin())\n' > /opt/sourdough-hooks/pre-receive \
+    && chmod 0755 /opt/sourdough-hooks/pre-receive \
     && chown -R 1000:1000 /data
 
 COPY --from=builder /opt/venv /opt/venv

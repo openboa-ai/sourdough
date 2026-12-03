@@ -1,0 +1,116 @@
+"""Background Control Plane orchestration loop (EventRouter + Timers + Shift Dispatcher)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from sourdough.company.dispatcher import CompanyDispatcher, DispatchOutcome
+from sourdough.company.events import EventRouter
+from sourdough.company.gateway import ActionGateway
+from sourdough.company.scheduler import TimerScheduler
+from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.events import ConsumerHandle, EventTransport
+from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.types import Clock, SystemClock
+from sourdough.foundation.telemetry import get_logger
+
+
+@dataclass(frozen=True, slots=True)
+class OrchestratorDeps:
+    """Bounded dependencies wired into ControlPlaneOrchestrator."""
+
+    state: StateStore
+    config_provider: Callable[[], RuntimeConfig]
+    events: EventTransport
+    event_router: EventRouter
+    timers: TimerScheduler
+    dispatcher: CompanyDispatcher
+    gateway: ActionGateway
+    clock: Clock | None = None
+    poll_interval_seconds: float = 0.25
+
+
+class ControlPlaneOrchestrator:
+    """Runs EventRouter consumer, TimerScheduler ticks, and bounded per-agent Shift dispatch."""
+
+    def __init__(self, deps: OrchestratorDeps) -> None:
+        self._deps = deps
+        self._clock: Clock = deps.clock or SystemClock()
+        self._logger = get_logger("sourdough.orchestrator")
+        self._in_flight: dict[str, asyncio.Task[DispatchOutcome]] = {}
+
+    async def _run_agent_shift(self, agent_id: str) -> DispatchOutcome:
+        try:
+            descriptors = await self._deps.gateway.list_actions(f"agent:{agent_id}")
+            authorized = tuple(d.name for d in descriptors)
+            outcome = await self._deps.dispatcher.dispatch_agent(
+                agent_id,
+                authorized_actions=authorized,
+            )
+            if outcome.dispatched:
+                self._logger.info(
+                    "shift_completed",
+                    agent_id=agent_id,
+                    shift_id=outcome.shift_id,
+                    status=outcome.result.status if outcome.result else "unknown",
+                )
+        except Exception as exc:
+            self._logger.exception("shift_dispatch_error", agent_id=agent_id, error=str(exc))
+            return DispatchOutcome(dispatched=False, reason=f"error:{exc}")
+        else:
+            return outcome
+        finally:
+            self._in_flight.pop(agent_id, None)
+
+    async def tick_once(self) -> list[str]:
+        """Fire due timers and schedule shifts for active agents with queued due inbox rows."""
+        await self._deps.timers.tick()
+        cfg = self._deps.config_provider()
+        capacity = max(0, cfg.company.max_parallel_agents - len(self._in_flight))
+        if capacity <= 0:
+            return []
+
+        now_ns = self._clock.now_ns()
+        with self._deps.state.begin_read() as ro:
+            due_agents = list(ro.scheduler.list_due_agent_ids(now_ns=now_ns, limit=capacity + 4))
+
+        launched: list[str] = []
+        for agent_id in due_agents:
+            if agent_id in self._in_flight:
+                continue
+            if len(self._in_flight) >= cfg.company.max_parallel_agents:
+                break
+            self._in_flight[agent_id] = asyncio.create_task(
+                self._run_agent_shift(agent_id), name=f"shift-{agent_id}"
+            )
+            launched.append(agent_id)
+        return launched
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        """Run the EventRouter consumer and periodic scheduler/dispatch loop until stopped."""
+        consumer: ConsumerHandle = await self._deps.event_router.start_consumer(
+            self._deps.events, consumer_name="sourdough-router"
+        )
+        try:
+            while not stop_event.is_set():
+                try:
+                    await self.tick_once()
+                except Exception as exc:
+                    self._logger.exception("orchestrator_tick_error", error=str(exc))
+                try:
+                    await asyncio.wait_for(
+                        stop_event.wait(), timeout=self._deps.poll_interval_seconds
+                    )
+                except TimeoutError:
+                    continue
+        finally:
+            await consumer.stop()
+            tasks = list(self._in_flight.values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                with contextlib.suppress(Exception):
+                    await asyncio.gather(*tasks, return_exceptions=True)

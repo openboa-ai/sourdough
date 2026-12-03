@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
-import io
-import posixpath
-import tarfile
 import threading
 import time
 from typing import Any
@@ -19,16 +17,22 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxSpec,
 )
 from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.runtime.sandbox.docker_http import HttpDockerClient
 
+_AGENT_UID = 1000
+_AGENT_GID = 1000
+_WRITE_CHUNK_BYTES = 48 * 1024
 
-def _make_single_file_tar(filename: str, content: bytes) -> bytes:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as archive:
-        info = tarfile.TarInfo(name=filename)
-        info.size = len(content)
-        info.mode = 0o600
-        archive.addfile(info, io.BytesIO(content))
-    return buf.getvalue()
+_WRITE_CHUNK_PY = (
+    "import base64,os,pathlib,sys;"
+    "p=pathlib.Path(sys.argv[1]);"
+    "p.parent.mkdir(parents=True,exist_ok=True);"
+    "mode='wb' if sys.argv[2]=='0' else 'ab';"
+    "tmp=p.with_name(p.name+'.sd_tmp');"
+    "open(tmp,mode).write(base64.b64decode(sys.argv[3]));"
+    "os.chmod(tmp,0o600);"
+    "(os.replace(tmp,p) if sys.argv[4]=='1' else None)"
+)
 
 
 class _DockerExecHandle:
@@ -130,11 +134,8 @@ class DockerSandboxRuntime:
             return self._injected_client
         try:
             docker_mod = importlib.import_module("docker")
-        except ModuleNotFoundError as exc:
-            raise DomainRefused(
-                "Docker extra is not installed.",
-                hint="Install optional extra: pip install 'sourdough[docker]'.",
-            ) from exc
+        except ModuleNotFoundError:
+            return HttpDockerClient(base_url=self._socket_proxy_url)
         return docker_mod.DockerClient(base_url=self._socket_proxy_url)
 
     def capabilities(self) -> SandboxCapabilities:
@@ -223,8 +224,11 @@ class DockerSandboxRuntime:
             mem_limit=f"{limits.memory_mb}m",
             nano_cpus=int(limits.cpu_cores * 1_000_000_000),
             tmpfs={
-                "/tmp": f"rw,noexec,nosuid,nodev,size={limits.disk_mb}m",
-                "/repo": f"rw,nosuid,nodev,size={limits.disk_mb}m",
+                "/tmp": f"rw,noexec,nosuid,nodev,mode=1777,size={limits.disk_mb}m",
+                "/repo": (
+                    f"rw,nosuid,nodev,uid={_AGENT_UID},gid={_AGENT_GID},size={limits.disk_mb}m"
+                ),
+                "/home/agent": f"rw,nosuid,nodev,uid={_AGENT_UID},gid={_AGENT_GID},size=256m",
             },
             labels=labels,
         )
@@ -242,11 +246,28 @@ class DockerSandboxRuntime:
             raise ValidationFailedError("sandbox_path must be an absolute path inside the sandbox.")
         cli = self._client()
         container = cli.containers.get(handle.sandbox_id)
-        directory = posixpath.dirname(sandbox_path)
-        filename = posixpath.basename(sandbox_path)
-        container.exec_run(["mkdir", "-p", directory])
-        archive = _make_single_file_tar(filename, content)
-        container.put_archive(directory, archive)
+        chunks = [
+            content[i : i + _WRITE_CHUNK_BYTES] for i in range(0, len(content), _WRITE_CHUNK_BYTES)
+        ] or [b""]
+        last_idx = len(chunks) - 1
+        for idx, chunk in enumerate(chunks):
+            b64 = base64.b64encode(chunk).decode("ascii")
+            rc, out = container.exec_run(
+                [
+                    "python3",
+                    "-c",
+                    _WRITE_CHUNK_PY,
+                    sandbox_path,
+                    "0" if idx == 0 else "1",
+                    b64,
+                    "1" if idx == last_idx else "0",
+                ]
+            )
+            if rc != 0:
+                detail = out.decode("utf-8", errors="replace") if isinstance(out, bytes) else ""
+                raise DomainRefused(
+                    f"Sandbox write_file failed for '{sandbox_path}' (rc={rc}): {detail}"
+                )
 
     def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> _DockerExecHandle:
         cli = self._client()

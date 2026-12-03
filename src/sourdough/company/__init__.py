@@ -52,6 +52,7 @@ from sourdough.company.ledger import (
     compute_api_cost_minor,
     deterministic_external_idempotency_key,
 )
+from sourdough.company.loop import ControlPlaneOrchestrator, OrchestratorDeps
 from sourdough.company.pause import OperationalPauseService, PauseHooks
 from sourdough.company.scheduler import (
     ClaimedShiftBatch,
@@ -79,6 +80,7 @@ __all__ = [
     "CompanyDispatcher",
     "ConnectorService",
     "ConnectorServiceHooks",
+    "ControlPlaneOrchestrator",
     "CoreCatalogDeps",
     "CreateWorkInput",
     "DispatchOutcome",
@@ -91,6 +93,7 @@ __all__ = [
     "LedgerService",
     "MessengerService",
     "OperationalPauseService",
+    "OrchestratorDeps",
     "PauseHooks",
     "PinnedSsrfHttpClient",
     "PolicyService",

@@ -68,8 +68,10 @@ class _UsageTotals:
 def _extract_tokens(payload: Any) -> tuple[str, int, int, int, int]:
     if not isinstance(payload, dict):
         return "unknown", 0, 0, 0, 0
-    model = str(payload.get("model") or "unknown")
-    usage = payload.get("usage") or payload.get("usageMetadata")
+    raw_resp = payload.get("response")
+    inner: dict[str, Any] = raw_resp if isinstance(raw_resp, dict) else payload
+    model = str(inner.get("model") or payload.get("model") or "unknown")
+    usage = inner.get("usage") or inner.get("usageMetadata") or payload.get("usage")
     if not isinstance(usage, dict):
         return model, 0, 0, 0, 0
     in_tok = int(
@@ -89,6 +91,32 @@ def _extract_tokens(payload: Any) -> tuple[str, int, int, int, int]:
     return model, in_tok, out_tok, cached, reasoning
 
 
+def _extract_tokens_from_body(body: bytes) -> tuple[str, int, int, int, int] | None:
+    text = body.decode("utf-8", errors="ignore").strip()
+    if not text:
+        return None
+    try:
+        return _extract_tokens(json.loads(text))
+    except json.JSONDecodeError:
+        pass
+    # SSE stream fallback: scan data: JSON frames for the final usage summary.
+    best: tuple[str, int, int, int, int] | None = None
+    for line in text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        chunk = line[5:].strip()
+        if not chunk or chunk == "[DONE]":
+            continue
+        try:
+            parsed = json.loads(chunk)
+        except json.JSONDecodeError:
+            continue
+        candidate = _extract_tokens(parsed)
+        if candidate[1] or candidate[2] or best is None:
+            best = candidate
+    return best
+
+
 class LlmProxyService:
     """Transparent Plane 1 LLM Proxy normalizing auth headers and serializing OAuth refreshes."""
 
@@ -100,8 +128,10 @@ class LlmProxyService:
         usage_sink: UsageSink | None = None,
         http_client: httpx.AsyncClient | None = None,
         oauth_refresher: Callable[[str], Awaitable[str]] | None = None,
+        endpoint_resolver: Callable[[str], ProviderEndpoint | None] | None = None,
     ) -> None:
         self._endpoints = dict(endpoints)
+        self._endpoint_resolver = endpoint_resolver
         self._secrets = secret_store
         self._usage_sink = usage_sink
         self._http = http_client
@@ -109,6 +139,13 @@ class LlmProxyService:
         self._oauth_locks: dict[str, asyncio.Lock] = {}
         self._oauth_cache: dict[str, str] = {}
         self._shift_usage: dict[tuple[str, str, str, BillingMode], _UsageTotals] = {}
+
+    def _resolve_endpoint(self, provider: str) -> ProviderEndpoint | None:
+        if self._endpoint_resolver is not None:
+            resolved = self._endpoint_resolver(provider)
+            if resolved is not None:
+                return resolved
+        return self._endpoints.get(provider)
 
     async def _resolve_credential(self, endpoint: ProviderEndpoint, *, force_refresh: bool) -> str:
         if not force_refresh and endpoint.provider in self._oauth_cache:
@@ -129,11 +166,10 @@ class LlmProxyService:
         endpoint: ProviderEndpoint,
         body: bytes,
     ) -> None:
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-        except UnicodeDecodeError, json.JSONDecodeError:
+        extracted = _extract_tokens_from_body(body)
+        if extracted is None:
             return
-        model, in_tok, out_tok, cached, reasoning = _extract_tokens(parsed)
+        model, in_tok, out_tok, cached, reasoning = extracted
         key = (shift_id, endpoint.provider, model, endpoint.billing_mode)
         totals = self._shift_usage.get(key)
         if totals is None:
@@ -183,7 +219,7 @@ class LlmProxyService:
         try:
             principal = authenticate_shift(request, tokens, pause_guard)
             provider = str(request.path_params["provider"])
-            endpoint = self._endpoints.get(provider)
+            endpoint = self._resolve_endpoint(provider)
             if endpoint is None:
                 raise NotFoundError(f"LLM proxy provider '{provider}' is not configured.")
             subpath = str(request.path_params.get("path", "")).lstrip("/")

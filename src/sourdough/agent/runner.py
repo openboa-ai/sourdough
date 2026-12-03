@@ -21,6 +21,7 @@ from sourdough.foundation.contracts.execution import (
 )
 from sourdough.foundation.contracts.sandbox import (
     ExecHandle,
+    ExecResult,
     RepoMountSpec,
     SandboxHandle,
     SandboxRuntime,
@@ -153,7 +154,11 @@ class AgentShiftRunner:
             self._cleanup_prompt(handle, prompt_path)
 
         return self._finalize(
-            shift, handle, repo_before, exec_res.exit_code, exec_res.timed_out, cancel_ev.is_set()
+            shift,
+            handle,
+            repo_before,
+            exec_res,
+            cancel_ev.is_set(),
         )
 
     def _cleanup_prompt(self, handle: SandboxHandle, prompt_path: str) -> None:
@@ -167,8 +172,7 @@ class AgentShiftRunner:
         shift: ShiftExecutionInput,
         handle: SandboxHandle,
         repo_before: str,
-        exit_code: int,
-        timed_out: bool,
+        exec_res: ExecResult,
         interrupted: bool,
     ) -> ShiftExecutionResult:
         if interrupted:
@@ -179,7 +183,7 @@ class AgentShiftRunner:
                 repo_before_sha=repo_before,
                 repo_after_sha=repo_before,
             )
-        elif timed_out:
+        elif exec_res.timed_out:
             result = ShiftExecutionResult(
                 shift_id=shift.shift_id,
                 status="timed_out",
@@ -188,14 +192,14 @@ class AgentShiftRunner:
                 repo_after_sha=repo_before,
                 error_code="shift_timeout",
             )
-        elif exit_code != 0:
+        elif exec_res.exit_code != 0:
             result = ShiftExecutionResult(
                 shift_id=shift.shift_id,
                 status="failed",
                 sandbox_id=handle.sandbox_id,
                 repo_before_sha=repo_before,
                 repo_after_sha=repo_before,
-                error_code=f"exit_{exit_code}",
+                error_code=f"exit_{exec_res.exit_code}",
             )
         else:
             push = self._git_push(
@@ -223,7 +227,12 @@ class AgentShiftRunner:
                 agent_id=shift.agent_id,
                 occurred_at_ns=self._clock.now_ns(),
                 kind="shift_end",
-                data={"status": result.status, "no_op": result.no_op},
+                data={
+                    "status": result.status,
+                    "no_op": result.no_op,
+                    "stdout_tail": exec_res.stdout.decode("utf-8", errors="replace")[-4096:],
+                    "stderr_tail": exec_res.stderr.decode("utf-8", errors="replace")[-4096:],
+                },
             ),
         )
         self._sandbox.release(handle, destroy=False)

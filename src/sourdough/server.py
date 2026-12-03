@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import pathlib
 import threading
@@ -22,12 +23,14 @@ from sourdough.company import (
     CompanyDispatcher,
     ConnectorService,
     ConnectorServiceHooks,
+    ControlPlaneOrchestrator,
     CoreCatalogDeps,
     DispatcherHooks,
     EventRouter,
     LedgerService,
     MessengerService,
     OperationalPauseService,
+    OrchestratorDeps,
     PauseHooks,
     PolicyService,
     PolicyServiceHooks,
@@ -52,6 +55,7 @@ from sourdough.runtime.proxy import (
     AdminIngressDeps,
     DualListenerServer,
     LlmProxyService,
+    ProviderEndpoint,
     SandboxProxyDeps,
     ShiftTokenRegistry,
     create_admin_ingress_app,
@@ -65,6 +69,12 @@ from sourdough.runtime.repos import (
 )
 from sourdough.runtime.sandbox import create_sandbox_runtime
 from sourdough.runtime.secrets import create_secret_store
+
+_DEFAULT_PROVIDER_META: dict[str, tuple[str, str, str]] = {
+    "openai_codex": ("https://api.openai.com", "Authorization", "Bearer "),
+    "anthropic_claude": ("https://api.anthropic.com", "x-api-key", ""),
+    "google_gemini": ("https://generativelanguage.googleapis.com", "x-goog-api-key", ""),
+}
 
 
 @dataclass
@@ -90,7 +100,35 @@ class ControlPlaneRuntime:
     event_router: EventRouter
     timer_scheduler: TimerScheduler
     dispatcher: CompanyDispatcher
+    orchestrator: ControlPlaneOrchestrator
     server: DualListenerServer
+
+
+def _resolve_llm_endpoint(cfg: RuntimeConfig, provider: str) -> ProviderEndpoint | None:
+    configured = cfg.llm.providers.get(provider)
+    if configured is not None:
+        return ProviderEndpoint(
+            provider=provider,
+            upstream_base_url=configured.upstream_base_url,
+            secret_ref=configured.secret_ref,
+            auth_header=configured.auth_header,
+            auth_prefix=configured.auth_prefix,
+            billing_mode=configured.billing_mode,
+        )
+    defaults = _DEFAULT_PROVIDER_META.get(provider)
+    if defaults is None:
+        return None
+    for profile in cfg.execution_profiles.values():
+        if profile.provider == provider:
+            return ProviderEndpoint(
+                provider=provider,
+                upstream_base_url=defaults[0],
+                secret_ref=profile.secret_ref,
+                auth_header=defaults[1],
+                auth_prefix=defaults[2],
+                billing_mode=profile.billing_mode,
+            )
+    return None
 
 
 def _git_push_adapter(
@@ -112,13 +150,12 @@ def _git_push_adapter(
     )
 
 
-def build_control_plane(
+def _init_ports(
     data_dir: pathlib.Path,
     *,
-    sandbox_override: SandboxRuntime | None = None,
-    require_sandbox_available: bool = True,
-) -> ControlPlaneRuntime:
-    """Assemble the complete Sourdough Control Plane strictly inside data_dir."""
+    sandbox_override: SandboxRuntime | None,
+    require_sandbox_available: bool,
+) -> tuple[ConfigManager, SqlStateStore, SecretStore, RepoStore, SandboxRuntime, EventTransport]:
     config_mgr = ConfigManager(data_dir / "config.json")
     cfg: RuntimeConfig = config_mgr.get().config
     configure_telemetry(
@@ -136,6 +173,22 @@ def build_control_plane(
         cfg.sandbox, require_available=require_sandbox_available
     )
     events = create_event_transport(cfg.events, data_dir=data_dir, database_url=db_url)
+    return config_mgr, state, secrets, repo, sandbox, events
+
+
+def build_control_plane(
+    data_dir: pathlib.Path,
+    *,
+    sandbox_override: SandboxRuntime | None = None,
+    require_sandbox_available: bool = True,
+) -> ControlPlaneRuntime:
+    """Assemble the complete Sourdough Control Plane strictly inside data_dir."""
+    config_mgr, state, secrets, repo, sandbox, events = _init_ports(
+        data_dir,
+        sandbox_override=sandbox_override,
+        require_sandbox_available=require_sandbox_available,
+    )
+    cfg = config_mgr.get().config
     tokens = ShiftTokenRegistry()
     audit = AuditService(state)
     pause = OperationalPauseService(
@@ -186,16 +239,19 @@ def build_control_plane(
     gateway = ActionGateway(
         catalog=catalog, policies=policies, pause=pause, connector_bridge=connectors
     )
-
-    sessions = JsonlSessionStore(data_dir)
     runner = AgentShiftRunner(
         sandbox=sandbox,
         adapter=AcpAdapter(),
-        sessions=sessions,
+        sessions=JsonlSessionStore(data_dir),
         git_pull=lambda rt, h, m, tok: sync_repo_in_sandbox(rt, h, m, shift_token=tok),
         git_push=_git_push_adapter,
     )
-    llm_proxy = LlmProxyService(endpoints={}, secret_store=secrets, usage_sink=ledger)
+    llm_proxy = LlmProxyService(
+        endpoints={},
+        secret_store=secrets,
+        usage_sink=ledger,
+        endpoint_resolver=lambda prov: _resolve_llm_endpoint(_cfg_provider(), prov),
+    )
 
     def _on_shift_settled(shift_id: str) -> None:
         llm_proxy.flush_shift_usage(shift_id)
@@ -213,8 +269,17 @@ def build_control_plane(
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
         ),
     )
-
-    bare_path = data_dir / "repo.git"
+    orchestrator = ControlPlaneOrchestrator(
+        OrchestratorDeps(
+            state=state,
+            config_provider=_cfg_provider,
+            events=events,
+            event_router=event_router,
+            timers=timer_scheduler,
+            dispatcher=company_dispatcher,
+            gateway=gateway,
+        )
+    )
     write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()
     admin_handler = CompanyAdminHandler(
         AdminHandlerDeps(
@@ -234,12 +299,11 @@ def build_control_plane(
             ),
         )
     )
-
     sandbox_app = create_sandbox_proxy_app(
         SandboxProxyDeps(
             tokens=tokens,
             dispatcher=gateway,
-            bare_repo_path=bare_path,
+            bare_repo_path=data_dir / "repo.git",
             repo_write_lock=write_lock,
             pause_guard=pause,
             llm_proxy=llm_proxy,
@@ -280,14 +344,30 @@ def build_control_plane(
         event_router=event_router,
         timer_scheduler=timer_scheduler,
         dispatcher=company_dispatcher,
+        orchestrator=orchestrator,
         server=server,
     )
+
+
+async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bool) -> None:
+    if not run_loop:
+        await runtime.server.serve()
+        return
+    stop_event = asyncio.Event()
+    loop_task = asyncio.create_task(runtime.orchestrator.run(stop_event), name="sourdough-loop")
+    try:
+        await runtime.server.serve()
+    finally:
+        stop_event.set()
+        with contextlib.suppress(Exception):
+            await loop_task
 
 
 def main() -> int:
     """Entry point for `sourdough-server` / `python -m sourdough.server`."""
     data_dir = pathlib.Path(os.environ.get("SOURDOUGH_DATA_DIR", "/data"))
     require_sbx = os.environ.get("SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX", "0") != "1"
+    run_loop = os.environ.get("SOURDOUGH_DISABLE_ORCHESTRATOR", "0") != "1"
     runtime = build_control_plane(data_dir, require_sandbox_available=require_sbx)
     logger = get_logger("sourdough.server")
     reclaimed, report = runtime.dispatcher.startup_reconcile()
@@ -295,9 +375,10 @@ def main() -> int:
         "control_plane_ready",
         reclaimed_shifts=len(reclaimed),
         destroyed_sandboxes=report.destroyed_sandboxes if report else 0,
+        orchestrator_enabled=run_loop,
     )
     try:
-        asyncio.run(runtime.server.serve())
+        asyncio.run(_serve_with_orchestrator(runtime, run_loop=run_loop))
     finally:
         runtime.state.close()
     return 0

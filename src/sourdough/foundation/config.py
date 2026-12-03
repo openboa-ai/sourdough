@@ -151,8 +151,24 @@ class SecretsConfig(_StrictModel):
     )
 
 
+class LlmProviderEndpointConfig(_StrictModel):
+    upstream_base_url: str
+    secret_ref: str
+    auth_header: str = "Authorization"
+    auth_prefix: str = "Bearer "
+    billing_mode: Literal["api_usage", "subscription"] = "api_usage"
+
+    @field_validator("secret_ref")
+    @classmethod
+    def _check_secret_ref(cls, value: str) -> str:
+        return validate_secret_ref(value)
+
+
 class LlmConfig(_StrictModel):
     rate_cards: dict[str, RateCardConfig] = Field(
+        default_factory=dict, json_schema_extra={"reload": "live"}
+    )
+    providers: dict[str, LlmProviderEndpointConfig] = Field(
         default_factory=dict, json_schema_extra={"reload": "live"}
     )
 
@@ -225,10 +241,13 @@ def _collect_env_overrides(environ: Mapping[str, str]) -> dict[str, str]:
     mapping = {
         "SOURDOUGH_INSTANCE_ID": "instance_id",
         "SOURDOUGH_SANDBOX_RUNTIME": "sandbox.runtime",
+        "SOURDOUGH_SANDBOX_IMAGE": "sandbox.image",
         "SOURDOUGH_DOCKER_PROXY_URL": "sandbox.docker.socket_proxy_url",
+        "SOURDOUGH_DOCKER_NETWORK": "sandbox.docker.network_name",
         "SOURDOUGH_SECRETS_BACKEND": "secrets.backend",
         "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "sandbox_proxy.bind_host",
         "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": "sandbox_proxy.bind_port",
+        "SOURDOUGH_SANDBOX_PROXY_ADVERTISED_URL": "sandbox_proxy.advertised_url",
         "SOURDOUGH_ADMIN_BIND_HOST": "admin_ingress.bind_host",
         "SOURDOUGH_ADMIN_BIND_PORT": "admin_ingress.bind_port",
         "NATS_URL": "events.nats.url",
