@@ -321,6 +321,7 @@ def build_control_plane(
         AdminIngressDeps(
             admin=admin_handler,
             admin_ops=admin_handler,
+            connector_admin=admin_handler,
             dispatcher=gateway,
             webhook_ingress=connectors,
         )

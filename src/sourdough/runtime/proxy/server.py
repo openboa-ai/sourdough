@@ -37,6 +37,13 @@ from sourdough.runtime.proxy.admin import (
     handle_status,
     handle_webhook,
 )
+from sourdough.runtime.proxy.admin_connectors import (
+    handle_delete_connector,
+    handle_list_connectors,
+    handle_register_connector,
+    handle_sync_connector,
+    handle_test_connector,
+)
 from sourdough.runtime.proxy.git import handle_git_proxy
 from sourdough.runtime.proxy.llm import LlmProxyService
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
@@ -129,6 +136,31 @@ def create_admin_ingress_app(deps: AdminIngressDeps) -> Starlette:
         Route(
             "/v1/admin/pause/{scope:path}",
             functools.partial(handle_pause_resume, deps=deps),
+            methods=["DELETE"],
+        ),
+        Route(
+            "/v1/admin/connectors",
+            functools.partial(handle_list_connectors, deps=deps),
+            methods=["GET"],
+        ),
+        Route(
+            "/v1/admin/connectors",
+            functools.partial(handle_register_connector, deps=deps),
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/admin/connectors/{name:str}/sync",
+            functools.partial(handle_sync_connector, deps=deps),
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/admin/connectors/{name:str}/test",
+            functools.partial(handle_test_connector, deps=deps),
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/admin/connectors/{name:str}",
+            functools.partial(handle_delete_connector, deps=deps),
             methods=["DELETE"],
         ),
         Route(

@@ -15,6 +15,7 @@ from sourdough.foundation.contracts.proxy import (
     ActionDispatcher,
     AdminHandler,
     AdminOpsHandler,
+    ConnectorAdminHandler,
     WebhookIngress,
 )
 from sourdough.foundation.contracts.types import Clock, SystemClock
@@ -29,6 +30,7 @@ class AdminIngressDeps:
     admin: AdminHandler
     dispatcher: ActionDispatcher
     admin_ops: AdminOpsHandler | None = None
+    connector_admin: ConnectorAdminHandler | None = None
     webhook_ingress: WebhookIngress | None = None
     clock: Clock = field(default_factory=SystemClock)
 

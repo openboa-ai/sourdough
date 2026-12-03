@@ -239,6 +239,30 @@ class ConnectorService:
         self._cached_actions[name] = specs
         return specs
 
+    def _hydrate_static_actions(self, rec: ConnectorRecord) -> Sequence[ConnectorActionSpec]:
+        cached = self._cached_actions.get(rec.name)
+        if cached is not None:
+            return cached
+        if rec.adapter_type != "http_webhook":
+            return ()
+        raw_cfg = json.loads(rec.config_json) if rec.config_json else {}
+        outbound = raw_cfg.get("outbound_actions")
+        if not isinstance(outbound, dict):
+            return ()
+        specs = [
+            ConnectorActionSpec(
+                name=str(name),
+                summary=str(val.get("summary", "Invoke configured HTTP JSON endpoint.")),
+                input_schema=dict(val.get("input_schema") or {"type": "object"}),
+                read_only_hint=bool(val.get("read_only", False)),
+                destructive_hint=not bool(val.get("read_only", False)),
+            )
+            for name, val in sorted(outbound.items())
+            if isinstance(val, dict)
+        ]
+        self._cached_actions[rec.name] = specs
+        return specs
+
     def list_connector_descriptors(self) -> Sequence[ActionDescriptor]:
         descs: list[ActionDescriptor] = [
             ActionDescriptor(
@@ -251,7 +275,7 @@ class ConnectorService:
         for rec in self.list_connectors():
             if rec.status != "active":
                 continue
-            for spec in self._cached_actions.get(rec.name, ()):
+            for spec in self._hydrate_static_actions(rec):
                 descs.append(
                     ActionDescriptor(
                         name=f"connector.{rec.name}.{spec.name}",
@@ -285,9 +309,7 @@ class ConnectorService:
             rec = ro.connectors.get_connector(conn_name)
         if rec is None or rec.status != "active":
             return None
-        spec = next(
-            (s for s in self._cached_actions.get(conn_name, ()) if s.name == act_name), None
-        )
+        spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
         if spec is None:
             return None
         desc = ActionDescriptor(

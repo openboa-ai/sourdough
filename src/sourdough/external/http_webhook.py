@@ -36,6 +36,7 @@ class OutboundJsonAction(BaseModel):
     method: Literal["GET", "POST"] = "POST"
     summary: str = "Invoke configured HTTP JSON endpoint."
     read_only: bool = False
+    input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
 
 
 class HttpWebhookConfig(BaseModel):
@@ -145,7 +146,7 @@ class HttpWebhookAdapter:
             ConnectorActionSpec(
                 name=name,
                 summary=spec.summary,
-                input_schema={"type": "object"},
+                input_schema=dict(spec.input_schema),
                 read_only_hint=spec.read_only,
                 destructive_hint=not spec.read_only,
             )
@@ -183,7 +184,12 @@ class HttpWebhookAdapter:
             return InvokeUnknown(message=f"HTTP request timed out: {exc}")
         if 200 <= resp.status_code < 300:
             body: Any = json.loads(resp.body.decode("utf-8")) if resp.body else {}
-            return InvokeSucceeded(data=body if isinstance(body, dict) else {"value": body})
+            data = body if isinstance(body, dict) else {"value": body}
+            ext_ref = data.get("external_ref") or data.get("order_id") or data.get("id")
+            return InvokeSucceeded(
+                data=data,
+                external_ref_id=str(ext_ref) if isinstance(ext_ref, str) and ext_ref else None,
+            )
         if resp.status_code >= 500:
             return InvokeUnknown(message=f"Upstream HTTP {resp.status_code}")
         return InvokeFailed(
