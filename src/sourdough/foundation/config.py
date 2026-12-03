@@ -224,7 +224,13 @@ class ConfigSnapshot:
 def _collect_env_overrides(environ: Mapping[str, str]) -> dict[str, str]:
     mapping = {
         "SOURDOUGH_INSTANCE_ID": "instance_id",
+        "SOURDOUGH_SANDBOX_RUNTIME": "sandbox.runtime",
         "SOURDOUGH_DOCKER_PROXY_URL": "sandbox.docker.socket_proxy_url",
+        "SOURDOUGH_SECRETS_BACKEND": "secrets.backend",
+        "SOURDOUGH_SANDBOX_PROXY_BIND_HOST": "sandbox_proxy.bind_host",
+        "SOURDOUGH_SANDBOX_PROXY_BIND_PORT": "sandbox_proxy.bind_port",
+        "SOURDOUGH_ADMIN_BIND_HOST": "admin_ingress.bind_host",
+        "SOURDOUGH_ADMIN_BIND_PORT": "admin_ingress.bind_port",
         "NATS_URL": "events.nats.url",
     }
     return {path: environ[var] for var, path in mapping.items() if environ.get(var)}

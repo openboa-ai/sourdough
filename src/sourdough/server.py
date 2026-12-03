@@ -201,6 +201,7 @@ def build_control_plane(
         llm_proxy.flush_shift_usage(shift_id)
         gateway.clear_shift(shift_id)
 
+    sandbox_ok, _ = sandbox.is_available()
     company_dispatcher = CompanyDispatcher(
         state=state,
         config_provider=_cfg_provider,
@@ -209,7 +210,7 @@ def build_control_plane(
         hooks=DispatcherHooks(
             pause_guard=pause,
             on_shift_settled=_on_shift_settled,
-            reconcile_sandboxes=sandbox.reconcile_instance,
+            reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
         ),
     )
 
@@ -286,7 +287,8 @@ def build_control_plane(
 def main() -> int:
     """Entry point for `sourdough-server` / `python -m sourdough.server`."""
     data_dir = pathlib.Path(os.environ.get("SOURDOUGH_DATA_DIR", "/data"))
-    runtime = build_control_plane(data_dir)
+    require_sbx = os.environ.get("SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX", "0") != "1"
+    runtime = build_control_plane(data_dir, require_sandbox_available=require_sbx)
     logger = get_logger("sourdough.server")
     reclaimed, report = runtime.dispatcher.startup_reconcile()
     logger.info(

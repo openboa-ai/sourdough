@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import pathlib
+import socket
 import threading
 from dataclasses import dataclass
 
@@ -153,6 +155,16 @@ def create_admin_ingress_app(deps: AdminIngressDeps) -> Starlette:
     return Starlette(routes=routes)
 
 
+def _resolve_bind_host(host: str) -> str:
+    """Resolve Compose network alias (e.g. control-plane-admin) to its exact interface IP."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return socket.gethostbyname(host)
+    else:
+        return host
+
+
 class DualListenerServer:
     """Runs :8000 sandbox_proxy and :8080 admin_ingress inside one Control Plane process."""
 
@@ -166,13 +178,13 @@ class DualListenerServer:
     ) -> None:
         self.sandbox_app = sandbox_app
         self.admin_app = admin_app
+        s_host = _resolve_bind_host(sandbox_bind[0])
+        a_host = _resolve_bind_host(admin_bind[0])
         self._sandbox_server = uvicorn.Server(
-            uvicorn.Config(
-                sandbox_app, host=sandbox_bind[0], port=sandbox_bind[1], log_level="warning"
-            )
+            uvicorn.Config(sandbox_app, host=s_host, port=sandbox_bind[1], log_level="warning")
         )
         self._admin_server = uvicorn.Server(
-            uvicorn.Config(admin_app, host=admin_bind[0], port=admin_bind[1], log_level="warning")
+            uvicorn.Config(admin_app, host=a_host, port=admin_bind[1], log_level="warning")
         )
 
     async def serve(self) -> None:
