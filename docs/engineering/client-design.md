@@ -8,14 +8,14 @@ This specification locks **Phase 3 (`ADR-31`..`ADR-34`, `REQ-UI-01`..`10`)**, op
 
 ## Design Review Status
 
-All four Phase 3 architectural decisions (`ADR-31`..`ADR-34`) are specified for review prior to implementation:
+All four Phase 3 architectural decisions (`ADR-31`..`ADR-34`) have been reviewed and accepted:
 
 | ADR | Scope | Status |
 |---|---|---|
-| **`ADR-31`** | Chairman ↔ Executive Single-Contact Autonomous Operating Model, 6-Workspace Information Architecture, Strict Data-State vs. Link-State Separation & `@openboa/yogurt` Presentation Discipline | **PROPOSED (Pending Review)** |
-| **`ADR-32`** | Attach-First Always-On Native Desktop Host (`apps/desktop/` via Zig Native SDK WebView Shell) & Portable Web SPA (`apps/client/`), Strict Origin Pinning, CORS & Optional `SOURDOUGH_ADMIN_TOKEN` Bearer Auth | **PROPOSED (Pending Review)** |
-| **`ADR-33`** | Real-Time `:8080` Observability & 3-Mode Operator Control (`AdminEventHub` Live SSE, `/repo` Audit & Rollback Routes, Structured Shift Transcript Inspection & `follow_up` / `interrupt_redirect` / `0ms Pause` Steer) | **PROPOSED (Pending Review)** |
-| **`ADR-34`** | Flat `src/sourdough/external/` Connector Host Completion (Catalog JSON Schema, Universal Restart Hydration, Outbox `reconcile()`, Opaque Multi-Header & HMAC `AuthContext`, Shared `webhook_verify.py`) & Generic `ADR-28` UI Block Widgets | **PROPOSED (Pending Review)** |
+| **`ADR-31`** | Chairman ↔ Executive Single-Contact Autonomous Operating Model, 6-Workspace Information Architecture, Strict Data-State vs. Link-State Separation & `@openboa/yogurt` Presentation Discipline | **ACCEPTED** |
+| **`ADR-32`** | Attach-First Always-On Native Desktop Host (`apps/desktop/` via Zig Native SDK WebView Shell) & Portable Web SPA (`apps/client/`), Strict Origin Pinning, CORS & Optional `SOURDOUGH_ADMIN_TOKEN` Bearer Auth | **ACCEPTED** |
+| **`ADR-33`** | Real-Time `:8080` Observability & 3-Mode Operator Control (`AdminEventHub` Live SSE, `/repo` Audit & Rollback Routes, Structured Shift Transcript Inspection & `follow_up` / `interrupt_redirect` / `0ms Pause` Steer) | **ACCEPTED** |
+| **`ADR-34`** | Flat `src/sourdough/external/` Connector Host Completion (Catalog JSON Schema, Universal Restart Hydration, Outbox `reconcile()`, Opaque Multi-Header & HMAC `AuthContext`, Shared `webhook_verify.py`) & Generic `ADR-28` UI Block Widgets | **ACCEPTED** |
 
 ---
 
@@ -121,7 +121,7 @@ flowchart LR
 
 | Route | Method | Request / Query | Response Contract & Semantics |
 |---|---|---|---|
-| `/v1/admin/events/stream` | `GET` | Header `Last-Event-ID` (optional) | Live `text/event-stream` powered by `AdminEventHub`: single durable `EventTransport.pull_consume(consumer_name="admin_sse_hub", topic_filter="*")` feeding a bounded **500-event ring buffer** and non-blocking per-subscriber queues (`maxsize=128`, dropping oldest on slow clients so Plane 1 never stalls). Replays missed events after `Last-Event-ID`, emits scrubbed `AdminSseEvent` frames (`id`, `event`, `data`), and sends `: heartbeat\n\n` every **15 seconds**. |
+| `/v1/admin/events/stream` | `GET` | Header `Last-Event-ID` (optional) | Live `text/event-stream` powered by `AdminEventHub`: single durable `EventTransport.pull_consume(consumer_name="admin_sse_hub", topic_filter=">")` (multi-token wildcard per `foundation/topics.py`) feeding a bounded **500-event ring buffer** and non-blocking per-subscriber queues (`maxsize=128`, dropping oldest on slow clients so Plane 1 never stalls). Replays missed events after `Last-Event-ID`, emits scrubbed `AdminSseEvent` frames (`id`, `event`, `data`), and sends `: heartbeat\n\n` every **15 seconds**. |
 | `/v1/admin/repos/files` | `GET` | `?ref=main&prefix=` | Lists unified `/repo` entries (`path`, `kind`, `size_bytes`) via `RepoStore.list_files()`. |
 | `/v1/admin/repos/file` | `GET` | `?path=...&ref=main` | Reads one UTF-8 file via `RepoStore.read_file()`, enforcing a **256 KiB** response cap (`truncated: true` if exceeded; `422` on binary content; `404` if missing). |
 | `/v1/admin/repos/log` | `GET` | `?ref=main&path=&limit=20` | Lists immutable commits (`sha`, `author_name`, `author_email`, `timestamp_ns`, `subject`) via `RepoStore.log()`. |
