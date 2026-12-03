@@ -1,0 +1,156 @@
+"""Port 5 high-burst adapter: NatsJetStreamTransport (lazy nats-py + event_outbox relay)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import importlib.util
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
+
+from sourdough.foundation.config import NatsConfig
+from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, PublishReceipt
+from sourdough.foundation.contracts.types import Clock, SystemClock
+from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.storage.event_stream import (
+    SqlEventStreamStore,
+    deserialize_envelope,
+    serialize_envelope,
+)
+from sourdough.runtime.events.topic import validate_topic, validate_topic_filter
+
+
+class _NatsConsumerHandle:
+    def __init__(
+        self, consumer_name: str, task: asyncio.Task[None], stop_ev: asyncio.Event
+    ) -> None:
+        self.consumer_name = consumer_name
+        self._task = task
+        self._stop_ev = stop_ev
+
+    async def stop(self) -> None:
+        self._stop_ev.set()
+        self._task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._task
+
+
+class NatsJetStreamTransport:
+    """High-burst NATS JetStream Port 5 EventTransport (lazy nats-py extra)."""
+
+    transport_name = "nats"
+
+    def __init__(
+        self,
+        config: NatsConfig,
+        *,
+        outbox_store: SqlEventStreamStore | None = None,
+        client_factory: Callable[[str], Awaitable[Any]] | None = None,
+        clock: Clock | None = None,
+    ) -> None:
+        self._cfg = config
+        self._outbox = outbox_store
+        self._client_factory = client_factory
+        self._clock: Clock = clock or SystemClock()
+        self._nc: Any = None
+        self._js: Any = None
+
+    def is_available(self) -> tuple[bool, str | None]:
+        if self._client_factory is not None:
+            return True, None
+        if importlib.util.find_spec("nats") is None:
+            return (
+                False,
+                "Optional extra 'nats' is not installed. Run: pip install 'sourdough[nats]'",
+            )
+        return True, None
+
+    async def _ensure_js(self) -> Any:
+        if self._js is not None:
+            return self._js
+        ok, err = self.is_available()
+        if not ok:
+            raise PreconditionFailedError(err or "nats-py is unavailable.")
+        if self._client_factory is not None:
+            self._nc = await self._client_factory(self._cfg.url)
+        else:
+            import nats  # type: ignore[import-not-found]
+
+            self._nc = await nats.connect(self._cfg.url)
+        self._js = self._nc.jetstream()
+        with contextlib.suppress(Exception):
+            await self._js.add_stream(
+                name=self._cfg.stream_name,
+                subjects=[">"],
+                duplicate_window=self._cfg.duplicate_window_seconds,
+            )
+        return self._js
+
+    async def publish(self, event: EventEnvelope) -> PublishReceipt:
+        validate_topic(event.topic)
+        js = await self._ensure_js()
+        msg_id = event.dedupe_key or event.event_id
+        ack = await js.publish(
+            event.topic,
+            serialize_envelope(event).encode("utf-8"),
+            headers={"Nats-Msg-Id": msg_id},
+        )
+        return PublishReceipt(
+            event_id=event.event_id,
+            duplicate=bool(getattr(ack, "duplicate", False)),
+            sequence=getattr(ack, "seq", None),
+        )
+
+    async def flush_outbox_once(self, *, limit: int = 50) -> int:
+        """Relay pending transport-private event_outbox rows to JetStream idempotently."""
+        if self._outbox is None:
+            return 0
+        pending = await asyncio.to_thread(self._outbox.list_pending_outbox, limit=limit)
+        dispatched: list[int] = []
+        for seq, env in pending:
+            await self.publish(env)
+            dispatched.append(seq)
+        if dispatched:
+            await asyncio.to_thread(
+                self._outbox.mark_outbox_dispatched,
+                dispatched,
+                dispatched_at_ns=self._clock.now_ns(),
+            )
+        return len(dispatched)
+
+    async def pull_consume(
+        self,
+        *,
+        consumer_name: str,
+        topic_filter: str,
+        batch_size: int,
+        handler: Callable[[Sequence[EventEnvelope]], Awaitable[None]],
+    ) -> ConsumerHandle:
+        validate_topic_filter(topic_filter, allow_catch_all=True)
+        js = await self._ensure_js()
+        sub = await js.pull_subscribe(topic_filter, durable=consumer_name)
+        stop_ev = asyncio.Event()
+
+        async def _loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    msgs = await sub.fetch(batch=max(1, batch_size), timeout=0.5)
+                except TimeoutError:
+                    continue
+                if not msgs:
+                    continue
+                envelopes = [deserialize_envelope(m.data.decode("utf-8")) for m in msgs]
+                await handler(envelopes)
+                for msg in msgs:
+                    await msg.ack()
+
+        task = asyncio.create_task(_loop(), name=f"nats-event-consumer:{consumer_name}")
+        return _NatsConsumerHandle(consumer_name, task, stop_ev)
+
+    async def close(self) -> None:
+        if self._nc is not None:
+            await self._nc.close()
+            self._nc = None
+            self._js = None
+        if self._outbox is not None:
+            self._outbox.close()

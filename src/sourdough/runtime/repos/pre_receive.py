@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pathlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
@@ -257,3 +258,14 @@ def render_pre_receive_hook(python_executable: str) -> str:
         "from sourdough.runtime.repos.pre_receive import run_hook_from_stdin\n"
         "sys.exit(run_hook_from_stdin())\n"
     )
+
+
+def install_pre_receive_hook(bare_repo_path: pathlib.Path) -> None:
+    """Install executable native Git pre-receive hook into a bare repository."""
+    import os
+    import sys
+
+    hook_path = bare_repo_path / "hooks" / "pre-receive"
+    hook_path.parent.mkdir(parents=True, exist_ok=True)
+    hook_path.write_text(render_pre_receive_hook(sys.executable), encoding="utf-8")
+    os.chmod(hook_path, 0o755)
