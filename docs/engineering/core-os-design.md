@@ -17,7 +17,7 @@ Design proceeds top-down, one bounded context at a time. Implementation MUST NOT
 | **Part 3A** | External Integration & Connector Adapter Layer (`foundation/contracts/connector.py` interfaces implemented strictly in `external/`, `ConnectorService`, `connectors`, `connector_outbox`; legacy `DomainPlugin` retired) | **LOCKED (Normative)** |
 | **Part 3B** | Dual-Plane Observability & Security Audit (OpenTelemetry `OTLP` + `gen_ai.*` Semantic Conventions + local JSONL fallback; append-only `audit_log` correlated by W3C `trace_id`) | **LOCKED (Normative)** |
 | **Part 4** | Corporate Double-Entry Accounting Ledger, Shift AI Usage Records (`ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records`), Strict DIP External Contracts, and Role-Free Founding Separation-of-Duties Bootstrap | **LOCKED (Normative)** |
-| **Part 5** | Shift Execution Lifecycle, CLI-First `AgentAdapter`, Control Plane Proxy, `SandboxRuntime`, `RuntimeConfig`, and `deploy/` Provisioning Verification | Pending Review (Next) |
+| **Part 5** | Execution Plane, Dual-Listener Proxy Isolation (`:8000` vs. `:8080`), Stateless Streamable HTTP MCP, CLI-First Headless Adapters, `RuntimeConfig` & Local-to-Cloud `deploy/` Parity (`ADR-16`) | **LOCKED (Normative)** |
 
 ---
 
@@ -577,8 +577,70 @@ flowchart TB
 
 ---
 
-## 8. Pending Component Design Reviews (Queued Context)
+## 8. Execution Plane, Dual-Listener Proxy Isolation & Deployment Parity (Part 5 — LOCKED, `ADR-16`)
 
-The final bounded context will be reviewed, finalized, and locked before Phase 1 implementation begins:
+### 8.1 Architectural Decision (`ADR-16`: Dual-Listener Control Plane Proxy, Stateless Streamable HTTP MCP, CLI-First Headless Adapters & Local-to-Cloud Parity)
+- **Objective:** Close every network, credential, and headless-CLI reliability gap across Plane 1 (`Control Plane`) and Plane 2 (`Execution Plane`), eliminate unnecessary Phase 1 custom tool-loop duplication, and guarantee 1:1 behavioral parity across local `Docker Compose`, `Kubernetes`, and `Cloudflare` deployments.
+- **Forces & Rejected Alternatives:**
+  - *Serving untrusted sandbox proxy routes (`/v1/gateway/*`, `/mcp`, `/v1/llm/*`, `/v1/git/*`) and operator/external ingress routes (`/v1/admin/*`, `/v1/webhooks/*`, `/v1/connectors/*/views/*`) on one single TCP port (`:8000`)* exposes webhook ingestion and Board Admin endpoints at the TCP layer to any prompt-injected or compromised Plane 2 sandbox.
+  - *Stateful SSE MCP transport* requires sticky sessions and breaks horizontal scaling and stateless edge parity.
+  - *Allowing coding CLIs inside headless Linux containers to hold or refresh short-lived OAuth tokens directly* leaks refresh credentials into Plane 2, fails without interactive browser callbacks, and causes concurrent-shift `401` refresh races.
+  - *Implementing a bespoke Phase 1 HTTP API tool-loop adapter (`proxy_http.py` + custom `sandbox_execute_python` runner)* duplicates file editing, bash/Python execution, `rg`/`grep`, Git CLI, MCP client, and context compaction already provided natively by frontier coding CLIs.
+  - *Mounting raw `/var/run/docker.sock` into Plane 1* creates a direct host-root privilege-escalation path.
+- **Decision:** Lock the Execution Plane, Control Plane Proxy, CLI-First Adapter, and `deploy/` contracts as follows:
+  1. **Same-Process Dual-Listener Network Isolation (`src/sourdough/runtime/proxy/server.py`):**
+     - `sourdough-server` runs two isolated `uvicorn` ASGI listeners inside the same single-writer Control Plane process (zero extra containers):
+       - **`sandbox_proxy` (`:8000`, bound strictly to `sourdough_sandbox_internal`):** Serves **ONLY** `ShiftToken`-authenticated Plane 2 routes: `/v1/gateway/*` (Code Mode Python SDK), **Stateless Streamable HTTP** `POST /mcp`, `/v1/llm/{provider}/*`, and `/v1/git/{agent|company}.git/*`. Plane 2's L7 egress allowlist remains strictly **one endpoint (`advertised_url`, `:8000`)**.
+       - **`admin_ingress` (`:8080`, bound strictly to `sourdough_egress` / host ingress):** Serves `/v1/admin/*`, `/v1/connectors/{name}/views/{view_id}`, `/v1/webhooks/{connector_name}`, and `/healthz`—completely unreachable from Plane 2 at the TCP/network layer.
+  2. **Stateless Streamable HTTP MCP (`POST /mcp`) + Code Mode:**
+     - Every `POST /mcp` request authenticates independently via `Authorization: Bearer <ShiftToken>` with zero server-side sticky session state, defaulting to 3-tool `codemode` exposure (`gateway__search_actions`, `gateway__describe_action`, `gateway__call_action`) paired with stdlib `/sdk/sourdough_client.py` + `/sdk/capabilities.pyi` (Python-only).
+  3. **Centralized Plane 1 LLM Credential Injection & OAuth Refresh Lock (`/v1/llm/{provider}/*`):**
+     - Plane 2 receives ONLY the ephemeral sentinel `ShiftToken` and custom provider base URL (`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` / `GOOGLE_GEMINI_BASE_URL`).
+     - Plane 1's transparent per-provider LLM Proxy handles provider-specific auth header normalization (`Bearer` vs. `x-api-key`), injects API keys or centrally refreshes OAuth tokens under a single-writer lock in Plane 1, and records shift-settled `usage_records` (+ automatic `expense:ai:api_usage` ledger posting when `billing_mode == "api_usage"` and configured in `config.json` `llm.rate_cards`).
+  4. **Phase 1 CLI-First Focus (`codex_cli`, `claude_cli`, `gemini_cli`) & Standard Memory Consolidation:**
+     - Phase 1 ships strictly three thin headless CLI adapters (`codex exec --json`, `claude -p --output-format stream-json --permission-mode dontAsk`, `gemini --skip-trust -p --output-format stream-json`) wired to Stateless Streamable HTTP MCP via environment-variable Bearer headers—omitting custom HTTP API tool-loop adapters (`proxy_http.py`) from Phase 1 while keeping `AgentAdapter` Protocol extensible.
+     - Memory consolidation (`Memory Consolidation / Dreaming`) runs as a standard scheduled timer (`memory.consolidation_due`) using the identical 10-step Shift pipeline via thin helper `src/sourdough/agent/consolidation.py` (replacing `dreamer.py`).
+  5. **Local-to-Cloud Provisioning Parity (`deploy/`):**
+     - One-command local `deploy/docker-compose.yml` wires the two isolated networks (`sourdough_egress`, `sourdough_sandbox_internal` `internal: true`), `OpenShell` default or hardened `Docker` fallback via restricted Docker socket proxy (`PRIVILEGED=0`, `VOLUMES=0`), `/data` + `/run/secrets/*`, and opt-in profiles `--profile postgres`, `--profile nats`, `--profile otel`, and `--profile trading` (standalone external service connected solely via `external/` `ConnectorAdapter`).
+     - Maps 1:1 onto Kubernetes (`OpenShell` K8s driver or Kubernetes Agent Sandbox CRD + `NetworkPolicy` + RDS PostgreSQL + NATS JetStream + External Secrets) and Cloudflare (`Workers` / Durable Actor SQLite + `CloudflareQueueTransport` + Managed Cloud OCI Containers) with zero business-logic edits.
+- **Consequences & Trade-Offs:**
+  - *Gained:* TCP-level separation preventing sandbox webhook spoofing or admin probing; stateless edge-ready MCP; reliable headless OAuth without Plane 2 refresh races; lean Phase 1 adapter surface with zero redundant tool loops; verified 1:1 local/K8s/Cloudflare parity.
+  - *Accepted Trade-Off:* Operators bind two ports (`:8000` internal sandbox proxy, `:8080` external admin/webhook ingress) in `deploy/` manifests (pre-wired out of the box in `deploy/docker-compose.yml`).
 
-- **Part 5 (Final) — Execution & Deployment Verification:** Shift execution state machine, CLI-first `AgentAdapter` (`/agent` + `/company` sync), Control Plane Proxy (`runtime/proxy/`), `SandboxRuntime`, `RuntimeConfig`, and `deploy/` one-command Compose / EKS / Cloudflare parity check.
+### 8.2 Dual-Listener Network & Execution Topology
+
+```mermaid
+flowchart LR
+  BOARD["Board Client / CLI & External Webhooks"] -->|"sourdough_egress / Host\nPort :8080 (admin_ingress)"| P8080
+
+  subgraph P1["Plane 1: Control Plane (Single Process: sourdough-server)"]
+    P8080[":8080 admin_ingress\n• /v1/admin/*\n• /v1/connectors/{name}/views/{view_id}\n• /v1/webhooks/{connector_name}\n• /healthz"]
+    CORE["Core Company OS (20 Tables · 6 Symmetric Ports · Strict DIP external/)\nActionGateway · ConnectorService · Ledger & Usage · AuditService · Event Router"]
+    P8000[":8000 sandbox_proxy (ShiftToken ONLY)\n• /v1/gateway/* (Code Mode Python SDK)\n• POST /mcp (Stateless Streamable HTTP)\n• /v1/llm/{provider}/* (OAuth Lock & API Key Proxy)\n• /v1/git/{agent|company}.git/* (Smart HTTP + pkt-line Policy)"]
+    P8080 --- CORE --- P8000
+  end
+
+  subgraph P2["Plane 2: Isolated Sandbox (sourdough_sandbox_internal: internal=true)"]
+    CLI["Headless Frontier CLI (codex_cli | claude_cli | gemini_cli)\n• Zero Secrets · Zero Direct Internet · Zero Reach to :8080\n• Mounts /agent & /company · Staged /sdk/sourdough_client.py"]
+  end
+
+  CLI -->|"ONLY Allowed L7 Egress: advertised_url (:8000)\nBearer ShiftToken"| P8000
+```
+
+**Normative Requirements (`REQ-EXE-01`..`06`):**
+- `REQ-EXE-01` (**Dual-Listener TCP Isolation**): `sourdough-server` MUST serve sandbox-facing routes (`:8000` `sandbox_proxy`) and operator/webhook routes (`:8080` `admin_ingress`) on separate listeners/networks so Plane 2 sandboxes cannot reach `/v1/admin/*`, `/v1/webhooks/*`, or `/v1/connectors/*/views/*` at the TCP layer.
+- `REQ-EXE-02` (**Stateless Streamable HTTP MCP**): `POST /mcp` MUST operate statelessly (authenticating every request via `Authorization: Bearer <ShiftToken>` with zero sticky session state), supporting `default_tool_exposure` (`"codemode"` default | `"direct"`).
+- `REQ-EXE-03` (**Centralized Plane 1 LLM Auth & Refresh Serialization**): Plane 2 CLIs MUST authenticate to `/v1/llm/{provider}/*` solely with the ephemeral sentinel `ShiftToken`. Plane 1 MUST normalize provider headers (`Bearer` vs. `x-api-key`) and serialize OAuth access-token refreshes under a single-writer Plane 1 lock so concurrent shifts never race on refresh tokens.
+- `REQ-EXE-04` (**Phase 1 CLI-First Headless Adapters**): Phase 1 MUST deliver thin headless CLI adapters (`codex_cli`, `claude_cli`, `gemini_cli`) using explicit-`argv` `no-stdin` invocations, machine-readable JSONL streams, and environment-variable Bearer Streamable HTTP MCP configs—without maintaining a duplicate custom HTTP tool-loop adapter in Phase 1.
+- `REQ-EXE-05` (**Standardized Memory Consolidation**): Memory consolidation (`Memory Consolidation / Dreaming`) MUST run via `src/sourdough/agent/consolidation.py` triggered by recurring `memory.consolidation_due` timers through the standard 10-step Shift pipeline and `/agent` Git sync.
+- `REQ-EXE-06` (**Verified Local-to-Cloud Provisioning Parity**): `deploy/docker-compose.yml` MUST provision the two isolated networks, restricted Docker socket proxy (when Docker fallback is used) or OpenShell gateway, mounted `/data` & `/run/secrets/*`, and opt-in `--profile postgres`, `--profile nats`, `--profile otel`, and `--profile trading` matching Kubernetes and Cloudflare contracts with zero Core code changes.
+
+---
+
+## 9. Complete Locked Core Company OS Summary (All 5 Parts Locked)
+
+All five design review parts (`Part 1`..`Part 5`, `ADR-08`..`ADR-16`) are locked and ready for Phase 1 implementation:
+
+- **20 Normalized Core Tables (0 External Domain Tables):** `agents` (1) · `policies`, `policy_statements`, `policy_bindings` (3) · `event_subscriptions`, `timers`, `inbox`, `shifts` (4) · `channels`, `channel_members`, `messages`, `work_items`, `work_dependencies` (5) · `connectors`, `connector_outbox` (2) · `audit_log` (1) · `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` (4).
+- **6 Symmetric Pluggable Infrastructure Ports:** `runtime/sandbox/` (`Port 1`) · `runtime/repos/` (`Port 2`) · `runtime/proxy/` (`Port 3`) · `foundation/storage/` (`Port 4`) · `runtime/secrets/` (`Port 5`) · `runtime/events/` (`Port 6`).
+- **Strict Dependency Inversion (`company/` ⊥ `external/`):** Shared contracts live in `foundation/contracts/`; `company/` and `external/` have zero mutual imports.
