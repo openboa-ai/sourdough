@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import platform
 import re
 import subprocess
-import sys
 
 from sourdough.foundation.contracts.secrets import MaskedSecret
 from sourdough.foundation.errors import DomainRefused, NotFoundError, ValidationFailedError
@@ -26,7 +26,7 @@ class KeychainSecretStore:
         self._service = service_name.strip()
 
     def _ensure_macos(self) -> None:
-        if sys.platform != "darwin":
+        if platform.system() != "Darwin":
             raise DomainRefused(
                 "KeychainSecretStore is only supported on macOS.",
                 hint="Use FileSecretStore (/run/secrets) or EnvSecretStore on Linux.",
@@ -43,7 +43,7 @@ class KeychainSecretStore:
         return key
 
     def has_secret(self, secret_ref: str) -> bool:
-        if sys.platform != "darwin":
+        if platform.system() != "Darwin":
             return False
         try:
             account = self._account(secret_ref)
