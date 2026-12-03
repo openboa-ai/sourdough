@@ -1,0 +1,220 @@
+"""Plane 2 standard git CLI sync & Shift-end safety net via SandboxRuntime.start_exec()."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from sourdough.foundation.contracts.sandbox import (
+    ExecRequest,
+    RepoMountSpec,
+    SandboxHandle,
+    SandboxRuntime,
+)
+from sourdough.foundation.errors import PreconditionFailedError
+
+
+@dataclass(frozen=True, slots=True)
+class SyncResult:
+    """Outcome of Shift-start pull or Shift-end personal-directory safety net."""
+
+    status: Literal["clean", "synced", "conflict", "skipped_feature_branch"]
+    commit_sha: str = ""
+    branch: str = "main"
+    conflict_branch: str | None = None
+    detail: str = ""
+
+
+def build_git_auth_env(proxy_url: str, shift_token: str) -> dict[str, str]:
+    """Build ephemeral per-invocation Git Smart HTTP auth env (zero token in .git/config/argv)."""
+    return {
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"http.{proxy_url}.extraheader",
+        "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: Bearer {shift_token}",
+    }
+
+
+def _exec_git(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    *,
+    argv: tuple[str, ...],
+    cwd: str,
+    env: dict[str, str],
+) -> tuple[int, str, str]:
+    res = runtime.start_exec(handle, ExecRequest(argv=argv, cwd=cwd, env=env)).wait()
+    return (
+        res.exit_code,
+        res.stdout.decode("utf-8", errors="replace").strip(),
+        res.stderr.decode("utf-8", errors="replace").strip(),
+    )
+
+
+def sync_repo_in_sandbox(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    shift_token: str,
+) -> str:
+    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy (REQ-REPO-03)."""
+    env = build_git_auth_env(mount.proxy_url, shift_token)
+    check_rc, _, _ = _exec_git(
+        runtime,
+        handle,
+        argv=("git", "rev-parse", "--is-inside-work-tree"),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if check_rc != 0:
+        rc, _, err = _exec_git(
+            runtime,
+            handle,
+            argv=("git", "clone", "--branch", mount.branch, mount.proxy_url, mount.mount_path),
+            cwd="/tmp",
+            env=env,
+        )
+        if rc != 0:
+            raise PreconditionFailedError(f"Sandbox git clone failed: {err}")
+    else:
+        rc, _, err = _exec_git(
+            runtime,
+            handle,
+            argv=("git", "fetch", "origin", mount.branch),
+            cwd=mount.mount_path,
+            env=env,
+        )
+        if rc != 0:
+            raise PreconditionFailedError(f"Sandbox git fetch failed: {err}")
+        _exec_git(
+            runtime, handle, argv=("git", "checkout", mount.branch), cwd=mount.mount_path, env=env
+        )
+        rc, _, err = _exec_git(
+            runtime,
+            handle,
+            argv=("git", "pull", "--ff-only", "origin", mount.branch),
+            cwd=mount.mount_path,
+            env=env,
+        )
+        if rc != 0:
+            raise PreconditionFailedError(f"Sandbox git pull --ff-only failed: {err}")
+
+    _, sha, _ = _exec_git(
+        runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+    )
+    return sha
+
+
+def commit_and_push_safety_net(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    shift_token: str,
+    agent_id: str,
+    shift_id: str,
+) -> SyncResult:
+    """Shift-end safety net: push uncommitted agents/<id>/ edits on main; never force-push."""
+    env = build_git_auth_env(mount.proxy_url, shift_token)
+    _, branch, _ = _exec_git(
+        runtime,
+        handle,
+        argv=("git", "rev-parse", "--abbrev-ref", "HEAD"),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if branch != mount.branch:
+        _, sha, _ = _exec_git(
+            runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+        )
+        return SyncResult(status="skipped_feature_branch", commit_sha=sha, branch=branch)
+
+    agent_dir = mount.agent_dir.strip("/")
+    _, porcelain, _ = _exec_git(
+        runtime,
+        handle,
+        argv=("git", "status", "--porcelain", "--", agent_dir),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if not porcelain:
+        _, sha, _ = _exec_git(
+            runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+        )
+        return SyncResult(status="clean", commit_sha=sha, branch=branch)
+
+    _exec_git(runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env)
+    author_name = mount.git_author_name or agent_id
+    author_email = mount.git_author_email or f"{agent_id}@sourdough.local"
+    rc, _, err = _exec_git(
+        runtime,
+        handle,
+        argv=(
+            "git",
+            "-c",
+            f"user.name={author_name}",
+            "-c",
+            f"user.email={author_email}",
+            "commit",
+            "-m",
+            f"chore({agent_id}): save shift {shift_id} workspace updates",
+        ),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if rc != 0:
+        raise PreconditionFailedError(f"Shift-end git commit failed: {err}")
+
+    push_rc, _, _ = _exec_git(
+        runtime, handle, argv=("git", "push", "origin", mount.branch), cwd=mount.mount_path, env=env
+    )
+    if push_rc == 0:
+        _, sha, _ = _exec_git(
+            runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+        )
+        return SyncResult(status="synced", commit_sha=sha, branch=mount.branch)
+
+    # Non-fast-forward: rebase first; on conflict NEVER --force -> divert to conflict branch.
+    rebase_rc, _, rebase_err = _exec_git(
+        runtime,
+        handle,
+        argv=("git", "pull", "--rebase", "origin", mount.branch),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    if rebase_rc == 0:
+        retry_rc, _, retry_err = _exec_git(
+            runtime,
+            handle,
+            argv=("git", "push", "origin", mount.branch),
+            cwd=mount.mount_path,
+            env=env,
+        )
+        if retry_rc == 0:
+            _, sha, _ = _exec_git(
+                runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+            )
+            return SyncResult(status="synced", commit_sha=sha, branch=mount.branch)
+        rebase_err = retry_err
+    else:
+        _exec_git(runtime, handle, argv=("git", "rebase", "--abort"), cwd=mount.mount_path, env=env)
+
+    conflict_branch = f"conflict/{agent_id}/{shift_id}"
+    _exec_git(
+        runtime,
+        handle,
+        argv=("git", "push", "origin", f"HEAD:refs/heads/{conflict_branch}"),
+        cwd=mount.mount_path,
+        env=env,
+    )
+    _, sha, _ = _exec_git(
+        runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+    )
+    return SyncResult(
+        status="conflict",
+        commit_sha=sha,
+        branch=mount.branch,
+        conflict_branch=conflict_branch,
+        detail=rebase_err,
+    )
