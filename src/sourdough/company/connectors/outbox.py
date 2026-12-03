@@ -1,0 +1,216 @@
+"""Transactional Outbox (Prepare -> Dispatch -> Finalize) & untrusted_external framing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel
+
+from sourdough.foundation.contracts.connector import (
+    ActionInvokeRequest,
+    AuthContext,
+    ConnectorAdapter,
+    HttpClient,
+    InvokeFailed,
+    InvokeSucceeded,
+    InvokeUnknown,
+)
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.proxy import ActionCallRequest
+from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state_models import ConnectorOutboxRecord, ConnectorRecord
+from sourdough.foundation.contracts.types import Clock, IdGenerator
+from sourdough.foundation.errors import OutcomeUnknownError, PreconditionFailedError
+from sourdough.foundation.scrubbing import scrub_value
+
+MAX_CONNECTOR_RESPONSE_BYTES = 24 * 1024
+
+
+def compute_request_hash(connector_id: str, action_name: str, args: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 fingerprint for connector_outbox.request_hash (REQ-CEXT-04)."""
+    canonical = json.dumps(
+        {"connector_id": connector_id, "action_name": action_name, "args": dict(args)},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def frame_untrusted_result(
+    connector_name: str,
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_CONNECTOR_RESPONSE_BYTES,
+) -> dict[str, Any]:
+    """Wrap external connector result with untrusted_external framing & byte cap (REQ-CEXT-05)."""
+    safe = scrub_value(dict(payload))
+    encoded = json.dumps(safe, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    truncated = len(encoded) > max_bytes
+    if truncated:
+        preview = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        safe = {"preview": preview, "truncated_bytes": len(encoded) - max_bytes}
+    return {
+        "trust": "untrusted_external",
+        "source": f"connector:{connector_name}",
+        "truncated": truncated,
+        "result": safe,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxDispatchDeps:
+    state: StateStore
+    transport: EventTransport
+    clock: Clock
+    ids: IdGenerator
+    on_schema_drift: Callable[[ConnectorRecord, str, str], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxCallTarget:
+    """Bundled adapter, config, SSRF HttpClient, AuthContext & action name."""
+
+    rec: ConnectorRecord
+    adapter: ConnectorAdapter
+    cfg: BaseModel
+    http: HttpClient
+    auth: AuthContext | None
+    act_name: str
+
+
+async def invoke_via_outbox(
+    *,
+    deps: OutboxDispatchDeps,
+    target: OutboxCallTarget,
+    request: ActionCallRequest,
+) -> Mapping[str, Any]:
+    """Transactional Outbox: Prepare (request_hash) -> Dispatch -> Finalize (REQ-CEXT-04)."""
+    rec = target.rec
+    act_name = target.act_name
+    idem = request.idempotency_key or deps.ids.new_id("idem")
+    req_hash = compute_request_hash(rec.connector_id, act_name, request.args)
+    now_ns = deps.clock.now_ns()
+    new_ob_id = deps.ids.new_id("obx")
+
+    with deps.state.begin_write() as uow:
+        ob = uow.connectors.prepare_outbox(
+            ConnectorOutboxRecord(
+                outbox_id=new_ob_id,
+                idempotency_key=idem,
+                request_hash=req_hash,
+                connector_id=rec.connector_id,
+                action_name=act_name,
+                actor_id=request.actor_id,
+                state="pending",
+                attempt_count=1,
+                request_redacted_json=json.dumps(scrub_value(dict(request.args)), sort_keys=True),
+                created_at_ns=now_ns,
+                updated_at_ns=now_ns,
+                shift_id=request.shift_id,
+            )
+        )
+        uow.commit()
+
+    if ob.outbox_id != new_ob_id:
+        return _replay_existing_outbox(rec.name, ob)
+
+    try:
+        outcome = await target.adapter.invoke(
+            target.cfg,
+            ActionInvokeRequest(action_name=act_name, args=request.args, idempotency_key=idem),
+            http=target.http,
+            auth=target.auth,
+        )
+    except PreconditionFailedError as exc:
+        if "schema_drift" in exc.message:
+            await deps.on_schema_drift(rec, request.actor_id, exc.message)
+        with deps.state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id,
+                state="failed",
+                updated_at_ns=deps.clock.now_ns(),
+                error_code="schema_drift",
+            )
+            uow.commit()
+        raise
+
+    return await _finalize_outbox(deps=deps, rec=rec, ob=ob, act_name=act_name, outcome=outcome)
+
+
+def _replay_existing_outbox(connector_name: str, ob: ConnectorOutboxRecord) -> Mapping[str, Any]:
+    if ob.state == "succeeded":
+        cached = json.loads(ob.receipt_redacted_json or "{}")
+        out = frame_untrusted_result(connector_name, cached)
+        out["idempotent_replay"] = True
+        out["outbox_id"] = ob.outbox_id
+        return out
+    if ob.state == "outcome_unknown":
+        raise OutcomeUnknownError(
+            f"Outbox '{ob.outbox_id}' is outcome_unknown; reconcile before retrying."
+        )
+    raise PreconditionFailedError(f"Outbox '{ob.outbox_id}' is in state '{ob.state}'.")
+
+
+async def _finalize_outbox(
+    *,
+    deps: OutboxDispatchDeps,
+    rec: ConnectorRecord,
+    ob: ConnectorOutboxRecord,
+    act_name: str,
+    outcome: InvokeSucceeded | InvokeFailed | InvokeUnknown,
+) -> Mapping[str, Any]:
+    fin_ns = deps.clock.now_ns()
+    if isinstance(outcome, InvokeSucceeded):
+        safe_receipt = scrub_value(dict(outcome.data))
+        with deps.state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id,
+                state="succeeded",
+                updated_at_ns=fin_ns,
+                external_ref_id=outcome.external_ref_id,
+                receipt_redacted_json=json.dumps(safe_receipt, sort_keys=True),
+            )
+            uow.commit()
+        framed = frame_untrusted_result(rec.name, outcome.data)
+        framed["outbox_id"] = ob.outbox_id
+        framed["external_ref_id"] = outcome.external_ref_id
+        return framed
+
+    if isinstance(outcome, InvokeUnknown):
+        with deps.state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id,
+                state="outcome_unknown",
+                updated_at_ns=fin_ns,
+                error_code="outcome_unknown",
+            )
+            uow.commit()
+        await deps.transport.publish(
+            EventEnvelope(
+                event_id=deps.ids.new_id("ev"),
+                topic=f"connector.{rec.name}.outcome_unknown",
+                source=f"connector.{rec.name}",
+                actor_id="system",
+                resource_ref=f"outbox:{ob.outbox_id}",
+                dedupe_key=f"outcome-unknown:{ob.outbox_id}",
+                occurred_at_ns=fin_ns,
+                payload={"outbox_id": ob.outbox_id, "action": act_name, "detail": outcome.message},
+            )
+        )
+        raise OutcomeUnknownError(
+            f"External call 'connector.{rec.name}.{act_name}' outcome unknown "
+            f"(outbox={ob.outbox_id}).",
+            hint="Inspect outbox.list and reconcile externally; NEVER blind-retry.",
+        )
+
+    with deps.state.begin_write() as uow:
+        uow.connectors.update_outbox_state(
+            ob.outbox_id, state="failed", updated_at_ns=fin_ns, error_code=outcome.error_code
+        )
+        uow.commit()
+    raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")

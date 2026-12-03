@@ -14,10 +14,11 @@ from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionDispatcher,
     AdminHandler,
+    AdminOpsHandler,
     WebhookIngress,
 )
 from sourdough.foundation.contracts.types import Clock, SystemClock
-from sourdough.foundation.errors import SourdoughError, ValidationFailedError
+from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
 from sourdough.foundation.telemetry import current_trace_id
 
 
@@ -27,6 +28,7 @@ class AdminIngressDeps:
 
     admin: AdminHandler
     dispatcher: ActionDispatcher
+    admin_ops: AdminOpsHandler | None = None
     webhook_ingress: WebhookIngress | None = None
     clock: Clock = field(default_factory=SystemClock)
 
@@ -151,5 +153,59 @@ async def handle_webhook(request: Request, deps: AdminIngressDeps) -> JSONRespon
             {"accepted": res.accepted_events, "deduplicated": res.deduplicated_events},
             status_code=202,
         )
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_bootstrap(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_ops is None:
+        return problem_response(NotFoundError("Bootstrap endpoint not enabled."), request)
+    try:
+        body: Any = json.loads((await request.body()).decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValidationFailedError("Bootstrap body must be a JSON object.")
+        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        return JSONResponse(dict(await deps.admin_ops.bootstrap(body, actor_id=actor)))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return problem_response(ValidationFailedError("Invalid JSON body."), request)
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_export(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_ops is None:
+        return problem_response(NotFoundError("Export endpoint not enabled."), request)
+    try:
+        return JSONResponse(dict(await deps.admin_ops.export_bundle()))
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_pause_engage(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_ops is None:
+        return problem_response(NotFoundError("Pause endpoint not enabled."), request)
+    try:
+        body: Any = json.loads((await request.body()).decode("utf-8"))
+        if not isinstance(body, dict) or not isinstance(body.get("scope"), str):
+            raise ValidationFailedError("POST /v1/admin/pause requires string 'scope'.")
+        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        res = await deps.admin_ops.engage_pause(
+            body["scope"], reason=str(body.get("reason", "")), actor_id=actor
+        )
+        return JSONResponse(dict(res))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return problem_response(ValidationFailedError("Invalid JSON body."), request)
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_pause_resume(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.admin_ops is None:
+        return problem_response(NotFoundError("Pause endpoint not enabled."), request)
+    try:
+        scope = str(request.path_params["scope"])
+        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        res = await deps.admin_ops.resume_pause(scope, actor_id=actor)
+        return JSONResponse(dict(res))
     except SourdoughError as exc:
         return problem_response(exc, request)

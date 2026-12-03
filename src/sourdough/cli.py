@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import pathlib
 import sys
 from collections.abc import Sequence
 from typing import Any
 
 import httpx
+
+from sourdough.company.admin import load_template_bundle, write_export_bundle
 
 
 def _admin_url(override: str | None) -> str:
@@ -22,6 +26,22 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("health", help="Check Control Plane /healthz.")
     sub.add_parser("status", help="Inspect company status.")
+
+    init_p = sub.add_parser("init", help="Idempotent Day-0 company bootstrap via :8080.")
+    init_p.add_argument("--template", default="templates/founding", help="External template dir.")
+    init_p.add_argument("--charter", default=None, help="Optional custom CHARTER.md path.")
+    init_p.add_argument("--start", action="store_true", help="Post kickoff message to #general.")
+
+    exp_p = sub.add_parser("export", help="Export secret-free portable team bundle via :8080.")
+    exp_p.add_argument("--out", required=True, help="Output directory for portable team bundle.")
+
+    pause_p = sub.add_parser("pause", help="Engage external Operational Pause (Kill Switch).")
+    pause_p.add_argument("scope", help="company:all | agent:<id> | connector:<name>")
+    pause_p.add_argument("--reason", default="Operator pause")
+
+    res_p = sub.add_parser("resume", help="Resume an Operational Pause scope.")
+    res_p.add_argument("scope", help="company:all | agent:<id> | connector:<name>")
+
     cfg = sub.add_parser("config", help="Read or patch RuntimeConfig.")
     cfg_sub = cfg.add_subparsers(dest="cfg_cmd", required=True)
     cfg_sub.add_parser("get", help="Fetch RuntimeConfig, base_hash, and JSON Schema.")
@@ -42,6 +62,22 @@ def _execute(ns: argparse.Namespace, client: httpx.Client, base: str) -> httpx.R
         return client.get(f"{base}/healthz")
     if ns.command == "status":
         return client.get(f"{base}/v1/admin/status")
+    if ns.command == "init":
+        charter = pathlib.Path(ns.charter) if ns.charter else None
+        team_spec, repo_files = load_template_bundle(
+            pathlib.Path(ns.template), charter_path=charter
+        )
+        files_b64 = {k: base64.b64encode(v).decode("ascii") for k, v in repo_files.items()}
+        return client.post(
+            f"{base}/v1/admin/bootstrap",
+            json={"team": team_spec, "repo_files_b64": files_b64, "start": bool(ns.start)},
+        )
+    if ns.command == "export":
+        return client.post(f"{base}/v1/admin/export")
+    if ns.command == "pause":
+        return client.post(f"{base}/v1/admin/pause", json={"scope": ns.scope, "reason": ns.reason})
+    if ns.command == "resume":
+        return client.delete(f"{base}/v1/admin/pause/{ns.scope}")
     if ns.command == "config" and ns.cfg_cmd == "get":
         return client.get(f"{base}/v1/admin/config")
     if ns.command == "config" and ns.cfg_cmd == "patch":
@@ -86,6 +122,11 @@ def main(argv: Sequence[str] | None = None, *, client: httpx.Client | None = Non
     if resp.status_code >= 400:
         print(resp.text, file=sys.stderr)
         return 1
+    if ns.command == "export":
+        exported = resp.json()
+        written = write_export_bundle(pathlib.Path(ns.out), exported)
+        print(json.dumps({"ok": True, "out": ns.out, "files": written}))
+        return 0
     print(resp.text)
     return 0
 
