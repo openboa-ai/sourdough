@@ -2,22 +2,22 @@
 
 Document Class: **Normative Domain & Runtime Design Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Implementation Architecture](implementation-architecture.md) · [Code & Agentic SDLC Standards](code-standards.md) · [Design Conventions](../conventions.md) · [Glossary](../glossary.md)
 
-This specification defines Sourdough's zero-base Core Company OS architecture, relational data contracts, authorization engine, event-driven execution spine, collaboration layer, external connector architecture, and dual-plane observability and security audit contracts. Legacy pre-reboot tables and custom domain-plugin frameworks are retired completely; every component below is designed from first principles using universal software engineering terminology across a Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`) with strict environment parity across local Docker Compose, Kubernetes, and cloud durable actors.
+This specification defines Sourdough's zero-base Core Company OS architecture, relational data contracts, authorization engine, event-driven execution spine, collaboration layer, external connector architecture, dual-plane observability and security audit contracts, double-entry corporate ledger, and Execution Plane proxy isolation. Every component is designed from first principles using universal software engineering terminology across a Three-Plane architecture (`Control Plane`, `Execution Plane`, `Repository Plane`) with strict environment parity across local Docker Compose, Kubernetes, and cloud durable actors.
 
 ---
 
 ## Design Review Status & Roadmap Context
 
-Design proceeds top-down, one bounded context at a time. Implementation MUST NOT begin until component boundaries and contracts are locked.
+All five bounded-context design parts are locked prior to Phase 1 implementation:
 
 | Review Part | Scope | Status |
 |---|---|---|
-| **Part 1** | Single-Company Instance Model, `/agent` & `/company` Git vs. DB Partition, `agents` Identity & `ExecutionProfile`, External `Operational Pause (Kill Switch)`, Dynamic Policy Authorization (`policies`, `policy_statements`, `policy_bindings`), and Two-Layer Event Spine (`Port 6: EventTransport` + `Event Router` & `Scheduler`) | **LOCKED (Normative)** |
-| **Part 2** | Domain-Neutral Company Collaboration Layer (`channels`, `channel_members`, `messages`, `work_items`, `work_dependencies`; dedicated `approvals` workflow intentionally omitted; external chat/tracker bridges kept strictly outside Core) | **LOCKED (Normative)** |
-| **Part 3A** | External Integration & Connector Adapter Layer (`foundation/contracts/connector.py` interfaces implemented strictly in `external/`, `ConnectorService`, `connectors`, `connector_outbox`; legacy `DomainPlugin` retired) | **LOCKED (Normative)** |
-| **Part 3B** | Dual-Plane Observability & Security Audit (OpenTelemetry `OTLP` + `gen_ai.*` Semantic Conventions + local JSONL fallback; append-only `audit_log` correlated by W3C `trace_id`) | **LOCKED (Normative)** |
+| **Part 1** | Single-Company Instance Model, `/agent` & `/company` Git vs. DB Partition, `agents` Identity & `ExecutionProfile`, External `Operational Pause (Kill Switch)`, Dynamic Policy Authorization (`policies`, `policy_statements`, `policy_bindings`), and Two-Layer Event Spine (`Port 5: EventTransport` + `Event Router` & `Scheduler`) | **LOCKED (Normative)** |
+| **Part 2** | Domain-Neutral Company Collaboration Layer (`channels`, `channel_members`, `messages` with `idempotency_key`, `work_items` with `idempotency_key`, `work_dependencies`; dedicated `approvals` workflow intentionally omitted; external chat/tracker bridges kept strictly outside Core) | **LOCKED (Normative)** |
+| **Part 3A** | External Integration & Connector Adapter Layer (`foundation/contracts/connector.py` injecting SSRF-enforcing `HttpClient`, opaque `AuthContext`, and `OAuthConfig`; implementations strictly in `external/`; `ConnectorService`, `connectors`, `connector_outbox`) | **LOCKED (Normative)** |
+| **Part 3B** | Dual-Plane Observability & Security Audit (OpenTelemetry `OTLP` + `gen_ai.*` Semantic Conventions + `foundation/scrubbing.py` + local JSONL fallback; append-only `audit_log` correlated by W3C `trace_id`) | **LOCKED (Normative)** |
 | **Part 4** | Corporate Double-Entry Accounting Ledger, Shift AI Usage Records (`ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records`), Strict DIP External Contracts, and Role-Free Founding Separation-of-Duties Bootstrap | **LOCKED (Normative)** |
-| **Part 5** | Execution Plane, Dual-Listener Proxy Isolation (`:8000` vs. `:8080`), Stateless Streamable HTTP MCP, CLI-First Headless Adapters, `RuntimeConfig` & Local-to-Cloud `deploy/` Parity (`ADR-16`) | **LOCKED (Normative)** |
+| **Part 5** | Execution Plane, Dual-Listener Proxy Isolation (`:8000` vs. `:8080`), Single-Path Stateless Streamable HTTP `POST /mcp`, CLI-First Headless Adapters, `RuntimeConfig` & Local-to-Cloud `deploy/` Parity (`ADR-16`) | **LOCKED (Normative)** |
 
 ---
 
@@ -26,7 +26,7 @@ Design proceeds top-down, one bounded context at a time. Implementation MUST NOT
 ### 1.1 Single-Company-Per-Instance & Declarative Company Configuration (`ADR-08`)
 - **Objective:** Eliminate multi-tenant schema complexity inside a single Control Plane database while preserving strict organizational isolation and clean company-level governance guardrails.
 - **Forces & Rejected Alternatives:** Threading `company_id` foreign keys and tenant-scoping filters through every table, index, and query duplicates isolation that `ADR-02` already guarantees at the instance boundary (`SOURDOUGH_DATA_DIR`, `SecretStore` scope, ingress route, and `instance_id` sandbox namespace). Disguising a company as a self-referencing row in an overloaded `principals` table obscures the boundary between company governance configuration and autonomous employee records.
-- **Decision:** Enforce **one Company per deployed Control Plane instance (`1 Instance = 1 Company`)**. Co-located or clustered companies run as independent instances (`ADR-02`). Store company-level operational guardrails (company-wide deny rules, maximum concurrent shifts, and reusable `ExecutionProfile` presets) declaratively in `<SOURDOUGH_DATA_DIR>/config.json` (`RuntimeConfig`) and version the institutional mandate in `/company/CHARTER.md` (Git SSOT). Retire the legacy multi-tenant `company_id` column and `principals` table.
+- **Decision:** Enforce **one Company per deployed Control Plane instance (`1 Instance = 1 Company`)**. Co-located or clustered companies run as independent instances (`ADR-02`). Store company-level operational guardrails (`admin_ids`, company-wide deny rules, maximum concurrent shifts, and reusable `ExecutionProfile` presets) declaratively in `<SOURDOUGH_DATA_DIR>/config.json` (`RuntimeConfig`) and version the institutional mandate in `/company/CHARTER.md` (Git SSOT).
 - **Consequences & Trade-Offs:**
   - *Gained:* Simpler, cleaner queries and indexes with zero cross-company data leakage risk inside one database; company configuration aligns naturally with externalized deploy-time bindings and future portable exports.
   - *Accepted Trade-Off:* Operating multiple distinct companies requires provisioning multiple isolated instances (automated declaratively by `deploy/`).
@@ -38,27 +38,27 @@ Design proceeds top-down, one bounded context at a time. Implementation MUST NOT
 
 | Ownership Layer | Authoritative Store | Owned State & Semantics | Exportability |
 |---|---|---|---|
-| **Company Configuration** | `<SOURDOUGH_DATA_DIR>/config.json` *(non-secret)* | Company guardrails, reusable `ExecutionProfile` presets, port/backend bindings. | 100% portable (secrets referenced strictly by opaque `SecretRef`, never stored raw). |
-| **Company Shared Space (`/company`)** | Remote Git (`RepoStore`) | `CHARTER.md` (institutional purpose, hard rules, verifiable objective), shared code, research documents, audit reports, runbooks, and feature-branch PRs. **Replaces legacy `/workspace` and retires the legacy `artifact` DB table and `/data/artifacts/` directory.** | 100% portable via Git clone/bundle. |
-| **Agent Personal State (`/agent`)** | Per-Agent Remote Git (`RepoStore`) | Employee persona, purpose, KPI, and operating rules (`AGENTS.md`), curated memory (`MEMORY.md`, `memory/`), and procedural skills (`skills/`). **Replaces legacy `/desk`.** | 100% portable per employee or full team bundle without ephemeral DB state or secrets. |
+| **Company Configuration** | `<SOURDOUGH_DATA_DIR>/config.json` *(non-secret)* | Company guardrails, reusable `ExecutionProfile` presets, port/proxy bindings. | 100% portable (secrets referenced strictly by opaque `SecretRef`, never stored raw). |
+| **Company Shared Space (`/company`)** | Remote Git (`RepoStore`) | `CHARTER.md` (institutional purpose, hard rules, verifiable objective), shared code, research documents, audit reports, runbooks, and feature-branch PRs. | 100% portable via Git clone/bundle. |
+| **Agent Personal State (`/agent`)** | Per-Agent Remote Git (`RepoStore`) | Employee persona, purpose, KPI, and operating rules (`AGENTS.md`), curated memory (`MEMORY.md`, `memory/`), and procedural skills (`skills/`). | 100% portable per employee or full team bundle without ephemeral DB state or secrets. |
 | **Control Plane ACID State** | `StateStore` (`SQLAlchemy 2.0 Core + Alembic`: SQLite WAL / PostgreSQL) | Exclusively state requiring linearizable ACID locks, tamper-proof authorization, event-driven scheduling/inboxes, execution receipts, real-time collaboration, connector outbox idempotency, and financial conservation. | Instance-local runtime & accounting record (never coupled to portable team DNA). |
 
 - **Consequences & Trade-Offs:**
   - *Gained:* Zero split-brain sync between SQL and Git; agents operate natively on `/agent` and `/company` files; exporting a proven autonomous team in the future reduces cleanly to exporting Git repositories plus declarative config/policy manifests stripped of secrets and runtime IDs.
-  - *Accepted Trade-Off:* Large binary datasets (such as raw tick-level market archives) MUST reside in dedicated external object storage or external services rather than inside Git repositories or Core SQLite.
+  - *Accepted Trade-Off:* Large binary datasets MUST reside in dedicated external object storage or external services rather than inside Git repositories or Core SQLite.
 
 ### 1.3 Employee Identity (`agents`), Uniform Sandbox, Dynamic Roles & Operational Pause
 - **Uniform Compute, Injected Identity:** Every employee executes on the **same generic, extensible `SandboxRuntime`**. Distinct employee identity and specialization emerge strictly from:
   1. The state injected into `/agent` (`AGENTS.md` defining current purpose/KPI/responsibilities, `skills/`, `MEMORY.md`),
   2. The dynamic authorization policies bound to the employee in `StateStore`, and
   3. The employee's bound `ExecutionProfile` preset.
-- **No Pre-Baked Fixed Role Templates:** Sourdough MUST NOT hardcode fixed organizational role enums (such as `researcher`, `trader`, or `manager`) into Core Company OS code or schemas. Like an adaptive startup, roles, KPIs, and hiring evolve dynamically at runtime within delegated authority bounds.
-- **Organizational Checks & Balances:** Verification and auditing of business outcomes (such as trading discipline, risk compliance, or strategy review) are performed by dedicated independent **Audit / Risk Employees** whose `/agent` KPI and read/review permissions create mutual accountability toward the shared verifiable company objective—never solely by rigid hardcoded workflow scripts.
+- **No Pre-Baked Fixed Role Templates:** Sourdough MUST NOT hardcode fixed organizational role enums into Core Company OS code or schemas. Like an adaptive organization, roles, KPIs, and hiring evolve dynamically at runtime within delegated authority bounds.
+- **Organizational Checks & Balances:** Verification and auditing of business outcomes (such as operational discipline, risk compliance, or quality review) are performed by dedicated independent **Audit / Review Employees** whose `/agent` KPI and read/review permissions create mutual accountability toward the shared verifiable company objective—never solely by rigid hardcoded workflow scripts.
 - **Decoupled `ExecutionProfile` Presets & Immutable Shift Snapshots:**
-  - Reusable compute/model templates (`ExecutionProfile`) are declared in `config.json` (covering `adapter`, `provider`, `model`, `reasoning_effort`, `auth_mode`/`secret_ref`, `billing_mode`, optional `sandbox_image` override, `resource_limits`, optional `tool_exposure` override)—strictly infrastructure/compute presets, NEVER hardcoded organizational roles.
+  - Reusable compute/model templates (`ExecutionProfile`) are declared in `config.json` (covering `adapter`, `provider`, `model`, `reasoning_effort`, `auth_mode`, `secret_ref`, `billing_mode`, optional `sandbox_image` override, optional `resource_limits` override, optional `tool_exposure` override)—strictly infrastructure/compute presets, NEVER hardcoded organizational roles.
   - Updating an employee's `execution_profile_ref` (for example, upgrading to a newer frontier model or routing routine consolidation shifts to a lightweight preset) MUST NOT require retiring the employee or discarding `/agent` history.
   - Every executed row in `shifts` MUST capture an immutable `execution_profile_snapshot_json` (resolved adapter, provider, model, reasoning effort, and sandbox image digest) so audits and behavioral evaluations compare model performance accurately across shifts.
-- **Board / Human Governance Separation:** Human `Board` / owner identities sit outside the AI employee table (`agents`) in company governance configuration. Actor identifiers across authorization, collaboration, and events use explicit typed prefixes: `board:<id>`, `agent:<id>`, and `system`.
+- **Board / Human Governance Separation:** Human `Board` / owner identities sit outside the AI employee table (`agents`) in `config.json` (`company.admin_ids`). Actor identifiers across authorization, collaboration, and events use explicit typed prefixes: `board:<id>`, `agent:<id>`, and `system`.
 - **External `Operational Pause (Kill Switch)` Separation:** Emergency operational stops (`Pause`) are **external operator kill switches** operating strictly outside the authorization/IAM data model. Engaging a kill switch (`company:all`, `connector:<name>`, or `agent:<id>`) immediately halts shift dispatch, revokes affected in-memory `ShiftToken`s (`0ms`), and fails closed on proxy routes without mutating authorization policies.
 
 ### 1.4 Authoritative `agents` Table Contract
@@ -80,7 +80,7 @@ All timestamps across Core Company OS schemas MUST use 64-bit signed integers (`
 
 ### 2.1 Architectural Decision (`ADR-10`: Policy + 3-Tuple `policy_bindings` + Permissions Boundary)
 - **Objective:** Support dynamic startup-style role creation, fine-grained contextual limits (ABAC conditions), time-bounded temporary elevation, and mathematically safe autonomous delegation/hiring without privilege escalation.
-- **Forces & Rejected Alternatives:** Basic two-layer RBAC (`roles` + `role_permissions`) cannot express contextual guardrails (e.g., `env == "test"` and `notional_minor <= 100000`), forcing scattered ad-hoc `if` checks into action handlers. Without a maximum authority ceiling primitive, allowing an autonomous manager agent to create policies or hire new employees risks privilege escalation. Storing action patterns inside JSON array columns prevents indexed SQL auditing and partial tool-list evaluation. Using a 2-tuple attachment `(Subject, Policy)` forces duplicating entire policy documents whenever one reusable policy needs scoping to distinct channels or connectors (`channel:alpha` vs. `channel:beta`). Splitting standing and time-bounded grants into separate `binding_kind` enum values is redundant when `expires_at_ns` already encodes permanence (`NULL`) vs. temporary elevation (`NOT NULL`).
+- **Forces & Rejected Alternatives:** Basic two-layer RBAC (`roles` + `role_permissions`) cannot express contextual guardrails (e.g., `env == "test"` and `amount_minor <= 100000`), forcing scattered ad-hoc `if` checks into action handlers. Without a maximum authority ceiling primitive, allowing an autonomous manager agent to create policies or hire new employees risks privilege escalation. Storing action patterns inside JSON array columns prevents indexed SQL auditing and partial tool-list evaluation. Using a 2-tuple attachment `(Subject, Policy)` forces duplicating entire policy documents whenever one reusable policy needs scoping to distinct channels or connectors (`channel:alpha` vs. `channel:beta`). Splitting standing and time-bounded grants into separate `binding_kind` enum values is redundant when `expires_at_ns` already encodes permanence (`NULL`) vs. temporary elevation (`NOT NULL`).
 - **Decision:** Adopt a normalized **3-table dynamic policy engine** (`policies`, `policy_statements`, `policy_bindings`) implementing canonical **3-tuple `policy_bindings` `(Subject, Policy, Resource Scope)`** with strictly two `binding_kind` values (`grant` | `boundary`), explicit `deny` precedence, ABAC `condition_json`, and **`boundary` (Permissions Boundary)** ceilings—evaluated by a pure, deterministic 5-step Functional Core evaluator (`<= 80` LOC) with zero hardcoded role enums.
 - **Consequences & Trade-Offs:**
   - *Gained:* Zero privilege escalation during autonomous hiring/delegation (`child boundary ⊆ delegator effective authority ∩ delegator boundary`); 1-query SQL auditing of who holds any action; partial evaluation at Control Plane Proxy to strip unauthorized actions before LLM discovery; clean declarative policy export for team portability.
@@ -91,7 +91,7 @@ All timestamps across Core Company OS schemas MUST use 64-bit signed integers (`
 | Table | Columns | Semantics & Constraints |
 |---|---|---|
 | **`policies`** | `policy_id TEXT PK`, `name TEXT UNIQUE NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `version BIGINT NOT NULL DEFAULT 1`, `created_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL` | Dynamically authored, reusable policy documents (zero hardcoded role enums). `version` provides optimistic CAS concurrency on policy updates. |
-| **`policy_statements`** | `statement_id TEXT PK`, `policy_id TEXT NOT NULL FK(policies)`, `effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny'))`, `action_pattern TEXT NOT NULL`, `resource_pattern TEXT NOT NULL DEFAULT '*'`, `condition_json TEXT NOT NULL DEFAULT '{}'` | Normalized individual rules (zero JSON action arrays). Supports dot-delimited action patterns (`connector.trading_exec.*`), resource patterns (`channel:alpha`, `connector:mail_ops`), and deterministic ABAC context predicates in `condition_json`. |
+| **`policy_statements`** | `statement_id TEXT PK`, `policy_id TEXT NOT NULL FK(policies)`, `effect TEXT NOT NULL CHECK (effect IN ('allow', 'deny'))`, `action_pattern TEXT NOT NULL`, `resource_pattern TEXT NOT NULL DEFAULT '*'`, `condition_json TEXT NOT NULL DEFAULT '{}'` | Normalized individual rules (zero JSON action arrays). Supports dot-delimited action patterns (`connector.billing_ops.*`), resource patterns (`channel:alpha`, `connector:mail_ops`), and deterministic ABAC context predicates in `condition_json`. |
 | **`policy_bindings`** | `binding_id TEXT PK`, `subject_id TEXT NOT NULL`, `policy_id TEXT NOT NULL FK(policies)`, `binding_kind TEXT NOT NULL CHECK (binding_kind IN ('grant', 'boundary'))`, `resource_scope TEXT NOT NULL DEFAULT '*'`, `expires_at_ns BIGINT`, `revoked_at_ns BIGINT`, `granted_by TEXT NOT NULL`, `reason TEXT NOT NULL DEFAULT ''`, `created_at_ns BIGINT NOT NULL` | Canonical 3-tuple `(subject_id, policy_id, resource_scope)`. `grant` confers standing permissions (`expires_at_ns IS NULL`) or temporary JIT permissions (`expires_at_ns IS NOT NULL`, composable across multiple bindings); `boundary` sets an unpierceable maximum authority ceiling. Partial index on `(subject_id, binding_kind) WHERE revoked_at_ns IS NULL`. |
 
 ### 2.3 Deterministic 5-Step Authorization Evaluation Pipeline
@@ -115,26 +115,26 @@ flowchart LR
 - `REQ-AUTH-02` (**Default-Deny & Explicit-Deny Precedence**): Absence of a matching `allow` MUST return `DENY`. Any matching `deny` statement across company guardrails or active bindings (`grant`, `boundary`) MUST override all `allow` statements unconditionally.
 - `REQ-AUTH-03` (**Single-Binding Scope Containment**): A single active `policy_binding` MUST simultaneously match `action_pattern`, `resource_scope ∩ resource_pattern`, and `condition_json`. Permissions MUST NOT be combined across distinct bindings to satisfy action from binding A and resource scope from binding B.
 - `REQ-AUTH-04` (**Non-Escalating Delegation & Hiring**): Non-Board actors creating or binding policies MUST NOT grant permissions exceeding their own effective permissions and active `boundary` ceilings. Every autonomously hired agent MUST inherit a `boundary` binding strictly contained within the hiring agent's effective authority and boundary.
-- `REQ-AUTH-05` (**Partial Evaluation for Tool Discovery**): Control Plane Proxy (`/v1/gateway/capabilities`, `/mcp`) MUST partially evaluate active bindings and guardrails to omit unauthorized actions prior to exposing capability listings to any agent.
+- `REQ-AUTH-05` (**Partial Evaluation for Tool Discovery**): Control Plane Proxy (`POST /mcp` `compact` discovery and `direct` tool listing) MUST partially evaluate active bindings and guardrails to omit unauthorized actions prior to exposing capability listings to any agent.
 
 ---
 
-## 3. Event-First Always-On Spine & Port 6 `EventTransport` (Part 1 — LOCKED, `ADR-11`)
+## 3. Event-First Always-On Spine & Port 5 `EventTransport` (Part 1 — LOCKED, `ADR-11`)
 
 ### 3.1 Architectural Decision (`ADR-11`: Generic `EventTransport` Port Below `Event Router` & `Scheduler`)
 - **Objective:** Power proactive, always-on autonomous employees that wake from timers, peer messages, work updates, and multi-source external connector webhooks—while keeping the messaging transport cleanly swappable across local SQL, NATS JetStream, and cloud queues without entangling Company OS logic inside the broker.
 - **Forces & Rejected Alternatives:**
   - Coupling Company OS invariants (policy-governed subscriptions, single-active-shift locking, multi-event inbox batching, Pause catch-up coalescing, anti-self-wake, and `loop_depth` bounds) inside a SQL event table makes later migration to a dedicated broker (`NATS JetStream`) impossible without rewriting core orchestration.
   - Conversely, mandating a dedicated broker cluster in every minimal local deployment adds operational overhead and requires an outbox relay for ACID alignment with local SQLite/PostgreSQL mutations.
-  - Real autonomous companies operate with 10+ concurrent employees and bursty multi-source external feeds (fills, risk alerts, PR/CI webhooks, email triggers, timers). While raw high-frequency telemetry (such as millisecond orderbook ticks at thousands of messages/sec) MUST remain strictly in external services, Core Control Plane ingestion MUST cleanly absorb sustained tens-to-hundreds of events/sec and spikes without stalling the Control Plane DB.
+  - Real autonomous companies operate with 10+ concurrent employees and bursty multi-source external feeds (external webhooks, alerts, PR/CI triggers, email events, timers). While raw high-frequency telemetry (such as millisecond streams at thousands of messages/sec) MUST remain strictly in external services, Core Control Plane ingestion MUST cleanly absorb sustained tens-to-hundreds of events/sec and spikes without stalling the Control Plane DB.
   - Generic Python task queues and workflow replay engines either lack SQLite support, rely on `pickle`/alpha rewrites, impose rigid function-replay determinism, or lack dynamic DB-governed topic subscriptions and per-agent multi-event inbox batching.
-- **Decision:** Introduce **Port 6: `EventTransport`** as a strictly generic, pluggable MQ transport layer containing **zero Company OS logic**, and place the **`Event Router` & `Scheduler`** (`TimerScheduler`, `EventRouter`, `InboxCoordinator`) strictly above it:
-  1. **Layer 1 — `EventTransport` (Port 6, Pure MQ):** Carries immutable, dot-delimited `EventEnvelope` messages (using `topic` uniformly across envelopes, subscriptions, and consumers) with publisher deduplication (`dedupe_key`) and durable pull consumers with explicit post-commit acknowledgments. Default local adapter: `SqlEventTransport` (zero extra infrastructure); scalable/high-burst adapter: `NatsJetStreamTransport` (`nats-py`, opt-in `--profile nats` in Compose and standard on Kubernetes); Edge adapter: `CloudflareQueueTransport`.
+- **Decision:** Introduce **Port 5: `EventTransport`** as a strictly generic, pluggable MQ transport layer containing **zero Company OS logic**, and place the **`Event Router` & `Scheduler`** (`TimerScheduler`, `EventRouter`, `InboxCoordinator`) strictly above it:
+  1. **Layer 1 — `EventTransport` (Port 5, Pure MQ):** Carries immutable, dot-delimited `EventEnvelope` messages (using `topic` uniformly across envelopes, subscriptions, and consumers) with publisher deduplication (`dedupe_key`) and durable pull consumers with explicit post-commit acknowledgments. Default local adapter: `SqlEventTransport` (zero extra infrastructure, owning its transport-private `event_stream` table); scalable/high-burst adapter: `NatsJetStreamTransport` (`nats-py`, opt-in `--profile nats` in Compose and standard on Kubernetes, with transport-private `event_outbox` relay); Edge adapter: `CloudflareQueueTransport`. **Transport-private adapter tables (`event_stream`, `event_outbox`) belong solely to `runtime/events/` and are NOT part of the 20 normalized Core OS domain tables.**
   2. **Layer 2 — `Event Router` & `Scheduler` (`company/events/`, `company/scheduler/`, 100% Transport-Agnostic):** Owns `timers` (delegating cron/timezone/DST evaluation strictly to `croniter`), policy-governed `event_subscriptions`, rate-limiting/coalescing of noisy external sources, idempotent `inbox` enqueue (`UNIQUE(agent_id, event_id)`), per-agent single-active-shift locking (`UNIQUE(agent_id) WHERE state = 'running'`), multi-event batching, and `shifts` execution receipts.
-  3. **Eliminate Manual Per-Agent Event Cursors:** Stream consumption offsets are managed natively by the `EventTransport` durable consumer (`sourdough-router`), retiring per-agent `event_cursors` tables and removing hot-row cursor columns from `agents`.
+  3. **Eliminate Manual Per-Agent Event Cursors:** Stream consumption offsets are managed natively by the `EventTransport` durable consumer (`sourdough-router`), eliminating per-agent event cursor tables and removing hot-row cursor columns from `agents`.
 - **Consequences & Trade-Offs:**
   - *Gained:* Zero Company OS logic leaked into MQ adapters; effortless 1:1 swap between local `SqlEventTransport` (0 extra containers) and `NatsJetStreamTransport` (absorbing high external event bursts before SQL); single-transaction local writes and outbox-guaranteed NATS writes; zero blocked MQ consumers during slow LLM shifts; end-to-end exactly-once inbox delivery via idempotent sink + explicit post-commit `ack()`.
-  - *Accepted Trade-Off:* When `NatsJetStreamTransport` is selected, internal SQL mutations (`messages`, `work_items`, `work_dependencies`) publish via a minimal `event_outbox` relay (~30 LOC) using `Nats-Msg-Id = event_id` to guarantee zero dual-write loss.
+  - *Accepted Trade-Off:* When `NatsJetStreamTransport` is selected, internal SQL mutations (`messages`, `work_items`, `work_dependencies`) publish via a minimal transport-private `event_outbox` relay (~30 LOC) using `Nats-Msg-Id = event_id` to guarantee zero dual-write loss.
 
 ### 3.2 Two-Layer Event Architecture
 
@@ -146,9 +146,9 @@ flowchart TB
     P_EXT["External Connector Triggers\n(POST /v1/webhooks/{name} or direct NATS publish)"]
   end
 
-  subgraph L1["Layer 1: Port 6 — EventTransport (Pure MQ · Zero Company OS Logic)"]
+  subgraph L1["Layer 1: Port 5 — EventTransport (Pure MQ · Zero Company OS Logic)"]
     direction LR
-    SQL_T["SqlEventTransport (Local Default)\nevent_stream table + asyncio.Event / Postgres LISTEN"]
+    SQL_T["SqlEventTransport (Local Default)\nTransport-private event_stream + asyncio.Event / Postgres LISTEN"]
     NATS_T["NatsJetStreamTransport (--profile nats / EKS)\nnats-py · JetStream Stream · Nats-Msg-Id dedupe\nDurable Pull Consumer (AckPolicy.EXPLICIT)"]
     CF_T["CloudflareQueueTransport (Edge)\nCloudflare Queues / Durable Object Alarms"]
   end
@@ -158,22 +158,22 @@ flowchart TB
     INBOX["InboxCoordinator & Shift Lifecycle (company/scheduler/)\n• Single-active-shift lock: UNIQUE(agent_id) WHERE state = 'running'\n• Co-batches N queued events -> 1 Shift\n• Work Lease, fencing_token & Crash Reconciliation"]
   end
 
-  P_INT -->|"SQL mode: same ACID tx\nNATS mode: thin event_outbox relay"| L1
+  P_INT -->|"SQL mode: same ACID tx\nNATS mode: transport-private event_outbox relay"| L1
   P_TMR -->|"publish(EventEnvelope)"| L1
   P_EXT -->|"NATS mode: direct publish (shields SQL from bursts!)"| L1
   L1 -->|"At-least-once durable pull\n(MQ owns consumer offset)"| ROUTER
   ROUTER -->|"Post-commit ack()"| INBOX
 ```
 
-### 3.3 Port 6 Normative Contract (`src/sourdough/runtime/events/`)
+### 3.3 Port 5 Normative Contract (`foundation/contracts/events.py` · `runtime/events/`)
 
 ```python
 @dataclass(frozen=True, slots=True)
 class EventEnvelope:
     """Universal, transport-agnostic immutable event envelope."""
     event_id: str                       # UUIDv7 / ULID
-    topic: str                          # Dot-delimited topic (e.g. "message.posted", "connector.trading_exec.order.filled", "timer.due")
-    source: str                         # Producer identifier (e.g. "core.collab", "core.scheduler", "connector.trading_exec")
+    topic: str                          # Dot-delimited topic (e.g. "message.posted", "connector.billing_ops.invoice.paid", "timer.due")
+    source: str                         # Producer identifier (e.g. "core.collab", "core.scheduler", "connector.billing_ops")
     actor_id: str | None = None         # Typed actor ("board:<id>" | "agent:<id>" | "system")
     resource_ref: str = ""
     target_ids: tuple[str, ...] = ()    # Direct recipient agent IDs (e.g. @mention, DM, assigned work, timer owner)
@@ -185,7 +185,7 @@ class EventEnvelope:
     payload: Mapping[str, Any] = field(default_factory=dict)
 
 class EventTransport(Protocol):
-    """Port 6: Pluggable durable event transport (Zero Company OS domain logic)."""
+    """Port 5: Pluggable durable event transport (Zero Company OS domain logic)."""
     transport_name: str
     def is_available(self) -> tuple[bool, str | None]: ...
     async def publish(self, event: EventEnvelope) -> PublishReceipt: ...
@@ -203,7 +203,7 @@ class EventTransport(Protocol):
 
 | Table | Columns | Semantics & Invariants |
 |---|---|---|
-| **`event_subscriptions`** | `subscription_id TEXT PK`, `agent_id TEXT NOT NULL FK(agents)`, `label TEXT NOT NULL`, `topic_pattern TEXT NOT NULL`, `resource_filter TEXT`, `enabled BOOLEAN NOT NULL DEFAULT TRUE`, `assigned_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL`, `UNIQUE(agent_id, label)` | Dynamic topic subscriptions enabling proactive, always-on employees (e.g., `connector.trading_exec.order.*`, `work.review_requested`). Supports **both self-registration and policy-authorized assignment by managers/peers** (`assigned_by`). Uses standard dot-delimited `*` (single token) and `>` (multi-token suffix) wildcards; bare `>` / `*` catch-all subscriptions MUST be rejected fail-closed. |
+| **`event_subscriptions`** | `subscription_id TEXT PK`, `agent_id TEXT NOT NULL FK(agents)`, `label TEXT NOT NULL`, `topic_pattern TEXT NOT NULL`, `resource_filter TEXT`, `enabled BOOLEAN NOT NULL DEFAULT TRUE`, `assigned_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL`, `UNIQUE(agent_id, label)` | Dynamic topic subscriptions enabling proactive, always-on employees (e.g., `connector.billing_ops.invoice.*`, `work.review_requested`). Supports **both self-registration and policy-authorized assignment by managers/peers** (`assigned_by`). Uses standard dot-delimited `*` (single token) and `>` (multi-token suffix) wildcards; bare `>` / `*` catch-all subscriptions MUST be rejected fail-closed. |
 | **`timers`** | `timer_id TEXT PK`, `agent_id TEXT NOT NULL FK(agents)`, `kind TEXT NOT NULL CHECK (kind IN ('once', 'recurring'))`, `label TEXT NOT NULL`, `due_at_ns BIGINT NOT NULL`, `cron_expr TEXT`, `interval_ns BIGINT`, `timezone TEXT NOT NULL DEFAULT 'UTC'`, `payload_json TEXT NOT NULL DEFAULT '{}'`, `status TEXT NOT NULL CHECK (status IN ('active', 'done', 'cancelled')) DEFAULT 'active'`, `fire_count BIGINT NOT NULL DEFAULT 0`, `created_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL`, `CHECK ((kind = 'once' AND cron_expr IS NULL AND interval_ns IS NULL) OR (kind = 'recurring' AND ((cron_expr IS NOT NULL AND interval_ns IS NULL) OR (cron_expr IS NULL AND interval_ns IS NOT NULL AND interval_ns > 0))))` | Durable one-shot follow-ups and recurring schedules (cron parsed strictly via `croniter`, or fixed `interval_ns`). On fire, `TimerScheduler` MUST NEVER mutate `inbox` directly; it MUST publish `timer.due` (`target_ids=(agent_id,)`) to `EventTransport`. Downtime or `Pause` catch-up MUST coalesce missed recurring intervals into a single due emission. |
 | **`inbox`** | `item_id TEXT PK`, `agent_id TEXT NOT NULL FK(agents)`, `event_id TEXT NOT NULL`, `topic TEXT NOT NULL`, `event_payload_json TEXT NOT NULL`, `priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 4)`, `state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'batched', 'done', 'cancelled', 'dead_letter')) DEFAULT 'queued'`, `attempt_count INTEGER NOT NULL DEFAULT 0`, `next_attempt_at_ns BIGINT NOT NULL`, `shift_id TEXT`, `fencing_token BIGINT`, `lease_expires_at_ns BIGINT`, `last_error TEXT`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL`, `UNIQUE(agent_id, event_id)` | Idempotent delivery sink & per-agent concurrency lock. Enforces **`CREATE UNIQUE INDEX idx_inbox_one_running ON inbox(agent_id) WHERE state = 'running'`** (portable across SQLite & PostgreSQL) and partial active index **`WHERE state IN ('queued', 'running')`** to prevent index bloat. Co-claims up to `max_batch_size` queued sibling items (`1 running` + siblings `batched`) under one `(shift_id, fencing_token)`. |
 | **`shifts`** | `shift_id TEXT PK`, `agent_id TEXT NOT NULL FK(agents)`, `fencing_token BIGINT NOT NULL`, `execution_profile_snapshot_json TEXT NOT NULL`, `sandbox_id TEXT`, `agent_before_sha TEXT`, `agent_after_sha TEXT`, `status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed', 'timed_out', 'paused', 'cancelled'))`, `error_code TEXT`, `started_at_ns BIGINT NOT NULL`, `finished_at_ns BIGINT` | Immutable execution receipt of every Shift. Captures exact resolved `ExecutionProfile` snapshot and `/agent` commit hashes for observability, crash recovery, and evaluation traceability. AI token/model usage resides exclusively in `usage_records` (Part 4, zero duplication). |
@@ -214,27 +214,27 @@ class EventTransport(Protocol):
 - `REQ-EVT-03` (**Dot-Delimited Topic & Dedupe Contract**): Event topics MUST use dot-delimited lowercase hierarchy (`domain.entity.verb`, wildcards `*` and `>`). Publisher retries MUST carry `dedupe_key` (`Nats-Msg-Id` in NATS JetStream; `UNIQUE` index in SQL).
 - `REQ-EVT-04` (**Post-Commit Ack & Idempotent Sink**): `EventRouter` MUST commit idempotent `inbox` inserts (`ON CONFLICT (agent_id, event_id) DO NOTHING`) BEFORE invoking transport `ack()`, and MUST invoke `ack()` immediately after commit—NEVER holding MQ acknowledgments open across Shift LLM execution.
 - `REQ-EVT-05` (**Loop, Self-Wake & Burst Protection**): `EventRouter` MUST drop events where `loop_depth >= 6`, MUST enforce anti-self-wake (an agent's own emitted event does not re-wake itself via broadcast subscription unless explicitly scheduled via `timers`), and MUST enforce configurable per-source rate-limiting/coalescing on noisy external sources.
-- `REQ-EVT-06` (**Raw Telemetry Isolation**): High-frequency ephemeral data-plane feeds (such as raw millisecond market orderbooks or tick streams) MUST remain strictly inside external services; external connectors MUST emit only filtered, business-meaningful events into Core `EventTransport`.
+- `REQ-EVT-06` (**Raw Telemetry Isolation**): High-frequency ephemeral data-plane streams MUST remain strictly inside external services; external connectors MUST emit only filtered, business-meaningful events into Core `EventTransport`.
 
 ---
 
 ## 4. Domain-Neutral Company Collaboration Layer (Part 2 — LOCKED, `ADR-12`)
 
 ### 4.1 Architectural Decision (`ADR-12`: Minimal Threaded Messenger + Dependency-Aware Work Board)
-- **Objective:** Enable high-efficiency, low-overhead peer collaboration, parallel execution, and independent peer review across autonomous employees in **any business domain** (quantitative research/trading, operations, content, legal, marketing, software engineering) without bureaucratic workflow overhead or domain-specific coupling.
+- **Objective:** Enable high-efficiency, low-overhead peer collaboration, parallel execution, and independent peer review across autonomous employees in **any business domain** (operations, research, engineering, content, finance, or analytical workloads) without bureaucratic workflow overhead or domain-specific coupling.
 - **Forces & Rejected Alternatives:**
   - *Chat-only collaboration* without a shared status board suffers context scroll-off across long autonomous horizons and duplicate-work collisions when multiple employees react to the same channel update.
   - *Unstructured flat channels* without threading or unread watermarks force waking employees to re-read noisy channel histories (severe token inflation and context bleed) and invite infinite polite AI-to-AI chatter loops.
-  - *Redundant channel classification* splitting overlapping `kind` (`board`/`project`/`direct`) and `visibility` (`company`/`members`) columns is superseded cleanly by universal chat semantics: `kind IN ('public', 'private', 'dm')`.
+  - *Redundant channel classification* splitting overlapping `kind` and `visibility` columns is superseded cleanly by universal chat semantics: `kind IN ('public', 'private', 'dm')`.
   - *Over-normalized chat schemas* (splitting a 1:1 `channel_read_cursors` table with the identical primary key as `channel_members`, or adding a dedicated `message_mentions` table when `inbox` already stores wake deliveries) add unnecessary joins and write amplification for a single-company instance.
-  - *Software-biased work schemas* (hardcoding fields like `git_ref`, `acceptance_criteria`, or short worker-style `claim_expires_at_ns` leases on multi-day company work items) couple Core Company OS to software engineering and erroneously unassign multi-shift work between shifts.
-  - *Circular foreign keys* (`messages <-> work_items`), *legacy 2-step handoff state machines* (`offer -> accept`), *separate comment tables* duplicating messaging, *dedicated `approvals` workflow tables*, and *external chat/tracker columns* (`external_ref`) add premature complexity and coupling.
+  - *Domain-biased work schemas* (hardcoding software-only fields or short worker-style TTL leases on multi-day company work items) couple Core Company OS to one vertical and erroneously unassign multi-shift work between shifts.
+  - *Circular foreign keys* (`messages <-> work_items`), *separate comment tables* duplicating messaging, *dedicated `approvals` workflow tables*, and *external chat/tracker columns* (`external_ref`) add premature complexity and coupling.
 - **Decision:** Standardize Core Company Collaboration on **5 minimal, strictly domain-neutral tables** split cleanly across two decoupled primitives:
-  1. **Threaded Team Messenger (3 tables: `channels`, `channel_members`, `messages`):** Universal channel kinds (`public`, `private`, `dm`), normalized membership (`member_id`) carrying the per-member unread watermark (`last_read_message_id`), single-level threads (`thread_root_id`), `@mention`-scoped direct wakes, anti-chatter-loop hop ceilings, and domain-neutral `links_json` references. Zero dependency on `work_items`.
-  2. **Dependency-Aware Shared Work Board (2 tables: `work_items`, `work_dependencies`):** Clean 6-state lifecycle (`open`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`), optimistic CAS claiming (`version`, no premature work-item TTL lease), explicit dependency DAG (`work_dependencies` emitting `work.unblocked` automatically when blockers complete), universal `in_review` + optional `reviewer_id` supporting independent peer/audit verification across all domains, domain-neutral `links_json` & Markdown `description`, and a unidirectional link (`work_items.thread_root_id -> messages`) unifying task discussion into standard messenger threads (eliminating separate `work_comments` tables and circular FKs).
+  1. **Threaded Team Messenger (3 tables: `channels`, `channel_members`, `messages`):** Universal channel kinds (`public`, `private`, `dm`), normalized membership (`member_id`) carrying the per-member unread watermark (`last_read_message_id`), single-level threads (`thread_root_id`), optional `idempotency_key` deduplicating agent post retries, `@mention`-scoped direct wakes, anti-chatter-loop hop ceilings, and domain-neutral `links_json` references. Zero dependency on `work_items`.
+  2. **Dependency-Aware Shared Work Board (2 tables: `work_items`, `work_dependencies`):** Clean 6-state lifecycle (`open`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`), optimistic CAS claiming (`version`, no premature work-item TTL lease), optional `idempotency_key` deduplicating creation retries, explicit dependency DAG (`work_dependencies` emitting `work.unblocked` automatically when blockers complete), universal `in_review` + optional `reviewer_id` supporting independent peer/audit verification across all domains, domain-neutral `links_json` & Markdown `description`, and a unidirectional link (`work_items.thread_root_id -> messages`) unifying task discussion into standard messenger threads (eliminating separate `work_comments` tables and circular FKs).
   3. **Deliberate Omissions:** Dedicated `approvals` tables are intentionally omitted from Core OS; external chat/issue-tracker integrations remain strictly optional external `Connector`s with zero Core schema columns.
 - **Consequences & Trade-Offs:**
-  - *Gained:* Works identically across any industry; minimal 5-table footprint with zero circular FKs; prevents context bloat via unread watermarks and thread-scoped reads; prevents duplicate work via CAS claiming and dependency DAG auto-unblocking; supports organizational checks and balances natively via `in_review`.
+  - *Gained:* Works identically across any industry; minimal 5-table footprint with zero circular FKs; prevents context bloat via unread watermarks and thread-scoped reads; prevents duplicate posts/items on network retries via `idempotency_key`; prevents duplicate work via CAS claiming and dependency DAG auto-unblocking; supports organizational checks and balances natively via `in_review`.
   - *Accepted Trade-Off:* If an organization later needs a formal multi-stage approval workflow engine or external chat synchronization, those are introduced cleanly as additive extensions or external `Connector`s without disturbing Core collaboration primitives.
 
 ### 4.2 Collaboration & Independent Verification Flow
@@ -256,20 +256,20 @@ flowchart LR
 |---|---|---|
 | **`channels`** | `channel_id TEXT PK`, `kind TEXT NOT NULL CHECK (kind IN ('public', 'private', 'dm'))`, `name TEXT UNIQUE NOT NULL`, `topic TEXT NOT NULL DEFAULT ''`, `created_by TEXT NOT NULL`, `created_at_ns BIGINT NOT NULL`, `archived_at_ns BIGINT` | Universal channel visibility (`public` company-wide, `private` invite-only, `dm` 1:1 direct messages). |
 | **`channel_members`** | `channel_id TEXT NOT NULL FK(channels)`, `member_id TEXT NOT NULL`, `last_read_message_id BIGINT`, `joined_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL`, `PRIMARY KEY (channel_id, member_id)` | Normalized membership (zero JSON member arrays, zero shadow channel-level `role` column—all permissions stay solely in Policy Engine) co-locating the per-member unread watermark (`last_read_message_id`). Index on `(member_id, channel_id)`. Waking agents query strictly `message_id > COALESCE(last_read_message_id, 0)` to bound context reads. |
-| **`messages`** | `message_id BIGINT IDENTITY PK`, `channel_id TEXT NOT NULL FK(channels)`, `sender_id TEXT NOT NULL`, `thread_root_id BIGINT FK(messages)`, `body TEXT NOT NULL`, `mentions_json TEXT NOT NULL DEFAULT '[]'`, `links_json TEXT NOT NULL DEFAULT '[]'`, `created_at_ns BIGINT NOT NULL`, `edited_at_ns BIGINT` | Single-level threads (`thread_root_id IS NULL` for channel root messages; points strictly to a root message for thread replies—no nested sub-threads). Domain-neutral `links_json` holds references to `/company` files, reports, PRs, or external URIs. Indexes: `(channel_id, message_id DESC)` and partial `(thread_root_id, message_id ASC) WHERE thread_root_id IS NOT NULL`. Zero FK dependency on `work_items`. |
+| **`messages`** | `message_id BIGINT IDENTITY PK`, `channel_id TEXT NOT NULL FK(channels)`, `sender_id TEXT NOT NULL`, `thread_root_id BIGINT FK(messages)`, `idempotency_key TEXT UNIQUE`, `body TEXT NOT NULL`, `mentions_json TEXT NOT NULL DEFAULT '[]'`, `links_json TEXT NOT NULL DEFAULT '[]'`, `created_at_ns BIGINT NOT NULL`, `edited_at_ns BIGINT` | Single-level threads (`thread_root_id IS NULL` for channel root messages; points strictly to a root message for thread replies—no nested sub-threads). Optional `idempotency_key` deduplicates agent MCP post retries idempotently (multiple `NULL`s permitted across SQLite & PostgreSQL). Domain-neutral `links_json` holds references to `/company` files, reports, PRs, or external URIs. Indexes: `(channel_id, message_id DESC)` and partial `(thread_root_id, message_id ASC) WHERE thread_root_id IS NOT NULL`. Zero FK dependency on `work_items`. |
 
 #### B. Dependency-Aware Shared Work Board (2 Tables)
 
 | Table | Columns | Semantics & Indexes |
 |---|---|---|
-| **`work_items`** | `work_id TEXT PK`, `parent_id TEXT FK(work_items)`, `title TEXT NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 4) DEFAULT 2`, `status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')) DEFAULT 'open'`, `assignee_id TEXT FK(agents)`, `reviewer_id TEXT`, `created_by TEXT NOT NULL`, `links_json TEXT NOT NULL DEFAULT '[]'`, `thread_root_id BIGINT FK(messages)`, `version BIGINT NOT NULL DEFAULT 1`, `due_at_ns BIGINT`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL` | Universal domain-neutral work unit (Markdown `description`, generic `links_json`). Concurrent claiming uses optimistic CAS (`WHERE work_id = ? AND status = 'open' AND version = ?`). Unidirectional `thread_root_id` links discussion to a standard messenger thread (no separate `work_comments` table). Active partial index on `(status, priority, created_at_ns) WHERE status NOT IN ('done', 'cancelled')` and index on `(assignee_id, status)`. |
+| **`work_items`** | `work_id TEXT PK`, `parent_id TEXT FK(work_items)`, `idempotency_key TEXT UNIQUE`, `title TEXT NOT NULL`, `description TEXT NOT NULL DEFAULT ''`, `priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 4) DEFAULT 2`, `status TEXT NOT NULL CHECK (status IN ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')) DEFAULT 'open'`, `assignee_id TEXT FK(agents)`, `reviewer_id TEXT`, `created_by TEXT NOT NULL`, `links_json TEXT NOT NULL DEFAULT '[]'`, `thread_root_id BIGINT FK(messages)`, `version BIGINT NOT NULL DEFAULT 1`, `due_at_ns BIGINT`, `created_at_ns BIGINT NOT NULL`, `updated_at_ns BIGINT NOT NULL` | Universal domain-neutral work unit (Markdown `description`, generic `links_json`, optional `idempotency_key` deduplicating agent creation retries). Concurrent claiming uses optimistic CAS (`WHERE work_id = ? AND status = 'open' AND version = ?`). Unidirectional `thread_root_id` links discussion to a standard messenger thread (no separate `work_comments` table). Active partial index on `(status, priority, created_at_ns) WHERE status NOT IN ('done', 'cancelled')` and index on `(assignee_id, status)`. |
 | **`work_dependencies`** | `work_id TEXT NOT NULL FK(work_items)`, `blocked_by_work_id TEXT NOT NULL FK(work_items)`, `PRIMARY KEY (work_id, blocked_by_work_id)`, `CHECK (work_id <> blocked_by_work_id)` | Explicit execution DAG (`work_id` cannot become ready until every `blocked_by_work_id` reaches `status = 'done'`). Writes MUST validate acyclicity fail-closed. Index on `(blocked_by_work_id, work_id)` to detect newly unblocked items in O(out-degree) when a blocker closes. |
 
 **Normative Requirements (`REQ-COL-01`..`06`):**
-- `REQ-COL-01` (**Domain Neutrality & Unidirectional Decoupling**): Core collaboration tables MUST remain 100% industry-neutral (using generic `links_json` and Markdown `description`, never software-only or trading-only columns) and MUST NOT contain external chat/tracker integration fields (`external_ref`). `messages` MUST NOT reference `work_items`.
+- `REQ-COL-01` (**Domain Neutrality & Unidirectional Decoupling**): Core collaboration tables MUST remain 100% industry-neutral (using generic `links_json` and Markdown `description`, never vertical-specific columns) and MUST NOT contain external chat/tracker integration fields (`external_ref`). `messages` MUST NOT reference `work_items`.
 - `REQ-COL-02` (**Context-Bounded Reading — Watermarks & Thread Scoping**): Channel reads MUST support incremental fetching strictly after `channel_members.last_read_message_id` and thread-scoped fetching (`message_id = root OR thread_root_id = root`) so waking agents never ingest unrelated channel noise. `thread_root_id` MUST reference a root message (`thread_root_id IS NULL`), forbidding multi-level thread nesting.
-- `REQ-COL-03` (**Targeted Wakes & Anti-Chatter-Loop Guardrails**): Posting a message emits `message.posted` to `EventTransport`. Direct wake `target_ids` MUST include ONLY explicitly `@mention`ed members or DM counterparties (never waking all members of a multi-member channel by default). Consecutive AI-to-AI reply chains without human or external event input MUST stop at `loop_depth >= 6` (`REQ-EVT-05`). Delivering a message MUST NEVER grant authority or mutate work ownership implicitly.
-- `REQ-COL-04` (**Atomic Work Claim & Sustained Ownership**): Claiming an unassigned `open` work item MUST enforce optimistic CAS on `version` (returning conflict on concurrent claim) and MUST refuse claiming items with unresolved `work_dependencies` unless explicitly overridden. Work ownership persists across shifts until explicitly completed, released, reassigned, or retired (no short TTL auto-unassignment).
+- `REQ-COL-03` (**Targeted Wakes, Retry Idempotency & Anti-Chatter-Loop Guardrails**): Posting a message emits `message.posted` to `EventTransport` and MUST deduplicate retries carrying the same non-null `idempotency_key` (returning the original `message_id` without duplicate wake emission). Direct wake `target_ids` MUST include ONLY explicitly `@mention`ed members or DM counterparties (never waking all members of a multi-member channel by default). Consecutive AI-to-AI reply chains without human or external event input MUST stop at `loop_depth >= 6` (`REQ-EVT-05`). Delivering a message MUST NEVER grant authority or mutate work ownership implicitly.
+- `REQ-COL-04` (**Atomic Work Claim, Creation Idempotency & Sustained Ownership**): Creating a `work_item` with a non-null `idempotency_key` MUST return the original `work_id` idempotently on retry. Claiming an unassigned `open` work item MUST enforce optimistic CAS on `version` (returning conflict on concurrent claim) and MUST refuse claiming items with unresolved `work_dependencies` unless explicitly overridden. Work ownership persists across shifts until explicitly completed, released, reassigned, or retired (no short TTL auto-unassignment).
 - `REQ-COL-05` (**Acyclic Dependency Auto-Unblocking**): Adding an edge to `work_dependencies` MUST reject cycles fail-closed. When a `work_item` transitions to `done`, Control Plane MUST evaluate dependent rows in the same unit of work and emit `work.unblocked` for every dependent item whose remaining blockers have all reached `done`.
 - `REQ-COL-06` (**Universal Peer Review & Event Emission**): Moving a `work_item` to `in_review` MUST emit `work.review_requested` (targeting `reviewer_id` if set, and routable via `event_subscriptions` for independent audit/review employees). Creating, assigning, or changing status of a `work_item` emits dot-delimited events (`work.created`, `work.assigned`, `work.status_changed`, `work.unblocked`, `work.review_requested`) through `EventTransport`.
 
@@ -277,24 +277,25 @@ flowchart LR
 
 ## 5. External Integration & Connector Adapter Layer (Part 3A — LOCKED, `ADR-13`)
 
-### 5.1 Architectural Decision (`ADR-13`: Stateless `ConnectorAdapter` Interface, `ConnectorService` & Retirement of `DomainPlugin`)
-- **Objective:** Connect an autonomous company cleanly to arbitrary independently operated external services (email, calendar, SaaS APIs, payment/cloud gateways, or standalone domain execution engines such as an external trading engine) for **both outbound tool invocation and inbound event triggers**—with zero service-specific code inside Core Company OS and 100% portability across local Compose, Kubernetes, and cloud edge deployments.
+### 5.1 Architectural Decision (`ADR-13`: Stateless `ConnectorAdapter` Interface, Injected SSRF `HttpClient`, Strict DIP & `ConnectorService`)
+- **Objective:** Connect an autonomous company cleanly to arbitrary independently operated external services (email, calendar, SaaS APIs, payment/cloud gateways, or standalone external execution engines) for **both outbound tool invocation and inbound event triggers**—with zero service-specific code inside Core Company OS, zero SSRF bypass paths inside adapters, and 100% portability across local Compose, Kubernetes, and cloud edge deployments.
 - **Forces & Rejected Alternatives:**
-  - *Legacy `DomainPlugin` framework* (injecting domain-prefixed SQL tables directly into Core OS databases) was a remnant of co-locating domain execution inside the Control Plane process. Once specialized domain engines run as standalone external services connected like any other external integration—while company mandate (`/company/CHARTER.md`), employee skills/KPIs (`/agent`), and policies (`policy_bindings`) stay domain-neutral—a bespoke `DomainPlugin` schema-injection layer adds pure architectural complexity with zero benefit.
+  - *Injecting domain-prefixed SQL tables directly into Core OS databases* via a custom plugin framework creates tight coupling and migration fragility whenever an external execution engine evolves independently.
   - *Pure MCP-only with zero adapter layer* breaks whenever an external service speaks plain HTTP/REST, custom webhooks, or a proprietary protocol; conversely, hardcoding service adapters inside Core OS creates coupling and maintenance bloat.
-  - *Persistent background streaming loops (`stream_events()` + `connector_stream_cursors`) inside Plane 1* add crash/backoff supervision overhead to the Control Plane and break deployment parity with stateless edge/worker platforms.
+  - *Passing raw `SecretStore` / `MaskedSecret` handles into `external/` adapters or letting adapters construct raw unguarded `httpx.AsyncClient` instances* creates credential-leakage and SSRF-bypass risks if a third-party adapter ignores host allowlists.
+  - *Persistent background streaming loops inside Plane 1* add crash/backoff supervision overhead to the Control Plane and break deployment parity with stateless edge/worker platforms.
   - *Trusting external MCP `ToolAnnotations`* (`readOnlyHint`, `destructiveHint`, `idempotentHint`) as authorization or safety controls violates zero-trust security because an untrusted or misconfigured upstream server can mislabel destructive tools.
   - *Routing read-only external queries through an outbox* wastes DB writes; conversely, retrying timed-out mutating external calls blindly risks catastrophic double-execution.
-- **Decision:** Retire the legacy `DomainPlugin` framework completely and standardize all external integrations behind **one stateless, secret-less `ConnectorAdapter` interface owned by Core contracts (`src/sourdough/foundation/contracts/connector.py`)**, implemented strictly outside `company/` inside **`src/sourdough/external/`** (or external packages discovered via Python `entry_points("sourdough.connectors")`), and mediated exclusively by Core's **`ConnectorService`** (`src/sourdough/company/connectors/`):
-  1. **Strict Dependency Inversion (`company/` ⊥ `external/`):** `company/` MUST NEVER import anything from `external/`, and `external/` MUST NEVER import `company/`, `runtime/`, `agent/`, database drivers, or `SecretStore`. Both depend strictly inward on `foundation/contracts/connector.py`; the Composition Root (`resident.py`/`cli.py`) wires implementations into `ConnectorAdapterRegistry`. Ships built-in generic adapters (**`McpConnectorAdapter`** for any Remote Streamable HTTP MCP server + **`HttpWebhookAdapter`** for generic REST/Webhook services). Each adapter declares its own Pydantic v2 `config_schema()` for dynamic setup validation.
-  2. **Bi-Directional Integration + Optional Read-Through Views & Standard Financial Events:**
-     - **Outbound (Agent -> External):** `ActionGateway` enforces `Operational Pause`, Policy Engine (`connector.<name>.<action>` with `context={"env": environment}`), rate limits, and SSRF-safe allowlists; `ConnectorService` injects ephemeral `MaskedSecret` (Bearer or OAuth 2.1 PKCE auto-refreshed tokens strictly inside Plane 1) and invokes `adapter.invoke()`. Read-only actions bypass the outbox (**0 DB writes**); high-risk/mutating actions marked `outbox_required` in `call_policy_json` execute via **Transactional Outbox (`Prepare -> Dispatch -> Finalize / Reconcile`)** in `connector_outbox`.
-     - **Inbound (External -> Sourdough `EventTransport`):** External services trigger agents either via verified HTTP webhooks (**`POST /v1/webhooks/{connector_name}`**, validated and normalized by `adapter.parse_webhook()` with `webhook_secret` from `SecretStore`) OR (for adjacent high-burst services on `--profile nats` / Kubernetes) direct publish to Port 6 `EventTransport`. All inbound events normalize to `connector.<connector_name>.<event_type>` (including optional domain-neutral settled financial events `connector.<name>.financial.settled` carrying `FinancialSettlementPayload`) and wake subscribed agents via Part 1 `event_subscriptions`.
+- **Decision:** Standardize all external integrations behind **one stateless, secret-less `ConnectorAdapter` interface owned by Core contracts (`src/sourdough/foundation/contracts/connector.py`)**, implemented strictly outside `company/` inside **`src/sourdough/external/`** (or external packages discovered via Python `entry_points("sourdough.connectors")`), and mediated exclusively by Core's **`ConnectorService`** (`src/sourdough/company/connectors/`):
+  1. **Strict Dependency Inversion (`company/` ⊥ `external/`) & Injected SSRF `HttpClient`:** `company/` MUST NEVER import anything from `external/`, and `external/` MUST NEVER import `company/`, `runtime/`, `agent/`, database drivers, `SecretStore`, `MaskedSecret`, or raw unguarded `httpx` sockets. Both depend strictly inward on `foundation/contracts/connector.py`; the Composition Root (`server.py`/`cli.py`) wires implementations into `ConnectorAdapterRegistry`. `ConnectorService` injects an **SSRF-enforcing `HttpClient` Protocol** (validating resolved IPs against metadata/private-range blocks and configured endpoint allowlists) and an **opaque `AuthContext`** (attaching Bearer/OAuth headers inside the injected transport without handing raw secret stores to adapter code). Adapters supporting OAuth 2.1 declare `oauth_config() -> OAuthConfig | None`. Ships built-in generic adapters (**`McpConnectorAdapter`** for any Remote Streamable HTTP MCP server + **`HttpWebhookAdapter`** for generic REST/Webhook services). Each adapter declares its own Pydantic v2 `config_schema()` for dynamic setup validation.
+  2. **Bi-Directional Integration + Optional Read-Through Views:**
+     - **Outbound (Agent -> External):** `ActionGateway` enforces `Operational Pause`, Policy Engine (`connector.<name>.<action>` with `context={"env": environment}`), and rate limits; `ConnectorService` resolves OAuth 2.1 PKCE / `SecretStore` credentials strictly inside Plane 1, constructs the SSRF-enforcing `HttpClient` + `AuthContext`, and invokes `adapter.invoke()`. Read-only actions bypass the outbox (**0 DB writes**); high-risk/mutating actions marked `outbox_required` in `call_policy_json` execute via **Transactional Outbox (`Prepare -> Dispatch -> Finalize / Reconcile`)** in `connector_outbox`.
+     - **Inbound (External -> Sourdough `EventTransport`):** External services trigger agents either via verified HTTP webhooks (**`POST /v1/webhooks/{connector_name}`**, validated and normalized by `adapter.parse_webhook()` using `webhook_auth: AuthContext | None`) OR (for adjacent high-burst services on `--profile nats` / Kubernetes) direct publish to Port 5 `EventTransport`. All inbound events normalize to `connector.<connector_name>.<event_type>` and wake subscribed agents via Part 1 `event_subscriptions`.
      - **Optional Read-Through Views (Zero Core DB Tables):** Adapters MAY expose live read-only views (`list_views()`, `fetch_view()`) returning neutral KPI/table/series JSON blocks proxied via `GET /v1/connectors/{name}/views/{view_id}` for Board Client widgets without storing external domain tables in Core DB.
   3. **Untrusted Protocol Hints:** `ConnectorActionSpec` hints (`read_only_hint`, `destructive_hint`, `idempotent_hint`) are treated strictly as advisory metadata; actual authorization, rate limits, and `outbox_required` enforcement reside exclusively in Plane 1 Policy Engine and `connectors.call_policy_json`.
-  4. **Shared vs. Dedicated Agent Accounts:** Supported natively with zero extra schema by creating named `connectors` instances (e.g., `mail_ops` vs. `mail_alice`, or `trading_test` vs. `trading_live`) scoped via `policy_bindings` (`resource_scope = "connector:mail_alice"`).
+  4. **Shared vs. Dedicated Agent Accounts:** Supported natively with zero extra schema by creating named `connectors` instances (e.g., `mail_ops` vs. `mail_alice`, or `billing_test` vs. `billing_live`) scoped via `policy_bindings` (`resource_scope = "connector:mail_alice"`).
 - **Consequences & Trade-Offs:**
-  - *Gained:* Complete elimination of `DomainPlugin` complexity; 100% uniform integration model for SaaS APIs, Remote MCP servers, and standalone external execution engines; full parity across local Compose, Kubernetes, and Cloudflare Workers; dynamic add-and-configure setup via `config_schema()`; crash-safe idempotent external mutations without double-execution; zero circular FKs with accounting (`ledger_transactions` references `connector_outbox` unidirectionally in Part 4).
+  - *Gained:* 100% uniform integration model for SaaS APIs, Remote MCP servers, and standalone external execution engines; architectural enforcement of SSRF protection across every adapter; full parity across local Compose, Kubernetes, and Cloudflare Workers; dynamic add-and-configure setup via `config_schema()` & `oauth_config()`; crash-safe idempotent external mutations without double-execution; zero circular FKs with accounting (`ledger_transactions` references `connector_outbox` unidirectionally in Part 4).
   - *Accepted Trade-Off:* External services that only push via long-lived SSE/WebSocket behind NAT require a thin external sidecar/bridge forwarding events to `POST /v1/webhooks/{name}` or `EventTransport`, keeping Plane 1 stateless and portable.
 
 ### 5.2 Bi-Directional External Connector Flow
@@ -306,22 +307,22 @@ flowchart LR
   end
 
   subgraph P1["Plane 1: Control Plane (Zero Service-Specific Code)"]
-    PROXY["Port 3: Control Plane Proxy\n• /v1/gateway/* & /mcp (Outbound)\n• POST /v1/webhooks/{name} (Inbound)"]
+    PROXY["Dual-Listener Control Plane Proxy\n• :8000 POST /mcp (Outbound)\n• :8080 POST /v1/webhooks/{name} (Inbound)"]
     GW["ActionGateway\nKill Switch (Pause) -> Policy Engine -> Rate Limit"]
-    CS["ConnectorService (company/connectors/)\n• SSRF Allowlist & SecretStore / OAuth 2.1 Injection\n• Selective connector_outbox (Prepare -> Dispatch -> Finalize/Reconcile)"]
-    BUS["Port 6: EventTransport\nTopic: connector.<name>.<event_type>"]
+    CS["ConnectorService (company/connectors/)\n• SSRF-Enforcing HttpClient + Opaque AuthContext / OAuth 2.1\n• Selective connector_outbox (Prepare -> Dispatch -> Finalize/Reconcile)"]
+    BUS["Port 5: EventTransport\nTopic: connector.<name>.<event_type>"]
   end
 
   subgraph EXT_ADAPTERS["External Adapter Layer (src/sourdough/external/ — Pluggable Registry)"]
     MCP_A["Built-in: McpConnectorAdapter\n(Any Remote Streamable HTTP MCP Server)"]
     HTTP_A["Built-in: HttpWebhookAdapter\n(Generic REST & Signed Webhooks)"]
-    CUST_A["Custom Adapters (Add & Configure Dynamically)\n(e.g., Standalone Trading Engine Adapter)"]
+    CUST_A["Custom Adapters (Add & Configure Dynamically)\n(e.g., Standalone External Execution Engine Adapter)"]
   end
 
-  SVC["Independently Operated External Services\n(Email · SaaS · Cloud APIs · Standalone Trading Engine)"]
+  SVC["Independently Operated External Services\n(Email · SaaS · Cloud APIs · Standalone External Engines)"]
 
   AG -->|"Bearer ShiftToken"| PROXY --> GW --> CS
-  CS -->|"adapter.invoke() / reconcile()"| EXT_ADAPTERS <--> SVC
+  CS -->|"adapter.invoke(http=..., auth=...) / reconcile()"| EXT_ADAPTERS <--> SVC
   SVC -.->|"Signed HTTP Webhook"| PROXY -.->|"adapter.parse_webhook()"| EXT_ADAPTERS -.->|"NormalizedInboundEvent"| CS --> BUS
   SVC -.->|"Optional Adjacent NATS Publish"| BUS
 ```
@@ -336,6 +337,39 @@ class ConnectorCapabilities:
     supports_idempotency_key: bool = False
     supports_reconcile: bool = False
     supports_views: bool = False
+
+@dataclass(frozen=True, slots=True)
+class OAuthConfig:
+    """Declarative OAuth 2.1 PKCE metadata owned by adapters requiring OAuth."""
+    authorize_url: str
+    token_url: str
+    scopes: tuple[str, ...] = ()
+    pkce_required: bool = True
+
+@dataclass(frozen=True, slots=True)
+class HttpResponse:
+    status_code: int
+    headers: Mapping[str, str]
+    body: bytes
+
+class HttpClient(Protocol):
+    """SSRF-enforcing HTTP client injected by ConnectorService (blocks metadata/private IPs & enforces allowlists)."""
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        json_body: Any = None,
+        content: bytes | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> HttpResponse: ...
+
+class AuthContext(Protocol):
+    """Opaque per-request credential injector provided by ConnectorService (hides SecretStore internals from external/)."""
+    auth_kind: Literal["none", "bearer", "oauth2", "hmac"]
+    def apply_outbound_headers(self, headers: dict[str, str]) -> None: ...
+    def verify_hmac_sha256(self, payload: bytes, expected_hex_digest: str) -> bool: ...
 
 @dataclass(frozen=True, slots=True)
 class ConnectorActionSpec:
@@ -356,17 +390,6 @@ class NormalizedInboundEvent:
     occurred_at_ns: int | None = None
 
 @dataclass(frozen=True, slots=True)
-class FinancialSettlementPayload:
-    """Optional domain-neutral payload for connector.<name>.financial.settled events."""
-    idempotency_key: str
-    kind: Literal["revenue", "fee", "transfer"]
-    currency: str
-    minor_exponent: int
-    amount_minor: int                       # Strictly > 0
-    external_ref: str = ""
-    summary: str = ""
-
-@dataclass(frozen=True, slots=True)
 class ConnectorViewSpec:
     """Optional read-through dashboard view declaration (Zero Core DB tables)."""
     view_id: str
@@ -378,34 +401,41 @@ class ConnectorAdapter(Protocol):
     adapter_type: str                       # Registered key in ConnectorAdapterRegistry (e.g. "mcp", "http_webhook")
     capabilities: ConnectorCapabilities
 
-    # 1. Self-describing configuration & liveness
+    # 1. Self-describing configuration, optional OAuth 2.1 metadata & liveness
     def config_schema(self) -> type[BaseModel]: ...
-    async def health_check(self, config: BaseModel, *, secret: MaskedSecret | None) -> HealthStatus: ...
+    def oauth_config(self) -> OAuthConfig | None: ...
+    async def health_check(
+        self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
+    ) -> HealthStatus: ...
 
     # 2. Outbound (Agent -> External Service via ActionGateway -> ConnectorService)
-    async def list_actions(self, config: BaseModel, *, secret: MaskedSecret | None) -> Sequence[ConnectorActionSpec]: ...
+    async def list_actions(
+        self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
+    ) -> Sequence[ConnectorActionSpec]: ...
     async def invoke(
         self,
         config: BaseModel,
         request: ActionInvokeRequest,       # action_name, args, idempotency_key | None, timeout_s
         *,
-        secret: MaskedSecret | None,
+        http: HttpClient,
+        auth: AuthContext | None,
     ) -> InvokeOutcome: ...                 # Succeeded | Failed | Unknown
     async def reconcile(
         self,
         config: BaseModel,
         idempotency_key: str,
         *,
-        secret: MaskedSecret | None,
+        http: HttpClient,
+        auth: AuthContext | None,
     ) -> ReconcileOutcome: ...              # ConfirmedSucceeded | ConfirmedFailed | NotFound | StillPending | Unsupported
 
-    # 3. Inbound (External Push -> ConnectorService -> Port 6 EventTransport)
+    # 3. Inbound (External Push -> ConnectorService -> Port 5 EventTransport)
     async def parse_webhook(
         self,
         config: BaseModel,
         raw_request: RawWebhookRequest,     # headers, raw_body bytes, received_at_ns
         *,
-        webhook_secret: MaskedSecret | None,
+        webhook_auth: AuthContext | None,
     ) -> Sequence[NormalizedInboundEvent]: ...
 
     # 4. Optional Read-Through Views (Board Client widgets; default empty -> zero Core DB tables)
@@ -416,7 +446,8 @@ class ConnectorAdapter(Protocol):
         view_id: str,
         params: Mapping[str, Any],
         *,
-        secret: MaskedSecret | None,
+        http: HttpClient,
+        auth: AuthContext | None,
     ) -> Mapping[str, Any]: ...
 ```
 
@@ -429,11 +460,11 @@ class ConnectorAdapter(Protocol):
 
 **Normative Requirements (`REQ-CON-01`..`06`):**
 - `REQ-CON-01` (**Core Isolation, Strict DIP & Dynamic Registration**): Core Company OS (`company/`) MUST contain zero external-service-specific protocol code and MUST NOT import `external/`. External adapters MUST live strictly outside `company/` (in `src/sourdough/external/` or installed packages declaring Python `entry_points(group="sourdough.connectors")`), depend solely on `foundation/contracts/connector.py`, and validate their configuration via `adapter.config_schema()`.
-- `REQ-CON-02` (**Credential Isolation & SSRF Protection**): `ConnectorAdapter` implementations MUST remain secret-less; Plane 1 `ConnectorService` injects ephemeral `MaskedSecret` (including OAuth 2.1 PKCE token refresh) strictly during egress and webhook verification. Outbound endpoints MUST pass SSRF validation rejecting cloud metadata IPs (`169.254.169.254`), unauthorized private/loopback targets, and unconfigured hosts.
+- `REQ-CON-02` (**Credential Isolation & Enforced SSRF `HttpClient`**): `ConnectorAdapter` implementations MUST remain secret-less and MUST NOT import `SecretStore`, `MaskedSecret`, or construct raw unguarded `httpx` outbound clients. Plane 1 `ConnectorService` MUST inject an SSRF-enforcing `HttpClient` (rejecting cloud metadata IPs `169.254.169.254`, unauthorized private/loopback targets, and unconfigured hosts) alongside an opaque `AuthContext` (handling Bearer, OAuth 2.1 PKCE refresh via `oauth_config()`, and HMAC webhook verification strictly inside Plane 1).
 - `REQ-CON-03` (**Untrusted Hints & Policy Enforcement**): External protocol hints (`read_only_hint`, `destructive_hint`, `idempotent_hint`) MUST NEVER bypass Plane 1 authorization or outbox controls. Every outbound call MUST pass `Operational Pause`, Policy Engine evaluation (`action = "connector.<name>.<action>"`, `context = {"env": environment, ...}`), and per-connector rate limits; `environment == "live"` MUST be denied by default Company Guardrails until explicitly enabled by Board.
 - `REQ-CON-04` (**Read-Through vs. Outbox-Backed Execution**): Actions not marked `outbox_required` execute read-through without writing `connector_outbox`. Actions marked `outbox_required` MUST execute via Transactional Outbox (`Prepare`: commit `pending` + deterministic `idempotency_key` -> `Dispatch`: invoke outside DB transaction -> `Finalize`: commit `succeeded` | `failed` | `outcome_unknown` in a fresh transaction).
 - `REQ-CON-05` (**No Blind Retry on `outcome_unknown` & Query-First Reconciliation**): Network timeouts, connection drops, HTTP `504`s, or mid-dispatch crashes MUST transition `connector_outbox.state` to `outcome_unknown` and halt automatic retries. Background and startup reconciliation MUST invoke `adapter.reconcile(idempotency_key)` first: finalizing on `ConfirmedSucceeded`/`ConfirmedFailed`, safely retrying or failing on `NotFound`, and failing closed with a `connector.<name>.outcome_unknown` alert event on `Unsupported`.
-- `REQ-CON-06` (**Verified Inbound Webhooks -> `EventTransport`**): Inbound webhooks (`POST /v1/webhooks/{name}`) MUST enforce body size limits, rate limits, cryptographic signature + replay-window verification inside `adapter.parse_webhook()`, and publish normalized `EventEnvelope`s (`topic = "connector.<name>.<event_type>"`, `dedupe_key`) into Port 6 `EventTransport`. Webhooks MUST NOT directly mutate `connector_outbox` without query-first reconciliation.
+- `REQ-CON-06` (**Verified Inbound Webhooks -> `EventTransport`**): Inbound webhooks (`POST /v1/webhooks/{name}`) MUST enforce body size limits, rate limits, cryptographic signature + replay-window verification inside `adapter.parse_webhook()`, and publish normalized `EventEnvelope`s (`topic = "connector.<name>.<event_type>"`, `dedupe_key`) into Port 5 `EventTransport`. Webhooks MUST NOT directly mutate `connector_outbox` without query-first reconciliation.
 
 ---
 
@@ -444,16 +475,16 @@ class ConnectorAdapter(Protocol):
 - **Forces & Rejected Alternatives:**
   - *Writing high-frequency telemetry (LLM turns, read-only queries, latency spans, raw prompts) into Core `StateStore` SQL tables* causes write-lock contention, rapid database bloat, and duplicates capabilities already solved by standard telemetry pipelines.
   - *Relying exclusively on OpenTelemetry / JSONL files for security audit* violates auditability guarantees: APM telemetry is inherently asynchronous, best-effort, sampled, and short-lived (typically 7–30 days), and forces operators or Audit Employees to deploy external observability stacks or scan raw files just to answer basic governance questions (who changed a policy, who triggered `Operational Pause`, or which actor hit `DENY`).
-  - *Inventing a custom `ObservabilityPort` (`Port 7`) wrapper* over OpenTelemetry adds redundant boilerplate; the OpenTelemetry API/SDK is itself the industry-standard vendor-neutral abstraction layer.
+  - *Inventing a custom `ObservabilityPort` wrapper* over OpenTelemetry adds redundant boilerplate; the OpenTelemetry API/SDK is itself the industry-standard vendor-neutral abstraction layer.
   - *Embedding database-level cryptographic hash chains (`prev_hash` / `entry_hash`)* inside `audit_log` creates a serialized single-row write bottleneck across SQLite and PostgreSQL without eliminating host-root tampering; regulated WORM archival belongs to external immutable log/object sinks.
 - **Decision:** Adopt a **Dual-Plane Observability & Audit Architecture** correlating operational traces and authoritative security records via **W3C `trace_id`**:
   1. **Plane A — Operational Observability (Direct OpenTelemetry API/SDK + Local Zero-Infra Fallback):**
      - Instrument Control Plane operations directly via OpenTelemetry Python API (`opentelemetry-api`) initialized by a thin bootstrap module (`src/sourdough/foundation/telemetry.py`) with zero bespoke `ObservabilityPort`.
      - Emit standardized **OpenTelemetry GenAI Semantic Conventions (`gen_ai.*`)** spans, metrics, and `structlog` structured JSON logs binding `(instance_id, agent_id, shift_id, outbox_id, trace_id, span_id)` across async boundaries, and propagate **W3C `traceparent`** headers on outbound `ConnectorAdapter` and LLM Proxy requests.
      - Export via standard **OTLP** whenever `OTEL_EXPORTER_OTLP_ENDPOINT` is configured; degrade gracefully with zero extra containers on local setups to redacted `structlog` JSON logs + per-shift JSONL trace records in `AgentStateDir`.
-     - Enforce **opt-in content capture** (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions` **OFF by default**) and pass every log line, span attribute, and JSONL record through `SecretStore.scrub_secrets` prior to serialization.
-  2. **Plane B — Append-Only Security & Governance Audit (`audit_log`, 1 Core Table):**
-     - Persist strictly high-signal, low-volume security facts in an append-only `audit_log` table inside `StateStore` (bringing locked Core schema to **16 normalized tables**):
+     - Enforce **opt-in content capture** (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions` **OFF by default**) and pass every log line, span attribute, and JSONL record through `foundation/scrubbing.py` (`scrub_text` / `scrub_value`) prior to serialization.
+  2. **Plane B — Append-Only Security & Governance Audit (`audit_log`, 1 of the 20 Core Tables):**
+     - Persist strictly high-signal, low-volume security facts in an append-only `audit_log` table inside `StateStore` (one of the **20 normalized Core tables**):
        1. **All admission & boundary denials:** Policy `DENY`, `Operational Pause` blocks (`PAUSED`), stale `fencing_token` (`FENCED`), invalid/revoked `ShiftToken` (`UNAUTHORIZED`), SSRF egress blocks, and invalid webhook signatures.
        2. **All security & governance mutations:** `policy.*`, `policy_binding.*`, `agent.create`/`retire`, `connector.create`/`update`/`disable`, `pause.engage`/`release`, `config.patch`, and `company.publish`.
      - Exclude read-only queries and LLM reasoning spans (handled by Plane A OTel), outbound mutating payload receipts (owned by `connector_outbox`), and financial postings (owned by Part 4 `ledger`).
@@ -470,7 +501,7 @@ flowchart LR
 
   subgraph PLANE_A["Plane A: Operational Observability (Best-Effort · Zero Core DB Writes)"]
     OTEL["OpenTelemetry API/SDK + structlog\n• shift.run (gen_ai.operation.name=invoke_agent)\n• llm.proxy (chat, model, tokens)\n• gateway.action (execute_tool)\n• connector.dispatch (W3C traceparent -> External)\n• git.proxy (upload-pack / receive-pack)"]
-    SCRUB["Mandatory scrub_secrets Processor\n& Opt-In Content Capture (Default OFF)"]
+    SCRUB["Mandatory foundation/scrubbing.py Processor\n& Opt-In Content Capture (Default OFF)"]
     OTLP["OTLP Collector / External Backend\n(when OTEL_EXPORTER_OTLP_ENDPOINT is set)"]
     LOCAL["Zero-Infra Local Fallback\n(stdout JSON Logs + AgentStateDir JSONL)"]
     OTEL --> SCRUB --> OTLP
@@ -492,14 +523,14 @@ flowchart LR
 
 | Table | Columns | Semantics & Indexes |
 |---|---|---|
-| **`audit_log`** | `audit_id TEXT PK`, `occurred_at_ns BIGINT NOT NULL`, `actor_id TEXT NOT NULL`, `shift_id TEXT FK(shifts)`, `action TEXT NOT NULL`, `resource TEXT NOT NULL`, `outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'error'))`, `reason_code TEXT NOT NULL DEFAULT ''`, `trace_id TEXT NOT NULL DEFAULT ''`, `metadata_redacted_json TEXT NOT NULL DEFAULT '{}'` | Strictly append-only security and governance log (`StateStore` MUST NOT expose `UPDATE` or `DELETE` methods on `audit_log`). `shift_id` is nullable for direct Board, webhook, or startup reconciliation actions. `trace_id` stores the active 32-hex W3C trace identifier correlating directly to Plane A OTel/JSONL traces. Indexes: `(occurred_at_ns DESC)`, `(actor_id, occurred_at_ns DESC)`, `(outcome, occurred_at_ns DESC)`, and `(trace_id)`. |
+| **`audit_log`** | `audit_id TEXT PK`, `occurred_at_ns BIGINT NOT NULL`, `actor_id TEXT NOT NULL`, `shift_id TEXT FK(shifts)`, `action TEXT NOT NULL`, `resource TEXT NOT NULL`, `outcome TEXT NOT NULL CHECK (outcome IN ('allowed', 'denied', 'error'))`, `reason_code TEXT NOT NULL DEFAULT ''`, `trace_id TEXT NOT NULL DEFAULT ''`, `metadata_redacted_json TEXT NOT NULL DEFAULT '{}'` | Strictly append-only security and governance log (`AuditStore` MUST NOT expose `UPDATE` or `DELETE` methods on `audit_log`). `shift_id` is nullable for direct Board, webhook, or startup reconciliation actions. `trace_id` stores the active 32-hex W3C trace identifier correlating directly to Plane A OTel/JSONL traces. Indexes: `(occurred_at_ns DESC)`, `(actor_id, occurred_at_ns DESC)`, `(outcome, occurred_at_ns DESC)`, and `(trace_id)`. |
 
 **Normative Requirements (`REQ-OBS-01`..`06`):**
 - `REQ-OBS-01` (**Direct Standard OpenTelemetry Instrumentation**): Control Plane observability MUST instrument traces, metrics, and structured logs directly via standard OpenTelemetry API/SDK (`src/sourdough/foundation/telemetry.py`) and `structlog` without inventing a custom observability port wrapper.
 - `REQ-OBS-02` (**GenAI Semantic Conventions & W3C Trace Propagation**): Shift execution, LLM Proxy, `ActionGateway`, `ConnectorService`, and `Git Proxy` spans MUST emit standard `gen_ai.*` attributes (`gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`) and propagate W3C `traceparent` headers across outbound HTTP/MCP calls.
 - `REQ-OBS-03` (**Zero-Infra Local Fallback & No DB Telemetry Bloat**): When `OTEL_EXPORTER_OTLP_ENDPOINT` is unset, telemetry MUST operate cleanly via redacted structured JSON logs and `AgentStateDir` JSONL files without external collectors. High-frequency LLM turns, read-only queries, and latency spans MUST NEVER be written to Core `StateStore` SQL tables.
-- `REQ-OBS-04` (**Opt-In Content Capture & Mandatory Secret Scrubbing**): Prompt, completion, and raw tool-argument capture (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`) MUST default to `OFF` (explicit opt-in only). Every telemetry processor, structured log, JSONL record, and `audit_log.metadata_redacted_json` payload MUST pass through `SecretStore.scrub_secrets` prior to serialization or persistence.
-- `REQ-OBS-05` (**Lossless Append-Only `audit_log` & Atomic Governance Recording**): Every security/governance mutation (`policy.*`, `policy_binding.*`, `agent.create`/`retire`, `connector.create`/`update`/`disable`, `pause.engage`/`release`, `config.patch`, `company.publish`) MUST commit its `audit_log` entry atomically inside the same `UnitOfWork` transaction as the state change. Every boundary denial (`DENY`, `PAUSED`, `FENCED`, `UNAUTHORIZED`, SSRF block, webhook signature rejection) MUST persist synchronously before returning the error response. `StateStore` MUST NOT expose `UPDATE` or `DELETE` operations on `audit_log`.
+- `REQ-OBS-04` (**Opt-In Content Capture & Mandatory Secret Scrubbing**): Prompt, completion, and raw tool-argument capture (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`) MUST default to `OFF` (explicit opt-in only). Every telemetry processor, structured log, JSONL record, and `audit_log.metadata_redacted_json` payload MUST pass through `foundation/scrubbing.py` (`scrub_text` / `scrub_value`) prior to serialization or persistence.
+- `REQ-OBS-05` (**Lossless Append-Only `audit_log` & Atomic Governance Recording**): Every security/governance mutation (`policy.*`, `policy_binding.*`, `agent.create`/`retire`, `connector.create`/`update`/`disable`, `pause.engage`/`release`, `config.patch`, `company.publish`) MUST commit its `audit_log` entry atomically inside the same `UnitOfWork` transaction as the state change. Every boundary denial (`DENY`, `PAUSED`, `FENCED`, `UNAUTHORIZED`, SSRF block, webhook signature rejection) MUST persist synchronously before returning the error response. `AuditStore` MUST NOT expose `UPDATE` or `DELETE` operations on `audit_log`.
 - `REQ-OBS-06` (**Cross-Plane `trace_id` Correlation**): Every `audit_log` row MUST populate `trace_id` from the active W3C trace context so Board operators and policy-authorized Audit Employees can query security events locally via `StateStore` and pivot directly to matching OpenTelemetry / JSONL traces.
 
 ---
@@ -510,10 +541,10 @@ flowchart LR
 - **Objective:** Provide one auditable, mathematically balanced corporate General Ledger (`revenue - expenses = net income`) alongside an authoritative, SQL-queryable AI usage data source—without coupling Core OS to external domain subledgers, without faking per-token dollars on flat-rate subscriptions, and without enforcing rigid pre-call daily budget locks.
 - **Forces & Rejected Alternatives:**
   - *Enforcing mandatory pre-call daily budget locks in the LLM Proxy* requires speculative worst-case token estimation, pre-call `pending` holds, and `void + post` churn on every LLM turn, conflicts with flat-rate subscription CLIs, and adds complexity better handled by transparent spend reporting, Audit/Finance Agent alerts, `Operational Pause`, or upstream provider limits.
-  - *Hardcoding external revenue/trading/billing parsing inside Core `Ledger`* reintroduces tight domain coupling and pollutes financial books with volatile mark-to-market unrealized snapshots.
+  - *Hardcoding external domain billing or venue parsing inside Core `Ledger`* reintroduces tight domain coupling and pollutes financial books with volatile mark-to-market unrealized snapshots.
   - *Recording flat-rate subscription usage as fake per-token dollar expenses (or `$0` ledger rows)* breaks reconciliation against real credit-card/vendor invoices; conversely, omitting subscription usage hides which employees consume AI capacity.
   - *Storing USD amounts in 2-decimal cents (`10^-2`)* silently truncates sub-cent lightweight LLM calls (`$0.0002 -> $0.00`).
-  - *Duplicating shift token totals in `shifts.token_usage_json` alongside a normalized usage table* creates dual-source drift; relying solely on ephemeral OTel spans prevents local Finance Agents from querying usage via SQL without an external APM stack.
+  - *Duplicating shift token totals in `shifts` alongside a normalized usage table* creates dual-source drift; relying solely on ephemeral OTel spans prevents local Finance Agents from querying usage via SQL without an external APM stack.
   - *Maintaining mutable `balance` columns on `ledger_accounts`* risks concurrent write drift; mutating `posted` entries destroys auditability.
 - **Decision:** Standardize corporate financial accounting and AI usage metering on **4 normalized, domain-neutral tables** (bringing locked Core schema to **20 tables total** with **0 external domain tables**):
   1. **3-Table Corporate General Ledger (`ledger_accounts`, `ledger_transactions`, `ledger_entries`):**
@@ -521,17 +552,17 @@ flowchart LR
      - Derived balances only (zero mutable `balance` column on `ledger_accounts`).
      - Immediate economic events post directly as `posted`; in-flight obligations (such as `connector_outbox`-linked external transfers/settlements) MAY use optional two-phase `pending -> posted | voided` (`pending` holds linked to `connector_outbox.state == 'outcome_unknown'` MUST NEVER auto-void before `ConnectorAdapter.reconcile()` confirms). `ledger_entries` and `posted` transactions are permanently immutable; corrections MUST append a compensating transaction linked via `reversal_of_tx_id`.
      - **Unidirectional FKs only:** `ledger_transactions` MAY optionally reference `shift_id` and `outbox_id`; neither `shifts` nor `connector_outbox` references `ledger_transactions`.
-     - **No Daily Budget Enforcement:** `daily_budget_minor` is removed from `agents` and `config.json`.
+     - **No Daily Budget Enforcement:** Pre-call daily budget locks are intentionally excluded from `agents` and `config.json`.
   2. **1-Table Authoritative Shift AI Usage Source (`usage_records`) & `billing_mode` Classification:**
-     - LLM Proxy accumulates exact token counts in memory per `(shift_id, provider, model, billing_mode)` and commits **one summary row per shift settle** into `usage_records` (zero per-turn DB lock contention; replaces `shifts.token_usage_json`).
+     - LLM Proxy accumulates exact token counts in memory per `(shift_id, provider, model, billing_mode)` and commits **one summary row per shift settle** via `UsageSink` into `usage_records` (zero per-turn DB lock contention).
      - `ExecutionProfile.billing_mode` explicitly distinguishes **`api_usage`** vs. **`subscription`**:
        - **`api_usage` (Variable Cost):** Writes `usage_records` AND—when a rate card is configured—atomically auto-posts `expense:ai:api_usage` (`posted`, `idempotency_key = "llm:<shift_id>:<model>"`). Unpriced models record usage without fabricating `$0` ledger entries.
        - **`subscription` (Fixed Cost):** Writes 100% of token counts to `usage_records` (`cost_minor = NULL`) with **zero per-turn ledger postings**. Actual periodic subscription invoices post as fixed expenses to `expense:ai:subscription` via `ledger.post_transaction`, enabling effective cost allocation per employee from `usage_records` shares without corrupting financial statements.
   3. **Zero-Coupling External Revenue & Live Projection Separation:**
-     - Real-time external state (open positions, unrealized PnL, live SaaS metrics) stays strictly in external services and renders via stateless `ConnectorAdapter.fetch_view()` Read-Through views (`GET /v1/connectors/{name}/views/{view_id}`).
-     - Settled external revenue, external fees, and capital movements enter `Ledger` strictly through the domain-neutral `ledger.post_transaction` action—invoked by a policy-authorized Finance/Accounting Employee (reading external statements via read-only connectors, reconciling against `connector_outbox`, or reacting to optional standardized `connector.<name>.financial.settled` events) or by Board.
+     - Real-time external state (live positions, unrealized metrics, live SaaS dashboards) stays strictly in external services and renders via stateless `ConnectorAdapter.fetch_view()` Read-Through views (`GET /v1/connectors/{name}/views/{view_id}`).
+     - Settled external revenue, external fees, and capital movements enter `Ledger` strictly through the domain-neutral `ledger.post_transaction` action—invoked by a policy-authorized Finance/Accounting Employee (reading external statements via read-only connectors, reconciling against `connector_outbox`, or reacting to optional standardized `connector.<name>.financial.settled` events whose neutral schema—`idempotency_key`, `kind: revenue|fee|transfer`, `currency`, `minor_exponent`, `amount_minor`, `external_ref`, `summary`—is owned cleanly inside `src/sourdough/company/ledger/`, keeping `foundation/contracts/connector.py` pure) or by Board.
   4. **Role-Free Founding Separation-of-Duties Bootstrap:**
-     - Core OS retains zero hardcoded role enums (`REQ-CORE-02`). New company bootstrap starter templates MAY provision an ordinary 2-employee founding pair via `/agent` Git repos and `policy_bindings`: an **Executive (CEO) Employee** (strategy, hiring, delegation; `ledger.read` only, NO `ledger.post`) and a **Finance/Accounting Employee** (`ledger.*`, `usage.read`, `outbox.read`, `audit.read`, and read-only external connector statement actions; NO operational/trading execution actions), establishing Day-1 Separation of Duties without hardcoding roles in Core code.
+     - Core OS retains zero hardcoded role enums (`REQ-CORE-02`). New company bootstrap starter templates MAY provision an ordinary 2-employee founding pair via `/agent` Git repos and `policy_bindings`: an **Executive (CEO) Employee** (strategy, hiring, delegation; `ledger.read` only, NO `ledger.post`) and a **Finance/Accounting Employee** (`ledger.*`, `usage.read`, `outbox.read`, `audit.read`, and read-only external connector statement actions; NO operational external mutations), establishing Day-1 Separation of Duties without hardcoding roles in Core code.
 - **Consequences & Trade-Offs:**
   - *Gained:* Mathematically verifiable corporate P&L and Trial Balance reconciled to actual invoices and settled returns; zero domain coupling in Core Ledger; accurate separation of subscription fixed costs vs. pay-as-you-go variable costs alongside complete token usage visibility; zero pre-call LLM estimation latency or false `402` blocks; built-in organizational Separation of Duties at company bootstrap.
   - *Accepted Trade-Off:* External revenue reflects settled close summaries rather than millisecond tick-by-tick unrealized marks (matching standard corporate ERP practice; live marks remain visible via Read-Through connector views).
@@ -550,11 +581,11 @@ flowchart TB
   PROXY["LLM Proxy (Plane 1)"] -->|"1 summary row / Shift settle"| U
   PROXY -.->|"billing_mode=api_usage & priced\nauto-post expense:ai:api_usage"| LED[("Core General Ledger (3 Tables)\nledger_accounts\nledger_transactions\nledger_entries")]
 
-  U & OB & CS & AU -->|"Read-Only Access"| FIN["Finance / Accounting Employee\n(Ordinary Agent + ledger.post Policy\nZero Operational Execution Rights)"]
+  U & OB & CS & AU -->|"Read-Only Access"| FIN["Finance / Accounting Employee\n(Ordinary Agent + ledger.post Policy\nZero Operational Mutation Rights)"]
   FIN -->|"ledger.post_transaction\n(Subscription Fixed Fees · Settled External Revenue/Fees · Reconciliations)"| LED
 
   LED -.->|"Read-Only"| CEO["Executive (CEO) Employee\n(Strategy & Delegation · Zero ledger.post)"]
-  LED --> UI["Board Admin API / Phase 3 UI\n(P&L · Trial Balance + Read-Through External Views)"]
+  LED --> UI["Admin API / Phase 3 UI\n(P&L · Trial Balance + Read-Through External Views)"]
   CS -.->|"GET /v1/connectors/{name}/views/{view_id}\n(Live Unrealized State · 0 Core DB Tables)"| UI
 ```
 
@@ -564,47 +595,47 @@ flowchart TB
 |---|---|---|
 | **`ledger_accounts`** | `account_id TEXT PK`, `code TEXT UNIQUE NOT NULL`, `name TEXT NOT NULL`, `account_type TEXT NOT NULL CHECK (account_type IN ('asset', 'liability', 'equity', 'revenue', 'expense'))`, `currency TEXT NOT NULL`, `minor_exponent INTEGER NOT NULL CHECK (minor_exponent BETWEEN 0 AND 9)`, `owner_id TEXT`, `status TEXT NOT NULL CHECK (status IN ('active', 'archived')) DEFAULT 'active'`, `created_at_ns BIGINT NOT NULL` | Corporate Chart of Accounts (starter defaults: `asset:cash:operating`, `liability:accounts_payable`, `equity:capital`, `revenue:operations`, `expense:ai:api_usage`, `expense:ai:subscription`, `expense:external:fees`). Default USD `minor_exponent = 6` (micro-dollars `$1 = 1_000_000`). MUST NOT carry a mutable `balance` column; balances derive via indexed aggregation over `ledger_entries`. |
 | **`ledger_transactions`** | `tx_id TEXT PK`, `idempotency_key TEXT UNIQUE NOT NULL`, `status TEXT NOT NULL CHECK (status IN ('pending', 'posted', 'voided')) DEFAULT 'posted'`, `description TEXT NOT NULL`, `actor_id TEXT NOT NULL`, `shift_id TEXT FK(shifts)`, `outbox_id TEXT FK(connector_outbox)`, `reversal_of_tx_id TEXT UNIQUE FK(ledger_transactions)`, `source_ref TEXT NOT NULL DEFAULT ''`, `metadata_json TEXT NOT NULL DEFAULT '{}'`, `created_at_ns BIGINT NOT NULL`, `posted_at_ns BIGINT`, `voided_at_ns BIGINT` | Journal header supporting direct `posted` entries and optional two-phase `pending -> posted \| voided` holds. `posted` rows are permanently immutable; corrections append a compensating transaction linked via `reversal_of_tx_id`. Unidirectional optional FKs to `shifts` and `connector_outbox` (zero circular FKs). Partial index on `WHERE status = 'pending'` and index on `(posted_at_ns DESC)`. |
-| **`ledger_entries`** | `entry_id TEXT PK`, `tx_id TEXT NOT NULL FK(ledger_transactions)`, `account_id TEXT NOT NULL FK(ledger_accounts)`, `direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit'))`, `amount_minor BIGINT NOT NULL CHECK (amount_minor > 0)`, `currency TEXT NOT NULL` | Permanently immutable double-entry postings (`StateStore` MUST NOT expose `UPDATE` or `DELETE` methods on `ledger_entries`). Every `currency` in a transaction MUST match its target account's `currency` and `minor_exponent`, and MUST satisfy `SUM(debit) == SUM(credit)`. Indexes: `(tx_id)` and `(account_id, tx_id)`. |
-| **`usage_records`** | `usage_id TEXT PK`, `recorded_at_ns BIGINT NOT NULL`, `agent_id TEXT NOT NULL FK(agents)`, `shift_id TEXT NOT NULL FK(shifts)`, `provider TEXT NOT NULL`, `model TEXT NOT NULL`, `billing_mode TEXT NOT NULL CHECK (billing_mode IN ('api_usage', 'subscription'))`, `request_count INTEGER NOT NULL CHECK (request_count > 0)`, `input_tokens BIGINT NOT NULL CHECK (input_tokens >= 0)`, `output_tokens BIGINT NOT NULL CHECK (output_tokens >= 0)`, `cached_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0)`, `reasoning_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0)`, `cost_minor BIGINT`, `currency TEXT`, `minor_exponent INTEGER`, `UNIQUE(shift_id, provider, model, billing_mode)` | Durable SQL-queryable AI usage summary written once at shift settlement (zero per-turn DB write pressure; replaces `shifts.token_usage_json`). Captures 100% of token consumption across both `api_usage` and `subscription` profiles (`cost_minor IS NULL` when `subscription` or unpriced). Indexes: `(recorded_at_ns DESC)` and `(agent_id, recorded_at_ns DESC)`. |
+| **`ledger_entries`** | `entry_id TEXT PK`, `tx_id TEXT NOT NULL FK(ledger_transactions)`, `account_id TEXT NOT NULL FK(ledger_accounts)`, `direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit'))`, `amount_minor BIGINT NOT NULL CHECK (amount_minor > 0)`, `currency TEXT NOT NULL` | Permanently immutable double-entry postings (`LedgerStore` MUST NOT expose `UPDATE` or `DELETE` methods on `ledger_entries`). Every `currency` in a transaction MUST match its target account's `currency` and `minor_exponent`, and MUST satisfy `SUM(debit) == SUM(credit)`. Indexes: `(tx_id)` and `(account_id, tx_id)`. |
+| **`usage_records`** | `usage_id TEXT PK`, `recorded_at_ns BIGINT NOT NULL`, `agent_id TEXT NOT NULL FK(agents)`, `shift_id TEXT NOT NULL FK(shifts)`, `provider TEXT NOT NULL`, `model TEXT NOT NULL`, `billing_mode TEXT NOT NULL CHECK (billing_mode IN ('api_usage', 'subscription'))`, `request_count INTEGER NOT NULL CHECK (request_count > 0)`, `input_tokens BIGINT NOT NULL CHECK (input_tokens >= 0)`, `output_tokens BIGINT NOT NULL CHECK (output_tokens >= 0)`, `cached_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0)`, `reasoning_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0)`, `cost_minor BIGINT`, `currency TEXT`, `minor_exponent INTEGER`, `UNIQUE(shift_id, provider, model, billing_mode)` | Durable SQL-queryable AI usage summary written once at shift settlement (zero per-turn DB write pressure). Captures 100% of token consumption across both `api_usage` and `subscription` profiles (`cost_minor IS NULL` when `subscription` or unpriced). Indexes: `(recorded_at_ns DESC)` and `(agent_id, recorded_at_ns DESC)`. |
 
 **Normative Requirements (`REQ-FIN-01`..`06`):**
-- `REQ-FIN-01` (**Double-Entry Conservation & Immutability**): Every `ledger_transaction` MUST balance per currency (`SUM(debit.amount_minor) == SUM(credit.amount_minor)`) with strictly positive `BigInteger` `amount_minor` and matching `minor_exponent` across legs of the same currency. `StateStore` MUST NOT expose `UPDATE` or `DELETE` on `ledger_entries` or `posted` `ledger_transactions`; post-posting corrections MUST use compensating `reversal_of_tx_id` transactions. Verified by stateful `Hypothesis` property tests.
+- `REQ-FIN-01` (**Double-Entry Conservation & Immutability**): Every `ledger_transaction` MUST balance per currency (`SUM(debit.amount_minor) == SUM(credit.amount_minor)`) with strictly positive `BigInteger` `amount_minor` and matching `minor_exponent` across legs of the same currency. `LedgerStore` MUST NOT expose `UPDATE` or `DELETE` on `ledger_entries` or `posted` `ledger_transactions`; post-posting corrections MUST use compensating `reversal_of_tx_id` transactions. Verified by stateful `Hypothesis` property tests.
 - `REQ-FIN-02` (**Derived Balances & Two-Phase Outbox Safety**): `ledger_accounts` MUST NOT store a mutable authoritative balance column; `posted_balance` and `pending_balance` MUST derive from `ledger_entries` joined to `ledger_transactions`. Any `pending` transaction linked to `outbox_id` MUST NOT be auto-voided while `connector_outbox.state == 'outcome_unknown'`.
 - `REQ-FIN-03` (**Shift AI Usage Source & `billing_mode` Classification**): LLM Proxy MUST record one idempotent summary row per `(shift_id, provider, model, billing_mode)` in `usage_records` at shift settlement. `billing_mode == 'api_usage'` with a configured rate card MUST auto-post `expense:ai:api_usage` (`idempotency_key = "llm:<shift_id>:<model>"`); `billing_mode == 'subscription'` MUST NOT fabricate per-turn ledger postings (`cost_minor = NULL`), reserving `expense:ai:subscription` for real periodic subscription postings.
-- `REQ-FIN-04` (**Zero Daily Budget Lock & Zero Domain Coupling**): Core OS MUST NOT enforce mandatory pre-call daily budget holds or store unenforced `daily_budget_minor` columns on `agents` or `config.json`. Core `ledger_*` tables MUST remain 100% industry-neutral with zero trading, orderbook, or SaaS-specific columns.
-- `REQ-FIN-05` (**Domain-Neutral External Revenue & Live View Separation**): Core `LedgerService` MUST NOT parse external service wire formats. Settled external revenue, fees, and capital movements MUST enter `Ledger` solely through `ledger.post_transaction` (by policy-authorized Finance/Accounting employees, Board, or domain-neutral `FinancialSettlementPayload` normalization), while volatile external state renders strictly via Read-Through `ConnectorAdapter.fetch_view()` views.
-- `REQ-FIN-06` (**Role-Free Separation of Duties**): Core OS MUST NOT hardcode `ceo` or `finance` role enums; company bootstrap templates SHOULD provision separate Executive and Finance/Accounting employees via ordinary `agents` records, `/agent` repos, and disjoint `policy_bindings` so operational actors cannot self-post ledger entries and accounting actors cannot execute operational external trades/actions.
+- `REQ-FIN-04` (**Zero Daily Budget Lock & Zero Domain Coupling**): Core OS MUST NOT enforce mandatory pre-call daily budget holds or store unenforced budget columns on `agents` or `config.json`. Core `ledger_*` tables MUST remain 100% industry-neutral with zero vertical-specific columns.
+- `REQ-FIN-05` (**Domain-Neutral External Revenue & Live View Separation**): Core `LedgerService` MUST NOT parse external service wire formats. Settled external revenue, fees, and capital movements MUST enter `Ledger` solely through `ledger.post_transaction` (by policy-authorized Finance/Accounting employees, Board, or domain-neutral `connector.<name>.financial.settled` payloads validated by `company/ledger/`), while volatile external state renders strictly via Read-Through `ConnectorAdapter.fetch_view()` views.
+- `REQ-FIN-06` (**Role-Free Separation of Duties**): Core OS MUST NOT hardcode executive or finance role enums; company bootstrap templates SHOULD provision separate Executive and Finance/Accounting employees via ordinary `agents` records, `/agent` repos, and disjoint `policy_bindings` so operational actors cannot self-post ledger entries and accounting actors cannot execute operational external mutations.
 
 ---
 
 ## 8. Execution Plane, Dual-Listener Proxy Isolation & Deployment Parity (Part 5 — LOCKED, `ADR-16`)
 
-### 8.1 Architectural Decision (`ADR-16`: Dual-Listener Control Plane Proxy, Stateless Streamable HTTP MCP, CLI-First Headless Adapters & Local-to-Cloud Parity)
-- **Objective:** Close every network, credential, and headless-CLI reliability gap across Plane 1 (`Control Plane`) and Plane 2 (`Execution Plane`), eliminate unnecessary Phase 1 custom tool-loop duplication, and guarantee 1:1 behavioral parity across local `Docker Compose`, `Kubernetes`, and `Cloudflare` deployments.
+### 8.1 Architectural Decision (`ADR-16`: Dual-Listener Control Plane Proxy, Single-Path Stateless Streamable HTTP MCP, CLI-First Headless Adapters & Local-to-Cloud Parity)
+- **Objective:** Close every network, credential, and headless-CLI reliability gap across Plane 1 (`Control Plane`) and Plane 2 (`Execution Plane`), standardize Phase 1 on a single clean agent tool path, and guarantee 1:1 behavioral parity across local `Docker Compose`, `Kubernetes`, and `Cloudflare` deployments.
 - **Forces & Rejected Alternatives:**
-  - *Serving untrusted sandbox proxy routes (`/v1/gateway/*`, `/mcp`, `/v1/llm/*`, `/v1/git/*`) and operator/external ingress routes (`/v1/admin/*`, `/v1/webhooks/*`, `/v1/connectors/*/views/*`) on one single TCP port (`:8000`)* exposes webhook ingestion and Board Admin endpoints at the TCP layer to any prompt-injected or compromised Plane 2 sandbox.
+  - *Serving untrusted sandbox proxy routes (`/mcp`, `/v1/llm/*`, `/v1/git/*`) and operator/external ingress routes (`/v1/admin/*`, `/v1/webhooks/*`, `/v1/connectors/*/views/*`) on one single TCP port (`:8000`)* exposes webhook ingestion and Admin API endpoints at the TCP layer to any prompt-injected or compromised Plane 2 sandbox.
   - *Stateful SSE MCP transport* requires sticky sessions and breaks horizontal scaling and stateless edge parity.
+  - *Maintaining both a custom Phase 1 REST `/v1/gateway/*` + `.pyi` SDK AND Streamable HTTP `/mcp`* creates unnecessary duplicate protocol surfaces when headless coding CLIs speak MCP natively.
   - *Allowing coding CLIs inside headless Linux containers to hold or refresh short-lived OAuth tokens directly* leaks refresh credentials into Plane 2, fails without interactive browser callbacks, and causes concurrent-shift `401` refresh races.
-  - *Implementing a bespoke Phase 1 HTTP API tool-loop adapter (`proxy_http.py` + custom `sandbox_execute_python` runner)* duplicates file editing, bash/Python execution, `rg`/`grep`, Git CLI, MCP client, and context compaction already provided natively by frontier coding CLIs.
   - *Mounting raw `/var/run/docker.sock` into Plane 1* creates a direct host-root privilege-escalation path.
-- **Decision:** Lock the Execution Plane, Control Plane Proxy, CLI-First Adapter, and `deploy/` contracts as follows:
+- **Decision:** Lock the Execution Plane, Dual-Listener Control Plane Proxy, CLI-First Adapter, and `deploy/` contracts as follows:
   1. **Same-Process Dual-Listener Network Isolation (`src/sourdough/runtime/proxy/server.py`):**
-     - `sourdough-server` runs two isolated `uvicorn` ASGI listeners inside the same single-writer Control Plane process (zero extra containers):
-       - **`sandbox_proxy` (`:8000`, bound strictly to `sourdough_sandbox_internal`):** Serves **ONLY** `ShiftToken`-authenticated Plane 2 routes: `/v1/gateway/*` (Code Mode Python SDK), **Stateless Streamable HTTP** `POST /mcp`, `/v1/llm/{provider}/*`, and `/v1/git/{agent|company}.git/*`. Plane 2's L7 egress allowlist remains strictly **one endpoint (`advertised_url`, `:8000`)**.
+     - `sourdough-server` runs two isolated `uvicorn` ASGI listeners inside the same single-writer Control Plane process (zero extra containers), wired to `company/` strictly through `foundation/contracts/proxy.py`:
+       - **`sandbox_proxy` (`:8000`, bound strictly to `sourdough_sandbox_internal`):** Serves **ONLY** `ShiftToken`-authenticated Plane 2 routes: **Stateless Streamable HTTP** `POST /mcp`, `/v1/llm/{provider}/*`, and `/v1/git/{agent|company}.git/*`. Plane 2's L7 egress allowlist remains strictly **one endpoint (`advertised_url`, `:8000`)**.
        - **`admin_ingress` (`:8080`, bound strictly to `sourdough_egress` / host ingress):** Serves `/v1/admin/*`, `/v1/connectors/{name}/views/{view_id}`, `/v1/webhooks/{connector_name}`, and `/healthz`—completely unreachable from Plane 2 at the TCP/network layer.
-  2. **Stateless Streamable HTTP MCP (`POST /mcp`) + Code Mode:**
-     - Every `POST /mcp` request authenticates independently via `Authorization: Bearer <ShiftToken>` with zero server-side sticky session state, defaulting to 3-tool `codemode` exposure (`gateway__search_actions`, `gateway__describe_action`, `gateway__call_action`) paired with stdlib `/sdk/sourdough_client.py` + `/sdk/capabilities.pyi` (Python-only).
+  2. **Single-Path Stateless Streamable HTTP MCP (`POST /mcp`):**
+     - Every `POST /mcp` request authenticates independently via `Authorization: Bearer <ShiftToken>` with zero server-side sticky session state, defaulting to **`compact`** 3-tool On-Demand Tool Discovery (`gateway__search_actions`, `gateway__describe_action`, `gateway__call_action`) with opt-in **`direct`** exposure.
   3. **Centralized Plane 1 LLM Credential Injection & OAuth Refresh Lock (`/v1/llm/{provider}/*`):**
      - Plane 2 receives ONLY the ephemeral sentinel `ShiftToken` and custom provider base URL (`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` / `GOOGLE_GEMINI_BASE_URL`).
      - Plane 1's transparent per-provider LLM Proxy handles provider-specific auth header normalization (`Bearer` vs. `x-api-key`), injects API keys or centrally refreshes OAuth tokens under a single-writer lock in Plane 1, and records shift-settled `usage_records` (+ automatic `expense:ai:api_usage` ledger posting when `billing_mode == "api_usage"` and configured in `config.json` `llm.rate_cards`).
   4. **Phase 1 CLI-First Focus (`codex_cli`, `claude_cli`, `gemini_cli`) & Standard Memory Consolidation:**
-     - Phase 1 ships strictly three thin headless CLI adapters (`codex exec --json`, `claude -p --output-format stream-json --permission-mode dontAsk`, `gemini --skip-trust -p --output-format stream-json`) wired to Stateless Streamable HTTP MCP via environment-variable Bearer headers—omitting custom HTTP API tool-loop adapters (`proxy_http.py`) from Phase 1 while keeping `AgentAdapter` Protocol extensible.
-     - Memory consolidation (`Memory Consolidation / Dreaming`) runs as a standard scheduled timer (`memory.consolidation_due`) using the identical 10-step Shift pipeline via thin helper `src/sourdough/agent/consolidation.py` (replacing `dreamer.py`).
+     - Phase 1 ships strictly three thin headless CLI adapters (`codex exec --json`, `claude -p --output-format stream-json --permission-mode dontAsk`, `gemini --skip-trust -p --output-format stream-json`) wired to Stateless Streamable HTTP `POST /mcp` via environment-variable Bearer headers—omitting custom HTTP API tool-loop adapters from Phase 1 while keeping `AgentAdapter` Protocol extensible for future lightweight MCP adapters.
+     - `Memory Consolidation` runs as a standard scheduled timer (`memory.consolidation_due`) using the identical 10-step Shift pipeline via thin helper `src/sourdough/agent/consolidation.py`.
   5. **Local-to-Cloud Provisioning Parity (`deploy/`):**
-     - One-command local `deploy/docker-compose.yml` wires the two isolated networks (`sourdough_egress`, `sourdough_sandbox_internal` `internal: true`), `OpenShell` default or hardened `Docker` fallback via restricted Docker socket proxy (`PRIVILEGED=0`, `VOLUMES=0`), `/data` + `/run/secrets/*`, and opt-in profiles `--profile postgres`, `--profile nats`, `--profile otel`, and `--profile trading` (standalone external service connected solely via `external/` `ConnectorAdapter`).
+     - One-command local `deploy/docker-compose.yml` wires the two isolated networks (`sourdough_egress`, `sourdough_sandbox_internal` `internal: true`), `OpenShell` default or hardened `Docker` fallback via restricted Docker socket proxy (`PRIVILEGED=0`, `VOLUMES=0`), `/data` + `/run/secrets/*`, and opt-in Core profiles `--profile postgres`, `--profile nats`, and `--profile otel` (domain-specific external service overlays live separately in `examples/`).
      - Maps 1:1 onto Kubernetes (`OpenShell` K8s driver or Kubernetes Agent Sandbox CRD + `NetworkPolicy` + RDS PostgreSQL + NATS JetStream + External Secrets) and Cloudflare (`Workers` / Durable Actor SQLite + `CloudflareQueueTransport` + Managed Cloud OCI Containers) with zero business-logic edits.
 - **Consequences & Trade-Offs:**
-  - *Gained:* TCP-level separation preventing sandbox webhook spoofing or admin probing; stateless edge-ready MCP; reliable headless OAuth without Plane 2 refresh races; lean Phase 1 adapter surface with zero redundant tool loops; verified 1:1 local/K8s/Cloudflare parity.
+  - *Gained:* TCP-level separation preventing sandbox webhook spoofing or admin probing; single clean stateless edge-ready MCP contract; reliable headless OAuth without Plane 2 refresh races; lean Phase 1 adapter surface with zero redundant tool loops; verified 1:1 local/K8s/Cloudflare parity.
   - *Accepted Trade-Off:* Operators bind two ports (`:8000` internal sandbox proxy, `:8080` external admin/webhook ingress) in `deploy/` manifests (pre-wired out of the box in `deploy/docker-compose.yml`).
 
 ### 8.2 Dual-Listener Network & Execution Topology
@@ -615,13 +646,13 @@ flowchart LR
 
   subgraph P1["Plane 1: Control Plane (Single Process: sourdough-server)"]
     P8080[":8080 admin_ingress\n• /v1/admin/*\n• /v1/connectors/{name}/views/{view_id}\n• /v1/webhooks/{connector_name}\n• /healthz"]
-    CORE["Core Company OS (20 Tables · 6 Symmetric Ports · Strict DIP external/)\nActionGateway · ConnectorService · Ledger & Usage · AuditService · Event Router"]
-    P8000[":8000 sandbox_proxy (ShiftToken ONLY)\n• /v1/gateway/* (Code Mode Python SDK)\n• POST /mcp (Stateless Streamable HTTP)\n• /v1/llm/{provider}/* (OAuth Lock & API Key Proxy)\n• /v1/git/{agent|company}.git/* (Smart HTTP + pkt-line Policy)"]
+    CORE["Core Company OS (20 Tables · 5 Pluggable Ports · Strict 3-Tier DIP)\nActionGateway · ConnectorService · Ledger & Usage · AuditService · Event Router"]
+    P8000[":8000 sandbox_proxy (ShiftToken ONLY)\n• POST /mcp (Stateless Streamable HTTP: compact | direct)\n• /v1/llm/{provider}/* (OAuth Lock & API Key Proxy)\n• /v1/git/{agent|company}.git/* (Smart HTTP + pkt-line Policy)"]
     P8080 --- CORE --- P8000
   end
 
   subgraph P2["Plane 2: Isolated Sandbox (sourdough_sandbox_internal: internal=true)"]
-    CLI["Headless Frontier CLI (codex_cli | claude_cli | gemini_cli)\n• Zero Secrets · Zero Direct Internet · Zero Reach to :8080\n• Mounts /agent & /company · Staged /sdk/sourdough_client.py"]
+    CLI["Headless Frontier CLI (codex_cli | claude_cli | gemini_cli)\n• Zero Secrets · Zero Direct Internet · Zero Reach to :8080\n• Mounts /agent & /company · Wired to POST /mcp"]
   end
 
   CLI -->|"ONLY Allowed L7 Egress: advertised_url (:8000)\nBearer ShiftToken"| P8000
@@ -629,11 +660,11 @@ flowchart LR
 
 **Normative Requirements (`REQ-EXE-01`..`06`):**
 - `REQ-EXE-01` (**Dual-Listener TCP Isolation**): `sourdough-server` MUST serve sandbox-facing routes (`:8000` `sandbox_proxy`) and operator/webhook routes (`:8080` `admin_ingress`) on separate listeners/networks so Plane 2 sandboxes cannot reach `/v1/admin/*`, `/v1/webhooks/*`, or `/v1/connectors/*/views/*` at the TCP layer.
-- `REQ-EXE-02` (**Stateless Streamable HTTP MCP**): `POST /mcp` MUST operate statelessly (authenticating every request via `Authorization: Bearer <ShiftToken>` with zero sticky session state), supporting `default_tool_exposure` (`"codemode"` default | `"direct"`).
+- `REQ-EXE-02` (**Single-Path Stateless Streamable HTTP MCP**): `POST /mcp` MUST operate statelessly (authenticating every request via `Authorization: Bearer <ShiftToken>` with zero sticky session state), supporting `default_tool_exposure` (`"compact"` default | `"direct"`).
 - `REQ-EXE-03` (**Centralized Plane 1 LLM Auth & Refresh Serialization**): Plane 2 CLIs MUST authenticate to `/v1/llm/{provider}/*` solely with the ephemeral sentinel `ShiftToken`. Plane 1 MUST normalize provider headers (`Bearer` vs. `x-api-key`) and serialize OAuth access-token refreshes under a single-writer Plane 1 lock so concurrent shifts never race on refresh tokens.
-- `REQ-EXE-04` (**Phase 1 CLI-First Headless Adapters**): Phase 1 MUST deliver thin headless CLI adapters (`codex_cli`, `claude_cli`, `gemini_cli`) using explicit-`argv` `no-stdin` invocations, machine-readable JSONL streams, and environment-variable Bearer Streamable HTTP MCP configs—without maintaining a duplicate custom HTTP tool-loop adapter in Phase 1.
-- `REQ-EXE-05` (**Standardized Memory Consolidation**): Memory consolidation (`Memory Consolidation / Dreaming`) MUST run via `src/sourdough/agent/consolidation.py` triggered by recurring `memory.consolidation_due` timers through the standard 10-step Shift pipeline and `/agent` Git sync.
-- `REQ-EXE-06` (**Verified Local-to-Cloud Provisioning Parity**): `deploy/docker-compose.yml` MUST provision the two isolated networks, restricted Docker socket proxy (when Docker fallback is used) or OpenShell gateway, mounted `/data` & `/run/secrets/*`, and opt-in `--profile postgres`, `--profile nats`, `--profile otel`, and `--profile trading` matching Kubernetes and Cloudflare contracts with zero Core code changes.
+- `REQ-EXE-04` (**Phase 1 CLI-First Headless Adapters**): Phase 1 MUST deliver thin headless CLI adapters (`codex_cli`, `claude_cli`, `gemini_cli`) using explicit-`argv` `no-stdin` invocations, machine-readable JSONL streams, and environment-variable Bearer Streamable HTTP MCP configs—keeping `AgentAdapter` Protocol extensible to future lightweight MCP adapters without maintaining a duplicate custom HTTP tool-loop adapter in Phase 1.
+- `REQ-EXE-05` (**Standardized Memory Consolidation**): `Memory Consolidation` MUST run via `src/sourdough/agent/consolidation.py` triggered by recurring `memory.consolidation_due` timers through the standard 10-step Shift pipeline and `/agent` Git sync.
+- `REQ-EXE-06` (**Verified Local-to-Cloud Provisioning Parity**): `deploy/docker-compose.yml` MUST provision the two isolated networks, restricted Docker socket proxy (when Docker fallback is used) or OpenShell gateway, mounted `/data` & `/run/secrets/*`, and opt-in Core profiles `--profile postgres`, `--profile nats`, and `--profile otel` matching Kubernetes and Cloudflare contracts with zero Core code changes.
 
 ---
 
@@ -641,6 +672,6 @@ flowchart LR
 
 All five design review parts (`Part 1`..`Part 5`, `ADR-08`..`ADR-16`) are locked and ready for Phase 1 implementation:
 
-- **20 Normalized Core Tables (0 External Domain Tables):** `agents` (1) · `policies`, `policy_statements`, `policy_bindings` (3) · `event_subscriptions`, `timers`, `inbox`, `shifts` (4) · `channels`, `channel_members`, `messages`, `work_items`, `work_dependencies` (5) · `connectors`, `connector_outbox` (2) · `audit_log` (1) · `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` (4).
-- **6 Symmetric Pluggable Infrastructure Ports:** `runtime/sandbox/` (`Port 1`) · `runtime/repos/` (`Port 2`) · `runtime/proxy/` (`Port 3`) · `foundation/storage/` (`Port 4`) · `runtime/secrets/` (`Port 5`) · `runtime/events/` (`Port 6`).
-- **Strict Dependency Inversion (`company/` ⊥ `external/`):** Shared contracts live in `foundation/contracts/`; `company/` and `external/` have zero mutual imports.
+- **20 Normalized Core Tables (0 External Domain Tables):** `agents` (1) · `policies`, `policy_statements`, `policy_bindings` (3) · `event_subscriptions`, `timers`, `inbox`, `shifts` (4) · `channels`, `channel_members`, `messages`, `work_items`, `work_dependencies` (5) · `connectors`, `connector_outbox` (2) · `audit_log` (1) · `ledger_accounts`, `ledger_transactions`, `ledger_entries`, `usage_records` (4). *(Transport-private `event_stream` / `event_outbox` tables belong strictly to `runtime/events/`.)*
+- **5 Pluggable Infrastructure Ports + 1 Dual-Listener Control Plane Proxy:** `Port 1: SandboxRuntime` (`runtime/sandbox/`, 7 compute-only methods) · `Port 2: RepoStore` (`runtime/repos/`) · `Port 3: StateStore` (`foundation/storage/`, bounded-context Store Protocols under `UnitOfWork`) · `Port 4: SecretStore` (`runtime/secrets/`, pure CRUD/resolve; redaction in `foundation/scrubbing.py`) · `Port 5: EventTransport` (`runtime/events/`) · plus **Dual-Listener Control Plane Proxy** (`runtime/proxy/`, `:8000`/`:8080`, wired via `foundation/contracts/proxy.py`).
+- **Strict 3-Tier Dependency Inversion:** Shared `Protocol` contracts live exclusively in `foundation/contracts/`; all four Tier 1 packages (`runtime/`, `agent/`, `company/`, `external/`) are **100% mutually disjoint** with zero cross-imports, wired strictly at `server.py` / `cli.py`.
