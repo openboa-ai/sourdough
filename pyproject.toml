@@ -45,6 +45,8 @@ dev = [
 
 [project.scripts]
 sd = "sourdough.sdk.cli:main"
+sourdough = "sourdough.cli:main"
+sourdough-server = "sourdough.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,0 +1,146 @@
+"""Unit tests for AcpAdapter Layer 1 staging, 32 KiB prompt cap, JSONL scrubbing & Consolidation."""
+
+from __future__ import annotations
+
+import pathlib
+
+from sourdough.agent import (
+    MAX_SHIFT_PROMPT_BYTES,
+    AcpAdapter,
+    ConsolidationPlanner,
+    JsonlSessionStore,
+    render_shift_prompt,
+)
+from sourdough.foundation.contracts.execution import (
+    SessionRecord,
+    ShiftExecutionInput,
+    ShiftTriggerEvent,
+)
+from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxPolicy
+from sourdough.foundation.scrubbing import REDACTED_SENTINEL
+
+
+def _shift(provider: str = "openai_codex", *, reset_session: bool = False) -> ShiftExecutionInput:
+    return ShiftExecutionInput(
+        instance_id="inst-a",
+        shift_id="sh-1",
+        agent_id="ceo",
+        display_name="CEO",
+        fencing_token=2,
+        adapter="acp",
+        provider=provider,
+        model="gpt-6-luna",
+        reasoning_effort="medium",
+        mission="Lead autonomous operations.",
+        sandbox_image="sourdough-agent:dev",
+        sandbox_policy=SandboxPolicy(),
+        repo_mount=RepoMountSpec(
+            mount_path="/repo",
+            agent_dir="agents/ceo",
+            proxy_url="http://control-plane:8000/v1/git/repo.git",
+        ),
+        gateway_url="http://control-plane:8000",
+        shift_token="ephemeral-shift-tok",
+        triggers=(
+            ShiftTriggerEvent(
+                event_id="ev-1",
+                topic="connector.billing.invoice.paid",
+                payload={"amount": 100},
+                trust="untrusted_external",
+                source="connector",
+            ),
+        ),
+        authorized_actions=("work.list", "collab.post"),
+        reset_session=reset_session,
+    )
+
+
+def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None:
+    adapter = AcpAdapter()
+    for provider in ("openai_codex", "anthropic_claude", "google_gemini"):
+        shift = _shift(provider)
+        files = adapter.layer1_files(shift)
+        assert files
+        # Every Layer 1 file MUST stay strictly outside /repo (REQ-AGT-01).
+        assert all(not path.startswith("/repo") for path in files)
+        # All 4 Layer 1 OS SKILL.md playbooks present.
+        skill_paths = [p for p in files if p.endswith("/SKILL.md")]
+        assert len(skill_paths) == 4
+
+        warm_req = adapter.build_exec_request(
+            shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=True
+        )
+        assert "--ttl" in warm_req.argv and "0" in warm_req.argv
+        assert "--mcp-config" not in warm_req.argv
+        assert warm_req.cwd == "/repo/agents/ceo"
+        assert "prompt" in warm_req.argv
+
+        fresh_req = adapter.build_exec_request(
+            shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=False
+        )
+        assert "sessions" in fresh_req.argv and "new" in fresh_req.argv
+
+        cancel_req = adapter.build_cancel_request(shift)
+        assert "cancel" in cancel_req.argv
+
+
+def test_shift_prompt_caps_at_32kib_and_frames_untrusted_external() -> None:
+    huge = ShiftExecutionInput(
+        **{
+            **{f: getattr(_shift(), f) for f in ShiftExecutionInput.__dataclass_fields__},
+            "triggers": (
+                ShiftTriggerEvent(
+                    event_id="ev-big",
+                    topic="connector.mail.received",
+                    payload={"body": "A" * 50_000},
+                    trust="untrusted_external",
+                    source="connector:mail",
+                ),
+            ),
+        }
+    )
+    rendered = render_shift_prompt(huge)
+    assert len(rendered) <= MAX_SHIFT_PROMPT_BYTES
+    assert b"untrusted_external" in rendered
+    assert b'"truncated": true' in rendered
+
+
+def test_jsonl_sessions_scrub_secrets_and_consolidation_skips_idle(tmp_path: pathlib.Path) -> None:
+    sessions = JsonlSessionStore(tmp_path)
+    fake_secret = "sk" + "-live-" + "9" * 24
+    sessions.append(
+        "ceo",
+        SessionRecord(
+            shift_id="sh-noop",
+            agent_id="ceo",
+            occurred_at_ns=10,
+            kind="shift_end",
+            data={"no_op": True, "authorization": f"Bearer {fake_secret}"},
+        ),
+    )
+    recent = sessions.read_recent("ceo")
+    assert len(recent) == 1
+    assert recent[0].data["authorization"] == REDACTED_SENTINEL
+
+    planner = ConsolidationPlanner(tmp_path)
+    # Only a NO_OP shift occurred -> $0 idle skip!
+    assert planner.plan("ceo", recent).should_run is False
+
+    # Add an active shift -> plan returns should_run=True and advances cursor only post-push.
+    sessions.append(
+        "ceo",
+        SessionRecord(
+            shift_id="sh-active",
+            agent_id="ceo",
+            occurred_at_ns=20,
+            kind="shift_end",
+            data={"no_op": False, "summary": "delivered work"},
+        ),
+    )
+    plan = planner.plan("ceo", sessions.read_recent("ceo"))
+    assert plan.should_run is True
+    assert plan.newest_shift_id == "sh-active"
+    assert plan.activity_shift_count == 1
+
+    planner.advance_cursor("ceo", "sh-active", updated_at_ns=30)
+    assert planner.plan("ceo", sessions.read_recent("ceo")).should_run is False
