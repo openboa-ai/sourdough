@@ -70,7 +70,7 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None
         warm_req = adapter.build_exec_request(
             shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=True
         )
-        assert "--ttl" in warm_req.argv and "0" in warm_req.argv
+        assert "--ttl" in warm_req.argv and "0.05" in warm_req.argv
         assert "--approve-all" in warm_req.argv
         assert "--model" in warm_req.argv and "gpt-6-luna" in warm_req.argv
         assert "--mcp-config" not in warm_req.argv
@@ -79,13 +79,20 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None
         assert warm_req.env["GIT_CONFIG_COUNT"] == "1"
         assert warm_req.env["GIT_AUTHOR_NAME"] == "CEO"
 
-        fresh_req = adapter.build_exec_request(
-            shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=False
-        )
-        assert "exec" in fresh_req.argv and "--file" in fresh_req.argv
+        fresh_preps = adapter.build_prepare_requests(shift, warm_sandbox=False)
+        assert "sessions" in fresh_preps[0].argv and "new" in fresh_preps[0].argv
+        warm_preps = adapter.build_prepare_requests(shift, warm_sandbox=True)
+        assert "sessions" in warm_preps[0].argv and "ensure" in warm_preps[0].argv
+        if provider == "openai_codex":
+            assert any("agent-full-access" in req.argv for req in fresh_preps)
 
         cancel_req = adapter.build_cancel_request(shift)
         assert "cancel" in cancel_req.argv
+
+    codex_cfg = adapter.layer1_files(_shift("openai_codex"))["/home/agent/.codex/config.toml"]
+    assert b'model = "gpt-6-luna"' in codex_cfg
+    assert b'model_provider = "sourdough"' in codex_cfg
+    assert b"supports_websockets = false" in codex_cfg
 
 
 def test_shift_prompt_caps_at_32kib_and_frames_untrusted_external() -> None:

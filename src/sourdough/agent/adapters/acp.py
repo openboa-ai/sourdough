@@ -20,6 +20,25 @@ _ACP_TARGETS: dict[str, str] = {
 _AGENT_HOME = "/home/agent"
 
 
+def _render_codex_config_toml(shift: ShiftExecutionInput) -> bytes:
+    proxy_base = f"{shift.gateway_url.rstrip('/')}/v1/llm/openai_codex"
+    return (
+        f'model = "{shift.model}"\n'
+        f'model_reasoning_effort = "{shift.reasoning_effort}"\n'
+        'approval_policy = "never"\n'
+        'sandbox_mode = "danger-full-access"\n'
+        'model_provider = "sourdough"\n\n'
+        "[model_providers.sourdough]\n"
+        'name = "Sourdough Proxy"\n'
+        f'base_url = "{proxy_base}"\n'
+        'env_key = "OPENAI_API_KEY"\n'
+        'wire_api = "responses"\n'
+        "supports_websockets = false\n\n"
+        "[memories]\n"
+        "enabled = false\n"
+    ).encode()
+
+
 class AcpAdapter:
     """Single Phase 1 ACP harness adapter (`acpx --ttl 0 --format json`, zero Plane 2 MCP)."""
 
@@ -42,7 +61,7 @@ class AcpAdapter:
 
         if shift.provider == "openai_codex":
             files[f"{_AGENT_HOME}/.codex/AGENTS.md"] = system_md
-            files[f"{_AGENT_HOME}/.codex/config.toml"] = b"[memories]\nenabled = false\n"
+            files[f"{_AGENT_HOME}/.codex/config.toml"] = _render_codex_config_toml(shift)
             skill_root = f"{_AGENT_HOME}/.codex/skills"
         elif shift.provider == "anthropic_claude":
             files["/tmp/sourdough/system.md"] = system_md
@@ -81,8 +100,9 @@ class AcpAdapter:
             "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
         }
         if shift.provider == "openai_codex":
-            env["OPENAI_BASE_URL"] = f"{base}/v1/llm/openai_codex/v1"
+            env["OPENAI_BASE_URL"] = f"{base}/v1/llm/openai_codex"
             env["OPENAI_API_KEY"] = shift.shift_token
+            env["CODEX_API_KEY"] = shift.shift_token
         elif shift.provider == "anthropic_claude":
             env["ANTHROPIC_BASE_URL"] = f"{base}/v1/llm/anthropic_claude"
             env["ANTHROPIC_AUTH_TOKEN"] = shift.shift_token
@@ -90,6 +110,60 @@ class AcpAdapter:
             env["GOOGLE_GEMINI_BASE_URL"] = f"{base}/v1/llm/google_gemini"
             env["GEMINI_API_KEY"] = shift.shift_token
         return env
+
+    def build_prepare_requests(
+        self,
+        shift: ShiftExecutionInput,
+        *,
+        warm_sandbox: bool,
+    ) -> tuple[ExecRequest, ...]:
+        """Create (`sessions new`) or resume (`sessions ensure`) named ACP session `main`."""
+        target = self._acp_target(shift.provider)
+        cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
+        env = self._provider_env(shift)
+        action = "new" if (shift.reset_session or not warm_sandbox) else "ensure"
+        reqs: list[ExecRequest] = [
+            ExecRequest(
+                argv=(
+                    "acpx",
+                    "--ttl",
+                    "0.05",
+                    "--approve-all",
+                    "--model",
+                    shift.model,
+                    target,
+                    "sessions",
+                    action,
+                    "--name",
+                    "main",
+                ),
+                cwd=cwd,
+                env=env,
+                timeout_seconds=30.0,
+            )
+        ]
+        # Plane 2 container already enforces kernel/network isolation; disable nested codex seccomp
+        # so `sd` CLI can reach Plane 1 :8000 and avoid extra auto-review model calls.
+        if shift.provider == "openai_codex":
+            reqs.append(
+                ExecRequest(
+                    argv=(
+                        "acpx",
+                        "--ttl",
+                        "0.05",
+                        "--approve-all",
+                        target,
+                        "set-mode",
+                        "-s",
+                        "main",
+                        "agent-full-access",
+                    ),
+                    cwd=cwd,
+                    env=env,
+                    timeout_seconds=15.0,
+                )
+            )
+        return tuple(reqs)
 
     def build_exec_request(
         self,
@@ -99,12 +173,13 @@ class AcpAdapter:
         warm_sandbox: bool,
     ) -> ExecRequest:
         """Build explicit-argv no-stdin `acpx --ttl 0` invocation (zero --mcp-config)."""
+        del warm_sandbox
         target = self._acp_target(shift.provider)
         cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
         argv: list[str] = [
             "acpx",
             "--ttl",
-            "0",
+            "0.05",
             "--approve-all",
             "--format",
             "json",
@@ -113,11 +188,7 @@ class AcpAdapter:
         ]
         if shift.provider == "anthropic_claude":
             argv.extend(["--append-system-prompt", render_layer1_system_md(shift).decode("utf-8")])
-        argv.append(target)
-        if shift.reset_session or not warm_sandbox:
-            argv.extend(["exec", "--file", prompt_path])
-        else:
-            argv.extend(["prompt", "-s", "main", "--file", prompt_path])
+        argv.extend([target, "prompt", "-s", "main", "--file", prompt_path])
         return ExecRequest(
             argv=tuple(argv),
             cwd=cwd,

@@ -136,6 +136,13 @@ class AgentShiftRunner:
         prompt_path = "/tmp/shift_prompt.md"
         self._sandbox.write_file(handle, prompt_path, render_shift_prompt(shift))
 
+        prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
+        if callable(prepare_fn):
+            for prep_req in prepare_fn(shift, warm_sandbox=handle.reused):
+                prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=30.0)
+                if prep_res.exit_code != 0:
+                    return self._finalize(shift, handle, repo_before, prep_res, interrupted=False)
+
         exec_req = self._adapter.build_exec_request(
             shift, prompt_path=prompt_path, warm_sandbox=handle.reused
         )
@@ -192,14 +199,15 @@ class AgentShiftRunner:
                 repo_after_sha=repo_before,
                 error_code="shift_timeout",
             )
-        elif exec_res.exit_code != 0:
+        elif exec_res.exit_code != 0 or b'"type":"systemError"' in exec_res.stdout:
+            code = f"exit_{exec_res.exit_code}" if exec_res.exit_code != 0 else "agent_system_error"
             result = ShiftExecutionResult(
                 shift_id=shift.shift_id,
                 status="failed",
                 sandbox_id=handle.sandbox_id,
                 repo_before_sha=repo_before,
                 repo_after_sha=repo_before,
-                error_code=f"exit_{exec_res.exit_code}",
+                error_code=code,
             )
         else:
             push = self._git_push(

@@ -28,7 +28,13 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
 )
 from sourdough.foundation.contracts.secrets import MaskedSecret
-from sourdough.runtime.proxy.llm import LlmProxyService, ProviderEndpoint
+from sourdough.runtime.proxy.llm import (
+    LlmProxyService,
+    ProviderEndpoint,
+    _extract_tokens,
+    _normalize_upstream_body,
+    _parse_credential_headers,
+)
 from sourdough.runtime.proxy.server import SandboxProxyDeps, create_sandbox_proxy_app
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 from sourdough.runtime.sandbox.docker_http import demux_docker_stream
@@ -45,6 +51,39 @@ def test_demux_docker_stream_separates_stdout_and_stderr() -> None:
     assert out == b"hello world"
     assert err == b"warn!"
     assert demux_docker_stream(b"plain-unframed") == (b"plain-unframed", b"")
+
+
+def test_llm_proxy_oauth_json_headers_nested_usage_and_store_false() -> None:
+    ep = ProviderEndpoint(
+        provider="openai_codex",
+        upstream_base_url="https://chatgpt.com/backend-api/codex",
+        secret_ref="file:openai_codex_oauth",
+        billing_mode="subscription",
+    )
+    oauth_secret = (
+        '{"auth_mode":"chatgpt","tokens":{"access_token":"tok-abc","account_id":"acct-123"}}'
+    )
+    headers = _parse_credential_headers(ep, oauth_secret)
+    assert headers["Authorization"] == "Bearer tok-abc"
+    assert headers["ChatGPT-Account-Id"] == "acct-123"
+
+    normalized = _normalize_upstream_body(ep, b'{"model":"gpt-6-luna","stream":true}')
+    assert b'"store": false' in normalized
+
+    model, in_t, out_t, cached_t, reason_t = _extract_tokens(
+        {
+            "response": {
+                "model": "gpt-6-luna",
+                "usage": {
+                    "input_tokens": 500,
+                    "output_tokens": 80,
+                    "input_tokens_details": {"cached_tokens": 200},
+                    "output_tokens_details": {"reasoning_tokens": 12},
+                },
+            }
+        }
+    )
+    assert (model, in_t, out_t, cached_t, reason_t) == ("gpt-6-luna", 500, 80, 200, 12)
 
 
 class _StaticSecrets:
@@ -193,7 +232,7 @@ class _StubAcpSandbox:
 
     def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> ExecHandle:
         self._inner.exec_history.append(request)
-        if request.argv and request.argv[0] == "acpx":
+        if request.argv and request.argv[0] == "acpx" and "prompt" in request.argv:
             entry = self._inner._sandboxes[handle.sandbox_id]
             prompt_text = (entry.root_dir / "tmp" / "shift_prompt.md").read_text(encoding="utf-8")
             self._executed_prompts.append(prompt_text)
