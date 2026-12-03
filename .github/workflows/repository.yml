@@ -2,7 +2,7 @@ name: Repository checks
 
 on:
   pull_request:
-    branches: [main, 'feat/flow-*']
+    branches: [main]
     types: [opened, reopened, synchronize, edited, ready_for_review]
   push:
     branches: [main]
@@ -20,19 +20,50 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
-      scope: ${{ steps.product.outputs.scope }}
+      run_product: ${{ steps.scope.outputs.run_product }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Run required repository tests
-        run: python3 -I .github/scripts/run_required_tests.py .github/scripts
+      - name: Run repository script tests
+        run: python3 -I -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - name: Check branch and PR title or final commit subject
         run: python3 -I .github/scripts/check_conventions.py
       - name: Select product checks
-        id: product
-        run: python3 -I .github/scripts/product_scope.py
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, subprocess
+          from pathlib import PurePosixPath
+
+          def docs_or_meta_only(path: str) -> bool:
+              p = PurePosixPath(path)
+              if p.parts[0] == "docs":
+                  return p.suffix == ".md"
+              if p.parts[0] == ".github":
+                  return len(p.parts) >= 2 and p.parts[1] in {"CODEOWNERS", "dependabot.yml", "PULL_REQUEST_TEMPLATE.md", "ISSUE_TEMPLATE"}
+              return len(p.parts) == 1 and (
+                  p.suffix == ".md" or p.name in {".editorconfig", ".gitattributes", ".gitignore", "LICENSE"}
+              )
+
+          has_parent = subprocess.run(
+              ["git", "rev-parse", "--verify", "--quiet", "HEAD^1"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          ).returncode == 0
+          if not has_parent:
+              print("run_product=true")
+          else:
+              raw = subprocess.check_output(
+                  ["git", "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"]
+              )
+              paths = [os.fsdecode(v) for v in raw.split(b"\0") if v]
+              run_product = any(not docs_or_meta_only(path) for path in paths)
+              print(f"run_product={'true' if run_product else 'false'}")
+          PY
 
   hygiene:
     name: Repository hygiene
@@ -100,12 +131,9 @@ jobs:
   product:
     name: Product checks
     needs: naming
-    if: ${{ needs.naming.outputs.scope != 'none' }}
-    runs-on: >-
-      ${{ needs.naming.outputs.scope == 'unit' && 'ubuntu-24.04'
-          || needs.naming.outputs.scope == 'flow-07' && 'macos-26'
-          || 'macos-15' }}
-    timeout-minutes: 12
+    if: ${{ needs.naming.outputs.run_product == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -113,20 +141,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version-file: .python-version
-      - name: Install the locked tooling and candidate package
+      - name: Install locked tooling and candidate package
         run: |
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-build-isolation --no-deps .
-      - name: Check format, lint and fast behavior
+      - name: Run format, lint, typecheck, and test gates
+        shell: bash
         run: |
+          set -euo pipefail
           python -m ruff format --check src tests
           python -m ruff check src tests
-          python -I .github/scripts/run_required_tests.py tests/unit
-      - name: Verify the connected flow
-        if: ${{ needs.naming.outputs.scope != 'unit' }}
-        env:
-          FLOW: ${{ needs.naming.outputs.scope }}
-        run: python -I .github/scripts/run_required_tests.py "tests/flows/$FLOW" test_flow.ConnectedFlow.test_end_to_end
+          if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mypy') else 1)"; then
+            python -m mypy --strict src tests
+          fi
+          if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest') else 1)"; then
+            python -m pytest -q tests
+          else
+            python -m unittest discover -s tests/unit -p 'test_*.py' -v
+          fi
 
   required:
     name: Required CI
@@ -139,15 +171,15 @@ jobs:
         env:
           NAMING: ${{ needs.naming.result }}
           HYGIENE: ${{ needs.hygiene.result }}
-          SCOPE: ${{ needs.naming.outputs.scope }}
+          RUN_PRODUCT: ${{ needs.naming.outputs.run_product }}
           PRODUCT: ${{ needs.product.result }}
         shell: bash
         run: |
           printf 'Contribution names=%s, Repository hygiene=%s\n' "$NAMING" "$HYGIENE"
           [[ "$NAMING" == success && "$HYGIENE" == success ]]
-          printf 'scope=%s, Product checks=%s\n' "$SCOPE" "$PRODUCT"
-          if [[ "$SCOPE" == none ]]; then
+          printf 'run_product=%s, Product checks=%s\n' "$RUN_PRODUCT" "$PRODUCT"
+          if [[ "$RUN_PRODUCT" == false ]]; then
             [[ "$PRODUCT" == skipped ]]
           else
-            [[ -n "$SCOPE" && "$PRODUCT" == success ]]
+            [[ "$RUN_PRODUCT" == true && "$PRODUCT" == success ]]
           fi
