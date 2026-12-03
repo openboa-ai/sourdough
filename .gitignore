@@ -14,16 +14,19 @@ Thumbs.db
 *~
 __pycache__/
 
-# Python packaging outputs
+# Python virtualenvs, test caches, and packaging outputs
+.venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
 /build/
+/dist/
 /src/*.egg-info/
 
-# Board Client web build outputs and local SDK archives
+# Optional Phase 3 Board Client build outputs
 /apps/client/node_modules/
 /apps/client/dist/
 /apps/client/.vite/
 /apps/client/vendor/*.tgz
-
-# Native Zig desktop shell build outputs
-/apps/desktop/zig-out/
-/apps/desktop/.zig-cache/

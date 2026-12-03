@@ -1,6 +1,6 @@
 # Sourdough Documentation Index
 
-Document Class: **Canonical Navigation Map** · Start with **[System Specification (`SPEC.md`)](SPEC.md)** and **[Product & System Intent (`intent.md`)](intent.md)**.
+Document Class: **Canonical Navigation Map** · Start with **[Product & System Intent (`intent.md`)](intent.md)** and **[System Specification (`SPEC.md`)](SPEC.md)**.
 
 ---
 
@@ -8,60 +8,34 @@ Document Class: **Canonical Navigation Map** · Start with **[System Specificati
 
 | Document | Normative Scope |
 |---|---|
-| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-16`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 6 Pluggable Infrastructure Ports (incl. Port 6 `EventTransport`), Dual-Listener Proxy (`:8000`/`:8080`), strict DIP `foundation/contracts/` ↔ `external/`, Dual-Plane Observability (`OTLP` + `audit_log`), Corporate General Ledger & `usage_records`, `RuntimeConfig`, Single-Writer `/agent` & shared `/company`, Shift state machine, and qualification matrix. |
-| **[`engineering/core-os-design.md`](engineering/core-os-design.md)** | **Zero-Base Core Company OS Design (All 5 Parts Locked):** Complete normative 20-table Core OS design (`ADR-08`..`ADR-16`: `1 Instance = 1 Company`, Git vs. ACID DB partition, 3-table Policy Engine, `Operational Pause`, Port 6 `EventTransport` + `Event Router` & `Scheduler`, 5-table Collaboration, strict DIP `ConnectorAdapter` + `ConnectorService`, Dual-Plane OTel + `audit_log`, 4-table General Ledger & `usage_records`, Dual-Listener Proxy & CLI-first execution parity). |
-| **[`intent.md`](intent.md)** | **Authoritative Product Intent:** Organizational mission, falsifiable operating hypothesis, custody vs. compute boundaries, four-tier proof hierarchy, and `trading` workload promotion gates. |
-| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-16` onto the Three-Plane runtime, 6 pluggable ports, external `ConnectorAdapter` layer, ownership boundaries, and authority invariants. |
-| **[`engineering/implementation-architecture.md`](engineering/implementation-architecture.md)** | Package boundaries (`src/sourdough/`), `deploy/` OCI artifact layout, hash-pinned dependency contract, storage transaction rules, and retired legacy mechanisms. |
-| **[`engineering/code-standards.md`](engineering/code-standards.md)** | Code-level design patterns, 4 mechanical CI gates (`ruff`, strict typing, AST boundary guard, `pytest`/contracts/`hypothesis`), dual deterministic vs. non-deterministic discipline, and the agentic SDLC loop. |
-| **[`employee/agent/harness/protocol.md`](employee/agent/harness/protocol.md)** | Separate-plane Execution Plane contract, 10-step Shift execution protocol, Code Mode + Streamable HTTP MCP mediation, startup reconciliation, and adapter qualification ladder. |
+| **[`intent.md`](intent.md)** | **Authoritative Product Intent:** Industry-neutral mission, institutional custody vs. employee execution boundaries, and four-tier falsifiable proof hierarchy. |
+| **[`SPEC.md`](SPEC.md)** | **Authoritative System Specification:** `ADR-01`..`ADR-16`, Three-Plane architecture, immutable OCI packaging (`deploy/`), multi-instance isolation & environment parity, 5 Pluggable Infrastructure Ports + Dual-Listener Control Plane Proxy (`:8000`/`:8080`), `RuntimeConfig` (CAS + RFC 7396), Single-Writer `/agent` & shared `/company`, Shift state machine, and qualification matrix. |
+| **[`engineering/core-os-design.md`](engineering/core-os-design.md)** | **Zero-Base Core Company OS Design (Locked):** Complete 20-table Core OS specification (`ADR-08`..`ADR-16`: `1 Instance = 1 Company`, Git vs. ACID DB partition, 3-table Policy Engine, `Operational Pause`, `EventTransport` + `Event Router` & `Scheduler`, 5-table Collaboration, strict DIP `ConnectorAdapter` + `ConnectorService`, Dual-Plane OTel + `audit_log`, 4-table General Ledger & `usage_records`, and execution parity). |
+| **[`architecture.md`](architecture.md)** | Structural overview mapping `ADR-01`..`ADR-16` onto the Three-Plane runtime, 5 pluggable ports, Dual-Listener Proxy, `external/` DIP boundary, and authority invariants. |
+| **[`engineering/implementation-architecture.md`](engineering/implementation-architecture.md)** | Strict DIP package topology (`foundation/contracts/` + mutually disjoint `runtime/`, `agent/`, `company/`, `external/`), `deploy/` OCI layout, hash-pinned dependency contract, and storage transaction rules. |
+| **[`engineering/shift-protocol.md`](engineering/shift-protocol.md)** | Separate-plane Execution Plane contract, 10-step Shift protocol, Stateless Streamable HTTP MCP mediation, startup reconciliation, and qualification ladder. |
+| **[`engineering/code-standards.md`](engineering/code-standards.md)** | Code-level design patterns, 4 mechanical CI gates (`ruff`, strict typing, AST import guard, `pytest`/contracts/`Hypothesis`), dual deterministic vs. non-deterministic discipline, and the agentic SDLC loop. |
 | **[`glossary.md`](glossary.md)** | Stratified Domain Layer vs. Systems & Infrastructure vocabulary enforced across specifications, APIs, and code. |
 | **[`conventions.md`](conventions.md)** | RFC 2119 specification rules, mandatory ADR rationale structure, ownership organization, and boundary review criteria. |
+| **[`engineering/lifecycle.md`](engineering/lifecycle.md)** | Stage-gated engineering delivery controls and evidence non-substitution rules. |
+| **[`engineering/development-roadmap.md`](engineering/development-roadmap.md)** | Phased delivery sequence (`Phase 1A/1B`..`Phase 4`) and domain-neutral qualification ladder (`Q1`..`Q5`). |
+| **[`engineering/work-packages.md`](engineering/work-packages.md)** | Concrete Phase 1–4 implementation slices (`WP-P1.1`..`WP-P1.7`) mapped to specifications and verification oracles. |
 
 ---
 
 ## 2. System Hierarchy
 
-<a id="system-hierarchy"></a>
-
-Sourdough enforces strict separation between **Domain Layer semantics** (what the organization owns and authorizes) and **Systems & Infrastructure planes** (how compute, state, secrets, repositories, and ingress execute):
-
 ```text
 Sourdough
 ├─ Plane 1: Control Plane (sourdough-server — 1 Instance = 1 Company, Single-Writer Control Plane)
-│  ├─ Core Company OS (20-Table Zero-Base Modular Core — engineering/core-os-design.md): Agents, Dynamic Policy Engine (Boundary + Bindings), Operational Pause (Kill Switch), Event Router & Scheduler, Collaboration, ActionGateway, ConnectorService, AuditService, Corporate Ledger & Usage
-│  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner — internal DB-free module boundary)
-│  ├─ Pluggable Control-Plane Ports: StateStore, SecretStore (runtime/secrets/), EventTransport (Port 6), RuntimeConfig, Control Plane Proxy (runtime/proxy/: /v1/gateway/*, /mcp, /v1/llm/*, /v1/git/*, /v1/webhooks/*, /v1/connectors/*/views/*)
-│  └─ Strictly Isolated External Adapter Layer (src/sourdough/external/: implements foundation/contracts/connector.py with zero company/ imports)
+│  ├─ Core Company OS (20-Table Zero-Base Modular Core — engineering/core-os-design.md):
+│  │    Agents · Dynamic Policy Engine · Operational Pause · Event Router & Scheduler
+│  │    Collaboration · ActionGateway · ConnectorService · AuditService · Corporate Ledger & Usage
+│  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner via foundation/contracts/execution.py)
+│  ├─ 5 Pluggable Infrastructure Ports: SandboxRuntime · RepoStore · StateStore · SecretStore · EventTransport
+│  ├─ Dual-Listener Control Plane Proxy (runtime/proxy/: :8000 sandbox_proxy | :8080 admin_ingress)
+│  └─ Strictly Isolated External Adapters (src/sourdough/external/: implements foundation/contracts/connector.py)
 ├─ Plane 2: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes; mounts /agent & /company)
 ├─ Plane 3: Repository Plane (RepoStore — GitHub default | GenericGit | Cloud Artifacts)
-└─ Optional Presentation Tier: Board Client SPA (decoupled consumer of Control Plane APIs; deferred to Phase 3)
+└─ Optional Presentation Tier: Board Client SPA (decoupled consumer of :8080 Admin API; deferred to Phase 3)
 ```
-
----
-
-## 3. Structural Views, Capabilities & Engineering Plans
-
-- **Architecture & Domain Atlases:** [Eight Architecture Views](views.md) · [Capability & Situation Catalog](capabilities.md) · [Company, Employee & Trading Operating Model](company-agent-quant.md)
-- **Engineering & Delivery:** [Development Roadmap](engineering/development-roadmap.md) · [Work Packages](engineering/work-packages.md) · [Feature Boundaries](engineering/feature-boundaries.md) · [Responsibility Audit](engineering/responsibility-audit.md) · [Development Lifecycle](engineering/lifecycle.md)
-
----
-
-## 4. Subsystem Specifications & Acceptance Trials
-
-<a id="integration-and-completion"></a>
-<a id="build-and-evidence-order"></a>
-<a id="delivery-priorities"></a>
-
-> **Precedence Rule:** Subsystem specifications below define domain business semantics and acceptance trials. Wherever an older subsystem draft conflicts with runtime isolation, storage schema, repository custody, secret custody, or ingress transport, **[`SPEC.md`](SPEC.md)** governs.
-
-- **Company Systems (`docs/company/`):** [Company Overview](company/README.md) · [Common Systems Index](company/systems/README.md) · [Trading / Quant Domain Profile](company/profiles/quant/README.md)
-- **Employee & Agent (`docs/employee/`):** [Employee Overview](employee/README.md) · [Agent Overview](employee/agent/README.md) · [Configuration](employee/agent/configuration/README.md) · [Desk](employee/agent/desk/README.md) · [Harness](employee/agent/harness/README.md) · [Learning](employee/agent/learning/README.md)
-- **Optional Board Client (`docs/client/`):** [Client Overview](client/README.md) · [Client Architecture](client/architecture.md) · [Client Build Contract](client/build.md) · [Usage Scenarios](client/scenarios.md)
-- **Acceptance & Qualification (`docs/acceptance/`):** [Acceptance Episodes](acceptance/episodes.md) · [Founder First Shift](acceptance/first-shift/spec.md) · [Hired-Agent Continuity](acceptance/hired-agent-continuity/spec.md) · [Execution Parity](acceptance/execution-parity/spec.md) · [Net-Return Evaluation](acceptance/net-return/spec.md) · [Recursive Learning Evaluation](acceptance/recursive-learning/spec.md)
-
----
-
-## 5. Historical Change Records
-
-Immutable per-change engineering records under `docs/engineering/flow-*/spec.md`, `docs/engineering/repository-bootstrap/spec.md`, and `docs/engineering/baseline-v1.*.sha256` are retained as historical audit provenance for prior engineering milestones and are superseded as normative architecture by **[`SPEC.md`](SPEC.md)**.
