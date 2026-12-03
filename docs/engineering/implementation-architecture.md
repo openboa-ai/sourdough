@@ -14,7 +14,7 @@ Every cross-layer Protocol lives under `src/sourdough/foundation/contracts/`. Al
 sourdough/
 ├── deploy/                               # Immutable OCI packaging & one-command deployment manifests
 │   ├── control-plane.Dockerfile          # Plane 1 OCI image (sourdough-server: Core OS + Shift Orchestration + Dual-Listener Proxy)
-│   ├── agent-sandbox.Dockerfile          # Plane 2 portable OCI image (sourdough-agent: Codex/Claude/Gemini CLIs + git + python3)
+│   ├── agent-sandbox.Dockerfile          # Plane 2 portable OCI image (sourdough-agent: acpx + ACP adapters + Codex/Claude/Gemini CLIs + git + python3)
 │   ├── docker-compose.yml                # One-command local provisioning (two-network isolation, :8000/:8080, OpenShell / restricted Docker socket proxy, /data, /run/secrets, opt-in --profile postgres, --profile nats, --profile otel)
 │   └── .env.example                      # Externalized deploy-time bindings (instance_id, ports, volume, secret paths, DATABASE_URL, NATS_URL)
 ├── src/sourdough/
@@ -46,11 +46,11 @@ sourdough/
 │   │       ├── llm.py                    # Per-provider transparent LLM Proxy (header normalization, API key / lock-serialized OAuth refresh, shift usage sink)
 │   │       └── git.py                    # Git Proxy (Git Smart HTTP): ShiftToken auth, pkt-line ref/branch policy, SecretStore injection
 │   ├── agent/                            # Tier 1B: Shift Execution & Adapters (imports foundation/ ONLY; zero DB or SecretStore imports)
-│   │   ├── state_dir.py                  # AgentStateDir layout & /agent projections (AGENTS.md, skills/)
+│   │   ├── state_dir.py                  # AgentStateDir layout & Layer 1 global/system staging builders (outside /agent Git)
 │   │   ├── sessions.py                   # Canonical JSONL SessionStore under <data_dir>/state/agents/<id>/sessions/
-│   │   ├── consolidation.py              # Scheduled Memory Consolidation helper (memory.consolidation_due -> standard Shift pipeline)
-│   │   ├── runner.py                     # ShiftRunner impl orchestrating SandboxRuntime, RepoStore, git_sync, & AgentAdapter
-│   │   └── adapters/                     # Thin headless CLI adapters (codex_cli, claude_cli, gemini_cli) + extensible AgentAdapter Protocol
+│   │   ├── consolidation.py              # Guardrailed Memory Consolidation (idle skip, 200-line/16KiB cap, >50% anti-wipeout guard)
+│   │   ├── runner.py                     # ShiftRunner impl orchestrating SandboxRuntime, RepoStore, git_sync, & AgentAdapter (3-mode Steer)
+│   │   └── adapters/                     # Unified AcpAdapter (acp.py via acpx --ttl 0 for codex/claude/gemini) + extensible AgentAdapter Protocol
 │   ├── company/                          # Tier 1C: Core Company OS (1 Instance = 1 Company; imports foundation/ + croniter ONLY)
 │   │   ├── agents.py                     # AI employee registry (agents table, fencing_token, execution_profile_ref)
 │   │   ├── access/                       # Dynamic Policy Engine (policies, policy_statements, policy_bindings, Permissions Boundary, pure evaluator)
@@ -67,6 +67,7 @@ sourdough/
 │   │   └── admin/                        # AdminHandler impl (projections, commands, company.status, config.get/config.patch)
 │   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations (mcp.py, http_webhook.py, custom adapters)
 │   └── server.py / cli.py                # Tier 2: Single Composition Root wiring all Tier 1 packages + entry_points("sourdough.connectors")
+├── templates/founding/                   # Role-free Day-0 Founding Starter Kit (Executive + Finance/Accounting SoD, 7 starter accounts, 2 channels)
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API; external widgets under src/external/)
 └── tests/
     ├── fakes/                            # Test-only doubles (FakeSandboxRuntime, FakeEventTransport, fake SDK clients — MUST NOT be imported by src/)
