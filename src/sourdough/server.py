@@ -13,8 +13,21 @@ from typing import Any
 from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.runner import AgentShiftRunner, GitPushResult
 from sourdough.agent.sessions import JsonlSessionStore
-from sourdough.company.dispatcher import CompanyDispatcher, DispatcherHooks
+from sourdough.company import (
+    AgentService,
+    AgentServiceHooks,
+    AuditService,
+    CompanyDispatcher,
+    DispatcherHooks,
+    EventRouter,
+    OperationalPauseService,
+    PauseHooks,
+    PolicyService,
+    PolicyServiceHooks,
+    TimerScheduler,
+)
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
+from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionCallResult,
@@ -31,6 +44,7 @@ from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry, get_logger
+from sourdough.runtime.events import create_event_transport
 from sourdough.runtime.proxy import (
     AdminIngressDeps,
     DualListenerServer,
@@ -144,7 +158,14 @@ class ControlPlaneRuntime:
     secrets: SecretStore
     repo: RepoStore
     sandbox: SandboxRuntime
+    events: EventTransport
     tokens: ShiftTokenRegistry
+    audit: AuditService
+    pause: OperationalPauseService
+    policies: PolicyService
+    agents: AgentService
+    event_router: EventRouter
+    timer_scheduler: TimerScheduler
     dispatcher: CompanyDispatcher
     server: DualListenerServer
 
@@ -191,7 +212,29 @@ def build_control_plane(
     sandbox = sandbox_override or create_sandbox_runtime(
         cfg.sandbox, require_available=require_sandbox_available
     )
+    events = create_event_transport(cfg.events, data_dir=data_dir, database_url=db_url)
     tokens = ShiftTokenRegistry()
+    audit = AuditService(state)
+    pause = OperationalPauseService(
+        state_path=data_dir / "state" / "pause_state.json",
+        hooks=PauseHooks(
+            revoke_all_tokens=tokens.revoke_all,
+            revoke_agent_tokens=tokens.revoke_agent,
+            audit=audit,
+        ),
+    )
+    cfg_provider = lambda: config_mgr.get().config  # noqa: E731
+    policies = PolicyService(
+        state=state, config_provider=cfg_provider, hooks=PolicyServiceHooks(audit=audit)
+    )
+    agents = AgentService(
+        state=state,
+        config_provider=cfg_provider,
+        hooks=AgentServiceHooks(repo=repo, revoke_agent_tokens=tokens.revoke_agent, audit=audit),
+    )
+    event_router = EventRouter(state=state)
+    timer_scheduler = TimerScheduler(state=state, transport=events, pause_guard=pause)
+
     sessions = JsonlSessionStore(data_dir)
     runner = AgentShiftRunner(
         sandbox=sandbox,
@@ -207,10 +250,11 @@ def build_control_plane(
 
     company_dispatcher = CompanyDispatcher(
         state=state,
-        config_provider=lambda: config_mgr.get().config,
+        config_provider=cfg_provider,
         runner=runner,
         tokens=tokens,
         hooks=DispatcherHooks(
+            pause_guard=pause,
             on_shift_settled=_flush_usage,
             reconcile_sandboxes=sandbox.reconcile_instance,
         ),
@@ -227,6 +271,7 @@ def build_control_plane(
             dispatcher=action_dispatcher,
             bare_repo_path=bare_path,
             repo_write_lock=write_lock,
+            pause_guard=pause,
             llm_proxy=llm_proxy,
             default_branch=cfg.repo.default_branch,
         )
@@ -246,7 +291,14 @@ def build_control_plane(
         secrets=secrets,
         repo=repo,
         sandbox=sandbox,
+        events=events,
         tokens=tokens,
+        audit=audit,
+        pause=pause,
+        policies=policies,
+        agents=agents,
+        event_router=event_router,
+        timer_scheduler=timer_scheduler,
         dispatcher=company_dispatcher,
         server=server,
     )

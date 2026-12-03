@@ -1,0 +1,305 @@
+"""PolicyService orchestrating StateStore bindings, pure evaluator, delegation & audit."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from sourdough.company.access.delegation import verify_non_escalating_delegation
+from sourdough.company.access.evaluator import (
+    AccessDecision,
+    AccessRequest,
+    ResolvedBinding,
+    can_action_possibly_be_allowed,
+    evaluate_access,
+)
+from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.state import StateStore, UnitOfWork
+from sourdough.foundation.contracts.state_models import (
+    BindingKind,
+    PolicyBindingRecord,
+    PolicyRecord,
+    PolicyStatementRecord,
+)
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.errors import NotFoundError, PolicyDeniedError
+
+
+@dataclass(frozen=True, slots=True)
+class BindPolicyInput:
+    """Parameters for creating a 3-tuple (subject, policy, resource_scope) binding."""
+
+    subject_id: str
+    policy_id: str
+    binding_kind: BindingKind
+    actor_id: str
+    resource_scope: str = "*"
+    reason: str = ""
+    expires_at_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyServiceHooks:
+    """Optional audit, clock, and id generator hooks for PolicyService."""
+
+    audit: AuditService | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
+
+
+def is_board_actor(actor_id: str, config: RuntimeConfig) -> bool:
+    """Return True iff actor_id is listed in RuntimeConfig company.admin_ids."""
+    return actor_id in config.company.admin_ids
+
+
+def load_resolved_bindings(
+    uow: UnitOfWork, subject_id: str, *, now_ns: int
+) -> list[ResolvedBinding]:
+    """Load all active bindings for subject_id paired with their normalized statements."""
+    bindings = uow.policies.list_active_bindings(subject_id, now_ns=now_ns)
+    resolved: list[ResolvedBinding] = []
+    for binding in bindings:
+        stmts = tuple(uow.policies.list_statements(binding.policy_id))
+        resolved.append(ResolvedBinding(binding=binding, statements=stmts))
+    return resolved
+
+
+class PolicyService:
+    """Stateful Company OS authorization & policy lifecycle manager (zero role enums)."""
+
+    def __init__(
+        self,
+        *,
+        state: StateStore,
+        config_provider: Callable[[], RuntimeConfig],
+        hooks: PolicyServiceHooks | None = None,
+    ) -> None:
+        h = hooks or PolicyServiceHooks()
+        self._state = state
+        self._config_provider = config_provider
+        self._audit = h.audit
+        self._clock: Clock = h.clock or SystemClock()
+        self._ids: IdGenerator = h.ids or UuidIdGenerator()
+
+    def authorize(
+        self,
+        *,
+        actor_id: str,
+        action: str,
+        resource: str = "*",
+        context: Mapping[str, Any] | None = None,
+        shift_id: str | None = None,
+        record_audit: bool = False,
+    ) -> AccessDecision:
+        """Evaluate authorization for actor_id; Board admins pass, employees run 5-step engine."""
+        cfg = self._config_provider()
+        if is_board_actor(actor_id, cfg):
+            decision = AccessDecision(allowed=True, reason_code="board_admin")
+        else:
+            now_ns = self._clock.now_ns()
+            with self._state.begin_read() as ro:
+                resolved = load_resolved_bindings(ro, actor_id, now_ns=now_ns)
+            decision = evaluate_access(
+                AccessRequest(
+                    subject_id=actor_id,
+                    action=action,
+                    resource=resource,
+                    context=context or {},
+                ),
+                resolved,
+                company_denied_actions=cfg.company.denied_actions,
+                now_ns=now_ns,
+            )
+        if record_audit and self._audit is not None:
+            self._audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action=action,
+                    resource=resource,
+                    outcome="allowed" if decision.allowed else "denied",
+                    reason_code=decision.reason_code,
+                    shift_id=shift_id,
+                )
+            )
+        return decision
+
+    def require_allowed(
+        self,
+        *,
+        actor_id: str,
+        action: str,
+        resource: str = "*",
+        context: Mapping[str, Any] | None = None,
+        shift_id: str | None = None,
+    ) -> AccessDecision:
+        """Evaluate and raise PolicyDeniedError (403) when denied."""
+        decision = self.authorize(
+            actor_id=actor_id,
+            action=action,
+            resource=resource,
+            context=context,
+            shift_id=shift_id,
+            record_audit=True,
+        )
+        if not decision.allowed:
+            raise PolicyDeniedError(
+                f"Actor '{actor_id}' denied '{action}' on '{resource}' ({decision.reason_code}).",
+                hint="Inspect active policy bindings or request scoped delegation from Board.",
+            )
+        return decision
+
+    def filter_authorized_actions(
+        self, actor_id: str, candidate_actions: Sequence[str]
+    ) -> list[str]:
+        """Partial evaluation removing unauthorized actions before LLM discovery (REQ-AUTH-05)."""
+        cfg = self._config_provider()
+        if is_board_actor(actor_id, cfg):
+            return list(candidate_actions)
+        now_ns = self._clock.now_ns()
+        with self._state.begin_read() as ro:
+            resolved = load_resolved_bindings(ro, actor_id, now_ns=now_ns)
+        return [
+            act
+            for act in candidate_actions
+            if can_action_possibly_be_allowed(
+                act,
+                resolved,
+                company_denied_actions=cfg.company.denied_actions,
+                now_ns=now_ns,
+            )
+        ]
+
+    def upsert_policy(
+        self,
+        *,
+        name: str,
+        description: str,
+        statements: Sequence[PolicyStatementRecord],
+        actor_id: str,
+        expected_version: int | None = None,
+        policy_id: str | None = None,
+    ) -> PolicyRecord:
+        """Create or CAS-update a policy document, enforcing non-escalation for non-Board actors."""
+        cfg = self._config_provider()
+        now_ns = self._clock.now_ns()
+        with self._state.begin_write() as uow:
+            if not is_board_actor(actor_id, cfg):
+                delegator = load_resolved_bindings(uow, actor_id, now_ns=now_ns)
+                verify_non_escalating_delegation(
+                    delegator_bindings=delegator,
+                    candidate_statements=statements,
+                    candidate_resource_scope="*",
+                    company_denied_actions=cfg.company.denied_actions,
+                    now_ns=now_ns,
+                )
+            existing = uow.policies.get_policy_by_name(name)
+            pid = existing.policy_id if existing else (policy_id or self._ids.new_id("pol"))
+            normalized = [
+                PolicyStatementRecord(
+                    statement_id=s.statement_id or self._ids.new_id("stmt"),
+                    policy_id=pid,
+                    effect=s.effect,
+                    action_pattern=s.action_pattern,
+                    resource_pattern=s.resource_pattern,
+                    condition_json=s.condition_json,
+                )
+                for s in statements
+            ]
+            rec = PolicyRecord(
+                policy_id=pid,
+                name=name,
+                description=description,
+                version=existing.version if existing else 1,
+                created_by=existing.created_by if existing else actor_id,
+                created_at_ns=existing.created_at_ns if existing else now_ns,
+                updated_at_ns=now_ns,
+            )
+            saved = uow.policies.upsert_policy(rec, normalized, expected_version=expected_version)
+            if self._audit is not None:
+                self._audit.record_in_uow(
+                    uow,
+                    AuditEventInput(
+                        actor_id=actor_id,
+                        action="policy.upsert",
+                        resource=f"policy:{saved.name}",
+                        outcome="allowed",
+                        reason_code="policy_upserted",
+                        metadata={"policy_id": saved.policy_id, "version": saved.version},
+                    ),
+                    now_ns=now_ns,
+                )
+            uow.commit()
+            return saved
+
+    def bind_policy(self, req: BindPolicyInput) -> PolicyBindingRecord:
+        """Bind a policy (grant or boundary) to subject_id with non-escalating check."""
+        cfg = self._config_provider()
+        now_ns = self._clock.now_ns()
+        with self._state.begin_write() as uow:
+            pol = uow.policies.get_policy(req.policy_id)
+            if pol is None:
+                raise NotFoundError(f"Policy '{req.policy_id}' not found.")
+            stmts = uow.policies.list_statements(req.policy_id)
+            if not is_board_actor(req.actor_id, cfg):
+                delegator = load_resolved_bindings(uow, req.actor_id, now_ns=now_ns)
+                verify_non_escalating_delegation(
+                    delegator_bindings=delegator,
+                    candidate_statements=stmts,
+                    candidate_resource_scope=req.resource_scope,
+                    company_denied_actions=cfg.company.denied_actions,
+                    now_ns=now_ns,
+                )
+            binding = PolicyBindingRecord(
+                binding_id=self._ids.new_id("bnd"),
+                subject_id=req.subject_id,
+                policy_id=req.policy_id,
+                binding_kind=req.binding_kind,
+                resource_scope=req.resource_scope,
+                granted_by=req.actor_id,
+                created_at_ns=now_ns,
+                reason=req.reason,
+                expires_at_ns=req.expires_at_ns,
+            )
+            uow.policies.bind_policy(binding)
+            if self._audit is not None:
+                self._audit.record_in_uow(
+                    uow,
+                    AuditEventInput(
+                        actor_id=req.actor_id,
+                        action="policy.binding.manage",
+                        resource=f"subject:{req.subject_id}",
+                        outcome="allowed",
+                        reason_code="binding_created",
+                        metadata={
+                            "binding_id": binding.binding_id,
+                            "policy_id": req.policy_id,
+                            "binding_kind": req.binding_kind,
+                            "resource_scope": req.resource_scope,
+                        },
+                    ),
+                    now_ns=now_ns,
+                )
+            uow.commit()
+            return binding
+
+    def revoke_binding(self, binding_id: str, *, actor_id: str) -> bool:
+        """Revoke an active policy binding and log to audit_log."""
+        now_ns = self._clock.now_ns()
+        with self._state.begin_write() as uow:
+            revoked = uow.policies.revoke_binding(binding_id, revoked_at_ns=now_ns)
+            if self._audit is not None:
+                self._audit.record_in_uow(
+                    uow,
+                    AuditEventInput(
+                        actor_id=actor_id,
+                        action="policy.binding.manage",
+                        resource=f"binding:{binding_id}",
+                        outcome="allowed",
+                        reason_code="binding_revoked" if revoked else "binding_not_found",
+                    ),
+                    now_ns=now_ns,
+                )
+            uow.commit()
+            return revoked

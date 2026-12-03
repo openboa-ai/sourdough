@@ -6,7 +6,6 @@ import os
 import pathlib
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 from collections.abc import Mapping, Sequence
@@ -24,7 +23,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
-from sourdough.runtime.repos.pre_receive import render_pre_receive_hook, touches_tier3_paths
+from sourdough.runtime.repos.pre_receive import install_pre_receive_hook, touches_tier3_paths
 
 
 class LocalGitRepoStore:
@@ -53,12 +52,6 @@ class LocalGitRepoStore:
             capture_output=True,
             check=check,
         )
-
-    def _install_pre_receive_hook(self) -> None:
-        hook_path = self.bare_repo_path / "hooks" / "pre-receive"
-        hook_path.parent.mkdir(parents=True, exist_ok=True)
-        hook_path.write_text(render_pre_receive_hook(sys.executable), encoding="utf-8")
-        os.chmod(hook_path, 0o755)
 
     def _commit_and_push(
         self,
@@ -101,27 +94,41 @@ class LocalGitRepoStore:
                 self.bare_repo_path.mkdir(parents=True, exist_ok=True, mode=0o700)
                 self._git(["init", "--bare", f"--initial-branch={self.default_branch}"])
                 self._git(["config", "http.receivepack", "true"])
-            self._install_pre_receive_hook()
+            install_pre_receive_hook(self.bare_repo_path)
 
             head = self._git(["rev-parse", "--verify", self.default_branch], check=False)
-            if head.returncode == 0:
-                return head.stdout.decode("utf-8").strip()
-
-            files = dict(initial_files or {"CHARTER.md": b"# Company Charter\n"})
+            is_empty = head.returncode != 0
+            files = dict(
+                initial_files or ({"CHARTER.md": b"# Company Charter\n"} if is_empty else {})
+            )
+            if not is_empty:
+                files = {
+                    p: b
+                    for p, b in files.items()
+                    if self._git(
+                        ["cat-file", "-e", f"{self.default_branch}:{p.lstrip('/')}"], check=False
+                    ).returncode
+                    != 0
+                }
+                if not files:
+                    return head.stdout.decode("utf-8").strip()
             with tempfile.TemporaryDirectory() as tmp:
                 wt = pathlib.Path(tmp) / "init"
                 self._git(["clone", str(self.bare_repo_path), str(wt)], cwd=pathlib.Path(tmp))
-                self._git(["checkout", "-b", self.default_branch], cwd=wt)
+                branch_cmd = ["-b", self.default_branch] if is_empty else [self.default_branch]
+                self._git(["checkout", *branch_cmd], cwd=wt)
                 for rel_path, content in sorted(files.items()):
                     dest = wt / rel_path
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(content)
                 self._git(["add", "."], cwd=wt)
+                msg = (
+                    "chore(repo): initialize company repository"
+                    if is_empty
+                    else "chore(repo): seed missing files"
+                )
                 return self._commit_and_push(
-                    wt,
-                    author_name=author_name,
-                    author_email=author_email,
-                    message="chore(repo): initialize company repository",
+                    wt, author_name=author_name, author_email=author_email, message=msg
                 )
 
     def list_files(self, *, ref: str = "main", prefix: str = "") -> Sequence[RepoFileEntry]:
@@ -261,22 +268,18 @@ class LocalGitRepoStore:
                 ["clone", "--branch", self.default_branch, str(self.bare_repo_path), str(wt)],
                 cwd=pathlib.Path(tmp),
             )
-            merge = self._git(
-                [
-                    "-c",
-                    f"user.name={request.actor_id}",
-                    "-c",
-                    "user.email=reviewer@sourdough.local",
-                    "merge",
-                    "--no-ff",
-                    f"origin/{request.branch}",
-                    "-m",
-                    request.title or f"merge: {request.branch}",
-                ],
-                cwd=wt,
-                check=False,
-            )
-            if merge.returncode != 0:
+            merge_cmd = [
+                "-c",
+                f"user.name={request.actor_id}",
+                "-c",
+                "user.email=reviewer@sourdough.local",
+                "merge",
+                "--no-ff",
+                f"origin/{request.branch}",
+                "-m",
+                request.title or f"merge: {request.branch}",
+            ]
+            if self._git(merge_cmd, cwd=wt, check=False).returncode != 0:
                 raise PreconditionFailedError(
                     f"Merge conflict merging '{request.branch}' into '{self.default_branch}'.",
                     hint="Rebase the feature branch onto main before retrying company.publish.",
@@ -288,9 +291,5 @@ class LocalGitRepoStore:
             )
             sha = self._git(["rev-parse", "HEAD"], cwd=wt).stdout.decode("utf-8").strip()
             return PublishResult(
-                status="merged",
-                branch=request.branch,
-                base_branch=self.default_branch,
-                commit_sha=sha,
-                changed_files=changed_files,
+                "merged", request.branch, self.default_branch, sha, None, changed_files
             )

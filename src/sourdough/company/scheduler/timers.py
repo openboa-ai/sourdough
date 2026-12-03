@@ -1,0 +1,194 @@
+"""TimerScheduler delegating cron/DST to croniter & publishing timer.due to EventTransport."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from croniter import croniter
+
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.proxy import PauseGuard
+from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state_models import TimerKind, TimerRecord, TimerStatus
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.errors import ValidationFailedError
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleTimerInput:
+    """Parameters for creating or updating a durable Timer."""
+
+    agent_id: str
+    kind: TimerKind
+    label: str
+    actor_id: str
+    due_at_ns: int | None = None
+    cron_expr: str | None = None
+    interval_ns: int | None = None
+    timezone: str = "UTC"
+    payload: Mapping[str, Any] | None = None
+    timer_id: str | None = None
+
+
+def _load_timezone(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValidationFailedError(f"Unknown IANA timezone '{tz_name}'.") from exc
+
+
+def compute_next_cron_ns(cron_expr: str, tz_name: str, *, after_ns: int) -> int:
+    """Compute next cron occurrence strictly after after_ns using croniter (DST-aware)."""
+    if not croniter.is_valid(cron_expr):
+        raise ValidationFailedError(f"Invalid cron expression '{cron_expr}'.")
+    tz = _load_timezone(tz_name)
+    base_dt = datetime.datetime.fromtimestamp(after_ns / 1_000_000_000, tz=tz)
+    nxt_dt = croniter(cron_expr, base_dt).get_next(datetime.datetime)
+    return int(nxt_dt.timestamp() * 1_000_000_000)
+
+
+def compute_next_interval_ns(due_at_ns: int, interval_ns: int, *, after_ns: int) -> int:
+    """Advance an interval timer past after_ns, coalescing any missed periods into 1 step."""
+    if interval_ns <= 0:
+        raise ValidationFailedError("interval_ns must be positive.")
+    if due_at_ns > after_ns:
+        return due_at_ns
+    missed = (after_ns - due_at_ns) // interval_ns + 1
+    return due_at_ns + missed * interval_ns
+
+
+class TimerScheduler:
+    """Durable timer evaluator publishing timer.due strictly to Port 5 EventTransport."""
+
+    def __init__(
+        self,
+        *,
+        state: StateStore,
+        transport: EventTransport,
+        pause_guard: PauseGuard | None = None,
+        clock: Clock | None = None,
+        ids: IdGenerator | None = None,
+    ) -> None:
+        self._state = state
+        self._transport = transport
+        self._pause_guard = pause_guard
+        self._clock: Clock = clock or SystemClock()
+        self._ids: IdGenerator = ids or UuidIdGenerator()
+
+    def create_timer(self, req: ScheduleTimerInput) -> TimerRecord:
+        """Validate schedule invariants and persist a durable TimerRecord."""
+        now_ns = self._clock.now_ns()
+        _load_timezone(req.timezone)
+        if req.kind == "once":
+            if req.cron_expr is not None or req.interval_ns is not None:
+                raise ValidationFailedError("One-shot timer cannot specify cron_expr/interval_ns.")
+            due_ns = req.due_at_ns if req.due_at_ns is not None else now_ns
+        else:
+            if bool(req.cron_expr) == bool(req.interval_ns):
+                raise ValidationFailedError(
+                    "Recurring timer MUST specify exactly one of cron_expr or interval_ns."
+                )
+            if req.cron_expr is not None:
+                due_ns = (
+                    req.due_at_ns
+                    if req.due_at_ns is not None
+                    else compute_next_cron_ns(req.cron_expr, req.timezone, after_ns=now_ns)
+                )
+                if not croniter.is_valid(req.cron_expr):
+                    raise ValidationFailedError(f"Invalid cron expression '{req.cron_expr}'.")
+            else:
+                assert req.interval_ns is not None
+                if req.interval_ns <= 0:
+                    raise ValidationFailedError("interval_ns must be > 0.")
+                due_ns = req.due_at_ns if req.due_at_ns is not None else now_ns + req.interval_ns
+
+        record = TimerRecord(
+            timer_id=req.timer_id or self._ids.new_id("tmr"),
+            agent_id=req.agent_id,
+            kind=req.kind,
+            label=req.label.strip() or "timer",
+            due_at_ns=due_ns,
+            timezone=req.timezone,
+            payload_json=json.dumps(dict(req.payload or {}), sort_keys=True, ensure_ascii=False),
+            status="active",
+            fire_count=0,
+            created_by=req.actor_id,
+            created_at_ns=now_ns,
+            updated_at_ns=now_ns,
+            cron_expr=req.cron_expr,
+            interval_ns=req.interval_ns,
+        )
+        with self._state.begin_write() as uow:
+            uow.scheduler.upsert_timer(record)
+            uow.commit()
+        return record
+
+    async def tick(self, *, limit: int = 50) -> list[EventEnvelope]:
+        """Fire due timers via EventTransport; coalesce missed recurring intervals after Pause."""
+        if self._pause_guard is not None and self._pause_guard.is_paused() is not None:
+            return []
+        now_ns = self._clock.now_ns()
+        to_emit: list[EventEnvelope] = []
+
+        with self._state.begin_write() as uow:
+            due = uow.scheduler.list_due_timers(now_ns=now_ns, limit=limit)
+            for timer in due:
+                if (
+                    self._pause_guard is not None
+                    and self._pause_guard.is_paused(agent_id=timer.agent_id) is not None
+                ):
+                    continue
+                next_count = timer.fire_count + 1
+                next_status: TimerStatus = "done" if timer.kind == "once" else "active"
+                if timer.kind == "once":
+                    next_due = timer.due_at_ns
+                elif timer.cron_expr is not None:
+                    # Coalesce any missed ticks during downtime/Pause to next future fire time.
+                    next_due = compute_next_cron_ns(
+                        timer.cron_expr, timer.timezone, after_ns=now_ns
+                    )
+                else:
+                    assert timer.interval_ns is not None
+                    next_due = compute_next_interval_ns(
+                        timer.due_at_ns, timer.interval_ns, after_ns=now_ns
+                    )
+                uow.scheduler.update_timer_schedule(
+                    timer.timer_id,
+                    due_at_ns=next_due,
+                    status=next_status,
+                    fire_count=next_count,
+                    updated_at_ns=now_ns,
+                )
+                try:
+                    raw_payload = json.loads(timer.payload_json)
+                except json.JSONDecodeError:
+                    raw_payload = {}
+                to_emit.append(
+                    EventEnvelope(
+                        event_id=self._ids.new_id("ev"),
+                        topic="timer.due",
+                        source="core.scheduler",
+                        actor_id="system",
+                        resource_ref=f"timer:{timer.timer_id}",
+                        target_ids=(timer.agent_id,),
+                        dedupe_key=f"timer:{timer.timer_id}:{next_count}",
+                        occurred_at_ns=now_ns,
+                        payload={
+                            "timer_id": timer.timer_id,
+                            "label": timer.label,
+                            "fire_count": next_count,
+                            "data": raw_payload,
+                        },
+                    )
+                )
+            uow.commit()
+
+        # Publish strictly outside the SQL write transaction (implementation-architecture §4).
+        for env in to_emit:
+            await self._transport.publish(env)
+        return to_emit
