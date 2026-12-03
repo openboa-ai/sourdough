@@ -1,0 +1,180 @@
+"""Dual-Listener Control Plane Proxy DIP contracts closing runtime/proxy/ and company/."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+from sourdough.foundation.contracts.state_models import BillingMode
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftPrincipal:
+    """Verified short-lived identity minted for one active Shift."""
+
+    instance_id: str
+    agent_id: str
+    shift_id: str
+    fencing_token: int
+    expires_at_ns: int
+    repo_access: Literal["ro", "rw"] = "rw"
+    agent_dir: str = ""
+    is_consolidation: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ActionDescriptor:
+    """Introspectable action specification served by GET /v1/actions and /v1/actions/{name}."""
+
+    name: str
+    namespace: str
+    summary: str
+    input_schema: Mapping[str, Any]
+    mutating: bool = False
+    supports_dry_run: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ActionCallRequest:
+    """Normalized action invocation entering ActionDispatcher."""
+
+    actor_id: str
+    action: str
+    args: Mapping[str, Any] = field(default_factory=dict)
+    shift_id: str | None = None
+    fencing_token: int | None = None
+    idempotency_key: str | None = None
+    dry_run: bool = False
+    trace_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionCallResult:
+    """Normalized action response returned by ActionDispatcher."""
+
+    action: str
+    data: Mapping[str, Any]
+    trace_id: str = ""
+    truncated: bool = False
+
+
+class ActionDispatcher(Protocol):
+    """Unified 3-method action dispatch Protocol shared by :8000 sandbox_proxy and :8080 admin."""
+
+    async def list_actions(
+        self,
+        actor_id: str,
+        *,
+        query: str | None = None,
+        namespace: str | None = None,
+    ) -> Sequence[ActionDescriptor]: ...
+
+    async def describe_action(self, actor_id: str, action: str) -> ActionDescriptor: ...
+
+    async def call_action(self, request: ActionCallRequest) -> ActionCallResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PauseState:
+    """Active Operational Pause (Kill Switch) entry outside IAM."""
+
+    scope: str
+    reason: str
+    engaged_by: str
+    engaged_at_ns: int
+
+
+class PauseGuard(Protocol):
+    """External kill-switch check invoked by proxy routes before policy or dispatch."""
+
+    def is_paused(
+        self,
+        *,
+        agent_id: str | None = None,
+        connector_name: str | None = None,
+    ) -> PauseState | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class UsageRecordInput:
+    """LLM Proxy shift-level usage summary persisted on shift settlement."""
+
+    agent_id: str
+    shift_id: str
+    provider: str
+    model: str
+    billing_mode: BillingMode
+    request_count: int
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+
+
+class UsageSink(Protocol):
+    """Sink receiving shift-level LLM Proxy token summaries."""
+
+    def record_shift_usage(self, usage: UsageRecordInput) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookDispatchResult:
+    """Result returned by WebhookIngress to :8080 POST /v1/webhooks/{name}."""
+
+    accepted_events: int
+    deduplicated_events: int = 0
+
+
+class WebhookIngress(Protocol):
+    """Inbound signed webhook bridge from :8080 admin_ingress to ConnectorService."""
+
+    async def handle_webhook(
+        self,
+        connector_name: str,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+        received_at_ns: int,
+    ) -> WebhookDispatchResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class AdminSseEvent:
+    """Server-Sent Event emitted on :8080 GET /v1/admin/events/stream."""
+
+    event_id: str
+    event_type: str
+    data: Mapping[str, Any]
+
+
+class AdminHandler(Protocol):
+    """DIP boundary implemented by company/admin/ and exposed by :8080 admin_ingress."""
+
+    async def health(self) -> Mapping[str, Any]: ...
+
+    async def status(self) -> Mapping[str, Any]: ...
+
+    async def get_config(self) -> Mapping[str, Any]: ...
+
+    async def patch_config(
+        self,
+        patch: Mapping[str, Any],
+        *,
+        base_hash: str,
+        replace_paths: Sequence[str] = (),
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...
+
+    async def fetch_connector_view(
+        self,
+        connector_name: str,
+        view_id: str,
+        *,
+        params: Mapping[str, Any],
+        refresh: bool = False,
+    ) -> Mapping[str, Any]: ...
+
+    def stream_events(
+        self, *, last_event_id: str | None = None
+    ) -> AsyncIterator[AdminSseEvent]: ...
