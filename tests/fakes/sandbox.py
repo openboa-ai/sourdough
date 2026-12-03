@@ -160,6 +160,8 @@ class FakeSandboxRuntime:
         self._sandboxes[handle.sandbox_id].written_files[sandbox_path] = content
 
     def _map_arg(self, entry: _SandboxEntry, arg: str) -> str:
+        if arg.startswith(str(self._base_dir.parent)):
+            return arg
         if arg == "/repo" or arg.startswith("/repo/"):
             return str(entry.root_dir / arg.lstrip("/"))
         if arg == "/tmp" or arg.startswith("/tmp/"):

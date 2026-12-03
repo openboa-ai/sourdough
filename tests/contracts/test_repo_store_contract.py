@@ -244,7 +244,7 @@ def test_git_sync_clean_noop_and_non_destructive_conflict_diversion(
     mount = RepoMountSpec(
         mount_path="/repo",
         agent_dir="agents/ceo",
-        proxy_url=str(store.bare_repo_path),
+        proxy_url=store.bare_repo_path.as_uri(),
         branch="main",
     )
     sha0 = sync_repo_in_sandbox(rt, handle, mount, shift_token="tok-123")
