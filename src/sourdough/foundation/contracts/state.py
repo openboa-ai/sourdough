@@ -1,0 +1,303 @@
+"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (20 Core OS tables)."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Protocol
+
+from sourdough.foundation.contracts.state_models import (
+    AgentRecord,
+    AgentStatus,
+    AuditLogRecord,
+    AuditOutcome,
+    BindingKind,
+    ChannelMemberRecord,
+    ChannelRecord,
+    ConnectorOutboxRecord,
+    ConnectorRecord,
+    EventSubscriptionRecord,
+    InboxItemRecord,
+    LedgerAccountRecord,
+    LedgerEntryRecord,
+    LedgerTransactionRecord,
+    LedgerTxStatus,
+    MessageRecord,
+    OutboxState,
+    PolicyBindingRecord,
+    PolicyRecord,
+    PolicyStatementRecord,
+    ShiftRecord,
+    ShiftStatus,
+    TimerRecord,
+    TimerStatus,
+    UsageRecord,
+    WorkDependencyRecord,
+    WorkItemRecord,
+    WorkStatus,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedAccountBalance:
+    """Non-authoritative balance aggregated from immutable ledger_entries."""
+
+    account_id: str
+    code: str
+    currency: str
+    minor_exponent: int
+    posted_debit_minor: int
+    posted_credit_minor: int
+    pending_debit_minor: int
+    pending_credit_minor: int
+
+
+class AgentStore(Protocol):
+    def get(self, agent_id: str) -> AgentRecord | None: ...
+    def list(self, *, status: AgentStatus | None = None) -> Sequence[AgentRecord]: ...
+    def insert(self, record: AgentRecord) -> None: ...
+    def update_profile_and_mission(
+        self,
+        agent_id: str,
+        *,
+        execution_profile_ref: str,
+        mission: str,
+    ) -> AgentRecord: ...
+    def bump_fencing_token(self, agent_id: str) -> int: ...
+    def retire(self, agent_id: str, *, retired_at_ns: int) -> AgentRecord: ...
+
+
+class PolicyStore(Protocol):
+    def get_policy(self, policy_id: str) -> PolicyRecord | None: ...
+    def get_policy_by_name(self, name: str) -> PolicyRecord | None: ...
+    def list_policies(self) -> Sequence[PolicyRecord]: ...
+    def list_statements(self, policy_id: str) -> Sequence[PolicyStatementRecord]: ...
+    def upsert_policy(
+        self,
+        policy: PolicyRecord,
+        statements: Sequence[PolicyStatementRecord],
+        *,
+        expected_version: int | None = None,
+    ) -> PolicyRecord: ...
+    def list_active_bindings(
+        self,
+        subject_id: str,
+        *,
+        now_ns: int,
+        binding_kind: BindingKind | None = None,
+    ) -> Sequence[PolicyBindingRecord]: ...
+    def bind_policy(self, binding: PolicyBindingRecord) -> None: ...
+    def revoke_binding(self, binding_id: str, *, revoked_at_ns: int) -> bool: ...
+
+
+class SchedulerStore(Protocol):
+    def upsert_subscription(self, sub: EventSubscriptionRecord) -> None: ...
+    def delete_subscription(self, agent_id: str, label: str) -> bool: ...
+    def list_subscriptions(
+        self, *, agent_id: str | None = None, enabled_only: bool = True
+    ) -> Sequence[EventSubscriptionRecord]: ...
+    def upsert_timer(self, timer: TimerRecord) -> None: ...
+    def list_due_timers(self, *, now_ns: int, limit: int = 50) -> Sequence[TimerRecord]: ...
+    def update_timer_schedule(
+        self,
+        timer_id: str,
+        *,
+        due_at_ns: int,
+        status: TimerStatus,
+        fire_count: int,
+        updated_at_ns: int,
+    ) -> None: ...
+    def enqueue_inbox_idempotent(self, item: InboxItemRecord) -> bool: ...
+    def claim_next_batch(
+        self,
+        agent_id: str,
+        *,
+        shift_id: str,
+        now_ns: int,
+        lease_expires_at_ns: int,
+        max_batch_size: int,
+    ) -> tuple[int, Sequence[InboxItemRecord]]: ...
+    def settle_inbox_shift(
+        self,
+        shift_id: str,
+        *,
+        final_state: Literal["done", "queued", "dead_letter"],
+        updated_at_ns: int,
+        next_attempt_at_ns: int | None = None,
+        last_error: str | None = None,
+    ) -> int: ...
+    def insert_shift(self, shift: ShiftRecord) -> None: ...
+    def finish_shift(
+        self,
+        shift_id: str,
+        *,
+        status: ShiftStatus,
+        finished_at_ns: int,
+        repo_after_sha: str | None = None,
+        error_code: str | None = None,
+    ) -> None: ...
+    def reclaim_expired_shifts(self, *, now_ns: int) -> Sequence[str]: ...
+
+
+class CollabStore(Protocol):
+    def create_channel(self, channel: ChannelRecord) -> None: ...
+    def get_channel(self, channel_id: str) -> ChannelRecord | None: ...
+    def get_channel_by_name(self, name: str) -> ChannelRecord | None: ...
+    def list_channels(self, *, member_id: str | None = None) -> Sequence[ChannelRecord]: ...
+    def add_member(self, member: ChannelMemberRecord) -> None: ...
+    def list_members(self, channel_id: str) -> Sequence[ChannelMemberRecord]: ...
+    def advance_read_cursor(
+        self, channel_id: str, member_id: str, *, last_read_message_id: int, updated_at_ns: int
+    ) -> None: ...
+    def post_message(self, message: MessageRecord) -> MessageRecord: ...
+    def list_unread_messages(
+        self, channel_id: str, member_id: str, *, limit: int = 20
+    ) -> Sequence[MessageRecord]: ...
+    def list_thread_messages(
+        self, thread_root_id: int, *, limit: int = 50
+    ) -> Sequence[MessageRecord]: ...
+    def create_work_item(self, item: WorkItemRecord) -> WorkItemRecord: ...
+    def get_work_item(self, work_id: str) -> WorkItemRecord | None: ...
+    def list_work_items(
+        self, *, status: WorkStatus | None = None, assignee_id: str | None = None, limit: int = 20
+    ) -> Sequence[WorkItemRecord]: ...
+    def update_work_item_cas(
+        self, item: WorkItemRecord, *, expected_version: int
+    ) -> WorkItemRecord: ...
+    def add_dependency(self, edge: WorkDependencyRecord) -> None: ...
+    def list_blockers(self, work_id: str) -> Sequence[str]: ...
+    def list_dependents(self, blocked_by_work_id: str) -> Sequence[str]: ...
+
+
+class ConnectorStore(Protocol):
+    def upsert_connector(self, record: ConnectorRecord) -> None: ...
+    def get_connector(self, name: str) -> ConnectorRecord | None: ...
+    def list_connectors(self) -> Sequence[ConnectorRecord]: ...
+    def delete_connector(self, name: str) -> bool: ...
+    def prepare_outbox(self, record: ConnectorOutboxRecord) -> ConnectorOutboxRecord: ...
+    def get_outbox_by_key(self, idempotency_key: str) -> ConnectorOutboxRecord | None: ...
+    def update_outbox_state(
+        self,
+        outbox_id: str,
+        *,
+        state: OutboxState,
+        updated_at_ns: int,
+        external_ref_id: str | None = None,
+        receipt_redacted_json: str | None = None,
+        error_code: str | None = None,
+    ) -> None: ...
+    def list_outbox(
+        self, *, states: Sequence[OutboxState] | None = None, limit: int = 50
+    ) -> Sequence[ConnectorOutboxRecord]: ...
+
+
+class AuditStore(Protocol):
+    """Strictly append-only security audit store (MUST NOT expose UPDATE or DELETE)."""
+
+    def append(self, record: AuditLogRecord) -> None: ...
+    def list_entries(
+        self,
+        *,
+        actor_id: str | None = None,
+        outcome: AuditOutcome | None = None,
+        trace_id: str | None = None,
+        limit: int = 50,
+    ) -> Sequence[AuditLogRecord]: ...
+
+
+class LedgerStore(Protocol):
+    """Corporate General Ledger & AI Usage store (entries and posted txs are immutable)."""
+
+    def create_account(self, account: LedgerAccountRecord) -> None: ...
+    def get_account_by_code(self, code: str) -> LedgerAccountRecord | None: ...
+    def list_accounts(self) -> Sequence[LedgerAccountRecord]: ...
+    def post_transaction(
+        self, tx: LedgerTransactionRecord, entries: Sequence[LedgerEntryRecord]
+    ) -> LedgerTransactionRecord: ...
+    def transition_pending_transaction(
+        self,
+        tx_id: str,
+        *,
+        new_status: Literal["posted", "voided"],
+        at_ns: int,
+    ) -> LedgerTransactionRecord: ...
+    def get_transaction_by_key(self, idempotency_key: str) -> LedgerTransactionRecord | None: ...
+    def list_transactions(
+        self, *, status: LedgerTxStatus | None = None, limit: int = 50
+    ) -> Sequence[LedgerTransactionRecord]: ...
+    def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]: ...
+    def compute_balances(self) -> Sequence[DerivedAccountBalance]: ...
+    def record_usage(self, usage: UsageRecord) -> bool: ...
+    def list_usage(
+        self, *, agent_id: str | None = None, limit: int = 50
+    ) -> Sequence[UsageRecord]: ...
+
+
+class UnitOfWork(Protocol):
+    """Transactional unit of work composing all 7 bounded-context Stores."""
+
+    agents: AgentStore
+    policies: PolicyStore
+    scheduler: SchedulerStore
+    collab: CollabStore
+    connectors: ConnectorStore
+    audit: AuditStore
+    ledger: LedgerStore
+
+    def __enter__(self) -> UnitOfWork: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
+
+
+class StateStore(Protocol):
+    """Port 3 factory opening write transactions and isolated read-only sessions."""
+
+    backend_name: str
+
+    def begin_write(self) -> UnitOfWork: ...
+    def begin_read(self) -> UnitOfWork: ...
+    def close(self) -> None: ...
+
+
+# Re-export Literal for static typing consumers and keep DTO imports accessible.
+from typing import Literal  # noqa: E402
+
+__all__ = [
+    "AgentRecord",
+    "AgentStore",
+    "AuditLogRecord",
+    "AuditStore",
+    "ChannelMemberRecord",
+    "ChannelRecord",
+    "CollabStore",
+    "ConnectorOutboxRecord",
+    "ConnectorRecord",
+    "ConnectorStore",
+    "DerivedAccountBalance",
+    "EventSubscriptionRecord",
+    "InboxItemRecord",
+    "LedgerAccountRecord",
+    "LedgerEntryRecord",
+    "LedgerStore",
+    "LedgerTransactionRecord",
+    "MessageRecord",
+    "PolicyBindingRecord",
+    "PolicyRecord",
+    "PolicyStatementRecord",
+    "PolicyStore",
+    "SchedulerStore",
+    "ShiftRecord",
+    "StateStore",
+    "TimerRecord",
+    "UnitOfWork",
+    "UsageRecord",
+    "WorkDependencyRecord",
+    "WorkItemRecord",
+]

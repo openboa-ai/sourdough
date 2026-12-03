@@ -1,0 +1,120 @@
+"""Port 2: Single-repo RepoStore contract (LocalGit default | GitHub swappable)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamAuth:
+    """Plane 1-only upstream Git credential payload (MUST NEVER cross into Plane 2)."""
+
+    remote_url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+    expires_at_ns: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFileEntry:
+    """Metadata for a single path inside the company repository."""
+
+    path: str
+    kind: Literal["file", "dir"]
+    size_bytes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RepoCommit:
+    """Immutable Git commit summary returned by RepoStore.log()."""
+
+    sha: str
+    author_name: str
+    author_email: str
+    timestamp_ns: int
+    subject: str
+
+
+@dataclass(frozen=True, slots=True)
+class PublishRequest:
+    """Request to propose or merge a shared company feature branch (`work/<id>/<slug>`)."""
+
+    mode: Literal["propose", "merge"]
+    branch: str
+    actor_id: str
+    title: str = ""
+    body: str = ""
+    work_id: str | None = None
+    dry_run: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PublishResult:
+    """Outcome of a RepoStore.publish_change() invocation."""
+
+    status: Literal["proposed", "merged", "dry_run"]
+    branch: str
+    base_branch: str = "main"
+    commit_sha: str | None = None
+    pr_url: str | None = None
+    changed_files: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PreReceiveDecision:
+    """Pure policy decision for Plane 1 native Git pre-receive validation."""
+
+    allowed: bool
+    reason: str = ""
+    hint: str = ""
+    divert_branch: str | None = None
+
+
+class RepoStore(Protocol):
+    """Port 2: Single company Git repository contract (9 methods; zero host mounts in Plane 2)."""
+
+    backend_name: str
+
+    def is_available(self) -> tuple[bool, str | None]: ...
+
+    def ensure_repo(
+        self,
+        *,
+        initial_files: Mapping[str, bytes] | None = None,
+        author_name: str = "Sourdough Control Plane",
+        author_email: str = "system@sourdough.local",
+    ) -> str: ...
+
+    def resolve_upstream_auth(self) -> UpstreamAuth | None: ...
+
+    def list_files(
+        self,
+        *,
+        ref: str = "main",
+        prefix: str = "",
+    ) -> Sequence[RepoFileEntry]: ...
+
+    def read_file(self, path: str, *, ref: str = "main") -> bytes: ...
+
+    def log(
+        self,
+        *,
+        ref: str = "main",
+        path: str = "",
+        limit: int = 20,
+    ) -> Sequence[RepoCommit]: ...
+
+    def diff(self, base_ref: str, head_ref: str, *, path: str = "") -> str: ...
+
+    def rollback(
+        self,
+        *,
+        path_prefix: str,
+        target_sha: str,
+        actor_name: str,
+        actor_email: str,
+        reason: str = "",
+    ) -> str: ...
+
+    def publish_change(self, request: PublishRequest) -> PublishResult: ...

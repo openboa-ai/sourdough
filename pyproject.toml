@@ -5,4 +5,99 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sourdough"
 version = "0.1.0"
+description = "Autonomous operating system for AI-staffed organizations."
+readme = "README.md"
 requires-python = ">=3.14"
+dependencies = [
+    "starlette>=1.0,<2",
+    "pydantic>=2.10,<3",
+    "httpx>=0.28,<1",
+    "uvicorn>=0.55.0,<1",
+    "sqlalchemy>=2.0,<3",
+    "alembic>=1.14,<2",
+    "croniter>=6.0,<8",
+    "structlog>=25.1,<27",
+    "opentelemetry-api>=1.30,<2",
+]
+
+[project.optional-dependencies]
+openshell = ["openshell>=0.1.11,<1"]
+docker = ["docker>=7.2.0,<8"]
+github = ["githubkit>=0.17.1,<1"]
+mcp = ["mcp>=2.3.0,<3"]
+postgres = ["psycopg[binary]>=3.2,<4"]
+nats = ["nats-py>=2.9,<3"]
+otel = [
+    "opentelemetry-sdk>=1.30,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.30,<2",
+]
+all = [
+    "sourdough[openshell,docker,github,mcp,postgres,nats,otel]",
+]
+dev = [
+    "ruff>=0.17.0,<1",
+    "mypy>=2.0,<3",
+    "pytest>=9.0,<10",
+    "pytest-asyncio>=1.0,<2",
+    "hypothesis>=6.100,<7",
+    "types-croniter>=6.0",
+]
+
+[project.scripts]
+sd = "sourdough.sdk.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+sourdough = ["py.typed"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "TRY",
+    "RUF",
+    "T20",
+    "C901",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+]
+ignore = [
+    "TRY003",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 10
+max-args = 6
+max-statements = 40
+
+[tool.ruff.lint.per-file-ignores]
+"src/sourdough/sdk/cli.py" = ["T20"]
+"src/sourdough/cli.py" = ["T20"]
+"tests/**/*.py" = ["PLR0913"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
