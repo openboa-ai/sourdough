@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "description": "Role-free Day-0 Founding Pair (Executive + Finance/Accounting Separation of Duties, ADR-21).",
+  "ledger_accounts": [
+    {"code": "asset:cash:operating", "name": "Operating Cash", "account_type": "asset", "currency": "USD", "minor_exponent": 6},
+    {"code": "liability:accounts_payable", "name": "Accounts Payable", "account_type": "liability", "currency": "USD", "minor_exponent": 6},
+    {"code": "equity:capital", "name": "Paid-in Capital", "account_type": "equity", "currency": "USD", "minor_exponent": 6},
+    {"code": "revenue:operations", "name": "Operating Revenue", "account_type": "revenue", "currency": "USD", "minor_exponent": 6},
+    {"code": "expense:ai:api_usage", "name": "AI API Usage Expense", "account_type": "expense", "currency": "USD", "minor_exponent": 6},
+    {"code": "expense:ai:subscription", "name": "AI Subscription Expense", "account_type": "expense", "currency": "USD", "minor_exponent": 6},
+    {"code": "expense:external:fees", "name": "External Service Fees", "account_type": "expense", "currency": "USD", "minor_exponent": 6}
+  ],
+  "channels": [
+    {"name": "general", "kind": "public", "topic": "Company-wide coordination and Board updates."},
+    {"name": "finance", "kind": "public", "topic": "Financial reconciliation, close reports, and audit alerts."}
+  ],
+  "policies": [
+    {
+      "name": "founding-ceo-boundary",
+      "description": "Executive authority ceiling (strictly excludes ledger.post mutations, ADR-21).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "collab.*"},
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "agent.*"},
+        {"effect": "allow", "action_pattern": "policy.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "ledger.accounts"},
+        {"effect": "allow", "action_pattern": "ledger.transactions"},
+        {"effect": "allow", "action_pattern": "ledger.report"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "founding-finance-boundary",
+      "description": "Finance/Accounting SoD ceiling (zero agent/policy mutations, zero mutating external ops, ADR-21).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "ledger.*"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "collab.*"},
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"}
+      ]
+    }
+  ],
+  "agents": [
+    {
+      "agent_id": "ceo",
+      "display_name": "Executive Lead",
+      "execution_profile_ref": "default",
+      "mission": "Deliver /repo/CHARTER.md: decompose objectives into work_items, hire and delegate specialists within boundary, review outcomes, and report truthfully to Board.",
+      "grant_policies": ["founding-ceo-boundary"],
+      "boundary_policies": ["founding-ceo-boundary"],
+      "subscriptions": [
+        {"label": "sync-conflicts", "topic_pattern": "agent.sync_conflict"},
+        {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"},
+        {"label": "consolidation-flags", "topic_pattern": "agent.consolidation_flagged"}
+      ],
+      "timers": [
+        {"label": "daily-operating-review", "kind": "recurring", "cron_expr": "0 9 * * *", "timezone": "UTC"},
+        {"label": "weekly-consolidation", "kind": "recurring", "cron_expr": "0 3 * * 0", "timezone": "UTC", "payload": {"topic": "memory.consolidation_due"}}
+      ]
+    },
+    {
+      "agent_id": "finance",
+      "display_name": "Finance & Accounting",
+      "execution_profile_ref": "default",
+      "mission": "Maintain balanced double-entry Corporate Ledger, reconcile usage.report, outbox.list, audit.list, and bound read-only external statements, post settled revenues/fees/invoices, and alert anomalies or unreconciled outcome_unknown holds.",
+      "grant_policies": ["founding-finance-boundary"],
+      "boundary_policies": ["founding-finance-boundary"],
+      "subscriptions": [
+        {"label": "financial-settled", "topic_pattern": "connector.*.financial.settled"},
+        {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"}
+      ],
+      "timers": [
+        {"label": "daily-reconciliation", "kind": "recurring", "cron_expr": "0 22 * * *", "timezone": "UTC"},
+        {"label": "weekly-consolidation", "kind": "recurring", "cron_expr": "30 3 * * 0", "timezone": "UTC", "payload": {"topic": "memory.consolidation_due"}}
+      ]
+    }
+  ]
+}

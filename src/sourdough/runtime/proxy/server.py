@@ -23,10 +23,14 @@ from sourdough.runtime.proxy.actions import (
 from sourdough.runtime.proxy.admin import (
     AdminIngressDeps,
     handle_admin_action_call,
+    handle_bootstrap,
     handle_connector_view,
+    handle_export,
     handle_get_config,
     handle_healthz,
     handle_patch_config,
+    handle_pause_engage,
+    handle_pause_resume,
     handle_sse_stream,
     handle_status,
     handle_webhook,
@@ -104,6 +108,26 @@ def create_admin_ingress_app(deps: AdminIngressDeps) -> Starlette:
             "/v1/admin/config",
             functools.partial(handle_patch_config, deps=deps),
             methods=["PATCH"],
+        ),
+        Route(
+            "/v1/admin/bootstrap",
+            functools.partial(handle_bootstrap, deps=deps),
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/admin/export",
+            functools.partial(handle_export, deps=deps),
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/admin/pause",
+            functools.partial(handle_pause_engage, deps=deps),
+            methods=["POST"],
+        ),
+        Route(
+            "/v1/admin/pause/{scope:path}",
+            functools.partial(handle_pause_resume, deps=deps),
+            methods=["DELETE"],
         ),
         Route(
             "/v1/admin/actions/call",

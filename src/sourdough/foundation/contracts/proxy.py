@@ -178,3 +178,21 @@ class AdminHandler(Protocol):
     def stream_events(
         self, *, last_event_id: str | None = None
     ) -> AsyncIterator[AdminSseEvent]: ...
+
+
+class AdminOpsHandler(Protocol):
+    """Operational admin lifecycle routes (bootstrap, export, pause/resume)."""
+
+    async def bootstrap(
+        self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def export_bundle(self) -> Mapping[str, Any]: ...
+
+    async def engage_pause(
+        self, scope: str, *, reason: str, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def resume_pause(
+        self, scope: str, *, reason: str = "", actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...

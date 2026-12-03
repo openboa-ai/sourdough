@@ -6,22 +6,26 @@ import asyncio
 import os
 import pathlib
 import threading
-from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.runner import AgentShiftRunner, GitPushResult
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     ActionGateway,
+    AdminHandlerDeps,
     AgentService,
     AgentServiceHooks,
     AuditService,
+    BootstrapDeps,
+    CompanyAdminHandler,
     CompanyDispatcher,
+    ConnectorService,
+    ConnectorServiceHooks,
     CoreCatalogDeps,
     DispatcherHooks,
     EventRouter,
+    LedgerService,
     MessengerService,
     OperationalPauseService,
     PauseHooks,
@@ -31,9 +35,9 @@ from sourdough.company import (
     WorkBoardService,
     build_core_action_catalog,
 )
+from sourdough.external import discover_connector_adapters
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
-from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import (
     RepoMountSpec,
@@ -41,7 +45,6 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxRuntime,
 )
 from sourdough.foundation.contracts.secrets import SecretStore
-from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry, get_logger
 from sourdough.runtime.events import create_event_transport
@@ -64,74 +67,6 @@ from sourdough.runtime.sandbox import create_sandbox_runtime
 from sourdough.runtime.secrets import create_secret_store
 
 
-class _BasicAdminHandler:
-    """Phase 1A AdminHandler exposing health, status, and CAS config endpoints."""
-
-    def __init__(self, config_mgr: ConfigManager, state: SqlStateStore, repo: RepoStore) -> None:
-        self._cfg = config_mgr
-        self._state = state
-        self._repo = repo
-
-    async def health(self) -> Mapping[str, Any]:
-        return {"ok": True, "service": "sourdough-server"}
-
-    async def status(self) -> Mapping[str, Any]:
-        snap = self._cfg.get()
-        with self._state.begin_read() as ro:
-            agents = ro.agents.list()
-        repo_ok, repo_err = self._repo.is_available()
-        return {
-            "instance_id": snap.config.instance_id,
-            "agent_count": len(agents),
-            "repo_backend": self._repo.backend_name,
-            "repo_available": repo_ok,
-            "repo_error": repo_err,
-        }
-
-    async def get_config(self) -> Mapping[str, Any]:
-        snap = self._cfg.get()
-        return {
-            "config": snap.config.model_dump(mode="json"),
-            "base_hash": snap.base_hash,
-            "json_schema": snap.json_schema,
-            "env_overrides": snap.env_overrides,
-            "backend_health": snap.backend_health,
-        }
-
-    async def patch_config(
-        self,
-        patch: Mapping[str, Any],
-        *,
-        base_hash: str,
-        replace_paths: Sequence[str] = (),
-        actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
-        snap = self._cfg.patch(patch, base_hash=base_hash, replace_paths=replace_paths)
-        return {
-            "config": snap.config.model_dump(mode="json"),
-            "base_hash": snap.base_hash,
-            "env_overrides": snap.env_overrides,
-        }
-
-    async def fetch_connector_view(
-        self,
-        connector_name: str,
-        view_id: str,
-        *,
-        params: Mapping[str, Any],
-        refresh: bool = False,
-    ) -> Mapping[str, Any]:
-        raise NotFoundError(f"Connector view '{connector_name}/{view_id}' is not registered.")
-
-    async def stream_events(
-        self, *, last_event_id: str | None = None
-    ) -> AsyncIterator[AdminSseEvent]:
-        del last_event_id
-        empty: tuple[AdminSseEvent, ...] = ()
-        for ev in empty:
-            yield ev
-
-
 @dataclass
 class ControlPlaneRuntime:
     """Assembled Control Plane runtime wired strictly at the Composition Root."""
@@ -149,6 +84,8 @@ class ControlPlaneRuntime:
     agents: AgentService
     messenger: MessengerService
     work_board: WorkBoardService
+    connectors: ConnectorService
+    ledger: LedgerService
     gateway: ActionGateway
     event_router: EventRouter
     timer_scheduler: TimerScheduler
@@ -209,23 +146,34 @@ def build_control_plane(
             audit=audit,
         ),
     )
-    cfg_provider = lambda: config_mgr.get().config  # noqa: E731
+
+    def _cfg_provider() -> RuntimeConfig:
+        return config_mgr.get().config
+
     policies = PolicyService(
-        state=state, config_provider=cfg_provider, hooks=PolicyServiceHooks(audit=audit)
+        state=state, config_provider=_cfg_provider, hooks=PolicyServiceHooks(audit=audit)
     )
     agents = AgentService(
         state=state,
-        config_provider=cfg_provider,
+        config_provider=_cfg_provider,
         hooks=AgentServiceHooks(repo=repo, revoke_agent_tokens=tokens.revoke_agent, audit=audit),
     )
     event_router = EventRouter(state=state)
     timer_scheduler = TimerScheduler(state=state, transport=events, pause_guard=pause)
     messenger = MessengerService(state=state, transport=events)
     work_board = WorkBoardService(state=state, transport=events)
+    ledger = LedgerService(state=state, config_provider=_cfg_provider)
+    connectors = ConnectorService(
+        state=state,
+        secrets=secrets,
+        transport=events,
+        adapters=discover_connector_adapters(),
+        hooks=ConnectorServiceHooks(audit=audit),
+    )
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
             state=state,
-            config_provider=cfg_provider,
+            config_provider=_cfg_provider,
             repo=repo,
             pause=pause,
             policies=policies,
@@ -235,7 +183,9 @@ def build_control_plane(
             timers=timer_scheduler,
         )
     )
-    gateway = ActionGateway(catalog=catalog, policies=policies, pause=pause)
+    gateway = ActionGateway(
+        catalog=catalog, policies=policies, pause=pause, connector_bridge=connectors
+    )
 
     sessions = JsonlSessionStore(data_dir)
     runner = AgentShiftRunner(
@@ -245,7 +195,7 @@ def build_control_plane(
         git_pull=lambda rt, h, m, tok: sync_repo_in_sandbox(rt, h, m, shift_token=tok),
         git_push=_git_push_adapter,
     )
-    llm_proxy = LlmProxyService(endpoints={}, secret_store=secrets)
+    llm_proxy = LlmProxyService(endpoints={}, secret_store=secrets, usage_sink=ledger)
 
     def _on_shift_settled(shift_id: str) -> None:
         llm_proxy.flush_shift_usage(shift_id)
@@ -253,7 +203,7 @@ def build_control_plane(
 
     company_dispatcher = CompanyDispatcher(
         state=state,
-        config_provider=cfg_provider,
+        config_provider=_cfg_provider,
         runner=runner,
         tokens=tokens,
         hooks=DispatcherHooks(
@@ -265,7 +215,24 @@ def build_control_plane(
 
     bare_path = data_dir / "repo.git"
     write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()
-    admin_handler = _BasicAdminHandler(config_mgr, state, repo)
+    admin_handler = CompanyAdminHandler(
+        AdminHandlerDeps(
+            config_mgr=config_mgr,
+            state=state,
+            repo=repo,
+            pause=pause,
+            connectors=connectors,
+            bootstrap_deps=BootstrapDeps(
+                state=state,
+                repo=repo,
+                policies=policies,
+                agents=agents,
+                messenger=messenger,
+                timers=timer_scheduler,
+                audit=audit,
+            ),
+        )
+    )
 
     sandbox_app = create_sandbox_proxy_app(
         SandboxProxyDeps(
@@ -278,7 +245,14 @@ def build_control_plane(
             default_branch=cfg.repo.default_branch,
         )
     )
-    admin_app = create_admin_ingress_app(AdminIngressDeps(admin=admin_handler, dispatcher=gateway))
+    admin_app = create_admin_ingress_app(
+        AdminIngressDeps(
+            admin=admin_handler,
+            admin_ops=admin_handler,
+            dispatcher=gateway,
+            webhook_ingress=connectors,
+        )
+    )
     server = DualListenerServer(
         sandbox_app=sandbox_app,
         admin_app=admin_app,
@@ -299,6 +273,8 @@ def build_control_plane(
         agents=agents,
         messenger=messenger,
         work_board=work_board,
+        connectors=connectors,
+        ledger=ledger,
         gateway=gateway,
         event_router=event_router,
         timer_scheduler=timer_scheduler,
