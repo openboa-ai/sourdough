@@ -49,10 +49,19 @@ Each work package below maps concrete, single-slice PR deliverables to its autho
 
 ---
 
-## Phase 3 · Optional Board Client UI (`apps/client/`)
+## Phase 3 · Optional Board Client UI (`apps/client/`) & Native Desktop Host (`apps/desktop/`)
 
-- **Governing Spec:** [SPEC.md ADR-07](../SPEC.md#adr-07-headless-control-plane-api-first-presentation-tier-deferred)
-- **Deliverables:** Decoupled SPA consuming `:8080` Admin API & SSE stream (`config.get` / `config.patch` schema-driven settings, `/repo` explorer across `company/` & `agents/`, Ledger P&L / Trial Balance / `usage_records`, and isolated Read-Through external connector widgets under `apps/client/src/external/`).
+### WP-P3.1 · `:8080` Admin Readiness, Live SSE, Repo Audit, Shift Transcripts, Steer & Connector Host
+- **Governing Spec:** [Board Client & `:8080` Observability (`ADR-32`..`ADR-34`, `REQ-UI-03`..`08`)](client-design.md) · [Agent Interface & Admin API §4](interface-design.md#4-8080-admin-api-operator-cli-parity--idempotent-day-0-sourdough-init--export-adr-25) · [External Connectors](connector-design.md)
+- **Deliverables:** `:8080` CORS & optional constant-time `SOURDOUGH_ADMIN_TOKEN` Bearer guard, optional static SPA hosting (`SOURDOUGH_CLIENT_DIST`), `AdminEventHub` live SSE (`/v1/admin/events/stream`, 500-event ring, `Last-Event-ID` replay, 15s heartbeat), `/v1/admin/repos/{files,file,log,diff}` & `POST /v1/admin/repos/agents/{id}/rollback`, `/v1/admin/shifts` & `/v1/admin/shifts/{id}/transcript`, `POST /v1/admin/agents/{id}/steer`, opaque multi-header & HMAC `AuthContext`, shared `src/sourdough/external/webhook_verify.py`, `GET /v1/admin/connectors/catalog`, universal `static_actions()` restart hydration, and `POST /v1/admin/connectors/{name}/reconcile`.
+
+### WP-P3.2 · `apps/client/` React 19 + `@openboa/yogurt` Board Client SPA
+- **Governing Spec:** [Board Client & `:8080` Observability (`ADR-31`, `ADR-34`, `REQ-UI-01`..`10`)](client-design.md) · [SPEC.md ADR-07](../SPEC.md#adr-07-headless-control-plane-api-first-presentation-tier-deferred)
+- **Deliverables:** Decoupled `@openboa/yogurt` (`0.2.0`) + `@ui-sdk/react` SPA with local/remote HTTPS connection manager, Day-0 Founding Wizard, Chairman ↔ Executive `Overview` workspace, 5 transparent autonomous observability workspaces (`Channels`, `Work`, `Team & Repo` with Shift Transcript Drawer & `/repo` Explorer, `Finance`, `Connectors & Settings` with schema-driven `SettingsView`, `audit_log`, `export`, and generic `apps/client/src/external/` `ADR-28` Read-Through widgets), `Cmd+K` palette, Light/Dark toggle, Vitest suite, and live Light/Dark Desktop & Mobile visual verification.
+
+### WP-P3.3 · `apps/desktop/` Attach-First Native SDK Zig WebView Host
+- **Governing Spec:** [Board Client & `:8080` Observability (`ADR-32`, `REQ-UI-01`, `REQ-UI-03`, `REQ-UI-10`)](client-design.md)
+- **Deliverables:** Native SDK (`app.zon`, `build.zig`, `build.zig.zon`, `src/main.zig`, `README.md`) bundling `../client/dist` (`zero://app`, `web_engine = "system"`, strict origin pinning, `restore_state = true`, dev HMR support) verified via `zig build test`, release build, and live attach to a local `:8080` Control Plane.
 
 ---
 
