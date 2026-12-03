@@ -14,26 +14,26 @@ from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.runner import AgentShiftRunner, GitPushResult
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
+    ActionGateway,
     AgentService,
     AgentServiceHooks,
     AuditService,
     CompanyDispatcher,
+    CoreCatalogDeps,
     DispatcherHooks,
     EventRouter,
+    MessengerService,
     OperationalPauseService,
     PauseHooks,
     PolicyService,
     PolicyServiceHooks,
     TimerScheduler,
+    WorkBoardService,
+    build_core_action_catalog,
 )
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
-from sourdough.foundation.contracts.proxy import (
-    ActionCallRequest,
-    ActionCallResult,
-    ActionDescriptor,
-    AdminSseEvent,
-)
+from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import (
     RepoMountSpec,
@@ -62,23 +62,6 @@ from sourdough.runtime.repos import (
 )
 from sourdough.runtime.sandbox import create_sandbox_runtime
 from sourdough.runtime.secrets import create_secret_store
-
-
-class _MinimalActionDispatcher:
-    """Phase 1A baseline ActionDispatcher replaced by full 27-action ActionGateway in Phase 1B."""
-
-    async def list_actions(
-        self, actor_id: str, *, query: str | None = None, namespace: str | None = None
-    ) -> Sequence[ActionDescriptor]:
-        return ()
-
-    async def describe_action(self, actor_id: str, action: str) -> ActionDescriptor:
-        raise NotFoundError(f"Unknown action '{action}'.", hint="Run 'sd actions' to list actions.")
-
-    async def call_action(self, request: ActionCallRequest) -> ActionCallResult:
-        raise NotFoundError(
-            f"Unknown action '{request.action}'.", hint="Run 'sd actions' to list actions."
-        )
 
 
 class _BasicAdminHandler:
@@ -164,6 +147,9 @@ class ControlPlaneRuntime:
     pause: OperationalPauseService
     policies: PolicyService
     agents: AgentService
+    messenger: MessengerService
+    work_board: WorkBoardService
+    gateway: ActionGateway
     event_router: EventRouter
     timer_scheduler: TimerScheduler
     dispatcher: CompanyDispatcher
@@ -234,6 +220,22 @@ def build_control_plane(
     )
     event_router = EventRouter(state=state)
     timer_scheduler = TimerScheduler(state=state, transport=events, pause_guard=pause)
+    messenger = MessengerService(state=state, transport=events)
+    work_board = WorkBoardService(state=state, transport=events)
+    catalog = build_core_action_catalog(
+        CoreCatalogDeps(
+            state=state,
+            config_provider=cfg_provider,
+            repo=repo,
+            pause=pause,
+            policies=policies,
+            agents=agents,
+            messenger=messenger,
+            work_board=work_board,
+            timers=timer_scheduler,
+        )
+    )
+    gateway = ActionGateway(catalog=catalog, policies=policies, pause=pause)
 
     sessions = JsonlSessionStore(data_dir)
     runner = AgentShiftRunner(
@@ -245,8 +247,9 @@ def build_control_plane(
     )
     llm_proxy = LlmProxyService(endpoints={}, secret_store=secrets)
 
-    def _flush_usage(shift_id: str) -> None:
+    def _on_shift_settled(shift_id: str) -> None:
         llm_proxy.flush_shift_usage(shift_id)
+        gateway.clear_shift(shift_id)
 
     company_dispatcher = CompanyDispatcher(
         state=state,
@@ -255,20 +258,19 @@ def build_control_plane(
         tokens=tokens,
         hooks=DispatcherHooks(
             pause_guard=pause,
-            on_shift_settled=_flush_usage,
+            on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance,
         ),
     )
 
     bare_path = data_dir / "repo.git"
     write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()
-    action_dispatcher = _MinimalActionDispatcher()
     admin_handler = _BasicAdminHandler(config_mgr, state, repo)
 
     sandbox_app = create_sandbox_proxy_app(
         SandboxProxyDeps(
             tokens=tokens,
-            dispatcher=action_dispatcher,
+            dispatcher=gateway,
             bare_repo_path=bare_path,
             repo_write_lock=write_lock,
             pause_guard=pause,
@@ -276,9 +278,7 @@ def build_control_plane(
             default_branch=cfg.repo.default_branch,
         )
     )
-    admin_app = create_admin_ingress_app(
-        AdminIngressDeps(admin=admin_handler, dispatcher=action_dispatcher)
-    )
+    admin_app = create_admin_ingress_app(AdminIngressDeps(admin=admin_handler, dispatcher=gateway))
     server = DualListenerServer(
         sandbox_app=sandbox_app,
         admin_app=admin_app,
@@ -297,6 +297,9 @@ def build_control_plane(
         pause=pause,
         policies=policies,
         agents=agents,
+        messenger=messenger,
+        work_board=work_board,
+        gateway=gateway,
         event_router=event_router,
         timer_scheduler=timer_scheduler,
         dispatcher=company_dispatcher,
