@@ -56,7 +56,7 @@ Plane 2 Container Runtime (Ephemeral per Sandbox — Never Committed to /repo Gi
 └── /tmp/
     └── shift_prompt.md                        # Dynamic Suffix: claimed Inbox trigger events + active work_items summary
 
-/repo/ (Single Company Git Repo — main · cwd = /repo/agents/<id> · Cone sparse-checkout UX)
+/repo/ (Single Company Git Repo — main · cwd = /repo/agents/<id> · Plain standard git clone)
 ├── CHARTER.md                                 # Founding mandate (work/<id>/* -> company.publish + Board)
 ├── AGENTS.md                                  # Shared company conventions (work/<id>/* -> independent review)
 ├── .agents/skills/<skill-name>/SKILL.md       # Shared company skills (work/<id>/* -> independent review)

@@ -1,6 +1,6 @@
 # Implementation Architecture
 
-Document Class: **Normative Implementation Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Core OS Zero-Base Design](core-os-design.md) · [Agent Internal Architecture](agent-design.md) · [Agent Interface & Admin API](interface-design.md) · [Architecture Overview](../architecture.md) · [Code Standards](code-standards.md) · [Glossary](../glossary.md)
+Document Class: **Normative Implementation Specification** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [System Specification (`SPEC.md`)](../SPEC.md) · [Core OS Zero-Base Design](core-os-design.md) · [Agent Internal Architecture](agent-design.md) · [Agent Interface & Admin API](interface-design.md) · [External Connectors & Data Sources](connector-design.md) · [Architecture Overview](../architecture.md) · [Code Standards](code-standards.md) · [Glossary](../glossary.md)
 
 This document maps [SPEC.md](../SPEC.md), [core-os-design.md](core-os-design.md), [agent-design.md](agent-design.md), and [interface-design.md](interface-design.md) onto Sourdough's strict Dependency Inversion (DIP) Python package topology, immutable OCI packaging layout (`deploy/`), hash-locked supply-chain dependencies, and storage transaction rules.
 
@@ -63,12 +63,12 @@ sourdough/
 │   │   ├── scheduler/                    # TimerScheduler (croniter), InboxCoordinator (single-shift lock & batching), ShiftTracker
 │   │   ├── gateway.py                    # ActionGateway (ActionDispatcher impl: Pause -> Policy -> Tool-Repeat Guard -> 27 Core actions or ConnectorService, fuzzy hints)
 │   │   ├── handlers/                     # Focused domain action handler modules (27 workflow-consolidated actions; zero monolithic god-files)
-│   │   ├── connectors/                   # ConnectorService (SSRF-enforcing HttpClient, OAuth 2.1 / SecretStore injection, connector_outbox, webhooks, Read-Through views)
+│   │   ├── connectors/                   # ConnectorService (atomic resolve-and-pin SSRF HttpClient, OAuth 2.1, connector_outbox + request_hash, webhooks, bounded LRU+TTL Read-Through cache, untrusted_external framing)
 │   │   ├── dispatcher.py                 # Async shift dispatcher invoking ShiftRunner Protocol + Startup Reconciliation
 │   │   ├── collab/                       # Domain-Neutral Collaboration Layer (channels, channel_members, messages, work_items, work_dependencies)
 │   │   ├── ledger/                       # Corporate General Ledger & AI Usage (ledger_accounts, ledger_transactions, ledger_entries, usage_records, settlement schema)
 │   │   └── admin/                        # AdminHandler impl (RFC 9457, SSE stream, bootstrap/export, config.get/patch, Board action reuse, projections)
-│   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations (mcp.py [extra mcp], http_webhook.py, custom adapters)
+│   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations (mcp.py [extra mcp, SHA-256 pinning], http_webhook.py [lean <=150 LOC], custom adapters)
 │   └── server.py / cli.py                # Tier 2: Single Composition Root (server.py) & thin operator CLI (cli.py talking strictly to :8080 / control.sock)
 ├── templates/founding/                   # External Role-Free Day-0 Starter Bundle (team.yaml + starter CHARTER/AGENTS/agents/{ceo,finance}; never duplicated in live /repo)
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; external widgets under src/external/)
