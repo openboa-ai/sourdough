@@ -28,7 +28,8 @@ import type { RepoFileContent, ShiftTranscript, WorkItem } from "../api/types";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
-  avatarForAgent,
+  agentDisplayName,
+  avatarPropsForAgent,
   formatMinorAmount,
   formatNsDateTime,
   formatNsTime,
@@ -386,33 +387,64 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
     };
   }, [client, shiftId, pushToast]);
 
-  // Aggregate ALL usage records across the Shift (REQ-UI-07)
+  // Aggregate ALL usage records across the Shift (REQ-UI-07, ADR-36)
+  const receipt = transcript?.receipt ?? transcript?.shift.receipt ?? null;
   const usageTotals = useMemo(() => {
     const rows = transcript?.usage ?? [];
-    const input = rows.reduce((sum, u) => sum + u.input_tokens, 0);
-    const output = rows.reduce((sum, u) => sum + u.output_tokens, 0);
-    const cached = rows.reduce((sum, u) => sum + (u.cached_tokens ?? 0), 0);
-    const reasoning = rows.reduce((sum, u) => sum + (u.reasoning_tokens ?? 0), 0);
+    const input = receipt?.input_tokens ?? rows.reduce((sum, u) => sum + u.input_tokens, 0);
+    const output = receipt?.output_tokens ?? rows.reduce((sum, u) => sum + u.output_tokens, 0);
+    const cached = receipt?.cached_tokens ?? rows.reduce((sum, u) => sum + (u.cached_tokens ?? 0), 0);
+    const reasoning =
+      receipt?.reasoning_tokens ?? rows.reduce((sum, u) => sum + (u.reasoning_tokens ?? 0), 0);
+    const peakContext =
+      receipt?.peak_context_tokens ??
+      rows.reduce((mx, u) => Math.max(mx, u.peak_context_tokens ?? 0), 0);
+    const requests =
+      receipt?.llm_requests ?? rows.reduce((sum, u) => sum + (u.request_count ?? 1), 0);
     const apiCost = rows.reduce(
       (sum, u) => sum + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
       0,
     );
     const models = Array.from(new Set(rows.map((u) => `${u.provider}/${u.model}`)));
-    return { count: rows.length, input, output, cached, reasoning, apiCost, models };
-  }, [transcript]);
+    return {
+      count: rows.length,
+      requests,
+      input,
+      output,
+      cached,
+      reasoning,
+      peakContext,
+      apiCost,
+      models,
+    };
+  }, [transcript, receipt]);
 
   const traceEvents: TraceEvent[] = useMemo(() => {
     if (!transcript) return [];
     const evs: TraceEvent[] = [];
-    transcript.session_entries.forEach((s, idx) => {
-      evs.push({
-        id: `sess-${idx}`,
-        index: formatNsTime(s.occurred_at_ns),
-        title: s.kind.replace(/_/g, " "),
-        state: s.kind.includes("fail") || s.kind.includes("error") ? "flagged" : "complete",
-        detail: JSON.stringify(s.data, null, 2),
+    if (receipt && receipt.actions.length > 0) {
+      receipt.actions.forEach((act, idx) => {
+        evs.push({
+          id: `rcp-act-${idx}`,
+          index: `#${idx + 1}`,
+          title: `${act.action}${act.mutating ? " (mutating)" : ""} · ${act.outcome}`,
+          state: act.outcome === "allowed" ? "complete" : "flagged",
+          detail: [act.resource || "*", act.error_code ? `error: ${act.error_code}` : ""]
+            .filter(Boolean)
+            .join(" · "),
+        });
       });
-    });
+    } else {
+      transcript.session_entries.forEach((s, idx) => {
+        evs.push({
+          id: `sess-${idx}`,
+          index: formatNsTime(s.occurred_at_ns),
+          title: s.kind.replace(/_/g, " "),
+          state: s.kind.includes("fail") || s.kind.includes("error") ? "flagged" : "complete",
+          detail: JSON.stringify(s.data, null, 2),
+        });
+      });
+    }
     transcript.audit_entries.forEach((a) => {
       evs.push({
         id: a.audit_id,
@@ -423,7 +455,7 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
       });
     });
     return evs;
-  }, [transcript]);
+  }, [transcript, receipt]);
 
   if (loading) return <Text variant="help">Loading work cycle trace...</Text>;
   if (!transcript) return <EmptyResult empty="Execution trace unavailable." />;
@@ -436,7 +468,7 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
       <Inline justify="between" align="center" gap={12} wrap>
         <Inline gap={12} align="center">
           <AgentAvatar
-            agent={avatarForAgent(transcript.shift.agent_id)}
+            {...avatarPropsForAgent(transcript.shift.agent_id, data.agents)}
             size={34}
             state={transcript.shift.status === "running" ? "working" : "ready"}
           />
@@ -447,10 +479,16 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
               {transcript.shift.finished_at_ns
                 ? ` · Finished ${formatNsDateTime(transcript.shift.finished_at_ns)}`
                 : " · In progress"}
+              {receipt ? ` · scope ${receipt.session_scope} (${receipt.shift_kind})` : ""}
             </Text>
           </Stack>
         </Inline>
         <Inline gap={8} align="center">
+          {receipt?.no_op && (
+            <Badge tone="neutral" dot={false}>
+              NO_OP
+            </Badge>
+          )}
           <Badge tone={st.tone} dot={false}>
             {st.label}
           </Badge>
@@ -464,6 +502,12 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
         </Inline>
       </Inline>
 
+      {receipt?.outcome_summary && (
+        <Notice tone="neutral" title="Shift Receipt Summary">
+          {receipt.outcome_summary}
+        </Notice>
+      )}
+
       {transcript.shift.error_code && (
         <Notice tone="danger" title="Cycle ended with error">
           Error code: {transcript.shift.error_code}
@@ -472,7 +516,7 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
 
       <RecordFacts
         source={usageTotals.models.join(", ") || "No metered LLM calls"}
-        asOf={`${usageTotals.count} usage record(s)`}
+        asOf={`${usageTotals.requests} LLM turn(s) · ${usageTotals.count} record(s)`}
         facts={[
           {
             id: "tokens",
@@ -481,8 +525,8 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
           },
           {
             id: "cached",
-            label: "Cached / Reasoning",
-            value: `${formatTokenCount(usageTotals.cached)} / ${formatTokenCount(usageTotals.reasoning)}`,
+            label: "Cached / Peak Context",
+            value: `${formatTokenCount(usageTotals.cached)} / ${formatTokenCount(usageTotals.peakContext)}`,
           },
           {
             id: "cost",
@@ -491,8 +535,11 @@ function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
           },
           {
             id: "commit",
-            label: "Repository Commit",
-            value: transcript.shift.repo_after_sha?.slice(0, 8) ?? "No commit",
+            label: "Repository Commit / Branches",
+            value:
+              receipt && receipt.branches_pushed.length > 0
+                ? receipt.branches_pushed.join(", ")
+                : transcript.shift.repo_after_sha?.slice(0, 8) ?? "No commit",
           },
         ]}
       />
@@ -684,7 +731,7 @@ function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?: strin
               onValueChange={setSelectedAgentId}
               options={data.agents.map((a) => ({
                 id: a.agent_id,
-                label: `${a.display_name}${a.status === "retired" ? " (Retired)" : ""}`,
+                label: `${agentDisplayName(a)}${a.role ? ` · ${a.role}` : ""}${a.status === "retired" ? " (Retired)" : ""}`,
               }))}
             />
           ) : undefined
@@ -693,7 +740,7 @@ function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?: strin
         {agent ? (
           <Stack gap={16}>
             <RecordFacts
-              source={`${agent.display_name} (${agent.status})`}
+              source={`${agentDisplayName(agent)}${agent.role ? ` · ${agent.role}` : ""} (${agent.status})`}
               asOf="Observed telemetry (post-hoc)"
               facts={[
                 { id: "spend", label: "Observed AI Spend", value: formatMinorAmount(spendStats.myMinor, "USD", 6) },

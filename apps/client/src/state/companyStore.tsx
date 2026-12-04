@@ -56,6 +56,7 @@ import type {
   TimerItem,
   TrialBalanceReport,
   UsageRecordItem,
+  UsageSummary,
   WorkItem,
   WorkspaceId,
 } from "../api/types";
@@ -94,12 +95,7 @@ export interface CompanyDataState {
   txNextCursor: string | null;
   trialBalance: TrialBalanceReport | null;
   incomeStatement: IncomeStatementReport | null;
-  usageSummary: {
-    total_records: number;
-    total_input_tokens: number;
-    total_output_tokens: number;
-    total_api_cost_minor: number;
-  } | null;
+  usageSummary: UsageSummary | null;
   usageRecords: UsageRecordItem[];
   connectors: ConnectorItem[];
   catalog: ConnectorCatalogEntry[];
@@ -522,12 +518,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
             .callAction<IncomeStatementReport>("ledger.report", { kind: "income_statement" })
             .catch(rethrowUnauthorized<IncomeStatementReport | null>(null)),
           api
-            .callAction<{
-              total_records: number;
-              total_input_tokens: number;
-              total_output_tokens: number;
-              total_api_cost_minor: number;
-            }>("usage.report", { mode: "summary" })
+            .callAction<UsageSummary>("usage.report", { mode: "summary" })
             .catch(rethrowUnauthorized(null)),
           api
             .callAction<{ records: UsageRecordItem[] }>("usage.report", {
@@ -674,7 +665,15 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           }),
         );
       }
-      if (hasPrefix(["shift.", "board.steer", "agent.sync_conflict"])) {
+      if (
+        hasPrefix([
+          "shift.",
+          "board.steer",
+          "agent.sync_conflict",
+          "agent.consolidation_flagged",
+          "company.health_alert",
+        ])
+      ) {
         tasks.push(
           Promise.all([
             api.listShifts(undefined, 40).catch(rethrowUnauthorized({ shifts: [], next_cursor: null })),
@@ -686,12 +685,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
               })
               .catch(rethrowUnauthorized({ records: [] })),
             api
-              .callAction<{
-                total_records: number;
-                total_input_tokens: number;
-                total_output_tokens: number;
-                total_api_cost_minor: number;
-              }>("usage.report", { mode: "summary" })
+              .callAction<UsageSummary>("usage.report", { mode: "summary" })
               .catch(rethrowUnauthorized(null)),
           ]).then(([sh, inb, ur, us]) => {
             patch.shifts = sh.shifts;

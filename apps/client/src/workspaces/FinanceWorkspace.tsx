@@ -87,6 +87,25 @@ export function FinanceWorkspace() {
     apiUsageRecords.reduce((acc, r) => acc + (r.cost_minor ?? 0), 0);
   const totalTokens =
     (data.usageSummary?.total_input_tokens ?? 0) + (data.usageSummary?.total_output_tokens ?? 0);
+  const totalRequests =
+    data.usageSummary?.total_request_count ??
+    data.usageRecords.reduce((acc, r) => acc + (r.request_count ?? 1), 0);
+  const totalCachedTokens =
+    data.usageSummary?.total_cached_tokens ??
+    data.usageRecords.reduce((acc, r) => acc + (r.cached_tokens ?? 0), 0);
+  const cacheHitPct = Math.round(
+    (data.usageSummary?.cache_hit_ratio ??
+      ((data.usageSummary?.total_input_tokens ?? 0) > 0
+        ? totalCachedTokens / (data.usageSummary?.total_input_tokens ?? 1)
+        : 0)) * 100,
+  );
+  const maxPeakContext =
+    data.usageSummary?.max_peak_context_tokens ??
+    data.usageRecords.reduce((mx, r) => Math.max(mx, r.peak_context_tokens ?? 0), 0);
+  const subTotalTokens = subUsageRecords.reduce(
+    (acc, r) => acc + r.input_tokens + r.output_tokens,
+    0,
+  );
 
   // Observed 24h burn-rate & per-employee AI spend telemetry (REQ-FIN-04 compliant: post-hoc only)
   const burn24hMinor = useMemo(() => {
@@ -97,29 +116,61 @@ export function FinanceWorkspace() {
   }, [apiUsageRecords]);
 
   const spendByEmployee = useMemo(() => {
+    const serverRows = data.usageSummary?.by_agent;
+    if (serverRows && serverRows.length > 0) {
+      return [...serverRows]
+        .map((r) => ({
+          agentId: r.agent_id,
+          requests: r.request_count,
+          input: r.input_tokens,
+          output: r.output_tokens,
+          cached: r.cached_tokens,
+          peakContext: r.max_peak_context_tokens,
+          cacheHitPct: Math.round(r.cache_hit_ratio * 100),
+          apiMinor: r.api_cost_minor,
+        }))
+        .sort((a, b) => b.apiMinor - a.apiMinor || b.input + b.output - (a.input + a.output));
+    }
     const byAgent = new Map<
       string,
-      { agentId: string; cycles: number; input: number; output: number; apiMinor: number }
+      {
+        agentId: string;
+        requests: number;
+        input: number;
+        output: number;
+        cached: number;
+        peakContext: number;
+        cacheHitPct: number;
+        apiMinor: number;
+      }
     >();
     for (const rec of data.usageRecords) {
       const aid = rec.agent_id || "unknown";
       const cur = byAgent.get(aid) ?? {
         agentId: aid,
-        cycles: 0,
+        requests: 0,
         input: 0,
         output: 0,
+        cached: 0,
+        peakContext: 0,
+        cacheHitPct: 0,
         apiMinor: 0,
       };
-      cur.cycles += 1;
+      cur.requests += rec.request_count ?? 1;
       cur.input += rec.input_tokens;
       cur.output += rec.output_tokens;
+      cur.cached += rec.cached_tokens ?? 0;
+      cur.peakContext = Math.max(cur.peakContext, rec.peak_context_tokens ?? 0);
+      cur.cacheHitPct = cur.input > 0 ? Math.round((cur.cached / cur.input) * 100) : 0;
       if (rec.billing_mode === "api_usage") {
         cur.apiMinor += rec.cost_minor ?? 0;
       }
       byAgent.set(aid, cur);
     }
-    return Array.from(byAgent.values()).sort((a, b) => b.apiMinor - a.apiMinor || b.input - a.input);
-  }, [data.usageRecords]);
+    return Array.from(byAgent.values()).sort(
+      (a, b) => b.apiMinor - a.apiMinor || b.input + b.output - (a.input + a.output),
+    );
+  }, [data.usageSummary, data.usageRecords]);
 
   const visibleTbRows = useMemo(() => {
     const all = data.trialBalance?.rows ?? [];
@@ -166,15 +217,18 @@ export function FinanceWorkspace() {
 
   const spendColumns: DataColumn[] = [
     { id: "employee", label: "Employee" },
-    { id: "cycles", label: "Records", numeric: true },
+    { id: "requests", label: "LLM Turns", numeric: true },
     { id: "tokens", label: "Tokens", numeric: true },
+    { id: "cache", label: "Cache Hit", numeric: true },
+    { id: "peak", label: "Peak Context", numeric: true },
     { id: "spend", label: "Observed API Spend", numeric: true },
-    { id: "share", label: "Share", numeric: true },
+    { id: "share", label: "Token Share", numeric: true },
   ];
 
   const spendRows: DataRow[] = spendByEmployee.map((row) => {
     const parts = splitMinorAmount(row.apiMinor, "USD", 6);
-    const pct = totalApiCostMinor > 0 ? Math.round((row.apiMinor / totalApiCostMinor) * 100) : 0;
+    const rowTokens = row.input + row.output;
+    const pct = totalTokens > 0 ? Math.round((rowTokens / totalTokens) * 100) : 0;
     return {
       id: row.agentId,
       cells: {
@@ -187,8 +241,10 @@ export function FinanceWorkspace() {
             {humanActorName(row.agentId, data.agents)}
           </Button>
         ),
-        cycles: <span className="sd-num-cell">{row.cycles}</span>,
-        tokens: <span className="sd-num-cell">{formatTokenCount(row.input + row.output)}</span>,
+        requests: <span className="sd-num-cell">{row.requests}</span>,
+        tokens: <span className="sd-num-cell">{formatTokenCount(rowTokens)}</span>,
+        cache: <span className="sd-num-cell">{row.cacheHitPct}%</span>,
+        peak: <span className="sd-num-cell">{formatTokenCount(row.peakContext)}</span>,
         spend: (
           <span className="sd-num-cell">
             {parts.currency} {parts.whole}
@@ -294,16 +350,17 @@ export function FinanceWorkspace() {
             <Text variant="help">Variable AI Spend (Metered)</Text>
             <HeroAmount minor={totalApiCostMinor} currency="USD" exponent={6} />
             <Text variant="help" className="sd-tabular">
-              {formatTokenCount(totalTokens)} tok · 24h burn{" "}
-              {formatMinorAmount(burn24hMinor, "USD", 6)}
+              {formatTokenCount(totalTokens)} tok · {totalRequests} turns · {cacheHitPct}% cache
+              hit · 24h {formatMinorAmount(burn24hMinor, "USD", 6)}
             </Text>
           </div>
 
           <div className="sd-verdict-cell">
-            <Text variant="help">Fixed AI Subscriptions</Text>
-            <HeroAmount minor={0} currency="USD" exponent={6} />
-            <Text variant="help">
-              {subUsageRecords.length} subscription cycle(s) · billed separately via fixed invoices
+            <Text variant="help">Subscription Usage &amp; Peak Context</Text>
+            <div className="sd-hero-amount sd-tabular">{formatTokenCount(subTotalTokens)} tok</div>
+            <Text variant="help" className="sd-tabular">
+              {subUsageRecords.length} subscription cycle(s) · peak context{" "}
+              {formatTokenCount(maxPeakContext)} tok
             </Text>
           </div>
         </section>

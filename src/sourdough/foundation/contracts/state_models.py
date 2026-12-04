@@ -32,7 +32,7 @@ BillingMode = Literal["api_usage", "subscription"]
 @dataclass(frozen=True, slots=True)
 class AgentRecord:
     agent_id: str
-    display_name: str
+    name: str
     agent_dir: str
     mission: str
     adapter: str
@@ -41,7 +41,15 @@ class AgentRecord:
     fencing_token: int
     status: AgentStatus
     created_at_ns: int
+    role: str = ""
+    avatar_type: str = ""
+    avatar_color: str = ""
     retired_at_ns: int | None = None
+
+    @property
+    def display_name(self) -> str:
+        """Backward-compatible read alias for canonical `name` (ADR-40)."""
+        return self.name
 
 
 @dataclass(frozen=True, slots=True)

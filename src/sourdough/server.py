@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass
 
 from sourdough.agent.adapters.acp import AcpAdapter
+from sourdough.agent.consolidation import ConsolidationPlanner
 from sourdough.agent.runner import AgentShiftRunner, ShiftRunnerHooks
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
@@ -33,6 +34,7 @@ from sourdough.company import (
     DispatcherHooks,
     EventRouter,
     EventRouterHooks,
+    HealthWatchdog,
     LedgerService,
     MessengerService,
     OperationalPauseService,
@@ -202,6 +204,7 @@ def build_control_plane(
         git_push_tracker.clear_shift(shift_id)
 
     sandbox_ok, _ = sandbox.is_available()
+    consolidation_planner = ConsolidationPlanner(data_dir)
     company_dispatcher = CompanyDispatcher(
         state=state,
         config_provider=_cfg_provider,
@@ -212,11 +215,13 @@ def build_control_plane(
             transport=events,
             sessions=sessions,
             repo=repo,
+            consolidation=consolidation_planner,
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
         ),
     )
     work_board.set_on_work_closed(company_dispatcher.mark_work_closed)
+    watchdog = HealthWatchdog(state=state, transport=events, repo=repo)
     orchestrator = ControlPlaneOrchestrator(
         OrchestratorDeps(
             state=state,
@@ -226,6 +231,7 @@ def build_control_plane(
             timers=timer_scheduler,
             dispatcher=company_dispatcher,
             gateway=gateway,
+            watchdog=watchdog,
         )
     )
     write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()

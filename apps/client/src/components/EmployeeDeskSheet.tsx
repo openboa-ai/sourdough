@@ -22,7 +22,9 @@ import {
 import type { RepoFileContent } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
-  avatarForAgent,
+  agentDisplayName,
+  agentRoleLabel,
+  avatarPropsForAgent,
   formatMinorAmount,
   formatNsDateTime,
   formatTokenCount,
@@ -449,10 +451,10 @@ export function EmployeeDeskSheet() {
       onOpenChange={(open) => {
         if (!open) closeEmployeeDesk();
       }}
-      title={agent ? agent.display_name : "Employee Desk"}
+      title={agent ? agentDisplayName(agent) : "Employee Desk"}
       description={
         agent
-          ? `${isCeo ? "Primary Executive" : "Autonomous Specialist"} · ${
+          ? `${agentRoleLabel(agent, isCeo ? "Primary Executive" : "Autonomous Specialist")} · ${
               agent.status === "retired" ? "Retired" : isRunning ? "Currently working" : "Ready"
             }`
           : undefined
@@ -463,13 +465,14 @@ export function EmployeeDeskSheet() {
           <Inline justify="between" align="center" gap={8}>
             <Inline gap={8} align="center">
               <AgentAvatar
-                agent={avatarForAgent(agent.agent_id)}
+                {...avatarPropsForAgent(agent.agent_id, data.agents)}
                 size={34}
                 state={isRunning ? "working" : "ready"}
               />
               <Stack gap={2}>
-                <Text className="sd-label">{agent.display_name}</Text>
+                <Text className="sd-label">{agentDisplayName(agent)}</Text>
                 <Text variant="help">
+                  {agentRoleLabel(agent, isCeo ? "Primary Executive" : "Autonomous Specialist")} ·{" "}
                   {agent.status === "active"
                     ? isRunning
                       ? "Active work cycle in progress"

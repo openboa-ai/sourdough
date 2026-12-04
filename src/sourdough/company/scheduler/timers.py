@@ -18,6 +18,8 @@ from sourdough.foundation.contracts.state_models import TimerKind, TimerRecord, 
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
 
+_ALLOWED_LIFECYCLE_TOPICS = frozenset({"memory.consolidation_due"})
+
 
 @dataclass(frozen=True, slots=True)
 class ScheduleTimerInput:
@@ -168,10 +170,17 @@ class TimerScheduler:
                     raw_payload = json.loads(timer.payload_json)
                 except json.JSONDecodeError:
                     raw_payload = {}
+                explicit_topic = raw_payload.get("topic") if isinstance(raw_payload, dict) else None
+                emitted_topic = (
+                    str(explicit_topic)
+                    if isinstance(explicit_topic, str)
+                    and explicit_topic in _ALLOWED_LIFECYCLE_TOPICS
+                    else "timer.due"
+                )
                 to_emit.append(
                     EventEnvelope(
                         event_id=self._ids.new_id("ev"),
-                        topic="timer.due",
+                        topic=emitted_topic,
                         source="core.scheduler",
                         actor_id="system",
                         resource_ref=f"timer:{timer.timer_id}",

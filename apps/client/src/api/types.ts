@@ -80,9 +80,17 @@ export interface BoardDigest {
   highlights: DigestHighlight[];
 }
 
+export interface AgentAvatarSpec {
+  type: string;
+  color: string;
+}
+
 export interface AgentItem {
   agent_id: string;
+  name?: string;
   display_name: string;
+  role?: string;
+  avatar?: AgentAvatarSpec;
   agent_dir: string;
   mission: string;
   adapter: string;
@@ -150,6 +158,35 @@ export interface WorkItem {
   due_at_ns?: number | null;
 }
 
+export interface ShiftActionTrace {
+  action: string;
+  mutating: boolean;
+  outcome: "allowed" | "denied" | "error" | string;
+  error_code?: string | null;
+  resource?: string;
+}
+
+export interface ShiftReceiptItem {
+  shift_id: string;
+  agent_id: string;
+  shift_kind: "standard" | "consolidation" | string;
+  session_scope: string;
+  status: string;
+  no_op: boolean;
+  error_code?: string | null;
+  mutating_action_count: number;
+  actions: ShiftActionTrace[];
+  llm_requests: number;
+  input_tokens: number;
+  cached_tokens: number;
+  peak_context_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  changed_files: string[];
+  branches_pushed: string[];
+  outcome_summary: string;
+}
+
 export interface ShiftItem {
   shift_id: string;
   agent_id: string;
@@ -161,10 +198,12 @@ export interface ShiftItem {
   repo_after_sha: string | null;
   started_at_ns: number;
   finished_at_ns: number | null;
+  receipt?: ShiftReceiptItem | null;
 }
 
 export interface ShiftTranscript {
   shift: ShiftItem;
+  receipt?: ShiftReceiptItem | null;
   session_entries: Array<{
     shift_id: string;
     agent_id: string;
@@ -285,10 +324,37 @@ export interface UsageRecordItem {
   output_tokens: number;
   cached_tokens?: number;
   reasoning_tokens?: number;
+  peak_context_tokens?: number;
   cost_minor: number | null;
   currency?: string | null;
   minor_exponent?: number | null;
   recorded_at_ns?: number;
+}
+
+export interface UsageAgentBreakdown {
+  agent_id: string;
+  records: number;
+  request_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
+  max_peak_context_tokens: number;
+  cache_hit_ratio: number;
+  api_cost_minor: number;
+}
+
+export interface UsageSummary {
+  total_records: number;
+  total_request_count?: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cached_tokens?: number;
+  total_reasoning_tokens?: number;
+  max_peak_context_tokens?: number;
+  cache_hit_ratio?: number;
+  total_api_cost_minor: number;
+  by_agent?: UsageAgentBreakdown[];
 }
 
 export interface PolicyStatementItem {

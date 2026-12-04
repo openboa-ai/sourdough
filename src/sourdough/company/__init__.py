@@ -67,6 +67,13 @@ from sourdough.company.events import (
 )
 from sourdough.company.gateway import ActionGateway, DynamicConnectorBridge
 from sourdough.company.handlers import ActionSpec, CoreCatalogDeps, build_core_action_catalog
+from sourdough.company.identity_catalog import (
+    AllocatedIdentity,
+    IdentityCatalogEntry,
+    allocate_avatar,
+    load_identity_catalog,
+    validate_or_allocate_identity,
+)
 from sourdough.company.ledger import (
     FinancialSettledEvent,
     LedgerService,
@@ -81,6 +88,7 @@ from sourdough.company.scheduler import (
     ScheduleTimerInput,
     TimerScheduler,
 )
+from sourdough.company.watchdog import HealthAlert, HealthWatchdog, WatchdogConfig
 
 __all__ = [
     "AccessDecision",
@@ -93,6 +101,7 @@ __all__ = [
     "AdminProductionDeps",
     "AgentService",
     "AgentServiceHooks",
+    "AllocatedIdentity",
     "AuditEventInput",
     "AuditService",
     "BindPolicyInput",
@@ -115,7 +124,10 @@ __all__ = [
     "EventRouter",
     "EventRouterHooks",
     "FinancialSettledEvent",
+    "HealthAlert",
+    "HealthWatchdog",
     "HireAgentInput",
+    "IdentityCatalogEntry",
     "InboxCoordinator",
     "LedgerService",
     "MessengerService",
@@ -140,9 +152,11 @@ __all__ = [
     "SsrfPolicy",
     "TimerScheduler",
     "UpdateWorkInput",
+    "WatchdogConfig",
     "WorkBoardHooks",
     "WorkBoardService",
     "WorkItemDetails",
+    "allocate_avatar",
     "build_core_action_catalog",
     "build_portable_export",
     "can_action_possibly_be_allowed",
@@ -151,10 +165,12 @@ __all__ = [
     "deterministic_external_idempotency_key",
     "evaluate_access",
     "is_board_escalated_work",
+    "load_identity_catalog",
     "load_template_bundle",
     "resolve_recipients",
     "resolve_session_scope",
     "run_bootstrap",
+    "validate_or_allocate_identity",
     "verify_non_escalating_delegation",
     "work_scope_name",
     "write_export_bundle",

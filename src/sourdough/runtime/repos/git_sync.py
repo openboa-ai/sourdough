@@ -23,7 +23,9 @@ from sourdough.runtime.repos.git_reconcile import (
 class SyncResult:
     """Outcome of Shift-start pull or Shift-end personal-directory safety net."""
 
-    status: Literal["clean", "synced", "conflict", "skipped_feature_branch"]
+    status: Literal[
+        "clean", "synced", "conflict", "skipped_feature_branch", "consolidation_diverted"
+    ]
     commit_sha: str = ""
     branch: str = "main"
     conflict_branch: str | None = None
@@ -99,6 +101,61 @@ def sync_repo_in_sandbox(
     return sha
 
 
+@dataclass(frozen=True, slots=True)
+class _GitExecCtx:
+    runtime: SandboxRuntime
+    handle: SandboxHandle
+    mount: RepoMountSpec
+    env: dict[str, str]
+
+
+def _head_sha(ctx: _GitExecCtx) -> str:
+    _, sha, _ = exec_git(
+        ctx.runtime,
+        ctx.handle,
+        argv=("git", "rev-parse", "HEAD"),
+        cwd=ctx.mount.mount_path,
+        env=ctx.env,
+    )
+    return sha
+
+
+def _unpushed_ahead_count(ctx: _GitExecCtx) -> int:
+    rc, out, _ = exec_git(
+        ctx.runtime,
+        ctx.handle,
+        argv=("git", "rev-list", "--count", f"origin/{ctx.mount.branch}..HEAD"),
+        cwd=ctx.mount.mount_path,
+        env=ctx.env,
+    )
+    return int(out.strip()) if rc == 0 and out.strip().isdigit() else 0
+
+
+def _divert_branch(
+    ctx: _GitExecCtx,
+    *,
+    divert_ref: str,
+    status: Literal["conflict", "consolidation_diverted"],
+    detail: str,
+    changed: tuple[str, ...],
+) -> SyncResult:
+    exec_git(
+        ctx.runtime,
+        ctx.handle,
+        argv=("git", "push", "origin", f"HEAD:refs/heads/{divert_ref}"),
+        cwd=ctx.mount.mount_path,
+        env=ctx.env,
+    )
+    return SyncResult(
+        status=status,
+        commit_sha=_head_sha(ctx),
+        branch=ctx.mount.branch,
+        conflict_branch=divert_ref,
+        detail=detail,
+        changed_files=changed,
+    )
+
+
 def commit_and_push_safety_net(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
@@ -108,8 +165,9 @@ def commit_and_push_safety_net(
     agent_id: str,
     shift_id: str,
 ) -> SyncResult:
-    """Shift-end safety net: push uncommitted agents/<id>/ edits on main; never force-push."""
+    """Shift-end safety net: push uncommitted/unpushed agents/<id>/ edits on main; never force."""
     env = build_git_auth_env(mount.proxy_url, shift_token)
+    ctx = _GitExecCtx(runtime=runtime, handle=handle, mount=mount, env=env)
     _, branch, _ = exec_git(
         runtime,
         handle,
@@ -118,10 +176,7 @@ def commit_and_push_safety_net(
         env=env,
     )
     if branch != mount.branch:
-        _, sha, _ = exec_git(
-            runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
-        )
-        return SyncResult(status="skipped_feature_branch", commit_sha=sha, branch=branch)
+        return SyncResult(status="skipped_feature_branch", commit_sha=_head_sha(ctx), branch=branch)
 
     agent_dir = mount.agent_dir.strip("/")
     _, porcelain, _ = exec_git(
@@ -131,47 +186,53 @@ def commit_and_push_safety_net(
         cwd=mount.mount_path,
         env=env,
     )
-    if not porcelain:
-        _, sha, _ = exec_git(
-            runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
+    changed = parse_porcelain_paths(porcelain) if porcelain else ()
+    if porcelain:
+        exec_git(
+            runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env
         )
-        return SyncResult(status="clean", commit_sha=sha, branch=branch)
+        author_name = mount.git_author_name or agent_id
+        author_email = mount.git_author_email or f"{agent_id}@sourdough.local"
+        rc, _, err = exec_git(
+            runtime,
+            handle,
+            argv=(
+                "git",
+                "-c",
+                f"user.name={author_name}",
+                "-c",
+                f"user.email={author_email}",
+                "commit",
+                "-m",
+                f"chore({agent_id}): save shift {shift_id} workspace updates",
+            ),
+            cwd=mount.mount_path,
+            env=env,
+        )
+        if rc != 0:
+            raise PreconditionFailedError(f"Shift-end git commit failed: {err}")
+    elif _unpushed_ahead_count(ctx) == 0:
+        return SyncResult(status="clean", commit_sha=_head_sha(ctx), branch=branch)
 
-    changed = parse_porcelain_paths(porcelain)
-    exec_git(runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env)
-    author_name = mount.git_author_name or agent_id
-    author_email = mount.git_author_email or f"{agent_id}@sourdough.local"
-    rc, _, err = exec_git(
-        runtime,
-        handle,
-        argv=(
-            "git",
-            "-c",
-            f"user.name={author_name}",
-            "-c",
-            f"user.email={author_email}",
-            "commit",
-            "-m",
-            f"chore({agent_id}): save shift {shift_id} workspace updates",
-        ),
-        cwd=mount.mount_path,
-        env=env,
-    )
-    if rc != 0:
-        raise PreconditionFailedError(f"Shift-end git commit failed: {err}")
-
-    push_rc, _, _ = exec_git(
+    push_rc, _, push_err = exec_git(
         runtime, handle, argv=("git", "push", "origin", mount.branch), cwd=mount.mount_path, env=env
     )
     if push_rc == 0:
-        _, sha, _ = exec_git(
-            runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
-        )
         return SyncResult(
-            status="synced", commit_sha=sha, branch=mount.branch, changed_files=changed
+            status="synced",
+            commit_sha=_head_sha(ctx),
+            branch=mount.branch,
+            changed_files=changed,
+        )
+    if "consolidation-review/" in push_err:
+        return _divert_branch(
+            ctx,
+            divert_ref=f"consolidation-review/{agent_id}/{shift_id}",
+            status="consolidation_diverted",
+            detail=push_err,
+            changed=changed,
         )
 
-    # Non-fast-forward: rebase first; on conflict NEVER --force -> divert to conflict branch.
     rebase_rc, _, rebase_err = exec_git(
         runtime,
         handle,
@@ -188,32 +249,28 @@ def commit_and_push_safety_net(
             env=env,
         )
         if retry_rc == 0:
-            _, sha, _ = exec_git(
-                runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
-            )
             return SyncResult(
-                status="synced", commit_sha=sha, branch=mount.branch, changed_files=changed
+                status="synced",
+                commit_sha=_head_sha(ctx),
+                branch=mount.branch,
+                changed_files=changed,
+            )
+        if "consolidation-review/" in retry_err:
+            return _divert_branch(
+                ctx,
+                divert_ref=f"consolidation-review/{agent_id}/{shift_id}",
+                status="consolidation_diverted",
+                detail=retry_err,
+                changed=changed,
             )
         rebase_err = retry_err
     else:
         exec_git(runtime, handle, argv=("git", "rebase", "--abort"), cwd=mount.mount_path, env=env)
 
-    conflict_branch = f"conflict/{agent_id}/{shift_id}"
-    exec_git(
-        runtime,
-        handle,
-        argv=("git", "push", "origin", f"HEAD:refs/heads/{conflict_branch}"),
-        cwd=mount.mount_path,
-        env=env,
-    )
-    _, sha, _ = exec_git(
-        runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
-    )
-    return SyncResult(
+    return _divert_branch(
+        ctx,
+        divert_ref=f"conflict/{agent_id}/{shift_id}",
         status="conflict",
-        commit_sha=sha,
-        branch=mount.branch,
-        conflict_branch=conflict_branch,
         detail=rebase_err,
-        changed_files=changed,
+        changed=changed,
     )

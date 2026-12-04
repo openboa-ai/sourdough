@@ -54,6 +54,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 sourdough = [
     "py.typed",
+    "company/identity_catalog_data.json",
     "foundation/storage/alembic/*.py",
     "foundation/storage/alembic/versions/*.py",
 ]

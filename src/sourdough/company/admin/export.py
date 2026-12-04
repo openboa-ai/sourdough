@@ -89,7 +89,9 @@ def build_portable_export(
             agents.append(
                 {
                     "agent_id": ag.agent_id,
-                    "display_name": ag.display_name,
+                    "name": ag.name,
+                    "role": ag.role,
+                    "avatar": {"type": ag.avatar_type, "color": ag.avatar_color},
                     "execution_profile_ref": ag.execution_profile_ref,
                     "mission": ag.mission,
                     "grant_policies": grants,

@@ -17,7 +17,7 @@ import {
   Textarea,
 } from "@openboa/yogurt";
 import { useCompany } from "../state/companyStore";
-import { avatarForAgent, formatRelativeNs } from "../state/format";
+import { agentDisplayName, avatarPropsForAgent, formatRelativeNs } from "../state/format";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
 
 export function DirectCeoSheet() {
@@ -142,12 +142,14 @@ export function DirectCeoSheet() {
               <Inline justify="between" align="center" gap={8}>
                 <Inline gap={8} align="center">
                   <AgentAvatar
-                    agent={avatarForAgent(ceoId)}
+                    {...avatarPropsForAgent(ceoId, data.agents)}
                     size={28}
                     state={ceoRunning ? "working" : "ready"}
                   />
                   <Stack gap={2}>
-                    <Text className="sd-label">{ceoAgent?.display_name ?? "Executive Lead"}</Text>
+                    <Text className="sd-label">
+                      {ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"}
+                    </Text>
                     <Text variant="help">
                       {companyPaused
                         ? "Operations paused — directives queue until resume"

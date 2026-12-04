@@ -21,9 +21,36 @@ from sourdough.company.handlers.policies import build_policy_actions
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import AgentStatus
+from sourdough.foundation.contracts.state_models import AgentRecord, AgentStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+
+
+def _serialize_agent(a: AgentRecord) -> dict[str, Any]:
+    return {
+        "agent_id": a.agent_id,
+        "name": a.name,
+        "display_name": a.name,
+        "role": a.role,
+        "avatar": {"type": a.avatar_type, "color": a.avatar_color},
+        "agent_dir": a.agent_dir,
+        "mission": a.mission,
+        "adapter": a.adapter,
+        "provider": a.provider,
+        "execution_profile_ref": a.execution_profile_ref,
+        "status": a.status,
+    }
+
+
+def _parse_avatar_arg(args: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    raw_av = args.get("avatar")
+    if raw_av is not None:
+        if not isinstance(raw_av, Mapping):
+            raise ValidationFailedError("'avatar' must be an object with 'type' and 'color'.")
+        av_t = str(raw_av.get("type") or "").strip() or None
+        av_c = str(raw_av.get("color") or "").strip() or None
+        return av_t, av_c
+    return optional_str(args, "avatar_type"), optional_str(args, "avatar_color")
 
 
 async def _emit_agent_event(
@@ -64,19 +91,7 @@ async def _agent_list(req: ActionCallRequest, *, agents: AgentService) -> Mappin
         rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
     )
     return {
-        "agents": [
-            {
-                "agent_id": a.agent_id,
-                "display_name": a.display_name,
-                "agent_dir": a.agent_dir,
-                "mission": a.mission,
-                "adapter": a.adapter,
-                "provider": a.provider,
-                "execution_profile_ref": a.execution_profile_ref,
-                "status": a.status,
-            }
-            for a in page
-        ],
+        "agents": [_serialize_agent(a) for a in page],
         "next_cursor": nxt,
     }
 
@@ -88,10 +103,15 @@ async def _agent_hire(
     prof = optional_str(req.args, "execution_profile_ref") or "default"
     if req.dry_run:
         return {"dry_run": True, "agent_id": aid, "execution_profile_ref": prof}
+    av_type, av_color = _parse_avatar_arg(req.args)
     hired = agents.hire(
         HireAgentInput(
             agent_id=aid,
-            display_name=optional_str(req.args, "display_name") or aid,
+            name=optional_str(req.args, "name"),
+            display_name=optional_str(req.args, "display_name"),
+            role=optional_str(req.args, "role") or "",
+            avatar_type=av_type,
+            avatar_color=av_color,
             mission=optional_str(req.args, "mission") or "",
             execution_profile_ref=prof,
             actor_id=req.actor_id,
@@ -107,17 +127,13 @@ async def _agent_hire(
         agent_id=hired.agent_id,
         payload={
             "agent_id": hired.agent_id,
-            "display_name": hired.display_name,
+            "name": hired.name,
+            "role": hired.role,
+            "avatar": {"type": hired.avatar_type, "color": hired.avatar_color},
             "execution_profile_ref": hired.execution_profile_ref,
         },
     )
-    return {
-        "agent_id": hired.agent_id,
-        "agent_dir": hired.agent_dir,
-        "adapter": hired.adapter,
-        "provider": hired.provider,
-        "execution_profile_ref": hired.execution_profile_ref,
-    }
+    return _serialize_agent(hired)
 
 
 async def _agent_update(
@@ -125,6 +141,13 @@ async def _agent_update(
 ) -> Mapping[str, Any]:
     aid = require_str(req.args, "agent_id")
     mode = optional_str(req.args, "mode") or "update"
+    immutable_keys = ("name", "display_name", "avatar", "avatar_type", "avatar_color")
+    for forbidden in immutable_keys:
+        if forbidden in req.args and req.args[forbidden] is not None:
+            raise DomainRefused(
+                f"Cannot mutate immutable identity field '{forbidden}' on agent '{aid}' (ADR-40).",
+                hint="Update 'role', 'mission', or same-provider 'execution_profile_ref' instead.",
+            )
     if req.dry_run:
         return {"dry_run": True, "agent_id": aid, "mode": mode}
     if mode == "retire":
@@ -147,10 +170,12 @@ async def _agent_update(
             "fencing_token": retired.fencing_token,
         }
     mission = optional_str(req.args, "mission")
+    role = optional_str(req.args, "role")
     updated = agents.update(
         aid,
         execution_profile_ref=optional_str(req.args, "execution_profile_ref"),
         mission=mission,
+        role=role,
         actor_id=req.actor_id,
     )
     targets: tuple[str, ...] = ("ceo",) if mission is not None and updated.agent_id != "ceo" else ()
@@ -161,16 +186,13 @@ async def _agent_update(
         agent_id=updated.agent_id,
         payload={
             "agent_id": updated.agent_id,
+            "role": updated.role,
             "execution_profile_ref": updated.execution_profile_ref,
             "mission_updated": mission is not None,
         },
         target_ids=targets,
     )
-    return {
-        "agent_id": updated.agent_id,
-        "execution_profile_ref": updated.execution_profile_ref,
-        "mission": updated.mission,
-    }
+    return _serialize_agent(updated)
 
 
 def build_governance_actions(

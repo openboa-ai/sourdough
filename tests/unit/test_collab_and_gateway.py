@@ -122,7 +122,15 @@ async def test_gateway_exact_27_actions_partial_eval_fuzzy_steering_and_repeat_g
         assert len(board_actions) == 27
 
         # 2. Employee granted ONLY work.* sees strictly 4 actions (REQ-AUTH-05).
-        env.agents.hire(HireAgentInput("worker", "Worker", "Work", "default", "board:owner"))
+        env.agents.hire(
+            HireAgentInput(
+                agent_id="worker",
+                name="Worker",
+                mission="Work",
+                execution_profile_ref="default",
+                actor_id="board:owner",
+            )
+        )
         with env.state.begin_write() as uow:
             uow.scheduler.insert_shift(ShiftRecord("sh-1", "worker", 1, "{}", "running", 10))
             uow.commit()
@@ -185,8 +193,24 @@ async def test_collab_messenger_watermarks_mentions_and_work_dag_auto_unblock(
 ) -> None:
     env = _TestEnv(tmp_path)
     try:
-        env.agents.hire(HireAgentInput("ceo", "CEO", "Lead", "default", "board:owner"))
-        env.agents.hire(HireAgentInput("analyst", "Analyst", "Analyze", "default", "board:owner"))
+        env.agents.hire(
+            HireAgentInput(
+                agent_id="ceo",
+                name="CEO",
+                mission="Lead",
+                execution_profile_ref="default",
+                actor_id="board:owner",
+            )
+        )
+        env.agents.hire(
+            HireAgentInput(
+                agent_id="analyst",
+                name="Analyst",
+                mission="Analyze",
+                execution_profile_ref="default",
+                actor_id="board:owner",
+            )
+        )
 
         # Create #general & post idempotent message with targeted @analyst mention.
         ch_res = await env.gateway.call_action(

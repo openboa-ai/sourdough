@@ -21,7 +21,7 @@ import {
 import type { MessageItem, WorkItem } from "../api/types";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
-  avatarForAgent,
+  avatarPropsForAgent,
   cleanBriefingCopy,
   extractRepoPaths,
   formatNsTime,
@@ -304,7 +304,7 @@ export function BriefingsWorkspace() {
                           <Inline gap={8} align="center">
                             {senderId && (
                               <AgentAvatar
-                                agent={avatarForAgent(senderId)}
+                                {...avatarPropsForAgent(senderId, data.agents)}
                                 size={22}
                                 state="ready"
                               />
@@ -527,7 +527,11 @@ export function BriefingsWorkspace() {
                     >
                       <div className="sd-briefing-head">
                         <Inline gap={8} align="center">
-                          <AgentAvatar agent={avatarForAgent(senderId)} size={26} state="ready" />
+                          <AgentAvatar
+                            {...avatarPropsForAgent(senderId, data.agents)}
+                            size={26}
+                            state="ready"
+                          />
                           <Text className="sd-label">{senderName}</Text>
                           <Badge tone="neutral" dot={false}>
                             #{card.channel_name}

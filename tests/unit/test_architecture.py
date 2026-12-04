@@ -137,6 +137,20 @@ def _check_pure_decision_calls(rel: str, tree: ast.AST) -> list[str]:
     return violations
 
 
+def _check_access_role_free(rel: str, tree: ast.AST) -> list[str]:
+    """Enforce ADR-10 / REQ-SYS-16: company/access/ MUST NEVER inspect descriptive agent.role."""
+    if not rel.startswith("company/access/"):
+        return []
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "role":
+            violations.append(
+                f"{rel}:{node.lineno}: company/access/ MUST NOT reference '.role' (ADR-10). "
+                "Authorization MUST use Policy Engine statements & bindings exclusively."
+            )
+    return violations
+
+
 def check_source_violations(rel: str, source: str) -> list[str]:
     """Validate one relative path under src/sourdough/ against all architecture rules."""
     violations: list[str] = []
@@ -170,6 +184,7 @@ def check_source_violations(rel: str, source: str) -> list[str]:
             violations.append(err)
 
     violations.extend(_check_pure_decision_calls(rel, tree))
+    violations.extend(_check_access_role_free(rel, tree))
     return violations
 
 
@@ -209,4 +224,7 @@ def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
     assert check_source_violations("foundation/errors.py", "import sqlite3\n")
     assert check_source_violations("cli.py", "import sqlalchemy\n")
     assert check_source_violations("company/access/eval.py", "import time\nx = time.time()\n")
+    assert check_source_violations(
+        "company/access/eval.py", "def f(agent):\n    return agent.role\n"
+    )
     assert check_source_violations("external/huge.py", "\n" * (ADAPTER_MAX_LOC + 5))

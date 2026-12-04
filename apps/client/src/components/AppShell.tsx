@@ -226,8 +226,11 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     ];
     const empItems = data.agents.map((ag) => ({
       id: `agent:${ag.agent_id}`,
-      label: ag.display_name,
-      hint: ag.status === "retired" ? "Retired employee" : "Employee desk",
+      label: ag.name || ag.display_name,
+      hint:
+        ag.status === "retired"
+          ? "Retired employee"
+          : ag.role?.trim() || "Employee desk",
       icon: "person" as IconName,
     }));
     const workCmds = data.workItems.slice(0, 12).map((w) => ({

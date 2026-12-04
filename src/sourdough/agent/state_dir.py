@@ -29,9 +29,11 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
     """Build KV-cache stable Layer 1 system rules staged outside /repo (zero timestamps)."""
     actions_csv = ", ".join(sorted(shift.authorized_actions)) or "(discover via sd actions)"
     mission = shift.mission.strip() or "Deliver CHARTER.md within your authorized policy boundary."
+    role_line = f"- Role: `{shift.role}`\n" if shift.role.strip() else ""
     text = (
         "# Sourdough Operating Contract (Layer 1 — Read-Only)\n\n"
         f"- Employee ID: `{shift.agent_id}` (`{shift.display_name}`)\n"
+        f"{role_line}"
         f"- Personal Directory: `/repo/{shift.repo_mount.agent_dir}` "
         "(100% employee-owned R/W via standard `git`)\n"
         f"- Official Assigned Mission:\n{mission}\n\n"
@@ -110,6 +112,20 @@ def render_shift_prompt(shift: ShiftExecutionInput) -> bytes:
         f"{'memory_consolidation' if shift.is_consolidation else 'standard_shift'}\n\n"
     )
     parts = [header]
+    if shift.is_consolidation:
+        parts.append(
+            "## Memory Consolidation Instructions (ADR-19 / ADR-40)\n"
+            "Review `/tmp/consolidation_input/recent_shifts.jsonl` and crystallize durable "
+            "institutional knowledge across three tiers:\n"
+            "1. **Tier 1 (`MEMORY.md` & `memory/<topic>.md`):** Distill durable facts, decisions, "
+            "and failure lessons into your personal `MEMORY.md` (`<= 200 lines / 16 KiB`; never "
+            "drop `> 50%` of existing lines in one pass) and move deep notes to `memory/`.\n"
+            "2. **Tier 2 (Personal Skills):** Promote repeating personal workflows into "
+            f"`/repo/{shift.repo_mount.agent_dir}/.agents/skills/<name>/SKILL.md`.\n"
+            "3. **Tier 3 (Shared Company Skills):** If a lesson benefits the whole company, "
+            f"propose it via branch `work/{shift.agent_id}/skill-<slug>` + `company.publish` "
+            "for independent peer review.\n\n"
+        )
     if shift.wake_context_md.strip():
         parts.append(f"{shift.wake_context_md.strip()}\n\n")
     parts.append("## Claimed Events\n")
