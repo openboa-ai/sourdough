@@ -1,0 +1,109 @@
+import type { AppearanceMode } from "./types";
+
+const URL_STORAGE_KEY = "sourdough.link.baseUrl";
+const APPEARANCE_STORAGE_KEY = "sourdough.link.appearance";
+const DEFAULT_LOCAL_URL = "http://127.0.0.1:8080";
+
+export interface ValidationResult {
+  ok: true;
+  normalizedUrl: string;
+  isLoopback: boolean;
+}
+
+export interface ValidationFailure {
+  ok: false;
+  error: string;
+}
+
+export function validateControlPlaneUrl(raw: string): ValidationResult | ValidationFailure {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Enter a Control Plane URL (http://127.0.0.1:8080 or https://...)." };
+  }
+  if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
+    return { ok: false, error: "URL must not contain whitespace or control characters." };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Enter a valid URL such as http://127.0.0.1:8080 or https://host." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Embedded credentials (user@host) are forbidden; use the Bearer token field." };
+  }
+  if (parsed.search || parsed.hash) {
+    return { ok: false, error: "Base URL must not include query strings or URL fragments." };
+  }
+  if (parsed.protocol === "http:") {
+    if (parsed.hostname !== "127.0.0.1") {
+      return {
+        ok: false,
+        error: "Plaintext http:// is allowed ONLY for http://127.0.0.1:<port>. Use https:// for remote servers.",
+      };
+    }
+    const portNum = Number(parsed.port);
+    if (!parsed.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { ok: false, error: "Loopback http://127.0.0.1 requires an explicit port (1-65535)." };
+    }
+    return {
+      ok: true,
+      normalizedUrl: `http://127.0.0.1:${portNum}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`,
+      isLoopback: true,
+    };
+  }
+  if (parsed.protocol === "https:") {
+    if (!parsed.hostname) {
+      return { ok: false, error: "HTTPS URL must include a valid hostname." };
+    }
+    const portSuffix = parsed.port ? `:${parsed.port}` : "";
+    const pathPart = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+    return {
+      ok: true,
+      normalizedUrl: `https://${parsed.hostname}${portSuffix}${pathPart}`,
+      isLoopback: parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost",
+    };
+  }
+  return {
+    ok: false,
+    error: `Unsupported protocol '${parsed.protocol}'. Use http://127.0.0.1:<port> or https://<host>.`,
+  };
+}
+
+export function detectDefaultBaseUrl(): string {
+  if (typeof window !== "undefined") {
+    const saved = window.localStorage.getItem(URL_STORAGE_KEY);
+    if (saved) {
+      const checked = validateControlPlaneUrl(saved);
+      if (checked.ok) return checked.normalizedUrl;
+    }
+    const origin = window.location.origin;
+    if (origin && !origin.startsWith("zero://")) {
+      const checked = validateControlPlaneUrl(origin);
+      if (checked.ok && origin !== "http://127.0.0.1:5173") {
+        return checked.normalizedUrl;
+      }
+    }
+  }
+  return DEFAULT_LOCAL_URL;
+}
+
+export function saveBaseUrl(url: string): void {
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(URL_STORAGE_KEY, url);
+  }
+}
+
+export function loadAppearance(): AppearanceMode {
+  if (typeof window !== "undefined") {
+    const saved = window.localStorage.getItem(APPEARANCE_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  }
+  return "light";
+}
+
+export function saveAppearance(mode: AppearanceMode): void {
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(APPEARANCE_STORAGE_KEY, mode);
+  }
+}
