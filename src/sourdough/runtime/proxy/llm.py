@@ -12,17 +12,16 @@ from starlette.responses import Response, StreamingResponse
 
 from sourdough.foundation.contracts.proxy import PauseGuard, UsageRecordInput, UsageSink
 from sourdough.foundation.contracts.secrets import SecretStore
-from sourdough.foundation.contracts.state_models import BillingMode
 from sourdough.foundation.errors import NotFoundError, SourdoughError
 from sourdough.foundation.telemetry import inject_traceparent
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
 from sourdough.runtime.proxy.llm_codec import (
     ProviderEndpoint,
     extract_tokens,
-    extract_tokens_from_body,
     normalize_upstream_body,
     parse_credential_headers,
 )
+from sourdough.runtime.proxy.llm_usage import ShiftUsageTracker, shift_turn_limit_response
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
 _extract_tokens = extract_tokens
@@ -49,20 +48,6 @@ _HOP_BY_HOP = frozenset(
         "chatgpt-account-id",
     }
 )
-
-
-@dataclass
-class _UsageTotals:
-    agent_id: str
-    shift_id: str
-    provider: str
-    model: str
-    billing_mode: BillingMode
-    request_count: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cached_tokens: int = 0
-    reasoning_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,12 +77,21 @@ class LlmProxyService:
         self._endpoints = dict(endpoints)
         self._endpoint_resolver = endpoint_resolver
         self._secrets = secret_store
-        self._usage_sink = usage_sink
         self._http = http_client
         self._oauth_refresher = oauth_refresher
+        self._max_requests_per_shift: int | Callable[[], int] = 0
         self._oauth_locks: dict[str, asyncio.Lock] = {}
         self._oauth_cache: dict[str, str] = {}
-        self._shift_usage: dict[tuple[str, str, str, BillingMode], _UsageTotals] = {}
+        self._tracker = ShiftUsageTracker(usage_sink=usage_sink)
+
+    def set_max_requests_per_shift(self, limit: int | Callable[[], int]) -> None:
+        """Configure operational per-shift LLM request ceiling (`0` disables, ADR-37.3)."""
+        self._max_requests_per_shift = limit
+
+    def _current_turn_limit(self) -> int:
+        if callable(self._max_requests_per_shift):
+            return max(0, int(self._max_requests_per_shift()))
+        return max(0, int(self._max_requests_per_shift))
 
     def _resolve_endpoint(self, provider: str) -> ProviderEndpoint | None:
         if self._endpoint_resolver is not None:
@@ -117,56 +111,13 @@ class LlmProxyService:
                 return refreshed
         return self._secrets.resolve_secret(endpoint.secret_ref).reveal()
 
-    def _record_turn(
-        self,
-        *,
-        agent_id: str,
-        shift_id: str,
-        endpoint: ProviderEndpoint,
-        body: bytes,
-    ) -> None:
-        extracted = extract_tokens_from_body(body)
-        if extracted is None:
-            return
-        model, in_tok, out_tok, cached, reasoning = extracted
-        key = (shift_id, endpoint.provider, model, endpoint.billing_mode)
-        totals = self._shift_usage.get(key)
-        if totals is None:
-            totals = _UsageTotals(
-                agent_id=agent_id,
-                shift_id=shift_id,
-                provider=endpoint.provider,
-                model=model,
-                billing_mode=endpoint.billing_mode,
-            )
-            self._shift_usage[key] = totals
-        totals.request_count += 1
-        totals.input_tokens += in_tok
-        totals.output_tokens += out_tok
-        totals.cached_tokens += cached
-        totals.reasoning_tokens += reasoning
+    def snapshot_shift_usage(self, shift_id: str) -> tuple[UsageRecordInput, ...]:
+        """Return non-destructive usage snapshot for ShiftReceipt assembly."""
+        return self._tracker.snapshot_shift(shift_id)
 
     def flush_shift_usage(self, shift_id: str) -> list[UsageRecordInput]:
         """Flush accumulated token totals for one settled shift into UsageSink."""
-        flushed: list[UsageRecordInput] = []
-        for key in [k for k in self._shift_usage if k[0] == shift_id]:
-            t = self._shift_usage.pop(key)
-            rec = UsageRecordInput(
-                agent_id=t.agent_id,
-                shift_id=t.shift_id,
-                provider=t.provider,
-                model=t.model,
-                billing_mode=t.billing_mode,
-                request_count=t.request_count,
-                input_tokens=t.input_tokens,
-                output_tokens=t.output_tokens,
-                cached_tokens=t.cached_tokens,
-                reasoning_tokens=t.reasoning_tokens,
-            )
-            flushed.append(rec)
-            if self._usage_sink is not None:
-                self._usage_sink.record_shift_usage(rec)
-        return flushed
+        return self._tracker.flush_shift(shift_id)
 
     async def _build_upstream_headers(
         self, request: Request, endpoint: ProviderEndpoint, *, force_refresh: bool
@@ -199,7 +150,7 @@ class LlmProxyService:
                     yield chunk
             finally:
                 if resp.status_code < 400:
-                    self._record_turn(
+                    self._tracker.record_turn(
                         agent_id=req_spec.agent_id,
                         shift_id=req_spec.shift_id,
                         endpoint=req_spec.endpoint,
@@ -228,6 +179,9 @@ class LlmProxyService:
             endpoint = self._resolve_endpoint(provider)
             if endpoint is None:
                 raise NotFoundError(f"LLM proxy provider '{provider}' is not configured.")
+            limit = self._current_turn_limit()
+            if not self._tracker.acquire_turn(principal.shift_id, max_requests=limit):
+                return shift_turn_limit_response(shift_id=principal.shift_id, limit=limit)
             subpath = str(request.path_params.get("path", "")).lstrip("/")
             query = f"?{request.url.query}" if request.url.query else ""
             upstream_url = f"{endpoint.upstream_base_url.rstrip('/')}/{subpath}{query}"
@@ -258,7 +212,7 @@ class LlmProxyService:
                 resp = await self._send(request.method, upstream_url, headers, raw_body)
 
             if resp.status_code < 400:
-                self._record_turn(
+                self._tracker.record_turn(
                     agent_id=principal.agent_id,
                     shift_id=principal.shift_id,
                     endpoint=endpoint,

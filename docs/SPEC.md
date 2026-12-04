@@ -128,6 +128,12 @@ Full normative rationale, UX invariants, desktop security controls, and requirem
 - **`ADR-33` (Real-Time `:8080` Observability, Repo Audit, Shift Transcripts & 3-Mode Steer):** Adds live SSE `AdminEventHub` (`Last-Event-ID` + `sse.replay_gap`), topic-scoped client invalidation, durable away digests, `/repo` file/log/diff/branches/rollback audit APIs, policy/inbox/outbox recovery projections, outcome-first Shift transcripts, and 3-Mode Steer (`follow_up`, `interrupt_redirect`, `Pause`).
 - **`ADR-34` (Flat `external/` Connector Host Completion & Generic `ADR-28` UI Widgets):** Completes connector catalog schema discovery, universal restart hydration, outbox `reconcile()`, `PATCH` config & OAuth 2.1 callback parity, opaque multi-header/HMAC `AuthContext`, shared `webhook_verify.py`, and domain-neutral Read-Through `ADR-28` UI widgets.
 
+### ADR-35..ADR-37: Transactional Shift Kernel, Boundary `ShiftReceipt` SSOT & Scoped Context VM
+Full normative rationale, failure matrices, and requirements (`REQ-SYS-01`..`07`) reside in [Autonomous Runtime Architecture (`autonomous-runtime-architecture/spec.md`)](engineering/autonomous-runtime-architecture/spec.md), [Shift Execution Protocol (`shift-protocol.md`)](engineering/shift-protocol.md), and [Agent Internal Architecture (`agent-design.md`)](engineering/agent-design.md):
+- **`ADR-35` (Transactional Shift Lifecycle FSM, `--ttl 0` Taint Isolation & Non-Destructive Sandbox Reconciliation):** Wraps every claimed shift (`CLAIMED -> PROVISIONING -> RUNNING -> FINALIZING -> SETTLED`) in one guaranteed-settlement `try/except/finally` boundary inside `CompanyDispatcher` (revoking `ShiftToken`, flushing usage, settling terminal status, and scheduling inbox backoff on every exception including provisioning/sync faults); restores strict `acpx --ttl 0` process isolation with per-`(agent_id, session_scope)` taint tracking across abnormal exits and Control Plane restarts; and verifies `git checkout` exit codes in `git_sync.py` / `git_reconcile.py` to non-destructively preserve unsaved `agents/<id>/**` edits onto `conflict/<agent_id>/<shift_id>` before realigning disposable Plane 2 clones to `origin/<default_branch>` with zero `--force`.
+- **`ADR-36` (Boundary-Parsed `ShiftReceipt` SSOT & Rich Usage Telemetry):** Parses ACP NDJSON once at the adapter boundary (`agent/receipt.py`), combines it with Plane 1 `ActionGateway` action traces, `GitPushTracker` pushed branches, and `LlmProxyService` usage snapshots (including `peak_context_tokens` persisted on `usage_records` via Alembic `0002`), persists one scrubbed `ShiftReceipt` in `AgentStateDir` JSONL, computes exact `no_op` (`clean push ∧ unchanged HEAD ∧ 0 mutating actions ∧ 0 pushed branches`), and surfaces `ShiftReceipt` on `:8080 /v1/admin/shifts*` plus `request_count`, `cached_tokens`, `cache_hit_ratio`, `peak_context_tokens`, `reasoning_tokens`, and `by_agent` breakdowns on `usage.report` (`REQ-FIN-04` telemetry-only).
+- **`ADR-37` (Work-Scoped Session Virtualization, Profile-Proportional Context Rollover & Operational Turn Ceiling):** Decouples `acpx` session scopes from container lifetime (`work-<short_work_id>`, `ops`, `consolidation` via `company/context_vm.py`), cleans closed work scopes on next touch, triggers automatic `reset_session=True` with a bounded `Session Rollover Handoff` when prior `peak_context_tokens > context_window_tokens * session_rollover_ratio`, enforces fail-closed `SandboxPolicyConfig.max_llm_requests_per_shift` (`HTTP 429 shift_turn_limit`, `0` disables) inside `LlmProxyService`, and supports heterogeneous `execution_profiles` tiers within immutable `(adapter, provider)` rules.
+
 ---
 
 ## 3. Three-Plane Architecture
@@ -408,6 +414,8 @@ All non-secret company guardrails, reusable `ExecutionProfile` presets, and port
       "auth_mode": "subscription_oauth",
       "secret_ref": "file:openai_codex_oauth",
       "billing_mode": "subscription",
+      "context_window_tokens": 200000,
+      "session_rollover_ratio": 0.25,
       "sandbox_image": null,
       "resource_limits": null
     }
@@ -444,6 +452,7 @@ All non-secret company guardrails, reusable `ExecutionProfile` presets, and port
       "disk_mb": 2048,
       "idle_timeout_seconds": 600,
       "shift_timeout_seconds": 300,
+      "max_llm_requests_per_shift": 24,
       "frozen": true
     }
   },
@@ -509,16 +518,16 @@ stateDiagram-v2
   QUEUED --> CLAIMED: Atomic Work Lease + fencing_token++
   CLAIMED --> PROVISIONING: Snapshot ExecutionProfile + Mint ShiftToken + acquire(SandboxSpec)
   PROVISIONING --> SYNCING: AgentRunner + git_sync.py clone/pull /repo via /v1/git/repo.git + stage Layer 1 (outside /repo) & /tmp/shift_prompt.md
-  SYNCING --> EXECUTING: start_exec(acpx --ttl 0 --format json ..., cwd=/repo/agents/<id>) -> ExecHandle (Warm resume | Fresh)
+  SYNCING --> EXECUTING: start_exec(acpx --ttl 0 --format json -s <scope> ..., cwd=/repo/agents/<id>) -> ExecHandle (Warm resume | Fresh on taint/rollover/consolidation)
   EXECUTING --> COMMITTING: Turn exits normally -> standard git push safety net if agents/<id>/ dirty on main (skip if NO_OP; pre-receive gate)
-  EXECUTING --> INTERRUPTED: Interrupt & Redirect (acpx cancel; keep Warm tree) | Pause / Retirement / Timeout (Revoke + kill)
-  PROVISIONING --> FAILED: Fail-closed runtime error / timeout
-  SYNCING --> FAILED: Unrecoverable repo auth/transport error
-  COMMITTING --> SETTLING: Revoke ShiftToken (finally) + cleanup /tmp/shift_prompt.md
-  INTERRUPTED --> SETTLING: Revoke ShiftToken (finally) + cleanup temp files (skip partial push on Steer)
-  FAILED --> SETTLING: Revoke ShiftToken (finally)
-  SETTLING --> COMPLETED: Persist JSONL session + record shift receipt & usage_records (+ api_usage Ledger post) + complete lease
-  SETTLING --> QUEUED: Transient retry / Pause requeue (backoff)
+  EXECUTING --> INTERRUPTED: Interrupt & Redirect (acpx cancel; taint scope; keep Warm tree) | Pause / Retirement / Timeout (Revoke + kill + taint)
+  PROVISIONING --> FAILED: Fail-closed provisioning_error / timeout (guaranteed finally settlement)
+  SYNCING --> FAILED: Unrecoverable git_sync_error (guaranteed finally settlement)
+  COMMITTING --> SETTLING: Boundary-parse ShiftReceipt + Revoke ShiftToken (finally) + cleanup /tmp/shift_prompt.md
+  INTERRUPTED --> SETTLING: Mark scope tainted + Revoke ShiftToken (finally) + cleanup temp files
+  FAILED --> SETTLING: Mark scope tainted + Revoke ShiftToken (finally)
+  SETTLING --> COMPLETED: Persist scrubbed ShiftReceipt JSONL + flush usage_records (incl. peak_context_tokens) + evaluate context rollover + complete lease
+  SETTLING --> QUEUED: Transient retry / Pause requeue (exponential backoff; dead_letter at attempt >= 5)
 ```
 
 ### 9.2 Failure, Fencing & Startup Reconciliation Matrix

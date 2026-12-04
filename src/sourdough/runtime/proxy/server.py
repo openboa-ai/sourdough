@@ -77,7 +77,7 @@ from sourdough.runtime.proxy.admin_security import (
     build_admin_middleware,
     build_spa_route,
 )
-from sourdough.runtime.proxy.git import handle_git_proxy
+from sourdough.runtime.proxy.git import GitProxyDeps, GitPushTracker, handle_git_proxy
 from sourdough.runtime.proxy.llm import LlmProxyService
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
@@ -97,6 +97,7 @@ class SandboxProxyDeps:
     pause_guard: PauseGuard | None = None
     llm_proxy: LlmProxyService | None = None
     default_branch: str = "main"
+    git_push_tracker: GitPushTracker | None = None
 
 
 def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
@@ -124,15 +125,17 @@ def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
             request, tokens=deps.tokens, pause_guard=deps.pause_guard
         )
 
+    git_deps = GitProxyDeps(
+        bare_repo_path=deps.bare_repo_path,
+        repo_write_lock=deps.repo_write_lock,
+        tokens=deps.tokens,
+        pause_guard=deps.pause_guard,
+        default_branch=deps.default_branch,
+        push_tracker=deps.git_push_tracker,
+    )
+
     async def _git(request: Request) -> Response:
-        return await handle_git_proxy(
-            request,
-            bare_repo_path=deps.bare_repo_path,
-            repo_write_lock=deps.repo_write_lock,
-            tokens=deps.tokens,
-            pause_guard=deps.pause_guard,
-            default_branch=deps.default_branch,
-        )
+        return await handle_git_proxy(request, deps=git_deps)
 
     routes = [
         Route("/v1/actions", _list, methods=["GET"]),

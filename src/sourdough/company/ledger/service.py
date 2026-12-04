@@ -74,6 +74,7 @@ class LedgerService:
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
             cached_tokens=usage.cached_tokens,
+            peak_context_tokens=usage.peak_context_tokens,
             reasoning_tokens=usage.reasoning_tokens,
             cost_minor=cost_minor,
             currency=currency,

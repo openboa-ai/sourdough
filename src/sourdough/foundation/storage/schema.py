@@ -475,6 +475,7 @@ usage_records_table = sa.Table(
     sa.Column("output_tokens", INT64, nullable=False),
     sa.Column("cached_tokens", INT64, nullable=False, server_default="0"),
     sa.Column("reasoning_tokens", INT64, nullable=False, server_default="0"),
+    sa.Column("peak_context_tokens", INT64, nullable=False, server_default="0"),
     sa.Column("cost_minor", INT64, nullable=True),
     sa.Column("currency", sa.Text, nullable=True),
     sa.Column("minor_exponent", sa.Integer, nullable=True),
@@ -487,6 +488,7 @@ usage_records_table = sa.Table(
     sa.CheckConstraint("output_tokens >= 0", name="ck_usage_out_nonneg"),
     sa.CheckConstraint("cached_tokens >= 0", name="ck_usage_cached_nonneg"),
     sa.CheckConstraint("reasoning_tokens >= 0", name="ck_usage_reason_nonneg"),
+    sa.CheckConstraint("peak_context_tokens >= 0", name="ck_usage_peak_nonneg"),
     sqlite_strict=True,
 )
 sa.Index("idx_usage_recorded", usage_records_table.c.recorded_at_ns.desc())

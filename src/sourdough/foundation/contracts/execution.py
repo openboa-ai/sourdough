@@ -10,6 +10,42 @@ from sourdough.foundation.contracts.sandbox import ExecRequest, RepoMountSpec, S
 from sourdough.foundation.contracts.state_models import ShiftStatus
 
 SteerMode = Literal["follow_up", "interrupt_redirect"]
+ShiftKind = Literal["standard", "consolidation"]
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftActionTrace:
+    """Single action invocation captured at Plane 1 ActionGateway for ShiftReceipt."""
+
+    action: str
+    mutating: bool
+    outcome: Literal["allowed", "denied", "error"]
+    error_code: str | None = None
+    resource: str = "*"
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftReceipt:
+    """Boundary-parsed single source of truth for one settled Shift (ADR-36)."""
+
+    shift_id: str
+    agent_id: str
+    shift_kind: ShiftKind
+    session_scope: str
+    status: ShiftStatus
+    no_op: bool
+    error_code: str | None = None
+    mutating_action_count: int = 0
+    actions: tuple[ShiftActionTrace, ...] = ()
+    llm_requests: int = 0
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    peak_context_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    changed_files: tuple[str, ...] = ()
+    branches_pushed: tuple[str, ...] = ()
+    outcome_summary: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +83,9 @@ class ShiftExecutionInput:
     is_consolidation: bool = False
     reset_session: bool = False
     shift_timeout_seconds: float = 300.0
+    session_scope: str = "main"
+    shift_kind: ShiftKind = "standard"
+    wake_context_md: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +100,8 @@ class ShiftExecutionResult:
     no_op: bool = False
     error_code: str | None = None
     summary: str = ""
+    receipt: ShiftReceipt | None = None
+    sync_conflict_branch: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

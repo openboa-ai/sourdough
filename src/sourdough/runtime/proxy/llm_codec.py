@@ -79,8 +79,8 @@ def extract_tokens(payload: Any) -> tuple[str, int, int, int, int]:
         or usage.get("candidatesTokenCount")
         or 0
     )
-    in_details = usage.get("input_tokens_details")
-    out_details = usage.get("output_tokens_details")
+    in_details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
+    out_details = usage.get("output_tokens_details") or usage.get("completion_tokens_details")
     cached = int(
         usage.get("cache_read_input_tokens")
         or usage.get("cachedContentTokenCount")

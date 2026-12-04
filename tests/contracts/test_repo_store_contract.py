@@ -19,6 +19,7 @@ from sourdough.runtime.repos import (
     MAX_PERSONAL_DOC_BYTES,
     MAX_PERSONAL_DOC_LINES,
     GitHubRepoStore,
+    GitSyncContext,
     LocalGitRepoStore,
     PushEvaluationInput,
     build_git_auth_env,
@@ -274,6 +275,86 @@ def test_git_sync_clean_noop_and_non_destructive_conflict_diversion(
     assert res.conflict_branch == "conflict/ceo/sh-2"
     assert b"upstream-change" in store.read_file("agents/ceo/MEMORY.md", ref="main")
     assert b"local-conflict" in store.read_file("agents/ceo/MEMORY.md", ref="conflict/ceo/sh-2")
+
+
+def test_git_sync_reconciles_stale_branch_and_preserves_dirty_agent_edits(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-SYS-03: stale/diverged clones realign cleanly and preserve unsaved agents/<id>/ edits."""
+    store = LocalGitRepoStore(tmp_path / "repo.git")
+    store.ensure_repo(
+        initial_files={
+            "agents/ceo/MEMORY.md": b"base-memory\n",
+            "company/plan.md": b"v1\n",
+        }
+    )
+    (store.bare_repo_path / "hooks" / "pre-receive").unlink()
+
+    rt = FakeSandboxRuntime(tmp_path / "sbx")
+    handle = rt.acquire(
+        SandboxSpec("inst-a", "ceo", "sourdough-agent:dev", SandboxPolicy(), "sha-rec")
+    )
+    mount = RepoMountSpec(
+        mount_path="/repo",
+        agent_dir="agents/ceo",
+        proxy_url=store.bare_repo_path.as_uri(),
+        branch="main",
+    )
+    sync_repo_in_sandbox(rt, handle, mount, shift_token="tok-1")
+
+    # Advance origin/main from another clone.
+    other = tmp_path / "other"
+    _git_run(tmp_path, "clone", str(store.bare_repo_path), str(other))
+    (other / "company/plan.md").write_text("v2-upstream\n", encoding="utf-8")
+    _git_run(other, "add", ".")
+    _git_run(other, "-c", "user.name=Other", "-c", "user.email=o@sd", "commit", "-m", "v2")
+    assert _git_run(other, "push", "origin", "main").returncode == 0
+    upstream_sha = _git_run(other, "rev-parse", "HEAD").stdout.strip()
+
+    # Case 1: Stale feature branch with dirty stray shared edit (clean agents/ceo/) -> realigns
+    # cleanly to origin/main without creating a conflict branch or force-pushing.
+    sbx_repo = tmp_path / "sbx" / handle.sandbox_id / "repo"
+    assert _git_run(sbx_repo, "checkout", "-b", "work/ceo/stale").returncode == 0
+    (sbx_repo / "company/plan.md").write_text("stray-aborted-edit\n", encoding="utf-8")
+    conflicts_clean: list[str] = []
+    sha_clean = sync_repo_in_sandbox(
+        rt,
+        handle,
+        mount,
+        shift_token="tok-2",
+        ctx=GitSyncContext(agent_id="ceo", shift_id="sh-clean", on_conflict=conflicts_clean.append),
+    )
+    assert sha_clean == upstream_sha
+    assert conflicts_clean == []
+    assert (sbx_repo / "company/plan.md").read_text(encoding="utf-8") == "v2-upstream\n"
+
+    # Case 2: Diverged local history + dirty unsaved agents/ceo/MEMORY.md -> preserves own edits
+    # to conflict/ceo/sh-dirty, invokes callback, and realigns clone cleanly to origin/main.
+    (sbx_repo / "agents/ceo/MEMORY.md").write_text("diverged-local-commit\n", encoding="utf-8")
+    _git_run(sbx_repo, "add", "agents/ceo/MEMORY.md")
+    _git_run(sbx_repo, "-c", "user.name=CEO", "-c", "user.email=c@sd", "commit", "-m", "local")
+    (sbx_repo / "agents/ceo/MEMORY.md").write_text("unsaved-dirty-note\n", encoding="utf-8")
+
+    (other / "agents/ceo/MEMORY.md").write_text("upstream-note\n", encoding="utf-8")
+    _git_run(other, "add", ".")
+    _git_run(other, "-c", "user.name=Other", "-c", "user.email=o@sd", "commit", "-m", "up2")
+    assert _git_run(other, "push", "origin", "main").returncode == 0
+    upstream_sha2 = _git_run(other, "rev-parse", "HEAD").stdout.strip()
+
+    conflicts_dirty: list[str] = []
+    sha_dirty = sync_repo_in_sandbox(
+        rt,
+        handle,
+        mount,
+        shift_token="tok-3",
+        ctx=GitSyncContext(agent_id="ceo", shift_id="sh-dirty", on_conflict=conflicts_dirty.append),
+    )
+    assert sha_dirty == upstream_sha2
+    assert conflicts_dirty == ["conflict/ceo/sh-dirty"]
+    assert b"upstream-note" in store.read_file("agents/ceo/MEMORY.md", ref="main")
+    assert b"unsaved-dirty-note" in store.read_file(
+        "agents/ceo/MEMORY.md", ref="conflict/ceo/sh-dirty"
+    )
 
 
 def test_github_repo_store_auth_and_pr_creation(tmp_path: pathlib.Path) -> None:

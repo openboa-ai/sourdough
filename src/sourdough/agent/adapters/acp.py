@@ -6,6 +6,7 @@ import json
 import posixpath
 from collections.abc import Mapping
 
+from sourdough.agent.receipt import ParsedAgentOutput, parse_acp_ndjson
 from sourdough.agent.state_dir import build_layer1_playbooks, render_layer1_system_md
 from sourdough.foundation.contracts.execution import ShiftExecutionInput
 from sourdough.foundation.contracts.sandbox import ExecRequest
@@ -86,9 +87,12 @@ class AcpAdapter:
         author_email = (
             shift.repo_mount.git_author_email or f"{shift.agent_id}@{shift.instance_id}.sourdough"
         )
+        agent_dir = shift.repo_mount.agent_dir.strip("/")
         env = {
             "SOURDOUGH_GATEWAY_URL": base,
             "SOURDOUGH_SHIFT_TOKEN": shift.shift_token,
+            "SOURDOUGH_REPO_ROOT": shift.repo_mount.mount_path,
+            "SOURDOUGH_AGENT_DIR": posixpath.join(shift.repo_mount.mount_path, agent_dir),
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"http.{shift.repo_mount.proxy_url}.extraheader",
@@ -117,17 +121,18 @@ class AcpAdapter:
         *,
         warm_sandbox: bool,
     ) -> tuple[ExecRequest, ...]:
-        """Create (`sessions new`) or resume (`sessions ensure`) named ACP session `main`."""
+        """Create (`sessions new`) or resume (`sessions ensure`) scoped ACP session."""
         target = self._acp_target(shift.provider)
         cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
         env = self._provider_env(shift)
+        scope = shift.session_scope or "main"
         action = "new" if (shift.reset_session or not warm_sandbox) else "ensure"
         reqs: list[ExecRequest] = [
             ExecRequest(
                 argv=(
                     "acpx",
                     "--ttl",
-                    "0.05",
+                    "0",
                     "--approve-all",
                     "--model",
                     shift.model,
@@ -135,7 +140,7 @@ class AcpAdapter:
                     "sessions",
                     action,
                     "--name",
-                    "main",
+                    scope,
                 ),
                 cwd=cwd,
                 env=env,
@@ -150,12 +155,12 @@ class AcpAdapter:
                     argv=(
                         "acpx",
                         "--ttl",
-                        "0.05",
+                        "0",
                         "--approve-all",
                         target,
                         "set-mode",
                         "-s",
-                        "main",
+                        scope,
                         "agent-full-access",
                     ),
                     cwd=cwd,
@@ -176,10 +181,11 @@ class AcpAdapter:
         del warm_sandbox
         target = self._acp_target(shift.provider)
         cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
+        scope = shift.session_scope or "main"
         argv: list[str] = [
             "acpx",
             "--ttl",
-            "0.05",
+            "0",
             "--approve-all",
             "--format",
             "json",
@@ -188,7 +194,7 @@ class AcpAdapter:
         ]
         if shift.provider == "anthropic_claude":
             argv.extend(["--append-system-prompt", render_layer1_system_md(shift).decode("utf-8")])
-        argv.extend([target, "prompt", "-s", "main", "--file", prompt_path])
+        argv.extend([target, "prompt", "-s", scope, "--file", prompt_path])
         return ExecRequest(
             argv=tuple(argv),
             cwd=cwd,
@@ -197,12 +203,17 @@ class AcpAdapter:
         )
 
     def build_cancel_request(self, shift: ShiftExecutionInput) -> ExecRequest:
-        """Build cooperative `acpx <agent> cancel -s main` command for Interrupt & Redirect."""
+        """Build cooperative `acpx <agent> cancel -s <scope>` command for Interrupt & Redirect."""
         target = self._acp_target(shift.provider)
         cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
+        scope = shift.session_scope or "main"
         return ExecRequest(
-            argv=("acpx", target, "cancel", "-s", "main"),
+            argv=("acpx", target, "cancel", "-s", scope),
             cwd=cwd,
             env=self._provider_env(shift),
             timeout_seconds=15.0,
         )
+
+    def parse_output(self, stdout: bytes, stderr: bytes = b"") -> ParsedAgentOutput:
+        """Parse ACP NDJSON stream once at adapter boundary into scrubbed text/errors (ADR-36)."""
+        return parse_acp_ndjson(stdout, stderr)

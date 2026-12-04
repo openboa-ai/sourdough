@@ -309,6 +309,7 @@ class UsageRecord:
     output_tokens: int
     cached_tokens: int = 0
     reasoning_tokens: int = 0
+    peak_context_tokens: int = 0
     cost_minor: int | None = None
     currency: str | None = None
     minor_exponent: int | None = None

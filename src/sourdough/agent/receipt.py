@@ -1,0 +1,194 @@
+"""Boundary-parsed ShiftReceipt builder & ACP NDJSON parser (ADR-36, REQ-SYS-04)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from sourdough.foundation.contracts.execution import (
+    ShiftActionTrace,
+    ShiftExecutionInput,
+    ShiftReceipt,
+)
+from sourdough.foundation.contracts.proxy import UsageRecordInput
+from sourdough.foundation.contracts.state_models import ShiftStatus
+from sourdough.foundation.scrubbing import scrub_text, scrub_value
+
+MAX_SUMMARY_CHARS = 800
+MAX_STORED_ACTIONS = 64
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedAgentOutput:
+    """Structured summary extracted once at boundary from raw ACP NDJSON output."""
+
+    assistant_text: str
+    error_message: str | None = None
+    saw_system_error: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptBuildInput:
+    """Grouped boundary inputs for assembling one ShiftReceipt."""
+
+    status: ShiftStatus
+    error_code: str | None
+    git_status: str
+    parsed_output: ParsedAgentOutput
+    actions: Sequence[ShiftActionTrace] = ()
+    usage: Sequence[UsageRecordInput] = ()
+    changed_files: Sequence[str] = ()
+    branches_pushed: Sequence[str] = ()
+    repo_changed: bool = False
+
+
+def _extract_acp_text(obj: dict[str, Any]) -> str:
+    params = obj.get("params")
+    if isinstance(params, dict):
+        update = params.get("update")
+        if isinstance(update, dict):
+            content = update.get("content")
+            if isinstance(content, dict) and content.get("type") == "text":
+                txt = content.get("text")
+                if isinstance(txt, str):
+                    return txt
+    text_val = obj.get("text") or obj.get("message")
+    return text_val if isinstance(text_val, str) else ""
+
+
+def _extract_acp_error(obj: dict[str, Any]) -> tuple[bool, str | None]:
+    is_sys_err = obj.get("type") == "systemError"
+    if not is_sys_err and "error" not in obj:
+        return False, None
+    err_obj = obj.get("error")
+    if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+        return is_sys_err, err_obj["message"]
+    msg = obj.get("message")
+    return is_sys_err, msg if isinstance(msg, str) else None
+
+
+def _iter_json_dicts(raw_out: str) -> tuple[bool, list[dict[str, Any]]]:
+    parsed: list[dict[str, Any]] = []
+    for line in raw_out.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            parsed.append(obj)
+    return bool(parsed), parsed
+
+
+def parse_acp_ndjson(stdout: bytes, stderr: bytes = b"") -> ParsedAgentOutput:
+    """Parse ACP NDJSON chunks once at boundary into scrubbed human-readable summary."""
+    raw_out = stdout.decode("utf-8", errors="replace")
+    parsed_any, objects = _iter_json_dicts(raw_out)
+    chunks: list[str] = []
+    error_msg: str | None = None
+    saw_sys_err = False
+
+    for obj in objects:
+        is_sys, maybe_err = _extract_acp_error(obj)
+        saw_sys_err = saw_sys_err or is_sys
+        if maybe_err is not None:
+            error_msg = maybe_err
+        txt = _extract_acp_text(obj)
+        if txt:
+            chunks.append(txt)
+
+    if not parsed_any and raw_out.strip():
+        chunks.append(raw_out.strip())
+
+    raw_err = stderr.decode("utf-8", errors="replace").strip()
+    if error_msg is None and raw_err:
+        error_msg = raw_err[:300]
+
+    combined = "".join(chunks).strip()
+    if len(combined) > MAX_SUMMARY_CHARS:
+        combined = combined[-MAX_SUMMARY_CHARS:]
+    return ParsedAgentOutput(
+        assistant_text=scrub_text(combined),
+        error_message=scrub_text(error_msg) if error_msg else None,
+        saw_system_error=saw_sys_err,
+    )
+
+
+def build_shift_receipt(shift: ShiftExecutionInput, details: ReceiptBuildInput) -> ShiftReceipt:
+    """Assemble one authoritative ShiftReceipt and compute exact no_op semantics."""
+    action_tuple = tuple(details.actions[:MAX_STORED_ACTIONS])
+    mutating_count = sum(1 for a in details.actions if a.mutating and a.outcome == "allowed")
+    pushed = tuple(dict.fromkeys(b for b in details.branches_pushed if b))
+    no_op = (
+        details.status == "succeeded"
+        and details.git_status == "clean"
+        and not details.repo_changed
+        and mutating_count == 0
+        and len(pushed) == 0
+    )
+    summary = (
+        details.parsed_output.assistant_text
+        or details.parsed_output.error_message
+        or details.git_status
+    )
+    if len(summary) > MAX_SUMMARY_CHARS:
+        summary = summary[:MAX_SUMMARY_CHARS]
+    return ShiftReceipt(
+        shift_id=shift.shift_id,
+        agent_id=shift.agent_id,
+        shift_kind=shift.shift_kind,
+        session_scope=shift.session_scope,
+        status=details.status,
+        no_op=no_op,
+        error_code=details.error_code,
+        mutating_action_count=mutating_count,
+        actions=action_tuple,
+        llm_requests=sum(u.request_count for u in details.usage),
+        input_tokens=sum(u.input_tokens for u in details.usage),
+        cached_tokens=sum(u.cached_tokens for u in details.usage),
+        peak_context_tokens=max((u.peak_context_tokens for u in details.usage), default=0),
+        output_tokens=sum(u.output_tokens for u in details.usage),
+        reasoning_tokens=sum(u.reasoning_tokens for u in details.usage),
+        changed_files=tuple(details.changed_files),
+        branches_pushed=pushed,
+        outcome_summary=scrub_text(summary),
+    )
+
+
+def serialize_receipt(receipt: ShiftReceipt) -> dict[str, Any]:
+    """Serialize a ShiftReceipt into a scrubbed JSON-safe dict for AgentStateDir JSONL."""
+    payload: dict[str, Any] = {
+        "shift_id": receipt.shift_id,
+        "agent_id": receipt.agent_id,
+        "shift_kind": receipt.shift_kind,
+        "session_scope": receipt.session_scope,
+        "status": receipt.status,
+        "no_op": receipt.no_op,
+        "error_code": receipt.error_code,
+        "mutating_action_count": receipt.mutating_action_count,
+        "actions": [
+            {
+                "action": a.action,
+                "mutating": a.mutating,
+                "outcome": a.outcome,
+                "error_code": a.error_code,
+                "resource": a.resource,
+            }
+            for a in receipt.actions
+        ],
+        "llm_requests": receipt.llm_requests,
+        "input_tokens": receipt.input_tokens,
+        "cached_tokens": receipt.cached_tokens,
+        "peak_context_tokens": receipt.peak_context_tokens,
+        "output_tokens": receipt.output_tokens,
+        "reasoning_tokens": receipt.reasoning_tokens,
+        "changed_files": list(receipt.changed_files),
+        "branches_pushed": list(receipt.branches_pushed),
+        "outcome_summary": receipt.outcome_summary,
+    }
+    scrubbed = scrub_value(payload)
+    return scrubbed if isinstance(scrubbed, dict) else payload
