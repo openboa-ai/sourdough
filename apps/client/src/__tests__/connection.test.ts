@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { validateControlPlaneUrl } from "../api/connection";
+import {
+  DESKTOP_KEYCHAIN_SERVICE,
+  notifyDesktopWatchTarget,
+  openExternalUrl,
+  readDesktopToken,
+  saveDesktopToken,
+} from "../api/desktopBridge";
 import { parseSseFrame, subscribeAdminEvents } from "../api/sse";
 
 describe("REQ-UI-03 strict connection validation & SSE Bearer headers", () => {
@@ -76,5 +83,43 @@ describe("REQ-UI-03 strict connection validation & SSE Bearer headers", () => {
     expect(capturedUrl).toBe("https://board.example.com/v1/admin/events/stream");
     expect(capturedUrl).not.toContain("token=");
     expect(capturedHeaders.Authorization).toBe("Bearer fixture-token");
+  });
+
+  it("isolates OS Keychain credentials per instance_id and delegates system browser open via window.zero", async () => {
+    const setMock = vi.fn(async () => true);
+    const getMock = vi.fn(async ({ account }: { service: string; account: string }) =>
+      account === "acme-prod" ? "secret-acme" : null,
+    );
+    const invokeMock = vi.fn(async () => ({ ok: true }));
+    const openUrlMock = vi.fn(async () => true);
+
+    (window as unknown as { zero?: unknown }).zero = {
+      credentials: { set: setMock, get: getMock },
+      invoke: invokeMock,
+      os: { openUrl: openUrlMock },
+    };
+
+    try {
+      await saveDesktopToken("acme-prod", "secret-acme");
+      expect(setMock).toHaveBeenCalledWith({
+        service: DESKTOP_KEYCHAIN_SERVICE,
+        account: "acme-prod",
+        secret: "secret-acme",
+      });
+      expect(await readDesktopToken("acme-prod")).toBe("secret-acme");
+      expect(await readDesktopToken("other-co")).toBeNull();
+
+      await notifyDesktopWatchTarget("http://127.0.0.1:8080", "acme-prod", "Acme Co");
+      expect(invokeMock).toHaveBeenCalledWith("sourdough.desktop.setWatchTarget", {
+        base_url: "http://127.0.0.1:8080",
+        instance_id: "acme-prod",
+        company_name: "Acme Co",
+      });
+
+      await openExternalUrl("https://openboa.ai/docs");
+      expect(openUrlMock).toHaveBeenCalledWith({ url: "https://openboa.ai/docs" });
+    } finally {
+      delete (window as unknown as { zero?: unknown }).zero;
+    }
   });
 });
