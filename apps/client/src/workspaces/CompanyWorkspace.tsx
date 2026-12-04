@@ -20,7 +20,9 @@ import type { AgentItem, WorkItem } from "../api/types";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
-  avatarForAgent,
+  agentDisplayName,
+  agentRoleLabel,
+  avatarPropsForAgent,
   cleanBriefingCopy,
   extractRepoPaths,
   formatNsTime,
@@ -532,7 +534,7 @@ export function CompanyWorkspace() {
           <div className="sd-org-identity">
             <span className="sd-avatar-wrap">
               <AgentAvatar
-                agent={avatarForAgent(ag.agent_id)}
+                {...avatarPropsForAgent(ag.agent_id, data.agents)}
                 size={compact ? 28 : 34}
                 state={meta.running ? "working" : meta.hasBoardReview ? "waiting" : "ready"}
               />
@@ -543,9 +545,12 @@ export function CompanyWorkspace() {
               />
             </span>
             <Stack gap={2}>
-              <Text className="sd-label">{ag.display_name}</Text>
+              <Text className="sd-label">{agentDisplayName(ag)}</Text>
               <Text variant="help">
-                {tier === "executive" ? "Primary Executive" : "Autonomous Specialist"}
+                {agentRoleLabel(
+                  ag,
+                  tier === "executive" ? "Primary Executive" : "Autonomous Specialist",
+                )}
               </Text>
             </Stack>
           </div>
@@ -1102,7 +1107,7 @@ export function CompanyWorkspace() {
                     <div className="sd-briefing-head">
                       <Inline gap={8} align="center">
                         <AgentAvatar
-                          agent={avatarForAgent(senderId)}
+                          {...avatarPropsForAgent(senderId, data.agents)}
                           size={24}
                           state={runningAgentIds.has(senderId) ? "working" : "ready"}
                         />

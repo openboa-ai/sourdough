@@ -52,7 +52,9 @@ class GitPullResult:
 class GitPushResult:
     """DIP-neutral result returned by the injected Shift-end git safety net callback."""
 
-    status: Literal["clean", "synced", "conflict", "skipped_feature_branch"]
+    status: Literal[
+        "clean", "synced", "conflict", "skipped_feature_branch", "consolidation_diverted"
+    ]
     commit_sha: str = ""
     conflict_branch: str | None = None
     detail: str = ""
@@ -189,7 +191,10 @@ class AgentShiftRunner:
             for path, content in self._adapter.layer1_files(shift).items():
                 self._sandbox.write_file(handle, path, content)
             prompt_path = "/tmp/shift_prompt.md"
+            digest_path = "/tmp/consolidation_input/recent_shifts.jsonl"
             self._sandbox.write_file(handle, prompt_path, render_shift_prompt(shift))
+            if shift.consolidation_digest:
+                self._sandbox.write_file(handle, digest_path, shift.consolidation_digest)
 
             prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
             if callable(prepare_fn):
@@ -221,6 +226,8 @@ class AgentShiftRunner:
                 with self._lock:
                     self._active.pop(shift.shift_id, None)
                 self._cleanup_prompt(handle, prompt_path)
+                if shift.consolidation_digest:
+                    self._cleanup_prompt(handle, digest_path)
         except Exception:
             with contextlib.suppress(Exception):
                 self._sandbox.release(handle, destroy=False)
@@ -328,8 +335,16 @@ class AgentShiftRunner:
                 repo_changed=(repo_after != repo_before),
             ),
         )
-        conflict_branch = sync_conflict or (push.conflict_branch if push is not None else None)
-        summary = conflict_branch or receipt.outcome_summary or git_status
+        cons_divert = (
+            push.conflict_branch
+            if push is not None and push.status == "consolidation_diverted"
+            else None
+        )
+        push_conflict = (
+            push.conflict_branch if push is not None and push.status == "conflict" else None
+        )
+        conflict_branch = sync_conflict or push_conflict
+        summary = cons_divert or conflict_branch or receipt.outcome_summary or git_status
         result = ShiftExecutionResult(
             shift_id=shift.shift_id,
             status=status,
@@ -341,6 +356,7 @@ class AgentShiftRunner:
             summary=summary,
             receipt=receipt,
             sync_conflict_branch=conflict_branch,
+            consolidation_diverted_branch=cons_divert,
         )
         self._sessions.append(
             shift.agent_id,

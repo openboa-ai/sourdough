@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.exc import IntegrityError
 
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
@@ -17,7 +18,7 @@ from sourdough.foundation.contracts.state_models import (
     PolicyRecord,
     PolicyStatementRecord,
 )
-from sourdough.foundation.errors import NotFoundError, VersionConflictError
+from sourdough.foundation.errors import NotFoundError, ValidationFailedError, VersionConflictError
 from sourdough.foundation.storage.schema import (
     agents_table,
     audit_log_table,
@@ -30,7 +31,10 @@ from sourdough.foundation.storage.schema import (
 def _row_to_agent(row: RowMapping) -> AgentRecord:
     return AgentRecord(
         agent_id=row["agent_id"],
-        display_name=row["display_name"],
+        name=row["name"],
+        role=row["role"],
+        avatar_type=row["avatar_type"],
+        avatar_color=row["avatar_color"],
         agent_dir=row["agent_dir"],
         mission=row["mission"],
         adapter=row["adapter"],
@@ -112,21 +116,29 @@ class SqlAgentStore:
         return [_row_to_agent(r) for r in self._conn.execute(stmt).mappings()]
 
     def insert(self, record: AgentRecord) -> None:
-        self._conn.execute(
-            sa.insert(agents_table).values(
-                agent_id=record.agent_id,
-                display_name=record.display_name,
-                agent_dir=record.agent_dir,
-                mission=record.mission,
-                adapter=record.adapter,
-                provider=record.provider,
-                execution_profile_ref=record.execution_profile_ref,
-                fencing_token=record.fencing_token,
-                status=record.status,
-                created_at_ns=record.created_at_ns,
-                retired_at_ns=record.retired_at_ns,
+        try:
+            self._conn.execute(
+                sa.insert(agents_table).values(
+                    agent_id=record.agent_id,
+                    name=record.name,
+                    role=record.role,
+                    avatar_type=record.avatar_type,
+                    avatar_color=record.avatar_color,
+                    agent_dir=record.agent_dir,
+                    mission=record.mission,
+                    adapter=record.adapter,
+                    provider=record.provider,
+                    execution_profile_ref=record.execution_profile_ref,
+                    fencing_token=record.fencing_token,
+                    status=record.status,
+                    created_at_ns=record.created_at_ns,
+                    retired_at_ns=record.retired_at_ns,
+                )
             )
-        )
+        except IntegrityError as exc:
+            raise ValidationFailedError(
+                f"Agent '{record.agent_id}' or active name '{record.name}' violates uniqueness."
+            ) from exc
 
     def update_profile_and_mission(
         self,
@@ -134,11 +146,16 @@ class SqlAgentStore:
         *,
         execution_profile_ref: str,
         mission: str,
+        role: str | None = None,
     ) -> AgentRecord:
+        values: dict[str, object] = {
+            "execution_profile_ref": execution_profile_ref,
+            "mission": mission,
+        }
+        if role is not None:
+            values["role"] = role
         res = self._conn.execute(
-            sa.update(agents_table)
-            .where(agents_table.c.agent_id == agent_id)
-            .values(execution_profile_ref=execution_profile_ref, mission=mission)
+            sa.update(agents_table).where(agents_table.c.agent_id == agent_id).values(**values)
         )
         if res.rowcount == 0:
             raise NotFoundError(f"Agent '{agent_id}' not found.")

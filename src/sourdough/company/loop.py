@@ -11,6 +11,7 @@ from sourdough.company.dispatcher import CompanyDispatcher, DispatchOutcome
 from sourdough.company.events import EventRouter
 from sourdough.company.gateway import ActionGateway
 from sourdough.company.scheduler import TimerScheduler
+from sourdough.company.watchdog import HealthWatchdog
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventTransport
 from sourdough.foundation.contracts.state import StateStore
@@ -29,6 +30,7 @@ class OrchestratorDeps:
     timers: TimerScheduler
     dispatcher: CompanyDispatcher
     gateway: ActionGateway
+    watchdog: HealthWatchdog | None = None
     clock: Clock | None = None
     poll_interval_seconds: float = 0.25
 
@@ -66,8 +68,11 @@ class ControlPlaneOrchestrator:
             self._in_flight.pop(agent_id, None)
 
     async def tick_once(self) -> list[str]:
-        """Fire due timers and schedule shifts for active agents with queued due inbox rows."""
+        """Fire due timers, run bounded health watchdog, and dispatch eligible agent shifts."""
         await self._deps.timers.tick()
+        if self._deps.watchdog is not None:
+            with contextlib.suppress(Exception):
+                await self._deps.watchdog.check_if_due()
         cfg = self._deps.config_provider()
         capacity = max(0, cfg.company.max_parallel_agents - len(self._in_flight))
         if capacity <= 0:

@@ -78,7 +78,7 @@ const FOUNDING_TEAM_SPEC = {
   agents: [
     {
       agent_id: "ceo",
-      display_name: "Executive Lead",
+      role: "Executive Lead",
       execution_profile_ref: "default",
       mission:
         "Deliver /repo/CHARTER.md: decompose objectives into work_items, hire and delegate specialists within boundary, review outcomes, and report truthfully to Board.",
@@ -102,7 +102,7 @@ const FOUNDING_TEAM_SPEC = {
     },
     {
       agent_id: "finance",
-      display_name: "Finance & Accounting",
+      role: "Finance & Accounting",
       execution_profile_ref: "default",
       mission:
         "Maintain balanced double-entry Corporate Ledger, reconcile usage.report, outbox.list, audit.list, and bound read-only external statements, post settled revenues/fees/invoices, and alert anomalies or unreconciled outcome_unknown holds.",

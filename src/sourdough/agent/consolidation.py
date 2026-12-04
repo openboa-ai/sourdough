@@ -6,23 +6,12 @@ import json
 import os
 import pathlib
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 from sourdough.agent.state_dir import AgentStateDir
-from sourdough.foundation.contracts.execution import SessionRecord
+from sourdough.foundation.contracts.execution import ConsolidationPlan, SessionRecord
 from sourdough.foundation.scrubbing import scrub_value
 
 MAX_CONSOLIDATION_DIGEST_BYTES = 24 * 1024
-
-
-@dataclass(frozen=True, slots=True)
-class ConsolidationPlan:
-    """Decision whether to skip Consolidation at $0 or stage a redacted session digest."""
-
-    should_run: bool
-    newest_shift_id: str | None = None
-    digest_bytes: bytes = b""
-    activity_shift_count: int = 0
 
 
 class ConsolidationPlanner:

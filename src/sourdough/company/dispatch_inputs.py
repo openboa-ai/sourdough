@@ -110,6 +110,7 @@ class ShiftBuildParams:
     repo_proxy_url: str | None
     authorized_actions: Sequence[str]
     wake_context_md: str = ""
+    consolidation_digest: bytes | None = None
 
 
 def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
@@ -120,7 +121,8 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         instance_id=cfg.instance_id,
         shift_id=params.shift_id,
         agent_id=agent.agent_id,
-        display_name=agent.display_name,
+        display_name=agent.name,
+        role=agent.role,
         fencing_token=params.fencing,
         adapter=agent.adapter,
         provider=agent.provider,
@@ -134,7 +136,7 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
             agent_dir=agent.agent_dir,
             proxy_url=proxy_url,
             branch=cfg.repo.default_branch,
-            git_author_name=agent.display_name,
+            git_author_name=agent.name,
             git_author_email=f"{agent.agent_id}@{cfg.instance_id}.sourdough",
         ),
         gateway_url=cfg.sandbox_proxy.advertised_url,
@@ -147,4 +149,5 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         session_scope=params.decision.session_scope,
         shift_kind="consolidation" if params.is_cons else "standard",
         wake_context_md=params.wake_context_md,
+        consolidation_digest=params.consolidation_digest,
     )

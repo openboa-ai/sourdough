@@ -155,7 +155,7 @@ def _seed_agent(state: SqlStateStore, agent_id: str = "ceo") -> None:
         uow.agents.insert(
             AgentRecord(
                 agent_id=agent_id,
-                display_name="CEO",
+                name="CEO",
                 agent_dir=f"agents/{agent_id}",
                 mission="Operate company.",
                 adapter="acp",

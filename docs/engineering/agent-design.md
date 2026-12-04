@@ -17,7 +17,7 @@ All five Track A design decisions (`ADR-17`..`ADR-21`) are locked prior to imple
 | **`ADR-19`** | Git-Native File Memory (`/repo/agents/<id>/MEMORY.md` + `memory/YYYY-MM-DD.md` + `memory/<topic>.md`), Disabled Ephemeral CLI Memory & Guardrailed `Memory Consolidation` | **LOCKED (Normative)** |
 | **`ADR-20`** | Operational Hygiene (`NO_OP`, Intra-Shift Tool-Repeat Guard), Ephemeral Subagent vs. Company Delegation Layering & 4-Tier Self-Modification Safety | **LOCKED (Normative)** |
 | **`ADR-21`** | Role-Free Founding Team Starter Kit (Executive + Finance/Accounting Day-1 Separation of Duties, Starter Chart of Accounts & Channels) | **LOCKED (Normative)** |
-| **`ADR-35`..`ADR-37`** | Shift Lifecycle FSM, `--ttl 0` Taint Isolation, Boundary `ShiftReceipt` SSOT, Work-Scoped Sessions (`-s work-<id>`), Context-Pressure Rollover & Operational Turn Ceiling ([autonomous-runtime-architecture/spec.md](autonomous-runtime-architecture/spec.md)) | **LOCKED (Normative)** |
+| **`ADR-35`..`ADR-37`, `ADR-40`** | Shift Lifecycle FSM, `--ttl 0` Taint Isolation, Boundary `ShiftReceipt` SSOT, Work-Scoped Sessions (`-s work-<id>`), Context-Pressure Rollover, Operational Turn Ceiling, Wired `Memory Consolidation` Flywheel & Unified Onboarding ([autonomous-runtime-architecture/spec.md](autonomous-runtime-architecture/spec.md)) | **LOCKED (Normative)** |
 
 ---
 
@@ -136,14 +136,14 @@ flowchart TB
      - `/repo/agents/<id>/MEMORY.md`: Curated long-term semantic index strictly capped at **`<= 200 lines` and `<= 16 KiB`**.
      - `/repo/agents/<id>/memory/YYYY-MM-DD.md`: Append-only daily working notes recording active context, decisions, and observations during regular shifts.
      - `/repo/agents/<id>/memory/<topic>.md`: Deep reference notes searched on demand via `rg`/`cat`.
-  3. **Guardrailed `Memory Consolidation` (`src/sourdough/agent/consolidation.py`):**
-     - Triggered by recurring `memory.consolidation_due` timer, running strictly as a **standard Fresh Shift on the employee's own `(adapter, provider)`** (never cross-provider) and resetting the warm session afterward.
-     - **Idle Skip (`$0`):** If zero non-NO-OP shifts have completed since the consolidation cursor in `AgentStateDir`, skip execution without starting a sandbox or calling any LLM.
-     - **Redacted Digest Input:** Plane 1 stages compact, redacted summaries of recent `AgentStateDir` JSONL sessions (decisions, action outcomes, errors, peer feedback) under `/tmp/consolidation_input/recent_shifts.jsonl` via `write_file()`.
+  3. **Wired End-to-End Guardrailed `Memory Consolidation` (`src/sourdough/agent/consolidation.py`, `ADR-40`, `REQ-SYS-15`):**
+     - **Explicit Lifecycle Timer Emission:** Every employee hired via `AgentService.hire()` (both founding bootstrap and runtime hiring) atomically receives a staggered `weekly-consolidation` timer carrying `payload.event_topic = "memory.consolidation_due"`. `TimerScheduler` allowlists `_ALLOWED_LIFECYCLE_TOPICS = {"memory.consolidation_due"}` so due timers emit `topic="memory.consolidation_due"` directly (`source="core.scheduler"`, `loop_depth=0`).
+     - **Idle Skip (`$0`) via `ConsolidationPlannerPort`:** Wired into `CompanyDispatcher` in `server.py`. Before acquiring any sandbox or minting tokens, `ConsolidationPlanner.plan(agent_id)` inspects scrubbed `ShiftReceipt` entries in `AgentStateDir` since the persisted consolidation cursor. When zero non-`no_op` shifts exist, `CompanyDispatcher` short-circuits immediately (`0` container execs, `0` LLM calls, `$0`), marks the inbox item `done`, and preserves the cursor.
+     - **Fresh Shift & Redacted Digest Input:** When `should_run` is `True`, the shift executes strictly as a Fresh Shift (`session_scope="consolidation"`, `reset_session=True`) on the employee's own `(adapter, provider)`. `AgentShiftRunner` stages compact redacted `ShiftReceipt` summaries at `/tmp/consolidation_input/recent_shifts.jsonl` via `write_file()` (scrubbed in `finally`), appends 3-tier consolidation instructions (`MEMORY.md`, `memory/<topic>.md`, `AGENTS.md` / `.agents/skills/`) to `/tmp/shift_prompt.md`, and resets the warm session afterward.
      - **Deterministic `pre-receive` & Pre-Push Sanity Gate (2 Rules before `main` accepts changes):**
        1. **Size Ceiling:** Reject push if `MEMORY.md` exceeds `200 lines` or `16 KiB` (and enforce the identical `200 lines / 16 KiB` cap on `/repo/agents/<id>/AGENTS.md` across all shifts).
-       2. **Anti-Wipeout Guard:** If a single consolidation pass shrinks `MEMORY.md` line count by **`> 50%`**, divert the commit off `main` onto `consolidation-review/<agent_id>/<shift_id>` and emit `agent.consolidation_flagged` for review or `RepoStore.rollback()`.
-     - **Atomic Cursor Advance:** Advance the consolidation cursor in `AgentStateDir` strictly AFTER the Git push succeeds.
+       2. **Anti-Wipeout Guard & Clean Diversion:** If a single consolidation pass shrinks `MEMORY.md` line count by **`> 50%`**, `pre-receive` rejects `main`, `git_sync.py` detects `"consolidation-review/"` and diverts the commit cleanly onto `consolidation-review/<agent_id>/<shift_id>` without rebasing or `--force`, and `CompanyDispatcher` emits `agent.consolidation_flagged` while **holding the consolidation cursor unadvanced** for review or `RepoStore.rollback()`.
+     - **Atomic Post-Push Cursor Advance:** `ConsolidationPlanner.advance_cursor()` runs strictly AFTER a clean `succeeded` consolidation shift commits and pushes to `main`.
 
 ---
 
@@ -179,13 +179,14 @@ flowchart TB
 | **Initial `/repo/agents/<id>/AGENTS.md`** *(Employee R/W)* | Prioritization checklist, least-privilege hiring rules, executive reporting format *(freely optimized over time)*. | Reconciliation checklist (rely strictly on authoritative data sources, never informal chat claims), reversal-only correction rules *(freely optimized over time)*. |
 | **Granted Permissions (`grant` ∩ `boundary`)** | `collab.*`, `work.*`, `timer.*`, `subscription.*`, `agent.list`/`hire`/`update`, `policy.list`/`upsert`/`binding` *(non-escalating)*, `company.status`/`publish`, read-only `ledger.accounts(list)`/`transactions`/`report`, `usage.report`, `outbox.list`, `audit.list`. | `ledger.*` (`accounts`, `post`, `transactions`, `report`), `usage.report`, `outbox.list`, `audit.list`, `collab.*`, `work.*`, `timer.*`, `subscription.*`, `company.status`/`publish`, plus explicitly bound read-only external data/statement connector actions. |
 | **Explicit Boundary Exclusions** | **ZERO `ledger.post` / ledger mutation rights**; no unapproved `live` external mutations. | **ZERO `agent.hire`/`update` or `policy.*` rights**; **ZERO mutating operational external connector actions**. |
-| **Seeded `event_subscriptions`** | `agent.sync_conflict`, `connector.*.outcome_unknown`, `agent.consolidation_flagged` *(+ direct `@mention`/DM)*. | `connector.*.financial.settled`, `connector.*.outcome_unknown` *(+ direct `@mention`/DM)*. |
-| **Seeded `timers`** | Daily operating review (`NO_OP`-capable); weekly `memory.consolidation_due`. | Daily ledger & usage reconciliation (`NO_OP`-capable); periodic financial close report PR; weekly `memory.consolidation_due`. |
+| **Seeded `event_subscriptions`** | `agent.sync_conflict`, `connector.*.outcome_unknown`, `agent.consolidation_flagged`, `company.health_alert` *(+ direct `@mention`/DM)*. | `connector.*.financial.settled`, `connector.*.outcome_unknown`, `agent.sync_conflict` *(+ direct `@mention`/DM)*. |
+| **Seeded `timers`** | Daily operating review (`NO_OP`-capable); staggered `weekly-consolidation` (`memory.consolidation_due`, auto-provisioned by `AgentService.hire()`). | Daily ledger & usage reconciliation (`NO_OP`-capable); periodic financial close report PR; staggered `weekly-consolidation` (`memory.consolidation_due`, auto-provisioned by `AgentService.hire()`). |
 
-  2. **Seeded Starter Chart of Accounts (`ledger_accounts`, USD default `minor_exponent = 6`):**
+  2. **Reusable Specialist Policy Presets (`templates/founding/team.yaml`, `ADR-40`):** Seeds ready-to-bind least-privilege templates (`specialist-contributor-policy` for autonomous delivery without `agent.hire`/`policy.*`/`ledger.post` and `independent-reviewer-policy` for independent peer review, verification, and `company.publish` merges) plus descriptive founding `role` labels (`Executive Lead`, `Finance & Accounting`) and immutable distinct `name` / `avatar { type, color }` allocation through unified `AgentService.hire()`.
+  3. **Seeded Starter Chart of Accounts (`ledger_accounts`, USD default `minor_exponent = 6`):**
      `asset:cash:operating`, `liability:accounts_payable`, `equity:capital`, `revenue:operations`, `expense:ai:api_usage`, `expense:ai:subscription`, `expense:external:fees`.
-  3. **Seeded Starter Channels (`channels`):** `#general` (`public`) and `#finance` (`public`).
-  4. **Explicit Authoritative Data-Source Binding (Default-Deny Preserved):** Whenever Board registers a new external connector providing financial statements or authoritative business data, Board explicitly binds that connector's Read-Only actions to the `finance` employee's policies (no implicit wildcard grant to arbitrary future connectors).
+  4. **Seeded Starter Channels (`channels`):** `#general` (`public`) and `#finance` (`public`).
+  5. **Explicit Authoritative Data-Source Binding (Default-Deny Preserved):** Whenever Board registers a new external connector providing financial statements or authoritative business data, Board explicitly binds that connector's Read-Only actions to the `finance` employee's policies (no implicit wildcard grant to arbitrary future connectors).
 
 ---
 

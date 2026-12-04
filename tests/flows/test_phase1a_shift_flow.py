@@ -126,7 +126,7 @@ async def test_phase1a_full_shift_lifecycle_and_crash_reconciliation(
         uow.agents.insert(
             AgentRecord(
                 agent_id="ceo",
-                display_name="CEO",
+                name="CEO",
                 agent_dir="agents/ceo",
                 mission="Deliver charter",
                 adapter="acp",

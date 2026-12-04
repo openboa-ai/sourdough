@@ -22,6 +22,8 @@ from sourdough.company.wake_context import build_wake_context_md
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.execution import (
+    ConsolidationPlan,
+    ConsolidationPlannerPort,
     SessionStore,
     ShiftExecutionInput,
     ShiftExecutionResult,
@@ -63,6 +65,7 @@ class DispatcherHooks:
     transport: EventTransport | None = None
     sessions: SessionStore | None = None
     repo: RepoStore | None = None
+    consolidation: ConsolidationPlannerPort | None = None
     on_shift_settled: Callable[[str], None] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
     clock: Clock | None = None
@@ -100,7 +103,9 @@ class CompanyDispatcher:
         self._tokens = tokens
         self._pause_guard = h.pause_guard
         self._transport = h.transport
+        self._sessions = h.sessions
         self._repo = h.repo
+        self._consolidation = h.consolidation
         self._on_shift_settled = h.on_shift_settled
         self._reconcile_sandboxes = h.reconcile_sandboxes
         self._clock: Clock = h.clock or SystemClock()
@@ -188,6 +193,12 @@ class CompanyDispatcher:
             "",
         )
 
+    def _plan_consolidation(self, claimed: _ClaimedShift) -> ConsolidationPlan | None:
+        if not claimed.is_cons or self._consolidation is None or self._sessions is None:
+            return None
+        recent = self._sessions.read_recent(claimed.agent.agent_id, limit=200)
+        return self._consolidation.plan(claimed.agent.agent_id, recent)
+
     def _provision_shift_input(
         self,
         claimed: _ClaimedShift,
@@ -195,6 +206,7 @@ class CompanyDispatcher:
         cfg: RuntimeConfig,
         repo_proxy_url: str | None,
         authorized_actions: Sequence[str],
+        consolidation_digest: bytes | None = None,
     ) -> ShiftExecutionInput:
         trigger_depth, corr_id, caus_id = extract_batch_causal_context(claimed.batch)
         wake_ctx = build_wake_context_md(
@@ -234,6 +246,7 @@ class CompanyDispatcher:
                 repo_proxy_url=repo_proxy_url,
                 authorized_actions=authorized_actions,
                 wake_context_md=wake_ctx,
+                consolidation_digest=consolidation_digest,
             )
         )
 
@@ -244,7 +257,7 @@ class CompanyDispatcher:
         repo_proxy_url: str | None = None,
         authorized_actions: Sequence[str] = (),
     ) -> DispatchOutcome:
-        """Claim and execute one Shift with guaranteed terminal settlement (ADR-35)."""
+        """Claim and execute one Shift with guaranteed terminal settlement (ADR-35, ADR-40)."""
         if self._pause_guard is not None:
             paused = self._pause_guard.is_paused(agent_id=agent_id)
             if paused is not None:
@@ -260,31 +273,42 @@ class CompanyDispatcher:
         if claimed is None:
             return DispatchOutcome(dispatched=False, reason=skip_reason)
 
+        cons_plan: ConsolidationPlan | None = None
         settled_result: ShiftExecutionResult | None = None
         failure_reason = ""
         try:
-            shift_input = self._provision_shift_input(
-                claimed,
-                cfg=cfg,
-                repo_proxy_url=repo_proxy_url,
-                authorized_actions=authorized_actions,
-            )
-            await self._publish_lifecycle(
-                topic="shift.started",
-                agent_id=agent_id,
-                shift_id=claimed.shift_id,
-                occurred_at_ns=claimed.now_ns,
-                payload={
-                    "shift_id": claimed.shift_id,
-                    "agent_id": agent_id,
-                    "fencing_token": claimed.fencing,
-                    "trigger_count": len(claimed.batch),
-                    "is_consolidation": claimed.is_cons,
-                    "session_scope": claimed.decision.session_scope,
-                    "reset_session": claimed.decision.reset_session,
-                },
-            )
-            settled_result = await self._runner.run_shift(shift_input)
+            cons_plan = self._plan_consolidation(claimed)
+            if cons_plan is not None and not cons_plan.should_run:
+                settled_result = ShiftExecutionResult(
+                    shift_id=claimed.shift_id,
+                    status="succeeded",
+                    no_op=True,
+                    summary="Consolidation skipped at $0 (zero new non-no_op activity).",
+                )
+            else:
+                shift_input = self._provision_shift_input(
+                    claimed,
+                    cfg=cfg,
+                    repo_proxy_url=repo_proxy_url,
+                    authorized_actions=authorized_actions,
+                    consolidation_digest=cons_plan.digest_bytes if cons_plan else None,
+                )
+                await self._publish_lifecycle(
+                    topic="shift.started",
+                    agent_id=agent_id,
+                    shift_id=claimed.shift_id,
+                    occurred_at_ns=claimed.now_ns,
+                    payload={
+                        "shift_id": claimed.shift_id,
+                        "agent_id": agent_id,
+                        "fencing_token": claimed.fencing,
+                        "trigger_count": len(claimed.batch),
+                        "is_consolidation": claimed.is_cons,
+                        "session_scope": claimed.decision.session_scope,
+                        "reset_session": claimed.decision.reset_session,
+                    },
+                )
+                settled_result = await self._runner.run_shift(shift_input)
         except asyncio.CancelledError:
             settled_result = ShiftExecutionResult(
                 shift_id=claimed.shift_id, status="interrupted", error_code="shift_cancelled"
@@ -316,11 +340,47 @@ class CompanyDispatcher:
                     shift_id=claimed.shift_id,
                     batch=claimed.batch,
                     result=settled_result,
+                    cons_plan=cons_plan,
                 )
 
         return DispatchOutcome(
             dispatched=True, shift_id=claimed.shift_id, result=settled_result, reason=failure_reason
         )
+
+    async def _finalize_consolidation_outcome(
+        self,
+        *,
+        agent_id: str,
+        shift_id: str,
+        result: ShiftExecutionResult,
+        cons_plan: ConsolidationPlan | None,
+        finished_ns: int,
+    ) -> None:
+        if result.consolidation_diverted_branch:
+            await self._publish_lifecycle(
+                topic="agent.consolidation_flagged",
+                agent_id=agent_id,
+                shift_id=shift_id,
+                occurred_at_ns=finished_ns,
+                payload={
+                    "shift_id": shift_id,
+                    "agent_id": agent_id,
+                    "branch": result.consolidation_diverted_branch,
+                    "reason": "memory_drop_exceeds_50_percent",
+                    "summary": result.summary or "",
+                },
+            )
+            return
+        if (
+            cons_plan is not None
+            and cons_plan.should_run
+            and cons_plan.newest_shift_id
+            and result.status == "succeeded"
+            and self._consolidation is not None
+        ):
+            self._consolidation.advance_cursor(
+                agent_id, cons_plan.newest_shift_id, updated_at_ns=finished_ns
+            )
 
     async def _settle_shift(
         self,
@@ -329,6 +389,7 @@ class CompanyDispatcher:
         shift_id: str,
         batch: Sequence[InboxItemRecord],
         result: ShiftExecutionResult,
+        cons_plan: ConsolidationPlan | None = None,
     ) -> None:
         finished_ns = self._clock.now_ns()
         max_attempt = max((it.attempt_count for it in batch), default=1)
@@ -379,6 +440,13 @@ class CompanyDispatcher:
                 "next_attempt_at_ns": next_attempt_ns,
                 "no_op": result.no_op,
             },
+        )
+        await self._finalize_consolidation_outcome(
+            agent_id=agent_id,
+            shift_id=shift_id,
+            result=result,
+            cons_plan=cons_plan,
+            finished_ns=finished_ns,
         )
         conflict_branch = result.sync_conflict_branch
         if (

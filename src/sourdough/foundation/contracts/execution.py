@@ -86,6 +86,12 @@ class ShiftExecutionInput:
     session_scope: str = "main"
     shift_kind: ShiftKind = "standard"
     wake_context_md: str = ""
+    role: str = ""
+    consolidation_digest: bytes | None = None
+
+    @property
+    def name(self) -> str:
+        return self.display_name
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +108,27 @@ class ShiftExecutionResult:
     summary: str = ""
     receipt: ShiftReceipt | None = None
     sync_conflict_branch: str | None = None
+    consolidation_diverted_branch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConsolidationPlan:
+    """Decision whether to skip Consolidation at $0 or stage a redacted session digest."""
+
+    should_run: bool
+    newest_shift_id: str | None = None
+    digest_bytes: bytes = b""
+    activity_shift_count: int = 0
+
+
+class ConsolidationPlannerPort(Protocol):
+    """DIP port for Plane 1 Memory Consolidation planning & post-push cursor advancement."""
+
+    def read_cursor(self, agent_id: str) -> str | None: ...
+
+    def plan(self, agent_id: str, recent_records: Sequence[SessionRecord]) -> ConsolidationPlan: ...
+
+    def advance_cursor(self, agent_id: str, shift_id: str, *, updated_at_ns: int) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)

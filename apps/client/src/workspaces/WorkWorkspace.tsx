@@ -23,7 +23,7 @@ import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
-  avatarForAgent,
+  avatarPropsForAgent,
   humanActorName,
   humanCron,
   humanWorkStatus,
@@ -198,7 +198,11 @@ export function WorkWorkspace({
                     title={tm.label.replace(/[-_]+/g, " ")}
                     description={`${humanActorName(tm.agent_id, data.agents)} · ${humanCron(tm.cron_expr)}`}
                     leading={
-                      <AgentAvatar agent={avatarForAgent(tm.agent_id)} size={24} state="ready" />
+                      <AgentAvatar
+                        {...avatarPropsForAgent(tm.agent_id, data.agents)}
+                        size={24}
+                        state="ready"
+                      />
                     }
                     trailing={
                       <Badge tone="neutral" dot={false}>
@@ -263,7 +267,7 @@ export function WorkWorkspace({
                           leading={
                             item.assignee_id ? (
                               <AgentAvatar
-                                agent={avatarForAgent(item.assignee_id)}
+                                {...avatarPropsForAgent(item.assignee_id, data.agents)}
                                 size={24}
                                 state={item.status === "in_progress" ? "working" : "ready"}
                               />

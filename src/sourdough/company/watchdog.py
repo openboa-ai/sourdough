@@ -1,0 +1,279 @@
+"""Gray-Failure Health Watchdog (ADR-36.4, REQ-SYS-17): $0 periodic silent-failure detector."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from sourdough.company.collab.work_events import work_branch_aliases
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.state_models import (
+    AgentRecord,
+    InboxItemRecord,
+    ShiftRecord,
+    WorkItemRecord,
+)
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+
+
+@dataclass(frozen=True, slots=True)
+class WatchdogConfig:
+    """Bounded operational thresholds for read-only gray-failure health checks ($0 LLM)."""
+
+    interval_seconds: float = 60.0
+    consecutive_failure_threshold: int = 3
+    unmerged_done_grace_seconds: float = 300.0
+    stalled_work_seconds: float = 3600.0
+
+
+@dataclass(frozen=True, slots=True)
+class HealthAlert:
+    """Single detected operational gray failure ready for deduplicated event emission."""
+
+    kind: str
+    dedupe_key: str
+    resource_ref: str
+    summary: str
+    details: Mapping[str, Any]
+
+
+def _detect_dead_letters(dead_letters: list[InboxItemRecord]) -> list[HealthAlert]:
+    alerts: list[HealthAlert] = []
+    for item in dead_letters[:20]:
+        alerts.append(
+            HealthAlert(
+                kind="dead_letter_inbox",
+                dedupe_key=f"health:dead_letter:{item.item_id}",
+                resource_ref=f"agent:{item.agent_id}",
+                summary=(
+                    f"Inbox item '{item.item_id}' ({item.topic}) for '{item.agent_id}' "
+                    f"reached dead_letter after {item.attempt_count} attempts."
+                ),
+                details={
+                    "item_id": item.item_id,
+                    "agent_id": item.agent_id,
+                    "topic": item.topic,
+                    "attempt_count": item.attempt_count,
+                    "last_error": item.last_error or "",
+                },
+            )
+        )
+    return alerts
+
+
+def _detect_consecutive_failures(
+    active_agents: list[AgentRecord],
+    shifts: list[ShiftRecord],
+    *,
+    threshold: int,
+) -> list[HealthAlert]:
+    by_agent: dict[str, list[ShiftRecord]] = {}
+    for sh in shifts:
+        by_agent.setdefault(sh.agent_id, []).append(sh)
+
+    alerts: list[HealthAlert] = []
+    for ag in active_agents:
+        settled = [s for s in by_agent.get(ag.agent_id, []) if s.status != "running"]
+        settled.sort(key=lambda s: s.started_at_ns, reverse=True)
+        if len(settled) < threshold:
+            continue
+        window = settled[:threshold]
+        if all(s.status != "succeeded" for s in window):
+            latest = window[0]
+            alerts.append(
+                HealthAlert(
+                    kind="consecutive_shift_failures",
+                    dedupe_key=f"health:consec_fail:{ag.agent_id}:{latest.shift_id}",
+                    resource_ref=f"agent:{ag.agent_id}",
+                    summary=(
+                        f"Employee '{ag.agent_id}' suffered {threshold} consecutive "
+                        f"non-succeeded shifts (latest: {latest.status}/{latest.error_code})."
+                    ),
+                    details={
+                        "agent_id": ag.agent_id,
+                        "consecutive_failures": threshold,
+                        "latest_shift_id": latest.shift_id,
+                        "latest_status": latest.status,
+                        "latest_error_code": latest.error_code or "",
+                    },
+                )
+            )
+    return alerts
+
+
+def _detect_unmerged_done_work(
+    work_items: list[WorkItemRecord],
+    repo: RepoStore | None,
+    *,
+    now_ns: int,
+    grace_ns: int,
+) -> list[HealthAlert]:
+    if repo is None:
+        return []
+    try:
+        unmerged_names = {b.name for b in repo.list_branches(prefix="work/") if not b.merged}
+    except Exception:
+        return []
+    if not unmerged_names:
+        return []
+
+    alerts: list[HealthAlert] = []
+    for item in work_items:
+        if item.status != "done" or (now_ns - item.updated_at_ns) < grace_ns:
+            continue
+        for branch in work_branch_aliases(item.links_json, item.assignee_id):
+            if branch in unmerged_names:
+                alerts.append(
+                    HealthAlert(
+                        kind="unmerged_done_branch",
+                        dedupe_key=f"health:unmerged_done:{item.work_id}:{branch}",
+                        resource_ref=f"work:{item.work_id}",
+                        summary=(
+                            f"Work item '{item.work_id}' is marked 'done' but linked branch "
+                            f"'{branch}' remains unmerged."
+                        ),
+                        details={
+                            "work_id": item.work_id,
+                            "branch": branch,
+                            "assignee_id": item.assignee_id or "",
+                        },
+                    )
+                )
+    return alerts
+
+
+def _detect_stalled_work(
+    work_items: list[WorkItemRecord],
+    shifts: list[ShiftRecord],
+    *,
+    now_ns: int,
+    stall_ns: int,
+) -> list[HealthAlert]:
+    last_shift_by_agent: dict[str, int] = {}
+    for sh in shifts:
+        ts = sh.finished_at_ns or sh.started_at_ns
+        if ts > last_shift_by_agent.get(sh.agent_id, 0):
+            last_shift_by_agent[sh.agent_id] = ts
+
+    alerts: list[HealthAlert] = []
+    for item in work_items:
+        if item.status != "in_progress":
+            continue
+        if (now_ns - item.updated_at_ns) < stall_ns:
+            continue
+        last_activity = last_shift_by_agent.get(item.assignee_id, 0) if item.assignee_id else 0
+        if last_activity >= item.updated_at_ns and (now_ns - last_activity) < stall_ns:
+            continue
+        alerts.append(
+            HealthAlert(
+                kind="stalled_in_progress_work",
+                dedupe_key=f"health:stalled_work:{item.work_id}:v{item.version}",
+                resource_ref=f"work:{item.work_id}",
+                summary=(
+                    f"Work item '{item.work_id}' ('{item.title}') has been in_progress "
+                    "without shift activity past the stall threshold."
+                ),
+                details={
+                    "work_id": item.work_id,
+                    "title": item.title,
+                    "assignee_id": item.assignee_id or "",
+                    "version": item.version,
+                },
+            )
+        )
+    return alerts
+
+
+class HealthWatchdog:
+    """Periodic read-only gray-failure detector emitting deduplicated company.health_alert."""
+
+    def __init__(
+        self,
+        *,
+        state: StateStore,
+        transport: EventTransport,
+        repo: RepoStore | None = None,
+        config: WatchdogConfig | None = None,
+        clock: Clock | None = None,
+        ids: IdGenerator | None = None,
+    ) -> None:
+        self._state = state
+        self._transport = transport
+        self._repo = repo
+        self._cfg = config or WatchdogConfig()
+        self._clock: Clock = clock or SystemClock()
+        self._ids: IdGenerator = ids or UuidIdGenerator()
+        self._last_check_ns: int | None = None
+        self._emitted_keys: set[str] = set()
+
+    async def check_if_due(self, *, force: bool = False) -> list[HealthAlert]:
+        """Run bounded read-only health scan when interval has elapsed; emit new alerts."""
+        now_ns = self._clock.now_ns()
+        interval_ns = int(self._cfg.interval_seconds * 1_000_000_000)
+        if (
+            not force
+            and self._last_check_ns is not None
+            and (now_ns - self._last_check_ns) < interval_ns
+        ):
+            return []
+        self._last_check_ns = now_ns
+
+        with self._state.begin_read() as ro:
+            active_agents = list(ro.agents.list(status="active"))
+            dead_letters = list(ro.scheduler.list_inbox_items(state="dead_letter", limit=50))
+            shifts = list(ro.scheduler.list_shifts(limit=300))
+            work_items = list(ro.collab.list_work_items(limit=500))
+
+        alerts: list[HealthAlert] = [
+            *_detect_dead_letters(dead_letters),
+            *_detect_consecutive_failures(
+                active_agents, shifts, threshold=self._cfg.consecutive_failure_threshold
+            ),
+            *_detect_unmerged_done_work(
+                work_items,
+                self._repo,
+                now_ns=now_ns,
+                grace_ns=int(self._cfg.unmerged_done_grace_seconds * 1_000_000_000),
+            ),
+            *_detect_stalled_work(
+                work_items,
+                shifts,
+                now_ns=now_ns,
+                stall_ns=int(self._cfg.stalled_work_seconds * 1_000_000_000),
+            ),
+        ]
+
+        active_ids = {a.agent_id for a in active_agents}
+        targets: tuple[str, ...] = ("ceo",) if "ceo" in active_ids else ()
+        newly_emitted: list[HealthAlert] = []
+        for alert in alerts:
+            if alert.dedupe_key in self._emitted_keys:
+                continue
+            self._emitted_keys.add(alert.dedupe_key)
+            newly_emitted.append(alert)
+            ev_id = self._ids.new_id("ev")
+            with contextlib.suppress(Exception):
+                await self._transport.publish(
+                    EventEnvelope(
+                        event_id=ev_id,
+                        topic="company.health_alert",
+                        source="core.watchdog",
+                        actor_id="system",
+                        resource_ref=alert.resource_ref,
+                        target_ids=targets,
+                        dedupe_key=alert.dedupe_key,
+                        correlation_id=ev_id,
+                        loop_depth=0,
+                        occurred_at_ns=now_ns,
+                        payload={
+                            "kind": alert.kind,
+                            "summary": alert.summary,
+                            **dict(alert.details),
+                        },
+                    )
+                )
+        return newly_emitted

@@ -226,7 +226,7 @@ def _build_harness(
             uow.agents.insert(
                 AgentRecord(
                     agent_id=aid,
-                    display_name=aid.upper(),
+                    name=aid.upper(),
                     agent_dir=f"agents/{aid}",
                     mission=f"Mission {aid}",
                     adapter="acp",

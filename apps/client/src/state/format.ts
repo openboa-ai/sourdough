@@ -1,8 +1,9 @@
-import type { AgentVariant } from "@openboa/yogurt";
+import type { AgentColor, AgentVariant } from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
 import type { AgentItem, WorkItem } from "../api/types";
 
 const FAMILY_VARIANTS = Object.keys(getAgentFamily().variants) as AgentVariant[];
+const FAMILY_VARIANT_SET = new Set<string>(FAMILY_VARIANTS);
 
 export function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
   if (agentId === "ceo") return "Kai";
@@ -13,6 +14,37 @@ export function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
     hash = (hash * 31 + agentId.charCodeAt(i)) >>> 0;
   }
   return FAMILY_VARIANTS[hash % FAMILY_VARIANTS.length] ?? "Kai";
+}
+
+export function avatarPropsForAgent(
+  agentId: string,
+  agents?: readonly AgentItem[],
+): { agent: "Kai" | "Sol" | AgentVariant; color?: AgentColor } {
+  const normalized = agentId.startsWith("agent:") ? agentId.slice("agent:".length) : agentId;
+  const matched = agents?.find((a) => a.agent_id === normalized);
+  const pinnedType = matched?.avatar?.type?.trim();
+  const pinnedColor = matched?.avatar?.color?.trim();
+  if (pinnedType && FAMILY_VARIANT_SET.has(pinnedType)) {
+    return {
+      agent: pinnedType as AgentVariant,
+      ...(pinnedColor ? { color: pinnedColor as AgentColor } : {}),
+    };
+  }
+  return { agent: avatarForAgent(normalized) };
+}
+
+export function agentDisplayName(agent: Pick<AgentItem, "agent_id" | "name" | "display_name">): string {
+  return agent.name?.trim() || agent.display_name?.trim() || agent.agent_id;
+}
+
+export function agentRoleLabel(
+  agent: Pick<AgentItem, "agent_id" | "role">,
+  fallback?: string,
+): string {
+  const explicit = agent.role?.trim();
+  if (explicit) return explicit;
+  if (fallback) return fallback;
+  return agent.agent_id === "ceo" ? "Executive Lead" : "Autonomous Specialist";
 }
 
 export function isDesktopWebView(): boolean {
@@ -28,7 +60,7 @@ export function humanActorName(actorId: string | null | undefined, agents: reado
   }
   const normalized = actorId.startsWith("agent:") ? actorId.slice("agent:".length) : actorId;
   const matched = agents.find((a) => a.agent_id === normalized);
-  if (matched) return matched.display_name;
+  if (matched) return agentDisplayName(matched);
   return normalized
     .replace(/[_-]+/g, " ")
     .replace(/\b\w/g, (ch) => ch.toUpperCase());

@@ -162,10 +162,15 @@ def _seed_agents_and_schedules(
             bounds = tuple(
                 policy_ids[p] for p in raw.get("boundary_policies", ()) if p in policy_ids
             )
+            raw_av = raw.get("avatar") if isinstance(raw.get("avatar"), Mapping) else None
             deps.agents.hire(
                 HireAgentInput(
                     agent_id=aid,
-                    display_name=str(raw.get("display_name", aid)),
+                    name=str(raw["name"]) if raw.get("name") else None,
+                    display_name=str(raw["display_name"]) if raw.get("display_name") else None,
+                    role=str(raw.get("role") or ""),
+                    avatar_type=str(raw_av["type"]) if raw_av and raw_av.get("type") else None,
+                    avatar_color=str(raw_av["color"]) if raw_av and raw_av.get("color") else None,
                     mission=str(raw.get("mission", "")),
                     execution_profile_ref=str(raw.get("execution_profile_ref", "default")),
                     actor_id=actor_id,
@@ -191,14 +196,15 @@ def _seed_agents_and_schedules(
                     )
                 )
             uow.commit()
-        # Idempotent deterministic timer IDs so repeated bootstrap never duplicates timers.
+        # Idempotent timer seeding (skip timers already provisioned by AgentService.hire()).
         with deps.state.begin_read() as ro:
-            existing_timers = {
-                t.timer_id for t in ro.scheduler.list_due_timers(now_ns=now_ns + 10**18, limit=500)
-            }
+            existing_agent_timers = ro.scheduler.list_timers(agent_id=aid, status="active")
+            existing_ids = {t.timer_id for t in existing_agent_timers}
+            existing_labels = {t.label for t in existing_agent_timers}
         for tmr in raw.get("timers", ()):
             det_id = f"tmr_boot_{aid}_{tmr['label']}"
-            if det_id in existing_timers:
+            label = str(tmr["label"])
+            if det_id in existing_ids or label in existing_labels:
                 continue
             kind: Literal["once", "recurring"] = (
                 "once" if str(tmr.get("kind")) == "once" else "recurring"
