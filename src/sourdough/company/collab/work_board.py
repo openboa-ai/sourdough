@@ -10,6 +10,7 @@ from sourdough.company.audit import AuditService
 from sourdough.company.collab.work_events import (
     clean_agent_id,
     verify_linked_branches_merged,
+    verify_linked_branches_pushed,
 )
 from sourdough.company.collab.work_transitions import (
     FeedbackOutcome,
@@ -242,7 +243,9 @@ class WorkBoardService:
             fallback_correlation_id=ev_id,
         )
         actor_agent = clean_agent_id(req.created_by)
-        should_wake_assignee = bool(saved.assignee_id and saved.assignee_id != actor_agent)
+        should_wake_assignee = bool(
+            saved.assignee_id and saved.assignee_id != actor_agent and saved.status != "blocked"
+        )
         await self._transport.publish(
             EventEnvelope(
                 event_id=ev_id,
@@ -326,6 +329,14 @@ class WorkBoardService:
             next_links_json = (
                 json.dumps(list(req.links)) if req.links is not None else cur.links_json
             )
+            if cur.status != "in_review" and next_status == "in_review":
+                verify_linked_branches_pushed(
+                    self._repo,
+                    work_id=cur.work_id,
+                    links_json=next_links_json,
+                    assignee_id=next_assignee,
+                    actor_id=req.actor_id,
+                )
             if cur.status != "done" and next_status == "done":
                 verify_linked_branches_merged(
                     self._repo,

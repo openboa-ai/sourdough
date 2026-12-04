@@ -40,7 +40,7 @@ RUN apt-get update \
     && mkdir -p /repo /opt/sourdough-sdk/sourdough/sdk \
     && chown -R 1000:1000 /repo
 
-COPY src/sourdough/sdk/__init__.py src/sourdough/sdk/client.py src/sourdough/sdk/cli.py \
+COPY src/sourdough/sdk/__init__.py src/sourdough/sdk/client.py src/sourdough/sdk/cli.py src/sourdough/sdk/verify.py \
     /opt/sourdough-sdk/sourdough/sdk/
 
 RUN printf '"""Plane 2 namespace for stdlib Sourdough SDK."""\n' > /opt/sourdough-sdk/sourdough/__init__.py \

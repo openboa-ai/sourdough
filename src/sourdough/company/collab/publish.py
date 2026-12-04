@@ -16,7 +16,7 @@ from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import PublishRequest, RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import WorkItemRecord
+from sourdough.foundation.contracts.state_models import WorkItemRecord, WorkStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import (
     NotFoundError,
@@ -109,24 +109,32 @@ class PublishCoordinator:
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = UuidIdGenerator()
 
-    def _link_branch_to_work(self, work_id: str, branch: str, *, now_ns: int) -> None:
-        with self._state.begin_write() as uow:
-            item = uow.collab.get_work_item(work_id)
-            if item is None:
-                raise NotFoundError(f"Work item '{work_id}' not found.")
-            links: list[str] = json.loads(item.links_json or "[]")
-            normalized = {str(x).strip().removeprefix("branch:") for x in links}
-            if branch not in normalized:
-                links.append(branch)
-                updated = WorkItemRecord(
-                    **{
-                        **{f: getattr(item, f) for f in WorkItemRecord.__dataclass_fields__},
-                        "links_json": json.dumps(links),
-                        "updated_at_ns": now_ns,
-                    }
-                )
-                uow.collab.update_work_item_cas(updated, expected_version=item.version)
-                uow.commit()
+    async def _submit_branch_for_review(self, req: PublishFlowInput) -> WorkItemRecord:
+        assert req.work_id is not None
+        with self._state.begin_read() as ro:
+            item = ro.collab.get_work_item(req.work_id)
+        if item is None:
+            raise NotFoundError(f"Work item '{req.work_id}' not found.")
+        links: list[str] = json.loads(item.links_json or "[]")
+        normalized = {str(x).strip().removeprefix("branch:") for x in links}
+        if req.branch not in normalized:
+            links.append(req.branch)
+        next_status: WorkStatus | None = (
+            "in_review" if item.status in {"open", "in_progress"} else None
+        )
+        saved, _ = await self._work_board.update_item(
+            UpdateWorkInput(
+                work_id=item.work_id,
+                expected_version=item.version,
+                actor_id=req.actor_id,
+                status=next_status,
+                links=tuple(links),
+                trigger_loop_depth=req.trigger_loop_depth,
+                correlation_id=req.correlation_id,
+                causation_id=req.causation_id,
+            )
+        )
+        return saved
 
     def _validate_merge_preconditions(
         self, req: PublishFlowInput
@@ -175,8 +183,7 @@ class PublishCoordinator:
         return target, associated
 
     async def publish(self, req: PublishFlowInput) -> Mapping[str, Any]:
-        """Validate SoD & work links, run RepoStore.publish_change, and complete work post-merge."""
-        now_ns = self._clock.now_ns()
+        """Validate SoD & work links, run RepoStore.publish_change, and transition linked work."""
         target_work: WorkItemRecord | None = None
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
@@ -194,8 +201,9 @@ class PublishCoordinator:
                 expected_work_version=req.expected_work_version,
             )
         )
+        proposed_work: WorkItemRecord | None = None
         if req.mode == "propose" and req.work_id and not req.dry_run:
-            self._link_branch_to_work(req.work_id, req.branch, now_ns=now_ns)
+            proposed_work = await self._submit_branch_for_review(req)
 
         out: dict[str, Any] = {
             "status": res.status,
@@ -205,6 +213,10 @@ class PublishCoordinator:
             "pr_url": res.pr_url,
             "changed_files": list(res.changed_files),
         }
+        if proposed_work is not None:
+            out["work_id"] = proposed_work.work_id
+            out["work_status"] = proposed_work.status
+            out["work_version"] = proposed_work.version
         if res.status == "merged":
             await self._emit_published(
                 req, res.branch, res.base_branch, res.commit_sha, res.changed_files

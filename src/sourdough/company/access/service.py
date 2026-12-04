@@ -14,6 +14,7 @@ from sourdough.company.access.evaluator import (
     can_action_possibly_be_allowed,
     evaluate_access,
 )
+from sourdough.company.access.matcher import validate_resource_scope
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
@@ -236,6 +237,7 @@ class PolicyService:
 
     def bind_policy(self, req: BindPolicyInput) -> PolicyBindingRecord:
         """Bind a policy (grant or boundary) to subject_id with non-escalating check."""
+        scope = validate_resource_scope(req.resource_scope)
         cfg = self._config_provider()
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
@@ -248,7 +250,7 @@ class PolicyService:
                 verify_non_escalating_delegation(
                     delegator_bindings=delegator,
                     candidate_statements=stmts,
-                    candidate_resource_scope=req.resource_scope,
+                    candidate_resource_scope=scope,
                     company_denied_actions=cfg.company.denied_actions,
                     now_ns=now_ns,
                 )
@@ -257,7 +259,7 @@ class PolicyService:
                 subject_id=req.subject_id,
                 policy_id=req.policy_id,
                 binding_kind=req.binding_kind,
-                resource_scope=req.resource_scope,
+                resource_scope=scope,
                 granted_by=req.actor_id,
                 created_at_ns=now_ns,
                 reason=req.reason,

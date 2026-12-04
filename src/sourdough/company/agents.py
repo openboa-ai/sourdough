@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from sourdough.company.access.delegation import verify_non_escalating_delegation
+from sourdough.company.access.matcher import validate_resource_scope
 from sourdough.company.access.service import is_board_actor, load_resolved_bindings
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.identity_catalog import validate_or_allocate_identity
@@ -165,13 +166,27 @@ class AgentService:
         with self._state.begin_read() as ro:
             return ro.agents.list(status=status)
 
+    def _resolve_policy_id(self, uow: UnitOfWork, ref: str) -> str:
+        pol = uow.policies.get_policy(ref) or uow.policies.get_policy_by_name(ref)
+        if pol is None:
+            raise NotFoundError(
+                f"Policy '{ref}' not found.",
+                hint="Call policy.list to inspect available policy_id and policy name values.",
+            )
+        return pol.policy_id
+
     def _verify_hire_delegation(
-        self, uow: UnitOfWork, req: HireAgentInput, cfg: RuntimeConfig, now_ns: int
+        self,
+        uow: UnitOfWork,
+        req: HireAgentInput,
+        cfg: RuntimeConfig,
+        now_ns: int,
+        *,
+        boundary_ids: tuple[str, ...],
+        grant_ids: tuple[str, ...],
     ) -> None:
         delegator = load_resolved_bindings(uow, req.actor_id, now_ns=now_ns)
-        for pid in (*req.boundary_policy_ids, *req.grant_policy_ids):
-            if uow.policies.get_policy(pid) is None:
-                raise NotFoundError(f"Policy '{pid}' not found.")
+        for pid in (*boundary_ids, *grant_ids):
             verify_non_escalating_delegation(
                 delegator_bindings=delegator,
                 candidate_statements=uow.policies.list_statements(pid),
@@ -181,11 +196,18 @@ class AgentService:
             )
 
     def _bind_hire_policies(
-        self, uow: UnitOfWork, req: HireAgentInput, subject: str, now_ns: int
+        self,
+        uow: UnitOfWork,
+        req: HireAgentInput,
+        subject: str,
+        now_ns: int,
+        *,
+        boundary_ids: tuple[str, ...],
+        grant_ids: tuple[str, ...],
     ) -> None:
         groups: tuple[tuple[Literal["grant", "boundary"], tuple[str, ...], str], ...] = (
-            ("boundary", req.boundary_policy_ids, "hire_boundary"),
-            ("grant", req.grant_policy_ids, "hire_grant"),
+            ("boundary", boundary_ids, "hire_boundary"),
+            ("grant", grant_ids, "hire_grant"),
         )
         for kind, pids, reason in groups:
             for pid in pids:
@@ -208,6 +230,7 @@ class AgentService:
             raise ValidationFailedError(
                 f"Invalid agent_id '{req.agent_id}'. Must match ^[a-z][a-z0-9_-]{{1,47}}$.",
             )
+        validate_resource_scope(req.resource_scope)
         cfg = self._config_provider()
         profile = _resolve_profile(cfg, req.execution_profile_ref)
         now_ns = self._clock.now_ns()
@@ -228,8 +251,12 @@ class AgentService:
         subject = f"agent:{req.agent_id}"
 
         with self._state.begin_write() as uow:
+            boundary_ids = tuple(self._resolve_policy_id(uow, p) for p in req.boundary_policy_ids)
+            grant_ids = tuple(self._resolve_policy_id(uow, p) for p in req.grant_policy_ids)
             if not is_board:
-                self._verify_hire_delegation(uow, req, cfg, now_ns)
+                self._verify_hire_delegation(
+                    uow, req, cfg, now_ns, boundary_ids=boundary_ids, grant_ids=grant_ids
+                )
             active_agents = uow.agents.list(status="active")
             ident = validate_or_allocate_identity(
                 active_agents,
@@ -252,7 +279,9 @@ class AgentService:
                 created_at_ns=now_ns,
             )
             uow.agents.insert(agent)
-            self._bind_hire_policies(uow, req, subject, now_ns)
+            self._bind_hire_policies(
+                uow, req, subject, now_ns, boundary_ids=boundary_ids, grant_ids=grant_ids
+            )
             _provision_default_lifecycle(
                 uow,
                 agent_id=agent.agent_id,

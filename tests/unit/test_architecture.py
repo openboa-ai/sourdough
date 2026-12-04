@@ -215,6 +215,16 @@ def test_evals_zero_src_imports() -> None:
     assert not violations, "Black-box eval boundary violations:\n" + "\n".join(violations)
 
 
+def test_sandbox_dockerfile_bundles_all_sdk_modules() -> None:
+    """Ensure every stdlib module in src/sourdough/sdk/ is copied into agent-sandbox.Dockerfile."""
+    dockerfile = (REPO_ROOT / "deploy" / "agent-sandbox.Dockerfile").read_text(encoding="utf-8")
+    sdk_files = sorted(p.name for p in (SRC_ROOT / "sdk").glob("*.py"))
+    missing = [name for name in sdk_files if f"src/sourdough/sdk/{name}" not in dockerfile]
+    assert not missing, (
+        "deploy/agent-sandbox.Dockerfile is missing Plane 2 SDK modules: " + ", ".join(missing)
+    )
+
+
 def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
     """Self-test ensuring the AST guard fails closed on representative forbidden patterns."""
     assert check_source_violations("company/gateway.py", "import sourdough.external.mcp\n")

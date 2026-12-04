@@ -92,6 +92,44 @@ def resolve_escalation_target(
     return "board:owner"
 
 
+def verify_linked_branches_pushed(
+    repo: RepoStore | None,
+    *,
+    work_id: str,
+    links_json: str,
+    assignee_id: str | None = None,
+    actor_id: str | None = None,
+) -> None:
+    """Fail closed (409) when moving work to in_review with a linked work/* branch not pushed."""
+    if repo is None:
+        return
+    raw_branches = extract_work_branches(links_json)
+    if not raw_branches:
+        return
+    existing = {b.name for b in repo.list_branches(prefix="work/")}
+    actor_agent = clean_agent_id(actor_id)
+    for branch in raw_branches:
+        aliases = work_branch_aliases(json.dumps([branch]), assignee_id)
+        if any(a in existing for a in aliases):
+            continue
+        owner_hint = ""
+        if actor_agent and not branch.startswith(f"work/{actor_agent}/"):
+            slug = branch.rsplit("/", 1)[-1] or "deliverable"
+            owner_hint = (
+                f" Push to your own branch 'work/{actor_agent}/{slug}' (not '{branch}') and "
+            )
+        else:
+            owner_hint = f" Run 'git push origin {branch}' and "
+        raise PreconditionFailedError(
+            f"Cannot submit work item '{work_id}' to 'in_review': linked branch '{branch}' "
+            "does not exist on origin yet.",
+            hint=(
+                f"{owner_hint.strip()} run company.publish(mode='propose', branch=..., "
+                f"work_id='{work_id}') before requesting review."
+            ),
+        )
+
+
 def verify_linked_branches_merged(
     repo: RepoStore | None,
     *,
