@@ -18,7 +18,7 @@ import {
   Textarea,
 } from "@openboa/yogurt";
 import type { WorkItem } from "../api/types";
-import { useCompany } from "../state/companyStore";
+import { approveWorkProposal, useCompany } from "../state/companyStore";
 import { avatarForAgent, humanActorName, humanCron, humanWorkStatus } from "../state/format";
 
 type WorkTab = "review" | "active" | "done" | "schedules";
@@ -84,14 +84,21 @@ export function WorkWorkspace({
     if (!client) return;
     setUpdatingId(item.work_id);
     try {
-      await client.callAction("work.update", {
-        work_id: item.work_id,
-        expected_version: item.version,
-        status: nextStatus,
-      });
-      pushToast(
-        nextStatus === "done" ? `Approved "${item.title}".` : `Reopened "${item.title}".`,
-      );
+      if (nextStatus === "done") {
+        const { publishedBranch } = await approveWorkProposal(client, item);
+        pushToast(
+          publishedBranch
+            ? `Published ${publishedBranch} and approved "${item.title}".`
+            : `Approved "${item.title}".`,
+        );
+      } else {
+        await client.callAction("work.update", {
+          work_id: item.work_id,
+          expected_version: item.version,
+          status: nextStatus,
+        });
+        pushToast(`Reopened "${item.title}".`);
+      }
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not update work item.");

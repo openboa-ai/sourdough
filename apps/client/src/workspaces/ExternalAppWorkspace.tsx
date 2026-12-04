@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -17,15 +17,20 @@ import { formatRelativeNs } from "../state/format";
 export function ExternalAppWorkspace() {
   const { client, data, activeAppView, openConnectApp, refreshAll, pushToast } = useCompany();
 
-  const [viewPayload, setViewPayload] = useState<ConnectorViewResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [payloadsByKey, setPayloadsByKey] = useState<Record<string, ConnectorViewResponse>>({});
+  const [loadingKey, setLoadingKey] = useState<string | null>(null);
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const connector = data.connectors.find((c) => c.name === activeAppView?.connectorName) ?? null;
   const viewSpec =
     connector?.views.find((v) => v.view_id === activeAppView?.viewId) ??
     connector?.views[0] ??
     null;
+
+  const activeKey = connector && viewSpec ? `${connector.name}:${viewSpec.view_id}` : null;
+  const viewPayload = activeKey ? payloadsByKey[activeKey] ?? null : null;
+  const loading = activeKey !== null && loadingKey === activeKey;
 
   const unknownOutbox = connector
     ? data.outbox.filter(
@@ -35,25 +40,35 @@ export function ExternalAppWorkspace() {
 
   const loadView = useCallback(
     async (refresh = false) => {
-      if (!client || !connector || !viewSpec) {
-        setViewPayload(null);
+      if (!client || !connector || !viewSpec || !activeKey) {
         return;
       }
-      setLoading(true);
+      const seq = ++reqSeqRef.current;
+      const targetConnectorName = connector.name;
+      const targetViewId = viewSpec.view_id;
+      const targetKey = activeKey;
+      setLoadingKey(targetKey);
       try {
-        const res = await client.fetchConnectorView(connector.name, viewSpec.view_id, refresh);
-        setViewPayload(res);
+        const res = await client.fetchConnectorView(targetConnectorName, targetViewId, refresh);
+        if (reqSeqRef.current !== seq) return;
+        setPayloadsByKey((prev) => ({ ...prev, [targetKey]: res }));
       } catch (err) {
+        if (reqSeqRef.current !== seq) return;
         pushToast(err instanceof Error ? err.message : "Could not load external view.");
       } finally {
-        setLoading(false);
+        if (reqSeqRef.current === seq) {
+          setLoadingKey(null);
+        }
       }
     },
-    [client, connector, viewSpec, pushToast],
+    [client, connector, viewSpec, activeKey, pushToast],
   );
 
   useEffect(() => {
     void loadView(false);
+    return () => {
+      reqSeqRef.current += 1;
+    };
   }, [loadView]);
 
   const handleReconcile = async (idempotencyKey: string) => {

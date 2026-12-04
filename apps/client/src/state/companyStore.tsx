@@ -118,6 +118,34 @@ function readLastVisit(): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+export async function approveWorkProposal(
+  client: SourdoughAdminClient,
+  item: WorkItem,
+): Promise<{ publishedBranch: string | null }> {
+  let links = item.links;
+  if (links === undefined) {
+    const full = await client
+      .callAction<WorkItem>("work.get", { work_id: item.work_id })
+      .catch(() => item);
+    links = full.links;
+  }
+  const branchName = (links ?? []).find((l) => l.startsWith("work/")) ?? null;
+  if (branchName) {
+    await client.callAction("company.publish", {
+      mode: "merge",
+      branch: branchName,
+      work_id: item.work_id,
+      title: `Board merge: ${item.title}`,
+    });
+  }
+  await client.callAction("work.update", {
+    work_id: item.work_id,
+    expected_version: item.version,
+    status: "done",
+  });
+  return { publishedBranch: branchName };
+}
+
 interface CompanyContextValue {
   baseUrl: string;
   token: string;
@@ -149,6 +177,8 @@ interface CompanyContextValue {
   openEmployeeDesk: (agentId: string) => void;
   closeEmployeeDesk: () => void;
   openRepoFile: (path: string) => void;
+  clearInspectedRepoPath: () => void;
+  loadChannelMessages: (channelId: string) => Promise<MessageItem[]>;
   dismissDigest: () => void;
   toggleAppearance: () => void;
   connect: (url: string, bearerToken: string) => Promise<boolean>;
@@ -183,6 +213,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   const [connectAppOpen, setConnectAppOpen] = useState(false);
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
+  const loadedChannelIdsRef = useRef<Set<string>>(new Set());
 
   const client = useMemo(
     () => (connected ? new SourdoughAdminClient(baseUrl, token) : null),
@@ -220,6 +251,34 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     setInspectedRepoPath(path);
     setWorkspaceState("repository");
   }, []);
+
+  const clearInspectedRepoPath = useCallback(() => {
+    setInspectedRepoPath(null);
+  }, []);
+
+  const loadChannelMessages = useCallback(
+    async (channelId: string): Promise<MessageItem[]> => {
+      if (!client || !channelId) return [];
+      loadedChannelIdsRef.current.add(channelId);
+      const res = await client
+        .callAction<{ messages: MessageItem[] }>("collab.read", {
+          channel_id: channelId,
+          mode: "history",
+          limit: 40,
+        })
+        .catch(() => ({ messages: [] }));
+      const messages = res.messages ?? [];
+      setData((prev) => ({
+        ...prev,
+        channelMessages: {
+          ...prev.channelMessages,
+          [channelId]: messages,
+        },
+      }));
+      return messages;
+    },
+    [client],
+  );
 
   const dismissDigest = useCallback(() => {
     setDigestDismissed(true);
@@ -332,17 +391,23 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       ]);
 
       const channels = channelsRes.channels ?? [];
-      const topChannels = channels.slice(0, 6);
+      const validChannelIds = new Set(channels.map((ch) => ch.channel_id));
+      const channelsToFetch = Array.from(
+        new Set([
+          ...channels.slice(0, 6).map((ch) => ch.channel_id),
+          ...Array.from(loadedChannelIdsRef.current).filter((id) => validChannelIds.has(id)),
+        ]),
+      );
       const messageEntries = await Promise.all(
-        topChannels.map(async (ch) => {
+        channelsToFetch.map(async (channelId) => {
           const res = await api
             .callAction<{ messages: MessageItem[] }>("collab.read", {
-              channel_id: ch.channel_id,
+              channel_id: channelId,
               mode: "history",
               limit: 40,
             })
             .catch(() => ({ messages: [] }));
-          return [ch.channel_id, res.messages ?? []] as const;
+          return [channelId, res.messages ?? []] as const;
         }),
       );
       const channelMessages: Record<string, MessageItem[]> = Object.fromEntries(messageEntries);
@@ -515,6 +580,8 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       openEmployeeDesk,
       closeEmployeeDesk,
       openRepoFile,
+      clearInspectedRepoPath,
+      loadChannelMessages,
       dismissDigest,
       toggleAppearance,
       connect,
@@ -554,6 +621,8 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       openEmployeeDesk,
       closeEmployeeDesk,
       openRepoFile,
+      clearInspectedRepoPath,
+      loadChannelMessages,
       dismissDigest,
       toggleAppearance,
       connect,

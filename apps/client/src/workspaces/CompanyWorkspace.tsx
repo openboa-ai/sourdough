@@ -16,7 +16,7 @@ import {
 } from "@openboa/yogurt";
 import { IconButton } from "@openboa/yogurt/icon-button";
 import type { AgentItem, MessageItem, WorkItem } from "../api/types";
-import { useCompany } from "../state/companyStore";
+import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   avatarForAgent,
   cleanBriefingCopy,
@@ -226,16 +226,21 @@ export function CompanyWorkspace() {
     if (!client) return;
     setBusyDecisionId(item.work_id);
     try {
-      await client.callAction("work.update", {
-        work_id: item.work_id,
-        expected_version: item.version,
-        status: nextStatus,
-      });
-      pushToast(
-        nextStatus === "done"
-          ? `Approved "${item.title}".`
-          : `Requested changes on "${item.title}".`,
-      );
+      if (nextStatus === "done") {
+        const { publishedBranch } = await approveWorkProposal(client, item);
+        pushToast(
+          publishedBranch
+            ? `Published ${publishedBranch} and approved "${item.title}".`
+            : `Approved "${item.title}".`,
+        );
+      } else {
+        await client.callAction("work.update", {
+          work_id: item.work_id,
+          expected_version: item.version,
+          status: nextStatus,
+        });
+        pushToast(`Requested changes on "${item.title}".`);
+      }
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not update approval.");

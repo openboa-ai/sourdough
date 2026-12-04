@@ -18,7 +18,7 @@ import {
   TextField,
 } from "@openboa/yogurt";
 import type { MessageItem, WorkItem } from "../api/types";
-import { useCompany } from "../state/companyStore";
+import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   avatarForAgent,
   cleanBriefingCopy,
@@ -37,6 +37,7 @@ export function BriefingsWorkspace() {
     openDirectCeo,
     openEmployeeDesk,
     openRepoFile,
+    loadChannelMessages,
     refreshAll,
     pushToast,
   } = useCompany();
@@ -100,8 +101,21 @@ export function BriefingsWorkspace() {
 
   useEffect(() => {
     if (!selectedChannelId) return;
-    setChannelMsgs(data.channelMessages[selectedChannelId] ?? []);
-  }, [selectedChannelId, data.channelMessages]);
+    if (Object.prototype.hasOwnProperty.call(data.channelMessages, selectedChannelId)) {
+      setChannelMsgs(data.channelMessages[selectedChannelId] ?? []);
+      return;
+    }
+    let cancelled = false;
+    setChannelMsgs([]);
+    void loadChannelMessages(selectedChannelId).then((msgs) => {
+      if (!cancelled) {
+        setChannelMsgs(msgs);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedChannelId, data.channelMessages, loadChannelMessages]);
 
   // Keyboard triage (j / k) when not typing
   useEffect(() => {
@@ -132,16 +146,21 @@ export function BriefingsWorkspace() {
     if (!client) return;
     setBusyDecisionId(item.work_id);
     try {
-      await client.callAction("work.update", {
-        work_id: item.work_id,
-        expected_version: item.version,
-        status: nextStatus,
-      });
-      pushToast(
-        nextStatus === "done"
-          ? `Approved "${item.title}".`
-          : `Requested changes on "${item.title}".`,
-      );
+      if (nextStatus === "done") {
+        const { publishedBranch } = await approveWorkProposal(client, item);
+        pushToast(
+          publishedBranch
+            ? `Published ${publishedBranch} and approved "${item.title}".`
+            : `Approved "${item.title}".`,
+        );
+      } else {
+        await client.callAction("work.update", {
+          work_id: item.work_id,
+          expected_version: item.version,
+          status: nextStatus,
+        });
+        pushToast(`Requested changes on "${item.title}".`);
+      }
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not update item.");
@@ -182,6 +201,7 @@ export function BriefingsWorkspace() {
       });
       setChannelDraft("");
       pushToast("Posted Board note to team channel.");
+      await loadChannelMessages(selectedChannelId);
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not post note.");

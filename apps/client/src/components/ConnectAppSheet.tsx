@@ -22,7 +22,7 @@ export function ConnectAppSheet() {
   const [connName, setConnName] = useState("");
   const [adapterType, setAdapterType] = useState("");
   const [env, setEnv] = useState<"sandbox" | "test" | "live">("sandbox");
-  const [authKind, setAuthKind] = useState<"none" | "api_key" | "oauth2">("none");
+  const [authKind, setAuthKind] = useState<"none" | "bearer" | "oauth2" | "hmac">("none");
   const [secretRef, setSecretRef] = useState("");
   const [configValues, setConfigValues] = useState<Record<string, unknown>>({});
   const [liveConfirmed, setLiveConfirmed] = useState(false);
@@ -147,11 +147,12 @@ export function ConnectAppSheet() {
           <Select
             label="Authentication"
             value={authKind}
-            onValueChange={(v) => setAuthKind(v as "none" | "api_key" | "oauth2")}
+            onValueChange={(v) => setAuthKind(v as "none" | "bearer" | "oauth2" | "hmac")}
             options={[
               { id: "none", label: "No outbound credential" },
-              { id: "api_key", label: "Stored secret key" },
+              { id: "bearer", label: "Stored secret / bearer token" },
               { id: "oauth2", label: "OAuth 2.0" },
+              { id: "hmac", label: "HMAC signed secret" },
             ]}
           />
 

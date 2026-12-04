@@ -26,6 +26,8 @@ export function SystemWorkspace() {
 
   const [tab, setTab] = useState("settings");
   const [configDraft, setConfigDraft] = useState("");
+  const [draftBaseHash, setDraftBaseHash] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
   const [configConflict, setConfigConflict] = useState<string | null>(null);
   const [savingConfig, setSavingConfig] = useState(false);
 
@@ -33,11 +35,29 @@ export function SystemWorkspace() {
   const [exportPreview, setExportPreview] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
+  const snapshotHash = data.configSnapshot?.base_hash ?? null;
+  const serverChangedWhileDirty = Boolean(
+    isDirty && snapshotHash && draftBaseHash && snapshotHash !== draftBaseHash,
+  );
+
   useEffect(() => {
+    if (!data.configSnapshot) return;
+    if (draftBaseHash === null || (!isDirty && data.configSnapshot.base_hash !== draftBaseHash)) {
+      setConfigDraft(JSON.stringify(data.configSnapshot.config, null, 2));
+      setDraftBaseHash(data.configSnapshot.base_hash);
+      setIsDirty(false);
+    }
+  }, [data.configSnapshot, draftBaseHash, isDirty]);
+
+  const handleReloadLatestConfig = () => {
+    setConfigConflict(null);
     if (data.configSnapshot) {
       setConfigDraft(JSON.stringify(data.configSnapshot.config, null, 2));
+      setDraftBaseHash(data.configSnapshot.base_hash);
     }
-  }, [data.configSnapshot]);
+    setIsDirty(false);
+    void refreshAll();
+  };
 
   const handleSaveConfig = async () => {
     if (!client || !data.configSnapshot) return;
@@ -51,7 +71,13 @@ export function SystemWorkspace() {
     }
     setSavingConfig(true);
     try {
-      await client.patchConfig({ patch: parsed, base_hash: data.configSnapshot.base_hash });
+      const updated = await client.patchConfig({
+        patch: parsed,
+        base_hash: draftBaseHash ?? data.configSnapshot.base_hash,
+      });
+      setConfigDraft(JSON.stringify(updated.config, null, 2));
+      setDraftBaseHash(updated.base_hash);
+      setIsDirty(false);
       pushToast("Saved company settings.");
       await refreshAll();
     } catch (err) {
@@ -145,24 +171,18 @@ export function SystemWorkspace() {
       description="Changes are guarded against concurrent updates to keep operations consistent."
     >
       <Stack gap={12}>
-        {configConflict && (
+        {(configConflict || serverChangedWhileDirty) && (
           <Notice
             tone="warning"
             title="Settings changed while editing"
             action={
-              <Button
-                size="compact"
-                emphasis="soft"
-                onClick={() => {
-                  setConfigConflict(null);
-                  void refreshAll();
-                }}
-              >
+              <Button size="compact" emphasis="soft" onClick={handleReloadLatestConfig}>
                 Reload latest
               </Button>
             }
           >
-            {configConflict}
+            {configConflict ??
+              "Newer company settings were saved on the server. Your unsaved edits are preserved until you reload."}
           </Notice>
         )}
 
@@ -176,7 +196,10 @@ export function SystemWorkspace() {
           label="Configuration"
           rows={14}
           value={configDraft}
-          onChange={(e) => setConfigDraft(e.target.value)}
+          onChange={(e) => {
+            setConfigDraft(e.target.value);
+            setIsDirty(true);
+          }}
         />
         <Inline justify="end">
           <Button

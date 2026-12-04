@@ -68,7 +68,7 @@ function makeSeededFetch(options?: {
             name: "deploy",
             adapter_type: "http_webhook",
             environment: "sandbox",
-            auth_kind: "api_key",
+            auth_kind: "bearer",
             inbound_mode: "webhook",
             status: "active",
             views: [{ view_id: "releases", title: "Releases", layout: "metrics" }],
@@ -84,6 +84,17 @@ function makeSeededFetch(options?: {
         cached_at_ns: Date.now() * 1_000_000,
         stale: false,
         data: { items: [{ label: "Active Releases", value: "3" }] },
+      });
+    }
+    if (url.includes("/v1/admin/repos/file?")) {
+      const parsedUrl = new URL(url, "http://127.0.0.1:8080");
+      const reqPath = parsedUrl.searchParams.get("path") ?? "CHARTER.md";
+      return jsonResponse({
+        path: reqPath,
+        ref: "main",
+        content: `# Contents of ${reqPath}`,
+        size_bytes: 24,
+        truncated: false,
       });
     }
     if (url.includes("/v1/admin/repos/files")) {
@@ -175,6 +186,7 @@ function makeSeededFetch(options?: {
                 assignee_id: "ceo",
                 reviewer_id: "board:owner",
                 version: 1,
+                links: ["work/q1-cadence"],
                 description: "Draft weekly executive review rhythm.",
               },
             ],
@@ -261,6 +273,70 @@ describe("Sourdough Board Client v2 workflows", () => {
     await waitFor(() => {
       expect(screen.getByText("Settings changed while editing")).toBeInTheDocument();
     });
+    vi.unstubAllGlobals();
+  });
+
+  it("publishes work/ branch via company.publish before marking proposal approved", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+    await waitFor(() => {
+      const actionCalls = fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/v1/admin/actions/call"))
+        .map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { action: string; args?: Record<string, unknown> });
+      const publishIdx = actionCalls.findIndex((c) => c.action === "company.publish");
+      const updateIdx = actionCalls.findIndex((c) => c.action === "work.update");
+      expect(publishIdx).toBeGreaterThan(-1);
+      expect(updateIdx).toBeGreaterThan(publishIdx);
+      expect(actionCalls[publishIdx].args).toMatchObject({
+        mode: "merge",
+        branch: "work/q1-cadence",
+        work_id: "w-1",
+      });
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("consumes deep-linked repository file once without infinite refetch loop", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+    });
+
+    // Click deliverable chip on Executive Lead card to deep-link into Repository
+    fireEvent.click(screen.getByRole("button", { name: "CHARTER.md" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("# Contents of CHARTER.md")).toBeInTheDocument();
+    });
+
+    const initialReads = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/v1/admin/repos/file?"),
+    ).length;
+    expect(initialReads).toBe(1);
+
+    // Selecting a second file sticks and does not get overridden by the consumed deep link
+    fireEvent.click(screen.getByRole("button", { name: /agents\/ceo\/AGENTS\.md/i }));
+    await waitFor(() => {
+      expect(screen.getByText("# Contents of agents/ceo/AGENTS.md")).toBeInTheDocument();
+    });
+
+    const readsAfterSwitch = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/v1/admin/repos/file?"),
+    ).length;
+    expect(readsAfterSwitch).toBe(2);
     vi.unstubAllGlobals();
   });
 });

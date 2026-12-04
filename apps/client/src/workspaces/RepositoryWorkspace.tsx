@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -20,11 +20,14 @@ import { useCompany } from "../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../state/format";
 
 export function RepositoryWorkspace() {
-  const { client, data, inspectedRepoPath, refreshAll, pushToast } = useCompany();
+  const { client, data, inspectedRepoPath, clearInspectedRepoPath, refreshAll, pushToast } =
+    useCompany();
 
   const [mode, setMode] = useState<"files" | "commits">("files");
   const [selectedFile, setSelectedFile] = useState<RepoFileContent | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
+  const initializedDefaultRef = useRef(false);
+  const fileReqSeqRef = useRef(0);
 
   const [selectedCommit, setSelectedCommit] = useState<RepoCommitItem | null>(null);
   const [selectedDiff, setSelectedDiff] = useState<string | null>(null);
@@ -42,31 +45,45 @@ export function RepositoryWorkspace() {
   const handleOpenFile = useCallback(
     async (path: string) => {
       if (!client) return;
+      const seq = ++fileReqSeqRef.current;
       setMode("files");
       setSelectedCommit(null);
       setSelectedDiff(null);
       setLoadingFile(true);
       try {
         const res = await client.readRepoFile(path, "main");
+        if (fileReqSeqRef.current !== seq) return;
         setSelectedFile(res);
       } catch (err) {
+        if (fileReqSeqRef.current !== seq) return;
         pushToast(err instanceof Error ? err.message : "Could not read file.");
       } finally {
-        setLoadingFile(false);
+        if (fileReqSeqRef.current === seq) {
+          setLoadingFile(false);
+        }
       }
     },
     [client, pushToast],
   );
 
-  // Open deep-linked file or default CHARTER.md cleanly on first render
+  // Consume deep-linked file path once so subsequent file picks are never overridden
   useEffect(() => {
-    if (inspectedRepoPath) {
-      void handleOpenFile(inspectedRepoPath);
-    } else if (!selectedFile && files.length > 0) {
-      const charter = files.find((f) => f.path === "CHARTER.md") ?? files[0];
-      if (charter) void handleOpenFile(charter.path);
+    if (!inspectedRepoPath) return;
+    const targetPath = inspectedRepoPath;
+    initializedDefaultRef.current = true;
+    clearInspectedRepoPath();
+    void handleOpenFile(targetPath);
+  }, [inspectedRepoPath, clearInspectedRepoPath, handleOpenFile]);
+
+  // Initialize default CHARTER.md preview once when no deep link was requested
+  useEffect(() => {
+    if (initializedDefaultRef.current || inspectedRepoPath || files.length === 0) return;
+    const charter = files.find((f) => f.path === "CHARTER.md") ?? files[0];
+    if (charter) {
+      initializedDefaultRef.current = true;
+      void handleOpenFile(charter.path);
     }
-  }, [inspectedRepoPath, selectedFile, files.length, handleOpenFile]);
+  }, [files, inspectedRepoPath, handleOpenFile]);
 
   const handleViewDiff = async (commit: RepoCommitItem, idx: number) => {
     if (!client) return;
