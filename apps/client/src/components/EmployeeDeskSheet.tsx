@@ -9,6 +9,7 @@ import {
   Inline,
   List,
   ListRow,
+  Notice,
   RecordFacts,
   SegmentedControl,
   Sheet,
@@ -17,21 +18,19 @@ import {
   Tabs,
   Text,
   Textarea,
-  Trace,
-  type TraceEvent,
 } from "@openboa/yogurt";
-import type { RepoFileContent, ShiftTranscript } from "../api/types";
+import type { RepoFileContent } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
   avatarForAgent,
   formatMinorAmount,
   formatNsDateTime,
-  formatNsTime,
   formatTokenCount,
   humanCron,
   humanShiftStatus,
   humanWorkStatus,
 } from "../state/format";
+import { MarkdownView } from "./MarkdownView";
 
 export function EmployeeDeskSheet() {
   const {
@@ -39,17 +38,17 @@ export function EmployeeDeskSheet() {
     data,
     inspectedAgentId,
     closeEmployeeDesk,
+    openDirectCeo,
+    openShiftTrace,
+    openCharterAuthority,
     openRepoFile,
     refreshAll,
     pushToast,
   } = useCompany();
 
   const [tab, setTab] = useState("overview");
-  const [selectedShiftId, setSelectedShiftId] = useState<string | null>(null);
-  const [transcript, setTranscript] = useState<ShiftTranscript | null>(null);
-  const [loadingTranscript, setLoadingTranscript] = useState(false);
-
   const [selectedFile, setSelectedFile] = useState<RepoFileContent | null>(null);
+  const [rawMarkdown, setRawMarkdown] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
 
   const [steerMode, setSteerMode] = useState<"follow_up" | "interrupt_redirect">("follow_up");
@@ -60,6 +59,7 @@ export function EmployeeDeskSheet() {
     () => data.agents.find((a) => a.agent_id === inspectedAgentId) ?? null,
     [data.agents, inspectedAgentId],
   );
+  const isCeo = agent?.agent_id === "ceo";
 
   const agentShifts = useMemo(
     () => (agent ? data.shifts.filter((s) => s.agent_id === agent.agent_id) : []),
@@ -73,39 +73,39 @@ export function EmployeeDeskSheet() {
     () => (agent ? data.timers.filter((t) => t.agent_id === agent.agent_id) : []),
     [data.timers, agent],
   );
+  const agentBindings = useMemo(
+    () =>
+      agent ? data.policyBindings.filter((b) => b.subject_id === `agent:${agent.agent_id}`) : [],
+    [data.policyBindings, agent],
+  );
   const agentFiles = useMemo(() => {
     if (!agent) return [];
     const prefix = `agents/${agent.agent_id}/`;
     return data.repoFiles.filter((f) => f.kind === "file" && f.path.startsWith(prefix));
   }, [data.repoFiles, agent]);
 
+  const observedSpend = useMemo(() => {
+    if (!agent) return { minor: 0, tokens: 0, pct: 0 };
+    const totalMinor = data.usageRecords.reduce(
+      (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+      0,
+    );
+    const mine = data.usageRecords.filter((u) => u.agent_id === agent.agent_id);
+    const minor = mine.reduce(
+      (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+      0,
+    );
+    const tokens = mine.reduce((s, u) => s + u.input_tokens + u.output_tokens, 0);
+    return { minor, tokens, pct: totalMinor > 0 ? Math.round((minor / totalMinor) * 100) : 0 };
+  }, [data.usageRecords, agent]);
+
   useEffect(() => {
     setTab("overview");
-    setSelectedShiftId(null);
-    setTranscript(null);
     setSelectedFile(null);
+    setRawMarkdown(false);
     setSteerMsg("");
     setSteerMode("follow_up");
   }, [inspectedAgentId]);
-
-  const handleInspectShift = async (shiftId: string) => {
-    if (!client) return;
-    if (selectedShiftId === shiftId) {
-      setSelectedShiftId(null);
-      setTranscript(null);
-      return;
-    }
-    setSelectedShiftId(shiftId);
-    setLoadingTranscript(true);
-    try {
-      const tr = await client.getShiftTranscript(shiftId);
-      setTranscript(tr);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not load execution trace.");
-    } finally {
-      setLoadingTranscript(false);
-    }
-  };
 
   const handleOpenFile = async (path: string) => {
     if (!client) return;
@@ -127,9 +127,11 @@ export function EmployeeDeskSheet() {
       const res = await client.steerAgent(agent.agent_id, steerMode, steerMsg.trim());
       setSteerMsg("");
       pushToast(
-        res.interrupted_shift_id
-          ? `Interrupted active Shift and redirected ${agent.display_name}.`
-          : `Queued priority follow-up for ${agent.display_name}.`,
+        res.paused
+          ? `Queued override for ${agent.display_name} (paused — will run on resume).`
+          : res.interrupted_shift_id
+            ? `Interrupted active run and redirected ${agent.display_name}.`
+            : `Queued priority follow-up for ${agent.display_name}.`,
       );
       await refreshAll();
     } catch (err) {
@@ -138,30 +140,6 @@ export function EmployeeDeskSheet() {
       setSteering(false);
     }
   };
-
-  const traceEvents: TraceEvent[] = useMemo(() => {
-    if (!transcript) return [];
-    const evs: TraceEvent[] = [];
-    transcript.session_entries.forEach((s, idx) => {
-      evs.push({
-        id: `sess-${idx}`,
-        index: formatNsTime(s.occurred_at_ns),
-        title: `Session · ${s.kind.replace(/_/g, " ")}`,
-        state: s.kind.includes("fail") || s.kind.includes("error") ? "flagged" : "complete",
-        detail: JSON.stringify(s.data, null, 2),
-      });
-    });
-    transcript.audit_entries.forEach((a) => {
-      evs.push({
-        id: a.audit_id,
-        index: formatNsTime(a.occurred_at_ns),
-        title: `${a.action} (${a.outcome})`,
-        state: a.outcome === "allowed" ? "complete" : "flagged",
-        detail: `${a.resource} · ${a.reason_code}`,
-      });
-    });
-    return evs;
-  }, [transcript]);
 
   const isRunning = agentShifts.some((s) => s.status === "running");
 
@@ -197,6 +175,114 @@ export function EmployeeDeskSheet() {
         </Stack>
       )}
 
+      <Stack gap={8}>
+        <Text variant="cap">Recent Work Cycles ({agentShifts.length})</Text>
+        {agentShifts.length === 0 ? (
+          <EmptyResult empty="No recorded autonomous work cycles yet." />
+        ) : (
+          <List label="Employee work cycles" divided>
+            {agentShifts.slice(0, 8).map((sh) => {
+              const st = humanShiftStatus(sh.status);
+              const shiftUsage = data.usageRecords.filter((u) => u.shift_id === sh.shift_id);
+              const totalTok = shiftUsage.reduce(
+                (acc, u) => acc + u.input_tokens + u.output_tokens,
+                0,
+              );
+              const totalCost = shiftUsage.reduce(
+                (acc, u) => acc + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+                0,
+              );
+              const outcomeText = sh.error_code
+                ? `Ended with error: ${sh.error_code}`
+                : sh.repo_after_sha
+                  ? `Published commit ${sh.repo_after_sha.slice(0, 8)}${
+                      totalTok > 0
+                        ? ` · ${formatTokenCount(totalTok)} tok (${formatMinorAmount(totalCost, "USD", 6)})`
+                        : ""
+                    }`
+                  : totalTok > 0
+                    ? `${formatTokenCount(totalTok)} tok · ${formatMinorAmount(totalCost, "USD", 6)}`
+                    : "Open full execution trace";
+              return (
+                <ListRow
+                  key={sh.shift_id}
+                  title={formatNsDateTime(sh.started_at_ns)}
+                  description={outcomeText}
+                  trailing={
+                    <Badge tone={st.tone} dot={false}>
+                      {st.label}
+                    </Badge>
+                  }
+                  actions={
+                    <Button
+                      size="compact"
+                      emphasis="soft"
+                      onClick={() => openShiftTrace(sh.shift_id, agent.agent_id)}
+                    >
+                      Open full trace
+                    </Button>
+                  }
+                />
+              );
+            })}
+          </List>
+        )}
+      </Stack>
+
+      <DisclosureRow label="Technical details">
+        <dl className="sd-impact-dl">
+          <dt>Employee ID</dt>
+          <dd className="sd-tabular">{agent.agent_id}</dd>
+          <dt>Runtime</dt>
+          <dd>{`${agent.adapter} · ${agent.provider}`}</dd>
+          <dt>Profile</dt>
+          <dd>{agent.execution_profile_ref}</dd>
+          <dt>Private Desk</dt>
+          <dd>Unpublished scratchpad drafts remain private until committed to /repo</dd>
+        </dl>
+      </DisclosureRow>
+    </Stack>
+  ) : null;
+
+  const authorityPanel = agent ? (
+    <Stack gap={16}>
+      <RecordFacts
+        source="Observed AI Spend (Post-Hoc)"
+        asOf="REQ-FIN-04 telemetry"
+        facts={[
+          { id: "spend", label: "Observed Spend", value: formatMinorAmount(observedSpend.minor, "USD", 6) },
+          { id: "share", label: "Company Share", value: `${observedSpend.pct}%` },
+          { id: "tokens", label: "Total Tokens", value: formatTokenCount(observedSpend.tokens) },
+        ]}
+      />
+
+      <Stack gap={8}>
+        <Text variant="cap">Policy Grants &amp; Permissions Boundaries ({agentBindings.length})</Text>
+        {agentBindings.length === 0 ? (
+          <EmptyResult empty="No explicit policy bindings attached." />
+        ) : (
+          <List label="Employee policy bindings" divided>
+            {agentBindings.map((b) => (
+              <ListRow
+                key={b.binding_id}
+                title={b.policy_name || b.policy_id}
+                description={
+                  b.statements
+                    .slice(0, 2)
+                    .map((s) => `${s.effect} ${s.action_pattern}`)
+                    .join(" · ") || b.resource_scope
+                }
+                trailing={
+                  <Badge tone={b.binding_kind === "boundary" ? "warning" : "brand"} dot={false}>
+                    {b.binding_kind === "boundary" ? "Boundary" : "Grant"}
+                  </Badge>
+                }
+              />
+            ))}
+          </List>
+        )}
+      </Stack>
+
       {agentTimers.length > 0 && (
         <Stack gap={8}>
           <Text variant="cap">Scheduled Routines ({agentTimers.length})</Text>
@@ -217,106 +303,16 @@ export function EmployeeDeskSheet() {
         </Stack>
       )}
 
-      <Stack gap={8}>
-        <Text variant="cap">Recent Shifts ({agentShifts.length})</Text>
-        {agentShifts.length === 0 ? (
-          <EmptyResult empty="No recorded Shifts yet." />
-        ) : (
-          <List label="Employee Shifts" divided>
-            {agentShifts.slice(0, 10).map((sh) => {
-              const st = humanShiftStatus(sh.status);
-              const expanded = selectedShiftId === sh.shift_id;
-              return (
-                <ListRow
-                  key={sh.shift_id}
-                  title={formatNsDateTime(sh.started_at_ns)}
-                  description={sh.error_code ? `Error: ${sh.error_code}` : "Click to inspect execution trace"}
-                  trailing={
-                    <Badge tone={st.tone} dot={false}>
-                      {st.label}
-                    </Badge>
-                  }
-                  actions={
-                    <Button
-                      size="compact"
-                      emphasis={expanded ? "soft" : "quiet"}
-                      onClick={() => void handleInspectShift(sh.shift_id)}
-                    >
-                      {expanded ? "Hide trace" : "Trace"}
-                    </Button>
-                  }
-                />
-              );
-            })}
-          </List>
-        )}
-      </Stack>
-
-      {selectedShiftId && (
-        <Surface variant="outlined" density="compact">
-          {loadingTranscript ? (
-            <Text variant="help">Loading Shift trace...</Text>
-          ) : transcript ? (
-            <Stack gap={12}>
-              <Text variant="cap">Shift Execution Trace</Text>
-              {transcript.usage.length > 0 && (
-                <RecordFacts
-                  source={`${transcript.usage[0].provider} / ${transcript.usage[0].model}`}
-                  asOf={transcript.usage[0].billing_mode === "api_usage" ? "Variable API" : "Subscription"}
-                  facts={[
-                    {
-                      id: "tokens",
-                      label: "Tokens (In / Out)",
-                      value: `${formatTokenCount(transcript.usage[0].input_tokens)} / ${formatTokenCount(transcript.usage[0].output_tokens)}`,
-                    },
-                    {
-                      id: "cost",
-                      label: "AI Spend",
-                      value:
-                        transcript.usage[0].billing_mode === "api_usage" &&
-                        transcript.usage[0].cost_minor !== null
-                          ? formatMinorAmount(
-                              transcript.usage[0].cost_minor,
-                              transcript.usage[0].currency ?? "USD",
-                              transcript.usage[0].minor_exponent ?? 6,
-                            )
-                          : "Included in subscription",
-                    },
-                  ]}
-                />
-              )}
-              {traceEvents.length === 0 ? (
-                <Text variant="help">No trace events recorded for this Shift.</Text>
-              ) : (
-                <Trace label="Shift execution trace" events={traceEvents} />
-              )}
-              <DisclosureRow label="Technical details">
-                <dl className="sd-impact-dl">
-                  <dt>Shift ID</dt>
-                  <dd className="sd-tabular">{transcript.shift.shift_id}</dd>
-                  <dt>Fencing token</dt>
-                  <dd className="sd-tabular">{transcript.shift.fencing_token}</dd>
-                  <dt>Repo commit</dt>
-                  <dd className="sd-tabular">{transcript.shift.repo_after_sha?.slice(0, 8) ?? "—"}</dd>
-                </dl>
-              </DisclosureRow>
-            </Stack>
-          ) : null}
-        </Surface>
-      )}
-
-      <DisclosureRow label="Technical details">
-        <dl className="sd-impact-dl">
-          <dt>Employee ID</dt>
-          <dd className="sd-tabular">{agent.agent_id}</dd>
-          <dt>Runtime</dt>
-          <dd>{`${agent.adapter} · ${agent.provider}`}</dd>
-          <dt>Profile</dt>
-          <dd>{agent.execution_profile_ref}</dd>
-          <dt>Private Desk</dt>
-          <dd>Isolated drafts remain private until published to /repo</dd>
-        </dl>
-      </DisclosureRow>
+      <Inline justify="end">
+        <Button
+          size="compact"
+          emphasis="filled"
+          tone="brand"
+          onClick={() => openCharterAuthority(agent.agent_id)}
+        >
+          Open Charter &amp; full authority view
+        </Button>
+      </Inline>
     </Stack>
   ) : null;
 
@@ -353,19 +349,29 @@ export function EmployeeDeskSheet() {
       )}
       {loadingFile && <Text variant="help">Loading file...</Text>}
       {selectedFile && !loadingFile && (
-        <Stack gap={6}>
-          <Text variant="cap">{selectedFile.path}</Text>
-          <CodeBlock code={selectedFile.content} language="markdown" />
+        <Stack gap={8}>
+          <Inline justify="between" align="center">
+            <Text variant="cap">{selectedFile.path}</Text>
+            {selectedFile.path.endsWith(".md") && (
+              <Button size="compact" emphasis="quiet" onClick={() => setRawMarkdown((v) => !v)}>
+                {rawMarkdown ? "Rendered" : "Raw"}
+              </Button>
+            )}
+          </Inline>
+          {selectedFile.path.endsWith(".md") && !rawMarkdown ? (
+            <Surface variant="surface" density="compact">
+              <MarkdownView content={selectedFile.content} />
+            </Surface>
+          ) : (
+            <CodeBlock code={selectedFile.content} language="markdown" />
+          )}
         </Stack>
       )}
     </Stack>
   ) : null;
 
-  const steerPanel = agent ? (
+  const steerControls = agent ? (
     <Stack gap={12}>
-      <Text variant="help">
-        Routine goals are normally delegated through your Executive Lead. Use direct steering only when Board intervention is needed.
-      </Text>
       <SegmentedControl
         label="Delivery mode"
         value={steerMode}
@@ -387,13 +393,54 @@ export function EmployeeDeskSheet() {
           emphasis="filled"
           tone={steerMode === "interrupt_redirect" ? "danger" : "brand"}
           pending={steering}
-          disabled={!steerMsg.trim()}
+          disabled={!steerMsg.trim() || agent.status === "retired"}
           onClick={() => void handleSteer()}
         >
           {steerMode === "interrupt_redirect" ? "Interrupt & redirect" : "Send follow-up"}
         </Button>
       </Inline>
     </Stack>
+  ) : null;
+
+  const steerPanel = agent ? (
+    isCeo ? (
+      steerControls
+    ) : (
+      <Stack gap={16}>
+        <Notice
+          tone="brand"
+          title="Coordinate routine direction through your Executive Lead"
+          action={
+            <Button
+              size="compact"
+              emphasis="filled"
+              tone="brand"
+              onClick={() => {
+                closeEmployeeDesk();
+                openDirectCeo({
+                  contextLabel: `Regarding ${agent.display_name}`,
+                  initialText: `Coordinate with ${agent.display_name} on: `,
+                });
+              }}
+            >
+              Direct CEO instead
+            </Button>
+          }
+        >
+          Routing work through your Executive Lead keeps delegation hierarchies, priorities, and reviews coherent across the company.
+        </Notice>
+        <div className="sd-override-box">
+          <DisclosureRow label="Emergency Board override (direct specialist steering)">
+            <Stack gap={12}>
+              <Text variant="help">
+                Bypasses your Executive Lead and injects a Board directive directly into {agent.display_name}&apos;s wake queue. Audited in the governance log.
+              </Text>
+              {steerControls}
+            </Stack>
+          </DisclosureRow>
+        </div>
+      </Stack>
+    )
   ) : null;
 
   return (
@@ -405,30 +452,39 @@ export function EmployeeDeskSheet() {
       title={agent ? agent.display_name : "Employee Desk"}
       description={
         agent
-          ? `${agent.agent_id === "ceo" ? "Primary Executive" : "Autonomous Specialist"} · ${
-              isRunning ? "Currently working" : "Ready"
+          ? `${isCeo ? "Primary Executive" : "Autonomous Specialist"} · ${
+              agent.status === "retired" ? "Retired" : isRunning ? "Currently working" : "Ready"
             }`
           : undefined
       }
     >
       {agent && (
         <Stack gap={16}>
-          <Inline gap={8} align="center">
-            <AgentAvatar
-              agent={avatarForAgent(agent.agent_id)}
-              size={34}
-              state={isRunning ? "working" : "ready"}
-            />
-            <Stack gap={2}>
-              <Text className="sd-label">{agent.display_name}</Text>
-              <Text variant="help">
-                {agent.status === "active"
-                  ? isRunning
-                    ? "Active Shift in progress"
-                    : "Standing by on schedule"
-                  : agent.status}
-              </Text>
-            </Stack>
+          <Inline justify="between" align="center" gap={8}>
+            <Inline gap={8} align="center">
+              <AgentAvatar
+                agent={avatarForAgent(agent.agent_id)}
+                size={34}
+                state={isRunning ? "working" : "ready"}
+              />
+              <Stack gap={2}>
+                <Text className="sd-label">{agent.display_name}</Text>
+                <Text variant="help">
+                  {agent.status === "active"
+                    ? isRunning
+                      ? "Active work cycle in progress"
+                      : "Standing by on schedule"
+                    : "Retired (historical custody record)"}
+                </Text>
+              </Stack>
+            </Inline>
+            <Button
+              size="compact"
+              emphasis="quiet"
+              onClick={() => openCharterAuthority(agent.agent_id)}
+            >
+              Authority
+            </Button>
           </Inline>
 
           <Tabs
@@ -437,7 +493,8 @@ export function EmployeeDeskSheet() {
             value={tab}
             onValueChange={setTab}
             items={[
-              { id: "overview", label: "Overview & Shifts", panel: overviewPanel },
+              { id: "overview", label: "Overview", panel: overviewPanel },
+              { id: "authority", label: "Authority", panel: authorityPanel },
               { id: "files", label: "Files", panel: filesPanel },
               { id: "steer", label: "Direct", panel: steerPanel },
             ]}

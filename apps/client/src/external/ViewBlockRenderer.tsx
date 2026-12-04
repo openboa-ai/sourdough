@@ -15,6 +15,7 @@ import { formatNsDateTime } from "../state/format";
 
 interface ViewBlockRendererProps {
   title: string;
+  connectorName?: string;
   view: ConnectorViewResponse;
   refreshing?: boolean;
   onRefresh: () => void;
@@ -110,12 +111,18 @@ function asSeries(data: Record<string, unknown>): {
 
 export function ViewBlockRenderer({
   title,
+  connectorName,
   view,
   refreshing = false,
   onRefresh,
 }: ViewBlockRendererProps) {
   const asOf = formatNsDateTime(view.cached_at_ns);
-  const source = `connector:${view.connector}`;
+  const resolvedConnector =
+    view.connector ??
+    (view as { connector_name?: string }).connector_name ??
+    connectorName ??
+    "app";
+  const source = `connector:${resolvedConnector}`;
 
   return (
     <Card

@@ -19,6 +19,17 @@ export interface ConnectionTarget {
   token: string;
 }
 
+export interface SavedCompanyEntry {
+  baseUrl: string;
+  label: string;
+  instanceId?: string;
+}
+
+export type FullscreenInspector =
+  | { kind: "diff"; workId: string }
+  | { kind: "trace"; shiftId: string; agentId?: string }
+  | { kind: "authority"; agentId?: string };
+
 export interface AdminStatus {
   instance_id: string;
   agent_count: number;
@@ -26,6 +37,47 @@ export interface AdminStatus {
   repo_backend: string;
   repo_available: boolean;
   repo_error: string | null;
+}
+
+export interface AdminOverview {
+  instance_id: string;
+  company_name: string;
+  agent_count: number;
+  retired_agent_count: number;
+  active_pauses: string[];
+  active_shifts: number;
+  board_decision_count: number;
+  exception_count: number;
+  outcome_unknown_count: number;
+  dead_letter_count: number;
+  pending_branch_count: number;
+  next_scheduled_wake_ns: number | null;
+  board_ack_at_ns: number | null;
+}
+
+export interface DigestHighlight {
+  kind: "decision" | "exception" | "outcome" | string;
+  title: string;
+  ref: string;
+  at_ns: number;
+}
+
+export interface BoardDigest {
+  since_ns: number;
+  ack_at_ns: number | null;
+  ack_actor_id: string | null;
+  now_ns: number;
+  shifts_completed: number;
+  shifts_failed: number;
+  work_completed: number;
+  decisions_pending: number;
+  exceptions_count: number;
+  commits_count: number;
+  api_cost_delta_minor: number;
+  tokens_delta: number;
+  last_run_at_ns: number | null;
+  next_wake_at_ns: number | null;
+  highlights: DigestHighlight[];
 }
 
 export interface AgentItem {
@@ -57,6 +109,26 @@ export interface MessageItem {
   created_at_ns?: number;
 }
 
+export interface BriefingReplyItem {
+  message_id: number;
+  sender_id: string;
+  body: string;
+  created_at_ns: number;
+}
+
+export interface BriefingItem {
+  message_id: number;
+  channel_id: string;
+  channel_name: string;
+  sender_id: string;
+  body: string;
+  mentions: string[];
+  links: string[];
+  created_at_ns: number;
+  reply_count: number;
+  replies: BriefingReplyItem[];
+}
+
 export interface WorkItem {
   work_id: string;
   title: string;
@@ -66,11 +138,16 @@ export interface WorkItem {
   reviewer_id: string | null;
   version: number;
   description?: string;
+  created_by?: string;
   links?: string[];
   thread_root_id?: number | null;
   parent_id?: string | null;
   blocked_by?: string[];
+  blocked_by_count?: number;
   dependents?: string[];
+  created_at_ns?: number;
+  updated_at_ns?: number;
+  due_at_ns?: number | null;
 }
 
 export interface ShiftItem {
@@ -99,6 +176,21 @@ export interface ShiftTranscript {
   usage: UsageRecordItem[];
 }
 
+export interface InboxItem {
+  item_id: string;
+  agent_id: string;
+  event_id: string;
+  topic: string;
+  priority: number;
+  state: "queued" | "running" | "batched" | "done" | "cancelled" | "dead_letter";
+  attempt_count: number;
+  next_attempt_at_ns: number;
+  shift_id: string | null;
+  last_error: string | null;
+  created_at_ns: number;
+  updated_at_ns: number;
+}
+
 export interface RepoFileEntry {
   path: string;
   kind: "file" | "dir";
@@ -119,6 +211,16 @@ export interface RepoCommitItem {
   author_email: string;
   timestamp_ns: number;
   subject: string;
+  shift_id?: string | null;
+  agent_id?: string | null;
+}
+
+export interface RepoBranchItem {
+  name: string;
+  sha: string;
+  timestamp_ns: number;
+  subject: string;
+  kind: "work" | "consolidation" | "conflict" | "other";
 }
 
 export interface LedgerAccountItem {
@@ -140,6 +242,10 @@ export interface LedgerTxItem {
   description: string;
   actor_id: string;
   source_ref: string;
+  shift_id?: string | null;
+  outbox_id?: string | null;
+  amount_minor?: number;
+  currency?: string;
   idempotency_key: string;
   created_at_ns?: number;
   posted_at_ns?: number | null;
@@ -182,6 +288,15 @@ export interface UsageRecordItem {
   cost_minor: number | null;
   currency?: string | null;
   minor_exponent?: number | null;
+  recorded_at_ns?: number;
+}
+
+export interface PolicyStatementItem {
+  statement_id: string;
+  effect: "allow" | "deny";
+  action_pattern: string;
+  resource_pattern: string;
+  condition?: Record<string, unknown>;
 }
 
 export interface PolicyItem {
@@ -189,6 +304,20 @@ export interface PolicyItem {
   name: string;
   description: string;
   version: number;
+  statements?: PolicyStatementItem[];
+}
+
+export interface PolicyBindingItem {
+  binding_id: string;
+  subject_id: string;
+  policy_id: string;
+  policy_name: string;
+  binding_kind: "grant" | "boundary";
+  resource_scope: string;
+  granted_by: string;
+  reason: string;
+  expires_at_ns: number | null;
+  statements: PolicyStatementItem[];
 }
 
 export interface TimerItem {
@@ -234,6 +363,10 @@ export interface ConnectorItem {
   auth_kind: string;
   inbound_mode: string;
   status: string;
+  config?: Record<string, unknown>;
+  call_policy?: Record<string, unknown>;
+  secret_ref?: string | null;
+  webhook_secret_ref?: string | null;
   views: ConnectorViewSpec[];
 }
 
@@ -245,6 +378,7 @@ export interface OutboxItem {
   actor_id: string;
   state: "pending" | "dispatching" | "outcome_unknown" | "succeeded" | "failed";
   external_ref_id: string | null;
+  error_code?: string | null;
 }
 
 export interface AuditEntryItem {
@@ -259,12 +393,18 @@ export interface AuditEntryItem {
   metadata?: Record<string, unknown>;
 }
 
+export interface BackendHealthEntry {
+  backend: string;
+  ok: boolean;
+  detail: string | null;
+}
+
 export interface ConfigSnapshot {
   config: Record<string, unknown>;
   base_hash: string;
   json_schema: Record<string, unknown>;
   env_overrides: Record<string, string>;
-  backend_health: Record<string, unknown>;
+  backend_health: Record<string, BackendHealthEntry | unknown>;
 }
 
 export interface ConnectorViewResponse {

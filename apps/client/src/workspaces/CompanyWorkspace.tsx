@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
   AgentAvatar,
   Badge,
@@ -9,27 +9,25 @@ import {
   Heading,
   Icon,
   Inline,
+  Notice,
   SegmentedControl,
   Stack,
   Text,
   TextField,
 } from "@openboa/yogurt";
-import { IconButton } from "@openboa/yogurt/icon-button";
-import type { AgentItem, MessageItem, WorkItem } from "../api/types";
+import { AdminApiError } from "../api/client";
+import type { AgentItem, WorkItem } from "../api/types";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
   avatarForAgent,
   cleanBriefingCopy,
   extractRepoPaths,
-  formatMinorAmount,
   formatNsTime,
-  formatRelativeMs,
   formatRelativeNs,
   formatTokenCount,
   humanActorName,
   humanCron,
-  isBoardActor,
   isBoardEscalatedWork,
   isInternalPeerReview,
 } from "../state/format";
@@ -40,22 +38,32 @@ interface MilestoneRow {
   id: string;
   category: "milestones" | "handoffs" | "finance";
   actorId: string | null;
+  shiftId?: string;
   text: string;
   timeLabel: string;
   sortKey: number;
-  tone: "success" | "brand" | "warning" | "neutral";
+}
+
+interface PinnedAppMetric {
+  connectorName: string;
+  viewId: string;
+  label: string;
+  value: string;
 }
 
 export function CompanyWorkspace() {
   const {
     client,
     data,
-    lastVisitAt,
-    digestDismissed,
-    dismissDigest,
+    digestAcknowledged,
+    acknowledgeDigest,
     openDirectCeo,
     openEmployeeDesk,
+    openDiffReview,
+    openShiftTrace,
+    openCharterAuthority,
     openRepoFile,
+    openAppView,
     setWorkspace,
     refreshAll,
     pushToast,
@@ -64,9 +72,77 @@ export function CompanyWorkspace() {
   const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
+  const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
+  const [feedbackOpenId, setFeedbackOpenId] = useState<string | null>(null);
+  const [conflictByWorkId, setConflictByWorkId] = useState<Record<string, string>>({});
   const [sendingCardId, setSendingCardId] = useState<string | null>(null);
   const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
+  const [busyInboxId, setBusyInboxId] = useState<string | null>(null);
+  const [pinnedMetrics, setPinnedMetrics] = useState<PinnedAppMetric[]>([]);
+
+  // Fetch up to 2 optional pinned metrics from connected metrics-layout Apps (Q1)
+  useEffect(() => {
+    if (!client) return;
+    const metricSources = data.connectors
+      .flatMap((c) =>
+        c.views
+          .filter((v) => v.layout === "metrics")
+          .map((v) => ({ connectorName: c.name, viewId: v.view_id })),
+      )
+      .slice(0, 2);
+    if (metricSources.length === 0) {
+      setPinnedMetrics([]);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all(
+      metricSources.map(async (src) => {
+        try {
+          const res = await client.fetchConnectorView(src.connectorName, src.viewId, false);
+          const payload = res.data as {
+            items?: Array<{ label?: string; value?: unknown; unit?: string }>;
+            metrics?: Array<{ label?: string; value?: unknown; unit?: string }>;
+          };
+          const list = Array.isArray(payload.items)
+            ? payload.items
+            : Array.isArray(payload.metrics)
+              ? payload.metrics
+              : null;
+          if (list && list.length > 0 && list[0].label) {
+            const unit = list[0].unit ? ` ${list[0].unit}` : "";
+            return {
+              connectorName: src.connectorName,
+              viewId: src.viewId,
+              label: String(list[0].label),
+              value: `${String(list[0].value ?? "—")}${unit}`,
+            };
+          }
+          const flatEntry = Object.entries(res.data).find(
+            ([, v]) => typeof v === "string" || typeof v === "number",
+          );
+          if (flatEntry) {
+            return {
+              connectorName: src.connectorName,
+              viewId: src.viewId,
+              label: flatEntry[0],
+              value: String(flatEntry[1]),
+            };
+          }
+        } catch {
+          // Optional enhancement — never block Home render.
+        }
+        return null;
+      }),
+    ).then((items) => {
+      if (!cancelled) {
+        setPinnedMetrics(items.filter((x): x is PinnedAppMetric => x !== null));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, data.connectors]);
 
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const activePauses = useMemo(
@@ -78,6 +154,10 @@ export function CompanyWorkspace() {
     [data.shifts],
   );
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
+  const retiredAgents = useMemo(
+    () => data.agents.filter((a) => a.status === "retired"),
+    [data.agents],
+  );
 
   const ceoAgent = useMemo(
     () => activeAgents.find((a) => a.agent_id === "ceo") ?? activeAgents[0] ?? null,
@@ -96,43 +176,32 @@ export function CompanyWorkspace() {
     () => data.outbox.filter((o) => o.state === "outcome_unknown"),
     [data.outbox],
   );
-
-  // Extract CEO briefings + follow-up Board directives from #general
-  const generalChannel = useMemo(
-    () => data.channels.find((c) => c.name === "general") ?? data.channels[0] ?? null,
-    [data.channels],
+  const blockedWork = useMemo(
+    () => data.workItems.filter((w) => w.status === "blocked"),
+    [data.workItems],
+  );
+  const deadLetterItems = useMemo(
+    () => data.inboxItems.filter((i) => i.state === "dead_letter"),
+    [data.inboxItems],
+  );
+  const escalationBranches = useMemo(
+    () => data.repoBranches.filter((b) => b.kind === "consolidation" || b.kind === "conflict"),
+    [data.repoBranches],
+  );
+  const failedShifts = useMemo(
+    () =>
+      data.shifts
+        .filter((s) => s.status === "failed" || s.status === "timed_out")
+        .slice(0, 3),
+    [data.shifts],
   );
 
-  const briefingCards = useMemo(() => {
-    const msgs: MessageItem[] = generalChannel
-      ? data.channelMessages[generalChannel.channel_id] ?? []
-      : [];
-    const cards: Array<{
-      id: string;
-      briefing: MessageItem;
-      replies: MessageItem[];
-      artifacts: string[];
-    }> = [];
+  // Server-backed executive briefings capped to 2 on Home so 2-3 Milestones sit above the fold (Q1)
+  const briefingCards = useMemo(() => data.briefings.slice(0, 2), [data.briefings]);
 
-    for (const msg of msgs) {
-      if (!isBoardActor(msg.sender_id)) {
-        cards.push({
-          id: `msg-${msg.message_id}`,
-          briefing: msg,
-          replies: [],
-          artifacts: extractRepoPaths(msg.body),
-        });
-      } else if (cards.length > 0) {
-        cards[cards.length - 1].replies.push(msg);
-      }
-    }
-    return cards.reverse().slice(0, 4);
-  }, [generalChannel, data.channelMessages]);
-
-  // Determine handoff links between employees (for hover cross-highlighting)
   const handoffPairs = useMemo(() => {
     const map = new Map<string, { label: string; counterpartId: string | null; active: boolean }>();
-    for (const ag of data.agents) {
+    for (const ag of activeAgents) {
       const reviewItem = data.workItems.find(
         (w) => w.assignee_id === ag.agent_id && w.status === "in_review",
       );
@@ -147,7 +216,8 @@ export function CompanyWorkspace() {
         continue;
       }
       const activeItem = data.workItems.find(
-        (w) => w.assignee_id === ag.agent_id && (w.status === "in_progress" || w.status === "open"),
+        (w) =>
+          w.assignee_id === ag.agent_id && (w.status === "in_progress" || w.status === "open"),
       );
       if (activeItem && ag.agent_id !== ceoAgent?.agent_id && ceoAgent) {
         map.set(ag.agent_id, {
@@ -158,13 +228,13 @@ export function CompanyWorkspace() {
       }
     }
     return map;
-  }, [data.agents, data.workItems, ceoAgent]);
+  }, [activeAgents, data.agents, data.workItems, ceoAgent]);
 
-  // 3-Tier Anti-Noise Activity Milestones
+  // Plain-language Company Milestones (zero raw "Shift" jargon in executive copy)
   const milestones = useMemo<MilestoneRow[]>(() => {
     const rows: MilestoneRow[] = [];
 
-    for (const tx of data.transactions.slice(0, 6)) {
+    for (const tx of data.transactions.slice(0, 5)) {
       rows.push({
         id: `tx-${tx.tx_id}`,
         category: "finance",
@@ -172,42 +242,43 @@ export function CompanyWorkspace() {
         text: `${humanActorName(tx.actor_id, data.agents)} recorded "${tx.description}"`,
         timeLabel: formatRelativeNs(tx.posted_at_ns ?? tx.created_at_ns),
         sortKey: tx.posted_at_ns ?? tx.created_at_ns ?? 0,
-        tone: "success",
       });
     }
 
-    for (const sh of data.shifts.slice(0, 8)) {
-      const usage = data.usageRecords.find((u) => u.shift_id === sh.shift_id);
-      const tokenSuffix = usage
-        ? ` · ${formatTokenCount(usage.input_tokens + usage.output_tokens)} tok`
-        : "";
+    for (const sh of data.shifts.slice(0, 6)) {
+      const usage = data.usageRecords.filter((u) => u.shift_id === sh.shift_id);
+      const totalTok = usage.reduce((acc, u) => acc + u.input_tokens + u.output_tokens, 0);
+      const tokenSuffix = totalTok > 0 ? ` · ${formatTokenCount(totalTok)} tok` : "";
       rows.push({
         id: `sh-${sh.shift_id}`,
         category: "milestones",
         actorId: sh.agent_id,
+        shiftId: sh.shift_id,
         text:
           sh.status === "running"
-            ? `${humanActorName(sh.agent_id, data.agents)} is running an active Shift`
-            : `${humanActorName(sh.agent_id, data.agents)} completed Shift${tokenSuffix}`,
+            ? `${humanActorName(sh.agent_id, data.agents)} is executing an autonomous cycle`
+            : sh.status === "failed" || sh.status === "timed_out"
+              ? `${humanActorName(sh.agent_id, data.agents)} work cycle ended with ${sh.error_code ?? sh.status}`
+              : sh.repo_after_sha
+                ? `${humanActorName(sh.agent_id, data.agents)} published update (${sh.repo_after_sha.slice(0, 7)})${tokenSuffix}`
+                : `${humanActorName(sh.agent_id, data.agents)} completed work cycle${tokenSuffix}`,
         timeLabel: formatRelativeNs(sh.finished_at_ns ?? sh.started_at_ns),
         sortKey: sh.finished_at_ns ?? sh.started_at_ns,
-        tone: sh.status === "running" ? "brand" : sh.status === "succeeded" ? "success" : "warning",
       });
     }
 
-    for (const item of data.workItems.filter((w) => w.status === "in_review")) {
+    for (const item of pendingApprovals) {
       rows.push({
         id: `ho-${item.work_id}`,
         category: "handoffs",
         actorId: item.assignee_id,
-        text: `${humanActorName(item.assignee_id, data.agents)} handed off "${item.title}" for Board approval`,
-        timeLabel: "Awaiting review",
-        sortKey: Date.now() * 1_000_000,
-        tone: "warning",
+        text: `${humanActorName(item.assignee_id, data.agents)} escalated "${item.title}" for Board approval`,
+        timeLabel: "Awaiting decision",
+        sortKey: item.updated_at_ns ?? Date.now() * 1_000_000,
       });
     }
 
-    for (const ev of data.pulseEvents.slice(0, 8)) {
+    for (const ev of data.pulseEvents.slice(0, 5)) {
       rows.push({
         id: `ev-${ev.event_id}`,
         category: ev.event_type.includes("ledger") ? "finance" : "milestones",
@@ -215,43 +286,85 @@ export function CompanyWorkspace() {
         text: `${humanActorName(ev.actor_id, data.agents)} · ${ev.event_type.replace(/[._]/g, " ")}`,
         timeLabel: ev.occurred_at_ns ? formatNsTime(ev.occurred_at_ns) : "Just now",
         sortKey: ev.occurred_at_ns ?? Date.now() * 1_000_000,
-        tone: "neutral",
       });
     }
 
     return rows.sort((a, b) => b.sortKey - a.sortKey);
-  }, [data.transactions, data.shifts, data.usageRecords, data.workItems, data.pulseEvents, data.agents]);
+  }, [
+    data.transactions,
+    data.shifts,
+    data.usageRecords,
+    pendingApprovals,
+    data.pulseEvents,
+    data.agents,
+  ]);
 
   const filteredMilestones = useMemo(
     () =>
       activityFilter === "all"
-        ? milestones.slice(0, 8)
-        : milestones.filter((m) => m.category === activityFilter).slice(0, 8),
+        ? milestones.slice(0, 6)
+        : milestones.filter((m) => m.category === activityFilter).slice(0, 6),
     [milestones, activityFilter],
   );
 
-  const handleWorkDecision = async (item: WorkItem, nextStatus: "done" | "open") => {
+  const handleApprove = async (item: WorkItem) => {
     if (!client) return;
     setBusyDecisionId(item.work_id);
+    setConflictByWorkId((prev) => {
+      const next = { ...prev };
+      delete next[item.work_id];
+      return next;
+    });
     try {
-      if (nextStatus === "done") {
-        const { publishedBranch } = await approveWorkProposal(client, item);
-        pushToast(
-          publishedBranch
-            ? `Published ${publishedBranch} and approved "${item.title}".`
-            : `Approved "${item.title}".`,
-        );
-      } else {
-        await client.callAction("work.update", {
-          work_id: item.work_id,
-          expected_version: item.version,
-          status: nextStatus,
-        });
-        pushToast(`Requested changes on "${item.title}".`);
-      }
+      const { publishedBranch } = await approveWorkProposal(client, item);
+      pushToast(
+        publishedBranch
+          ? `Merged ${publishedBranch} and approved "${item.title}".`
+          : `Approved "${item.title}".`,
+      );
       await refreshAll();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not update approval.");
+      if (err instanceof AdminApiError && err.status === 409) {
+        const owner = humanActorName(item.assignee_id, data.agents);
+        setConflictByWorkId((prev) => ({
+          ...prev,
+          [item.work_id]:
+            err.hint ?? `Merge conflict detected. Send back to ${owner} to rebase onto main.`,
+        }));
+      } else {
+        pushToast(err instanceof Error ? err.message : "Could not approve deliverable.");
+      }
+    } finally {
+      setBusyDecisionId(null);
+    }
+  };
+
+  const handleRequestChanges = async (item: WorkItem, explicitReason?: string) => {
+    if (!client) return;
+    const reason = (explicitReason ?? feedbackDrafts[item.work_id] ?? "").trim();
+    if (!reason) {
+      setFeedbackOpenId(item.work_id);
+      return;
+    }
+    setBusyDecisionId(item.work_id);
+    try {
+      await client.callAction("work.update", {
+        work_id: item.work_id,
+        expected_version: item.version,
+        status: "open",
+        review_feedback: reason,
+      });
+      setFeedbackDrafts((prev) => ({ ...prev, [item.work_id]: "" }));
+      setFeedbackOpenId(null);
+      setConflictByWorkId((prev) => {
+        const next = { ...prev };
+        delete next[item.work_id];
+        return next;
+      });
+      pushToast(`Sent revision feedback to ${humanActorName(item.assignee_id, data.agents)}.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not request changes.");
     } finally {
       setBusyDecisionId(null);
     }
@@ -273,6 +386,39 @@ export function CompanyWorkspace() {
     }
   };
 
+  const handleResolveOutbox = async (outboxId: string, outcome: "succeeded" | "failed") => {
+    if (!client) return;
+    setReconcilingKey(outboxId);
+    try {
+      await client.resolveOutbox(outboxId, outcome, "Resolved from Board Home triage");
+      pushToast(`Marked external action ${outcome}.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not resolve outbox item.");
+    } finally {
+      setReconcilingKey(null);
+    }
+  };
+
+  const handleInboxAction = async (itemId: string, op: "retry" | "cancel") => {
+    if (!client) return;
+    setBusyInboxId(itemId);
+    try {
+      if (op === "retry") {
+        await client.retryInbox(itemId);
+        pushToast("Re-queued failed wake item.");
+      } else {
+        await client.cancelInbox(itemId);
+        pushToast("Cancelled dead-letter item.");
+      }
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not update inbox item.");
+    } finally {
+      setBusyInboxId(null);
+    }
+  };
+
   const handleInlineDirective = async (e: FormEvent, cardId: string, contextHeadline: string) => {
     e.preventDefault();
     const text = (inlineDrafts[cardId] ?? "").trim();
@@ -291,7 +437,7 @@ export function CompanyWorkspace() {
     }
   };
 
-  const renderOrgNode = (ag: AgentItem, tier: "executive" | "specialist", compact = false) => {
+  const agentHealthMeta = (ag: AgentItem) => {
     const running = runningAgentIds.has(ag.agent_id);
     const agentPaused = isPaused || activePauses.has(`agent:${ag.agent_id}`);
     const latestShift = data.shifts.find((s) => s.agent_id === ag.agent_id);
@@ -306,28 +452,16 @@ export function CompanyWorkspace() {
     const hasPeerReview = data.workItems.some(
       (w) => w.assignee_id === ag.agent_id && isInternalPeerReview(w, data.agents),
     );
-    const activeWork =
-      data.workItems.find((w) => w.assignee_id === ag.agent_id && isBoardEscalatedWork(w, data.agents)) ??
-      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "blocked") ??
-      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "in_review") ??
-      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "in_progress") ??
-      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "open");
-    const nextTimer = data.timers.find((t) => t.agent_id === ag.agent_id);
-    const handoff = handoffPairs.get(ag.agent_id);
-    const agentFiles = data.repoFiles
-      .filter((f) => f.kind === "file" && f.path.startsWith(`agents/${ag.agent_id}/`))
-      .slice(0, 2);
-
     const presenceState = agentPaused
       ? "paused"
       : latestFailed || hasBlocked
-        ? "review"
+        ? "danger"
         : running
           ? "working"
           : hasBoardReview
             ? "review"
             : "ready";
-    const statusLabel = agentPaused
+    const runtimeLabel = agentPaused
       ? "Paused"
       : latestFailed
         ? "Failed"
@@ -335,23 +469,39 @@ export function CompanyWorkspace() {
           ? "Blocked"
           : running
             ? "Working"
-            : hasBoardReview
-              ? "Awaiting review"
-              : hasPeerReview
-                ? "Peer review"
-                : "Ready";
-    const statusTone = agentPaused
-      ? "neutral"
+            : "Ready";
+    const runtimeTone = agentPaused
+      ? ("neutral" as const)
       : latestFailed || hasBlocked
-        ? "danger"
+        ? ("danger" as const)
         : running
-          ? "brand"
-          : hasBoardReview
-            ? "warning"
-            : hasPeerReview
-              ? "neutral"
-              : "success";
-    const hasReview = hasBoardReview;
+          ? ("brand" as const)
+          : ("success" as const);
+    return {
+      running,
+      latestFailed,
+      hasBlocked,
+      hasBoardReview,
+      hasPeerReview,
+      presenceState,
+      runtimeLabel,
+      runtimeTone,
+    };
+  };
+
+  const renderOrgNode = (ag: AgentItem, tier: "executive" | "specialist", compact = false) => {
+    const meta = agentHealthMeta(ag);
+    const activeWork =
+      data.workItems.find(
+        (w) => w.assignee_id === ag.agent_id && isBoardEscalatedWork(w, data.agents),
+      ) ??
+      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "blocked") ??
+      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "in_review") ??
+      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "in_progress") ??
+      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "open");
+    const nextTimer = data.timers.find((t) => t.agent_id === ag.agent_id);
+    const handoff = handoffPairs.get(ag.agent_id);
+    const deliverables = (activeWork?.links ?? []).slice(0, 2);
 
     const isCrossHighlighted =
       hoveredAgentId !== null &&
@@ -384,9 +534,13 @@ export function CompanyWorkspace() {
               <AgentAvatar
                 agent={avatarForAgent(ag.agent_id)}
                 size={compact ? 28 : 34}
-                state={running ? "working" : hasReview ? "waiting" : "ready"}
+                state={meta.running ? "working" : meta.hasBoardReview ? "waiting" : "ready"}
               />
-              <span className="sd-presence-dot" data-state={presenceState} aria-hidden="true" />
+              <span
+                className="sd-presence-dot"
+                data-state={meta.presenceState}
+                aria-hidden="true"
+              />
             </span>
             <Stack gap={2}>
               <Text className="sd-label">{ag.display_name}</Text>
@@ -395,23 +549,33 @@ export function CompanyWorkspace() {
               </Text>
             </Stack>
           </div>
-          <Badge tone={statusTone} dot={false}>
-            {statusLabel}
+          <Badge tone={meta.runtimeTone} dot={false}>
+            {meta.runtimeLabel}
           </Badge>
         </div>
 
         <Text className="sd-org-intent">{intentLine}</Text>
 
-        {!compact && (handoff || agentFiles.length > 0) && (
+        {!compact && (meta.hasBoardReview || meta.hasPeerReview || handoff || deliverables.length > 0) && (
           <Inline gap={6} wrap>
+            {meta.hasBoardReview && (
+              <Badge tone="warning" dot={false}>
+                Awaiting Board approval
+              </Badge>
+            )}
+            {!meta.hasBoardReview && meta.hasPeerReview && (
+              <Badge tone="neutral" dot={false}>
+                Peer review
+              </Badge>
+            )}
             {handoff && (
               <span className="sd-handoff-chip" data-active={handoff.active ? "true" : "false"}>
                 {handoff.label}
               </span>
             )}
-            {agentFiles.map((f) => (
-              <Badge key={f.path} tone="neutral" dot={false}>
-                {f.path.split("/").pop()}
+            {deliverables.map((link) => (
+              <Badge key={link} tone="neutral" dot={false}>
+                {link.replace(/^branch:/, "")}
               </Badge>
             ))}
           </Inline>
@@ -420,64 +584,101 @@ export function CompanyWorkspace() {
     );
   };
 
-  // 3-tier semantic density scaling for specialist org tier
+  // Exception-first sorting for specialist org tier (Failed/Blocked -> Board review -> Working -> Ready)
   const totalSpecialists = specialistAgents.length;
   const sortedSpecialists = useMemo(() => {
     const score = (ag: AgentItem) => {
-      if (data.workItems.some((w) => w.assignee_id === ag.agent_id && w.status === "in_review"))
-        return 0;
-      if (runningAgentIds.has(ag.agent_id)) return 1;
-      return 2;
+      const m = agentHealthMeta(ag);
+      if (m.latestFailed || m.hasBlocked) return 0;
+      if (m.hasBoardReview) return 1;
+      if (m.running) return 2;
+      return 3;
     };
     return [...specialistAgents].sort((a, b) => score(a) - score(b));
-  }, [specialistAgents, data.workItems, runningAgentIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [specialistAgents, data.workItems, data.shifts, runningAgentIds, activePauses, isPaused]);
 
-  const showDigest =
-    !digestDismissed &&
-    (pendingApprovals.length > 0 || unknownOutbox.length > 0 || milestones.length > 0);
+  const showGrowthBay = activeAgents.length < 4;
+  const visibleSpecialistCards =
+    totalSpecialists >= 10 ? sortedSpecialists.slice(0, 4) : sortedSpecialists;
+  const gridSlotCount = visibleSpecialistCards.length + (showGrowthBay ? 1 : 0);
+  // 2-column specialist grid aligns geometrically with the 55% Living Org split pane and row-1 stems
+  const gridCols = gridSlotCount <= 1 ? 1 : 2;
+
+  const totalDecisions =
+    pendingApprovals.length + unknownOutbox.length + escalationBranches.length;
+  const totalExceptions = blockedWork.length + deadLetterItems.length + failedShifts.length;
+
+  const digest = data.digest;
+  const overview = data.overview;
 
   return (
     <div className="sd-stage-inner">
-      {showDigest && (
-        <div className="sd-digest-bar" role="region" aria-label="Since last visit">
-          <div className="sd-digest-items">
-            <Badge tone="neutral" dot={false}>
-              Since {lastVisitAt ? formatRelativeMs(lastVisitAt) : "startup"}
-            </Badge>
-            <Text variant="help">
-              {pendingApprovals.length + unknownOutbox.length > 0
-                ? `${pendingApprovals.length + unknownOutbox.length} ${
-                    pendingApprovals.length + unknownOutbox.length === 1 ? "decision" : "decisions"
-                  } awaiting you`
-                : "All approvals clear"}
-            </Text>
-            <span className="sd-verdict-sep" aria-hidden="true">·</span>
-            <Text variant="help">
-              {data.shifts.length} {data.shifts.length === 1 ? "shift" : "shifts"} recorded
-            </Text>
-            <span className="sd-verdict-sep" aria-hidden="true">·</span>
-            <Text variant="help">
-              {data.usageSummary
-                ? `AI spend ${formatMinorAmount(data.usageSummary.total_api_cost_minor, "USD", 6)}`
-                : "Ledger ready"}
-            </Text>
-          </div>
-          <IconButton
-            icon="close"
-            size="compact"
-            emphasis="quiet"
-            label="Dismiss digest"
-            onClick={dismissDigest}
-          />
+      {/* ── Q1 Top Continuity + Autonomy Health & Key Outcomes Strip ── */}
+      <section className="sd-continuity-strip" aria-label="Since last visit and autonomy health">
+        <div className="sd-continuity-metrics">
+          <Badge tone={totalExceptions > 0 ? "danger" : totalDecisions > 0 ? "warning" : "success"} dot={false}>
+            {digest?.ack_at_ns
+              ? `Since ${formatRelativeNs(digest.ack_at_ns)}`
+              : "Autonomy Health"}
+          </Badge>
+          <span className="sd-metric-pill">
+            <strong>{digest?.work_completed ?? 0}</strong> shipped
+          </span>
+          <span className="sd-verdict-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="sd-metric-pill">
+            <strong>{digest?.shifts_completed ?? data.shifts.filter((s) => s.status === "succeeded").length}</strong>{" "}
+            cycles ok
+          </span>
+          <span className="sd-verdict-sep" aria-hidden="true">
+            ·
+          </span>
+          <span className="sd-metric-pill">
+            Last run {formatRelativeNs(digest?.last_run_at_ns ?? data.shifts[0]?.started_at_ns)}
+          </span>
+          {overview?.next_scheduled_wake_ns && (
+            <>
+              <span className="sd-verdict-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="sd-metric-pill">
+                Next wake {formatNsTime(overview.next_scheduled_wake_ns)}
+              </span>
+            </>
+          )}
+          {pinnedMetrics.map((m) => (
+            <button
+              key={`${m.connectorName}:${m.viewId}`}
+              type="button"
+              className="sd-outcome-pill"
+              onClick={() => openAppView(m.connectorName, m.viewId)}
+            >
+              <span>{m.label}</span>
+              <strong>{m.value}</strong>
+            </button>
+          ))}
         </div>
-      )}
+
+        <Inline gap={8} align="center" wrap={false}>
+          <Button size="compact" emphasis="quiet" onClick={() => openCharterAuthority()}>
+            Charter &amp; Boundaries
+          </Button>
+          {!digestAcknowledged && (
+            <Button size="compact" emphasis="soft" onClick={() => void acknowledgeDigest()}>
+              Acknowledge
+            </Button>
+          )}
+        </Inline>
+      </section>
 
       <div className="sd-company-split">
-        {/* ── LEFT PANE (55%): Living Org & Workflow Hierarchy ── */}
-        <section aria-label="Living organization">
+        {/* ── LEFT PANE (Desktop 55%, Mobile order 2): Living Org & Workflow Hierarchy ── */}
+        <section className="sd-org-column" aria-label="Living organization">
           <div className="sd-section-head">
             <span className="sd-kicker">Living Organization</span>
-            <Text variant="help">Click any employee to inspect</Text>
+            <Text variant="help">Click any employee to inspect desk</Text>
           </div>
 
           <div className="sd-org-canvas">
@@ -494,31 +695,37 @@ export function CompanyWorkspace() {
                 <EmptyResult empty="No Executive Lead registered yet." />
               )}
 
-              {(sortedSpecialists.length > 0 || data.agents.length < 4) && (
+              {(sortedSpecialists.length > 0 || showGrowthBay) && (
                 <>
                   <div className="sd-org-stem" aria-hidden="true" />
-                  <div className="sd-org-branch-bar">
+                  <div className="sd-org-branch-bar" data-cols={String(gridCols)}>
                     {totalSpecialists >= 10 && (
                       <div className="sd-org-health-bar">
-                        <Text className="sd-label">Specialist Teams ({totalSpecialists})</Text>
+                        <Text className="sd-label">
+                          Autonomous Specialists ({totalSpecialists})
+                        </Text>
                         <Inline gap={8}>
                           <Badge tone="brand" dot={false}>
                             {runningAgentIds.size} working
                           </Badge>
                           <Badge tone="warning" dot={false}>
-                            {pendingApprovals.length} in review
+                            {pendingApprovals.length} decisions
                           </Badge>
+                          {totalExceptions > 0 && (
+                            <Badge tone="danger" dot={false}>
+                              {totalExceptions} exceptions
+                            </Badge>
+                          )}
                         </Inline>
                       </div>
                     )}
 
-                    <div className="sd-org-grid">
-                      {(totalSpecialists >= 10
-                        ? sortedSpecialists.slice(0, 4)
-                        : sortedSpecialists
-                      ).map((ag) => renderOrgNode(ag, "specialist", totalSpecialists >= 5))}
+                    <div className="sd-org-grid" data-cols={String(gridCols)}>
+                      {visibleSpecialistCards.map((ag) =>
+                        renderOrgNode(ag, "specialist", totalSpecialists >= 5),
+                      )}
 
-                      {data.agents.length < 4 && (
+                      {showGrowthBay && (
                         <button
                           type="button"
                           className="sd-org-growth-bay"
@@ -527,6 +734,7 @@ export function CompanyWorkspace() {
                               contextLabel: "Staffing & Organization",
                               initialText:
                                 "Evaluate whether we need a new specialist role to deliver our Charter goals.",
+                              createGoal: true,
                             })
                           }
                         >
@@ -542,59 +750,134 @@ export function CompanyWorkspace() {
                     </div>
 
                     {totalSpecialists >= 10 && (
-                      <Inline gap={6} wrap style={{ marginTop: 12 }}>
-                        {sortedSpecialists.slice(4).map((ag) => (
-                          <Button
-                            key={ag.agent_id}
-                            size="compact"
-                            emphasis="soft"
-                            onClick={() => openEmployeeDesk(ag.agent_id)}
-                          >
-                            {ag.display_name}
-                          </Button>
-                        ))}
-                      </Inline>
+                      <div className="sd-specialist-chips">
+                        {sortedSpecialists.slice(4).map((ag) => {
+                          const m = agentHealthMeta(ag);
+                          return (
+                            <button
+                              key={ag.agent_id}
+                              type="button"
+                              className="sd-specialist-chip"
+                              onClick={() => openEmployeeDesk(ag.agent_id)}
+                            >
+                              <span
+                                className="sd-chip-dot"
+                                data-state={m.presenceState}
+                                aria-hidden="true"
+                              />
+                              <span>{ag.display_name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
                 </>
               )}
             </div>
           </div>
+
+          {retiredAgents.length > 0 && (
+            <div style={{ marginTop: 12 }}>
+              <DisclosureRow label={`Retired Employees Custody Ledger (${retiredAgents.length})`}>
+                <Inline gap={6} wrap>
+                  {retiredAgents.map((ag) => (
+                    <Button
+                      key={ag.agent_id}
+                      size="compact"
+                      emphasis="quiet"
+                      onClick={() => openEmployeeDesk(ag.agent_id)}
+                    >
+                      {ag.display_name} (Retired)
+                    </Button>
+                  ))}
+                </Inline>
+              </DisclosureRow>
+            </div>
+          )}
         </section>
 
-        {/* ── RIGHT PANE (45%): Integrated Decisions, CEO Briefings & Activity Milestones ── */}
-        <section aria-label="Executive briefings and decisions" className="sd-feed-stack">
-          {/* 1. Pinned Decisions (Needs Approval / Unknown Outbox) */}
-          {(pendingApprovals.length > 0 || unknownOutbox.length > 0) && (
+        {/* ── RIGHT PANE (Desktop 45%, Mobile order 1): Decisions & Exceptions, Briefings, Milestones ── */}
+        <section
+          className="sd-feed-stack sd-feed-column"
+          aria-label="Exceptions, decisions, and executive briefings"
+        >
+          {/* 1. Pinned Decisions & Exceptions */}
+          {(totalDecisions > 0 || totalExceptions > 0) && (
             <Stack gap={12}>
               <div className="sd-section-head">
                 <span className="sd-kicker">
-                  Needs Your Decision ({pendingApprovals.length + unknownOutbox.length})
+                  Exceptions &amp; Needs Your Decision ({totalDecisions + totalExceptions})
                 </span>
-                <Button size="compact" emphasis="quiet" onClick={() => setWorkspace("briefings")}>
-                  Open inbox
+                <Button size="compact" emphasis="quiet" onClick={() => setWorkspace("work")}>
+                  Open work queue
                 </Button>
               </div>
 
               {pendingApprovals.map((item) => {
                 const paths = extractRepoPaths(`${item.title} ${item.description ?? ""}`);
+                const branch = (item.links ?? [])
+                  .map((l) => l.replace(/^branch:/, ""))
+                  .find((l) => l.startsWith("work/"));
                 const proposer = humanActorName(item.assignee_id, data.agents);
+                const conflict = conflictByWorkId[item.work_id];
+                const depCount = item.dependents?.length ?? 0;
+
                 return (
                   <article key={item.work_id} className="sd-decision-panel yg-decision-card">
                     <Inline justify="between" align="center" gap={8}>
-                      <Badge tone="warning" dot={false}>
-                        Needs approval
-                      </Badge>
+                      <Inline gap={6} align="center">
+                        <Badge tone="warning" dot={false}>
+                          Needs approval
+                        </Badge>
+                        {branch && (
+                          <Badge tone="neutral" dot={false}>
+                            {branch}
+                          </Badge>
+                        )}
+                      </Inline>
                       <Text variant="help">Proposed by {proposer}</Text>
                     </Inline>
                     <Heading level={4}>{item.title}</Heading>
                     {item.description && <Text variant="help">{item.description}</Text>}
+
+                    {conflict && (
+                      <Notice
+                        tone="danger"
+                        title="Merge conflict with main"
+                        action={
+                          <Button
+                            size="compact"
+                            emphasis="filled"
+                            tone="danger"
+                            pending={busyDecisionId === item.work_id}
+                            onClick={() =>
+                              void handleRequestChanges(
+                                item,
+                                `Rebase ${branch ?? "your branch"} onto main to resolve conflicts and resubmit.`,
+                              )
+                            }
+                          >
+                            Send back to {proposer} to rebase
+                          </Button>
+                        }
+                      >
+                        {conflict}
+                      </Notice>
+                    )}
+
                     <dl className="sd-impact-dl">
-                      <dt>What changes</dt>
-                      <dd>Marks this deliverable approved and clears it for company execution.</dd>
-                      <dt>Stays untouched</dt>
-                      <dd>Company Charter, policies, and unrelated employee work continue as-is.</dd>
+                      <dt>Impact</dt>
+                      <dd>
+                        {branch
+                          ? `Atomically merges ${branch} into main before marking complete.`
+                          : "Marks this deliverable approved."}
+                        {depCount > 0 ? ` Unblocks ${depCount} dependent task(s).` : ""}
+                      </dd>
+                      <dt>Untouched</dt>
+                      <dd>Charter, policies, and unrelated employee work continue as-is.</dd>
                     </dl>
+
                     {paths.length > 0 && (
                       <div className="sd-artifact-chips">
                         {paths.map((p) => (
@@ -609,24 +892,50 @@ export function CompanyWorkspace() {
                         ))}
                       </div>
                     )}
+
+                    {feedbackOpenId === item.work_id && (
+                      <div className="sd-inline-comment-form">
+                        <TextField
+                          label="Revision feedback"
+                          hiddenLabel
+                          size="compact"
+                          placeholder={`What should ${proposer} revise?`}
+                          value={feedbackDrafts[item.work_id] ?? ""}
+                          onChange={(e) =>
+                            setFeedbackDrafts((prev) => ({
+                              ...prev,
+                              [item.work_id]: e.target.value,
+                            }))
+                          }
+                        />
+                        <Button
+                          size="compact"
+                          emphasis="filled"
+                          tone="brand"
+                          pending={busyDecisionId === item.work_id}
+                          disabled={!(feedbackDrafts[item.work_id] ?? "").trim()}
+                          onClick={() => void handleRequestChanges(item)}
+                        >
+                          Send
+                        </Button>
+                      </div>
+                    )}
+
                     <ButtonGroup label="Decision actions" justify="end">
                       <Button
                         size="compact"
                         emphasis="quiet"
-                        onClick={() =>
-                          openDirectCeo({
-                            contextLabel: `Approval: ${item.title}`,
-                            initialText: "Before I sign off, walk me through the trade-offs on this deliverable.",
-                          })
-                        }
+                        onClick={() => openDiffReview(item.work_id)}
                       >
-                        Discuss with CEO
+                        Review diff
                       </Button>
                       <Button
                         size="compact"
                         emphasis="soft"
                         disabled={busyDecisionId === item.work_id}
-                        onClick={() => void handleWorkDecision(item, "open")}
+                        onClick={() =>
+                          setFeedbackOpenId((cur) => (cur === item.work_id ? null : item.work_id))
+                        }
                       >
                         Request changes
                       </Button>
@@ -635,19 +944,11 @@ export function CompanyWorkspace() {
                         emphasis="filled"
                         tone="brand"
                         pending={busyDecisionId === item.work_id}
-                        onClick={() => void handleWorkDecision(item, "done")}
+                        onClick={() => void handleApprove(item)}
                       >
-                        Approve
+                        {branch ? "Merge & Approve" : "Approve"}
                       </Button>
                     </ButtonGroup>
-                    <DisclosureRow label="Technical details">
-                      <dl className="sd-impact-dl">
-                        <dt>Work ID</dt>
-                        <dd className="sd-tabular">{item.work_id}</dd>
-                        <dt>Version</dt>
-                        <dd className="sd-tabular">v{item.version}</dd>
-                      </dl>
-                    </DisclosureRow>
                   </article>
                 );
               })}
@@ -664,9 +965,25 @@ export function CompanyWorkspace() {
                     </Inline>
                     <Heading level={4}>{ob.action_name}</Heading>
                     <Text variant="help">
-                      The external service did not confirm whether this action completed. Reconciling checks the original request safely without running it twice.
+                      External confirmation timed out. Query status safely first, or record terminal outcome if the vendor has no lookup API.
                     </Text>
                     <ButtonGroup label="Outbox actions" justify="end">
+                      <Button
+                        size="compact"
+                        emphasis="quiet"
+                        disabled={reconcilingKey === ob.outbox_id}
+                        onClick={() => void handleResolveOutbox(ob.outbox_id, "failed")}
+                      >
+                        Mark failed
+                      </Button>
+                      <Button
+                        size="compact"
+                        emphasis="soft"
+                        disabled={reconcilingKey === ob.outbox_id}
+                        onClick={() => void handleResolveOutbox(ob.outbox_id, "succeeded")}
+                      >
+                        Mark succeeded
+                      </Button>
                       <Button
                         size="compact"
                         emphasis="filled"
@@ -676,24 +993,90 @@ export function CompanyWorkspace() {
                           void handleReconcileOutbox(ob.connector_id, ob.idempotency_key)
                         }
                       >
-                        Reconcile status
+                        Reconcile
                       </Button>
                     </ButtonGroup>
-                    <DisclosureRow label="Technical details">
-                      <dl className="sd-impact-dl">
-                        <dt>Outbox ID</dt>
-                        <dd className="sd-tabular">{ob.outbox_id}</dd>
-                        <dt>Idempotency key</dt>
-                        <dd className="sd-tabular">{ob.idempotency_key}</dd>
-                      </dl>
-                    </DisclosureRow>
                   </article>
                 );
               })}
+
+              {escalationBranches.map((br) => (
+                <article key={br.name} className="sd-decision-panel">
+                  <Inline justify="between" align="center" gap={8}>
+                    <Badge tone="danger" dot={false}>
+                      {br.kind === "conflict" ? "Sync conflict branch" : "Consolidation review"}
+                    </Badge>
+                    <Text variant="help" className="sd-tabular">
+                      {br.sha.slice(0, 7)}
+                    </Text>
+                  </Inline>
+                  <Heading level={4}>{br.name}</Heading>
+                  <Text variant="help">{br.subject}</Text>
+                  <Inline justify="end">
+                    <Button
+                      size="compact"
+                      emphasis="soft"
+                      onClick={() => setWorkspace("repository")}
+                    >
+                      Inspect in Repository
+                    </Button>
+                  </Inline>
+                </article>
+              ))}
+
+              {deadLetterItems.slice(0, 2).map((it) => (
+                <article key={it.item_id} className="sd-decision-panel">
+                  <Inline justify="between" align="center" gap={8}>
+                    <Badge tone="danger" dot={false}>
+                      Failed wake (dead letter)
+                    </Badge>
+                    <Text variant="help">{humanActorName(it.agent_id, data.agents)}</Text>
+                  </Inline>
+                  <Text className="sd-label">
+                    {it.topic} · {it.attempt_count} attempts
+                  </Text>
+                  {it.last_error && <Text variant="help">Error: {it.last_error}</Text>}
+                  <ButtonGroup label="Dead letter actions" justify="end">
+                    <Button
+                      size="compact"
+                      emphasis="quiet"
+                      tone="danger"
+                      pending={busyInboxId === it.item_id}
+                      onClick={() => void handleInboxAction(it.item_id, "cancel")}
+                    >
+                      Dismiss
+                    </Button>
+                    <Button
+                      size="compact"
+                      emphasis="filled"
+                      tone="brand"
+                      pending={busyInboxId === it.item_id}
+                      onClick={() => void handleInboxAction(it.item_id, "retry")}
+                    >
+                      Retry now
+                    </Button>
+                  </ButtonGroup>
+                </article>
+              ))}
+
+              {blockedWork.slice(0, 2).map((bw) => (
+                <article key={bw.work_id} className="sd-decision-panel">
+                  <Inline justify="between" align="center" gap={8}>
+                    <Badge tone="danger" dot={false}>
+                      Blocked work
+                    </Badge>
+                    <Text variant="help">{humanActorName(bw.assignee_id, data.agents)}</Text>
+                  </Inline>
+                  <Text className="sd-label">{bw.title}</Text>
+                  <Text variant="help">
+                    Waiting on {bw.blocked_by_count ?? bw.blocked_by?.length ?? 1} prerequisite deliverable(s).
+                  </Text>
+                </article>
+              ))}
             </Stack>
           )}
 
-          {/* 2. Executive Briefings (Structured Async Feed, Not Chat Bubbles) */}
+          {/* 2. Executive Briefings (Capped to 2 on Home for 860px Milestone visibility) */}
           <Stack gap={12}>
             <div className="sd-section-head">
               <span className="sd-kicker">Executive Briefings</span>
@@ -704,17 +1087,18 @@ export function CompanyWorkspace() {
 
             {briefingCards.length === 0 ? (
               <div className="sd-briefing-card">
-                <EmptyResult empty="No executive briefings posted yet. Issue a directive to kick off work." />
+                <EmptyResult empty="No executive briefings posted yet. Direct your Executive Lead to kick off work." />
               </div>
             ) : (
               briefingCards.map((card) => {
-                const senderName = humanActorName(card.briefing.sender_id, data.agents);
-                const senderId = card.briefing.sender_id.startsWith("agent:")
-                  ? card.briefing.sender_id.slice(6)
+                const senderName = humanActorName(card.sender_id, data.agents);
+                const senderId = card.sender_id.startsWith("agent:")
+                  ? card.sender_id.slice(6)
                   : "ceo";
-                const cleanText = cleanBriefingCopy(card.briefing.body);
+                const cleanText = cleanBriefingCopy(card.body);
+                const artifacts = extractRepoPaths(card.body);
                 return (
-                  <article key={card.id} className="sd-briefing-card">
+                  <article key={card.message_id} className="sd-briefing-card">
                     <div className="sd-briefing-head">
                       <Inline gap={8} align="center">
                         <AgentAvatar
@@ -724,19 +1108,19 @@ export function CompanyWorkspace() {
                         />
                         <Text className="sd-label">{senderName}</Text>
                         <Badge tone="neutral" dot={false}>
-                          Briefing
+                          #{card.channel_name}
                         </Badge>
                       </Inline>
                       <Text variant="help" className="sd-tabular">
-                        {formatNsTime(card.briefing.created_at_ns)}
+                        {formatNsTime(card.created_at_ns)}
                       </Text>
                     </div>
 
                     <Text className="sd-briefing-body">{cleanText}</Text>
 
-                    {card.artifacts.length > 0 && (
+                    {artifacts.length > 0 && (
                       <div className="sd-artifact-chips">
-                        {card.artifacts.map((path) => (
+                        {artifacts.map((path) => (
                           <Button
                             key={path}
                             size="compact"
@@ -749,11 +1133,13 @@ export function CompanyWorkspace() {
                       </div>
                     )}
 
-                    {card.replies.map((reply) => (
+                    {card.replies.slice(-1).map((reply) => (
                       <div key={reply.message_id} className="sd-inline-directive-reply">
-                        <Stack gap={4}>
+                        <Stack gap={2}>
                           <Inline justify="between" align="center" gap={6}>
-                            <Text variant="cap">Board Directive</Text>
+                            <Text variant="cap">
+                              {humanActorName(reply.sender_id, data.agents)}
+                            </Text>
                             <Text variant="help" className="sd-tabular">
                               {formatNsTime(reply.created_at_ns)}
                             </Text>
@@ -765,24 +1151,29 @@ export function CompanyWorkspace() {
 
                     <form
                       className="sd-inline-comment-form"
-                      onSubmit={(e) => void handleInlineDirective(e, card.id, cleanText)}
+                      onSubmit={(e) =>
+                        void handleInlineDirective(e, String(card.message_id), cleanText)
+                      }
                     >
                       <TextField
                         label="Reply or direct Executive Lead"
                         hiddenLabel
                         size="compact"
-                        placeholder="Add a comment or direction on this briefing..."
-                        value={inlineDrafts[card.id] ?? ""}
+                        placeholder="Add direction on this briefing..."
+                        value={inlineDrafts[String(card.message_id)] ?? ""}
                         onChange={(e) =>
-                          setInlineDrafts((prev) => ({ ...prev, [card.id]: e.target.value }))
+                          setInlineDrafts((prev) => ({
+                            ...prev,
+                            [String(card.message_id)]: e.target.value,
+                          }))
                         }
                       />
                       <Button
                         size="compact"
                         emphasis="soft"
                         type="submit"
-                        pending={sendingCardId === card.id}
-                        disabled={!(inlineDrafts[card.id] ?? "").trim()}
+                        pending={sendingCardId === String(card.message_id)}
+                        disabled={!(inlineDrafts[String(card.message_id)] ?? "").trim()}
                       >
                         Direct
                       </Button>
@@ -793,17 +1184,17 @@ export function CompanyWorkspace() {
             )}
           </Stack>
 
-          {/* 3. Company Activity Milestones (3-Tier Anti-Noise Feed) */}
+          {/* 3. Company Milestones (2-3 rows visible above 860px fold; zero Shift jargon) */}
           <Stack gap={8}>
             <div className="sd-section-head">
-              <span className="sd-kicker">Activity Milestones</span>
+              <span className="sd-kicker">Company Milestones</span>
               <SegmentedControl
-                label="Filter activity milestones"
+                label="Filter milestones"
                 value={activityFilter}
                 onValueChange={(v) => setActivityFilter(v as ActivityFilter)}
                 options={[
                   { id: "all", label: "All" },
-                  { id: "milestones", label: "Shifts" },
+                  { id: "milestones", label: "Outcomes" },
                   { id: "handoffs", label: "Handoffs" },
                   { id: "finance", label: "Finance" },
                 ]}
@@ -812,7 +1203,7 @@ export function CompanyWorkspace() {
 
             {filteredMilestones.length === 0 ? (
               <div className="sd-briefing-card">
-                <EmptyResult empty="No activity milestones matching this filter yet." />
+                <EmptyResult empty="No company milestones recorded in this category yet." />
               </div>
             ) : (
               <div className="sd-milestone-list">
@@ -822,24 +1213,11 @@ export function CompanyWorkspace() {
                     type="button"
                     className="sd-milestone-row"
                     onClick={() => {
-                      if (m.actorId) openEmployeeDesk(m.actorId);
-                      else if (m.category === "finance") setWorkspace("finance");
+                      if (m.shiftId) openShiftTrace(m.shiftId, m.actorId ?? undefined);
+                      else if (m.actorId) openEmployeeDesk(m.actorId);
                     }}
                   >
-                    <Inline gap={8} align="center">
-                      <span
-                        className="sd-live-dot"
-                        data-state={
-                          m.tone === "warning"
-                            ? "warning"
-                            : m.tone === "success"
-                              ? "live"
-                              : "muted"
-                        }
-                        aria-hidden="true"
-                      />
-                      <Text variant="help">{m.text}</Text>
-                    </Inline>
+                    <Text>{m.text}</Text>
                     <span className="sd-milestone-time">{m.timeLabel}</span>
                   </button>
                 ))}

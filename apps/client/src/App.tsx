@@ -30,7 +30,7 @@ function RoutedClient() {
     content = <BriefingsWorkspace />;
     topbarAction = (
       <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
-        New directive
+        Direct CEO
       </Button>
     );
   } else if (workspace === "work") {
@@ -44,7 +44,7 @@ function RoutedClient() {
         tone="brand"
         onClick={() => setWorkCreateOpen(true)}
       >
-        New work
+        Delegate goal
       </Button>
     );
   } else if (workspace === "app") {
