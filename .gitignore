@@ -31,5 +31,12 @@ htmlcov/
 /apps/client/.vite/
 /apps/client/vendor/*.tgz
 
+# Optional Phase 3 Native Desktop build outputs
+/apps/desktop/.zig-cache/
+/apps/desktop/zig-out/
+/apps/desktop/.native/
+/apps/desktop/dist/
+/apps/desktop/node_modules/
+
 # Async black-box eval run artifacts
 /evals/runs/

@@ -1,0 +1,16 @@
+.{
+    .name = .sourdough_desktop,
+    .fingerprint = 0xa0c2273d1be5f9bd,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .native_sdk = .{ .path = "node_modules/@native-sdk/cli" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "app.zon",
+        "src",
+        "README.md",
+    },
+}
