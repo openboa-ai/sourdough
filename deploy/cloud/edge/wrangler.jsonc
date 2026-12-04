@@ -1,0 +1,76 @@
+// Sourdough Edge / Durable-Actor Deployment Pack (ADR-01, ADR-02, ADR-16).
+// 1 Instance = 1 Company mapped deterministically to one SQLite-backed Durable Object.
+{
+  "name": "sourdough-edge-control-plane",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-04",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Production logs and distributed traces enabled per Workers observability defaults.
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true
+    }
+  },
+
+  // Port 3: Single-Writer Control Plane Actor backed by Durable Object SQLite.
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CONTROL_PLANE",
+        "class_name": "CompanyControlPlaneActor"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CompanyControlPlaneActor"]
+    }
+  ],
+
+  // Port 5: CloudflareQueueTransport (durable event delivery + dead-letter queue).
+  "queues": {
+    "producers": [
+      {
+        "binding": "EVENT_QUEUE",
+        "queue": "sourdough-events"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "sourdough-events",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "dead_letter_queue": "sourdough-events-dlq"
+      }
+    ]
+  },
+
+  // Artifact & portable export object storage (zero raw secrets).
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACT_BUCKET",
+      "bucket_name": "sourdough-artifacts"
+    }
+  ],
+
+  // Non-secret externalized configuration ONLY (ADR-06).
+  // Provision credentials strictly via `wrangler secret put`:
+  //   - SOURDOUGH_ADMIN_TOKEN
+  //   - SOURDOUGH_SANDBOX_API_TOKEN
+  //   - SOURDOUGH_WEBHOOK_SECRETS_JSON
+  "vars": {
+    "SOURDOUGH_INSTANCE_ID": "sourdough-main",
+    "SOURDOUGH_SANDBOX_RUNTIME": "cloud_oci",
+    "SOURDOUGH_REPO_BACKEND": "github",
+    "SOURDOUGH_EVENTS_TRANSPORT": "cloudflare",
+    "SOURDOUGH_ALLOW_LIVE_CONNECTORS": "false"
+  }
+}

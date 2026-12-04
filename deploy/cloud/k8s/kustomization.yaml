@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sourdough-main
+commonLabels:
+  app.kubernetes.io/part-of: sourdough
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - postgres.yaml
+  - nats-jetstream.yaml
+  - control-plane-deployment.yaml
+  - control-plane-service.yaml
+  - agent-sandbox-networkpolicy.yaml
+# Apply secrets-template.yaml separately once External Secrets Operator is installed,
+# or provision `sourdough-secrets` and `sourdough-db-credentials` out-of-band.
