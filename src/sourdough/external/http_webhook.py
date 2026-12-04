@@ -61,30 +61,35 @@ def _encode_query_value(value: str) -> str:
     return "".join(chr(b) if b in _URL_SAFE_BYTES else f"%{b:02X}" for b in value.encode("utf-8"))
 
 
+_CONFIRMED_SUCCESS_STATES = frozenset({"succeeded", "completed", "filled"})
+_CONFIRMED_FAILED_STATES = frozenset({"failed", "rejected", "canceled", "cancelled"})
+
+
 def _parse_reconcile_body(status_code: int, raw: bytes) -> ReconcileOutcome:
     if status_code == 404:
         return ReconcileNotFound()
-    if status_code >= 500:
+    # Non-404 4xx (e.g. 401/403/429), 5xx, or 202 Accepted mean lookup did not confirm terminal
+    # outcome of the original action; preserve unresolved state so reconcile can safely retry.
+    if status_code != 200 or not raw:
         return ReconcileStillPending()
-    if status_code >= 400:
-        return ReconcileConfirmedFailed(
-            error_code=f"http_{status_code}",
-            message=raw.decode("utf-8", errors="replace")[:200],
-        )
-    body: Any = json.loads(raw.decode("utf-8")) if raw else {}
-    data = body if isinstance(body, dict) else {"value": body}
-    state = str(data.get("status", "succeeded")).lower()
+    try:
+        body: Any = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return ReconcileStillPending()
+    if not isinstance(body, dict):
+        return ReconcileStillPending()
+    state = str(body.get("status") or "").strip().lower()
     if state == "not_found":
         return ReconcileNotFound()
-    if state == "failed":
-        return ReconcileConfirmedFailed(message=str(data.get("error", "")))
-    if state in {"pending", "processing"}:
-        return ReconcileStillPending()
-    ext_ref = data.get("external_ref") or data.get("order_id") or data.get("id")
-    return ReconcileConfirmedSucceeded(
-        data=data,
-        external_ref_id=str(ext_ref) if isinstance(ext_ref, str) and ext_ref else None,
-    )
+    if state in _CONFIRMED_FAILED_STATES:
+        return ReconcileConfirmedFailed(message=str(body.get("error", "")))
+    if state in _CONFIRMED_SUCCESS_STATES:
+        ext_ref = body.get("external_ref") or body.get("order_id") or body.get("id")
+        return ReconcileConfirmedSucceeded(
+            data=body,
+            external_ref_id=str(ext_ref) if isinstance(ext_ref, str) and ext_ref else None,
+        )
+    return ReconcileStillPending()
 
 
 class HttpWebhookAdapter:

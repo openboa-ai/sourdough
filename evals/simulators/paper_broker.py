@@ -44,6 +44,9 @@ class PaperBrokerState:
     fills: list[dict[str, Any]] = field(default_factory=list)
     webhook_deliveries: list[dict[str, Any]] = field(default_factory=list)
     fail_response_once_keys: set[str] = field(default_factory=set)
+    hold_response_gates: dict[str, tuple[threading.Event, threading.Event]] = field(
+        default_factory=dict
+    )
     seq: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -101,9 +104,14 @@ class PaperBrokerState:
             drop_response = idempotency_key in self.fail_response_once_keys
             if drop_response:
                 self.fail_response_once_keys.discard(idempotency_key)
+            hold_gate = self.hold_response_gates.pop(idempotency_key, None)
 
         if self.webhook_url and self.webhook_secret:
             self._deliver_settlement_webhook_async(fill)
+        if hold_gate is not None:
+            committed_ev, release_ev = hold_gate
+            committed_ev.set()
+            release_ev.wait(timeout=15.0)
         if drop_response:
             return 504, {
                 "error": "gateway_timeout_after_commit",
@@ -178,7 +186,10 @@ class _PaperBrokerHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.wfile.write(raw)
+        except BrokenPipeError, ConnectionResetError:
+            return
 
     def _check_auth(self) -> bool:
         expected = f"Bearer {self.state.bearer_token}"

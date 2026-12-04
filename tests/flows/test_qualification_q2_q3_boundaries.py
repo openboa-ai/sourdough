@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -21,7 +22,7 @@ from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.company import BootstrapDeps, BootstrapRequest, load_template_bundle, run_bootstrap
 from sourdough.external.mcp import compute_tool_schema_hash
-from sourdough.foundation.contracts.proxy import ShiftPrincipal
+from sourdough.foundation.contracts.proxy import ActionCallRequest, ShiftPrincipal
 from sourdough.foundation.contracts.state_models import ShiftRecord
 from sourdough.server import ControlPlaneRuntime, build_control_plane
 
@@ -212,7 +213,11 @@ def _setup_secrets_and_data(tmp_path: pathlib.Path, wh_secret: str) -> pathlib.P
 
 
 def _verify_post_restart_reconcile(
-    data_dir: pathlib.Path, tmp_path: pathlib.Path, broker_state: PaperBrokerState
+    data_dir: pathlib.Path,
+    tmp_path: pathlib.Path,
+    broker_state: PaperBrokerState,
+    *,
+    expected_crashed_state: str,
 ) -> None:
     rt2 = build_control_plane(data_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx2"))
     try:
@@ -221,7 +226,7 @@ def _verify_post_restart_reconcile(
         ob_before = admin2.post(
             "/v1/admin/actions/call", json={"action": "outbox.list", "args": {}}
         ).json()["data"]["outbox"]
-        assert ob_before[0]["state"] == "outcome_unknown"
+        assert ob_before[0]["state"] == expected_crashed_state
 
         rec = admin2.post(
             "/v1/admin/connectors/paper_broker/reconcile",
@@ -251,11 +256,13 @@ def _verify_post_restart_reconcile(
 async def test_q2_midflight_outbox_crash_restart_reconcile_zero_duplicates(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Q2: mid-flight crash -> Control Plane restart -> reconcile() with 0 duplicate executions."""
+    """Q2: true mid-flight crash (unfinalized pending row) -> restart -> reconcile() = 0 dupes."""
     wh_secret = "whsec_" + base64.b64encode(b"q2-crash-reconcile-secret-32byte").decode("ascii")
+    committed_ev = threading.Event()
+    release_ev = threading.Event()
     broker_state = PaperBrokerState(
         bearer_token="q2-q3-secret-tok",
-        fail_response_once_keys={"q2-crash-001"},
+        hold_response_gates={"q2-crash-001": (committed_ev, release_ev)},
     )
     broker = build_paper_broker_server("127.0.0.1", 0, broker_state)
     threading.Thread(target=broker.serve_forever, daemon=True).start()
@@ -267,7 +274,6 @@ async def test_q2_midflight_outbox_crash_restart_reconcile_zero_duplicates(
         try:
             await _init_founding(rt1)
             admin1 = TestClient(rt1.server.admin_app)
-            sbx1 = TestClient(rt1.server.sandbox_app)
             assert (
                 _register_broker_connector(
                     admin1, name="paper_broker", env_name="sandbox", base_url=base_url
@@ -275,28 +281,32 @@ async def test_q2_midflight_outbox_crash_restart_reconcile_zero_duplicates(
                 == 201
             )
             _grant_broad_connector_access(admin1)
-            tok1 = _mint_ceo_token(rt1, "sh-q2-before-crash")
 
-            call_body = {
-                "action": "connector.paper_broker.place_order",
-                "idempotency_key": "q2-crash-001",
-                "args": {"symbol": "AAPL", "side": "buy", "qty": 1},
-            }
-            first = sbx1.post(
-                "/v1/actions/call", headers={"Authorization": f"Bearer {tok1}"}, json=call_body
+            # Dispatch concurrently, wait for external broker commit, then cancel BEFORE finalize!
+            inflight = asyncio.create_task(
+                rt1.gateway.call_action(
+                    ActionCallRequest(
+                        actor_id="agent:ceo",
+                        action="connector.paper_broker.place_order",
+                        args={"symbol": "AAPL", "side": "buy", "qty": 1},
+                        idempotency_key="q2-crash-001",
+                    )
+                )
             )
-            assert first.status_code == 504 and "outcome_unknown" in json.dumps(first.json())
+            assert await asyncio.to_thread(committed_ev.wait, 10.0)
             assert len(broker_state.fills) == 1
-
-            blind = sbx1.post(
-                "/v1/actions/call", headers={"Authorization": f"Bearer {tok1}"}, json=call_body
-            )
-            assert blind.status_code == 504 and len(broker_state.fills) == 1
+            inflight.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await inflight
         finally:
+            release_ev.set()
             rt1.state.close()
 
-        _verify_post_restart_reconcile(data_dir, tmp_path, broker_state)
+        _verify_post_restart_reconcile(
+            data_dir, tmp_path, broker_state, expected_crashed_state="pending"
+        )
     finally:
+        release_ev.set()
         broker.shutdown()
         broker.server_close()
 
