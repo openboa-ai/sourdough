@@ -34,7 +34,6 @@ import type {
   AuditEntryItem,
   BoardDigest,
   BriefingItem,
-  ChannelItem,
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
@@ -43,7 +42,6 @@ import type {
   IncomeStatementReport,
   LedgerAccountItem,
   LedgerTxItem,
-  MessageItem,
   OutboxItem,
   PolicyBindingItem,
   PolicyItem,
@@ -78,8 +76,6 @@ export interface CompanyDataState {
   overview: AdminOverview | null;
   digest: BoardDigest | null;
   agents: AgentItem[];
-  channels: ChannelItem[];
-  channelMessages: Record<string, MessageItem[]>;
   briefings: BriefingItem[];
   briefingsNextCursor: string | null;
   workItems: WorkItem[];
@@ -114,8 +110,6 @@ const EMPTY_DATA: CompanyDataState = {
   overview: null,
   digest: null,
   agents: [],
-  channels: [],
-  channelMessages: {},
   briefings: [],
   briefingsNextCursor: null,
   workItems: [],
@@ -197,7 +191,6 @@ interface CompanyContextValue {
   closeFullscreenInspector: () => void;
   openRepoFile: (path: string) => void;
   clearInspectedRepoPath: () => void;
-  loadChannelMessages: (channelId: string) => Promise<MessageItem[]>;
   loadMoreWork: () => Promise<void>;
   loadMoreShifts: () => Promise<void>;
   loadMoreBriefings: () => Promise<void>;
@@ -248,7 +241,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
 
-  const loadedChannelIdsRef = useRef<Set<string>>(new Set());
   const snapshotSeqRef = useRef(0);
   const prevSseStateRef = useRef<SseConnectionState>("disconnected");
   const activeInstanceIdRef = useRef<string | null>(null);
@@ -260,7 +252,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   );
 
   const resetInstanceState = useCallback(() => {
-    loadedChannelIdsRef.current.clear();
     setData(EMPTY_DATA);
     setActiveAppView(null);
     setFullscreenInspector(null);
@@ -345,30 +336,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const loadChannelMessages = useCallback(
-    async (channelId: string): Promise<MessageItem[]> => {
-      if (!client || !channelId) return [];
-      loadedChannelIdsRef.current.add(channelId);
-      const res = await client
-        .callAction<{ messages: MessageItem[] }>("collab.read", {
-          channel_id: channelId,
-          mode: "history",
-          limit: 50,
-        })
-        .catch(() => ({ messages: [] }));
-      const messages = res.messages ?? [];
-      setData((prev) => ({
-        ...prev,
-        channelMessages: {
-          ...prev.channelMessages,
-          [channelId]: messages,
-        },
-      }));
-      return messages;
-    },
-    [client],
-  );
-
   const acknowledgeDigest = useCallback(async () => {
     if (!client) return;
     try {
@@ -434,7 +401,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           overviewRes,
           digestRes,
           agentsRes,
-          channelsRes,
           briefingsRes,
           workRes,
           shiftsRes,
@@ -462,9 +428,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           api
             .callAction<{ agents: AgentItem[] }>("agent.list", { limit: 100 })
             .catch(rethrowUnauthorized<{ agents: AgentItem[] } | null>(null)),
-          api
-            .callAction<{ channels: ChannelItem[] }>("collab.list_channels", { limit: 100 })
-            .catch(rethrowUnauthorized<{ channels: ChannelItem[] } | null>(null)),
           api
             .listBriefings({ limit: 25 })
             .catch(
@@ -562,39 +525,11 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           void reportDesktopOverview(overviewRes);
         }
 
-        const channels = channelsRes?.channels ?? null;
-        let channelMessages: Record<string, MessageItem[]> | null = null;
-        if (channels !== null) {
-          const validChannelIds = new Set(channels.map((ch) => ch.channel_id));
-          const channelsToFetch = Array.from(
-            new Set([
-              ...channels.slice(0, 4).map((ch) => ch.channel_id),
-              ...Array.from(loadedChannelIdsRef.current).filter((id) => validChannelIds.has(id)),
-            ]),
-          );
-          const messageEntries = await Promise.all(
-            channelsToFetch.map(async (channelId) => {
-              const res = await api
-                .callAction<{ messages: MessageItem[] }>("collab.read", {
-                  channel_id: channelId,
-                  mode: "history",
-                  limit: 40,
-                })
-                .catch(rethrowUnauthorized({ messages: [] }));
-              return [channelId, res.messages ?? []] as const;
-            }),
-          );
-          if (snapshotSeqRef.current !== seq) return;
-          channelMessages = Object.fromEntries(messageEntries);
-        }
-
         setData((prev) => ({
           status,
           overview: overviewRes ?? prev.overview,
           digest: digestRes ?? prev.digest,
           agents: agentsRes ? agentsRes.agents ?? [] : prev.agents,
-          channels: channels ?? prev.channels,
-          channelMessages: channelMessages ?? prev.channelMessages,
           briefings: briefingsRes.briefings ?? [],
           briefingsNextCursor: briefingsRes.next_cursor ?? null,
           workItems: workRes ? workRes.items ?? [] : prev.workItems,
@@ -726,7 +661,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           }),
         );
       }
-      if (hasPrefix(["message."])) {
+      if (hasPrefix(["work.", "board."])) {
         tasks.push(
           api
             .listBriefings({ limit: 25 })
@@ -1067,7 +1002,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       closeFullscreenInspector,
       openRepoFile,
       clearInspectedRepoPath,
-      loadChannelMessages,
       loadMoreWork,
       loadMoreShifts,
       loadMoreBriefings,
@@ -1118,7 +1052,6 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       closeFullscreenInspector,
       openRepoFile,
       clearInspectedRepoPath,
-      loadChannelMessages,
       loadMoreWork,
       loadMoreShifts,
       loadMoreBriefings,

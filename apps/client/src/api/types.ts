@@ -47,6 +47,9 @@ export interface AdminOverview {
   active_pauses: string[];
   active_shifts: number;
   board_decision_count: number;
+  board_elicitation_count?: number;
+  triage_count?: number;
+  pending_outcomes_count?: number;
   exception_count: number;
   outcome_unknown_count: number;
   dead_letter_count: number;
@@ -99,39 +102,80 @@ export interface AgentItem {
   status: string;
 }
 
-export interface ChannelItem {
-  channel_id: string;
-  name: string;
-  kind: "public" | "private" | "dm";
-  topic: string;
-}
+export type WorkKind = "initiative" | "work";
+export type WorkHealth = "on_track" | "at_risk" | "off_track";
+export type WorkOutcomeStatus = "none" | "pending" | "exceeded" | "met" | "missed" | "mixed";
+export type WorkStatus =
+  | "triage"
+  | "open"
+  | "blocked"
+  | "in_progress"
+  | "needs_input"
+  | "in_review"
+  | "done"
+  | "cancelled";
+export type WorkEntryKind =
+  | "comment"
+  | "elicitation"
+  | "status_update"
+  | "review_feedback"
+  | "verification"
+  | "escalation"
+  | "outcome";
 
-export interface MessageItem {
-  message_id: number;
-  channel_id: string;
-  sender_id: string;
-  thread_root_id: number | null;
+export interface WorkEntryItem {
+  entry_id: number;
+  work_id: string;
+  author_id: string;
+  kind: WorkEntryKind;
+  reply_to_entry_id: number | null;
   body: string;
   mentions: string[];
   links: string[];
-  created_at_ns?: number;
+  meta: Record<string, unknown>;
+  shift_id?: string | null;
+  created_at_ns: number;
+}
+
+export interface WorkExecutionStats {
+  shift_count: number;
+  total_input_tokens: number;
+  total_cached_tokens: number;
+  total_output_tokens: number;
+  total_api_cost_minor: number;
+  last_shift_id: string | null;
+  last_shift_at_ns: number | null;
+}
+
+export interface WorkChildSummary {
+  work_id: string;
+  kind: WorkKind;
+  title: string;
+  status: WorkStatus;
+  assignee_id: string | null;
+  outcome_status: WorkOutcomeStatus;
 }
 
 export interface BriefingReplyItem {
-  message_id: number;
-  sender_id: string;
+  entry_id: number;
+  author_id: string;
   body: string;
   created_at_ns: number;
 }
 
 export interface BriefingItem {
-  message_id: number;
-  channel_id: string;
-  channel_name: string;
-  sender_id: string;
+  entry_id: number;
+  work_id: string;
+  work_title: string;
+  work_kind: WorkKind;
+  work_status: WorkStatus | string;
+  health: WorkHealth | null;
+  outcome_status: WorkOutcomeStatus;
+  entry_kind: "status_update" | "outcome" | "escalation" | string;
+  author_id: string;
   body: string;
-  mentions: string[];
   links: string[];
+  meta: Record<string, unknown>;
   created_at_ns: number;
   reply_count: number;
   replies: BriefingReplyItem[];
@@ -139,8 +183,10 @@ export interface BriefingItem {
 
 export interface WorkItem {
   work_id: string;
+  kind?: WorkKind;
   title: string;
-  status: "open" | "in_progress" | "in_review" | "blocked" | "done" | "cancelled";
+  status: WorkStatus;
+  health?: WorkHealth | null;
   priority: number;
   assignee_id: string | null;
   reviewer_id: string | null;
@@ -148,14 +194,27 @@ export interface WorkItem {
   description?: string;
   created_by?: string;
   links?: string[];
-  thread_root_id?: number | null;
+  expected_outcome?: string;
+  outcome_status?: WorkOutcomeStatus;
+  outcome_summary?: string;
+  outcome_review_at_ns?: number | null;
   parent_id?: string | null;
+  parent_title?: string | null;
+  children?: WorkChildSummary[];
   blocked_by?: string[];
   blocked_by_count?: number;
   dependents?: string[];
+  blocks?: string[];
+  follows_up?: string[];
+  followed_by?: string[];
+  relates_to?: string[];
+  open_elicitations?: WorkEntryItem[];
+  entries?: WorkEntryItem[];
+  execution_stats?: WorkExecutionStats;
   created_at_ns?: number;
   updated_at_ns?: number;
   due_at_ns?: number | null;
+  completed_at_ns?: number | null;
 }
 
 export interface ShiftActionTrace {
@@ -192,6 +251,8 @@ export interface ShiftItem {
   agent_id: string;
   fencing_token: number;
   status: string;
+  work_id?: string | null;
+  session_scope?: string;
   error_code: string | null;
   sandbox_id: string | null;
   repo_before_sha: string | null;

@@ -30,16 +30,11 @@ const FOUNDING_TEAM_SPEC = {
     { code: "expense:ai:subscription", name: "AI Subscription Expense", account_type: "expense", currency: "USD", minor_exponent: 6 },
     { code: "expense:external:fees", name: "External Service Fees", account_type: "expense", currency: "USD", minor_exponent: 6 },
   ],
-  channels: [
-    { name: "general", kind: "public", topic: "Company-wide coordination and Board updates." },
-    { name: "finance", kind: "public", topic: "Financial reconciliation, close reports, and audit alerts." },
-  ],
   policies: [
     {
       name: "founding-ceo-boundary",
       description: "Executive authority ceiling (strictly excludes ledger.post mutations).",
       statements: [
-        { effect: "allow", action_pattern: "collab.*" },
         { effect: "allow", action_pattern: "work.*" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
@@ -64,7 +59,6 @@ const FOUNDING_TEAM_SPEC = {
         { effect: "allow", action_pattern: "usage.report" },
         { effect: "allow", action_pattern: "outbox.list" },
         { effect: "allow", action_pattern: "audit.list" },
-        { effect: "allow", action_pattern: "collab.*" },
         { effect: "allow", action_pattern: "work.*" },
         { effect: "allow", action_pattern: "timer.*" },
         { effect: "allow", action_pattern: "subscription.*" },
@@ -81,13 +75,14 @@ const FOUNDING_TEAM_SPEC = {
       role: "Executive Lead",
       execution_profile_ref: "default",
       mission:
-        "Deliver /repo/CHARTER.md: decompose objectives into work_items, hire and delegate specialists within boundary, review outcomes, and report truthfully to Board.",
+        "Deliver /repo/CHARTER.md: decompose initiatives into work_items, hire and delegate specialists within boundary, evaluate outcomes, and post Board status updates.",
       grant_policies: ["founding-ceo-boundary"],
       boundary_policies: ["founding-ceo-boundary"],
       subscriptions: [
         { label: "sync-conflicts", topic_pattern: "agent.sync_conflict" },
         { label: "outbox-unknown", topic_pattern: "connector.*.outcome_unknown" },
         { label: "consolidation-flags", topic_pattern: "agent.consolidation_flagged" },
+        { label: "health-alerts", topic_pattern: "company.health_alert" },
       ],
       timers: [
         { label: "daily-operating-review", kind: "recurring", cron_expr: "0 9 * * *", timezone: "UTC" },
@@ -129,7 +124,7 @@ const FOUNDING_TEAM_SPEC = {
 const DEFAULT_SHARED_AGENTS_MD = `# Company Shared Operating Conventions
 
 - Follow \`CHARTER.md\` as the institutional objective.
-- Collaborate via \`#general\`, \`#finance\`, and dependency-aware work items.
+- Coordinate strictly through \`work.*\` initiatives, dependency-aware work items, scoped \`elicitation\` questions, and post-completion \`outcome\` records.
 - Never claim completion without verifiable DB, Git, or outbox receipts.
 - Shared repository changes (\`CHARTER.md\`, \`AGENTS.md\`, \`company/**\`) must be proposed via \`work/<agent_id>/<slug>\` and \`company.publish\`.
 `;
@@ -151,7 +146,7 @@ export function FoundingWizard() {
   const [charter, setCharter] = useState(DEFAULT_CHARTER);
   const [startKickoff, setStartKickoff] = useState(true);
   const [kickoffMessage, setKickoffMessage] = useState(
-    "Company founded. @ceo please review /repo/CHARTER.md and propose our initial operating plan.",
+    "Review /repo/CHARTER.md, structure the initial company initiative DAG, and post our first executive status update.",
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -207,7 +202,7 @@ export function FoundingWizard() {
 
           <Card
             title="Initialize Your Autonomous Company"
-            description="Creates your company Charter, shared conventions, double-entry accounts, team channels, and founding leadership pair safely."
+            description="Creates your company Charter, shared conventions, double-entry accounts, Work OS policies, and founding leadership pair safely."
           >
             <form onSubmit={(e) => void handleBootstrap(e)}>
               <Stack gap={16}>

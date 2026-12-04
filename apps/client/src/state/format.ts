@@ -1,6 +1,12 @@
 import type { AgentColor, AgentVariant } from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
-import type { AgentItem, WorkItem } from "../api/types";
+import type {
+  AgentItem,
+  WorkEntryItem,
+  WorkHealth,
+  WorkItem,
+  WorkOutcomeStatus,
+} from "../api/types";
 
 const FAMILY_VARIANTS = Object.keys(getAgentFamily().variants) as AgentVariant[];
 const FAMILY_VARIANT_SET = new Set<string>(FAMILY_VARIANTS);
@@ -89,6 +95,17 @@ export function isInternalPeerReview(item: WorkItem, agents: readonly AgentItem[
   return item.status === "in_review" && !isBoardEscalatedWork(item, agents);
 }
 
+export function getBoardOpenElicitations(item: WorkItem): WorkEntryItem[] {
+  return (item.open_elicitations ?? []).filter((el) => {
+    const rawTarget = typeof el.meta?.target_id === "string" ? el.meta.target_id.trim() : "";
+    return isBoardActor(rawTarget);
+  });
+}
+
+export function hasBoardOpenElicitation(item: WorkItem): boolean {
+  return getBoardOpenElicitations(item).length > 0;
+}
+
 export function activeAgentsOnly(agents: readonly AgentItem[]): AgentItem[] {
   return agents.filter((a) => a.status !== "retired");
 }
@@ -105,6 +122,10 @@ export function humanWorkStatus(status: WorkItem["status"]): {
   tone: "warning" | "brand" | "danger" | "success" | "neutral";
 } {
   switch (status) {
+    case "triage":
+      return { label: "Triage", tone: "warning" };
+    case "needs_input":
+      return { label: "Needs input", tone: "warning" };
     case "in_review":
       return { label: "Needs approval", tone: "warning" };
     case "in_progress":
@@ -116,7 +137,43 @@ export function humanWorkStatus(status: WorkItem["status"]): {
     case "cancelled":
       return { label: "Cancelled", tone: "neutral" };
     default:
-      return { label: "Queued", tone: "neutral" };
+      return { label: "Open", tone: "neutral" };
+  }
+}
+
+export function humanWorkHealth(health?: WorkHealth | null): {
+  label: string;
+  tone: "success" | "warning" | "danger" | "neutral";
+} | null {
+  switch (health) {
+    case "on_track":
+      return { label: "On track", tone: "success" };
+    case "at_risk":
+      return { label: "At risk", tone: "warning" };
+    case "off_track":
+      return { label: "Off track", tone: "danger" };
+    default:
+      return null;
+  }
+}
+
+export function humanOutcomeStatus(status?: WorkOutcomeStatus | null): {
+  label: string;
+  tone: "success" | "warning" | "danger" | "neutral";
+} | null {
+  switch (status) {
+    case "exceeded":
+      return { label: "Exceeded", tone: "success" };
+    case "met":
+      return { label: "Met", tone: "success" };
+    case "mixed":
+      return { label: "Mixed", tone: "warning" };
+    case "missed":
+      return { label: "Missed", tone: "danger" };
+    case "pending":
+      return { label: "Outcome due", tone: "warning" };
+    default:
+      return null;
   }
 }
 

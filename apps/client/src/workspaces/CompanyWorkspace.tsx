@@ -16,7 +16,7 @@ import {
   TextField,
 } from "@openboa/yogurt";
 import { AdminApiError } from "../api/client";
-import type { AgentItem, WorkItem } from "../api/types";
+import type { AgentItem, BriefingItem, WorkEntryItem, WorkItem } from "../api/types";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
@@ -28,8 +28,10 @@ import {
   formatNsTime,
   formatRelativeNs,
   formatTokenCount,
+  getBoardOpenElicitations,
   humanActorName,
   humanCron,
+  humanWorkHealth,
   isBoardEscalatedWork,
   isInternalPeerReview,
 } from "../state/format";
@@ -74,6 +76,7 @@ export function CompanyWorkspace() {
   const [hoveredAgentId, setHoveredAgentId] = useState<string | null>(null);
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
+  const [elicitDrafts, setElicitDrafts] = useState<Record<string, string>>({});
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
   const [feedbackOpenId, setFeedbackOpenId] = useState<string | null>(null);
   const [conflictByWorkId, setConflictByWorkId] = useState<Record<string, string>>({});
@@ -173,6 +176,13 @@ export function CompanyWorkspace() {
   const pendingApprovals = useMemo(
     () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
     [data.workItems, data.agents],
+  );
+  const boardElicitations = useMemo(
+    () =>
+      data.workItems.flatMap((w) =>
+        getBoardOpenElicitations(w).map((entry) => ({ work: w, entry })),
+      ),
+    [data.workItems],
   );
   const unknownOutbox = useMemo(
     () => data.outbox.filter((o) => o.state === "outcome_unknown"),
@@ -421,19 +431,49 @@ export function CompanyWorkspace() {
     }
   };
 
-  const handleInlineDirective = async (e: FormEvent, cardId: string, contextHeadline: string) => {
+  const handleAnswerElicitation = async (
+    e: FormEvent,
+    work: WorkItem,
+    entry: WorkEntryItem,
+  ) => {
     e.preventDefault();
+    const key = String(entry.entry_id);
+    const body = (elicitDrafts[key] ?? "").trim();
+    if (!client || !body) return;
+    setSendingCardId(`elicit-${key}`);
+    try {
+      await client.callAction("work.comment", {
+        work_id: work.work_id,
+        reply_to_entry_id: entry.entry_id,
+        body,
+      });
+      setElicitDrafts((prev) => ({ ...prev, [key]: "" }));
+      pushToast(`Answered question on "${work.title}" and resumed work.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not submit answer.");
+    } finally {
+      setSendingCardId(null);
+    }
+  };
+
+  const handleBriefingReply = async (e: FormEvent, card: BriefingItem) => {
+    e.preventDefault();
+    const cardId = String(card.entry_id);
     const text = (inlineDrafts[cardId] ?? "").trim();
     if (!client || !text) return;
     setSendingCardId(cardId);
     try {
-      const targetId = ceoAgent?.agent_id ?? "ceo";
-      await client.steerAgent(targetId, "follow_up", `Re: ${contextHeadline.slice(0, 60)} — ${text}`);
+      await client.callAction("work.comment", {
+        work_id: card.work_id,
+        reply_to_entry_id: card.entry_id,
+        body: text,
+      });
       setInlineDrafts((prev) => ({ ...prev, [cardId]: "" }));
-      pushToast(`Sent follow-up directive to ${ceoAgent?.display_name ?? "Executive Lead"}.`);
+      pushToast(`Replied on "${card.work_title}".`);
       await refreshAll();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not send directive.");
+      pushToast(err instanceof Error ? err.message : "Could not post reply.");
     } finally {
       setSendingCardId(null);
     }
@@ -611,7 +651,10 @@ export function CompanyWorkspace() {
   const gridCols = gridSlotCount <= 1 ? 1 : 2;
 
   const totalDecisions =
-    pendingApprovals.length + unknownOutbox.length + escalationBranches.length;
+    pendingApprovals.length +
+    boardElicitations.length +
+    unknownOutbox.length +
+    escalationBranches.length;
   const totalExceptions = blockedWork.length + deadLetterItems.length + failedShifts.length;
 
   const digest = data.digest;
@@ -818,6 +861,51 @@ export function CompanyWorkspace() {
                   Open work queue
                 </Button>
               </div>
+
+              {boardElicitations.map(({ work, entry }) => {
+                const requester = humanActorName(entry.author_id, data.agents);
+                const draftKey = String(entry.entry_id);
+                return (
+                  <article
+                    key={`elicit-${entry.entry_id}`}
+                    className="sd-decision-panel yg-decision-card"
+                  >
+                    <Inline justify="between" align="center" gap={8}>
+                      <Badge tone="warning" dot={false}>
+                        Question awaiting input
+                      </Badge>
+                      <Text variant="help">Asked by {requester}</Text>
+                    </Inline>
+                    <Heading level={4}>{work.title}</Heading>
+                    <Text variant="help">{cleanBriefingCopy(entry.body)}</Text>
+                    <form
+                      className="sd-inline-comment-form"
+                      onSubmit={(e) => void handleAnswerElicitation(e, work, entry)}
+                    >
+                      <TextField
+                        label="Answer question"
+                        hiddenLabel
+                        size="compact"
+                        placeholder={`Answer ${requester} to resume work...`}
+                        value={elicitDrafts[draftKey] ?? ""}
+                        onChange={(e) =>
+                          setElicitDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                        }
+                      />
+                      <Button
+                        size="compact"
+                        emphasis="filled"
+                        tone="brand"
+                        type="submit"
+                        pending={sendingCardId === `elicit-${draftKey}`}
+                        disabled={!(elicitDrafts[draftKey] ?? "").trim()}
+                      >
+                        Answer
+                      </Button>
+                    </form>
+                  </article>
+                );
+              })}
 
               {pendingApprovals.map((item) => {
                 const paths = extractRepoPaths(`${item.title} ${item.description ?? ""}`);
@@ -1096,29 +1184,35 @@ export function CompanyWorkspace() {
               </div>
             ) : (
               briefingCards.map((card) => {
-                const senderName = humanActorName(card.sender_id, data.agents);
-                const senderId = card.sender_id.startsWith("agent:")
-                  ? card.sender_id.slice(6)
+                const authorName = humanActorName(card.author_id, data.agents);
+                const authorId = card.author_id.startsWith("agent:")
+                  ? card.author_id.slice(6)
                   : "ceo";
                 const cleanText = cleanBriefingCopy(card.body);
-                const artifacts = extractRepoPaths(card.body);
+                const artifacts = extractRepoPaths(`${card.body} ${(card.links ?? []).join(" ")}`);
+                const healthBadge = humanWorkHealth(card.health);
                 return (
-                  <article key={card.message_id} className="sd-briefing-card">
+                  <article key={card.entry_id} className="sd-briefing-card">
                     <div className="sd-briefing-head">
                       <Inline gap={8} align="center">
                         <AgentAvatar
-                          {...avatarPropsForAgent(senderId, data.agents)}
+                          {...avatarPropsForAgent(authorId, data.agents)}
                           size={24}
-                          state={runningAgentIds.has(senderId) ? "working" : "ready"}
+                          state={runningAgentIds.has(authorId) ? "working" : "ready"}
                         />
-                        <Text className="sd-label">{senderName}</Text>
-                        <Badge tone="neutral" dot={false}>
-                          #{card.channel_name}
-                        </Badge>
+                        <Text className="sd-label">{card.work_title}</Text>
+                        <Text variant="help">{authorName}</Text>
                       </Inline>
-                      <Text variant="help" className="sd-tabular">
-                        {formatNsTime(card.created_at_ns)}
-                      </Text>
+                      <Inline gap={6} align="center">
+                        {healthBadge && (
+                          <Badge tone={healthBadge.tone} dot={false}>
+                            {healthBadge.label}
+                          </Badge>
+                        )}
+                        <Text variant="help" className="sd-tabular">
+                          {formatNsTime(card.created_at_ns)}
+                        </Text>
+                      </Inline>
                     </div>
 
                     <Text className="sd-briefing-body">{cleanText}</Text>
@@ -1139,11 +1233,11 @@ export function CompanyWorkspace() {
                     )}
 
                     {card.replies.slice(-1).map((reply) => (
-                      <div key={reply.message_id} className="sd-inline-directive-reply">
+                      <div key={reply.entry_id} className="sd-inline-directive-reply">
                         <Stack gap={2}>
                           <Inline justify="between" align="center" gap={6}>
                             <Text variant="cap">
-                              {humanActorName(reply.sender_id, data.agents)}
+                              {humanActorName(reply.author_id, data.agents)}
                             </Text>
                             <Text variant="help" className="sd-tabular">
                               {formatNsTime(reply.created_at_ns)}
@@ -1156,20 +1250,18 @@ export function CompanyWorkspace() {
 
                     <form
                       className="sd-inline-comment-form"
-                      onSubmit={(e) =>
-                        void handleInlineDirective(e, String(card.message_id), cleanText)
-                      }
+                      onSubmit={(e) => void handleBriefingReply(e, card)}
                     >
                       <TextField
-                        label="Reply or direct Executive Lead"
+                        label="Reply in work thread"
                         hiddenLabel
                         size="compact"
-                        placeholder="Add direction on this briefing..."
-                        value={inlineDrafts[String(card.message_id)] ?? ""}
+                        placeholder="Reply on this update..."
+                        value={inlineDrafts[String(card.entry_id)] ?? ""}
                         onChange={(e) =>
                           setInlineDrafts((prev) => ({
                             ...prev,
-                            [String(card.message_id)]: e.target.value,
+                            [String(card.entry_id)]: e.target.value,
                           }))
                         }
                       />
@@ -1177,10 +1269,10 @@ export function CompanyWorkspace() {
                         size="compact"
                         emphasis="soft"
                         type="submit"
-                        pending={sendingCardId === String(card.message_id)}
-                        disabled={!(inlineDrafts[String(card.message_id)] ?? "").trim()}
+                        pending={sendingCardId === String(card.entry_id)}
+                        disabled={!(inlineDrafts[String(card.entry_id)] ?? "").trim()}
                       >
-                        Direct
+                        Reply
                       </Button>
                     </form>
                   </article>
