@@ -71,6 +71,22 @@ def _extract_agent_id(actor_id: str) -> str | None:
     return actor_id.removeprefix("agent:") if actor_id.startswith("agent:") else None
 
 
+def _is_board_actor(actor_id: str) -> bool:
+    return actor_id == "board" or actor_id.startswith("board:")
+
+
+def _is_board_read_only_call(request: ActionCallRequest, spec: ActionSpec | None) -> bool:
+    """Permit non-mutating Core reads for Board actors during Operational Pause (REQ-UI-01)."""
+    if not _is_board_actor(request.actor_id) or spec is None:
+        return False
+    if not spec.descriptor.mutating:
+        return True
+    if request.action == "ledger.accounts":
+        mode = str(request.args.get("mode") or "list").strip().lower()
+        return mode == "list"
+    return False
+
+
 def _extract_connector_name(action: str) -> str | None:
     if action.startswith("connector.") and action != "connector.list":
         parts = action.split(".")
@@ -160,18 +176,18 @@ class ActionGateway:
 
     async def call_action(self, request: ActionCallRequest) -> ActionCallResult:
         """Admission pipeline: Pause -> Lookup -> Policy -> Repeat Guard -> Execute."""
+        spec = self._catalog.get(request.action)
         conn_name = _extract_connector_name(request.action)
         paused = self._pause.is_paused(
             agent_id=_extract_agent_id(request.actor_id),
             connector_name=conn_name,
         )
-        if paused is not None:
+        if paused is not None and not _is_board_read_only_call(request, spec):
             raise PausedError(
                 f"Operation halted by Operational Pause ({paused.scope}): {paused.reason}",
                 hint="Wait for Board operator to resume operational pause.",
             )
 
-        spec = self._catalog.get(request.action)
         if spec is not None:
             resource = spec.resource_fn(request) if spec.resource_fn else "*"
             context = spec.context_fn(request) if spec.context_fn else {}

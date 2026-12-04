@@ -18,8 +18,16 @@ import {
   Textarea,
 } from "@openboa/yogurt";
 import type { WorkItem } from "../api/types";
+import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
-import { avatarForAgent, humanActorName, humanCron, humanWorkStatus } from "../state/format";
+import {
+  avatarForAgent,
+  humanActorName,
+  humanCron,
+  humanWorkStatus,
+  isBoardEscalatedWork,
+  isInternalPeerReview,
+} from "../state/format";
 
 type WorkTab = "review" | "active" | "done" | "schedules";
 
@@ -38,17 +46,22 @@ export function WorkWorkspace({
   const [assigneeId, setAssigneeId] = useState("ceo");
   const [creating, setCreating] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [pendingApproveItem, setPendingApproveItem] = useState<WorkItem | null>(null);
 
   const reviewItems = useMemo(
-    () => data.workItems.filter((w) => w.status === "in_review"),
-    [data.workItems],
+    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
+    [data.workItems, data.agents],
   );
   const activeItems = useMemo(
     () =>
       data.workItems.filter(
-        (w) => w.status === "open" || w.status === "in_progress" || w.status === "blocked",
+        (w) =>
+          w.status === "open" ||
+          w.status === "in_progress" ||
+          w.status === "blocked" ||
+          isInternalPeerReview(w, data.agents),
       ),
-    [data.workItems],
+    [data.workItems, data.agents],
   );
   const doneItems = useMemo(
     () => data.workItems.filter((w) => w.status === "done" || w.status === "cancelled"),
@@ -167,16 +180,25 @@ export function WorkWorkspace({
             ) : (
               <List label="Work items" divided>
                 {visibleWork.map((item) => {
-                  const st = humanWorkStatus(item.status);
+                  const isPeerReview = isInternalPeerReview(item, data.agents);
+                  const isBoardReview = isBoardEscalatedWork(item, data.agents);
+                  const st = isPeerReview
+                    ? { label: "Peer review", tone: "neutral" as const }
+                    : humanWorkStatus(item.status);
                   const assigneeName = humanActorName(item.assignee_id, data.agents);
+                  const reviewerName = item.reviewer_id
+                    ? humanActorName(item.reviewer_id, data.agents)
+                    : null;
                   return (
                     <ListRow
                       key={item.work_id}
                       title={item.title}
                       description={
-                        item.description
-                          ? `${assigneeName} · ${item.description}`
-                          : `Assigned to ${assigneeName}`
+                        isPeerReview && reviewerName
+                          ? `${assigneeName} → ${reviewerName} (autonomous peer review)`
+                          : item.description
+                            ? `${assigneeName} · ${item.description}`
+                            : `Assigned to ${assigneeName}`
                       }
                       leading={
                         item.assignee_id ? (
@@ -193,7 +215,7 @@ export function WorkWorkspace({
                         </Badge>
                       }
                       actions={
-                        item.status === "in_review" ? (
+                        isBoardReview ? (
                           <Inline gap={6}>
                             <Button
                               size="compact"
@@ -208,7 +230,7 @@ export function WorkWorkspace({
                               emphasis="filled"
                               tone="brand"
                               pending={updatingId === item.work_id}
-                              onClick={() => void handleTransition(item, "done")}
+                              onClick={() => setPendingApproveItem(item)}
                             >
                               Approve
                             </Button>
@@ -284,6 +306,37 @@ export function WorkWorkspace({
           </Stack>
         </form>
       </Sheet>
+
+      <ConsequenceConfirmDialog
+        open={pendingApproveItem !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingApproveItem(null);
+        }}
+        title={pendingApproveItem ? `Approve "${pendingApproveItem.title}"?` : "Approve proposal?"}
+        whatChanges={(() => {
+          const branch = (pendingApproveItem?.links ?? []).find((l) => l.startsWith("work/"));
+          return branch
+            ? `Merges branch ${branch} into main and marks this deliverable complete.`
+            : "Marks this deliverable approved and clears dependent work to proceed.";
+        })()}
+        whatStaysUntouched="Company Charter, policies, and unrelated employee work remain unchanged."
+        confirmLabel="Approve proposal"
+        tone="brand"
+        technicalDetails={
+          pendingApproveItem
+            ? [
+                { label: "Work ID", value: pendingApproveItem.work_id },
+                { label: "Version", value: String(pendingApproveItem.version) },
+              ]
+            : undefined
+        }
+        onConfirm={async () => {
+          if (!pendingApproveItem) return;
+          const target = pendingApproveItem;
+          setPendingApproveItem(null);
+          await handleTransition(target, "done");
+        }}
+      />
     </div>
   );
 }

@@ -18,6 +18,7 @@ import {
   type DataRow,
 } from "@openboa/yogurt";
 import { AdminApiError } from "../api/client";
+import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../state/format";
 
@@ -32,6 +33,7 @@ export function SystemWorkspace() {
   const [savingConfig, setSavingConfig] = useState(false);
 
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
+  const [pendingRemoveConnector, setPendingRemoveConnector] = useState<string | null>(null);
   const [exportPreview, setExportPreview] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
 
@@ -278,7 +280,7 @@ export function SystemWorkspace() {
                       size="compact"
                       emphasis="quiet"
                       tone="danger"
-                      onClick={() => void handleConnectorOp(c.name, "delete")}
+                      onClick={() => setPendingRemoveConnector(c.name)}
                     >
                       Remove
                     </Button>
@@ -394,6 +396,31 @@ export function SystemWorkspace() {
           { id: "audit", label: "Audit Log", panel: auditPanel },
           { id: "backup", label: "Backup & Export", panel: backupPanel },
         ]}
+      />
+      <ConsequenceConfirmDialog
+        open={pendingRemoveConnector !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingRemoveConnector(null);
+        }}
+        title={
+          pendingRemoveConnector
+            ? `Disconnect "${pendingRemoveConnector}"?`
+            : "Disconnect external app?"
+        }
+        whatChanges={
+          pendingRemoveConnector
+            ? `Removes "${pendingRemoveConnector}" from sidebar Apps and revokes employee access to its external actions.`
+            : "Removes this external app and revokes employee access to its external actions."
+        }
+        whatStaysUntouched="Historical outbox receipts, financial ledger entries, and stored secret vault keys remain intact."
+        confirmLabel="Remove app"
+        tone="danger"
+        onConfirm={async () => {
+          if (!pendingRemoveConnector) return;
+          const target = pendingRemoveConnector;
+          setPendingRemoveConnector(null);
+          await handleConnectorOp(target, "delete");
+        }}
       />
     </div>
   );

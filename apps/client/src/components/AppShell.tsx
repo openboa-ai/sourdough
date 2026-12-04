@@ -23,8 +23,10 @@ import { IconButton } from "@openboa/yogurt/icon-button";
 import type { WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
+  activeAgentsOnly,
   formatMinorAmount,
   formatRelativeMs,
+  isBoardEscalatedWork,
   isDesktopWebView,
 } from "../state/format";
 import { ConnectAppSheet } from "./ConnectAppSheet";
@@ -78,11 +80,25 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
 
   const isDesktop = useMemo(() => isDesktopWebView(), []);
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
-  const pendingReviewCount = data.workItems.filter((w) => w.status === "in_review").length;
+  const isReconnecting = sseState === "connecting" || sseState === "reconnecting";
+  const isOffline = sseState === "reconnecting" || sseState === "disconnected";
+  const isLoopbackTarget = useMemo(
+    () => /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(baseUrl),
+    [baseUrl],
+  );
+  const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
+  const pendingReviewCount = useMemo(
+    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)).length,
+    [data.workItems, data.agents],
+  );
   const unknownOutboxCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
   const decisionCount = pendingReviewCount + unknownOutboxCount;
   const activeWorkCount = data.workItems.filter(
-    (w) => w.status === "open" || w.status === "in_progress" || w.status === "in_review",
+    (w) =>
+      w.status === "open" ||
+      w.status === "in_progress" ||
+      w.status === "blocked" ||
+      w.status === "in_review",
   ).length;
 
   const operatingCash = useMemo(() => {
@@ -224,14 +240,14 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     ? "danger"
     : sseState === "live"
       ? "live"
-      : sseState === "connecting"
+      : isReconnecting
         ? "warning"
         : "muted";
   const liveLabel = isPaused
     ? "Paused"
     : sseState === "live"
       ? "Live"
-      : sseState === "connecting"
+      : isReconnecting
         ? "Reconnecting"
         : "Offline";
 
@@ -315,11 +331,21 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                   icon={<Icon name="puzzle" />}
                   active={isCurrent}
                   badge={
-                    <span
-                      className="sd-env-dot"
-                      data-env={entry.hasUnknown ? "test" : entry.environment}
-                      aria-label={entry.environment}
-                    />
+                    <Inline gap={4} align="center" wrap={false}>
+                      {entry.hasUnknown && (
+                        <span
+                          className="sd-env-dot"
+                          data-env="test"
+                          aria-label="Needs status reconciliation"
+                          title="Unresolved external action needs reconciliation"
+                        />
+                      )}
+                      <span
+                        className="sd-env-dot"
+                        data-env={entry.environment}
+                        aria-label={entry.environment}
+                      />
+                    </Inline>
                   }
                   onSelect={() => openAppView(entry.connectorName, entry.viewId)}
                 />
@@ -424,6 +450,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             size="compact"
             emphasis={isPaused ? "filled" : "quiet"}
             tone={isPaused ? "brand" : "danger"}
+            disabled={isOffline}
             onClick={() => setPauseDialogOpen(true)}
           >
             {isPaused ? "Resume" : "Pause"}
@@ -460,7 +487,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               <span className="sd-verdict-strip" aria-label="Company verdict summary">
                 <span className="sd-verdict-sep" aria-hidden="true">·</span>
                 <Text variant="help">
-                  {data.agents.length} employee{data.agents.length === 1 ? "" : "s"}
+                  {activeAgents.length} employee{activeAgents.length === 1 ? "" : "s"}
                 </Text>
                 {decisionCount > 0 && (
                   <>
@@ -493,14 +520,20 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
 
             <div className="sd-topbar-right">
               {topbarAction ?? (
-                <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
+                <Button
+                  size="compact"
+                  emphasis="filled"
+                  tone="brand"
+                  disabled={isOffline}
+                  onClick={() => openDirectCeo()}
+                >
                   Direct CEO
                 </Button>
               )}
             </div>
           </header>
 
-          {(isPaused || sseState === "connecting") && (
+          {(isPaused || isReconnecting || isOffline) && (
             <div className="sd-banner-slot">
               {isPaused ? (
                 <Notice
@@ -511,6 +544,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                       size="compact"
                       emphasis="filled"
                       tone="brand"
+                      disabled={isOffline}
                       onClick={() => setPauseDialogOpen(true)}
                     >
                       Resume company
@@ -520,8 +554,17 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                   All autonomous employee Shifts and scheduled routines are safely halted until you resume.
                 </Notice>
               ) : (
-                <Notice tone="warning" title="Reconnecting to your company server">
-                  Showing verified data from {formatRelativeMs(lastSyncedAt)}. Live updates will resume automatically.
+                <Notice
+                  tone="warning"
+                  title={
+                    isLoopbackTarget
+                      ? "Reconnecting to local company server"
+                      : "Reconnecting to remote company server"
+                  }
+                >
+                  {isLoopbackTarget
+                    ? `Local daemon at ${baseUrl} appears stopped or restarting. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`
+                    : `Network connection to ${baseUrl} interrupted. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`}
                 </Notice>
               )}
             </div>

@@ -12,6 +12,7 @@ import { Text } from "@openboa/yogurt/text";
 import { TextField } from "@openboa/yogurt/text-field";
 import { validateControlPlaneUrl } from "../api/connection";
 import { useCompany } from "../state/companyStore";
+import { isDesktopWebView } from "../state/format";
 
 export function ConnectionScreen() {
   const { baseUrl, connecting, connectionError, appearance, toggleAppearance, connect } =
@@ -34,15 +35,15 @@ export function ConnectionScreen() {
   };
 
   return (
-    <div className="sd-center-stage">
+    <div className="sd-center-page" data-desktop={isDesktopWebView() ? "true" : "false"}>
       <div className="sd-center-card">
         <Stack gap={16}>
           <Inline justify="between" align="center">
             <Inline gap={12} align="center">
               <ProjectMark project="sourdough" label="Sourdough" size={32} />
               <Stack gap={2}>
-                <Heading level={2}>Sourdough Board Client</Heading>
-                <Text variant="meta">Attach-First Always-On Control Plane Console</Text>
+                <Heading level={2}>Sourdough Board</Heading>
+                <Text variant="meta">Always-On Autonomous Company Workspace</Text>
               </Stack>
             </Inline>
             <IconButton

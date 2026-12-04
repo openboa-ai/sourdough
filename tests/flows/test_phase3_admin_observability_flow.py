@@ -453,6 +453,140 @@ def test_phase3_connector_catalog_restart_hydration_and_all_reconcile_outcomes(
             )
             assert read_out["result"]["status"] == "healthy"
             _verify_all_reconcile_outcomes(client, rt, adapter)
+
+            # Slice 1 P0: enum parity with schema.py CHECK constraints (no SQLite IntegrityError).
+            bad_auth = client.post(
+                "/v1/admin/connectors",
+                json={
+                    "name": "bad-hmac",
+                    "adapter_type": "custom_static",
+                    "environment": "sandbox",
+                    "auth_kind": "hmac",
+                    "config": {"endpoint": "https://api.example.test"},
+                    "auto_sync": False,
+                },
+            )
+            assert bad_auth.status_code == 422
+
+            bad_inbound = client.post(
+                "/v1/admin/connectors",
+                json={
+                    "name": "bad-poll",
+                    "adapter_type": "custom_static",
+                    "environment": "sandbox",
+                    "inbound_mode": "poll",
+                    "config": {"endpoint": "https://api.example.test"},
+                    "auto_sync": False,
+                },
+            )
+            assert bad_inbound.status_code == 422
+
+            valid_transport = client.post(
+                "/v1/admin/connectors",
+                json={
+                    "name": "jobs-transport",
+                    "adapter_type": "custom_static",
+                    "environment": "sandbox",
+                    "auth_kind": "bearer",
+                    "inbound_mode": "transport",
+                    "call_policy": {"allowed_hosts": ["api.example.test"]},
+                    "config": {"endpoint": "https://api.example.test"},
+                    "auto_sync": False,
+                },
+            )
+            assert valid_transport.status_code == 201
+    finally:
+        rt.state.close()
+        if isinstance(rt.events, SqlEventTransport):
+            rt.events.close()
+
+
+def test_slice1_pause_permits_board_reads_and_blocks_mutations_and_agents(
+    tmp_path: pathlib.Path,
+) -> None:
+    import asyncio
+    import base64
+
+    import pytest
+
+    from sourdough.foundation.errors import PausedError
+
+    data_dir = tmp_path / "inst-pause"
+    rt = build_control_plane(data_dir, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx-pause"))
+    try:
+        with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
+            team = json.loads(
+                (
+                    pathlib.Path(__file__).resolve().parents[2]
+                    / "templates"
+                    / "founding"
+                    / "team.yaml"
+                ).read_text(encoding="utf-8")
+            )
+            boot = client.post(
+                "/v1/admin/bootstrap",
+                json={
+                    "team": team,
+                    "repo_files_b64": {
+                        "CHARTER.md": base64.b64encode(b"# Charter\n").decode("ascii")
+                    },
+                    "start": False,
+                },
+            )
+            assert boot.status_code == 200, boot.text
+
+            pause = client.post(
+                "/v1/admin/pause", json={"scope": "company:all", "reason": "Board review pause"}
+            )
+            assert pause.status_code == 200
+
+            # Non-mutating Board reads stay operational under company:all Pause.
+            for action, args in [
+                ("agent.list", {"limit": 50}),
+                ("work.list", {"concise": False, "limit": 50}),
+                ("ledger.accounts", {"mode": "list"}),
+                ("ledger.report", {"kind": "trial_balance"}),
+                ("audit.list", {"limit": 20}),
+            ]:
+                resp = client.post("/v1/admin/actions/call", json={"action": action, "args": args})
+                assert resp.status_code == 200, f"{action} failed under pause: {resp.text}"
+
+            # Mutating Board actions remain blocked with 503 PausedError.
+            mut_work = client.post(
+                "/v1/admin/actions/call",
+                json={"action": "work.create", "args": {"title": "Blocked while paused"}},
+            )
+            assert mut_work.status_code == 503
+            mut_acct = client.post(
+                "/v1/admin/actions/call",
+                json={
+                    "action": "ledger.accounts",
+                    "args": {
+                        "mode": "create",
+                        "code": "asset:cash:reserve",
+                        "name": "Reserve",
+                        "account_type": "asset",
+                    },
+                },
+            )
+            assert mut_acct.status_code == 503
+
+            # Autonomous agent reads remain halted under Pause.
+            with pytest.raises(PausedError):
+                asyncio.run(
+                    rt.gateway.call_action(
+                        ActionCallRequest(actor_id="agent:ceo", action="agent.list")
+                    )
+                )
+
+            # Resuming unlocks Board mutations again.
+            resumed = client.delete("/v1/admin/pause/company:all")
+            assert resumed.status_code == 200
+            after_resume = client.post(
+                "/v1/admin/actions/call",
+                json={"action": "work.create", "args": {"title": "Allowed after resume"}},
+            )
+            assert after_resume.status_code == 200
     finally:
         rt.state.close()
         if isinstance(rt.events, SqlEventTransport):

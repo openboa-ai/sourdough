@@ -18,6 +18,7 @@ import { IconButton } from "@openboa/yogurt/icon-button";
 import type { AgentItem, MessageItem, WorkItem } from "../api/types";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
+  activeAgentsOnly,
   avatarForAgent,
   cleanBriefingCopy,
   extractRepoPaths,
@@ -29,6 +30,8 @@ import {
   humanActorName,
   humanCron,
   isBoardActor,
+  isBoardEscalatedWork,
+  isInternalPeerReview,
 } from "../state/format";
 
 type ActivityFilter = "all" | "milestones" | "handoffs" | "finance";
@@ -66,23 +69,28 @@ export function CompanyWorkspace() {
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
 
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
+  const activePauses = useMemo(
+    () => new Set(data.status?.active_pauses ?? []),
+    [data.status?.active_pauses],
+  );
   const runningAgentIds = useMemo(
     () => new Set(data.shifts.filter((s) => s.status === "running").map((s) => s.agent_id)),
     [data.shifts],
   );
+  const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
 
   const ceoAgent = useMemo(
-    () => data.agents.find((a) => a.agent_id === "ceo") ?? data.agents[0] ?? null,
-    [data.agents],
+    () => activeAgents.find((a) => a.agent_id === "ceo") ?? activeAgents[0] ?? null,
+    [activeAgents],
   );
   const specialistAgents = useMemo(
-    () => data.agents.filter((a) => a.agent_id !== ceoAgent?.agent_id),
-    [data.agents, ceoAgent],
+    () => activeAgents.filter((a) => a.agent_id !== ceoAgent?.agent_id),
+    [activeAgents, ceoAgent],
   );
 
   const pendingApprovals = useMemo(
-    () => data.workItems.filter((w) => w.status === "in_review"),
-    [data.workItems],
+    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
+    [data.workItems, data.agents],
   );
   const unknownOutbox = useMemo(
     () => data.outbox.filter((o) => o.state === "outcome_unknown"),
@@ -285,10 +293,22 @@ export function CompanyWorkspace() {
 
   const renderOrgNode = (ag: AgentItem, tier: "executive" | "specialist", compact = false) => {
     const running = runningAgentIds.has(ag.agent_id);
-    const hasReview = data.workItems.some(
-      (w) => w.assignee_id === ag.agent_id && w.status === "in_review",
+    const agentPaused = isPaused || activePauses.has(`agent:${ag.agent_id}`);
+    const latestShift = data.shifts.find((s) => s.agent_id === ag.agent_id);
+    const latestFailed =
+      !running && (latestShift?.status === "failed" || latestShift?.status === "timed_out");
+    const hasBlocked = data.workItems.some(
+      (w) => w.assignee_id === ag.agent_id && w.status === "blocked",
+    );
+    const hasBoardReview = data.workItems.some(
+      (w) => w.assignee_id === ag.agent_id && isBoardEscalatedWork(w, data.agents),
+    );
+    const hasPeerReview = data.workItems.some(
+      (w) => w.assignee_id === ag.agent_id && isInternalPeerReview(w, data.agents),
     );
     const activeWork =
+      data.workItems.find((w) => w.assignee_id === ag.agent_id && isBoardEscalatedWork(w, data.agents)) ??
+      data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "blocked") ??
       data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "in_review") ??
       data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "in_progress") ??
       data.workItems.find((w) => w.assignee_id === ag.agent_id && w.status === "open");
@@ -298,27 +318,40 @@ export function CompanyWorkspace() {
       .filter((f) => f.kind === "file" && f.path.startsWith(`agents/${ag.agent_id}/`))
       .slice(0, 2);
 
-    const presenceState = isPaused
+    const presenceState = agentPaused
       ? "paused"
-      : running
-        ? "working"
-        : hasReview
-          ? "review"
-          : "ready";
-    const statusLabel = isPaused
+      : latestFailed || hasBlocked
+        ? "review"
+        : running
+          ? "working"
+          : hasBoardReview
+            ? "review"
+            : "ready";
+    const statusLabel = agentPaused
       ? "Paused"
-      : running
-        ? "Working"
-        : hasReview
-          ? "Awaiting review"
-          : "Ready";
-    const statusTone = isPaused
+      : latestFailed
+        ? "Failed"
+        : hasBlocked
+          ? "Blocked"
+          : running
+            ? "Working"
+            : hasBoardReview
+              ? "Awaiting review"
+              : hasPeerReview
+                ? "Peer review"
+                : "Ready";
+    const statusTone = agentPaused
       ? "neutral"
-      : running
-        ? "brand"
-        : hasReview
-          ? "warning"
-          : "success";
+      : latestFailed || hasBlocked
+        ? "danger"
+        : running
+          ? "brand"
+          : hasBoardReview
+            ? "warning"
+            : hasPeerReview
+              ? "neutral"
+              : "success";
+    const hasReview = hasBoardReview;
 
     const isCrossHighlighted =
       hoveredAgentId !== null &&

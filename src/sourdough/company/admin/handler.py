@@ -173,11 +173,20 @@ class CompanyAdminHandler:
         if env_raw not in {"sandbox", "test", "live"}:
             raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
         auth_raw = str(payload.get("auth_kind") or "none").strip()
-        if auth_raw not in {"none", "bearer", "oauth2", "hmac"}:
-            raise ValidationFailedError(f"Invalid connector auth_kind '{auth_raw}'.")
+        if auth_raw not in {"none", "bearer", "oauth2"}:
+            raise ValidationFailedError(
+                f"Invalid connector auth_kind '{auth_raw}'.",
+                hint=(
+                    "Use 'none', 'bearer', or 'oauth2' "
+                    "(store HMAC signing keys in a 'bearer' JSON secret)."
+                ),
+            )
         in_raw = str(payload.get("inbound_mode") or "none").strip()
-        if in_raw not in {"none", "webhook", "poll"}:
-            raise ValidationFailedError(f"Invalid connector inbound_mode '{in_raw}'.")
+        if in_raw not in {"none", "webhook", "transport"}:
+            raise ValidationFailedError(
+                f"Invalid connector inbound_mode '{in_raw}'.",
+                hint="Use 'none', 'webhook', or 'transport'.",
+            )
         env: ConnectorEnv = env_raw  # type: ignore[assignment]
         auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
         inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]

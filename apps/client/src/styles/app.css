@@ -716,6 +716,10 @@
     background: var(--yg-surface);
   }
 
+  .sd-center-page[data-desktop="true"] {
+    padding-block-start: calc(var(--boa-space-24) + 52px);
+  }
+
   .sd-center-card {
     inline-size: min(520px, 100%);
   }
