@@ -74,8 +74,13 @@ class ControlPlaneOrchestrator:
             return []
 
         now_ns = self._clock.now_ns()
+        coalesce_ns = int(cfg.company.dispatch_coalesce_seconds * 1_000_000_000)
         with self._deps.state.begin_read() as ro:
-            due_agents = list(ro.scheduler.list_due_agent_ids(now_ns=now_ns, limit=capacity + 4))
+            due_agents = list(
+                ro.scheduler.list_due_agent_ids(
+                    now_ns=now_ns, limit=capacity + 4, coalesce_ns=coalesce_ns
+                )
+            )
 
         launched: list[str] = []
         for agent_id in due_agents:

@@ -45,6 +45,7 @@ class RepoBranch:
     timestamp_ns: int
     subject: str
     kind: Literal["work", "consolidation", "conflict", "other"] = "other"
+    merged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +59,8 @@ class PublishRequest:
     body: str = ""
     work_id: str | None = None
     dry_run: bool = False
+    complete_work: bool = False
+    expected_work_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

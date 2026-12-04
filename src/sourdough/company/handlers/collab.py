@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any, Literal
 
 from sourdough.company.collab import MessengerService, PostMessageInput
+from sourdough.company.events.causal import is_exogenous_actor, next_causal_fields
 from sourdough.company.handlers.common import (
     ActionSpec,
     optional_int,
@@ -117,6 +118,16 @@ async def _post(req: ActionCallRequest, *, messenger: MessengerService) -> Mappi
     body = require_str(req.args, "body")
     if req.dry_run:
         return {"dry_run": True, "channel_id": cid, "body_len": len(body)}
+    depth, corr, caus = next_causal_fields(
+        actor_id=req.actor_id,
+        trigger_loop_depth=req.trigger_loop_depth,
+        correlation_id=req.correlation_id,
+        causation_id=req.causation_id,
+    )
+    if not is_exogenous_actor(req.actor_id):
+        arg_depth = optional_int(req.args, "loop_depth")
+        if arg_depth is not None:
+            depth = max(depth, arg_depth)
     res = await messenger.post_message(
         PostMessageInput(
             channel_id=cid,
@@ -126,7 +137,9 @@ async def _post(req: ActionCallRequest, *, messenger: MessengerService) -> Mappi
             mentions=str_tuple(req.args, "mentions"),
             links=str_tuple(req.args, "links"),
             idempotency_key=req.idempotency_key or optional_str(req.args, "idempotency_key"),
-            loop_depth=optional_int(req.args, "loop_depth") or 0,
+            loop_depth=depth,
+            correlation_id=corr,
+            causation_id=caus,
         )
     )
     return {

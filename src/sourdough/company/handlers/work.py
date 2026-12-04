@@ -131,6 +131,9 @@ def build_work_actions(board: WorkBoardService) -> list[ActionSpec]:
                 blocked_by=str_tuple(req.args, "blocked_by"),
                 idempotency_key=req.idempotency_key or optional_str(req.args, "idempotency_key"),
                 due_at_ns=optional_int(req.args, "due_at_ns"),
+                trigger_loop_depth=req.trigger_loop_depth,
+                correlation_id=req.correlation_id,
+                causation_id=req.causation_id,
             )
         )
         out = _serialize_work(saved, concise=False)
@@ -165,6 +168,9 @@ def build_work_actions(board: WorkBoardService) -> list[ActionSpec]:
                 links=links,
                 add_blocked_by=str_tuple(req.args, "add_blocked_by"),
                 review_feedback=optional_str(req.args, "review_feedback"),
+                trigger_loop_depth=req.trigger_loop_depth,
+                correlation_id=req.correlation_id,
+                causation_id=req.causation_id,
             )
         )
         out = _serialize_work(saved, concise=False)

@@ -34,7 +34,10 @@ from sourdough.company.collab import (
     MessengerService,
     PostMessageInput,
     PostMessageResult,
+    PublishCoordinator,
+    PublishFlowInput,
     UpdateWorkInput,
+    WorkBoardHooks,
     WorkBoardService,
     WorkItemDetails,
 )
@@ -55,7 +58,13 @@ from sourdough.company.context_vm import (
     work_scope_name,
 )
 from sourdough.company.dispatcher import CompanyDispatcher, DispatcherHooks, DispatchOutcome
-from sourdough.company.events import EventRouter, RouteStats, SourceRateLimit, resolve_recipients
+from sourdough.company.events import (
+    EventRouter,
+    EventRouterHooks,
+    RouteStats,
+    SourceRateLimit,
+    resolve_recipients,
+)
 from sourdough.company.gateway import ActionGateway, DynamicConnectorBridge
 from sourdough.company.handlers import ActionSpec, CoreCatalogDeps, build_core_action_catalog
 from sourdough.company.ledger import (
@@ -104,6 +113,7 @@ __all__ = [
     "DispatcherHooks",
     "DynamicConnectorBridge",
     "EventRouter",
+    "EventRouterHooks",
     "FinancialSettledEvent",
     "HireAgentInput",
     "InboxCoordinator",
@@ -117,6 +127,8 @@ __all__ = [
     "PolicyServiceHooks",
     "PostMessageInput",
     "PostMessageResult",
+    "PublishCoordinator",
+    "PublishFlowInput",
     "RegisterConnectorInput",
     "ResolvedBinding",
     "RouteStats",
@@ -128,6 +140,7 @@ __all__ = [
     "SsrfPolicy",
     "TimerScheduler",
     "UpdateWorkInput",
+    "WorkBoardHooks",
     "WorkBoardService",
     "WorkItemDetails",
     "build_core_action_catalog",

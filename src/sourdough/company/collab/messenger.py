@@ -34,6 +34,8 @@ class PostMessageInput:
     links: tuple[str, ...] = ()
     idempotency_key: str | None = None
     loop_depth: int = 0
+    correlation_id: str = ""
+    causation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,15 +216,18 @@ class MessengerService:
             uow.commit()
 
         if not deduped:
+            ev_id = self._ids.new_id("ev")
             await self._transport.publish(
                 EventEnvelope(
-                    event_id=self._ids.new_id("ev"),
+                    event_id=ev_id,
                     topic="message.posted",
                     source="core.collab",
                     actor_id=req.sender_id,
                     resource_ref=f"channel:{ch.name}",
                     target_ids=tuple(targets),
                     dedupe_key=f"msg:{saved.message_id}",
+                    correlation_id=req.correlation_id or ev_id,
+                    causation_id=req.causation_id,
                     loop_depth=req.loop_depth,
                     occurred_at_ns=now_ns,
                     payload={
@@ -233,6 +238,7 @@ class MessengerService:
                         "sender_id": saved.sender_id,
                         "body": saved.body,
                         "mentions": list(mentions),
+                        "links": list(req.links),
                     },
                 )
             )

@@ -22,12 +22,17 @@ from sourdough.company.admin.production_recovery import (
     start_oauth_flow,
 )
 from sourdough.company.audit import AuditEventInput, AuditService
-from sourdough.company.collab import UpdateWorkInput, WorkBoardService
+from sourdough.company.collab import (
+    PublishCoordinator,
+    PublishFlowInput,
+    UpdateWorkInput,
+    WorkBoardService,
+)
 from sourdough.company.connectors import ConnectorService
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.repos import PublishRequest, RepoBranch, RepoStore
+from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import WorkItemRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
@@ -336,14 +341,24 @@ class CompanyAdminProductionOps:
         merged_sha: str | None = None
         changed_files: list[str] = []
         if branch is not None:
+            coordinator = PublishCoordinator(
+                state=self._deps.state,
+                config_provider=lambda: self._deps.config_mgr.get().config,
+                repo=self._deps.repo,
+                work_board=self._deps.work_board,
+                transport=self._deps.transport,
+                clock=self._clock,
+            )
             try:
-                pub = self._deps.repo.publish_change(
-                    PublishRequest(
+                pub = await coordinator.publish(
+                    PublishFlowInput(
                         mode="merge",
                         branch=branch,
                         actor_id=actor_id,
                         title=title or f"approve: {item.title}",
                         work_id=work_id,
+                        complete_work=True,
+                        expected_work_version=expected_version,
                     )
                 )
             except PreconditionFailedError as exc:
@@ -352,27 +367,22 @@ class CompanyAdminProductionOps:
                     f"Merge conflict merging '{branch}' for work '{work_id}'.",
                     hint=f"Send back to {owner} to rebase '{branch}' onto main.",
                 ) from exc
-            merged_sha = pub.commit_sha
-            changed_files = list(pub.changed_files)
-            await self._emit(
-                topic="company.published",
-                actor_id=actor_id,
-                resource_ref=f"repo:{branch}",
-                payload={
-                    "branch": branch,
-                    "commit_sha": merged_sha,
-                    "work_id": work_id,
-                    "changed_files": changed_files,
-                },
+            merged_sha = pub.get("commit_sha")
+            changed_files = list(pub.get("changed_files") or ())
+            unblocked = tuple(pub.get("unblocked_work_ids") or ())
+            saved_status = str(pub.get("work_status") or "done")
+            saved_version = int(pub.get("work_version") or (expected_version + 1))
+        else:
+            saved, unblocked = await self._deps.work_board.update_item(
+                UpdateWorkInput(
+                    work_id=work_id,
+                    expected_version=expected_version,
+                    actor_id=actor_id,
+                    status="done",
+                )
             )
-        saved, unblocked = await self._deps.work_board.update_item(
-            UpdateWorkInput(
-                work_id=work_id,
-                expected_version=expected_version,
-                actor_id=actor_id,
-                status="done",
-            )
-        )
+            saved_status = saved.status
+            saved_version = saved.version
         self._record_audit(
             actor_id=actor_id,
             action="work.approve",
@@ -381,9 +391,9 @@ class CompanyAdminProductionOps:
             metadata={"branch": branch, "commit_sha": merged_sha, "unblocked": list(unblocked)},
         )
         return {
-            "work_id": saved.work_id,
-            "status": saved.status,
-            "version": saved.version,
+            "work_id": work_id,
+            "status": saved_status,
+            "version": saved_version,
             "merged_branch": branch,
             "commit_sha": merged_sha,
             "changed_files": changed_files,
@@ -400,6 +410,7 @@ class CompanyAdminProductionOps:
                     "timestamp_ns": b.timestamp_ns,
                     "subject": b.subject,
                     "kind": b.kind,
+                    "merged": b.merged,
                 }
                 for b in self._safe_branches(prefix=prefix)
             ],

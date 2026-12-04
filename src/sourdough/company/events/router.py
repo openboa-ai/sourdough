@@ -1,20 +1,23 @@
-"""Transport-agnostic EventRouter (above Port 5 EventTransport, REQ-EVT-01..05)."""
+"""Transport-agnostic EventRouter (above Port 5 EventTransport, REQ-EVT-01..05, ADR-38)."""
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import EventSubscriptionRecord, InboxItemRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.topics import topic_matches
 
-MAX_LOOP_DEPTH = 6
+MAX_LOOP_DEPTH = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +36,17 @@ class RouteStats:
     deduplicated: int = 0
     dropped_loop_depth: int = 0
     dropped_rate_limited: int = 0
+    escalations: tuple[EventEnvelope, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EventRouterHooks:
+    """Optional config, transport, and audit hooks for EventRouter (ADR-38)."""
+
+    config_provider: Callable[[], RuntimeConfig] | None = None
+    max_loop_depth: int | None = None
+    transport: EventTransport | None = None
+    audit: AuditService | None = None
 
 
 def _actor_agent_id(actor_id: str | None) -> str | None:
@@ -52,9 +66,10 @@ def resolve_recipients(
     *,
     active_agent_ids: frozenset[str],
     subscriptions: Sequence[EventSubscriptionRecord],
+    max_loop_depth: int = MAX_LOOP_DEPTH,
 ) -> tuple[str, ...]:
-    """Pure recipient resolution enforcing loop_depth < 6 and anti-self-wake (REQ-EVT-05)."""
-    if envelope.loop_depth >= MAX_LOOP_DEPTH:
+    """Pure recipient resolution enforcing loop_depth < max_loop_depth and anti-self-wake."""
+    if envelope.source != "core.router" and envelope.loop_depth >= max_loop_depth:
         return ()
 
     self_agent = _actor_agent_id(envelope.actor_id)
@@ -104,8 +119,11 @@ class _SlidingSourceLimiter:
         return True
 
 
-def _priority_for_topic(topic: str) -> int:
-    if topic.startswith("work.review"):
+def _priority_for_topic(topic: str, *, actor_id: str | None = None) -> int:
+    is_board = bool(actor_id and (actor_id == "board" or actor_id.startswith("board:")))
+    if topic == "board.steer" or is_board:
+        return 0
+    if topic.startswith(("work.review", "board.escalation")):
         return 1
     if topic.startswith(("message.", "timer.", "work.")):
         return 2
@@ -122,39 +140,115 @@ class EventRouter:
         rate_limit: SourceRateLimit | None = None,
         clock: Clock | None = None,
         ids: IdGenerator | None = None,
+        hooks: EventRouterHooks | None = None,
     ) -> None:
+        h = hooks or EventRouterHooks()
         self._state = state
         self._limiter = _SlidingSourceLimiter(rate_limit or SourceRateLimit())
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = ids or UuidIdGenerator()
+        self._config_provider = h.config_provider
+        self._max_loop_override = h.max_loop_depth
+        self._transport = h.transport
+        self._audit = h.audit
+
+    def _effective_max_loop_depth(self) -> int:
+        if self._max_loop_override is not None:
+            return self._max_loop_override
+        if self._config_provider is not None:
+            return self._config_provider().company.max_loop_depth
+        return MAX_LOOP_DEPTH
 
     async def handle_batch(self, envelopes: Sequence[EventEnvelope]) -> None:
         """Commit idempotent inbox rows BEFORE returning so transport acks post-commit."""
-        self.route_batch(envelopes)
+        stats = self.route_batch(envelopes)
+        if self._transport is not None and stats.escalations:
+            for esc in stats.escalations:
+                with contextlib.suppress(Exception):
+                    await self._transport.publish(esc)
+
+    def _build_loop_escalation(
+        self,
+        env: EventEnvelope,
+        *,
+        active_ids: frozenset[str],
+        max_depth: int,
+        now_ns: int,
+    ) -> EventEnvelope:
+        corr = env.correlation_id or env.event_id
+        return EventEnvelope(
+            event_id=self._ids.new_id("ev"),
+            topic="board.escalation",
+            source="core.router",
+            actor_id="system",
+            resource_ref=env.resource_ref or env.topic,
+            target_ids=("ceo",) if "ceo" in active_ids else (),
+            dedupe_key=f"loop-escalation:{corr}",
+            correlation_id=corr,
+            causation_id=env.event_id,
+            loop_depth=0,
+            occurred_at_ns=now_ns,
+            payload={
+                "reason": "loop_depth_exceeded",
+                "dropped_topic": env.topic,
+                "dropped_event_id": env.event_id,
+                "loop_depth": env.loop_depth,
+                "max_loop_depth": max_depth,
+                "correlation_id": corr,
+            },
+        )
 
     def route_batch(self, envelopes: Sequence[EventEnvelope]) -> RouteStats:
         """Synchronously route a batch of EventEnvelopes atomically into inbox."""
         if not envelopes:
             return RouteStats()
         now_ns = self._clock.now_ns()
+        max_depth = self._effective_max_loop_depth()
         enqueued = 0
         deduped = 0
         dropped_loop = 0
         dropped_rate = 0
+        escalations: list[EventEnvelope] = []
 
         with self._state.begin_write() as uow:
             active_ids = frozenset(a.agent_id for a in uow.agents.list(status="active"))
             subs = uow.scheduler.list_subscriptions(enabled_only=True)
 
             for env in envelopes:
-                if env.loop_depth >= MAX_LOOP_DEPTH:
+                if env.source != "core.router" and env.loop_depth >= max_depth:
                     dropped_loop += 1
+                    escalations.append(
+                        self._build_loop_escalation(
+                            env, active_ids=active_ids, max_depth=max_depth, now_ns=now_ns
+                        )
+                    )
+                    if self._audit is not None:
+                        self._audit.record_in_uow(
+                            uow,
+                            AuditEventInput(
+                                actor_id=env.actor_id or "system",
+                                action="event.route",
+                                resource=env.resource_ref or env.topic,
+                                outcome="denied",
+                                reason_code="loop_depth_exceeded",
+                                metadata={
+                                    "topic": env.topic,
+                                    "loop_depth": env.loop_depth,
+                                    "max_loop_depth": max_depth,
+                                    "correlation_id": env.correlation_id,
+                                },
+                            ),
+                            now_ns=now_ns,
+                        )
                     continue
                 if not self._limiter.allow(env.source, now_ns):
                     dropped_rate += 1
                     continue
                 recipients = resolve_recipients(
-                    env, active_agent_ids=active_ids, subscriptions=subs
+                    env,
+                    active_agent_ids=active_ids,
+                    subscriptions=subs,
+                    max_loop_depth=max_depth,
                 )
                 if not recipients:
                     continue
@@ -171,7 +265,7 @@ class EventRouter:
                     sort_keys=True,
                     ensure_ascii=False,
                 )
-                prio = _priority_for_topic(env.topic)
+                prio = _priority_for_topic(env.topic, actor_id=env.actor_id)
                 for agent_id in recipients:
                     inserted = uow.scheduler.enqueue_inbox_idempotent(
                         InboxItemRecord(
@@ -199,6 +293,7 @@ class EventRouter:
             deduplicated=deduped,
             dropped_loop_depth=dropped_loop,
             dropped_rate_limited=dropped_rate,
+            escalations=tuple(escalations),
         )
 
     async def start_consumer(

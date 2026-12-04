@@ -96,6 +96,17 @@ def _check_personal_doc_guards(req: PushEvaluationInput) -> PreReceiveDecision |
     return None
 
 
+def _is_nested_shared_in_agent_dir(path: str, agent_dir: str) -> bool:
+    """Detect mirrored shared roots miscommitted inside agents/<id>/ on work/* branches."""
+    clean = path.lstrip("/")
+    prefix = agent_dir.strip("/")
+    return (
+        clean.startswith(f"{prefix}/company/")
+        or clean == f"{prefix}/company"
+        or clean == f"{prefix}/CHARTER.md"
+    )
+
+
 def _allowed_feature_branch(ref_name: str, agent_id: str) -> bool:
     allowed_prefixes = (
         f"refs/heads/work/{agent_id}/",
@@ -105,49 +116,7 @@ def _allowed_feature_branch(ref_name: str, agent_id: str) -> bool:
     return ref_name.startswith(allowed_prefixes)
 
 
-def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
-    """Evaluate Plane 1 native Git pre-receive rules deterministically (ADR-22)."""
-    if req.access != "rw":
-        return PreReceiveDecision(
-            allowed=False,
-            reason="403: Repository mount is read-only for this shift.",
-            hint="No Git push is permitted on read-only shifts.",
-        )
-
-    for path in req.changed_files:
-        if _is_sibling_agent_path(path, req.agent_dir):
-            return PreReceiveDecision(
-                allowed=False,
-                reason=f"403: Cross-employee write to '{path}' is prohibited.",
-                hint=f"Employees may only write under '{req.agent_dir}/' or shared company paths.",
-            )
-
-    main_ref = f"refs/heads/{req.default_branch}"
-    if req.ref_name == main_ref:
-        if not req.is_fast_forward:
-            return PreReceiveDecision(
-                allowed=False,
-                reason=f"403: Force/non-fast-forward push to '{req.default_branch}' is prohibited.",
-                hint=f"Run 'git pull --rebase origin {req.default_branch}' before pushing.",
-            )
-        non_personal = [p for p in req.changed_files if not _is_own_agent_path(p, req.agent_dir)]
-        if non_personal:
-            return PreReceiveDecision(
-                allowed=False,
-                reason=(
-                    f"403: Direct push to '{req.default_branch}' cannot modify shared paths: "
-                    f"{', '.join(non_personal[:5])}."
-                ),
-                hint=(
-                    f"Push to a feature branch 'work/{req.agent_id}/<slug>' "
-                    "and run 'sd call company.publish'."
-                ),
-            )
-        doc_guard = _check_personal_doc_guards(req)
-        if doc_guard is not None:
-            return doc_guard
-        return PreReceiveDecision(allowed=True)
-
+def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision:
     if not _allowed_feature_branch(req.ref_name, req.agent_id):
         return PreReceiveDecision(
             allowed=False,
@@ -160,7 +129,59 @@ def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
             reason="403: Force/non-fast-forward branch pushes are prohibited.",
             hint="Create a new branch slug or fast-forward cleanly.",
         )
+    if req.ref_name.startswith(f"refs/heads/work/{req.agent_id}/"):
+        nested = [p for p in req.changed_files if _is_nested_shared_in_agent_dir(p, req.agent_dir)]
+        if nested:
+            prefix = req.agent_dir.strip("/")
+            return PreReceiveDecision(
+                allowed=False,
+                reason=(
+                    f"403: Shared deliverable paths cannot be nested inside '{prefix}/' "
+                    f"on a work branch: {', '.join(nested[:5])}."
+                ),
+                hint=(
+                    "Place shared deliverables under '/repo/company/...' or '/repo/CHARTER.md' "
+                    "(use $SOURDOUGH_REPO_ROOT), not relative to your personal directory."
+                ),
+            )
     return PreReceiveDecision(allowed=True)
+
+
+def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
+    """Evaluate Plane 1 native Git pre-receive rules deterministically (ADR-22, ADR-39)."""
+    if req.access != "rw":
+        return PreReceiveDecision(
+            allowed=False,
+            reason="403: Repository mount is read-only for this shift.",
+            hint="No Git push is permitted on read-only shifts.",
+        )
+    for path in req.changed_files:
+        if _is_sibling_agent_path(path, req.agent_dir):
+            return PreReceiveDecision(
+                allowed=False,
+                reason=f"403: Cross-employee write to '{path}' is prohibited.",
+                hint=f"Employees may only write under '{req.agent_dir}/' or shared company paths.",
+            )
+    if req.ref_name != f"refs/heads/{req.default_branch}":
+        return _check_feature_branch_policy(req)
+    if not req.is_fast_forward:
+        return PreReceiveDecision(
+            allowed=False,
+            reason=f"403: Force/non-fast-forward push to '{req.default_branch}' is prohibited.",
+            hint=f"Run 'git pull --rebase origin {req.default_branch}' before pushing.",
+        )
+    non_personal = [p for p in req.changed_files if not _is_own_agent_path(p, req.agent_dir)]
+    if non_personal:
+        return PreReceiveDecision(
+            allowed=False,
+            reason=(
+                f"403: Direct push to '{req.default_branch}' cannot modify shared paths: "
+                f"{', '.join(non_personal[:5])}."
+            ),
+            hint=f"Push to 'work/{req.agent_id}/<slug>' and run 'sd call company.publish'.",
+        )
+    doc_guard = _check_personal_doc_guards(req)
+    return doc_guard if doc_guard is not None else PreReceiveDecision(allowed=True)
 
 
 def _inspect_git_update(

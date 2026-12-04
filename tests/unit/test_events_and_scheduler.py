@@ -110,7 +110,22 @@ def test_event_router_wildcards_anti_self_wake_loop_depth_and_rate_limit(
         )
         assert st1.enqueued == 1
 
-        # 2. loop_depth >= 6 MUST be dropped silently (REQ-EVT-05).
+        # 2. Default max_loop_depth is 12 (ADR-38 / REQ-SYS-11): depth=6 passes, depth>=12 drops.
+        st_depth6 = router.route_batch(
+            [
+                EventEnvelope(
+                    event_id="ev-loop-ok",
+                    topic="message.posted",
+                    source="core.collab",
+                    actor_id="agent:ceo",
+                    target_ids=("finance",),
+                    loop_depth=6,
+                )
+            ]
+        )
+        assert st_depth6.enqueued == 1
+        assert st_depth6.dropped_loop_depth == 0
+
         st_loop = router.route_batch(
             [
                 EventEnvelope(
@@ -119,7 +134,7 @@ def test_event_router_wildcards_anti_self_wake_loop_depth_and_rate_limit(
                     source="core.collab",
                     actor_id="agent:ceo",
                     target_ids=("finance",),
-                    loop_depth=6,
+                    loop_depth=12,
                 )
             ]
         )

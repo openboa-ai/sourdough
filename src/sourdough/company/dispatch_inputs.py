@@ -1,0 +1,150 @@
+"""Pure shift-input builder & exception classifier for CompanyDispatcher (ADR-35, ADR-37)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import urlparse
+
+from sourdough.company.context_vm import SessionDecision
+from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
+from sourdough.foundation.contracts.execution import ShiftExecutionInput, ShiftTriggerEvent
+from sourdough.foundation.contracts.sandbox import (
+    NetworkEndpointRule,
+    RepoMountSpec,
+    SandboxPolicy,
+    SandboxResourceLimits,
+)
+from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
+from sourdough.foundation.errors import DomainRefused
+
+MAX_BACKOFF_SECONDS = 300
+
+
+def retry_backoff_seconds(attempt: int) -> int:
+    delay = 5 * (1 << max(0, attempt - 1))
+    return min(MAX_BACKOFF_SECONDS, delay)
+
+
+def classify_shift_exception(exc: Exception) -> str:
+    """Map unexpected provisioning/sync/runner exceptions to stable error codes (ADR-35)."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("git", "clone", "fetch", "reconcile", "conflict")):
+        return "git_sync_error"
+    if any(tok in msg for tok in ("sandbox", "acquire", "provision", "container", "layer1")):
+        return "provisioning_error"
+    return "runner_error"
+
+
+def build_sandbox_policy(config: RuntimeConfig) -> SandboxPolicy:
+    parsed = urlparse(config.sandbox_proxy.advertised_url)
+    host = parsed.hostname or "control-plane"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    proto: Literal["http", "https"] = "https" if parsed.scheme == "https" else "http"
+    proxy_rule = NetworkEndpointRule(name="sandbox_proxy", host=host, port=port, protocol=proto)
+    p = config.sandbox.policy
+    return SandboxPolicy(
+        read_only_root=p.read_only_root,
+        allow_network=p.allow_network,
+        allowed_endpoints=(proxy_rule,),
+        limits=SandboxResourceLimits(
+            memory_mb=p.memory_mb,
+            cpu_cores=p.cpu_cores,
+            pids_limit=p.pids_limit,
+            disk_mb=p.disk_mb,
+            idle_timeout_seconds=p.idle_timeout_seconds,
+        ),
+        frozen=p.frozen,
+    )
+
+
+def resolve_execution_profile(agent: AgentRecord, config: RuntimeConfig) -> ExecutionProfileConfig:
+    profile = config.execution_profiles.get(agent.execution_profile_ref)
+    if profile is None:
+        raise DomainRefused(
+            f"ExecutionProfile '{agent.execution_profile_ref}' missing for '{agent.agent_id}'."
+        )
+    if profile.adapter != agent.adapter or profile.provider != agent.provider:
+        raise DomainRefused(
+            f"ExecutionProfile '{agent.execution_profile_ref}' provider mismatch for "
+            f"agent '{agent.agent_id}' (immutable {agent.adapter}/{agent.provider}, REQ-AGT-03)."
+        )
+    return profile
+
+
+def to_shift_triggers(items: Sequence[InboxItemRecord]) -> tuple[ShiftTriggerEvent, ...]:
+    triggers: list[ShiftTriggerEvent] = []
+    for item in items:
+        try:
+            payload = json.loads(item.event_payload_json)
+        except json.JSONDecodeError:
+            payload = {}
+        is_ext = item.topic.startswith("connector.")
+        triggers.append(
+            ShiftTriggerEvent(
+                event_id=item.event_id,
+                topic=item.topic,
+                payload=payload if isinstance(payload, dict) else {"value": payload},
+                trust="untrusted_external" if is_ext else "internal",
+                source=item.topic.split(".", 1)[0],
+            )
+        )
+    return tuple(triggers)
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftBuildParams:
+    """Bundled inputs for constructing one ShiftExecutionInput."""
+
+    cfg: RuntimeConfig
+    agent: AgentRecord
+    profile: ExecutionProfileConfig
+    shift_id: str
+    fencing: int
+    token: str
+    batch: Sequence[InboxItemRecord]
+    decision: SessionDecision
+    is_cons: bool
+    repo_proxy_url: str | None
+    authorized_actions: Sequence[str]
+    wake_context_md: str = ""
+
+
+def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
+    """Assemble immutable ShiftExecutionInput from claimed state and Context VM decision."""
+    cfg, agent, profile = params.cfg, params.agent, params.profile
+    proxy_url = params.repo_proxy_url or f"{cfg.sandbox_proxy.advertised_url}/v1/git/repo.git"
+    return ShiftExecutionInput(
+        instance_id=cfg.instance_id,
+        shift_id=params.shift_id,
+        agent_id=agent.agent_id,
+        display_name=agent.display_name,
+        fencing_token=params.fencing,
+        adapter=agent.adapter,
+        provider=agent.provider,
+        model=profile.model,
+        reasoning_effort=profile.reasoning_effort,
+        mission=agent.mission,
+        sandbox_image=profile.sandbox_image or cfg.sandbox.image,
+        sandbox_policy=build_sandbox_policy(cfg),
+        repo_mount=RepoMountSpec(
+            mount_path="/repo",
+            agent_dir=agent.agent_dir,
+            proxy_url=proxy_url,
+            branch=cfg.repo.default_branch,
+            git_author_name=agent.display_name,
+            git_author_email=f"{agent.agent_id}@{cfg.instance_id}.sourdough",
+        ),
+        gateway_url=cfg.sandbox_proxy.advertised_url,
+        shift_token=params.token,
+        triggers=to_shift_triggers(params.batch),
+        authorized_actions=tuple(params.authorized_actions),
+        is_consolidation=params.is_cons,
+        reset_session=params.decision.reset_session,
+        shift_timeout_seconds=float(cfg.sandbox.policy.shift_timeout_seconds),
+        session_scope=params.decision.session_scope,
+        shift_kind="consolidation" if params.is_cons else "standard",
+        wake_context_md=params.wake_context_md,
+    )

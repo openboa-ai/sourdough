@@ -6,9 +6,11 @@ from sourdough.company.collab.messenger import (
     PostMessageResult,
     extract_mentions,
 )
+from sourdough.company.collab.publish import PublishCoordinator, PublishFlowInput
 from sourdough.company.collab.work_board import (
     CreateWorkInput,
     UpdateWorkInput,
+    WorkBoardHooks,
     WorkBoardService,
     WorkItemDetails,
 )
@@ -18,7 +20,10 @@ __all__ = [
     "MessengerService",
     "PostMessageInput",
     "PostMessageResult",
+    "PublishCoordinator",
+    "PublishFlowInput",
     "UpdateWorkInput",
+    "WorkBoardHooks",
     "WorkBoardService",
     "WorkItemDetails",
     "extract_mentions",
