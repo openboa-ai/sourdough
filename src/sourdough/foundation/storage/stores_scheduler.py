@@ -339,17 +339,29 @@ class SqlSchedulerStore:
             )
         )
 
-    def list_due_agent_ids(self, *, now_ns: int, limit: int = 32) -> Sequence[str]:
+    def list_due_agent_ids(
+        self, *, now_ns: int, limit: int = 32, coalesce_ns: int = 0
+    ) -> Sequence[str]:
         running_subq = sa.select(inbox_table.c.agent_id).where(inbox_table.c.state == "running")
+        conditions = [
+            agents_table.c.status == "active",
+            inbox_table.c.state == "queued",
+            inbox_table.c.next_attempt_at_ns <= now_ns,
+            inbox_table.c.agent_id.not_in(running_subq),
+        ]
+        if coalesce_ns > 0:
+            cutoff = now_ns - coalesce_ns
+            conditions.append(
+                sa.or_(
+                    inbox_table.c.priority == 0,
+                    inbox_table.c.attempt_count > 0,
+                    inbox_table.c.created_at_ns <= cutoff,
+                )
+            )
         stmt = (
             sa.select(inbox_table.c.agent_id)
             .join(agents_table, agents_table.c.agent_id == inbox_table.c.agent_id)
-            .where(
-                agents_table.c.status == "active",
-                inbox_table.c.state == "queued",
-                inbox_table.c.next_attempt_at_ns <= now_ns,
-                inbox_table.c.agent_id.not_in(running_subq),
-            )
+            .where(*conditions)
             .group_by(inbox_table.c.agent_id)
             .order_by(
                 sa.func.min(inbox_table.c.priority).asc(),

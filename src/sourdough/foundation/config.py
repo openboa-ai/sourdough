@@ -34,6 +34,11 @@ class CompanyConfig(_StrictModel):
     max_parallel_agents: int = Field(default=4, ge=1, le=64, json_schema_extra={"reload": "live"})
     denied_actions: list[str] = Field(default_factory=list, json_schema_extra={"reload": "live"})
     allow_live_connectors: bool = Field(default=False, json_schema_extra={"reload": "live"})
+    max_loop_depth: int = Field(default=12, ge=2, le=64, json_schema_extra={"reload": "live"})
+    max_review_rounds: int = Field(default=3, ge=1, le=20, json_schema_extra={"reload": "live"})
+    dispatch_coalesce_seconds: float = Field(
+        default=2.0, ge=0.0, le=30.0, json_schema_extra={"reload": "live"}
+    )
 
 
 class RateCardConfig(_StrictModel):

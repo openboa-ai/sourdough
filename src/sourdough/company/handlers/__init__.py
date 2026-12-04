@@ -69,6 +69,7 @@ def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
             config_provider=deps.config_provider,
             repo=deps.repo,
             pause=deps.pause,
+            work_board=deps.work_board,
             transport=deps.transport,
         ),
     ]

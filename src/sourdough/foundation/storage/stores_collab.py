@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 
 import sqlalchemy as sa
@@ -343,6 +344,57 @@ class SqlCollabStore:
             stmt = stmt.where(work_items_table.c.assignee_id == assignee_id)
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_work(r) for r in self._conn.execute(stmt).mappings()]
+
+    def list_children(self, parent_id: str) -> Sequence[WorkItemRecord]:
+        stmt = (
+            sa.select(work_items_table)
+            .where(work_items_table.c.parent_id == parent_id)
+            .order_by(work_items_table.c.created_at_ns.asc())
+        )
+        return [_row_to_work(r) for r in self._conn.execute(stmt).mappings()]
+
+    def find_work_items_by_branch(self, branch: str) -> Sequence[WorkItemRecord]:
+        clean = branch.strip().removeprefix("branch:")
+        if not clean:
+            return ()
+        parts = clean.split("/", 2)
+        short_alias = f"work/{parts[2]}" if len(parts) == 3 and parts[0] == "work" else None
+        agent_seg = parts[1] if short_alias is not None else None
+        link_filter = (
+            sa.or_(
+                work_items_table.c.links_json.contains(clean),
+                work_items_table.c.links_json.contains(short_alias),
+            )
+            if short_alias is not None
+            else work_items_table.c.links_json.contains(clean)
+        )
+        stmt = (
+            sa.select(work_items_table)
+            .where(work_items_table.c.status != "cancelled", link_filter)
+            .order_by(work_items_table.c.created_at_ns.asc())
+        )
+        matched: list[WorkItemRecord] = []
+        for row in self._conn.execute(stmt).mappings():
+            rec = _row_to_work(row)
+            try:
+                links = json.loads(rec.links_json or "[]")
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(links, list):
+                continue
+            normalized = {
+                str(entry).strip().removeprefix("branch:")
+                for entry in links
+                if isinstance(entry, str)
+            }
+            assignee_clean = (rec.assignee_id or "").removeprefix("agent:")
+            if clean in normalized or (
+                short_alias is not None
+                and assignee_clean == agent_seg
+                and short_alias in normalized
+            ):
+                matched.append(rec)
+        return matched
 
     def update_work_item_cas(
         self, item: WorkItemRecord, *, expected_version: int

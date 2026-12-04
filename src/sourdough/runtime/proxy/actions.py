@@ -159,6 +159,9 @@ async def handle_call_action(
                 ),
                 dry_run=bool(body.get("dry_run", False)),
                 trace_id=current_trace_id(),
+                trigger_loop_depth=principal.trigger_loop_depth,
+                correlation_id=principal.correlation_id,
+                causation_id=principal.causation_id,
             )
         )
         return JSONResponse(

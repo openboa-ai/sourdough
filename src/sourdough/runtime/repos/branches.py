@@ -46,6 +46,29 @@ def list_git_branches(
     )
     if res.returncode != 0:
         return ()
+    merged_res = subprocess.run(
+        [
+            "git",
+            f"--git-dir={bare_repo_path}",
+            "for-each-ref",
+            f"--merged={default_branch}",
+            "--format=%(refname:short)",
+            "refs/heads",
+        ],
+        cwd=bare_repo_path,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        capture_output=True,
+        check=False,
+    )
+    merged_names = (
+        {
+            ln.strip()
+            for ln in merged_res.stdout.decode("utf-8", errors="replace").splitlines()
+            if ln
+        }
+        if merged_res.returncode == 0
+        else set()
+    )
     clean_prefix = prefix.strip().lstrip("/")
     branches: list[RepoBranch] = []
     for line in res.stdout.decode("utf-8", errors="replace").splitlines():
@@ -65,6 +88,7 @@ def list_git_branches(
                 timestamp_ns=ts_ns,
                 subject=subject,
                 kind=_branch_kind(name),
+                merged=(name in merged_names),
             )
         )
     return tuple(branches)

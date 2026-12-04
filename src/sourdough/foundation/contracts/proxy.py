@@ -21,6 +21,9 @@ class ShiftPrincipal:
     repo_access: Literal["ro", "rw"] = "rw"
     agent_dir: str = ""
     is_consolidation: bool = False
+    trigger_loop_depth: int = 0
+    correlation_id: str = ""
+    causation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,9 @@ class ActionCallRequest:
     idempotency_key: str | None = None
     dry_run: bool = False
     trace_id: str = ""
+    trigger_loop_depth: int = 0
+    correlation_id: str = ""
+    causation_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

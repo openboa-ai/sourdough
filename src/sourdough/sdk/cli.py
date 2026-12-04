@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from sourdough.sdk.client import ActionClientError, SourdoughClient
+from sourdough.sdk.verify import run_verify
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -41,6 +42,20 @@ def _build_parser() -> argparse.ArgumentParser:
         default="",
         help="Comma-separated response fields to project from data.",
     )
+
+    p_verify = sub.add_parser(
+        "verify",
+        help="Run /repo/.sourdough/checks.json verification checks strictly inside Plane 2.",
+    )
+    p_verify.add_argument("--branch", default=None, help="Git ref/branch to diff against base.")
+    p_verify.add_argument("--base", default="main", help="Base ref for changed-file filtering.")
+    p_verify.add_argument("--work-id", default=None, help="Optional WorkItem ID for receipt link.")
+    p_verify.add_argument(
+        "--post-thread",
+        action="store_true",
+        help="Post verification receipt summary to the WorkItem thread.",
+    )
+    p_verify.add_argument("--repo-root", default=None, help="Override repository root path.")
     return parser
 
 
@@ -110,6 +125,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
+        if ns.command == "verify":
+            result = run_verify(
+                repo_root=ns.repo_root,
+                branch=ns.branch,
+                base=ns.base,
+                work_id=ns.work_id,
+                post_thread=bool(ns.post_thread),
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("passed", False) else 1
         client = SourdoughClient()
         result = _dispatch(ns, client)
     except ActionClientError as exc:

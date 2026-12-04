@@ -31,12 +31,14 @@ def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> tuple[str, ...]
     found: list[str] = []
     for item in batch:
         try:
-            payload = json.loads(item.event_payload_json)
+            raw = json.loads(item.event_payload_json)
         except json.JSONDecodeError:
             continue
-        if not isinstance(payload, dict):
+        if not isinstance(raw, dict):
             continue
-        wid = payload.get("work_id")
+        inner = raw.get("payload")
+        payload = inner if isinstance(inner, dict) else raw
+        wid = payload.get("work_id") or raw.get("work_id")
         if isinstance(wid, str) and wid.strip():
             clean = wid.strip()
             if clean not in found:
