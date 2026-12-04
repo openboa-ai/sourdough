@@ -1,0 +1,9 @@
+{
+  "surfaces": {
+    "app": {
+      "target": "web",
+      "root": "src"
+    }
+  },
+  "version": "0.2.0-local.1"
+}
