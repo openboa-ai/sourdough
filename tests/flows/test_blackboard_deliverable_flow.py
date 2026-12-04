@@ -746,17 +746,37 @@ async def test_atomic_publish_sod_fail_closed_and_unmerged_done_guard(
             ).returncode
             == 0
         )
-        await h.gateway.call_action(
+        # Submitting an unpushed / wrong-owner work/* branch to in_review MUST fail closed (409).
+        with pytest.raises(PreconditionFailedError) as unpushed:
+            await h.gateway.call_action(
+                _req(
+                    "work.update",
+                    {
+                        "work_id": w_main.work_id,
+                        "expected_version": w_main.version,
+                        "status": "in_review",
+                        "links": ["work/ceo/wrong-owner-branch"],
+                    },
+                    actor_id="agent:alpha",
+                )
+            )
+        assert "work/alpha/wrong-owner-branch" in (unpushed.value.hint or "")
+
+        prop = await h.gateway.call_action(
             _req(
                 "company.publish",
                 {"mode": "propose", "branch": "work/alpha/report", "work_id": w_main.work_id},
                 actor_id="agent:alpha",
             )
         )
+        # propose with work_id atomically links branch, transitions to in_review & wakes reviewer.
+        assert prop.data["work_status"] == "in_review"
         w_main = h.work_board.get_details(w_main.work_id).item
-        w_main, _ = await h.work_board.update_item(
-            UpdateWorkInput(w_main.work_id, w_main.version, "agent:alpha", status="in_review")
-        )
+        assert w_main.status == "in_review"
+        rev_events = [
+            e for e in await _drain_events(h.transport) if e.topic == "work.review_requested"
+        ]
+        assert any(e.target_ids == ("beta",) for e in rev_events)
 
         with pytest.raises(PreconditionFailedError):
             await h.gateway.call_action(

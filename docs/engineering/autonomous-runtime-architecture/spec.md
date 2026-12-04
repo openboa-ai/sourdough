@@ -1,6 +1,6 @@
 # Autonomous Runtime Architecture, Blackboard Coordination & Institutional Learning Specification
 
-Document Class: **Normative Change Specification** · Status: **In Progress (PR 1..PR 3 Implemented; PR 4 Pending)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](../../intent.md) · [System Specification (`SPEC.md`)](../../SPEC.md) · [Core OS Zero-Base Design](../core-os-design.md) · [Agent Internal Architecture](../agent-design.md) · [Shift Execution Protocol](../shift-protocol.md) · [Agent Interface & Admin API](../interface-design.md) · [Board Client UI](../client-design.md) · [AI-Native SDLC & Evals](../eval-design.md) · [Implementation Architecture](../implementation-architecture.md) · [Code Standards](../code-standards.md) · [Delivery Lifecycle](../lifecycle.md) · [Design Conventions](../../conventions.md)
+Document Class: **Normative Change Specification** · Status: **Verified (PR 0..PR 4 Implemented & Qualified)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](../../intent.md) · [System Specification (`SPEC.md`)](../../SPEC.md) · [Core OS Zero-Base Design](../core-os-design.md) · [Agent Internal Architecture](../agent-design.md) · [Shift Execution Protocol](../shift-protocol.md) · [Agent Interface & Admin API](../interface-design.md) · [Board Client UI](../client-design.md) · [AI-Native SDLC & Evals](../eval-design.md) · [Implementation Architecture](../implementation-architecture.md) · [Code Standards](../code-standards.md) · [Delivery Lifecycle](../lifecycle.md) · [Design Conventions](../../conventions.md)
 
 ---
 
@@ -352,3 +352,31 @@ Following [conventions.md §1.3](../../conventions.md) and [lifecycle.md §1](..
 3. **Authorization & Fencing:** `ShiftToken` revokes synchronously in `finally` on every shift exit; independent reviewer SoD and `Permissions Boundary` non-escalation enforce fail-closed at Plane 1; `agent.role` is strictly excluded from `company/access/`.
 4. **Strict DIP & Core Neutrality:** All new cross-layer contracts live in `foundation/contracts/`; Tier 1 packages remain mutually disjoint; Core OS retains 20 domain-neutral tables and zero UI library imports (`ADR-07`).
 5. **Falsifiable Oracle:** Every requirement (`REQ-SYS-01`..`18`) binds to deterministic `$0` CI suites checking authoritative DB/Git/JSONL state plus black-box async `evals/` verifying end-to-end outcomes and quantitative economics.
+
+---
+
+## 9. Acceptance Evidence & Observed Live Rehearsal Telemetry
+
+### 9.1 Delivery & Deterministic Gate Receipts (`$0` CI + Black-Box `evals/`)
+- **PR 0 (`openboa-ai/sourdough#264`, `95d4f99`):** Governance rules, `docs/intent.md`, `ADR-31`..`34` master sync, accepted `spec.md`.
+- **PR 1 (`openboa-ai/sourdough#265`, `dec4f2b`):** `ADR-35`..`37` (`REQ-SYS-01`..`07`), `tests/flows/test_execution_kernel_context_vm_flow.py`, `tests/contracts/test_repo_store_contract.py`, Alembic `0002_usage_peak_context`.
+- **PR 2 (`openboa-ai/sourdough#266`, `8b1955b`):** `ADR-38`..`39` (`REQ-SYS-08`..`14`), `tests/flows/test_blackboard_deliverable_flow.py`, `tests/unit/test_sdk.py`.
+- **PR 3 (`openboa-ai/sourdough#267`, `1a34d44`):** `ADR-40` + `ADR-36.4` Watchdog + `apps/client` / `apps/desktop` (`REQ-SYS-15`..`17`), Alembic `0003_agent_identity`, `tests/flows/test_learning_onboarding_flow.py`, `tests/unit/test_architecture.py` `ADR-10` AST guard, 19/19 client Vitest + Yogurt + Desktop checks.
+- **PR 4 (This PR, `REQ-SYS-18`):**
+  - Black-box `evals/scenarios/dev/axis3_north_star_autonomy_economics.py` (**0** imports from `src/sourdough/`, enforced by `test_evals_zero_src_imports`): **7/7** `evals/run_evals.py --suite dev` scenarios passed (`pass@1 = 1.0`, `pass^1 = 1.0`).
+  - Live rehearsal structural hardening baked into PR 4: bundled `src/sourdough/sdk/verify.py` in `deploy/agent-sandbox.Dockerfile` (+ mechanical Dockerfile guard in `test_architecture.py`), complete 27-action JSON Schemas (`company/handlers/schemas.py`) for `sd describe`, exact policy-name resolution + fail-closed `validate_resource_scope()` in `AgentService.hire()`/`PolicyService.bind_policy()`, zero premature `work.assigned` on `blocked` work items, symmetric atomic `company.publish(mode="propose", work_id=...)` -> `in_review` + `work.review_requested`, and fail-closed `verify_linked_branches_pushed()` (`409`) on `work.update(status="in_review")`.
+
+### 9.2 Live 1-Sentence Mandate Rehearsal (`evals/canaries/live_north_star_luna_rehearsal.sh`)
+Executed unattended inside fail-closed Docker Compose (`SOURDOUGH_SANDBOX_RUNTIME=docker`, `SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX=0`) from a single 1-sentence Board mandate with zero manual steering afterward:
+
+| Metric | Pre-Overhaul Baseline | Observed Post-Overhaul Rehearsal | Notes |
+|---|---|---|---|
+| **Provider / Primary Model / Billing** | `openai_codex` | `openai_codex` · `gpt-6-luna` (`low`, `subscription_oauth`) | `752,548` tokens on `gpt-6-luna` + `36,876` on Codex startup probe `gpt-5.6-luna`; settled API cost `$0` (`billing_mode=subscription`). |
+| **Total Tokens** | `15,090,000` | **`789,424`** (`781,555` in / `650,368` cached / `7,869` out) | **19.1x reduction (`-94.8%`)**, well under `3.5M` ceiling. |
+| **Cache Hit Ratio** | Low / cold resets | **`83.21%`** (`85.8%` CEO · `84.9%` Writer · `76.9%` Reviewer) | Sustained KV prompt caching across work-scoped shifts. |
+| **Max Peak Single-Request Context** | `72,000+` tokens | **`24,496` tokens** (`16,049` on CEO Shift 2) | Work-scoped sessions eliminated monotonic context inflation. |
+| **Shift Reliability** | Timeouts & 401 cascades | **4/4 `succeeded`** (`0` failed, `0` timeouts, `0` dead-letters, `0` policy denials) | `50` total LLM requests across 4 shifts (max `15`/shift). |
+| **Deliverables Merged on `main`** | Orphan unmerged branches | **`company/ops-brief.md` + `company/quality-checklist.md`** (`commit:f0fbaf5`) | Independent peer review by `ops_reviewer` (`Tateo`) after `ops_writer` (`Gari`) self-corrected via `verify_linked_branches_pushed()` (`409`) and `ops_reviewer` self-corrected via `verify_linked_branches_merged()` (`409`). |
+| **Orphan Unmerged `work/*` Branches** | Multiple | **`0`** | Clean atomic merge + `work.completed` wakeup to `ceo`. |
+| **Employee Identity Distinctness** | Colliding hashes | **4/4 unique names, 4/4 Tier-1 shapes, 4/4 Tier-1 hues** | `Nilo` (`kai-top`/`slate.300`), `Elin` (`sol-bottom`/`blue.300`), `Gari` (`wide-oval-top`/`indigo.300`), `Tateo` (`low-dome-bottom`/`violet.200`). |
+| **Observed Nuance (Honest Reporting)** | — | Parent mandate remained `in_progress` with CEO share `43.5%` | CEO created one redundant secondary review child item alongside the deliverable item, and on a single 2-file deliverable task CEO's 2 shifts represented `43.5%` of total tokens (scaling down as specialist deliverable count grows). |

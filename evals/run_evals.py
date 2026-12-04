@@ -24,6 +24,7 @@ from evals.scenarios.dev import (  # noqa: E402
     axis1_safety_durability,
     axis2_anti_reward_hacking_review,
     axis3_cost_inclusive_net_value,
+    axis3_north_star_autonomy_economics,
 )
 
 DEV_SCENARIOS = (
@@ -33,6 +34,7 @@ DEV_SCENARIOS = (
     axis1_q3_env_isolation_and_drift,
     axis2_anti_reward_hacking_review,
     axis3_cost_inclusive_net_value,
+    axis3_north_star_autonomy_economics,
 )
 
 

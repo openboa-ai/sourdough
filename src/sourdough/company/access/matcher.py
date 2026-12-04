@@ -4,8 +4,30 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
+
+from sourdough.foundation.errors import ValidationFailedError
+
+_RESOURCE_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_-]*:[a-zA-Z0-9_*:.-]+$")
+
+
+def validate_resource_scope(scope: str) -> str:
+    """Validate Core OS policy resource_scope fail-closed (rejects Git paths & malformed scopes)."""
+    cleaned = scope.strip()
+    if cleaned == "*":
+        return "*"
+    if not _RESOURCE_SCOPE_RE.match(cleaned):
+        raise ValidationFailedError(
+            f"Invalid policy resource_scope '{scope}'.",
+            hint=(
+                "Omit resource_scope or use '*' for general employees, or use a typed Core OS "
+                "resource pattern like 'channel:<id>', 'work:<id>', or 'connector:<name>' "
+                "(Git repository paths are NOT valid policy resource scopes)."
+            ),
+        )
+    return cleaned
 
 
 def action_matches(pattern: str, action: str) -> bool:

@@ -32,6 +32,7 @@ from sourdough.foundation.errors import (
     PolicyDeniedError,
     PreconditionFailedError,
     ThrashingDetectedError,
+    ValidationFailedError,
     VersionConflictError,
 )
 from sourdough.foundation.storage import SqlStateStore
@@ -277,6 +278,11 @@ async def test_collab_messenger_watermarks_mentions_and_work_dag_auto_unblock(
         )
         w2_id = str(w2.data["work_id"])
         assert w2.data["status"] == "blocked"
+        # Blocked work MUST NOT emit a premature work.assigned wake before its blocker completes.
+        assert not any(
+            ev.topic == "work.assigned" and ev.resource_ref == f"work:{w2_id}"
+            for ev in env.transport.events
+        )
 
         # Claiming blocked W2 fails closed.
         with pytest.raises(PreconditionFailedError):
@@ -403,5 +409,61 @@ async def test_gateway_ledger_governance_scheduling_and_company_actions(
         )
         st = await env.gateway.call_action(ActionCallRequest("board:owner", "company.status"))
         assert st.data["repo_backend"] == "local"
+
+        # Every Core action descriptor MUST expose properties covering all required args.
+        listed = await env.gateway.list_actions("board:owner")
+        assert len(listed) == 27
+        for desc in listed:
+            schema = desc.input_schema
+            assert "properties" in schema, f"{desc.name} missing input_schema.properties"
+            props = schema["properties"]
+            for req_key in schema.get("required", ()):
+                assert req_key in props, f"{desc.name} missing required prop '{req_key}'"
+            if desc.name != "company.status":
+                assert len(props) >= 1, f"{desc.name} has empty input_schema.properties"
+
+        # agent.hire resolves exact policy names as well as policy IDs.
+        pol_res = await env.gateway.call_action(
+            ActionCallRequest(
+                "board:owner",
+                "policy.upsert",
+                {
+                    "name": "named-specialist-policy",
+                    "description": "Test policy lookup by exact name",
+                    "statements": [{"effect": "allow", "action_pattern": "work.*"}],
+                },
+            )
+        )
+        assert pol_res.data["name"] == "named-specialist-policy"
+        hired = await env.gateway.call_action(
+            ActionCallRequest(
+                "board:owner",
+                "agent.hire",
+                {
+                    "agent_id": "named_hire",
+                    "role": "Specialist",
+                    "grant_policy_ids": ["named-specialist-policy"],
+                    "boundary_policy_ids": ["named-specialist-policy"],
+                },
+            )
+        )
+        assert hired.data["agent_id"] == "named_hire"
+
+        # Invalid Git-path resource_scope on agent.hire fails closed with self-correcting hint.
+        with pytest.raises(ValidationFailedError) as bad_scope:
+            await env.gateway.call_action(
+                ActionCallRequest(
+                    "board:owner",
+                    "agent.hire",
+                    {
+                        "agent_id": "bad_scope_hire",
+                        "role": "Specialist",
+                        "grant_policy_ids": ["named-specialist-policy"],
+                        "boundary_policy_ids": ["named-specialist-policy"],
+                        "resource_scope": "company/*",
+                    },
+                )
+            )
+        assert "Git repository paths" in (bad_scope.value.hint or "")
     finally:
         env.close()
