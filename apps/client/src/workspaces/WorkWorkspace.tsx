@@ -1,283 +1,289 @@
-import { useMemo, useState } from "react";
-import { Badge } from "@openboa/yogurt/badge";
-import { Button } from "@openboa/yogurt/button";
-import { Card } from "@openboa/yogurt/card";
-import { CodeBlock } from "@openboa/yogurt/code-block";
-import { EmptyResult } from "@openboa/yogurt/empty-result";
-import { FilterBar } from "@openboa/yogurt/filter-bar";
-import { Inline } from "@openboa/yogurt/inline";
-import { List } from "@openboa/yogurt/list";
-import { ListRow } from "@openboa/yogurt/list-row";
-import { Notice } from "@openboa/yogurt/notice";
-import { RecordFacts } from "@openboa/yogurt/record-facts";
-import { Select } from "@openboa/yogurt/select";
-import { Stack } from "@openboa/yogurt/stack";
-import { Text } from "@openboa/yogurt/text";
-import { PageHeader } from "@openboa/yogurt/top";
+import { useMemo, useState, type FormEvent } from "react";
+import {
+  AgentAvatar,
+  Badge,
+  Button,
+  ButtonGroup,
+  Card,
+  EmptyResult,
+  Inline,
+  List,
+  ListRow,
+  SegmentedControl,
+  Select,
+  Sheet,
+  Stack,
+  Text,
+  TextField,
+  Textarea,
+} from "@openboa/yogurt";
 import type { WorkItem } from "../api/types";
-import { useCompany } from "../state/companyStore";
+import { approveWorkProposal, useCompany } from "../state/companyStore";
+import { avatarForAgent, humanActorName, humanCron, humanWorkStatus } from "../state/format";
 
-const STATUS_ORDER: readonly WorkItem["status"][] = [
-  "in_review",
-  "in_progress",
-  "blocked",
-  "open",
-  "done",
-  "cancelled",
-];
+type WorkTab = "review" | "active" | "done" | "schedules";
 
-function toneForStatus(
-  status: WorkItem["status"],
-): "neutral" | "brand" | "success" | "warning" | "danger" {
-  switch (status) {
-    case "in_review":
-      return "warning";
-    case "in_progress":
-      return "brand";
-    case "blocked":
-      return "danger";
-    case "done":
-      return "success";
-    default:
-      return "neutral";
-  }
-}
+export function WorkWorkspace({
+  createOpen,
+  onCreateOpenChange,
+}: {
+  createOpen: boolean;
+  onCreateOpenChange: (open: boolean) => void;
+}) {
+  const { client, data, openEmployeeDesk, refreshAll, pushToast } = useCompany();
 
-export function WorkWorkspace() {
-  const { client, data, refreshAll, pushToast } = useCompany();
-  const [query, setQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<WorkItem | null>(null);
-  const [branchDiff, setBranchDiff] = useState<string | null>(null);
-  const [confirmMerge, setConfirmMerge] = useState(false);
-  const [actionBusy, setActionBusy] = useState(false);
+  const [tab, setTab] = useState<WorkTab>("active");
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [assigneeId, setAssigneeId] = useState("ceo");
+  const [creating, setCreating] = useState(false);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return data.workItems.filter((item) => {
-      if (statusFilter !== "all" && item.status !== statusFilter) return false;
-      if (!q) return true;
-      return (
-        item.title.toLowerCase().includes(q) ||
-        item.work_id.toLowerCase().includes(q) ||
-        (item.assignee_id ?? "").toLowerCase().includes(q)
-      );
-    });
-  }, [data.workItems, query, statusFilter]);
+  const reviewItems = useMemo(
+    () => data.workItems.filter((w) => w.status === "in_review"),
+    [data.workItems],
+  );
+  const activeItems = useMemo(
+    () =>
+      data.workItems.filter(
+        (w) => w.status === "open" || w.status === "in_progress" || w.status === "blocked",
+      ),
+    [data.workItems],
+  );
+  const doneItems = useMemo(
+    () => data.workItems.filter((w) => w.status === "done" || w.status === "cancelled"),
+    [data.workItems],
+  );
 
-  const openDetail = async (item: WorkItem) => {
-    setSelectedId(item.work_id);
-    setConfirmMerge(false);
-    setBranchDiff(null);
-    if (!client) {
-      setDetail(item);
-      return;
-    }
+  const visibleWork = tab === "review" ? reviewItems : tab === "done" ? doneItems : activeItems;
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!client || !title.trim()) return;
+    setCreating(true);
     try {
-      const full = await client.callAction<WorkItem>("work.get", { work_id: item.work_id });
-      setDetail(full);
-      const branchLink = (full.links ?? []).find((l) => l.startsWith("work/"));
-      if (branchLink) {
-        const diffRes = await client.diffRepo("main", branchLink).catch(() => null);
-        if (diffRes) setBranchDiff(diffRes.diff || "(empty diff)");
-      }
-    } catch {
-      setDetail(item);
+      await client.callAction("work.create", {
+        title: title.trim(),
+        description: description.trim() || undefined,
+        assignee_id: assigneeId || undefined,
+        priority: 1,
+      });
+      setTitle("");
+      setDescription("");
+      onCreateOpenChange(false);
+      pushToast("Created work item and assigned to company backlog.");
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not create work item.");
+    } finally {
+      setCreating(false);
     }
   };
 
-  const branchName = (detail?.links ?? []).find((l) => l.startsWith("work/")) ?? null;
-
-  const handleBoardApprove = async () => {
-    if (!client || !detail) return;
-    setActionBusy(true);
+  const handleTransition = async (item: WorkItem, nextStatus: "done" | "open") => {
+    if (!client) return;
+    setUpdatingId(item.work_id);
     try {
-      if (branchName) {
-        await client.callAction("company.publish", {
-          mode: "merge",
-          branch: branchName,
-          work_id: detail.work_id,
-          title: `Board merge: ${detail.title}`,
+      if (nextStatus === "done") {
+        const { publishedBranch } = await approveWorkProposal(client, item);
+        pushToast(
+          publishedBranch
+            ? `Published ${publishedBranch} and approved "${item.title}".`
+            : `Approved "${item.title}".`,
+        );
+      } else {
+        await client.callAction("work.update", {
+          work_id: item.work_id,
+          expected_version: item.version,
+          status: nextStatus,
         });
+        pushToast(`Reopened "${item.title}".`);
       }
-      await client.callAction("work.update", {
-        work_id: detail.work_id,
-        expected_version: detail.version,
-        status: "done",
-      });
-      pushToast(`Approved and closed work item ${detail.work_id}.`);
-      setConfirmMerge(false);
       await refreshAll();
-      setDetail((prev) => (prev ? { ...prev, status: "done", version: prev.version + 1 } : null));
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Work approval failed.");
+      pushToast(err instanceof Error ? err.message : "Could not update work item.");
     } finally {
-      setActionBusy(false);
+      setUpdatingId(null);
     }
   };
 
   return (
-    <Stack gap={24}>
-      <div className="sd-page-head">
-        <PageHeader
-          eyebrow="Autonomous Delivery Board"
-          title="Work"
-          detail="Inspect task ownership, DAG blocker edges, and review diffs before approving Tier-3 or escalated work."
-        />
-        <Button size="compact" emphasis="soft" onClick={() => void refreshAll()}>
-          Refresh
-        </Button>
-      </div>
+    <div className="sd-stage-inner">
+      <Stack gap={16}>
+        <Inline justify="between" align="center" gap={12} wrap>
+          <SegmentedControl
+            label="Work filter"
+            value={tab}
+            onValueChange={(v) => setTab(v as WorkTab)}
+            options={[
+              { id: "active", label: `Active (${activeItems.length})` },
+              { id: "review", label: `Needs Approval (${reviewItems.length})` },
+              { id: "done", label: `Completed (${doneItems.length})` },
+              { id: "schedules", label: `Schedules (${data.timers.length})` },
+            ]}
+          />
+          <Text variant="help">
+            Autonomous work items and recurring routines tracked across the company.
+          </Text>
+        </Inline>
 
-      <FilterBar
-        label="Filter work items"
-        placeholder="Search by title, work ID, or assignee..."
-        query={query}
-        onQueryChange={setQuery}
+        {tab === "schedules" ? (
+          <Card title="Recurring Routines" description="Autonomous schedules executed without manual intervention.">
+            {data.timers.length === 0 ? (
+              <EmptyResult empty="No scheduled routines configured yet." />
+            ) : (
+              <List label="Scheduled routines" divided>
+                {data.timers.map((tm) => (
+                  <ListRow
+                    key={tm.timer_id}
+                    title={tm.label.replace(/[-_]+/g, " ")}
+                    description={`${humanActorName(tm.agent_id, data.agents)} · ${humanCron(tm.cron_expr)}`}
+                    leading={
+                      <AgentAvatar agent={avatarForAgent(tm.agent_id)} size={24} state="ready" />
+                    }
+                    trailing={
+                      <Badge tone="neutral" dot={false}>
+                        {tm.status}
+                      </Badge>
+                    }
+                    onActivate={() => openEmployeeDesk(tm.agent_id)}
+                  />
+                ))}
+              </List>
+            )}
+          </Card>
+        ) : (
+          <Card
+            title={
+              tab === "review"
+                ? "Awaiting Board Approval"
+                : tab === "done"
+                  ? "Completed Outcomes"
+                  : "Active Company Initiatives"
+            }
+          >
+            {visibleWork.length === 0 ? (
+              <EmptyResult empty="No work items in this queue." />
+            ) : (
+              <List label="Work items" divided>
+                {visibleWork.map((item) => {
+                  const st = humanWorkStatus(item.status);
+                  const assigneeName = humanActorName(item.assignee_id, data.agents);
+                  return (
+                    <ListRow
+                      key={item.work_id}
+                      title={item.title}
+                      description={
+                        item.description
+                          ? `${assigneeName} · ${item.description}`
+                          : `Assigned to ${assigneeName}`
+                      }
+                      leading={
+                        item.assignee_id ? (
+                          <AgentAvatar
+                            agent={avatarForAgent(item.assignee_id)}
+                            size={24}
+                            state={item.status === "in_progress" ? "working" : "ready"}
+                          />
+                        ) : undefined
+                      }
+                      trailing={
+                        <Badge tone={st.tone} dot={false}>
+                          {st.label}
+                        </Badge>
+                      }
+                      actions={
+                        item.status === "in_review" ? (
+                          <Inline gap={6}>
+                            <Button
+                              size="compact"
+                              emphasis="soft"
+                              disabled={updatingId === item.work_id}
+                              onClick={() => void handleTransition(item, "open")}
+                            >
+                              Request changes
+                            </Button>
+                            <Button
+                              size="compact"
+                              emphasis="filled"
+                              tone="brand"
+                              pending={updatingId === item.work_id}
+                              onClick={() => void handleTransition(item, "done")}
+                            >
+                              Approve
+                            </Button>
+                          </Inline>
+                        ) : item.assignee_id ? (
+                          <Button
+                            size="compact"
+                            emphasis="quiet"
+                            onClick={() => openEmployeeDesk(item.assignee_id!)}
+                          >
+                            Desk
+                          </Button>
+                        ) : undefined
+                      }
+                    />
+                  );
+                })}
+              </List>
+            )}
+          </Card>
+        )}
+      </Stack>
+
+      <Sheet
+        open={createOpen}
+        onOpenChange={onCreateOpenChange}
+        title="New work item"
+        description="Assign an initiative to your Executive Lead or a specialist employee."
       >
-        <Select
-          label="Status"
-          hiddenLabel
-          value={statusFilter}
-          onValueChange={setStatusFilter}
-          options={[
-            { id: "all", label: "All statuses" },
-            ...STATUS_ORDER.map((st) => ({ id: st, label: st.replace("_", " ") })),
-          ]}
-        />
-      </FilterBar>
-
-      <div className="sd-grid-two">
-        <Stack gap={16}>
-          {STATUS_ORDER.map((status) => {
-            const items = filtered.filter((w) => w.status === status);
-            if (statusFilter !== "all" && status !== statusFilter) return null;
-            if (items.length === 0 && statusFilter === "all") return null;
-            return (
-              <Card
-                key={status}
-                title={status.replace("_", " ").toUpperCase()}
-                density="compact"
-                headerAction={
-                  <Badge tone={toneForStatus(status)} dot={false}>
-                    {items.length}
-                  </Badge>
-                }
+        <form onSubmit={(e) => void handleCreate(e)}>
+          <Stack gap={16}>
+            <TextField
+              label="Outcome title"
+              placeholder="e.g. Prepare monthly Board summary"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              required
+            />
+            <Textarea
+              label="Context and acceptance criteria"
+              placeholder="Describe what done looks like..."
+              rows={4}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+            <Select
+              label="Owner"
+              value={assigneeId}
+              onValueChange={setAssigneeId}
+              options={data.agents.map((ag) => ({
+                id: ag.agent_id,
+                label: ag.display_name,
+              }))}
+            />
+            <ButtonGroup label="Create work actions" justify="end">
+              <Button
+                emphasis="quiet"
+                type="button"
+                onClick={() => onCreateOpenChange(false)}
               >
-                {items.length === 0 ? (
-                  <EmptyResult empty={`No ${status.replace("_", " ")} items.`} />
-                ) : (
-                  <List label={`${status} work items`} divided>
-                    {items.map((w) => (
-                      <ListRow
-                        key={w.work_id}
-                        title={w.title}
-                        description={`${w.work_id} · P${w.priority} · Assignee: ${w.assignee_id ?? "unassigned"}`}
-                        current={selectedId === w.work_id}
-                        trailing={<Badge tone={toneForStatus(w.status)}>{w.status}</Badge>}
-                        onActivate={() => void openDetail(w)}
-                      />
-                    ))}
-                  </List>
-                )}
-              </Card>
-            );
-          })}
-          {filtered.length === 0 && (
-            <Card title="Work Backlog">
-              <EmptyResult
-                query={query || undefined}
-                onClear={query ? () => setQuery("") : undefined}
-                empty="No work items recorded yet. Delegate objectives to @ceo from Overview."
-              />
-            </Card>
-          )}
-        </Stack>
-
-        <Card
-          title={detail ? detail.title : "Work Inspector"}
-          description={detail ? `${detail.work_id} · CAS version ${detail.version}` : "Select any work item to inspect blockers, links, and diffs."}
-          headerAction={
-            detail && <Badge tone={toneForStatus(detail.status)}>{detail.status}</Badge>
-          }
-        >
-          {!detail ? (
-            <EmptyResult empty="Choose a work item on the left to view full details." />
-          ) : (
-            <Stack gap={16}>
-              <RecordFacts
-                source="work_items"
-                asOf={`v${detail.version}`}
-                facts={[
-                  { id: "assignee", label: "Assignee", value: detail.assignee_id ?? "Unassigned" },
-                  { id: "reviewer", label: "Reviewer", value: detail.reviewer_id ?? "None" },
-                  { id: "priority", label: "Priority", value: `P${detail.priority}` },
-                  {
-                    id: "blockers",
-                    label: "Blocked by",
-                    value:
-                      detail.blocked_by && detail.blocked_by.length > 0
-                        ? detail.blocked_by.join(", ")
-                        : "None",
-                  },
-                ]}
-              />
-
-              {detail.description && (
-                <Text as="p" variant="body">
-                  {detail.description}
-                </Text>
-              )}
-
-              {branchDiff !== null && (
-                <Stack gap={6}>
-                  <Text variant="cap">Branch Diff ({branchName})</Text>
-                  <CodeBlock code={branchDiff} language="diff" />
-                </Stack>
-              )}
-
-              {detail.status === "in_review" && (
-                <div className="sd-decision-well">
-                  <Text variant="cap">Board Review Governance</Text>
-                  {!confirmMerge ? (
-                    <Inline justify="between" align="center" wrap gap={8}>
-                      <Text variant="help">
-                        {branchName
-                          ? `Approve and merge ${branchName} into main.`
-                          : "Approve review and mark this work item done."}
-                      </Text>
-                      <Button tone="brand" size="compact" onClick={() => setConfirmMerge(true)}>
-                        Approve &amp; close
-                      </Button>
-                    </Inline>
-                  ) : (
-                    <Stack gap={12}>
-                      <Notice tone="warning" title="Confirm Board merge & completion">
-                        This records an immutable Board approval and advances the item to done.
-                      </Notice>
-                      <Inline justify="end" gap={8}>
-                        <Button size="compact" emphasis="soft" onClick={() => setConfirmMerge(false)}>
-                          Cancel
-                        </Button>
-                        <Button
-                          size="compact"
-                          tone="brand"
-                          pending={actionBusy}
-                          pendingLabel="Approving"
-                          onClick={() => void handleBoardApprove()}
-                        >
-                          Confirm approval
-                        </Button>
-                      </Inline>
-                    </Stack>
-                  )}
-                </div>
-              )}
-            </Stack>
-          )}
-        </Card>
-      </div>
-    </Stack>
+                Cancel
+              </Button>
+              <Button
+                emphasis="filled"
+                tone="brand"
+                type="submit"
+                pending={creating}
+                disabled={!title.trim()}
+              >
+                Create work
+              </Button>
+            </ButtonGroup>
+          </Stack>
+        </form>
+      </Sheet>
+    </div>
   );
 }

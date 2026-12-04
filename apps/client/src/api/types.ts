@@ -1,10 +1,16 @@
 export type WorkspaceId =
-  | "overview"
-  | "channels"
+  | "company"
+  | "briefings"
   | "work"
-  | "team"
+  | "app"
   | "finance"
-  | "connectors";
+  | "repository"
+  | "system";
+
+export interface ActiveAppView {
+  connectorName: string;
+  viewId: string;
+}
 
 export type AppearanceMode = "light" | "dark";
 

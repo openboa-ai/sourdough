@@ -17,6 +17,7 @@ import {
 } from "../api/connection";
 import { subscribeAdminEvents, type SseConnectionState } from "../api/sse";
 import type {
+  ActiveAppView,
   AdminStatus,
   AgentItem,
   AppearanceMode,
@@ -28,8 +29,11 @@ import type {
   IncomeStatementReport,
   LedgerAccountItem,
   LedgerTxItem,
+  MessageItem,
   OutboxItem,
   PolicyItem,
+  RepoCommitItem,
+  RepoFileEntry,
   ShiftItem,
   SsePulseEvent,
   TimerItem,
@@ -44,10 +48,17 @@ export interface ToastNotice {
   message: string;
 }
 
+export interface DirectCeoPrefill {
+  contextLabel?: string;
+  initialText?: string;
+  urgent?: boolean;
+}
+
 export interface CompanyDataState {
   status: AdminStatus | null;
   agents: AgentItem[];
   channels: ChannelItem[];
+  channelMessages: Record<string, MessageItem[]>;
   workItems: WorkItem[];
   shifts: ShiftItem[];
   policies: PolicyItem[];
@@ -68,6 +79,8 @@ export interface CompanyDataState {
   outbox: OutboxItem[];
   auditEntries: AuditEntryItem[];
   configSnapshot: ConfigSnapshot | null;
+  repoFiles: RepoFileEntry[];
+  repoCommits: RepoCommitItem[];
   pulseEvents: SsePulseEvent[];
 }
 
@@ -75,6 +88,7 @@ const EMPTY_DATA: CompanyDataState = {
   status: null,
   agents: [],
   channels: [],
+  channelMessages: {},
   workItems: [],
   shifts: [],
   policies: [],
@@ -90,8 +104,47 @@ const EMPTY_DATA: CompanyDataState = {
   outbox: [],
   auditEntries: [],
   configSnapshot: null,
+  repoFiles: [],
+  repoCommits: [],
   pulseEvents: [],
 };
+
+const LAST_VISIT_KEY = "sourdough.link.lastVisitMs";
+
+function readLastVisit(): number | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.localStorage.getItem(LAST_VISIT_KEY);
+  const parsed = raw ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export async function approveWorkProposal(
+  client: SourdoughAdminClient,
+  item: WorkItem,
+): Promise<{ publishedBranch: string | null }> {
+  let links = item.links;
+  if (links === undefined) {
+    const full = await client
+      .callAction<WorkItem>("work.get", { work_id: item.work_id })
+      .catch(() => item);
+    links = full.links;
+  }
+  const branchName = (links ?? []).find((l) => l.startsWith("work/")) ?? null;
+  if (branchName) {
+    await client.callAction("company.publish", {
+      mode: "merge",
+      branch: branchName,
+      work_id: item.work_id,
+      title: `Board merge: ${item.title}`,
+    });
+  }
+  await client.callAction("work.update", {
+    work_id: item.work_id,
+    expected_version: item.version,
+    status: "done",
+  });
+  return { publishedBranch: branchName };
+}
 
 interface CompanyContextValue {
   baseUrl: string;
@@ -100,13 +153,33 @@ interface CompanyContextValue {
   connecting: boolean;
   connectionError: string | null;
   sseState: SseConnectionState;
+  lastSyncedAt: number | null;
+  lastVisitAt: number | null;
+  digestDismissed: boolean;
   appearance: AppearanceMode;
   workspace: WorkspaceId;
+  activeAppView: ActiveAppView | null;
   client: SourdoughAdminClient | null;
   data: CompanyDataState;
   loadingData: boolean;
   toasts: ToastNotice[];
+  directCeoOpen: boolean;
+  directCeoPrefill: DirectCeoPrefill | null;
+  connectAppOpen: boolean;
+  inspectedAgentId: string | null;
+  inspectedRepoPath: string | null;
   setWorkspace: (ws: WorkspaceId) => void;
+  openAppView: (connectorName: string, viewId: string) => void;
+  openDirectCeo: (prefill?: DirectCeoPrefill) => void;
+  closeDirectCeo: () => void;
+  openConnectApp: () => void;
+  closeConnectApp: () => void;
+  openEmployeeDesk: (agentId: string) => void;
+  closeEmployeeDesk: () => void;
+  openRepoFile: (path: string) => void;
+  clearInspectedRepoPath: () => void;
+  loadChannelMessages: (channelId: string) => Promise<MessageItem[]>;
+  dismissDigest: () => void;
   toggleAppearance: () => void;
   connect: (url: string, bearerToken: string) => Promise<boolean>;
   disconnect: () => void;
@@ -124,16 +197,95 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   const [connecting, setConnecting] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [sseState, setSseState] = useState<SseConnectionState>("disconnected");
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [lastVisitAt] = useState<number | null>(() => readLastVisit());
+  const [digestDismissed, setDigestDismissed] = useState(false);
   const [appearance, setAppearance] = useState<AppearanceMode>(() => loadAppearance());
-  const [workspace, setWorkspace] = useState<WorkspaceId>("overview");
+  const [workspace, setWorkspaceState] = useState<WorkspaceId>("company");
+  const [activeAppView, setActiveAppView] = useState<ActiveAppView | null>(null);
   const [data, setData] = useState<CompanyDataState>(EMPTY_DATA);
   const [loadingData, setLoadingData] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
+
+  // Global slide-over Sheets
+  const [directCeoOpen, setDirectCeoOpen] = useState(false);
+  const [directCeoPrefill, setDirectCeoPrefill] = useState<DirectCeoPrefill | null>(null);
+  const [connectAppOpen, setConnectAppOpen] = useState(false);
+  const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
+  const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
+  const loadedChannelIdsRef = useRef<Set<string>>(new Set());
 
   const client = useMemo(
     () => (connected ? new SourdoughAdminClient(baseUrl, token) : null),
     [connected, baseUrl, token],
   );
+
+  const setWorkspace = useCallback((ws: WorkspaceId) => {
+    setWorkspaceState(ws);
+    if (ws !== "app") {
+      setActiveAppView(null);
+    }
+  }, []);
+
+  const openAppView = useCallback((connectorName: string, viewId: string) => {
+    setActiveAppView({ connectorName, viewId });
+    setWorkspaceState("app");
+  }, []);
+
+  const openDirectCeo = useCallback((prefill?: DirectCeoPrefill) => {
+    setDirectCeoPrefill(prefill ?? null);
+    setDirectCeoOpen(true);
+  }, []);
+
+  const closeDirectCeo = useCallback(() => {
+    setDirectCeoOpen(false);
+    setDirectCeoPrefill(null);
+  }, []);
+
+  const openConnectApp = useCallback(() => setConnectAppOpen(true), []);
+  const closeConnectApp = useCallback(() => setConnectAppOpen(false), []);
+  const openEmployeeDesk = useCallback((agentId: string) => setInspectedAgentId(agentId), []);
+  const closeEmployeeDesk = useCallback(() => setInspectedAgentId(null), []);
+
+  const openRepoFile = useCallback((path: string) => {
+    setInspectedRepoPath(path);
+    setWorkspaceState("repository");
+  }, []);
+
+  const clearInspectedRepoPath = useCallback(() => {
+    setInspectedRepoPath(null);
+  }, []);
+
+  const loadChannelMessages = useCallback(
+    async (channelId: string): Promise<MessageItem[]> => {
+      if (!client || !channelId) return [];
+      loadedChannelIdsRef.current.add(channelId);
+      const res = await client
+        .callAction<{ messages: MessageItem[] }>("collab.read", {
+          channel_id: channelId,
+          mode: "history",
+          limit: 40,
+        })
+        .catch(() => ({ messages: [] }));
+      const messages = res.messages ?? [];
+      setData((prev) => ({
+        ...prev,
+        channelMessages: {
+          ...prev.channelMessages,
+          [channelId]: messages,
+        },
+      }));
+      return messages;
+    },
+    [client],
+  );
+
+  const dismissDigest = useCallback(() => {
+    setDigestDismissed(true);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(LAST_VISIT_KEY, String(Date.now()));
+    }
+  }, []);
 
   const pushToast = useCallback((message: string) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -167,6 +319,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           configSnapshot,
           pulseEvents: prev.pulseEvents,
         }));
+        setLastSyncedAt(Date.now());
         return;
       }
 
@@ -188,6 +341,8 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         outboxRes,
         auditRes,
         configRes,
+        repoFilesRes,
+        repoLogRes,
       ] = await Promise.all([
         api.callAction<{ agents: AgentItem[] }>("agent.list", { limit: 100 }),
         api.callAction<{ channels: ChannelItem[] }>("collab.list_channels", { limit: 100 }),
@@ -231,12 +386,37 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           entries: [],
         })),
         api.getConfig().catch(() => null),
+        api.listRepoFiles("main", "").catch(() => ({ files: [] })),
+        api.listRepoLog(20, "", "main").catch(() => ({ commits: [] })),
       ]);
+
+      const channels = channelsRes.channels ?? [];
+      const validChannelIds = new Set(channels.map((ch) => ch.channel_id));
+      const channelsToFetch = Array.from(
+        new Set([
+          ...channels.slice(0, 6).map((ch) => ch.channel_id),
+          ...Array.from(loadedChannelIdsRef.current).filter((id) => validChannelIds.has(id)),
+        ]),
+      );
+      const messageEntries = await Promise.all(
+        channelsToFetch.map(async (channelId) => {
+          const res = await api
+            .callAction<{ messages: MessageItem[] }>("collab.read", {
+              channel_id: channelId,
+              mode: "history",
+              limit: 40,
+            })
+            .catch(() => ({ messages: [] }));
+          return [channelId, res.messages ?? []] as const;
+        }),
+      );
+      const channelMessages: Record<string, MessageItem[]> = Object.fromEntries(messageEntries);
 
       setData((prev) => ({
         status,
         agents: agentsRes.agents ?? [],
-        channels: channelsRes.channels ?? [],
+        channels,
+        channelMessages,
         workItems: workRes.items ?? [],
         shifts: shiftsRes.shifts ?? [],
         policies: policiesRes.policies ?? [],
@@ -252,8 +432,11 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         outbox: outboxRes.outbox ?? [],
         auditEntries: auditRes.entries ?? [],
         configSnapshot: configRes,
+        repoFiles: repoFilesRes.files ?? [],
+        repoCommits: repoLogRes.commits ?? [],
         pulseEvents: prev.pulseEvents,
       }));
+      setLastSyncedAt(Date.now());
     } finally {
       setLoadingData(false);
     }
@@ -266,9 +449,9 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       if (err instanceof AdminApiError && err.status === 401) {
         setConnected(false);
-        setConnectionError("Admin bearer token rejected (HTTP 401). Re-enter credentials.");
+        setConnectionError("Session access ended (HTTP 401). Sign in again to continue.");
       } else {
-        pushToast(err instanceof Error ? err.message : "Failed to refresh Control Plane state.");
+        pushToast(err instanceof Error ? err.message : "Could not refresh company state.");
       }
     }
   }, [client, fetchSnapshot, pushToast]);
@@ -290,11 +473,11 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         if (err instanceof AdminApiError && err.status === 401) {
           setConnectionError(
-            "Authentication required (HTTP 401). Enter the configured SOURDOUGH_ADMIN_TOKEN.",
+            "Sign-in token required (HTTP 401). Enter your instance access token.",
           );
         } else {
           setConnectionError(
-            err instanceof Error ? err.message : "Could not reach Sourdough Control Plane.",
+            err instanceof Error ? err.message : "Could not reach the Sourdough server.",
           );
         }
         return false;
@@ -311,9 +494,10 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     setSseState("disconnected");
     setData(EMPTY_DATA);
     setConnectionError(null);
+    setActiveAppView(null);
+    setWorkspaceState("company");
   }, []);
 
-  // Auto-attach silently on first load if default loopback/origin server requires no token.
   const autoAttempted = useRef(false);
   useEffect(() => {
     if (autoAttempted.current) return;
@@ -326,12 +510,12 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         setConnected(true);
         await fetchSnapshot(probe);
       } catch {
-        // Stay on ConnectionScreen so the operator can pick target or supply bearer token.
+        // Stay on ConnectionScreen so the operator can choose target or enter token.
       }
     })();
   }, [baseUrl, fetchSnapshot]);
 
-  // Live SSE stream via streaming fetch() carrying Authorization: Bearer (never URL query tokens).
+  // Coalesced live SSE stream (200ms micro-batch to avoid layout thrashing)
   const debounceTimer = useRef<number | null>(null);
   useEffect(() => {
     if (!connected || !client) return;
@@ -352,7 +536,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         }
         debounceTimer.current = window.setTimeout(() => {
           void fetchSnapshot(client).catch(() => undefined);
-        }, 350);
+        }, 220);
       },
     });
     return () => {
@@ -372,13 +556,33 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       connecting,
       connectionError,
       sseState,
+      lastSyncedAt,
+      lastVisitAt,
+      digestDismissed,
       appearance,
       workspace,
+      activeAppView,
       client,
       data,
       loadingData,
       toasts,
+      directCeoOpen,
+      directCeoPrefill,
+      connectAppOpen,
+      inspectedAgentId,
+      inspectedRepoPath,
       setWorkspace,
+      openAppView,
+      openDirectCeo,
+      closeDirectCeo,
+      openConnectApp,
+      closeConnectApp,
+      openEmployeeDesk,
+      closeEmployeeDesk,
+      openRepoFile,
+      clearInspectedRepoPath,
+      loadChannelMessages,
+      dismissDigest,
       toggleAppearance,
       connect,
       disconnect,
@@ -393,12 +597,33 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       connecting,
       connectionError,
       sseState,
+      lastSyncedAt,
+      lastVisitAt,
+      digestDismissed,
       appearance,
       workspace,
+      activeAppView,
       client,
       data,
       loadingData,
       toasts,
+      directCeoOpen,
+      directCeoPrefill,
+      connectAppOpen,
+      inspectedAgentId,
+      inspectedRepoPath,
+      setWorkspace,
+      openAppView,
+      openDirectCeo,
+      closeDirectCeo,
+      openConnectApp,
+      closeConnectApp,
+      openEmployeeDesk,
+      closeEmployeeDesk,
+      openRepoFile,
+      clearInspectedRepoPath,
+      loadChannelMessages,
+      dismissDigest,
       toggleAppearance,
       connect,
       disconnect,
