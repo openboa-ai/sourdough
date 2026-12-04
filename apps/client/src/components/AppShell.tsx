@@ -217,7 +217,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       { id: "connect-app", label: "Connect external app", hint: "Attach a service with live views", icon: "plus" as IconName },
       { id: "pause-toggle", label: isPaused ? "Resume company operations" : "Pause company operations", hint: "Global safety control", icon: "sliders" as IconName },
       { id: "nav:company", label: "Company", hint: "Living organization & executive feed", icon: "home" as IconName },
-      { id: "nav:briefings", label: "Briefings", hint: "Executive reports, decisions & channels", icon: "chat" as IconName },
+      { id: "nav:briefings", label: "Briefings", hint: "Executive updates, decisions & outcomes", icon: "chat" as IconName },
       { id: "nav:work", label: "Work", hint: "Initiatives, approvals & routines", icon: "workflow" as IconName },
       { id: "nav:finance", label: "Finance", hint: "Cash, ledger & AI spend", icon: "chart" as IconName },
       { id: "nav:repository", label: "Repository", hint: "Company files, branches & restore", icon: "folder" as IconName },

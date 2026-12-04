@@ -89,14 +89,20 @@ function makeSeededFetch(options?: {
       return jsonResponse({
         briefings: [
           {
-            message_id: 1,
-            channel_id: "ch-gen",
-            channel_name: "general",
-            sender_id: "agent:ceo",
+            entry_id: 1,
+            work_id: "w-1",
+            work_title: "Publish Q1 operating cadence",
+            work_kind: "initiative",
+            work_status: "in_review",
+            health: "on_track",
+            outcome_status: "none",
+            entry_kind: "status_update",
+            author_id: "agent:ceo",
             body: "Charter reviewed and initial operating plan ready in CHARTER.md.",
-            mentions: [],
-            links: [],
+            links: ["CHARTER.md"],
+            meta: { health: "on_track", audience: "board" },
             created_at_ns: Date.now() * 1_000_000,
+            reply_count: 0,
             replies: [],
           },
         ],
@@ -277,50 +283,49 @@ function makeSeededFetch(options?: {
           },
         });
       }
-      if (parsed.action === "collab.list_channels") {
-        return jsonResponse({
-          ok: true,
-          action: "collab.list_channels",
-          data: {
-            channels: [{ channel_id: "ch-gen", name: "general", kind: "public", topic: "Briefings" }],
-          },
-        });
-      }
-      if (parsed.action === "collab.read") {
-        return jsonResponse({
-          ok: true,
-          action: "collab.read",
-          data: {
-            messages: [
-              {
-                message_id: 1,
-                channel_id: "ch-gen",
-                sender_id: "agent:ceo",
-                thread_root_id: null,
-                body: "Charter reviewed and initial operating plan ready in CHARTER.md.",
-                mentions: [],
-                links: [],
-                created_at_ns: Date.now() * 1_000_000,
-              },
-            ],
-          },
-        });
-      }
       if (parsed.action === "work.get") {
         return jsonResponse({
           ok: true,
           action: "work.get",
           data: {
             work_id: "w-1",
+            kind: "initiative",
             title: "Publish Q1 operating cadence",
             status: "in_review",
+            health: "on_track",
             priority: 1,
             assignee_id: "ceo",
             reviewer_id: "board:owner",
             version: 1,
             links: ["work/q1-cadence"],
             description: "Draft weekly executive review rhythm.",
+            expected_outcome: "Weekly reviews run with zero missed milestones.",
+            outcome_status: "none",
             dependents: ["w-2"],
+            open_elicitations: [],
+            entries: [
+              {
+                entry_id: 1,
+                work_id: "w-1",
+                author_id: "agent:ceo",
+                kind: "status_update",
+                reply_to_entry_id: null,
+                body: "Charter reviewed and initial operating plan ready in CHARTER.md.",
+                mentions: [],
+                links: [],
+                meta: { health: "on_track", audience: "board" },
+                created_at_ns: Date.now() * 1_000_000,
+              },
+            ],
+            execution_stats: {
+              shift_count: 2,
+              total_input_tokens: 3200,
+              total_cached_tokens: 1800,
+              total_output_tokens: 450,
+              total_api_cost_minor: 2500,
+              last_shift_id: "sh-1",
+              last_shift_at_ns: Date.now() * 1_000_000,
+            },
           },
         });
       }
@@ -332,8 +337,10 @@ function makeSeededFetch(options?: {
             items: [
               {
                 work_id: "w-1",
+                kind: "initiative",
                 title: "Publish Q1 operating cadence",
                 status: "in_review",
+                health: "on_track",
                 priority: 1,
                 assignee_id: "ceo",
                 reviewer_id: "board:owner",
@@ -341,9 +348,11 @@ function makeSeededFetch(options?: {
                 links: ["work/q1-cadence"],
                 description: "Draft weekly executive review rhythm.",
                 dependents: ["w-2"],
+                open_elicitations: [],
               },
               {
                 work_id: "w-peer-bare",
+                kind: "work",
                 title: "Internal Finance peer check",
                 status: "in_review",
                 priority: 2,
@@ -351,9 +360,11 @@ function makeSeededFetch(options?: {
                 reviewer_id: "ceo",
                 version: 1,
                 description: "Internal review handled autonomously by Executive Lead.",
+                open_elicitations: [],
               },
               {
                 work_id: "w-peer-prefixed",
+                kind: "work",
                 title: "Internal prefixed peer check",
                 status: "in_review",
                 priority: 2,
@@ -361,6 +372,7 @@ function makeSeededFetch(options?: {
                 reviewer_id: "agent:ceo",
                 version: 1,
                 description: "Internal review with agent prefix.",
+                open_elicitations: [],
               },
             ],
             next_cursor: null,
@@ -783,6 +795,207 @@ describe("Sourdough Board Client v3 production workflows", () => {
       String(url).endsWith("/v1/admin/events/stream"),
     );
     expect(sseCalls.length).toBe(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("posts closed-loop work.comment replies from Briefings and makes zero collab.* calls", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
+    });
+
+    // Reply directly on Executive Briefing card -> calls work.comment(work_id, reply_to_entry_id)
+    const replyInput = screen.getByPlaceholderText("Reply on this update...");
+    fireEvent.change(replyInput, { target: { value: "Looks solid — proceed with Q1 rollout." } });
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
+
+    await waitFor(() => {
+      const actionCalls = fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/v1/admin/actions/call"))
+        .map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { action: string; args?: Record<string, unknown> });
+      expect(actionCalls.some((c) => c.action.startsWith("collab."))).toBe(false);
+      const commentCall = actionCalls.find((c) => c.action === "work.comment");
+      expect(commentCall).toBeDefined();
+      expect(commentCall?.args).toMatchObject({
+        work_id: "w-1",
+        reply_to_entry_id: 1,
+        body: "Looks solid — proceed with Q1 rollout.",
+      });
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("answers Board elicitations inline, accepts Triage items, and records outcomes in Work inspector", async () => {
+    const baseFetch = makeSeededFetch({ bootstrapped: true });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v1/admin/actions/call")) {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+          action: string;
+          args?: Record<string, unknown>;
+        };
+        if (parsed.action === "work.list") {
+          return jsonResponse({
+            ok: true,
+            action: "work.list",
+            data: {
+              items: [
+                {
+                  work_id: "w-elicit",
+                  kind: "work",
+                  title: "Approve vendor contract",
+                  status: "needs_input",
+                  priority: 1,
+                  assignee_id: "ceo",
+                  reviewer_id: "board:owner",
+                  version: 2,
+                  open_elicitations: [
+                    {
+                      entry_id: 99,
+                      work_id: "w-elicit",
+                      author_id: "agent:ceo",
+                      kind: "elicitation",
+                      reply_to_entry_id: null,
+                      body: "Approve USD 5,000 annual vendor fee?",
+                      mentions: [],
+                      links: [],
+                      meta: { target_id: "board:owner", await_input: true, resolved: false },
+                      created_at_ns: Date.now() * 1_000_000,
+                    },
+                  ],
+                },
+                {
+                  work_id: "w-triage",
+                  kind: "work",
+                  title: "Reconciliation variance spike",
+                  status: "triage",
+                  priority: 1,
+                  assignee_id: "finance",
+                  reviewer_id: "ceo",
+                  version: 1,
+                  open_elicitations: [],
+                },
+                {
+                  work_id: "w-done",
+                  kind: "work",
+                  title: "Q1 outbound campaign",
+                  status: "done",
+                  priority: 2,
+                  assignee_id: "ceo",
+                  reviewer_id: "board:owner",
+                  version: 3,
+                  outcome_status: "pending",
+                  expected_outcome: "50 qualified demos",
+                  open_elicitations: [],
+                },
+              ],
+              next_cursor: null,
+            },
+          });
+        }
+        if (parsed.action === "work.get" && parsed.args?.work_id === "w-done") {
+          return jsonResponse({
+            ok: true,
+            action: "work.get",
+            data: {
+              work_id: "w-done",
+              kind: "work",
+              title: "Q1 outbound campaign",
+              status: "done",
+              priority: 2,
+              assignee_id: "ceo",
+              reviewer_id: "board:owner",
+              version: 3,
+              outcome_status: "pending",
+              expected_outcome: "50 qualified demos",
+              open_elicitations: [],
+              entries: [],
+              execution_stats: {
+                shift_count: 3,
+                total_input_tokens: 4000,
+                total_cached_tokens: 2000,
+                total_output_tokens: 500,
+                total_api_cost_minor: 1500,
+                last_shift_id: "sh-3",
+                last_shift_at_ns: Date.now() * 1_000_000,
+              },
+            },
+          });
+        }
+      }
+      return baseFetch(input, init);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // 1. Board elicitation surfaces on Company Home and answering calls work.comment(reply_to_entry_id=99)
+    await waitFor(() => {
+      expect(screen.getByText("Question awaiting input")).toBeInTheDocument();
+    });
+    const ansInput = screen.getByPlaceholderText(/Answer Executive Lead to resume work/i);
+    fireEvent.change(ansInput, { target: { value: "Approved up to USD 5,000." } });
+    fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+
+    await waitFor(() => {
+      const commentCall = fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/v1/admin/actions/call"))
+        .map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { action: string; args?: Record<string, unknown> })
+        .find((c) => c.action === "work.comment" && c.args?.reply_to_entry_id === 99);
+      expect(commentCall?.args).toMatchObject({
+        work_id: "w-elicit",
+        reply_to_entry_id: 99,
+        body: "Approved up to USD 5,000.",
+      });
+    });
+
+    // 2. Navigate to Work -> Triage -> Accept calls work.update(status="open")
+    fireEvent.click(screen.getByRole("button", { name: "Open work queue" }));
+    await waitFor(() => {
+      expect(screen.getByRole("radio", { name: /Triage \(1\)/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("radio", { name: /Triage \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Accept" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await waitFor(() => {
+      const acceptCall = fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/v1/admin/actions/call"))
+        .map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { action: string; args?: Record<string, unknown> })
+        .find((c) => c.action === "work.update" && c.args?.work_id === "w-triage");
+      expect(acceptCall?.args).toMatchObject({ status: "open", expected_version: 1 });
+    });
+
+    // 3. Outcomes & Done -> Inspect -> Record outcome calls work.record_outcome
+    fireEvent.click(screen.getByRole("radio", { name: /Outcomes & Done \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Outcome" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Outcome" }));
+    await waitFor(() => {
+      expect(screen.getByText(/4,500 tokens/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Record outcome" }));
+    fireEvent.change(screen.getByLabelText("Observed business outcome"), {
+      target: { value: "Delivered 62 qualified demos." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save outcome" }));
+    await waitFor(() => {
+      const outcomeCall = fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/v1/admin/actions/call"))
+        .map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { action: string; args?: Record<string, unknown> })
+        .find((c) => c.action === "work.record_outcome");
+      expect(outcomeCall?.args).toMatchObject({
+        work_id: "w-done",
+        verdict: "met",
+        summary: "Delivered 62 qualified demos.",
+      });
+    });
     vi.unstubAllGlobals();
   });
 });

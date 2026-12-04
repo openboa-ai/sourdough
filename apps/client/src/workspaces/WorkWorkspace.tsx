@@ -20,18 +20,22 @@ import {
 } from "@openboa/yogurt";
 import type { WorkItem } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
+import { WorkDetailSheet } from "../components/WorkDetailSheet";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
   avatarPropsForAgent,
+  hasBoardOpenElicitation,
   humanActorName,
   humanCron,
+  humanOutcomeStatus,
+  humanWorkHealth,
   humanWorkStatus,
   isBoardEscalatedWork,
   isInternalPeerReview,
 } from "../state/format";
 
-type WorkTab = "review" | "exceptions" | "active" | "done" | "schedules";
+type WorkTab = "decisions" | "triage" | "active" | "done" | "schedules";
 
 export function WorkWorkspace({
   createOpen,
@@ -51,12 +55,15 @@ export function WorkWorkspace({
   } = useCompany();
 
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
-  const reviewItems = useMemo(
-    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
+  const decisionItems = useMemo(
+    () =>
+      data.workItems.filter(
+        (w) => isBoardEscalatedWork(w, data.agents) || hasBoardOpenElicitation(w),
+      ),
     [data.workItems, data.agents],
   );
-  const exceptionItems = useMemo(
-    () => data.workItems.filter((w) => w.status === "blocked"),
+  const triageItems = useMemo(
+    () => data.workItems.filter((w) => w.status === "triage"),
     [data.workItems],
   );
   const activeItems = useMemo(
@@ -65,6 +72,8 @@ export function WorkWorkspace({
         (w) =>
           w.status === "open" ||
           w.status === "in_progress" ||
+          w.status === "blocked" ||
+          (w.status === "needs_input" && !hasBoardOpenElicitation(w)) ||
           isInternalPeerReview(w, data.agents),
       ),
     [data.workItems, data.agents],
@@ -74,24 +83,26 @@ export function WorkWorkspace({
     [data.workItems],
   );
 
-  // Default to Needs Approval if escalations exist, else Exceptions if blocked, else Active (Q2)
   const [tab, setTab] = useState<WorkTab>(() =>
-    reviewItems.length > 0 ? "review" : exceptionItems.length > 0 ? "exceptions" : "active",
+    decisionItems.length > 0 ? "decisions" : triageItems.length > 0 ? "triage" : "active",
   );
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [expectedOutcome, setExpectedOutcome] = useState("");
+  const [kind, setKind] = useState<"initiative" | "work">("initiative");
   const [assigneeId, setAssigneeId] = useState("ceo");
   const [creating, setCreating] = useState(false);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [feedbackId, setFeedbackId] = useState<string | null>(null);
   const [feedbackText, setFeedbackText] = useState("");
   const [pendingApproveItem, setPendingApproveItem] = useState<WorkItem | null>(null);
+  const [inspectedWorkId, setInspectedWorkId] = useState<string | null>(null);
 
   const visibleWork =
-    tab === "review"
-      ? reviewItems
-      : tab === "exceptions"
-        ? exceptionItems
+    tab === "decisions"
+      ? decisionItems
+      : tab === "triage"
+        ? triageItems
         : tab === "done"
           ? doneItems
           : activeItems;
@@ -107,22 +118,48 @@ export function WorkWorkspace({
     setCreating(true);
     try {
       await client.callAction("work.create", {
+        kind,
         title: title.trim(),
         description: description.trim() || undefined,
+        expected_outcome: expectedOutcome.trim() || undefined,
         assignee_id: assigneeId || "ceo",
         reviewer_id: "board:owner",
         priority: 1,
       });
       setTitle("");
       setDescription("");
+      setExpectedOutcome("");
+      setKind("initiative");
       setAssigneeId("ceo");
       onCreateOpenChange(false);
-      pushToast(`Delegated goal to ${humanActorName(assigneeId || "ceo", data.agents)}.`);
+      pushToast(`Delegated ${kind} to ${humanActorName(assigneeId || "ceo", data.agents)}.`);
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not create work item.");
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleTriageDecision = async (item: WorkItem, nextStatus: "open" | "cancelled") => {
+    if (!client) return;
+    setUpdatingId(item.work_id);
+    try {
+      await client.callAction("work.update", {
+        work_id: item.work_id,
+        expected_version: item.version,
+        status: nextStatus,
+      });
+      pushToast(
+        nextStatus === "open"
+          ? `Accepted "${item.title}" into active work.`
+          : `Declined "${item.title}".`,
+      );
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not update triage item.");
+    } finally {
+      setUpdatingId(null);
     }
   };
 
@@ -174,11 +211,11 @@ export function WorkWorkspace({
             value={tab}
             onValueChange={(v) => setTab(v as WorkTab)}
             options={[
-              { id: "review", label: `Needs Approval (${reviewItems.length})` },
-              { id: "exceptions", label: `Exceptions (${exceptionItems.length})` },
-              { id: "active", label: `Active (${activeItems.length})` },
-              { id: "done", label: `Completed (${doneItems.length})` },
-              { id: "schedules", label: `Schedules (${data.timers.length})` },
+              { id: "decisions", label: `Needs Decision (${decisionItems.length})` },
+              { id: "triage", label: `Triage (${triageItems.length})` },
+              { id: "active", label: `Initiatives & Active (${activeItems.length})` },
+              { id: "done", label: `Outcomes & Done (${doneItems.length})` },
+              { id: "schedules", label: `Routines (${data.timers.length})` },
             ]}
           />
         </Inline>
@@ -186,7 +223,7 @@ export function WorkWorkspace({
         {tab === "schedules" ? (
           <Card
             title="Recurring Routines"
-            description="Autonomous schedules executed without manual intervention."
+            description="Exception-based schedules executed autonomously without generating routine tickets."
           >
             {data.timers.length === 0 ? (
               <EmptyResult empty="No scheduled routines configured yet." />
@@ -218,13 +255,13 @@ export function WorkWorkspace({
         ) : (
           <Card
             title={
-              tab === "review"
-                ? "Awaiting Board Approval"
-                : tab === "exceptions"
-                  ? "Blocked & Exception Work"
+              tab === "decisions"
+                ? "Awaiting Board Decision"
+                : tab === "triage"
+                  ? "Triage Intake"
                   : tab === "done"
-                    ? "Completed Outcomes"
-                    : "Active Company Initiatives"
+                    ? "Completed Work & Outcomes"
+                    : "Initiatives & Active Work"
             }
           >
             {visibleWork.length === 0 ? (
@@ -235,22 +272,36 @@ export function WorkWorkspace({
                   {visibleWork.map((item) => {
                     const isPeerReview = isInternalPeerReview(item, data.agents);
                     const isBoardReview = isBoardEscalatedWork(item, data.agents);
-                    const st = isPeerReview
-                      ? { label: "Peer review", tone: "neutral" as const }
-                      : humanWorkStatus(item.status);
+                    const isBoardElicit = hasBoardOpenElicitation(item);
+                    const healthBadge = humanWorkHealth(item.health);
+                    const outcomeBadge = humanOutcomeStatus(item.outcome_status);
+                    const st = isBoardElicit
+                      ? { label: "Question for Board", tone: "warning" as const }
+                      : isPeerReview
+                        ? { label: "Peer review", tone: "neutral" as const }
+                        : tab === "done" && outcomeBadge
+                          ? outcomeBadge
+                          : item.kind === "initiative" && healthBadge
+                            ? healthBadge
+                            : humanWorkStatus(item.status);
                     const assigneeName = humanActorName(item.assignee_id, data.agents);
                     const reviewerName = item.reviewer_id
                       ? humanActorName(item.reviewer_id, data.agents)
                       : null;
-                    const parentTitle = item.parent_id
-                      ? workById.get(item.parent_id)?.title ?? item.parent_id
-                      : null;
+                    const parentTitle =
+                      item.parent_title ??
+                      (item.parent_id ? workById.get(item.parent_id)?.title ?? item.parent_id : null);
                     const blockersCount = item.blocked_by_count ?? item.blocked_by?.length ?? 0;
                     const depsCount = item.dependents?.length ?? 0;
+                    const children = item.children ?? [];
+                    const doneChildren = children.filter((c) => c.status === "done").length;
                     const dagParts: string[] = [];
-                    if (parentTitle) dagParts.push(`Goal: ${parentTitle}`);
+                    if (item.kind === "initiative") dagParts.push("Initiative");
+                    if (parentTitle) dagParts.push(`Under ${parentTitle}`);
+                    if (children.length > 0) dagParts.push(`${doneChildren}/${children.length} done`);
                     if (blockersCount > 0) dagParts.push(`Blocked by ${blockersCount}`);
                     if (depsCount > 0) dagParts.push(`Unblocks ${depsCount}`);
+                    if ((item.follows_up ?? []).length > 0) dagParts.push("Follow-up");
                     const dagSuffix = dagParts.length > 0 ? ` · ${dagParts.join(" · ")}` : "";
 
                     return (
@@ -258,11 +309,13 @@ export function WorkWorkspace({
                         <ListRow
                           title={item.title}
                           description={
-                            (isPeerReview && reviewerName
-                              ? `${assigneeName} → ${reviewerName} (autonomous peer review)`
-                              : item.description
-                                ? `${assigneeName} · ${item.description}`
-                                : `Owned by ${assigneeName}`) + dagSuffix
+                            (item.outcome_summary
+                              ? `${assigneeName} · ${item.outcome_summary}`
+                              : isPeerReview && reviewerName
+                                ? `${assigneeName} → ${reviewerName} (autonomous peer review)`
+                                : item.description
+                                  ? `${assigneeName} · ${item.description}`
+                                  : `Owned by ${assigneeName}`) + dagSuffix
                           }
                           leading={
                             item.assignee_id ? (
@@ -278,8 +331,29 @@ export function WorkWorkspace({
                               {st.label}
                             </Badge>
                           }
+                          onActivate={() => setInspectedWorkId(item.work_id)}
                           actions={
-                            isBoardReview ? (
+                            item.status === "triage" ? (
+                              <Inline gap={6}>
+                                <Button
+                                  size="compact"
+                                  emphasis="quiet"
+                                  disabled={updatingId === item.work_id}
+                                  onClick={() => void handleTriageDecision(item, "cancelled")}
+                                >
+                                  Decline
+                                </Button>
+                                <Button
+                                  size="compact"
+                                  emphasis="filled"
+                                  tone="brand"
+                                  pending={updatingId === item.work_id}
+                                  onClick={() => void handleTriageDecision(item, "open")}
+                                >
+                                  Accept
+                                </Button>
+                              </Inline>
+                            ) : isBoardReview ? (
                               <Inline gap={6}>
                                 <Button
                                   size="compact"
@@ -311,19 +385,22 @@ export function WorkWorkspace({
                                   Approve
                                 </Button>
                               </Inline>
-                            ) : item.assignee_id ? (
+                            ) : (
                               <Button
                                 size="compact"
                                 emphasis="quiet"
-                                onClick={() => openEmployeeDesk(item.assignee_id!)}
+                                onClick={() => setInspectedWorkId(item.work_id)}
                               >
-                                Desk
+                                {isBoardElicit ? "Answer" : tab === "done" ? "Outcome" : "Inspect"}
                               </Button>
-                            ) : undefined
+                            )
                           }
                         />
                         {feedbackId === item.work_id && (
-                          <div className="sd-inline-comment-form" style={{ padding: "8px 16px 12px" }}>
+                          <div
+                            className="sd-inline-comment-form"
+                            style={{ padding: "8px 16px 12px" }}
+                          >
                             <TextField
                               label="Revision feedback"
                               hiddenLabel
@@ -361,16 +438,27 @@ export function WorkWorkspace({
         )}
       </Stack>
 
+      <WorkDetailSheet workId={inspectedWorkId} onClose={() => setInspectedWorkId(null)} />
+
       <Sheet
         open={createOpen}
         onOpenChange={onCreateOpenChange}
-        title="Delegate company goal"
-        description="Assign an objective to your Executive Lead, who breaks it into sub-tasks across your autonomous specialists."
+        title="Delegate company initiative"
+        description="Assign an objective with a measurable expected outcome to your Executive Lead, who decomposes it across autonomous specialists."
       >
         <form onSubmit={(e) => void handleCreate(e)}>
           <Stack gap={16}>
+            <Select
+              label="Work type"
+              value={kind}
+              onValueChange={(v) => setKind(v as "initiative" | "work")}
+              options={[
+                { id: "initiative", label: "Initiative (multi-step goal)" },
+                { id: "work", label: "Work item (single deliverable)" },
+              ]}
+            />
             <TextField
-              label="Outcome title"
+              label="Title"
               placeholder="e.g. Prepare quarterly Board operating review"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
@@ -379,15 +467,22 @@ export function WorkWorkspace({
             <Textarea
               label="Context and acceptance criteria"
               placeholder="Describe what done looks like..."
-              rows={4}
+              rows={3}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
+            />
+            <TextField
+              label="Expected business outcome (optional)"
+              placeholder="e.g. Verified trial balance and >= 95% reconciliation coverage"
+              value={expectedOutcome}
+              onChange={(e) => setExpectedOutcome(e.target.value)}
             />
             <div className="sd-override-box">
               <DisclosureRow label="Emergency Board override (assign directly to a specialist)">
                 <Stack gap={8}>
                   <Text variant="help">
-                    By default, new goals are owned by your Executive Lead (`ceo`). Expand only to route a task directly to a specialist.
+                    By default, new goals are owned by your Executive Lead (`ceo`). Expand only to
+                    route a task directly to a specialist.
                   </Text>
                   <Select
                     label="Direct owner override"
@@ -402,11 +497,7 @@ export function WorkWorkspace({
               </DisclosureRow>
             </div>
             <ButtonGroup label="Create work actions" justify="end">
-              <Button
-                emphasis="quiet"
-                type="button"
-                onClick={() => onCreateOpenChange(false)}
-              >
+              <Button emphasis="quiet" type="button" onClick={() => onCreateOpenChange(false)}>
                 Cancel
               </Button>
               <Button
@@ -416,7 +507,7 @@ export function WorkWorkspace({
                 pending={creating}
                 disabled={!title.trim()}
               >
-                {assigneeId === "ceo" ? "Delegate goal to CEO" : "Create override task"}
+                {assigneeId === "ceo" ? "Delegate to CEO" : "Create override task"}
               </Button>
             </ButtonGroup>
           </Stack>

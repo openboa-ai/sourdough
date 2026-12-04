@@ -1,6 +1,6 @@
 # Work-Centric Unified Collaboration, Elicitation & Post-Outcome Learning Specification
 
-Document Class: **Normative Change Specification** · Status: **In Implementation (PR 1 Backend Complete; PR 2 Client & Master Docs Pending)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](../../intent.md) · [System Specification (`SPEC.md`)](../../SPEC.md) · [Core OS Zero-Base Design](../core-os-design.md) · [Agent Internal Architecture](../agent-design.md) · [Shift Execution Protocol](../shift-protocol.md) · [Agent Interface & Admin API](../interface-design.md) · [Board Client UI](../client-design.md) · [AI-Native SDLC & Evals](../eval-design.md) · [Autonomous Runtime Architecture](../autonomous-runtime-architecture/spec.md) · [Implementation Architecture](../implementation-architecture.md) · [Code Standards](../code-standards.md) · [Delivery Lifecycle](../lifecycle.md)
+Document Class: **Normative Change Specification** · Status: **Verified (PR #269 Backend + PR 2 Client, Canonical Docs & Live `gpt-6-luna` Rehearsal Complete)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](../../intent.md) · [System Specification (`SPEC.md`)](../../SPEC.md) · [Core OS Zero-Base Design](../core-os-design.md) · [Agent Internal Architecture](../agent-design.md) · [Shift Execution Protocol](../shift-protocol.md) · [Agent Interface & Admin API](../interface-design.md) · [Board Client UI](../client-design.md) · [AI-Native SDLC & Evals](../eval-design.md) · [Autonomous Runtime Architecture](../autonomous-runtime-architecture/spec.md) · [Implementation Architecture](../implementation-architecture.md) · [Code Standards](../code-standards.md) · [Delivery Lifecycle](../lifecycle.md)
 
 ---
 
@@ -48,7 +48,7 @@ This specification MUST NOT violate any locked architectural boundary in [SPEC.m
      - Rejects self-elicitation and validates `target_id` is an active employee or `board:*`.
      - Executes a **Plane 1 DFS mutual-wait cycle check** across all active `needs_input` `WorkItem`s (`assignee_id -> open elicitation target_id`), failing closed (`409 precondition_failed`) on any direct or transitive mutual-wait cycle (`A -> B -> A`).
      - Persists `work_entries(kind="elicitation", meta_json={"target_id": ..., "await_input": ..., "question_schema": ..., "resolved": false, "resolved_by_entry_id": null})`.
-     - If `await_input=true`, `actor` matches `assignee_id`, and `work.status == "in_progress"`, transitions `work_items.status` to `needs_input` (incrementing `version`).
+     - If `await_input=true`, `actor` matches `assignee_id`, and `work.status IN ('open', 'in_progress')`, transitions `work_items.status` to `needs_input` (incrementing `version`).
      - Publishes `work.input_requested` (`priority = 1`, `target_ids = (target_id,)` if active agent, else `()` for Board SSE/notification).
   2. Replying via `work.comment(work_id=..., reply_to_entry_id=<elicitation_id>, body=...)` atomically:
      - Validates single-level reply semantics on the same `work_id`.
@@ -116,7 +116,7 @@ This specification MUST NOT violate any locked architectural boundary in [SPEC.m
 - `REQ-WRK-01`: Core schema holds exactly `18` tables (`channels`/`channel_members`/`messages`/`work_dependencies` deleted) via clean Alembic `0004_work_centric_os`.
 - `REQ-WRK-02`: Shallow `kind` (`initiative`|`work`) and `parent_id` depth `<= 3` enforced fail-closed (`422`).
 - `REQ-WRK-03`: `work_relations` enforces DFS acyclicity on `blocks` and `follows_up` and emits `work.unblocked` once per resolved blocker.
-- `REQ-WRK-04`: `elicitation` transitions `in_progress -> needs_input`, blocks transitive mutual-wait cycles (`409`), and resumes `needs_input -> in_progress` atomically on reply.
+- `REQ-WRK-04`: `elicitation` transitions `open`/`in_progress -> needs_input`, blocks transitive mutual-wait cycles (`409`), and resumes `needs_input -> in_progress` atomically on reply.
 - `REQ-WRK-05`: `review_feedback` writes typed `work_entries` with SHA-256 `body_hash` (zero channel dependency, zero prose-prefix parsing) and triggers `max_review_rounds` / repeated-hash escalation with `work_entries(kind="escalation")`.
 - `REQ-WRK-06`: Plane 2 `sd verify --work-id <id> --post-thread` posts structured `work.comment(kind="verification")` receipts.
 - `REQ-WRK-07`: `work.record_outcome` atomically persists `outcome`, updates `outcome_status`/`outcome_summary`, cancels pending `outcome-review` timer, spawns `follow_ups` with `follows_up` relation, and enforces the anti-storm wake rule.

@@ -33,7 +33,7 @@ sourdough/
 │   │   ├── errors.py                     # Typed SourdoughError domain exception hierarchy & 11 canonical action error codes
 │   │   ├── scrubbing.py                  # Shared secret redaction processor (scrub_text / scrub_value — decoupled from SecretStore backends)
 │   │   ├── telemetry.py                  # OpenTelemetry API/SDK (OTLP + gen_ai.* SemConv) & structlog JSON bootstrap wired to scrubbing.py
-│   │   └── storage/                      # Port 3 Impl: SQLAlchemy 2.0 Core + Alembic migrations (20 Core tables; SQLite WAL | PostgreSQL; WriterLease flock)
+│   │   └── storage/                      # Port 3 Impl: SQLAlchemy 2.0 Core + Alembic migrations (18 Core tables; SQLite WAL | PostgreSQL; WriterLease flock)
 │   ├── sdk/                              # Plane 2 Agent-Native Toolkit (stdlib-only; zero Plane 1/DB imports; installed inside sourdough-agent OCI image)
 │   │   ├── cli.py                        # `sd` binary (`sd actions`, `sd describe`, `sd call --json|--file|--stdin --dry-run --fields`; pure JSON stdout)
 │   │   └── client.py                     # `sourdough_client` (~50-line stdlib HTTP client for Native Python Code Mode)
@@ -61,11 +61,11 @@ sourdough/
 │   │   ├── audit.py                      # Append-only security & governance AuditService (audit_log + W3C trace_id correlation)
 │   │   ├── events/                       # EventRouter (above Port 5 EventTransport: event_subscriptions, loop_depth, rate-limit, idempotent inbox)
 │   │   ├── scheduler/                    # TimerScheduler (croniter), InboxCoordinator (single-shift lock & batching), ShiftTracker
-│   │   ├── gateway.py                    # ActionGateway (ActionDispatcher impl: Pause -> Policy -> Tool-Repeat Guard -> 27 Core actions or ConnectorService, fuzzy hints)
-│   │   ├── handlers/                     # Focused domain action handler modules (27 workflow-consolidated actions; zero monolithic god-files)
+│   │   ├── gateway.py                    # ActionGateway (ActionDispatcher impl: Pause -> Policy -> Tool-Repeat Guard -> 25 Core actions or ConnectorService, fuzzy hints)
+│   │   ├── handlers/                     # Focused domain action handler modules (25 workflow-consolidated actions; zero monolithic god-files)
 │   │   ├── connectors/                   # ConnectorService (atomic resolve-and-pin SSRF HttpClient, OAuth 2.1, connector_outbox + request_hash, webhooks, bounded LRU+TTL Read-Through cache, untrusted_external framing)
 │   │   ├── dispatcher.py                 # Async shift dispatcher invoking ShiftRunner Protocol + Startup Reconciliation
-│   │   ├── collab/                       # Domain-Neutral Collaboration Layer (channels, channel_members, messages, work_items, work_dependencies)
+│   │   ├── collab/                       # Work-Centric Collaboration Layer (work_items, work_entries, work_relations, elicitation, outcomes, PublishCoordinator)
 │   │   ├── ledger/                       # Corporate General Ledger & AI Usage (ledger_accounts, ledger_transactions, ledger_entries, usage_records, settlement schema)
 │   │   └── admin/                        # AdminHandler impl (RFC 9457, SSE stream, bootstrap/export, config.get/patch, Board action reuse, projections)
 │   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations (mcp.py [extra mcp, SHA-256 pinning], http_webhook.py [lean <=150 LOC], custom adapters)

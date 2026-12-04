@@ -48,7 +48,11 @@ export function DirectCeoSheet() {
   // Closed-loop directive execution status (Queued -> Working -> Done / Failed)
   const recentDirectives = useMemo(() => {
     return data.inboxItems
-      .filter((i) => i.agent_id === ceoId && (i.topic === "board.steer" || i.topic === "work.created"))
+      .filter(
+        (i) =>
+          i.agent_id === ceoId &&
+          (i.topic === "board.steer" || i.topic === "work.assigned" || i.topic === "work.created"),
+      )
       .slice(0, 4);
   }, [data.inboxItems, ceoId]);
 
@@ -70,18 +74,19 @@ export function DirectCeoSheet() {
 
     setSending(true);
     try {
-      // Single-wake invariant (Q2): either create durable CEO goal (work.created wakes CEO once)
+      // Single-wake invariant (Q2): either create durable CEO initiative (work.assigned wakes CEO once)
       // OR send board.steer — never double-waking!
       if (createGoal && !urgentInterrupt) {
         const title = goalTitle.trim() || trimmed.slice(0, 72);
         await client.callAction("work.create", {
+          kind: "initiative",
           title,
           description: trimmed,
           assignee_id: ceoId,
           reviewer_id: "board:owner",
           priority: 1,
         });
-        pushToast(`Delegated goal "${title}" to ${ceoAgent?.display_name ?? "Executive Lead"}.`);
+        pushToast(`Delegated initiative "${title}" to ${ceoAgent?.display_name ?? "Executive Lead"}.`);
       } else {
         const mode = urgentInterrupt ? "interrupt_redirect" : "follow_up";
         const res = await client.steerAgent(ceoId, mode, body);
@@ -230,7 +235,11 @@ export function DirectCeoSheet() {
                     return (
                       <ListRow
                         key={it.item_id}
-                        title={it.topic === "work.created" ? "Delegated goal" : "Executive directive"}
+                        title={
+                          it.topic === "work.assigned" || it.topic === "work.created"
+                            ? "Delegated initiative"
+                            : "Executive directive"
+                        }
                         description={
                           it.last_error
                             ? `Error: ${it.last_error}`

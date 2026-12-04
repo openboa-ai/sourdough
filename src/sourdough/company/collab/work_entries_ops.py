@@ -424,7 +424,7 @@ def execute_add_entry(
     if (
         req.kind == "elicitation"
         and bool(meta.get("await_input", True))
-        and work.status == "in_progress"
+        and work.status in ("open", "in_progress")
         and actor_clean is not None
         and actor_clean == work.assignee_id
     ):

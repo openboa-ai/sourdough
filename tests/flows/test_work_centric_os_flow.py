@@ -260,6 +260,47 @@ async def _create_and_claim(board: WorkBoardService, title: str, assignee: str) 
     return claimed
 
 
+async def test_open_work_elicitation_pauses_and_auto_resumes(tmp_path: pathlib.Path) -> None:
+    """REQ-WRK-04: assigned 'open' work item also transitions open -> needs_input -> in_progress."""
+    clock = _MutableClock()
+    state = SqlStateStore.from_data_dir(tmp_path / "db")
+    transport = FakeEventTransport()
+    try:
+        _seed_agents(state, "ceo", "alpha")
+        board = WorkBoardService(state=state, transport=transport, clock=clock)
+        w_open, _ = await board.create_item(
+            CreateWorkInput(
+                title="Assigned Open Elicit",
+                created_by="agent:ceo",
+                assignee_id="alpha",
+            )
+        )
+        assert w_open.status == "open"
+        el_open = await board.add_entry(
+            AddWorkEntryInput(
+                work_id=w_open.work_id,
+                author_id="agent:alpha",
+                kind="elicitation",
+                target_id="ceo",
+                body="Confirm reporting tag before starting?",
+            )
+        )
+        assert el_open.work.status == "needs_input"
+        ans_open = await board.add_entry(
+            AddWorkEntryInput(
+                work_id=w_open.work_id,
+                author_id="agent:ceo",
+                kind="comment",
+                reply_to_entry_id=el_open.entry.entry_id,
+                body="Confirmed: tag Q4.",
+            )
+        )
+        assert ans_open.work.status == "in_progress"
+        assert ans_open.resolved_elicitation_id == el_open.entry.entry_id
+    finally:
+        state.close()
+
+
 async def test_elicitation_needs_input_auto_resume_deadlock_and_watchdog(
     tmp_path: pathlib.Path,
 ) -> None:
