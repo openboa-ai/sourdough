@@ -17,12 +17,14 @@ from sourdough.company import (
     AdminAuditDeps,
     AdminEventHub,
     AdminHandlerDeps,
+    AdminProductionDeps,
     AgentService,
     AgentServiceHooks,
     AuditService,
     BootstrapDeps,
     CompanyAdminAuditOps,
     CompanyAdminHandler,
+    CompanyAdminProductionOps,
     CompanyDispatcher,
     ConnectorService,
     ConnectorServiceHooks,
@@ -262,6 +264,7 @@ def build_control_plane(
             messenger=messenger,
             work_board=work_board,
             timers=timer_scheduler,
+            transport=events,
         )
     )
     gateway = ActionGateway(
@@ -294,6 +297,7 @@ def build_control_plane(
         tokens=tokens,
         hooks=DispatcherHooks(
             pause_guard=pause,
+            transport=events,
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
         ),
@@ -328,6 +332,10 @@ def build_control_plane(
                 audit=audit,
             ),
             event_hub=event_hub,
+            transport=events,
+            sandbox_health_fn=sandbox.is_available,
+            events_backend_name=cfg.events.transport,
+            sandbox_backend_name=cfg.sandbox.runtime,
         )
     )
     admin_audit = CompanyAdminAuditOps(
@@ -337,8 +345,22 @@ def build_control_plane(
             transport=events,
             sessions=sessions,
             audit=audit,
+            pause_guard=pause,
             revoke_shift_token=tokens.revoke_shift,
             interrupt_shift=runner.interrupt_shift,
+        )
+    )
+    admin_prod = CompanyAdminProductionOps(
+        AdminProductionDeps(
+            state=state,
+            repo=repo,
+            config_mgr=config_mgr,
+            pause=pause,
+            work_board=work_board,
+            connectors=connectors,
+            data_dir=data_dir,
+            transport=events,
+            audit=audit,
         )
     )
     sandbox_app = create_sandbox_proxy_app(
@@ -357,6 +379,7 @@ def build_control_plane(
             admin=admin_handler,
             admin_ops=admin_handler,
             admin_audit=admin_audit,
+            admin_prod=admin_prod,
             connector_admin=admin_handler,
             dispatcher=gateway,
             webhook_ingress=connectors,

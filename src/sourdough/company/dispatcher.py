@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -9,6 +10,7 @@ from typing import Literal, Protocol
 from urllib.parse import urlparse
 
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.execution import (
     ShiftExecutionInput,
     ShiftExecutionResult,
@@ -29,6 +31,13 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock
 from sourdough.foundation.errors import DomainRefused
 
 MAX_INBOX_BATCH_SIZE = 16
+MAX_INBOX_ATTEMPTS = 5
+MAX_BACKOFF_SECONDS = 300
+
+
+def _retry_backoff_seconds(attempt: int) -> int:
+    delay = 5 * (1 << max(0, attempt - 1))
+    return min(MAX_BACKOFF_SECONDS, delay)
 
 
 class ShiftTokenMinter(Protocol):
@@ -109,6 +118,7 @@ class DispatcherHooks:
     """Optional lifecycle hooks & clocks for CompanyDispatcher."""
 
     pause_guard: PauseGuard | None = None
+    transport: EventTransport | None = None
     on_shift_settled: Callable[[str], None] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
     clock: Clock | None = None
@@ -133,10 +143,37 @@ class CompanyDispatcher:
         self._runner = runner
         self._tokens = tokens
         self._pause_guard = h.pause_guard
+        self._transport = h.transport
         self._on_shift_settled = h.on_shift_settled
         self._reconcile_sandboxes = h.reconcile_sandboxes
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
+
+    async def _publish_lifecycle(
+        self,
+        *,
+        topic: str,
+        agent_id: str,
+        shift_id: str,
+        occurred_at_ns: int,
+        payload: dict[str, object],
+    ) -> None:
+        if self._transport is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._transport.publish(
+                EventEnvelope(
+                    event_id=self._ids.new_id("ev"),
+                    topic=topic,
+                    source="core.dispatcher",
+                    actor_id=f"agent:{agent_id}",
+                    resource_ref=f"shift:{shift_id}",
+                    target_ids=(),
+                    dedupe_key=f"{topic}:{shift_id}",
+                    occurred_at_ns=occurred_at_ns,
+                    payload=payload,
+                )
+            )
 
     def startup_reconcile(self) -> tuple[Sequence[str], ReconcileReport | None]:
         """Reclaim expired pre-crash shift leases and reconcile instance-scoped sandboxes."""
@@ -240,6 +277,20 @@ class CompanyDispatcher:
             shift_timeout_seconds=float(cfg.sandbox.policy.shift_timeout_seconds),
         )
 
+        await self._publish_lifecycle(
+            topic="shift.started",
+            agent_id=agent_id,
+            shift_id=shift_id,
+            occurred_at_ns=now_ns,
+            payload={
+                "shift_id": shift_id,
+                "agent_id": agent_id,
+                "fencing_token": fencing,
+                "trigger_count": len(batch),
+                "is_consolidation": is_cons,
+            },
+        )
+
         try:
             result = await self._runner.run_shift(shift_input)
         finally:
@@ -247,10 +298,28 @@ class CompanyDispatcher:
             if self._on_shift_settled is not None:
                 self._on_shift_settled(shift_id)
 
+        await self._settle_shift(agent_id=agent_id, shift_id=shift_id, batch=batch, result=result)
+        return DispatchOutcome(dispatched=True, shift_id=shift_id, result=result)
+
+    async def _settle_shift(
+        self,
+        *,
+        agent_id: str,
+        shift_id: str,
+        batch: Sequence[InboxItemRecord],
+        result: ShiftExecutionResult,
+    ) -> None:
         finished_ns = self._clock.now_ns()
-        final_inbox: Literal["done", "queued"] = (
-            "done" if result.status == "succeeded" else "queued"
-        )
+        max_attempt = max((it.attempt_count for it in batch), default=1)
+        final_inbox: Literal["done", "queued", "dead_letter"]
+        next_attempt_ns = finished_ns
+        if result.status == "succeeded":
+            final_inbox = "done"
+        elif max_attempt >= MAX_INBOX_ATTEMPTS:
+            final_inbox = "dead_letter"
+        else:
+            final_inbox = "queued"
+            next_attempt_ns = finished_ns + _retry_backoff_seconds(max_attempt) * 1_000_000_000
         with self._state.begin_write() as uow:
             uow.scheduler.set_shift_metadata(
                 shift_id,
@@ -268,9 +337,37 @@ class CompanyDispatcher:
                 shift_id,
                 final_state=final_inbox,
                 updated_at_ns=finished_ns,
-                next_attempt_at_ns=finished_ns,
+                next_attempt_at_ns=next_attempt_ns,
                 last_error=result.error_code,
             )
             uow.commit()
-
-        return DispatchOutcome(dispatched=True, shift_id=shift_id, result=result)
+        await self._publish_lifecycle(
+            topic="shift.finished",
+            agent_id=agent_id,
+            shift_id=shift_id,
+            occurred_at_ns=finished_ns,
+            payload={
+                "shift_id": shift_id,
+                "agent_id": agent_id,
+                "status": result.status,
+                "error_code": result.error_code,
+                "repo_before_sha": result.repo_before_sha,
+                "repo_after_sha": result.repo_after_sha,
+                "final_inbox_state": final_inbox,
+                "attempt_count": max_attempt,
+                "next_attempt_at_ns": next_attempt_ns,
+            },
+        )
+        if result.error_code == "sync_conflict" or "conflict/" in (result.summary or ""):
+            await self._publish_lifecycle(
+                topic="agent.sync_conflict",
+                agent_id=agent_id,
+                shift_id=shift_id,
+                occurred_at_ns=finished_ns,
+                payload={
+                    "shift_id": shift_id,
+                    "agent_id": agent_id,
+                    "error_code": result.error_code or "sync_conflict",
+                    "summary": result.summary or "",
+                },
+            )

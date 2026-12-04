@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import AsyncIterator, Mapping, Sequence
+import contextlib
+import json
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +15,7 @@ from sourdough.company.admin.export import build_portable_export
 from sourdough.company.connectors import ConnectorService, RegisterConnectorInput
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import ConfigManager
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
@@ -21,6 +24,7 @@ from sourdough.foundation.contracts.state_models import (
     ConnectorEnv,
     ConnectorInboundMode,
 )
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
 
 
@@ -35,6 +39,12 @@ class AdminHandlerDeps:
     connectors: ConnectorService
     bootstrap_deps: BootstrapDeps
     event_hub: AdminEventHub | None = None
+    transport: EventTransport | None = None
+    sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None
+    events_backend_name: str = "sqlite_polling"
+    sandbox_backend_name: str = "docker"
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
 
 
 class CompanyAdminHandler:
@@ -42,6 +52,28 @@ class CompanyAdminHandler:
 
     def __init__(self, deps: AdminHandlerDeps) -> None:
         self._deps = deps
+        self._clock: Clock = deps.clock or SystemClock()
+        self._ids: IdGenerator = deps.ids or UuidIdGenerator()
+
+    async def _publish_admin_event(
+        self, *, topic: str, actor_id: str, resource_ref: str, payload: Mapping[str, Any]
+    ) -> None:
+        if self._deps.transport is None:
+            return
+        ev_id = self._ids.new_id("ev")
+        with contextlib.suppress(Exception):
+            await self._deps.transport.publish(
+                EventEnvelope(
+                    event_id=ev_id,
+                    topic=topic,
+                    source="admin",
+                    actor_id=actor_id,
+                    resource_ref=resource_ref,
+                    dedupe_key=f"{topic}:{ev_id}",
+                    occurred_at_ns=self._clock.now_ns(),
+                    payload=dict(payload),
+                )
+            )
 
     async def health(self) -> Mapping[str, Any]:
         return {"ok": True, "service": "sourdough-server"}
@@ -62,12 +94,39 @@ class CompanyAdminHandler:
 
     async def get_config(self) -> Mapping[str, Any]:
         snap = self._deps.config_mgr.get()
+        repo_ok, repo_err = self._deps.repo.is_available()
+        if self._deps.sandbox_health_fn is not None:
+            sbx_ok, sbx_err = self._deps.sandbox_health_fn()
+        else:
+            sbx_ok, sbx_err = True, None
+        backend_health = {
+            "state_store": {
+                "backend": self._deps.state.backend_name,
+                "ok": True,
+                "detail": None,
+            },
+            "repo_store": {
+                "backend": self._deps.repo.backend_name,
+                "ok": repo_ok,
+                "detail": repo_err,
+            },
+            "event_transport": {
+                "backend": self._deps.events_backend_name,
+                "ok": self._deps.transport is not None or self._deps.event_hub is not None,
+                "detail": None,
+            },
+            "sandbox_runtime": {
+                "backend": self._deps.sandbox_backend_name,
+                "ok": sbx_ok,
+                "detail": sbx_err,
+            },
+        }
         return {
             "config": snap.config.model_dump(mode="json"),
             "base_hash": snap.base_hash,
             "json_schema": snap.json_schema,
             "env_overrides": snap.env_overrides,
-            "backend_health": snap.backend_health,
+            "backend_health": backend_health,
         }
 
     async def patch_config(
@@ -120,12 +179,24 @@ class CompanyAdminHandler:
         self, scope: str, *, reason: str, actor_id: str = "board:owner"
     ) -> Mapping[str, Any]:
         st, revoked = self._deps.pause.engage(scope, reason=reason, actor_id=actor_id)
+        await self._publish_admin_event(
+            topic="company.paused",
+            actor_id=actor_id,
+            resource_ref=f"pause:{st.scope}",
+            payload={"scope": st.scope, "reason": st.reason, "revoked_tokens": revoked},
+        )
         return {"scope": st.scope, "reason": st.reason, "revoked_tokens": revoked}
 
     async def resume_pause(
         self, scope: str, *, reason: str = "", actor_id: str = "board:owner"
     ) -> Mapping[str, Any]:
         resumed = self._deps.pause.resume(scope, reason=reason, actor_id=actor_id)
+        await self._publish_admin_event(
+            topic="company.resumed",
+            actor_id=actor_id,
+            resource_ref=f"pause:{scope}",
+            payload={"scope": scope, "reason": reason, "resumed": resumed},
+        )
         return {"scope": scope, "resumed": resumed}
 
     async def fetch_connector_view(
@@ -154,6 +225,10 @@ class CompanyAdminHandler:
                     "auth_kind": c.auth_kind,
                     "inbound_mode": c.inbound_mode,
                     "status": c.status,
+                    "config": json.loads(c.config_json or "{}"),
+                    "call_policy": json.loads(c.call_policy_json or "{}"),
+                    "secret_ref": c.secret_ref,
+                    "webhook_secret_ref": c.webhook_secret_ref,
                     "views": self._deps.connectors.list_connector_views(c.adapter_type),
                 }
                 for c in self._deps.connectors.list_connectors()

@@ -91,13 +91,18 @@ class AdminEventHub:
 
     def replay_since(self, last_event_id: str | None) -> list[AdminSseEvent]:
         """Return buffered events strictly after last_event_id if present in the ring."""
+        events, _ = self.replay_with_gap(last_event_id)
+        return events
+
+    def replay_with_gap(self, last_event_id: str | None) -> tuple[list[AdminSseEvent], bool]:
+        """Return (replayed_events, has_gap) when last_event_id was evicted or server restarted."""
         if not last_event_id:
-            return []
+            return [], False
         snapshot = list(self._ring)
         for idx, ev in enumerate(snapshot):
             if ev.event_id == last_event_id:
-                return snapshot[idx + 1 :]
-        return []
+                return snapshot[idx + 1 :], False
+        return [], True
 
     async def subscribe(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:
         """Subscribe to replayed + live scrubbed AdminSseEvents without blocking Plane 1."""
@@ -106,7 +111,18 @@ class AdminEventHub:
         self._subscribers.add(queue)
         replayed_ids: set[str] = set()
         try:
-            for ev in self.replay_since(last_event_id):
+            replayed, has_gap = self.replay_with_gap(last_event_id)
+            if has_gap:
+                yield AdminSseEvent(
+                    event_id="replay-gap",
+                    event_type="sse.replay_gap",
+                    data={
+                        "topic": "sse.replay_gap",
+                        "last_event_id": last_event_id,
+                        "reason": "ring_evicted_or_restarted",
+                    },
+                )
+            for ev in replayed:
                 replayed_ids.add(ev.event_id)
                 yield ev
             while not self._closed:

@@ -164,6 +164,18 @@ class SqlConnectorStore:
         )
         return record
 
+    def get_outbox(self, outbox_id: str) -> ConnectorOutboxRecord | None:
+        row = (
+            self._conn.execute(
+                sa.select(connector_outbox_table).where(
+                    connector_outbox_table.c.outbox_id == outbox_id
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return _row_to_outbox(row) if row is not None else None
+
     def get_outbox_by_key(self, idempotency_key: str) -> ConnectorOutboxRecord | None:
         row = (
             self._conn.execute(
@@ -206,5 +218,5 @@ class SqlConnectorStore:
         )
         if states:
             stmt = stmt.where(connector_outbox_table.c.state.in_(list(states)))
-        stmt = stmt.limit(max(1, min(limit, 500)))
+        stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]

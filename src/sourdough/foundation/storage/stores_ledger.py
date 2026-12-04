@@ -271,7 +271,7 @@ class SqlLedgerStore:
         )
         if status is not None:
             stmt = stmt.where(ledger_transactions_table.c.status == status)
-        stmt = stmt.limit(max(1, min(limit, 500)))
+        stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_tx(r) for r in self._conn.execute(stmt).mappings()]
 
     def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]:
@@ -350,5 +350,5 @@ class SqlLedgerStore:
             stmt = stmt.where(usage_records_table.c.agent_id == agent_id)
         if shift_id is not None:
             stmt = stmt.where(usage_records_table.c.shift_id == shift_id)
-        stmt = stmt.limit(max(1, min(limit, 500)))
+        stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_usage(r) for r in self._conn.execute(stmt).mappings()]

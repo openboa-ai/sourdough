@@ -341,7 +341,7 @@ class SqlCollabStore:
             stmt = stmt.where(work_items_table.c.status == status)
         if assignee_id is not None:
             stmt = stmt.where(work_items_table.c.assignee_id == assignee_id)
-        stmt = stmt.limit(max(1, min(limit, 100)))
+        stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_work(r) for r in self._conn.execute(stmt).mappings()]
 
     def update_work_item_cas(

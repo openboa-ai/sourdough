@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
-import json
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any
 
-from sourdough.company.access import BindPolicyInput, PolicyService
+from sourdough.company.access import PolicyService
 from sourdough.company.agents import AgentService, HireAgentInput
 from sourdough.company.handlers.common import (
     ActionSpec,
@@ -17,44 +17,41 @@ from sourdough.company.handlers.common import (
     require_str,
     str_tuple,
 )
+from sourdough.company.handlers.policies import build_policy_actions
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import (
-    AgentStatus,
-    BindingKind,
-    PolicyStatementRecord,
-)
+from sourdough.foundation.contracts.state_models import AgentStatus
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
 
 
-def _parse_statements(raw_list: Any) -> list[PolicyStatementRecord]:
-    if not isinstance(raw_list, list) or not raw_list:
-        raise ValidationFailedError("policy.upsert requires non-empty list 'statements'.")
-    out: list[PolicyStatementRecord] = []
-    for item in raw_list:
-        if not isinstance(item, Mapping):
-            raise ValidationFailedError("Each statement must be a JSON object.")
-        eff = item.get("effect")
-        if eff not in {"allow", "deny"}:
-            raise ValidationFailedError(f"Invalid statement effect '{eff}'.")
-        effect: Literal["allow", "deny"] = eff
-        act = item.get("action_pattern")
-        if not isinstance(act, str) or not act.strip():
-            raise ValidationFailedError("Statement requires non-empty 'action_pattern'.")
-        res = item.get("resource_pattern", "*")
-        cond = item.get("condition", {})
-        cond_json = json.dumps(cond, sort_keys=True) if isinstance(cond, Mapping) else str(cond)
-        out.append(
-            PolicyStatementRecord(
-                statement_id="",
-                policy_id="",
-                effect=effect,
-                action_pattern=act.strip(),
-                resource_pattern=str(res) if res else "*",
-                condition_json=cond_json,
+async def _emit_agent_event(
+    transport: EventTransport | None,
+    *,
+    topic: str,
+    actor_id: str,
+    agent_id: str,
+    payload: Mapping[str, Any],
+    target_ids: tuple[str, ...] = (),
+) -> None:
+    if transport is None:
+        return
+    ev_id = UuidIdGenerator().new_id("ev")
+    with contextlib.suppress(Exception):
+        await transport.publish(
+            EventEnvelope(
+                event_id=ev_id,
+                topic=topic,
+                source="core.governance",
+                actor_id=actor_id,
+                resource_ref=f"agent:{agent_id}",
+                target_ids=target_ids,
+                dedupe_key=f"{topic}:{ev_id}",
+                occurred_at_ns=SystemClock().now_ns(),
+                payload=dict(payload),
             )
         )
-    return out
 
 
 async def _agent_list(req: ActionCallRequest, *, agents: AgentService) -> Mapping[str, Any]:
@@ -84,7 +81,9 @@ async def _agent_list(req: ActionCallRequest, *, agents: AgentService) -> Mappin
     }
 
 
-async def _agent_hire(req: ActionCallRequest, *, agents: AgentService) -> Mapping[str, Any]:
+async def _agent_hire(
+    req: ActionCallRequest, *, agents: AgentService, transport: EventTransport | None
+) -> Mapping[str, Any]:
     aid = require_str(req.args, "agent_id")
     prof = optional_str(req.args, "execution_profile_ref") or "default"
     if req.dry_run:
@@ -101,6 +100,17 @@ async def _agent_hire(req: ActionCallRequest, *, agents: AgentService) -> Mappin
             resource_scope=optional_str(req.args, "resource_scope") or "*",
         )
     )
+    await _emit_agent_event(
+        transport,
+        topic="agent.hired",
+        actor_id=req.actor_id,
+        agent_id=hired.agent_id,
+        payload={
+            "agent_id": hired.agent_id,
+            "display_name": hired.display_name,
+            "execution_profile_ref": hired.execution_profile_ref,
+        },
+    )
     return {
         "agent_id": hired.agent_id,
         "agent_dir": hired.agent_dir,
@@ -110,25 +120,51 @@ async def _agent_hire(req: ActionCallRequest, *, agents: AgentService) -> Mappin
     }
 
 
-async def _agent_update(req: ActionCallRequest, *, agents: AgentService) -> Mapping[str, Any]:
+async def _agent_update(
+    req: ActionCallRequest, *, agents: AgentService, transport: EventTransport | None
+) -> Mapping[str, Any]:
     aid = require_str(req.args, "agent_id")
     mode = optional_str(req.args, "mode") or "update"
     if req.dry_run:
         return {"dry_run": True, "agent_id": aid, "mode": mode}
     if mode == "retire":
-        retired = agents.retire(
-            aid, actor_id=req.actor_id, reason=optional_str(req.args, "reason") or ""
+        reason = optional_str(req.args, "reason") or ""
+        retired = agents.retire(aid, actor_id=req.actor_id, reason=reason)
+        await _emit_agent_event(
+            transport,
+            topic="agent.retired",
+            actor_id=req.actor_id,
+            agent_id=retired.agent_id,
+            payload={
+                "agent_id": retired.agent_id,
+                "reason": reason,
+                "fencing_token": retired.fencing_token,
+            },
         )
         return {
             "agent_id": retired.agent_id,
             "status": retired.status,
             "fencing_token": retired.fencing_token,
         }
+    mission = optional_str(req.args, "mission")
     updated = agents.update(
         aid,
         execution_profile_ref=optional_str(req.args, "execution_profile_ref"),
-        mission=optional_str(req.args, "mission"),
+        mission=mission,
         actor_id=req.actor_id,
+    )
+    targets: tuple[str, ...] = ("ceo",) if mission is not None and updated.agent_id != "ceo" else ()
+    await _emit_agent_event(
+        transport,
+        topic="agent.updated",
+        actor_id=req.actor_id,
+        agent_id=updated.agent_id,
+        payload={
+            "agent_id": updated.agent_id,
+            "execution_profile_ref": updated.execution_profile_ref,
+            "mission_updated": mission is not None,
+        },
+        target_ids=targets,
     )
     return {
         "agent_id": updated.agent_id,
@@ -137,86 +173,18 @@ async def _agent_update(req: ActionCallRequest, *, agents: AgentService) -> Mapp
     }
 
 
-async def _policy_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    with state.begin_read() as ro:
-        pols = ro.policies.list_policies()
-    page, nxt = paginate_items(
-        pols, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
-    return {
-        "policies": [
-            {
-                "policy_id": p.policy_id,
-                "name": p.name,
-                "description": p.description,
-                "version": p.version,
-            }
-            for p in page
-        ],
-        "next_cursor": nxt,
-    }
-
-
-async def _policy_upsert(req: ActionCallRequest, *, policies: PolicyService) -> Mapping[str, Any]:
-    name = require_str(req.args, "name")
-    stmts = _parse_statements(req.args.get("statements"))
-    if req.dry_run:
-        return {"dry_run": True, "name": name, "statement_count": len(stmts)}
-    saved = policies.upsert_policy(
-        name=name,
-        description=optional_str(req.args, "description") or "",
-        statements=stmts,
-        actor_id=req.actor_id,
-        expected_version=optional_int(req.args, "expected_version"),
-    )
-    return {"policy_id": saved.policy_id, "name": saved.name, "version": saved.version}
-
-
-async def _policy_binding(req: ActionCallRequest, *, policies: PolicyService) -> Mapping[str, Any]:
-    mode = require_str(req.args, "mode")
-    if mode == "revoke":
-        bid = require_str(req.args, "binding_id")
-        if req.dry_run:
-            return {"dry_run": True, "mode": "revoke", "binding_id": bid}
-        return {"revoked": policies.revoke_binding(bid, actor_id=req.actor_id), "binding_id": bid}
-    if mode != "bind":
-        raise ValidationFailedError("policy.binding mode must be 'bind' or 'revoke'.")
-    subj = require_str(req.args, "subject_id")
-    pid = require_str(req.args, "policy_id")
-    raw_kind = optional_str(req.args, "binding_kind") or "grant"
-    if raw_kind not in {"grant", "boundary"}:
-        raise ValidationFailedError("binding_kind must be 'grant' or 'boundary'.")
-    kind: BindingKind = raw_kind  # type: ignore[assignment]
-    scope = optional_str(req.args, "resource_scope") or "*"
-    if req.dry_run:
-        return {"dry_run": True, "mode": "bind", "subject_id": subj, "policy_id": pid}
-    rec = policies.bind_policy(
-        BindPolicyInput(
-            subject_id=subj,
-            policy_id=pid,
-            binding_kind=kind,
-            actor_id=req.actor_id,
-            resource_scope=scope,
-            reason=optional_str(req.args, "reason") or "",
-            expires_at_ns=optional_int(req.args, "expires_at_ns"),
-        )
-    )
-    return {
-        "binding_id": rec.binding_id,
-        "subject_id": rec.subject_id,
-        "policy_id": rec.policy_id,
-        "binding_kind": rec.binding_kind,
-        "resource_scope": rec.resource_scope,
-    }
-
-
 def build_governance_actions(
     *,
     state: StateStore,
     agents: AgentService,
     policies: PolicyService,
+    transport: EventTransport | None = None,
+    clock: Clock | None = None,
+    ids: IdGenerator | None = None,
 ) -> list[ActionSpec]:
     """Build agent.list, agent.hire, agent.update, policy.list, policy.upsert, policy.binding."""
+    clk: Clock = clock or SystemClock()
+    idg: IdGenerator = ids or UuidIdGenerator()
     return [
         ActionSpec(
             descriptor=ActionDescriptor(
@@ -236,7 +204,7 @@ def build_governance_actions(
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(_agent_hire, agents=agents),
+            handler=functools.partial(_agent_hire, agents=agents, transport=transport),
         ),
         ActionSpec(
             descriptor=ActionDescriptor(
@@ -247,37 +215,9 @@ def build_governance_actions(
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(_agent_update, agents=agents),
+            handler=functools.partial(_agent_update, agents=agents, transport=transport),
         ),
-        ActionSpec(
-            descriptor=ActionDescriptor(
-                name="policy.list",
-                namespace="policy",
-                summary="List dynamic policy documents.",
-                input_schema={"type": "object"},
-            ),
-            handler=functools.partial(_policy_list, state=state),
-        ),
-        ActionSpec(
-            descriptor=ActionDescriptor(
-                name="policy.upsert",
-                namespace="policy",
-                summary="Create or CAS-update a policy with non-escalating delegation check.",
-                input_schema={"type": "object", "required": ["name", "statements"]},
-                mutating=True,
-                supports_dry_run=True,
-            ),
-            handler=functools.partial(_policy_upsert, policies=policies),
-        ),
-        ActionSpec(
-            descriptor=ActionDescriptor(
-                name="policy.binding",
-                namespace="policy",
-                summary="Bind (grant/boundary) or revoke a 3-tuple policy binding.",
-                input_schema={"type": "object", "required": ["mode"]},
-                mutating=True,
-                supports_dry_run=True,
-            ),
-            handler=functools.partial(_policy_binding, policies=policies),
+        *build_policy_actions(
+            state=state, policies=policies, transport=transport, clk=clk, idg=idg
         ),
     ]

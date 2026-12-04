@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from sourdough.foundation.contracts.repos import (
     PublishRequest,
     PublishResult,
+    RepoBranch,
     RepoCommit,
     RepoFileEntry,
     UpstreamAuth,
@@ -23,6 +24,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.runtime.repos.branches import list_git_branches
 from sourdough.runtime.repos.pre_receive import install_pre_receive_hook, touches_tier3_paths
 
 
@@ -247,12 +249,8 @@ class LocalGitRepoStore:
             and request.actor_id == branch_owner
         ):
             raise PolicyDeniedError(
-                "Self-merge is prohibited on Tier 3 files "
-                "(CHARTER.md, AGENTS.md, .agents/skills/).",
-                hint=(
-                    "Request an independent peer reviewer or Board "
-                    "to run company.publish(mode='merge')."
-                ),
+                "Self-merge is prohibited on Tier 3 files (CHARTER.md, AGENTS.md, skills).",
+                hint="Request an independent reviewer or Board to run company.publish.",
             )
         if request.dry_run or request.mode == "propose":
             return PublishResult(
@@ -293,3 +291,8 @@ class LocalGitRepoStore:
             return PublishResult(
                 "merged", request.branch, self.default_branch, sha, None, changed_files
             )
+
+    def list_branches(self, *, prefix: str = "") -> Sequence[RepoBranch]:
+        return list_git_branches(
+            self.bare_repo_path, default_branch=self.default_branch, prefix=prefix
+        )

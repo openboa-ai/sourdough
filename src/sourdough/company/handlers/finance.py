@@ -15,17 +15,17 @@ from sourdough.company.handlers.common import (
     paginate_items,
     require_str,
 )
+from sourdough.company.handlers.oversight import build_oversight_actions
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     AccountType,
-    AuditOutcome,
     EntryDirection,
     LedgerAccountRecord,
     LedgerEntryRecord,
     LedgerTransactionRecord,
     LedgerTxStatus,
-    OutboxState,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import NotFoundError, ValidationFailedError
@@ -153,8 +153,38 @@ def _post_reversal(
     return {"tx_id": saved.tx_id, "status": saved.status, "reversal_of_tx_id": orig_id}
 
 
+async def _emit_ledger(
+    transport: EventTransport | None,
+    *,
+    tx_id: str,
+    status: str,
+    actor_id: str,
+    clk: Clock,
+    idg: IdGenerator,
+) -> None:
+    if transport is None:
+        return
+    await transport.publish(
+        EventEnvelope(
+            event_id=idg.new_id("ev"),
+            topic="ledger.posted",
+            source="core.finance",
+            actor_id=actor_id,
+            resource_ref=f"tx:{tx_id}",
+            dedupe_key=f"ledger:{tx_id}:{status}",
+            occurred_at_ns=clk.now_ns(),
+            payload={"tx_id": tx_id, "status": status},
+        )
+    )
+
+
 async def _ledger_post(
-    req: ActionCallRequest, *, state: StateStore, clk: Clock, idg: IdGenerator
+    req: ActionCallRequest,
+    *,
+    state: StateStore,
+    clk: Clock,
+    idg: IdGenerator,
+    transport: EventTransport | None = None,
 ) -> Mapping[str, Any]:
     mode = optional_str(req.args, "mode") or "posted"
     if mode in {"finalize", "void"}:
@@ -167,6 +197,9 @@ async def _ledger_post(
                 tx_id, new_status=new_st, at_ns=clk.now_ns()
             )
             uow.commit()
+        await _emit_ledger(
+            transport, tx_id=tx.tx_id, status=tx.status, actor_id=req.actor_id, clk=clk, idg=idg
+        )
         return {"tx_id": tx.tx_id, "status": tx.status}
     idem = req.idempotency_key or optional_str(req.args, "idempotency_key")
     if not idem:
@@ -202,6 +235,9 @@ async def _ledger_post(
             entries,
         )
         uow.commit()
+    await _emit_ledger(
+        transport, tx_id=saved.tx_id, status=saved.status, actor_id=req.actor_id, clk=clk, idg=idg
+    )
     return {"tx_id": saved.tx_id, "status": saved.status, "idempotency_key": saved.idempotency_key}
 
 
@@ -211,26 +247,33 @@ async def _ledger_transactions(req: ActionCallRequest, *, state: StateStore) -> 
         raise ValidationFailedError(f"Invalid ledger status '{raw_st}'.")
     st_lit: LedgerTxStatus | None = raw_st  # type: ignore[assignment]
     with state.begin_read() as ro:
-        txs = ro.ledger.list_transactions(status=st_lit, limit=200)
-    page, nxt = paginate_items(
-        txs, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
-    return {
-        "transactions": [
+        txs = ro.ledger.list_transactions(status=st_lit, limit=5000)
+        page, nxt = paginate_items(
+            txs, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
+        )
+        entries_by_tx = {t.tx_id: ro.ledger.list_entries(t.tx_id) for t in page}
+    rows = []
+    for t in page:
+        ents = entries_by_tx.get(t.tx_id, ())
+        amt = sum(e.amount_minor for e in ents if e.direction == "debit")
+        cur = ents[0].currency if ents else "USD"
+        rows.append(
             {
                 "tx_id": t.tx_id,
                 "status": t.status,
                 "description": t.description,
                 "actor_id": t.actor_id,
                 "source_ref": t.source_ref,
+                "shift_id": t.shift_id,
+                "outbox_id": t.outbox_id,
+                "amount_minor": amt,
+                "currency": cur,
                 "idempotency_key": t.idempotency_key,
                 "created_at_ns": t.created_at_ns,
                 "posted_at_ns": t.posted_at_ns,
             }
-            for t in page
-        ],
-        "next_cursor": nxt,
-    }
+        )
+    return {"transactions": rows, "next_cursor": nxt}
 
 
 async def _ledger_report(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
@@ -284,109 +327,10 @@ async def _ledger_report(req: ActionCallRequest, *, state: StateStore) -> Mappin
     raise ValidationFailedError("ledger.report kind must be 'trial_balance' or 'income_statement'.")
 
 
-async def _usage_report(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    mode = optional_str(req.args, "mode") or "summary"
-    aid = optional_str(req.args, "agent_id")
-    with state.begin_read() as ro:
-        rows = ro.ledger.list_usage(agent_id=aid, limit=500)
-    if mode == "raw":
-        page, nxt = paginate_items(
-            rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-        )
-        return {
-            "records": [
-                {
-                    "usage_id": r.usage_id,
-                    "agent_id": r.agent_id,
-                    "shift_id": r.shift_id,
-                    "provider": r.provider,
-                    "model": r.model,
-                    "billing_mode": r.billing_mode,
-                    "input_tokens": r.input_tokens,
-                    "output_tokens": r.output_tokens,
-                    "cost_minor": r.cost_minor,
-                }
-                for r in page
-            ],
-            "next_cursor": nxt,
-        }
-    return {
-        "mode": "summary",
-        "total_records": len(rows),
-        "total_input_tokens": sum(r.input_tokens for r in rows),
-        "total_output_tokens": sum(r.output_tokens for r in rows),
-        "total_api_cost_minor": sum(
-            r.cost_minor or 0 for r in rows if r.billing_mode == "api_usage"
-        ),
-    }
-
-
-async def _outbox_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    raw_state = optional_str(req.args, "state")
-    states: tuple[OutboxState, ...] | None = None
-    if raw_state is not None:
-        if raw_state not in {"pending", "dispatching", "outcome_unknown", "succeeded", "failed"}:
-            raise ValidationFailedError(f"Invalid outbox state '{raw_state}'.")
-        st_one: OutboxState = raw_state  # type: ignore[assignment]
-        states = (st_one,)
-    with state.begin_read() as ro:
-        rows = ro.connectors.list_outbox(states=states, limit=200)
-    page, nxt = paginate_items(
-        rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
-    return {
-        "outbox": [
-            {
-                "outbox_id": o.outbox_id,
-                "idempotency_key": o.idempotency_key,
-                "connector_id": o.connector_id,
-                "action_name": o.action_name,
-                "actor_id": o.actor_id,
-                "state": o.state,
-                "external_ref_id": o.external_ref_id,
-            }
-            for o in page
-        ],
-        "next_cursor": nxt,
-    }
-
-
-async def _audit_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    raw_out = optional_str(req.args, "outcome")
-    if raw_out is not None and raw_out not in {"allowed", "denied", "error"}:
-        raise ValidationFailedError(f"Invalid audit outcome '{raw_out}'.")
-    out_lit: AuditOutcome | None = raw_out  # type: ignore[assignment]
-    with state.begin_read() as ro:
-        rows = ro.audit.list_entries(
-            actor_id=optional_str(req.args, "actor_id"),
-            outcome=out_lit,
-            trace_id=optional_str(req.args, "trace_id"),
-            limit=200,
-        )
-    page, nxt = paginate_items(
-        rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
-    return {
-        "entries": [
-            {
-                "audit_id": e.audit_id,
-                "occurred_at_ns": e.occurred_at_ns,
-                "actor_id": e.actor_id,
-                "action": e.action,
-                "resource": e.resource,
-                "outcome": e.outcome,
-                "reason_code": e.reason_code,
-                "trace_id": e.trace_id,
-            }
-            for e in page
-        ],
-        "next_cursor": nxt,
-    }
-
-
 def build_finance_and_oversight_actions(
     *,
     state: StateStore,
+    transport: EventTransport | None = None,
     clock: Clock | None = None,
     ids: IdGenerator | None = None,
 ) -> list[ActionSpec]:
@@ -396,10 +340,10 @@ def build_finance_and_oversight_actions(
     return [
         ActionSpec(
             descriptor=ActionDescriptor(
-                name="ledger.accounts",
-                namespace="ledger",
-                summary="List ledger accounts with derived balances, or create an account.",
-                input_schema={"type": "object", "properties": {"mode": {"type": "string"}}},
+                "ledger.accounts",
+                "ledger",
+                "List ledger accounts with derived balances, or create an account.",
+                {"type": "object", "properties": {"mode": {"type": "string"}}},
                 mutating=True,
                 supports_dry_run=True,
             ),
@@ -407,58 +351,34 @@ def build_finance_and_oversight_actions(
         ),
         ActionSpec(
             descriptor=ActionDescriptor(
-                name="ledger.post",
-                namespace="ledger",
-                summary="Post/pending double-entry transaction, finalize/void hold, or reverse.",
-                input_schema={"type": "object", "properties": {"mode": {"type": "string"}}},
+                "ledger.post",
+                "ledger",
+                "Post/pending double-entry transaction, finalize/void hold, or reverse.",
+                {"type": "object", "properties": {"mode": {"type": "string"}}},
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(_ledger_post, state=state, clk=clk, idg=idg),
+            handler=functools.partial(
+                _ledger_post, state=state, clk=clk, idg=idg, transport=transport
+            ),
         ),
         ActionSpec(
             descriptor=ActionDescriptor(
-                name="ledger.transactions",
-                namespace="ledger",
-                summary="List ledger transactions with cursor pagination.",
-                input_schema={"type": "object", "properties": {"status": {"type": "string"}}},
+                "ledger.transactions",
+                "ledger",
+                "List ledger transactions with cursor pagination.",
+                {"type": "object", "properties": {"status": {"type": "string"}}},
             ),
             handler=functools.partial(_ledger_transactions, state=state),
         ),
         ActionSpec(
             descriptor=ActionDescriptor(
-                name="ledger.report",
-                namespace="ledger",
-                summary="Generate trial_balance or income_statement from immutable entries.",
-                input_schema={"type": "object", "properties": {"kind": {"type": "string"}}},
+                "ledger.report",
+                "ledger",
+                "Generate trial_balance or income_statement from immutable entries.",
+                {"type": "object", "properties": {"kind": {"type": "string"}}},
             ),
             handler=functools.partial(_ledger_report, state=state),
         ),
-        ActionSpec(
-            descriptor=ActionDescriptor(
-                name="usage.report",
-                namespace="usage",
-                summary="Read-only AI token & API usage report (summary or raw).",
-                input_schema={"type": "object", "properties": {"mode": {"type": "string"}}},
-            ),
-            handler=functools.partial(_usage_report, state=state),
-        ),
-        ActionSpec(
-            descriptor=ActionDescriptor(
-                name="outbox.list",
-                namespace="outbox",
-                summary="Read-only inspection of connector_outbox receipts & holds.",
-                input_schema={"type": "object", "properties": {"state": {"type": "string"}}},
-            ),
-            handler=functools.partial(_outbox_list, state=state),
-        ),
-        ActionSpec(
-            descriptor=ActionDescriptor(
-                name="audit.list",
-                namespace="audit",
-                summary="Read-only inspection of append-only security audit_log.",
-                input_schema={"type": "object", "properties": {"actor_id": {"type": "string"}}},
-            ),
-            handler=functools.partial(_audit_list, state=state),
-        ),
+        *build_oversight_actions(state=state),
     ]

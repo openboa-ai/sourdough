@@ -97,9 +97,15 @@ async def handle_list_shifts(request: Request, deps: AdminIngressDeps) -> JSONRe
         return problem_response(NotFoundError("Shifts endpoint not enabled."), request)
     try:
         agent_id = request.query_params.get("agent_id") or None
+        status = request.query_params.get("status") or None
+        cursor = request.query_params.get("cursor") or None
         limit = _parse_int_query(request, "limit", 30)
         return JSONResponse(
-            dict(await deps.admin_audit.list_shifts(agent_id=agent_id, limit=limit))
+            dict(
+                await deps.admin_audit.list_shifts(
+                    agent_id=agent_id, status=status, cursor=cursor, limit=limit
+                )
+            )
         )
     except SourdoughError as exc:
         return problem_response(exc, request)

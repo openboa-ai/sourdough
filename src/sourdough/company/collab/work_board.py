@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
+    ChannelRecord,
+    MessageRecord,
     WorkDependencyRecord,
     WorkItemRecord,
     WorkStatus,
@@ -56,6 +58,7 @@ class UpdateWorkInput:
     reviewer_id: str | None = None
     links: tuple[str, ...] | None = None
     add_blocked_by: tuple[str, ...] = ()
+    review_feedback: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,12 +108,38 @@ class WorkBoardService:
         *,
         status: WorkStatus | None = None,
         assignee_id: str | None = None,
+        reviewer_id: str | None = None,
         limit: int = 20,
     ) -> Sequence[WorkItemRecord]:
         with self._state.begin_read() as ro:
-            return ro.collab.list_work_items(
+            rows = ro.collab.list_work_items(
                 status=status, assignee_id=_clean_agent_id(assignee_id), limit=limit
             )
+        if reviewer_id is not None:
+            clean_rev = reviewer_id.strip()
+            rows = [
+                w
+                for w in rows
+                if (w.reviewer_id or "") == clean_rev
+                or _clean_agent_id(w.reviewer_id) == _clean_agent_id(clean_rev)
+            ]
+        return rows
+
+    def get_details_batch(self, work_ids: Sequence[str]) -> list[WorkItemDetails]:
+        out: list[WorkItemDetails] = []
+        with self._state.begin_read() as ro:
+            for wid in work_ids:
+                item = ro.collab.get_work_item(wid)
+                if item is None:
+                    continue
+                out.append(
+                    WorkItemDetails(
+                        item=item,
+                        blocked_by=tuple(ro.collab.list_blockers(wid)),
+                        dependents=tuple(ro.collab.list_dependents(wid)),
+                    )
+                )
+        return out
 
     def get_details(self, work_id: str) -> WorkItemDetails:
         with self._state.begin_read() as ro:
@@ -240,11 +269,82 @@ class WorkBoardService:
             )
         return "in_progress", _clean_agent_id(req.actor_id)
 
+    def _record_review_feedback(
+        self,
+        uow: UnitOfWork,
+        *,
+        cur: WorkItemRecord,
+        next_assignee: str | None,
+        actor_id: str,
+        feedback: str,
+        now_ns: int,
+    ) -> tuple[int, int, str | None]:
+        thread_root_id = cur.thread_root_id
+        ch = uow.collab.get_channel_by_name("general")
+        if ch is None:
+            channels = uow.collab.list_channels()
+            ch = channels[0] if channels else None
+        if ch is None:
+            ch = ChannelRecord(
+                channel_id=self._ids.new_id("ch"),
+                kind="public",
+                name="general",
+                topic="Company-wide coordination",
+                created_by=actor_id,
+                created_at_ns=now_ns,
+            )
+            uow.collab.create_channel(ch)
+        if thread_root_id is None:
+            root_msg = uow.collab.post_message(
+                MessageRecord(
+                    message_id=0,
+                    channel_id=ch.channel_id,
+                    sender_id=actor_id,
+                    thread_root_id=None,
+                    idempotency_key=None,
+                    body=f"[Work {cur.work_id}] {cur.title}",
+                    mentions_json="[]",
+                    links_json=json.dumps([f"work:{cur.work_id}"]),
+                    created_at_ns=now_ns,
+                )
+            )
+            thread_root_id = root_msg.message_id
+        existing_thread = uow.collab.list_thread_messages(thread_root_id, limit=200)
+        review_round = (
+            sum(1 for m in existing_thread if m.body.startswith("[Changes Requested")) + 1
+        )
+        wake_target = _clean_agent_id(next_assignee)
+        if wake_target:
+            rec = uow.agents.get(wake_target)
+            if rec is None or rec.status != "active":
+                wake_target = None
+        if wake_target is None:
+            ceo = uow.agents.get("ceo")
+            if ceo is not None and ceo.status == "active":
+                wake_target = "ceo"
+        target_channel_id = existing_thread[0].channel_id if existing_thread else ch.channel_id
+        mentions = [wake_target] if wake_target else []
+        uow.collab.post_message(
+            MessageRecord(
+                message_id=0,
+                channel_id=target_channel_id,
+                sender_id=actor_id,
+                thread_root_id=thread_root_id,
+                idempotency_key=None,
+                body=f"[Changes Requested · Round {review_round}] {feedback}",
+                mentions_json=json.dumps(mentions),
+                links_json=json.dumps([f"work:{cur.work_id}"]),
+                created_at_ns=now_ns,
+            )
+        )
+        return thread_root_id, review_round, wake_target
+
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:
         """Apply CAS update, claim guards, DAG validation & emit review/unblocked events."""
         now_ns = self._clock.now_ns()
         unblocked_ids: list[str] = []
         emitted_events: list[EventEnvelope] = []
+        clean_fb = req.review_feedback.strip() if req.review_feedback else ""
 
         with self._state.begin_write() as uow:
             cur = uow.collab.get_work_item(req.work_id)
@@ -256,6 +356,18 @@ class WorkBoardService:
                 uow.collab.add_dependency(WorkDependencyRecord(cur.work_id, bid))
 
             next_status, next_assignee = self._apply_claim_guard(uow, cur, req)
+            next_thread_root = cur.thread_root_id
+            review_round = 0
+            wake_target: str | None = None
+            if clean_fb:
+                next_thread_root, review_round, wake_target = self._record_review_feedback(
+                    uow,
+                    cur=cur,
+                    next_assignee=next_assignee,
+                    actor_id=req.actor_id,
+                    feedback=clean_fb,
+                    now_ns=now_ns,
+                )
             updated_rec = WorkItemRecord(
                 work_id=cur.work_id,
                 parent_id=cur.parent_id,
@@ -270,7 +382,7 @@ class WorkBoardService:
                 links_json=(
                     json.dumps(list(req.links)) if req.links is not None else cur.links_json
                 ),
-                thread_root_id=cur.thread_root_id,
+                thread_root_id=next_thread_root,
                 version=cur.version,
                 due_at_ns=cur.due_at_ns,
                 created_at_ns=cur.created_at_ns,
@@ -279,6 +391,28 @@ class WorkBoardService:
             saved = uow.collab.update_work_item_cas(
                 updated_rec, expected_version=req.expected_version
             )
+            if clean_fb:
+                emitted_events.append(
+                    EventEnvelope(
+                        event_id=self._ids.new_id("ev"),
+                        topic="work.changes_requested",
+                        source="core.collab",
+                        actor_id=req.actor_id,
+                        resource_ref=f"work:{saved.work_id}",
+                        target_ids=(wake_target,) if wake_target else (),
+                        dedupe_key=f"work-changes:{saved.work_id}:v{saved.version}",
+                        occurred_at_ns=now_ns,
+                        payload={
+                            "work_id": saved.work_id,
+                            "title": saved.title,
+                            "review_feedback": clean_fb,
+                            "review_round": review_round,
+                            "loop_guard_warning": review_round >= 5,
+                            "thread_root_id": saved.thread_root_id,
+                            "wake_target": wake_target,
+                        },
+                    )
+                )
             if cur.status != "in_review" and saved.status == "in_review":
                 rev_target = _clean_agent_id(saved.reviewer_id)
                 emitted_events.append(
@@ -297,6 +431,23 @@ class WorkBoardService:
             if cur.status != "done" and saved.status == "done":
                 unblocked_ids, unblock_evs = self._unblock_dependents(
                     uow, done_work_id=saved.work_id, actor_id=req.actor_id, now_ns=now_ns
+                )
+                emitted_events.append(
+                    EventEnvelope(
+                        event_id=self._ids.new_id("ev"),
+                        topic="work.completed",
+                        source="core.collab",
+                        actor_id=req.actor_id,
+                        resource_ref=f"work:{saved.work_id}",
+                        target_ids=(),
+                        dedupe_key=f"work-done:{saved.work_id}:v{saved.version}",
+                        occurred_at_ns=now_ns,
+                        payload={
+                            "work_id": saved.work_id,
+                            "title": saved.title,
+                            "unblocked_work_ids": list(unblocked_ids),
+                        },
+                    )
                 )
                 emitted_events.extend(unblock_evs)
             uow.commit()

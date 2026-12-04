@@ -12,6 +12,7 @@ from sourdough.foundation.config import GitHubRepoConfig
 from sourdough.foundation.contracts.repos import (
     PublishRequest,
     PublishResult,
+    RepoBranch,
     RepoCommit,
     RepoFileEntry,
     UpstreamAuth,
@@ -157,3 +158,6 @@ class GitHubRepoStore:
             pr_url=pr_url,
             changed_files=preview.changed_files,
         )
+
+    def list_branches(self, *, prefix: str = "") -> Sequence[RepoBranch]:
+        return self._mirror.list_branches(prefix=prefix)

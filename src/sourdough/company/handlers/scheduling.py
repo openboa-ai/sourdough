@@ -34,13 +34,13 @@ def _target_agent(req: ActionCallRequest) -> str:
 async def _timer_list(
     req: ActionCallRequest, *, state: StateStore, clk: Clock
 ) -> Mapping[str, Any]:
-    now_ns = clk.now_ns()
-    with state.begin_read() as ro:
-        due = ro.scheduler.list_due_timers(now_ns=now_ns + 10**18, limit=200)
+    del clk
     aid = optional_str(req.args, "agent_id")
-    filtered = [t for t in due if aid is None or t.agent_id == aid]
+    clean_aid = aid.removeprefix("agent:") if aid else None
+    with state.begin_read() as ro:
+        timers = ro.scheduler.list_timers(agent_id=clean_aid, status="active", limit=5000)
     page, nxt = paginate_items(
-        filtered, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
+        timers, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
     )
     return {
         "timers": [

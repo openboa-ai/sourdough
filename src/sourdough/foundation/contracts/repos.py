@@ -37,6 +37,17 @@ class RepoCommit:
 
 
 @dataclass(frozen=True, slots=True)
+class RepoBranch:
+    """Pending or auxiliary Git branch returned by RepoStore.list_branches()."""
+
+    name: str
+    sha: str
+    timestamp_ns: int
+    subject: str
+    kind: Literal["work", "consolidation", "conflict", "other"] = "other"
+
+
+@dataclass(frozen=True, slots=True)
 class PublishRequest:
     """Request to propose or merge a shared company feature branch (`work/<id>/<slug>`)."""
 
@@ -118,3 +129,5 @@ class RepoStore(Protocol):
     ) -> str: ...
 
     def publish_change(self, request: PublishRequest) -> PublishResult: ...
+
+    def list_branches(self, *, prefix: str = "") -> Sequence[RepoBranch]: ...
