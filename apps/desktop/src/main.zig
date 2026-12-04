@@ -100,12 +100,58 @@ pub fn resolveFrontendSource(env_map: *std.process.Environ.Map, fallback_dist: [
     });
 }
 
-fn pickDefaultDist(io: std.Io) []const u8 {
-    if (std.Io.Dir.cwd().access(io, "dist/index.html", .{})) |_| {
-        return staged_dist_dir;
+fn dirHasIndex(io: std.Io, dir_path: []const u8) bool {
+    var check_buf: [1200]u8 = undefined;
+    const index_path = std.fmt.bufPrint(&check_buf, "{s}/index.html", .{dir_path}) catch return false;
+    if (std.Io.Dir.cwd().access(io, index_path, .{})) |_| {
+        return true;
     } else |_| {
-        return sibling_dist_dir;
+        return false;
     }
+}
+
+pub fn candidateDistFromExePath(exe_path: []const u8, relative_suffix: []const u8, out_buf: []u8) ?[]const u8 {
+    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
+    // Walk up 2 levels from zig-out/bin/<exe> -> apps/desktop, or 1 level for macOS .app/Contents/MacOS/<exe>.
+    if (std.mem.eql(u8, relative_suffix, "app_root_dist")) {
+        const up1 = std.fs.path.dirname(exe_dir) orelse return null;
+        const up2 = std.fs.path.dirname(up1) orelse return null;
+        return std.fmt.bufPrint(out_buf, "{s}/dist", .{up2}) catch null;
+    }
+    if (std.mem.eql(u8, relative_suffix, "sibling_client_dist")) {
+        const up1 = std.fs.path.dirname(exe_dir) orelse return null;
+        const up2 = std.fs.path.dirname(up1) orelse return null;
+        const up3 = std.fs.path.dirname(up2) orelse return null;
+        return std.fmt.bufPrint(out_buf, "{s}/client/dist", .{up3}) catch null;
+    }
+    if (std.mem.eql(u8, relative_suffix, "bundle_resources_dist")) {
+        const up1 = std.fs.path.dirname(exe_dir) orelse return null;
+        return std.fmt.bufPrint(out_buf, "{s}/Resources/dist", .{up1}) catch null;
+    }
+    return std.fmt.bufPrint(out_buf, "{s}/dist", .{exe_dir}) catch null;
+}
+
+fn pickDefaultDist(io: std.Io, out_buf: []u8) []const u8 {
+    if (dirHasIndex(io, staged_dist_dir)) return staged_dist_dir;
+    if (dirHasIndex(io, sibling_dist_dir)) return sibling_dist_dir;
+
+    var exe_buf: [1024]u8 = undefined;
+    if (std.process.executablePath(io, &exe_buf)) |exe_len| {
+        const exe_path = exe_buf[0..exe_len];
+        const suffixes = [_][]const u8{
+            "app_root_dist",
+            "bundle_resources_dist",
+            "sibling_client_dist",
+            "exe_dir_dist",
+        };
+        for (suffixes) |suffix| {
+            if (candidateDistFromExePath(exe_path, suffix, out_buf)) |cand| {
+                if (dirHasIndex(io, cand)) return cand;
+            }
+        }
+    } else |_| {}
+
+    return sibling_dist_dir;
 }
 
 fn copySlice(dest: []u8, src: []const u8) usize {
@@ -377,11 +423,13 @@ pub const DesktopApp = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    var dist_buf: [1024]u8 = undefined;
+    const default_dist = pickDefaultDist(init.io, &dist_buf);
     var desktop = DesktopApp.init(
         std.heap.page_allocator,
         init.io,
         init.environ_map,
-        pickDefaultDist(init.io),
+        default_dist,
     );
     var handlers = desktop.bridgeHandlers();
     const dispatcher = native_sdk.BridgeDispatcher{
@@ -424,6 +472,30 @@ test "dev server env overrides production bundle for HMR" {
     const src = resolveFrontendSource(&env, staged_dist_dir);
     try std.testing.expectEqual(native_sdk.WebViewSourceKind.url, src.kind);
     try std.testing.expectEqualStrings("http://127.0.0.1:5173/", src.bytes);
+}
+
+test "candidateDistFromExePath resolves desktop dist regardless of working directory" {
+    var buf: [256]u8 = undefined;
+    const dev_dist = candidateDistFromExePath(
+        "/opt/sourdough/apps/desktop/zig-out/bin/sourdough-desktop",
+        "app_root_dist",
+        &buf,
+    ).?;
+    try std.testing.expectEqualStrings("/opt/sourdough/apps/desktop/dist", dev_dist);
+
+    const sibling = candidateDistFromExePath(
+        "/opt/sourdough/apps/desktop/zig-out/bin/sourdough-desktop",
+        "sibling_client_dist",
+        &buf,
+    ).?;
+    try std.testing.expectEqualStrings("/opt/sourdough/apps/client/dist", sibling);
+
+    const bundle = candidateDistFromExePath(
+        "/Applications/Sourdough.app/Contents/MacOS/sourdough-desktop",
+        "bundle_resources_dist",
+        &buf,
+    ).?;
+    try std.testing.expectEqualStrings("/Applications/Sourdough.app/Contents/Resources/dist", bundle);
 }
 
 test "SOURDOUGH_CLIENT_DIST overrides relative bundle path" {

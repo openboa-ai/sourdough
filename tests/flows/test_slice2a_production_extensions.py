@@ -212,11 +212,17 @@ def test_briefings_rollup_and_cursor_pagination_past_100(tmp_path: pathlib.Path)
                 {"channel_id": ch, "thread_root_id": p1["message_id"], "body": "Board reply"},
             )
             _call(client, "collab.post", {"channel_id": ch, "body": "Briefing 2"})
+            _call(
+                client,
+                "collab.post",
+                {"channel_id": ch, "body": "@ceo Please prepare the quarterly summary."},
+            )
             b_page = client.get("/v1/admin/briefings?limit=1").json()
             assert len(b_page["briefings"]) == 1
             assert b_page["next_cursor"] is not None
             b_all = client.get("/v1/admin/briefings?limit=10").json()["briefings"]
             assert any(b["body"] == "Briefing 1" and b["reply_count"] == 1 for b in b_all)
+            assert not any("@ceo Please prepare" in b["body"] for b in b_all)
 
             for i in range(105):
                 _call(client, "work.create", {"title": f"Task #{i}"})
@@ -232,6 +238,45 @@ def test_briefings_rollup_and_cursor_pagination_past_100(tmp_path: pathlib.Path)
                 if not cursor:
                     break
             assert len(seen) >= 105
+    finally:
+        rt.state.close()
+
+
+def test_atomic_approve_resolves_agent_scoped_work_branch(tmp_path: pathlib.Path) -> None:
+    rt = build_control_plane(tmp_path, sandbox_override=FakeSandboxRuntime(tmp_path / "sbx"))
+    try:
+        with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
+            client.post(
+                "/v1/admin/bootstrap",
+                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+            )
+            _push_branch(
+                tmp_path / "repo.git",
+                tmp_path,
+                branch="work/ceo/scoped-plan",
+                files={"shared/scoped.md": "# Scoped\n"},
+                message="add scoped plan",
+            )
+            w = _call(
+                client,
+                "work.create",
+                {
+                    "title": "Ship scoped plan",
+                    "assignee_id": "ceo",
+                    "reviewer_id": "board:owner",
+                    "links": ["work/scoped-plan"],
+                },
+            )
+            w = _call(
+                client,
+                "work.update",
+                {"work_id": w["work_id"], "expected_version": w["version"], "status": "in_review"},
+            )
+            res = client.post(
+                f"/v1/admin/work/{w['work_id']}/approve", json={"expected_version": w["version"]}
+            )
+            assert res.status_code == 200, res.text
+            assert res.json()["merged_branch"] == "work/ceo/scoped-plan"
     finally:
         rt.state.close()
 
