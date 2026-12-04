@@ -12,9 +12,10 @@ from sourdough.foundation.contracts.state_models import (
     InboxItemRecord,
     InboxState,
     ShiftRecord,
+    ShiftStatus,
     TimerRecord,
 )
-from sourdough.foundation.storage.schema import inbox_table
+from sourdough.foundation.storage.schema import inbox_table, shifts_table
 
 
 def row_to_sub(row: RowMapping) -> EventSubscriptionRecord:
@@ -85,7 +86,31 @@ def row_to_shift(row: RowMapping) -> ShiftRecord:
         repo_after_sha=row["repo_after_sha"],
         error_code=row["error_code"],
         finished_at_ns=int(row["finished_at_ns"]) if row["finished_at_ns"] is not None else None,
+        work_id=row["work_id"],
+        session_scope=str(row["session_scope"] or "ops"),
     )
+
+
+def query_shifts(
+    conn: Connection,
+    *,
+    agent_id: str | None = None,
+    status: ShiftStatus | None = None,
+    work_id: str | None = None,
+    limit: int = 30,
+    offset: int = 0,
+) -> Sequence[ShiftRecord]:
+    stmt = sa.select(shifts_table).order_by(shifts_table.c.started_at_ns.desc())
+    if agent_id is not None:
+        stmt = stmt.where(shifts_table.c.agent_id == agent_id)
+    if status is not None:
+        stmt = stmt.where(shifts_table.c.status == status)
+    if work_id is not None:
+        stmt = stmt.where(shifts_table.c.work_id == work_id)
+    if offset > 0:
+        stmt = stmt.offset(offset)
+    stmt = stmt.limit(max(1, min(limit, 5000)))
+    return [row_to_shift(r) for r in conn.execute(stmt).mappings()]
 
 
 def query_inbox_items(

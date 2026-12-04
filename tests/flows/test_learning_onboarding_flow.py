@@ -36,12 +36,12 @@ from sourdough.company import (
     EventRouter,
     HealthWatchdog,
     HireAgentInput,
-    MessengerService,
     OperationalPauseService,
     PolicyService,
     ScheduleTimerInput,
     TimerScheduler,
     WatchdogConfig,
+    WorkBoardService,
     load_template_bundle,
     run_bootstrap,
 )
@@ -464,11 +464,11 @@ async def test_founding_template_bootstrap_provisions_presets_roles_and_no_dup_t
             config_provider=lambda: cfg_mgr.get().config,
             hooks=AgentServiceHooks(repo=repo, audit=audit, clock=clock),
         )
-        messenger = MessengerService(state=state, transport=transport, clock=clock)
+        work_board = WorkBoardService(state=state, transport=transport, clock=clock)
         timers = TimerScheduler(state=state, transport=transport, clock=clock)
         spec, files = load_template_bundle(REPO_ROOT / "templates" / "founding")
         await run_bootstrap(
-            BootstrapDeps(state, repo, policies, agents, messenger, timers, audit, clock=clock),
+            BootstrapDeps(state, repo, policies, agents, work_board, timers, audit, clock=clock),
             BootstrapRequest(template_spec=spec, repo_files=files),
         )
         with state.begin_read() as ro:

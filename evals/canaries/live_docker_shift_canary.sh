@@ -132,8 +132,8 @@ shift = ShiftExecutionInput(
     ),
     gateway_url="http://control-plane:8000",
     shift_token="probe-token-only",
-    triggers=(ShiftTriggerEvent(event_id="ev-1", topic="message.created", payload={"body": "canary"}, trust="internal", source="test"),),
-    authorized_actions=("work.create", "work.list", "collab.post"),
+    triggers=(ShiftTriggerEvent(event_id="ev-1", topic="work.assigned", payload={"title": "canary"}, trust="internal", source="test"),),
+    authorized_actions=("work.create", "work.list", "work.comment"),
 )
 for path, content in adapter.layer1_files(shift).items():
     rt.write_file(handle, path, content)
@@ -218,7 +218,7 @@ from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     BootstrapDeps,
     BootstrapRequest,
-    PostMessageInput,
+    CreateWorkInput,
     load_template_bundle,
     run_bootstrap,
 )
@@ -344,7 +344,7 @@ async def main() -> None:
             repo=rt.repo,
             policies=rt.policies,
             agents=rt.agents,
-            messenger=rt.messenger,
+            work_board=rt.work_board,
             timers=rt.timer_scheduler,
             audit=rt.audit,
         ),
@@ -355,14 +355,12 @@ async def main() -> None:
     server_task = asyncio.create_task(rt.server.serve())
     await asyncio.sleep(0.5)
     try:
-        with rt.state.begin_read() as ro:
-            general = ro.collab.get_channel_by_name("general")
-        assert general is not None
-        await rt.messenger.post_message(
-            PostMessageInput(
-                channel_id=general.channel_id,
-                sender_id="board:owner",
-                body="Execute live E2E canary shift @ceo",
+        from sourdough.company import CreateWorkInput
+        await rt.work_board.create_item(
+            CreateWorkInput(
+                title="Execute live E2E canary shift",
+                created_by="board:owner",
+                assignee_id="ceo",
             )
         )
         # Route event -> inbox -> dispatch real Plane 2 Docker shift!

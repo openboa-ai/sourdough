@@ -16,7 +16,7 @@ from tests.fakes.sandbox import FakeSandboxRuntime
 from sourdough.company import (
     BootstrapDeps,
     BootstrapRequest,
-    PostMessageInput,
+    CreateWorkInput,
     load_template_bundle,
     run_bootstrap,
 )
@@ -258,26 +258,23 @@ async def test_control_plane_orchestrator_routes_message_and_dispatches_shift(
             repo=runtime.repo,
             policies=runtime.policies,
             agents=runtime.agents,
-            messenger=runtime.messenger,
+            work_board=runtime.work_board,
             timers=runtime.timer_scheduler,
             audit=runtime.audit,
         ),
         BootstrapRequest(template_spec=spec, repo_files=repo_files, actor_id="board:owner"),
     )
 
-    with runtime.state.begin_read() as ro:
-        general = ro.collab.get_channel_by_name("general")
-    assert general is not None
-
     stop_event = asyncio.Event()
     loop_task = asyncio.create_task(runtime.orchestrator.run(stop_event))
     try:
-        # Post a message targeting ceo -> EventTransport -> EventRouter -> Inbox -> Shift!
-        await runtime.messenger.post_message(
-            PostMessageInput(
-                channel_id=general.channel_id,
-                sender_id="board:owner",
-                body="Please review Q1 operations @ceo",
+        # Assign work item to ceo -> EventTransport -> EventRouter -> Inbox -> Shift!
+        await runtime.work_board.create_item(
+            CreateWorkInput(
+                title="Please review Q1 operations",
+                description="Review Q1 operations and post executive summary.",
+                created_by="board:owner",
+                assignee_id="ceo",
             )
         )
         for _ in range(40):

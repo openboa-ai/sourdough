@@ -20,6 +20,7 @@ from sourdough.foundation.contracts.state_models import (
     ConnectorInboundMode,
     ConnectorRecord,
     InboxState,
+    WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import Clock
 from sourdough.foundation.errors import (
@@ -50,53 +51,73 @@ def list_briefings_rollup(
     limit: int = 20,
     since_ns: int | None = None,
 ) -> Mapping[str, Any]:
-    """Server-side paginated rollup of executive briefings & threaded Board replies."""
+    """Server-side paginated Executive Briefings projected strictly from work_entries (ADR-44)."""
     with state.begin_read() as ro:
-        channels = ro.collab.list_channels()
-        preferred = [c for c in channels if c.name in {"briefings", "general", "executive"}]
-        target_channels = preferred or list(channels[:3])
+        raw_entries = list(
+            ro.collab.list_entries_by_kinds(
+                ("status_update", "outcome", "escalation"),
+                since_ns=since_ns,
+                limit=500,
+            )
+        )
+        roots = [e for e in raw_entries if e.reply_to_entry_id is None]
+        work_cache: dict[str, Any] = {}
+        filtered: list[tuple[Any, Any, dict[str, Any]]] = []
+        for entry in roots:
+            work = work_cache.get(entry.work_id)
+            if work is None:
+                work = ro.collab.get_work_item(entry.work_id)
+                work_cache[entry.work_id] = work
+            if work is None:
+                continue
+            try:
+                meta = json.loads(entry.meta_json or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            meta_dict = meta if isinstance(meta, dict) else {}
+            audience = meta_dict.get("audience") or (
+                "board" if work.kind == "initiative" else "internal"
+            )
+            if entry.kind == "status_update" and audience != "board":
+                continue
+            filtered.append((entry, work, meta_dict))
+
+        replies_all = ro.collab.list_entry_replies([e.entry_id for e, _, _ in filtered])
+        by_root: dict[int, list[Any]] = {}
+        for rep in replies_all:
+            if rep.reply_to_entry_id is not None:
+                by_root.setdefault(rep.reply_to_entry_id, []).append(rep)
+
         items: list[dict[str, Any]] = []
-        for ch in target_channels:
-            msgs = ro.collab.list_recent_messages(ch.channel_id, limit=500)
-            by_root: dict[int, list[Any]] = {}
-            roots = []
-            for m in msgs:
-                if m.thread_root_id is None:
-                    roots.append(m)
-                else:
-                    by_root.setdefault(m.thread_root_id, []).append(m)
-            for root in roots:
-                if since_ns is not None and root.created_at_ns <= since_ns:
-                    continue
-                mentions = json.loads(root.mentions_json or "[]")
-                # Exclude outgoing Board-to-employee directives (@ceo ...) from Executive Briefings.
-                if root.sender_id.startswith("board:") and (
-                    len(mentions) > 0 or root.body.lstrip().startswith("@")
-                ):
-                    continue
-                replies = sorted(by_root.get(root.message_id, []), key=lambda r: r.created_at_ns)
-                items.append(
-                    {
-                        "message_id": root.message_id,
-                        "channel_id": ch.channel_id,
-                        "channel_name": ch.name,
-                        "sender_id": root.sender_id,
-                        "body": root.body,
-                        "mentions": mentions,
-                        "links": json.loads(root.links_json or "[]"),
-                        "created_at_ns": root.created_at_ns,
-                        "reply_count": len(replies),
-                        "replies": [
-                            {
-                                "message_id": r.message_id,
-                                "sender_id": r.sender_id,
-                                "body": r.body,
-                                "created_at_ns": r.created_at_ns,
-                            }
-                            for r in replies
-                        ],
-                    }
-                )
+        for entry, work, meta_dict in filtered:
+            replies = sorted(by_root.get(entry.entry_id, []), key=lambda r: r.created_at_ns)
+            items.append(
+                {
+                    "entry_id": entry.entry_id,
+                    "work_id": work.work_id,
+                    "work_title": work.title,
+                    "work_kind": work.kind,
+                    "work_status": work.status,
+                    "health": meta_dict.get("health") or work.health,
+                    "outcome_status": work.outcome_status,
+                    "entry_kind": entry.kind,
+                    "author_id": entry.author_id,
+                    "body": entry.body,
+                    "links": json.loads(entry.links_json or "[]"),
+                    "meta": meta_dict,
+                    "created_at_ns": entry.created_at_ns,
+                    "reply_count": len(replies),
+                    "replies": [
+                        {
+                            "entry_id": r.entry_id,
+                            "author_id": r.author_id,
+                            "body": r.body,
+                            "created_at_ns": r.created_at_ns,
+                        }
+                        for r in replies
+                    ],
+                }
+            )
     items.sort(key=lambda x: int(x["created_at_ns"]), reverse=True)
     page, nxt = paginate_items(items, cursor=cursor, limit=max(1, min(limit, 100)))
     return {"briefings": page, "next_cursor": nxt}
@@ -419,3 +440,29 @@ def finish_oauth_callback(
         "state_verified": True,
         "token_url": str(oauth["token_url"]) if oauth else None,
     }
+
+
+def is_board_escalated_work(item: WorkItemRecord, known_agent_ids: set[str]) -> bool:
+    """Strict REQ-UI-02 filter separating Board escalations from peer agent reviews."""
+    if item.status != "in_review":
+        return False
+    rev = (item.reviewer_id or "").strip()
+    if not rev or rev == "board" or rev.startswith("board:"):
+        return True
+    return not (rev.startswith("agent:") or rev in known_agent_ids)
+
+
+def extract_work_branch(links_json: str) -> str | None:
+    try:
+        raw = json.loads(links_json or "[]")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, list):
+        return None
+    for entry in raw:
+        if not isinstance(entry, str):
+            continue
+        clean = entry.strip().removeprefix("branch:")
+        if clean.startswith("work/"):
+            return clean
+    return None

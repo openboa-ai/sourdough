@@ -1,4 +1,4 @@
-"""Bounded-context SQLAlchemy Core CollabStore (channels, members, messages, work DAG)."""
+"""Bounded-context SQLAlchemy Core CollabStore (work_items, work_entries, work_relations)."""
 
 from __future__ import annotations
 
@@ -6,286 +6,43 @@ import json
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.engine import Connection
 
 from sourdough.foundation.contracts.state_models import (
-    ChannelMemberRecord,
-    ChannelRecord,
-    MessageRecord,
-    WorkDependencyRecord,
+    WorkEntryKind,
+    WorkEntryRecord,
+    WorkExecutionStats,
     WorkItemRecord,
+    WorkKind,
+    WorkOutcomeStatus,
+    WorkQueryFilter,
+    WorkRelationKind,
+    WorkRelationRecord,
     WorkStatus,
 )
-from sourdough.foundation.errors import (
-    NotFoundError,
-    PreconditionFailedError,
-    ValidationFailedError,
-    VersionConflictError,
+from sourdough.foundation.errors import NotFoundError, VersionConflictError
+from sourdough.foundation.storage.schema import work_items_table
+from sourdough.foundation.storage.stores_work import (
+    add_work_relation,
+    insert_work_entry,
+    query_entries_by_kinds,
+    query_entry_replies,
+    query_open_elicitations,
+    query_outcomes_for_agent,
+    query_work_entries,
+    query_work_entry,
+    query_work_execution_stats,
+    query_work_items,
+    query_work_relations,
+    remove_work_relation,
+    update_entry_meta,
 )
-from sourdough.foundation.storage.schema import (
-    channel_members_table,
-    channels_table,
-    messages_table,
-    work_dependencies_table,
-    work_items_table,
-)
-
-
-def _row_to_channel(row: RowMapping) -> ChannelRecord:
-    return ChannelRecord(
-        channel_id=row["channel_id"],
-        kind=row["kind"],
-        name=row["name"],
-        topic=row["topic"],
-        created_by=row["created_by"],
-        created_at_ns=int(row["created_at_ns"]),
-        archived_at_ns=int(row["archived_at_ns"]) if row["archived_at_ns"] is not None else None,
-    )
-
-
-def _row_to_member(row: RowMapping) -> ChannelMemberRecord:
-    return ChannelMemberRecord(
-        channel_id=row["channel_id"],
-        member_id=row["member_id"],
-        last_read_message_id=(
-            int(row["last_read_message_id"]) if row["last_read_message_id"] is not None else None
-        ),
-        joined_at_ns=int(row["joined_at_ns"]),
-        updated_at_ns=int(row["updated_at_ns"]),
-    )
-
-
-def _row_to_message(row: RowMapping) -> MessageRecord:
-    return MessageRecord(
-        message_id=int(row["message_id"]),
-        channel_id=row["channel_id"],
-        sender_id=row["sender_id"],
-        thread_root_id=int(row["thread_root_id"]) if row["thread_root_id"] is not None else None,
-        idempotency_key=row["idempotency_key"],
-        body=row["body"],
-        mentions_json=row["mentions_json"],
-        links_json=row["links_json"],
-        created_at_ns=int(row["created_at_ns"]),
-        edited_at_ns=int(row["edited_at_ns"]) if row["edited_at_ns"] is not None else None,
-    )
-
-
-def _row_to_work(row: RowMapping) -> WorkItemRecord:
-    return WorkItemRecord(
-        work_id=row["work_id"],
-        parent_id=row["parent_id"],
-        idempotency_key=row["idempotency_key"],
-        title=row["title"],
-        description=row["description"],
-        priority=int(row["priority"]),
-        status=row["status"],
-        assignee_id=row["assignee_id"],
-        reviewer_id=row["reviewer_id"],
-        created_by=row["created_by"],
-        links_json=row["links_json"],
-        thread_root_id=int(row["thread_root_id"]) if row["thread_root_id"] is not None else None,
-        version=int(row["version"]),
-        due_at_ns=int(row["due_at_ns"]) if row["due_at_ns"] is not None else None,
-        created_at_ns=int(row["created_at_ns"]),
-        updated_at_ns=int(row["updated_at_ns"]),
-    )
+from sourdough.foundation.storage.stores_work import row_to_work as _row_to_work
 
 
 class SqlCollabStore:
     def __init__(self, conn: Connection) -> None:
         self._conn = conn
-
-    def create_channel(self, channel: ChannelRecord) -> None:
-        self._conn.execute(
-            sa.insert(channels_table).values(
-                channel_id=channel.channel_id,
-                kind=channel.kind,
-                name=channel.name,
-                topic=channel.topic,
-                created_by=channel.created_by,
-                created_at_ns=channel.created_at_ns,
-                archived_at_ns=channel.archived_at_ns,
-            )
-        )
-
-    def get_channel(self, channel_id: str) -> ChannelRecord | None:
-        row = (
-            self._conn.execute(
-                sa.select(channels_table).where(channels_table.c.channel_id == channel_id)
-            )
-            .mappings()
-            .first()
-        )
-        return _row_to_channel(row) if row is not None else None
-
-    def get_channel_by_name(self, name: str) -> ChannelRecord | None:
-        row = (
-            self._conn.execute(sa.select(channels_table).where(channels_table.c.name == name))
-            .mappings()
-            .first()
-        )
-        return _row_to_channel(row) if row is not None else None
-
-    def list_channels(self, *, member_id: str | None = None) -> Sequence[ChannelRecord]:
-        if member_id is None:
-            stmt = sa.select(channels_table).order_by(channels_table.c.name.asc())
-        else:
-            stmt = (
-                sa.select(channels_table)
-                .join(
-                    channel_members_table,
-                    channels_table.c.channel_id == channel_members_table.c.channel_id,
-                )
-                .where(channel_members_table.c.member_id == member_id)
-                .order_by(channels_table.c.name.asc())
-            )
-        return [_row_to_channel(r) for r in self._conn.execute(stmt).mappings()]
-
-    def add_member(self, member: ChannelMemberRecord) -> None:
-        exists = self._conn.execute(
-            sa.select(channel_members_table.c.member_id).where(
-                channel_members_table.c.channel_id == member.channel_id,
-                channel_members_table.c.member_id == member.member_id,
-            )
-        ).scalar_one_or_none()
-        if exists is not None:
-            return
-        self._conn.execute(
-            sa.insert(channel_members_table).values(
-                channel_id=member.channel_id,
-                member_id=member.member_id,
-                last_read_message_id=member.last_read_message_id,
-                joined_at_ns=member.joined_at_ns,
-                updated_at_ns=member.updated_at_ns,
-            )
-        )
-
-    def list_members(self, channel_id: str) -> Sequence[ChannelMemberRecord]:
-        stmt = sa.select(channel_members_table).where(
-            channel_members_table.c.channel_id == channel_id
-        )
-        return [_row_to_member(r) for r in self._conn.execute(stmt).mappings()]
-
-    def advance_read_cursor(
-        self, channel_id: str, member_id: str, *, last_read_message_id: int, updated_at_ns: int
-    ) -> None:
-        self._conn.execute(
-            sa.update(channel_members_table)
-            .where(
-                channel_members_table.c.channel_id == channel_id,
-                channel_members_table.c.member_id == member_id,
-                sa.or_(
-                    channel_members_table.c.last_read_message_id.is_(None),
-                    channel_members_table.c.last_read_message_id < last_read_message_id,
-                ),
-            )
-            .values(last_read_message_id=last_read_message_id, updated_at_ns=updated_at_ns)
-        )
-
-    def post_message(self, message: MessageRecord) -> MessageRecord:
-        if message.idempotency_key is not None:
-            existing = (
-                self._conn.execute(
-                    sa.select(messages_table).where(
-                        messages_table.c.idempotency_key == message.idempotency_key
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if existing is not None:
-                return _row_to_message(existing)
-
-        if message.thread_root_id is not None:
-            root = (
-                self._conn.execute(
-                    sa.select(messages_table.c.thread_root_id).where(
-                        messages_table.c.message_id == message.thread_root_id
-                    )
-                )
-                .mappings()
-                .first()
-            )
-            if root is None:
-                raise NotFoundError(f"Thread root message {message.thread_root_id} not found.")
-            if root["thread_root_id"] is not None:
-                raise ValidationFailedError(
-                    "Nested sub-threads are prohibited (REQ-COL-02); reply to the root message."
-                )
-
-        res = self._conn.execute(
-            sa.insert(messages_table).values(
-                channel_id=message.channel_id,
-                sender_id=message.sender_id,
-                thread_root_id=message.thread_root_id,
-                idempotency_key=message.idempotency_key,
-                body=message.body,
-                mentions_json=message.mentions_json,
-                links_json=message.links_json,
-                created_at_ns=message.created_at_ns,
-                edited_at_ns=message.edited_at_ns,
-            )
-        )
-        pk = res.inserted_primary_key
-        if not pk:
-            raise PreconditionFailedError("Message insert did not return a primary key.")
-        msg_id = int(pk[0])
-        inserted = (
-            self._conn.execute(
-                sa.select(messages_table).where(messages_table.c.message_id == msg_id)
-            )
-            .mappings()
-            .one()
-        )
-        return _row_to_message(inserted)
-
-    def list_unread_messages(
-        self, channel_id: str, member_id: str, *, limit: int = 20
-    ) -> Sequence[MessageRecord]:
-        cursor = self._conn.execute(
-            sa.select(channel_members_table.c.last_read_message_id).where(
-                channel_members_table.c.channel_id == channel_id,
-                channel_members_table.c.member_id == member_id,
-            )
-        ).scalar_one_or_none()
-        after_id = int(cursor) if cursor is not None else 0
-        stmt = (
-            sa.select(messages_table)
-            .where(
-                messages_table.c.channel_id == channel_id,
-                messages_table.c.message_id > after_id,
-            )
-            .order_by(messages_table.c.message_id.asc())
-            .limit(max(1, min(limit, 100)))
-        )
-        return [_row_to_message(r) for r in self._conn.execute(stmt).mappings()]
-
-    def list_recent_messages(self, channel_id: str, *, limit: int = 50) -> Sequence[MessageRecord]:
-        stmt = (
-            sa.select(messages_table)
-            .where(messages_table.c.channel_id == channel_id)
-            .order_by(messages_table.c.message_id.desc())
-            .limit(max(1, min(limit, 200)))
-        )
-        rows = list(self._conn.execute(stmt).mappings())
-        rows.reverse()
-        return [_row_to_message(r) for r in rows]
-
-    def list_thread_messages(
-        self, thread_root_id: int, *, limit: int = 50
-    ) -> Sequence[MessageRecord]:
-        stmt = (
-            sa.select(messages_table)
-            .where(
-                sa.or_(
-                    messages_table.c.message_id == thread_root_id,
-                    messages_table.c.thread_root_id == thread_root_id,
-                )
-            )
-            .order_by(messages_table.c.message_id.asc())
-            .limit(max(1, min(limit, 100)))
-        )
-        return [_row_to_message(r) for r in self._conn.execute(stmt).mappings()]
 
     def create_work_item(self, item: WorkItemRecord) -> WorkItemRecord:
         if item.idempotency_key is not None:
@@ -303,19 +60,25 @@ class SqlCollabStore:
         self._conn.execute(
             sa.insert(work_items_table).values(
                 work_id=item.work_id,
+                kind=item.kind,
                 parent_id=item.parent_id,
                 idempotency_key=item.idempotency_key,
                 title=item.title,
                 description=item.description,
                 priority=item.priority,
                 status=item.status,
+                health=item.health,
                 assignee_id=item.assignee_id,
                 reviewer_id=item.reviewer_id,
                 created_by=item.created_by,
                 links_json=item.links_json,
-                thread_root_id=item.thread_root_id,
+                expected_outcome=item.expected_outcome,
+                outcome_status=item.outcome_status,
+                outcome_summary=item.outcome_summary,
+                outcome_review_at_ns=item.outcome_review_at_ns,
                 version=item.version,
                 due_at_ns=item.due_at_ns,
+                completed_at_ns=item.completed_at_ns,
                 created_at_ns=item.created_at_ns,
                 updated_at_ns=item.updated_at_ns,
             )
@@ -333,17 +96,26 @@ class SqlCollabStore:
         return _row_to_work(row) if row is not None else None
 
     def list_work_items(
-        self, *, status: WorkStatus | None = None, assignee_id: str | None = None, limit: int = 20
+        self,
+        *,
+        status: WorkStatus | None = None,
+        assignee_id: str | None = None,
+        kind: WorkKind | None = None,
+        outcome_status: WorkOutcomeStatus | None = None,
+        parent_id: str | None = None,
+        limit: int = 20,
     ) -> Sequence[WorkItemRecord]:
-        stmt = sa.select(work_items_table).order_by(
-            work_items_table.c.priority.asc(), work_items_table.c.created_at_ns.asc()
+        return query_work_items(
+            self._conn,
+            WorkQueryFilter(
+                status=status,
+                assignee_id=assignee_id,
+                kind=kind,
+                outcome_status=outcome_status,
+                parent_id=parent_id,
+                limit=limit,
+            ),
         )
-        if status is not None:
-            stmt = stmt.where(work_items_table.c.status == status)
-        if assignee_id is not None:
-            stmt = stmt.where(work_items_table.c.assignee_id == assignee_id)
-        stmt = stmt.limit(max(1, min(limit, 5000)))
-        return [_row_to_work(r) for r in self._conn.execute(stmt).mappings()]
 
     def list_children(self, parent_id: str) -> Sequence[WorkItemRecord]:
         stmt = (
@@ -407,15 +179,22 @@ class SqlCollabStore:
                 work_items_table.c.version == expected_version,
             )
             .values(
+                kind=item.kind,
+                parent_id=item.parent_id,
                 title=item.title,
                 description=item.description,
                 priority=item.priority,
                 status=item.status,
+                health=item.health,
                 assignee_id=item.assignee_id,
                 reviewer_id=item.reviewer_id,
                 links_json=item.links_json,
-                thread_root_id=item.thread_root_id,
+                expected_outcome=item.expected_outcome,
+                outcome_status=item.outcome_status,
+                outcome_summary=item.outcome_summary,
+                outcome_review_at_ns=item.outcome_review_at_ns,
                 due_at_ns=item.due_at_ns,
+                completed_at_ns=item.completed_at_ns,
                 version=new_version,
                 updated_at_ns=item.updated_at_ns,
             )
@@ -434,42 +213,74 @@ class SqlCollabStore:
             raise NotFoundError(f"Work item '{item.work_id}' not found.")
         return updated
 
-    def add_dependency(self, edge: WorkDependencyRecord) -> None:
-        if edge.work_id == edge.blocked_by_work_id:
-            raise PreconditionFailedError("A work item cannot depend on itself.")
-        # Reject cycles fail-closed: verify work_id is not reachable from blocked_by_work_id.
-        frontier = [edge.blocked_by_work_id]
-        visited: set[str] = set()
-        while frontier:
-            node = frontier.pop()
-            if node == edge.work_id:
-                raise PreconditionFailedError(
-                    f"Dependency cycle detected involving '{edge.work_id}' and "
-                    f"'{edge.blocked_by_work_id}'."
-                )
-            if node in visited:
-                continue
-            visited.add(node)
-            frontier.extend(self.list_blockers(node))
-        self._conn.execute(
-            sa.insert(work_dependencies_table).values(
-                work_id=edge.work_id,
-                blocked_by_work_id=edge.blocked_by_work_id,
-            )
-        )
-
     def list_blockers(self, work_id: str) -> Sequence[str]:
-        rows = self._conn.execute(
-            sa.select(work_dependencies_table.c.blocked_by_work_id).where(
-                work_dependencies_table.c.work_id == work_id
-            )
-        ).scalars()
-        return list(rows)
+        _, incoming = query_work_relations(self._conn, work_id, relation_kind="blocks")
+        return [r.source_work_id for r in incoming]
 
     def list_dependents(self, blocked_by_work_id: str) -> Sequence[str]:
-        rows = self._conn.execute(
-            sa.select(work_dependencies_table.c.work_id).where(
-                work_dependencies_table.c.blocked_by_work_id == blocked_by_work_id
-            )
-        ).scalars()
-        return list(rows)
+        outgoing, _ = query_work_relations(self._conn, blocked_by_work_id, relation_kind="blocks")
+        return [r.target_work_id for r in outgoing]
+
+    def add_relation(self, edge: WorkRelationRecord) -> None:
+        add_work_relation(self._conn, edge)
+
+    def remove_relation(
+        self, source_work_id: str, target_work_id: str, relation_kind: WorkRelationKind
+    ) -> bool:
+        return remove_work_relation(self._conn, source_work_id, target_work_id, relation_kind)
+
+    def list_relations(
+        self, work_id: str, *, relation_kind: WorkRelationKind | None = None
+    ) -> tuple[Sequence[WorkRelationRecord], Sequence[WorkRelationRecord]]:
+        return query_work_relations(self._conn, work_id, relation_kind=relation_kind)
+
+    def add_work_entry(self, entry: WorkEntryRecord) -> tuple[WorkEntryRecord, bool]:
+        return insert_work_entry(self._conn, entry)
+
+    def get_work_entry(self, entry_id: int) -> WorkEntryRecord | None:
+        return query_work_entry(self._conn, entry_id)
+
+    def list_work_entries(
+        self,
+        work_id: str,
+        *,
+        kind: WorkEntryKind | None = None,
+        limit: int = 50,
+        after_entry_id: int | None = None,
+    ) -> Sequence[WorkEntryRecord]:
+        return query_work_entries(
+            self._conn, work_id, kind=kind, limit=limit, after_entry_id=after_entry_id
+        )
+
+    def update_work_entry_meta(self, entry_id: int, *, meta_json: str) -> None:
+        update_entry_meta(self._conn, entry_id, meta_json=meta_json)
+
+    def list_entries_by_kinds(
+        self,
+        kinds: Sequence[WorkEntryKind],
+        *,
+        since_ns: int | None = None,
+        after_entry_id: int | None = None,
+        limit: int = 200,
+    ) -> Sequence[WorkEntryRecord]:
+        return query_entries_by_kinds(
+            self._conn, kinds, since_ns=since_ns, after_entry_id=after_entry_id, limit=limit
+        )
+
+    def list_entry_replies(self, root_entry_ids: Sequence[int]) -> Sequence[WorkEntryRecord]:
+        return query_entry_replies(self._conn, root_entry_ids)
+
+    def list_open_elicitations(
+        self, *, work_id: str | None = None, target_id: str | None = None
+    ) -> Sequence[WorkEntryRecord]:
+        return query_open_elicitations(self._conn, work_id=work_id, target_id=target_id)
+
+    def list_outcomes_for_agent(
+        self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
+    ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]:
+        return query_outcomes_for_agent(
+            self._conn, agent_id, after_entry_id=after_entry_id, limit=limit
+        )
+
+    def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats:
+        return query_work_execution_stats(self._conn, work_id)

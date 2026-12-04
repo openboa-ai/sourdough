@@ -18,7 +18,7 @@ from sourdough.foundation.contracts.state_models import TimerKind, TimerRecord, 
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
 
-_ALLOWED_LIFECYCLE_TOPICS = frozenset({"memory.consolidation_due"})
+_ALLOWED_LIFECYCLE_TOPICS = frozenset({"memory.consolidation_due", "work.outcome_due"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +177,14 @@ class TimerScheduler:
                     and explicit_topic in _ALLOWED_LIFECYCLE_TOPICS
                     else "timer.due"
                 )
+                payload: dict[str, Any] = {
+                    "timer_id": timer.timer_id,
+                    "label": timer.label,
+                    "fire_count": next_count,
+                    "data": raw_payload,
+                }
+                if isinstance(raw_payload, dict) and isinstance(raw_payload.get("work_id"), str):
+                    payload["work_id"] = raw_payload["work_id"]
                 to_emit.append(
                     EventEnvelope(
                         event_id=self._ids.new_id("ev"),
@@ -187,12 +195,7 @@ class TimerScheduler:
                         target_ids=(timer.agent_id,),
                         dedupe_key=f"timer:{timer.timer_id}:{next_count}",
                         occurred_at_ns=now_ns,
-                        payload={
-                            "timer_id": timer.timer_id,
-                            "label": timer.label,
-                            "fire_count": next_count,
-                            "data": raw_payload,
-                        },
+                        payload=payload,
                     )
                 )
             uow.commit()

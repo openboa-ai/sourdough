@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +16,7 @@ from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     InboxItemRecord,
     ShiftRecord,
+    WorkEntryRecord,
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
@@ -153,9 +155,12 @@ def _detect_stalled_work(
     now_ns: int,
     stall_ns: int,
 ) -> list[HealthAlert]:
+    last_shift_by_work: dict[str, int] = {}
     last_shift_by_agent: dict[str, int] = {}
     for sh in shifts:
         ts = sh.finished_at_ns or sh.started_at_ns
+        if sh.work_id and ts > last_shift_by_work.get(sh.work_id, 0):
+            last_shift_by_work[sh.work_id] = ts
         if ts > last_shift_by_agent.get(sh.agent_id, 0):
             last_shift_by_agent[sh.agent_id] = ts
 
@@ -165,7 +170,9 @@ def _detect_stalled_work(
             continue
         if (now_ns - item.updated_at_ns) < stall_ns:
             continue
-        last_activity = last_shift_by_agent.get(item.assignee_id, 0) if item.assignee_id else 0
+        last_activity = last_shift_by_work.get(item.work_id, 0)
+        if last_activity == 0 and item.assignee_id:
+            last_activity = last_shift_by_agent.get(item.assignee_id, 0)
         if last_activity >= item.updated_at_ns and (now_ns - last_activity) < stall_ns:
             continue
         alerts.append(
@@ -185,6 +192,65 @@ def _detect_stalled_work(
                 },
             )
         )
+    return alerts
+
+
+def _detect_elicitation_anomalies(
+    work_items: list[WorkItemRecord],
+    open_elicitations: Sequence[WorkEntryRecord],
+    active_ids: set[str],
+    *,
+    now_ns: int,
+    stall_ns: int,
+) -> list[HealthAlert]:
+    by_work = {w.work_id: w for w in work_items}
+    alerts: list[HealthAlert] = []
+    for el in open_elicitations:
+        work = by_work.get(el.work_id)
+        if work is None or work.status != "needs_input":
+            continue
+        try:
+            meta = json.loads(el.meta_json or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        raw_target = str(meta.get("target_id") or "") if isinstance(meta, dict) else ""
+        if not raw_target or raw_target == "board" or raw_target.startswith("board:"):
+            continue
+        clean_target = raw_target.removeprefix("agent:")
+        if clean_target not in active_ids:
+            alerts.append(
+                HealthAlert(
+                    kind="orphaned_elicitation",
+                    dedupe_key=f"health:orphan_elicit:{el.entry_id}:{clean_target}",
+                    resource_ref=f"work:{work.work_id}",
+                    summary=(
+                        f"Work item '{work.work_id}' awaits elicitation #{el.entry_id} "
+                        f"from inactive employee '{clean_target}'."
+                    ),
+                    details={
+                        "work_id": work.work_id,
+                        "entry_id": el.entry_id,
+                        "target_id": clean_target,
+                    },
+                )
+            )
+        elif (now_ns - el.created_at_ns) >= stall_ns:
+            alerts.append(
+                HealthAlert(
+                    kind="stalled_needs_input_work",
+                    dedupe_key=f"health:stalled_elicit:{el.entry_id}",
+                    resource_ref=f"work:{work.work_id}",
+                    summary=(
+                        f"Work item '{work.work_id}' has been awaiting elicitation #{el.entry_id} "
+                        f"from '{clean_target}' past the stall threshold."
+                    ),
+                    details={
+                        "work_id": work.work_id,
+                        "entry_id": el.entry_id,
+                        "target_id": clean_target,
+                    },
+                )
+            )
     return alerts
 
 
@@ -227,7 +293,10 @@ class HealthWatchdog:
             dead_letters = list(ro.scheduler.list_inbox_items(state="dead_letter", limit=50))
             shifts = list(ro.scheduler.list_shifts(limit=300))
             work_items = list(ro.collab.list_work_items(limit=500))
+            open_elicitations = list(ro.collab.list_open_elicitations())
 
+        active_ids = {a.agent_id for a in active_agents}
+        stall_ns = int(self._cfg.stalled_work_seconds * 1_000_000_000)
         alerts: list[HealthAlert] = [
             *_detect_dead_letters(dead_letters),
             *_detect_consecutive_failures(
@@ -239,15 +308,12 @@ class HealthWatchdog:
                 now_ns=now_ns,
                 grace_ns=int(self._cfg.unmerged_done_grace_seconds * 1_000_000_000),
             ),
-            *_detect_stalled_work(
-                work_items,
-                shifts,
-                now_ns=now_ns,
-                stall_ns=int(self._cfg.stalled_work_seconds * 1_000_000_000),
+            *_detect_stalled_work(work_items, shifts, now_ns=now_ns, stall_ns=stall_ns),
+            *_detect_elicitation_anomalies(
+                work_items, open_elicitations, active_ids, now_ns=now_ns, stall_ns=stall_ns
             ),
         ]
 
-        active_ids = {a.agent_id for a in active_agents}
         targets: tuple[str, ...] = ("ceo",) if "ceo" in active_ids else ()
         newly_emitted: list[HealthAlert] = []
         for alert in alerts:

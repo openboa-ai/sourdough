@@ -39,11 +39,25 @@ def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> tuple[str, ...]
         inner = raw.get("payload")
         payload = inner if isinstance(inner, dict) else raw
         wid = payload.get("work_id") or raw.get("work_id")
+        if not isinstance(wid, str) or not wid.strip():
+            data = payload.get("data")
+            if isinstance(data, dict):
+                wid = data.get("work_id")
         if isinstance(wid, str) and wid.strip():
             clean = wid.strip()
             if clean not in found:
                 found.append(clean)
     return tuple(found)
+
+
+def extract_primary_work_id(
+    batch: Sequence[InboxItemRecord], *, is_consolidation: bool = False
+) -> str | None:
+    """Return the single primary work_id for shift attribution when batch targets one Work."""
+    if is_consolidation:
+        return None
+    work_ids = _extract_batch_work_ids(batch)
+    return work_ids[0] if len(work_ids) == 1 else None
 
 
 def resolve_session_scope(
@@ -52,9 +66,9 @@ def resolve_session_scope(
     """Resolve deterministic acpx session scope from claimed inbox batch (ADR-37.1)."""
     if is_consolidation:
         return "consolidation"
-    work_ids = _extract_batch_work_ids(batch)
-    if len(work_ids) == 1:
-        return work_scope_name(work_ids[0])
+    primary = extract_primary_work_id(batch, is_consolidation=False)
+    if primary is not None:
+        return work_scope_name(primary)
     return "ops"
 
 

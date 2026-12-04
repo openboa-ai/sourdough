@@ -1,4 +1,4 @@
-"""Review feedback recording & transition event assembly for WorkBoardService (ADR-38)."""
+"""Review feedback recording & transition event assembly for WorkBoardService (ADR-38, ADR-41)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from sourdough.company.collab.work_events import (
     build_parent_rollup_event,
     clean_agent_id,
     is_repeated_feedback,
+    normalize_feedback_hash,
     resolve_completed_target,
     resolve_escalation_target,
 )
@@ -19,18 +20,19 @@ from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import (
-    ChannelRecord,
-    MessageRecord,
+    WorkEntryKind,
+    WorkEntryRecord,
     WorkItemRecord,
 )
 from sourdough.foundation.contracts.types import IdGenerator
+from sourdough.foundation.scrubbing import scrub_text
 
 
 @dataclass(frozen=True, slots=True)
 class FeedbackOutcome:
     """Result of recording review feedback and evaluating escalation circuit breakers."""
 
-    thread_root_id: int
+    entry_id: int
     review_round: int
     wake_target: str | None
     escalated_to: str | None = None
@@ -39,7 +41,7 @@ class FeedbackOutcome:
 
 @dataclass(frozen=True, slots=True)
 class TransitionContext:
-    """Grouped parameters for collecting Blackboard WorkItem state-transition events."""
+    """Grouped parameters for collecting WorkItem state-transition events."""
 
     cur: WorkItemRecord
     saved: WorkItemRecord
@@ -50,50 +52,6 @@ class TransitionContext:
     trigger_loop_depth: int = 0
     correlation_id: str = ""
     causation_id: str | None = None
-
-
-def unresolved_blockers(uow: UnitOfWork, work_id: str) -> list[str]:
-    unresolved: list[str] = []
-    for blocker_id in uow.collab.list_blockers(work_id):
-        blocker = uow.collab.get_work_item(blocker_id)
-        if blocker is None or blocker.status != "done":
-            unresolved.append(blocker_id)
-    return unresolved
-
-
-def ensure_work_thread_root(
-    uow: UnitOfWork, *, cur: WorkItemRecord, actor_id: str, now_ns: int, ids: IdGenerator
-) -> tuple[int, str]:
-    ch = uow.collab.get_channel_by_name("general")
-    if ch is None:
-        channels = uow.collab.list_channels()
-        ch = channels[0] if channels else None
-    if ch is None:
-        ch = ChannelRecord(
-            channel_id=ids.new_id("ch"),
-            kind="public",
-            name="general",
-            topic="Company-wide coordination",
-            created_by=actor_id,
-            created_at_ns=now_ns,
-        )
-        uow.collab.create_channel(ch)
-    if cur.thread_root_id is not None:
-        return cur.thread_root_id, ch.channel_id
-    root_msg = uow.collab.post_message(
-        MessageRecord(
-            message_id=0,
-            channel_id=ch.channel_id,
-            sender_id=actor_id,
-            thread_root_id=None,
-            idempotency_key=None,
-            body=f"[Work {cur.work_id}] {cur.title}",
-            mentions_json="[]",
-            links_json=json.dumps([f"work:{cur.work_id}"]),
-            created_at_ns=now_ns,
-        )
-    )
-    return root_msg.message_id, ch.channel_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,18 +65,24 @@ class FeedbackRecordInput:
     feedback: str
     max_review_rounds: int
     now_ns: int
+    shift_id: str | None = None
 
 
-def record_review_feedback(
-    uow: UnitOfWork, params: FeedbackRecordInput, *, ids: IdGenerator
-) -> FeedbackOutcome:
-    """Record thread feedback & trip hard escalation on max_review_rounds or repeated feedback."""
-    thread_root_id, fallback_ch_id = ensure_work_thread_root(
-        uow, cur=params.cur, actor_id=params.actor_id, now_ns=params.now_ns, ids=ids
-    )
-    existing_thread = uow.collab.list_thread_messages(thread_root_id, limit=200)
-    review_round = sum(1 for m in existing_thread if m.body.startswith("[Changes Requested")) + 1
-    repeated = is_repeated_feedback(existing_thread, params.feedback)
+def unresolved_blockers(uow: UnitOfWork, work_id: str) -> list[str]:
+    unresolved: list[str] = []
+    for blocker_id in uow.collab.list_blockers(work_id):
+        blocker = uow.collab.get_work_item(blocker_id)
+        if blocker is None or blocker.status != "done":
+            unresolved.append(blocker_id)
+    return unresolved
+
+
+def record_review_feedback(uow: UnitOfWork, params: FeedbackRecordInput) -> FeedbackOutcome:
+    """Record typed work_entry feedback & trip escalation on max_review_rounds or repeat hash."""
+    clean_fb = scrub_text(params.feedback.strip())
+    existing = uow.collab.list_work_entries(params.cur.work_id, kind="review_feedback", limit=200)
+    review_round = len(existing) + 1
+    repeated = is_repeated_feedback(existing, clean_fb)
     escalate = review_round >= params.max_review_rounds or repeated
     reason = "repeated_review_feedback" if repeated else "review_round_exceeded"
     esc_target = (
@@ -137,28 +101,32 @@ def record_review_feedback(
         ceo = uow.agents.get("ceo")
         if ceo is not None and ceo.status == "active":
             wake_target = "ceo"
-    target_ch = existing_thread[0].channel_id if existing_thread else fallback_ch_id
+
+    body_hash = normalize_feedback_hash(clean_fb)
     mentions = [] if escalate else ([wake_target] if wake_target else [])
-    prefix = (
-        f"[Escalated · Round {review_round} -> {esc_target}]"
+    kind: WorkEntryKind = "escalation" if escalate else "review_feedback"
+    meta = (
+        {"reason": reason, "review_round": review_round, "escalated_to": esc_target}
         if escalate
-        else f"[Changes Requested · Round {review_round}]"
+        else {"review_round": review_round}
     )
-    uow.collab.post_message(
-        MessageRecord(
-            message_id=0,
-            channel_id=target_ch,
-            sender_id=params.actor_id,
-            thread_root_id=thread_root_id,
-            idempotency_key=None,
-            body=f"{prefix} {params.feedback}",
+    entry, _ = uow.collab.add_work_entry(
+        WorkEntryRecord(
+            entry_id=0,
+            work_id=params.cur.work_id,
+            author_id=params.actor_id,
+            kind=kind,
+            body=clean_fb,
+            body_hash=body_hash,
             mentions_json=json.dumps(mentions),
-            links_json=json.dumps([f"work:{params.cur.work_id}"]),
+            links_json="[]",
+            meta_json=json.dumps(meta, sort_keys=True),
+            shift_id=params.shift_id,
             created_at_ns=params.now_ns,
         )
     )
     return FeedbackOutcome(
-        thread_root_id=thread_root_id,
+        entry_id=entry.entry_id,
         review_round=review_round,
         wake_target=wake_target,
         escalated_to=esc_target,
@@ -238,6 +206,7 @@ def _append_feedback_events(
                     metadata={
                         "review_round": fb.review_round,
                         "escalation_target": fb.escalated_to,
+                        "entry_id": fb.entry_id,
                     },
                 ),
                 now_ns=ctx.now_ns,
@@ -277,13 +246,21 @@ def _append_feedback_events(
             payload={
                 "work_id": ctx.saved.work_id,
                 "title": ctx.saved.title,
+                "entry_id": fb.entry_id,
                 "review_feedback": ctx.review_feedback,
                 "review_round": fb.review_round,
-                "thread_root_id": ctx.saved.thread_root_id,
                 "wake_target": fb.wake_target,
             },
         )
     ]
+
+
+def _should_wake_assignee(cur: WorkItemRecord, saved: WorkItemRecord, actor_id: str) -> bool:
+    if not saved.assignee_id or saved.status in {"blocked", "triage", "done", "cancelled"}:
+        return False
+    if saved.assignee_id == clean_agent_id(actor_id):
+        return False
+    return saved.assignee_id != cur.assignee_id or cur.status == "triage"
 
 
 def collect_work_transition_events(
@@ -293,7 +270,7 @@ def collect_work_transition_events(
     ids: IdGenerator,
     audit: AuditService | None,
 ) -> tuple[list[str], list[EventEnvelope]]:
-    """Build all authoritative Blackboard state-transition events for one CAS work update."""
+    """Build all authoritative WorkItem state-transition events for one CAS update."""
     causal = next_causal_fields(
         actor_id=ctx.actor_id,
         trigger_loop_depth=ctx.trigger_loop_depth,
@@ -305,13 +282,8 @@ def collect_work_transition_events(
     events = _append_feedback_events(uow, ctx, causal=causal, ids=ids, audit=audit)
     unblocked_ids: list[str] = []
     cur, saved = ctx.cur, ctx.saved
-    actor_agent = clean_agent_id(ctx.actor_id)
 
-    if (
-        saved.assignee_id
-        and saved.assignee_id != cur.assignee_id
-        and saved.assignee_id != actor_agent
-    ):
+    if _should_wake_assignee(cur, saved, ctx.actor_id) and saved.assignee_id:
         events.append(
             EventEnvelope(
                 event_id=ids.new_id("ev"),

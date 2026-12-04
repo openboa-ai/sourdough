@@ -123,9 +123,18 @@ def _priority_for_topic(topic: str, *, actor_id: str | None = None) -> int:
     is_board = bool(actor_id and (actor_id == "board" or actor_id.startswith("board:")))
     if topic == "board.steer" or is_board:
         return 0
-    if topic.startswith(("work.review", "board.escalation")):
+    if topic.startswith(
+        (
+            "work.review",
+            "work.changes",
+            "work.input_",
+            "work.triaged_in",
+            "work.children_completed",
+            "board.escalation",
+        )
+    ):
         return 1
-    if topic.startswith(("message.", "timer.", "work.")):
+    if topic.startswith(("timer.", "work.")):
         return 2
     return 3
 

@@ -197,32 +197,65 @@ def test_briefings_rollup_and_cursor_pagination_past_100(tmp_path: pathlib.Path)
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={
-                    "team": {
-                        "agents": [{"agent_id": "ceo", "display_name": "CEO"}],
-                        "channels": [{"name": "general", "kind": "public"}],
-                    }
+                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+            )
+            init_w = _call(
+                client,
+                "work.create",
+                {"title": "Q3 Launch", "kind": "initiative", "assignee_id": "ceo"},
+            )
+            wid = init_w["work_id"]
+            p1 = _call(
+                client,
+                "work.comment",
+                {
+                    "work_id": wid,
+                    "kind": "status_update",
+                    "health": "on_track",
+                    "audience": "board",
+                    "body": "Briefing 1",
                 },
             )
-            ch = _call(client, "collab.list_channels")["channels"][0]["channel_id"]
-            p1 = _call(client, "collab.post", {"channel_id": ch, "body": "Briefing 1"})
             _call(
                 client,
-                "collab.post",
-                {"channel_id": ch, "thread_root_id": p1["message_id"], "body": "Board reply"},
+                "work.comment",
+                {
+                    "work_id": wid,
+                    "reply_to_entry_id": p1["entry"]["entry_id"],
+                    "body": "Board reply",
+                },
             )
-            _call(client, "collab.post", {"channel_id": ch, "body": "Briefing 2"})
             _call(
                 client,
-                "collab.post",
-                {"channel_id": ch, "body": "@ceo Please prepare the quarterly summary."},
+                "work.comment",
+                {
+                    "work_id": wid,
+                    "kind": "status_update",
+                    "health": "at_risk",
+                    "audience": "board",
+                    "body": "Briefing 2",
+                },
+            )
+            _call(
+                client,
+                "work.comment",
+                {
+                    "work_id": wid,
+                    "kind": "status_update",
+                    "health": "on_track",
+                    "audience": "internal",
+                    "body": "Internal coordination note",
+                },
             )
             b_page = client.get("/v1/admin/briefings?limit=1").json()
             assert len(b_page["briefings"]) == 1
             assert b_page["next_cursor"] is not None
             b_all = client.get("/v1/admin/briefings?limit=10").json()["briefings"]
-            assert any(b["body"] == "Briefing 1" and b["reply_count"] == 1 for b in b_all)
-            assert not any("@ceo Please prepare" in b["body"] for b in b_all)
+            assert any(
+                b["body"] == "Briefing 1" and b["reply_count"] == 1 and b["work_id"] == wid
+                for b in b_all
+            )
+            assert not any("Internal coordination note" in b["body"] for b in b_all)
 
             for i in range(105):
                 _call(client, "work.create", {"title": f"Task #{i}"})
@@ -376,9 +409,9 @@ def test_atomic_approve_work_conflict_and_review_feedback(tmp_path: pathlib.Path
             assert _call(client, "work.get", {"work_id": wc["work_id"]})["status"] == "in_review"
             assert _call(client, "work.get", {"work_id": dep_c["work_id"]})["status"] == "blocked"
 
-            # Retire assignee so feedback falls back cleanly to ceo and initializes thread root
+            # Retire assignee so feedback falls back cleanly to ceo and writes a work_entry.
             _call(client, "agent.update", {"agent_id": "builder", "mode": "retire"})
-            fb = _call(
+            _call(
                 client,
                 "work.update",
                 {
@@ -388,12 +421,13 @@ def test_atomic_approve_work_conflict_and_review_feedback(tmp_path: pathlib.Path
                     "review_feedback": "Please rebase onto main.",
                 },
             )
-            assert fb["thread_root_id"] is not None
-            thread = _call(
-                client, "collab.read", {"mode": "thread", "thread_root_id": fb["thread_root_id"]}
-            )["messages"]
-            assert any("Changes Requested · Round 1" in m["body"] for m in thread)
-            assert any("ceo" in m["mentions"] for m in thread)
+            entries = _call(client, "work.get", {"work_id": wc["work_id"]})["entries"]
+            assert any(
+                e["kind"] == "review_feedback"
+                and "Please rebase onto main." in e["body"]
+                and "ceo" in e["mentions"]
+                for e in entries
+            )
             listed = _call(client, "work.list", {"reviewer_id": "board:owner", "concise": False})[
                 "items"
             ]

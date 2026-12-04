@@ -97,14 +97,13 @@ def test_day0_founding_init_idempotency_sod_and_portable_export_roundtrip(
             assert res1["accounts_created"] == 7
             assert res1["agents_created"] == 2
             assert res1["agents"] == ["ceo", "finance"]
-            assert res1["channels"] == ["general", "finance"]
-            assert res1["kickoff_message_id"] is not None
+            assert res1["kickoff_work_id"] is not None
             _assert_founding_sod_and_repo(rt1)
 
             res2 = _run_cli(client, ["init", "--template", str(FOUNDING_TEMPLATE), "--start"])
             assert res2["accounts_created"] == 0
             assert res2["agents_created"] == 0
-            assert res2["kickoff_message_id"] == res1["kickoff_message_id"]
+            assert res2["kickoff_work_id"] == res1["kickoff_work_id"]
 
             p_res = _run_cli(client, ["pause", "company:all", "--reason", "Drill"])
             assert p_res["scope"] == "company:all"

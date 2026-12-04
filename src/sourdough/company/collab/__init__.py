@@ -1,30 +1,35 @@
-"""Domain-neutral Company Collaboration Layer (Messenger + Shared Work Board, ADR-12)."""
+"""Unified Work-Centric Company Collaboration Layer (ADR-41..ADR-43)."""
 
-from sourdough.company.collab.messenger import (
-    MessengerService,
-    PostMessageInput,
-    PostMessageResult,
-    extract_mentions,
-)
 from sourdough.company.collab.publish import PublishCoordinator, PublishFlowInput
-from sourdough.company.collab.work_board import (
+from sourdough.company.collab.work_board import WorkBoardService
+from sourdough.company.collab.work_entries_ops import AddWorkEntryInput, WorkEntryResult
+from sourdough.company.collab.work_outcomes_ops import (
+    FollowUpWorkSpec,
+    OutcomeAttribution,
+    OutcomeRecordResult,
+    OutcomeVerdict,
+    RecordOutcomeInput,
+)
+from sourdough.company.collab.work_types import (
     CreateWorkInput,
     UpdateWorkInput,
     WorkBoardHooks,
-    WorkBoardService,
     WorkItemDetails,
 )
 
 __all__ = [
+    "AddWorkEntryInput",
     "CreateWorkInput",
-    "MessengerService",
-    "PostMessageInput",
-    "PostMessageResult",
+    "FollowUpWorkSpec",
+    "OutcomeAttribution",
+    "OutcomeRecordResult",
+    "OutcomeVerdict",
     "PublishCoordinator",
     "PublishFlowInput",
+    "RecordOutcomeInput",
     "UpdateWorkInput",
     "WorkBoardHooks",
     "WorkBoardService",
+    "WorkEntryResult",
     "WorkItemDetails",
-    "extract_mentions",
 ]

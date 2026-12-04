@@ -56,7 +56,7 @@ def _boot_runtime(tmp_path: pathlib.Path) -> tuple[ControlPlaneRuntime, str, str
                 repo=rt.repo,
                 policies=rt.policies,
                 agents=rt.agents,
-                messenger=rt.messenger,
+                work_board=rt.work_board,
                 timers=rt.timer_scheduler,
                 audit=rt.audit,
             ),

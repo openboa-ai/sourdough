@@ -52,6 +52,8 @@ def _serialize_shift(
     return {
         "shift_id": shift.shift_id,
         "agent_id": shift.agent_id,
+        "work_id": shift.work_id,
+        "session_scope": shift.session_scope,
         "fencing_token": shift.fencing_token,
         "status": shift.status,
         "error_code": shift.error_code,

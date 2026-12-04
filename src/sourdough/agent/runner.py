@@ -192,9 +192,12 @@ class AgentShiftRunner:
                 self._sandbox.write_file(handle, path, content)
             prompt_path = "/tmp/shift_prompt.md"
             digest_path = "/tmp/consolidation_input/recent_shifts.jsonl"
+            outcomes_path = "/tmp/consolidation_input/recent_outcomes.jsonl"
             self._sandbox.write_file(handle, prompt_path, render_shift_prompt(shift))
             if shift.consolidation_digest:
                 self._sandbox.write_file(handle, digest_path, shift.consolidation_digest)
+            if shift.consolidation_outcomes_digest:
+                self._sandbox.write_file(handle, outcomes_path, shift.consolidation_outcomes_digest)
 
             prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
             if callable(prepare_fn):
@@ -228,6 +231,8 @@ class AgentShiftRunner:
                 self._cleanup_prompt(handle, prompt_path)
                 if shift.consolidation_digest:
                     self._cleanup_prompt(handle, digest_path)
+                if shift.consolidation_outcomes_digest:
+                    self._cleanup_prompt(handle, outcomes_path)
         except Exception:
             with contextlib.suppress(Exception):
                 self._sandbox.release(handle, destroy=False)

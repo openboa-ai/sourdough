@@ -13,7 +13,9 @@ from typing import Any
 from sourdough.company.admin.production_recovery import (
     RecoveryCtx,
     cancel_inbox_item,
+    extract_work_branch,
     finish_oauth_callback,
+    is_board_escalated_work,
     list_briefings_rollup,
     list_inbox_items,
     patch_connector_record,
@@ -34,7 +36,6 @@ from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import WorkItemRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import (
     PreconditionFailedError,
@@ -43,32 +44,6 @@ from sourdough.foundation.errors import (
 )
 
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
-
-
-def is_board_escalated_work(item: WorkItemRecord, known_agent_ids: set[str]) -> bool:
-    """Strict REQ-UI-02 filter separating Board escalations from peer agent reviews."""
-    if item.status != "in_review":
-        return False
-    rev = (item.reviewer_id or "").strip()
-    if not rev or rev == "board" or rev.startswith("board:"):
-        return True
-    return not (rev.startswith("agent:") or rev in known_agent_ids)
-
-
-def _extract_work_branch(links_json: str) -> str | None:
-    try:
-        raw = json.loads(links_json or "[]")
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(raw, list):
-        return None
-    for entry in raw:
-        if not isinstance(entry, str):
-            continue
-        clean = entry.strip().removeprefix("branch:")
-        if clean.startswith("work/"):
-            return clean
-    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +143,7 @@ class CompanyAdminProductionOps:
         with self._deps.state.begin_read() as ro:
             agents = ro.agents.list()
             work_items = ro.collab.list_work_items(limit=5000)
+            board_elicitations = ro.collab.list_open_elicitations(target_id="board:owner")
             shifts = ro.scheduler.list_shifts(limit=500)
             dead_letters = ro.scheduler.list_inbox_items(state="dead_letter", limit=500)
             unknown_outbox = ro.connectors.list_outbox(states=("outcome_unknown",), limit=500)
@@ -178,6 +154,8 @@ class CompanyAdminProductionOps:
         branches = self._safe_branches()
         esc_branches = [b for b in branches if b.kind in {"consolidation", "conflict"}]
         board_work = [w for w in work_items if is_board_escalated_work(w, known_ids)]
+        triage_work = [w for w in work_items if w.status == "triage"]
+        pending_outcomes = [w for w in work_items if w.outcome_status == "pending"]
         blocked_work = [w for w in work_items if w.status == "blocked"]
         active_shifts = [s for s in shifts if s.status == "running"]
         failed_shifts = [s for s in shifts[:50] if s.status in {"failed", "timed_out"}]
@@ -189,7 +167,12 @@ class CompanyAdminProductionOps:
             "retired_agent_count": len(agents) - len(active_agents),
             "active_pauses": sorted(self._deps.pause.list_active().keys()),
             "active_shifts": len(active_shifts),
-            "board_decision_count": len(board_work) + len(esc_branches) + len(unknown_outbox),
+            "board_decision_count": (
+                len(board_work) + len(board_elicitations) + len(esc_branches) + len(unknown_outbox)
+            ),
+            "board_elicitation_count": len(board_elicitations),
+            "triage_count": len(triage_work),
+            "pending_outcomes_count": len(pending_outcomes),
             "exception_count": (
                 len(blocked_work) + len(failed_shifts) + len(dead_letters) + len(denied_audits)
             ),
@@ -337,7 +320,7 @@ class CompanyAdminProductionOps:
                 f"Work '{work_id}' version mismatch: "
                 f"expected {expected_version}, got {item.version}."
             )
-        branch = self._resolve_work_branch(_extract_work_branch(item.links_json), item.assignee_id)
+        branch = self._resolve_work_branch(extract_work_branch(item.links_json), item.assignee_id)
         merged_sha: str | None = None
         changed_files: list[str] = []
         if branch is not None:

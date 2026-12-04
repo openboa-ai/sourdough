@@ -1,4 +1,4 @@
-"""Immutable Port 3 StateStore record DTOs covering all 20 normalized Core OS tables."""
+"""Immutable Port 3 StateStore record DTOs covering all 18 normalized Core OS tables."""
 
 from __future__ import annotations
 
@@ -14,8 +14,22 @@ InboxState = Literal["queued", "running", "batched", "done", "cancelled", "dead_
 ShiftStatus = Literal[
     "running", "succeeded", "failed", "timed_out", "paused", "interrupted", "cancelled"
 ]
-ChannelKind = Literal["public", "private", "dm"]
-WorkStatus = Literal["open", "in_progress", "in_review", "blocked", "done", "cancelled"]
+WorkKind = Literal["initiative", "work"]
+WorkStatus = Literal[
+    "triage", "open", "blocked", "in_progress", "needs_input", "in_review", "done", "cancelled"
+]
+WorkHealth = Literal["on_track", "at_risk", "off_track"]
+WorkOutcomeStatus = Literal["none", "pending", "exceeded", "met", "missed", "mixed"]
+WorkEntryKind = Literal[
+    "comment",
+    "elicitation",
+    "status_update",
+    "review_feedback",
+    "verification",
+    "escalation",
+    "outcome",
+]
+WorkRelationKind = Literal["blocks", "follows_up", "relates_to", "duplicates"]
 ConnectorEnv = Literal["sandbox", "test", "live"]
 ConnectorAuthKind = Literal["none", "bearer", "oauth2"]
 ConnectorInboundMode = Literal["none", "webhook", "transport"]
@@ -150,40 +164,8 @@ class ShiftRecord:
     repo_after_sha: str | None = None
     error_code: str | None = None
     finished_at_ns: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ChannelRecord:
-    channel_id: str
-    kind: ChannelKind
-    name: str
-    topic: str
-    created_by: str
-    created_at_ns: int
-    archived_at_ns: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ChannelMemberRecord:
-    channel_id: str
-    member_id: str
-    joined_at_ns: int
-    updated_at_ns: int
-    last_read_message_id: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class MessageRecord:
-    message_id: int
-    channel_id: str
-    sender_id: str
-    body: str
-    mentions_json: str
-    links_json: str
-    created_at_ns: int
-    thread_root_id: int | None = None
-    idempotency_key: str | None = None
-    edited_at_ns: int | None = None
+    work_id: str | None = None
+    session_scope: str = "ops"
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,14 +184,53 @@ class WorkItemRecord:
     idempotency_key: str | None = None
     assignee_id: str | None = None
     reviewer_id: str | None = None
-    thread_root_id: int | None = None
     due_at_ns: int | None = None
+    kind: WorkKind = "work"
+    health: WorkHealth | None = None
+    expected_outcome: str = ""
+    outcome_status: WorkOutcomeStatus = "none"
+    outcome_summary: str = ""
+    outcome_review_at_ns: int | None = None
+    completed_at_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
-class WorkDependencyRecord:
+class WorkEntryRecord:
+    entry_id: int
     work_id: str
-    blocked_by_work_id: str
+    author_id: str
+    kind: WorkEntryKind
+    body: str
+    created_at_ns: int
+    reply_to_entry_id: int | None = None
+    idempotency_key: str | None = None
+    body_hash: str = ""
+    mentions_json: str = "[]"
+    links_json: str = "[]"
+    meta_json: str = "{}"
+    shift_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WorkRelationRecord:
+    source_work_id: str
+    target_work_id: str
+    relation_kind: WorkRelationKind
+    created_by: str = "system"
+    created_at_ns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class WorkExecutionStats:
+    """Post-hoc execution telemetry aggregated across shifts bound to a WorkItem."""
+
+    shift_count: int = 0
+    total_input_tokens: int = 0
+    total_cached_tokens: int = 0
+    total_output_tokens: int = 0
+    total_api_cost_minor: int = 0
+    last_shift_id: str | None = None
+    last_shift_at_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +322,20 @@ class LedgerEntryRecord:
     direction: EntryDirection
     amount_minor: int
     currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkQueryFilter:
+    """Query criteria for listing WorkItems (used by storage and board layers)."""
+
+    status: WorkStatus | None = None
+    assignee_id: str | None = None
+    reviewer_id: str | None = None
+    kind: WorkKind | None = None
+    outcome_status: WorkOutcomeStatus | None = None
+    parent_id: str | None = None
+    priority_max: int | None = None
+    limit: int = 20
 
 
 @dataclass(frozen=True, slots=True)

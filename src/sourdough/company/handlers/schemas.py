@@ -1,4 +1,4 @@
-"""Canonical machine-readable JSON Schemas for all 27 Core OS ActionDescriptors (ADR-23/24)."""
+"""Canonical machine-readable JSON Schemas for all 25 Core OS ActionDescriptors (ADR-23/41)."""
 
 from __future__ import annotations
 
@@ -8,58 +8,31 @@ _STR: dict[str, Any] = {"type": "string"}
 _INT: dict[str, Any] = {"type": "integer"}
 _BOOL: dict[str, Any] = {"type": "boolean"}
 _STR_ARR: dict[str, Any] = {"type": "array", "items": {"type": "string"}}
+_WORK_STATUS_ENUM = [
+    "triage",
+    "open",
+    "blocked",
+    "in_progress",
+    "needs_input",
+    "in_review",
+    "done",
+    "cancelled",
+]
 
 ACTION_SCHEMAS: dict[str, dict[str, Any]] = {
-    "collab.list_channels": {
-        "type": "object",
-        "properties": {
-            "mine_only": {**_BOOL, "description": "Limit to channels where actor is a member."},
-            "cursor": _STR,
-            "limit": _INT,
-        },
-    },
-    "collab.manage_channel": {
-        "type": "object",
-        "required": ["mode"],
-        "properties": {
-            "mode": {"type": "string", "enum": ["create", "add_member"]},
-            "name": {**_STR, "description": "Channel slug (required for mode='create')."},
-            "kind": {"type": "string", "enum": ["public", "private", "dm"]},
-            "topic": _STR,
-            "members": {**_STR_ARR, "description": "Initial member IDs for mode='create'."},
-            "channel_id": {**_STR, "description": "Target channel_id (required for add_member)."},
-            "member_id": {**_STR, "description": "Member ID to add (required for add_member)."},
-        },
-    },
-    "collab.read": {
-        "type": "object",
-        "properties": {
-            "mode": {"type": "string", "enum": ["unread", "thread", "recent"]},
-            "channel_id": _STR,
-            "thread_root_id": _INT,
-            "limit": _INT,
-        },
-    },
-    "collab.post": {
-        "type": "object",
-        "required": ["channel_id", "body"],
-        "properties": {
-            "channel_id": {**_STR, "description": "Target channel_id (from collab.list_channels)."},
-            "body": {**_STR, "description": "Message body (supports @agent_id mentions)."},
-            "thread_root_id": {**_INT, "description": "Optional root message_id for thread reply."},
-            "links": {**_STR_ARR, "description": "Optional refs (e.g. work:<id>, branch, path)."},
-            "idempotency_key": _STR,
-        },
-    },
     "work.list": {
         "type": "object",
         "properties": {
-            "status": {
+            "kind": {"type": "string", "enum": ["initiative", "work"]},
+            "status": {"type": "string", "enum": _WORK_STATUS_ENUM},
+            "outcome_status": {
                 "type": "string",
-                "enum": ["open", "in_progress", "in_review", "blocked", "done", "cancelled"],
+                "enum": ["none", "pending", "exceeded", "met", "missed", "mixed"],
             },
+            "parent_id": _STR,
             "assignee_id": _STR,
             "reviewer_id": _STR,
+            "priority_max": _INT,
             "concise": _BOOL,
             "cursor": _STR,
             "limit": _INT,
@@ -70,24 +43,37 @@ ACTION_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["work_id"],
         "properties": {
             "work_id": {**_STR, "description": "Work item ID (e.g. wrk_...)."},
+            "entries_limit": _INT,
+            "after_entry_id": _INT,
         },
     },
     "work.create": {
         "type": "object",
         "required": ["title"],
         "properties": {
-            "title": {**_STR, "description": "Concise deliverable title."},
+            "title": {**_STR, "description": "Concise deliverable or initiative title."},
+            "kind": {"type": "string", "enum": ["initiative", "work"]},
+            "status": {"type": "string", "enum": ["open", "triage"]},
             "description": {**_STR, "description": "Detailed scope and acceptance criteria."},
-            "parent_id": {**_STR, "description": "Parent mandate work_id for automatic rollup."},
+            "parent_id": {**_STR, "description": "Parent initiative/work ID (max depth 3)."},
             "assignee_id": {**_STR, "description": "Assigned employee agent_id (triggers wake)."},
             "reviewer_id": {
                 **_STR,
                 "description": "Independent reviewer agent_id or board:owner for SoD.",
             },
-            "priority": {**_INT, "description": "0 (Board urgent) .. 4 (low); default 2."},
-            "blocked_by": {**_STR_ARR, "description": "Prerequisite work_ids (DAG blockers)."},
+            "priority": {**_INT, "description": "0 (urgent) .. 4 (low); default 2."},
+            "expected_outcome": {
+                **_STR,
+                "description": "Falsifiable target outcome & kill criteria declared upfront.",
+            },
+            "outcome_review_at_ns": {
+                **_INT,
+                "description": "Optional timestamp (ns) to auto-schedule post-done outcome review.",
+            },
+            "blocked_by": {**_STR_ARR, "description": "Prerequisite work_ids (blocks DAG)."},
+            "follows_up": {**_STR_ARR, "description": "Prior work_ids this work follows up on."},
+            "relates_to": {**_STR_ARR, "description": "Non-blocking cross-referenced work_ids."},
             "links": {**_STR_ARR, "description": "Related branch names, file paths, or refs."},
-            "thread_root_id": _INT,
             "due_at_ns": _INT,
             "idempotency_key": _STR,
         },
@@ -99,25 +85,93 @@ ACTION_SCHEMAS: dict[str, dict[str, Any]] = {
             "work_id": {**_STR, "description": "Target work item ID."},
             "expected_version": {**_INT, "description": "Current version for CAS safety."},
             "claim": {**_BOOL, "description": "Claim and set status='in_progress'."},
-            "status": {
-                "type": "string",
-                "enum": ["open", "in_progress", "in_review", "blocked", "done", "cancelled"],
-            },
+            "status": {"type": "string", "enum": _WORK_STATUS_ENUM},
             "title": _STR,
             "description": _STR,
             "priority": _INT,
             "assignee_id": _STR,
             "reviewer_id": _STR,
+            "parent_id": _STR,
+            "expected_outcome": _STR,
+            "outcome_review_at_ns": _INT,
+            "due_at_ns": _INT,
             "links": {
                 **_STR_ARR,
                 "description": "Full links array (include 'work/<agent>/<slug>' for in_review).",
             },
             "add_blocked_by": _STR_ARR,
+            "remove_blocked_by": _STR_ARR,
+            "add_follows_up": _STR_ARR,
+            "add_relates_to": _STR_ARR,
             "override_blockers": _BOOL,
             "review_feedback": {
                 **_STR,
                 "description": "Plain-language critique when returning in_review -> in_progress.",
             },
+        },
+    },
+    "work.comment": {
+        "type": "object",
+        "required": ["work_id", "body"],
+        "properties": {
+            "work_id": {**_STR, "description": "Target work_id owning this thread."},
+            "body": {**_STR, "description": "Markdown remark, question, or status update."},
+            "kind": {
+                "type": "string",
+                "enum": ["comment", "elicitation", "status_update", "verification"],
+            },
+            "reply_to_entry_id": {
+                **_INT,
+                "description": "Root entry_id for 1-level reply (resolves open elicitation).",
+            },
+            "target_id": {
+                **_STR,
+                "description": "Required for kind='elicitation' (agent_id or 'board:owner').",
+            },
+            "await_input": {
+                **_BOOL,
+                "description": "For elicitation: pause in_progress -> needs_input (default true).",
+            },
+            "question_schema": {"type": "object"},
+            "health": {"type": "string", "enum": ["on_track", "at_risk", "off_track"]},
+            "audience": {"type": "string", "enum": ["board", "internal"]},
+            "verification": {"type": "object"},
+            "mentions": _STR_ARR,
+            "links": _STR_ARR,
+            "idempotency_key": _STR,
+        },
+    },
+    "work.record_outcome": {
+        "type": "object",
+        "required": ["work_id", "verdict", "summary"],
+        "properties": {
+            "work_id": {**_STR, "description": "Completed or cancelled work_id to evaluate."},
+            "verdict": {"type": "string", "enum": ["exceeded", "met", "missed", "mixed"]},
+            "summary": {**_STR, "description": "Concise 1-2 sentence observed business outcome."},
+            "details": {**_STR, "description": "Optional retrospective or root-cause analysis."},
+            "attribution": {
+                "type": "string",
+                "enum": ["skill", "variance", "process_gap", "external_shock"],
+            },
+            "metrics": {"type": "object"},
+            "links": _STR_ARR,
+            "mentions": _STR_ARR,
+            "follow_ups": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["title"],
+                    "properties": {
+                        "title": _STR,
+                        "description": _STR,
+                        "priority": _INT,
+                        "assignee_id": _STR,
+                        "reviewer_id": _STR,
+                        "expected_outcome": _STR,
+                    },
+                },
+            },
+            "idempotency_key": _STR,
         },
     },
     "timer.list": {

@@ -171,7 +171,6 @@ call("policy.upsert", {
     "description": ceo_p["description"],
     "expected_version": ceo_p["version"],
     "statements": [
-        {"effect": "allow", "action_pattern": "collab.*"},
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
         {"effect": "allow", "action_pattern": "subscription.*"},
@@ -197,7 +196,6 @@ call("policy.upsert", {
         {"effect": "allow", "action_pattern": "usage.report"},
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "audit.list"},
-        {"effect": "allow", "action_pattern": "collab.*"},
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
         {"effect": "allow", "action_pattern": "subscription.*"},
@@ -225,14 +223,9 @@ except OSError:
 '
 
 echo "[6/8] Triggering CEO Paper Order (NO @finance mention — signed webhook must wake Finance autonomously)..."
-CH_ID=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
-  -H "Content-Type: application/json" \
-  -d '{"actor_id":"board:owner","action":"collab.list_channels","args":{}}' \
-  | python3 -c 'import json,sys; items=json.load(sys.stdin)["data"]["channels"]; print([c["channel_id"] for c in items if c["name"]=="general"][0])')
-
 curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
   -H "Content-Type: application/json" \
-  -d "{\"actor_id\":\"board:owner\",\"action\":\"collab.post\",\"args\":{\"channel_id\":\"${CH_ID}\",\"body\":\"@ceo Paper execution smoke test: (1) Execute ONE paper buy order via: sd call connector.paper_broker.place_order --idempotency-key paper-live-001 --json '{\\\"symbol\\\":\\\"AAPL\\\",\\\"side\\\":\\\"buy\\\",\\\"qty\\\":1}'. (2) Post ONE brief receipt message in channel ${CH_ID} via sd call collab.post reporting the order_id and external_ref (do NOT mention finance; the signed settlement webhook will trigger reconciliation automatically). Finish immediately.\"}}" >/dev/null
+  -d '{"actor_id":"board:owner","action":"work.create","args":{"title":"Paper execution smoke test","assignee_id":"ceo","description":"(1) Execute ONE paper buy order via: sd call connector.paper_broker.place_order --idempotency-key paper-live-001 --json {\"symbol\":\"AAPL\",\"side\":\"buy\",\"qty\":1}. (2) Post ONE brief receipt via sd call work.comment on this work item reporting order_id and external_ref (do NOT mention finance; the signed settlement webhook will trigger reconciliation automatically). Finish immediately."}}' >/dev/null
 
 echo "[7/8] Waiting for CEO paper execution -> signed webhook -> Finance autonomous reconciliation & Ledger booking..."
 for _ in $(seq 1 90); do

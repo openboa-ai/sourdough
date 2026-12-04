@@ -1,10 +1,11 @@
-"""Authoritative 20-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
+"""Authoritative 18-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
 
 from __future__ import annotations
 
 import sqlalchemy as sa
 
 from sourdough.foundation.storage.schema_ledger import build_ledger_tables
+from sourdough.foundation.storage.schema_work import build_work_extension_tables
 
 CORE_METADATA = sa.MetaData()
 
@@ -194,6 +195,8 @@ shifts_table = sa.Table(
     sa.Column("repo_after_sha", sa.Text, nullable=True),
     sa.Column("status", sa.Text, nullable=False),
     sa.Column("error_code", sa.Text, nullable=True),
+    sa.Column("work_id", sa.Text, sa.ForeignKey("work_items.work_id"), nullable=True),
+    sa.Column("session_scope", sa.Text, nullable=False, server_default="ops"),
     sa.Column("started_at_ns", INT64, nullable=False),
     sa.Column("finished_at_ns", INT64, nullable=True),
     sa.CheckConstraint(
@@ -204,89 +207,55 @@ shifts_table = sa.Table(
     sqlite_strict=True,
 )
 sa.Index("idx_shifts_agent_started", shifts_table.c.agent_id, shifts_table.c.started_at_ns.desc())
-
-# 4. Domain-Neutral Company Collaboration (5 tables)
-channels_table = sa.Table(
-    "channels",
-    CORE_METADATA,
-    sa.Column("channel_id", sa.Text, primary_key=True),
-    sa.Column("kind", sa.Text, nullable=False),
-    sa.Column("name", sa.Text, nullable=False, unique=True),
-    sa.Column("topic", sa.Text, nullable=False, server_default=""),
-    sa.Column("created_by", sa.Text, nullable=False),
-    sa.Column("created_at_ns", INT64, nullable=False),
-    sa.Column("archived_at_ns", INT64, nullable=True),
-    sa.CheckConstraint("kind IN ('public', 'private', 'dm')", name="ck_channels_kind"),
-    sqlite_strict=True,
-)
-
-channel_members_table = sa.Table(
-    "channel_members",
-    CORE_METADATA,
-    sa.Column("channel_id", sa.Text, sa.ForeignKey("channels.channel_id"), primary_key=True),
-    sa.Column("member_id", sa.Text, primary_key=True),
-    sa.Column("last_read_message_id", INT64, nullable=True),
-    sa.Column("joined_at_ns", INT64, nullable=False),
-    sa.Column("updated_at_ns", INT64, nullable=False),
-    sqlite_strict=True,
-)
 sa.Index(
-    "idx_channel_members_member",
-    channel_members_table.c.member_id,
-    channel_members_table.c.channel_id,
+    "idx_shifts_work",
+    shifts_table.c.work_id,
+    shifts_table.c.started_at_ns.desc(),
+    sqlite_where=shifts_table.c.work_id.is_not(None),
+    postgresql_where=shifts_table.c.work_id.is_not(None),
 )
 
-messages_table = sa.Table(
-    "messages",
-    CORE_METADATA,
-    sa.Column("message_id", INT64, primary_key=True, autoincrement=True),
-    sa.Column("channel_id", sa.Text, sa.ForeignKey("channels.channel_id"), nullable=False),
-    sa.Column("sender_id", sa.Text, nullable=False),
-    sa.Column("thread_root_id", INT64, sa.ForeignKey("messages.message_id"), nullable=True),
-    sa.Column("idempotency_key", sa.Text, nullable=True, unique=True),
-    sa.Column("body", sa.Text, nullable=False),
-    sa.Column("mentions_json", sa.Text, nullable=False, server_default="[]"),
-    sa.Column("links_json", sa.Text, nullable=False, server_default="[]"),
-    sa.Column("created_at_ns", INT64, nullable=False),
-    sa.Column("edited_at_ns", INT64, nullable=True),
-    sqlite_strict=True,
-)
-sa.Index(
-    "idx_messages_channel_id",
-    messages_table.c.channel_id,
-    messages_table.c.message_id.desc(),
-)
-sa.Index(
-    "idx_messages_thread_root",
-    messages_table.c.thread_root_id,
-    messages_table.c.message_id.asc(),
-    sqlite_where=messages_table.c.thread_root_id.is_not(None),
-    postgresql_where=messages_table.c.thread_root_id.is_not(None),
-)
-
+# 4. Unified Work-Centric Company Collaboration (3 tables: work_items, work_entries, work_relations)
 work_items_table = sa.Table(
     "work_items",
     CORE_METADATA,
     sa.Column("work_id", sa.Text, primary_key=True),
+    sa.Column("kind", sa.Text, nullable=False, server_default="work"),
     sa.Column("parent_id", sa.Text, sa.ForeignKey("work_items.work_id"), nullable=True),
     sa.Column("idempotency_key", sa.Text, nullable=True, unique=True),
     sa.Column("title", sa.Text, nullable=False),
     sa.Column("description", sa.Text, nullable=False, server_default=""),
     sa.Column("priority", sa.Integer, nullable=False, server_default="2"),
     sa.Column("status", sa.Text, nullable=False, server_default="open"),
+    sa.Column("health", sa.Text, nullable=True),
     sa.Column("assignee_id", sa.Text, sa.ForeignKey("agents.agent_id"), nullable=True),
     sa.Column("reviewer_id", sa.Text, nullable=True),
     sa.Column("created_by", sa.Text, nullable=False),
     sa.Column("links_json", sa.Text, nullable=False, server_default="[]"),
-    sa.Column("thread_root_id", INT64, sa.ForeignKey("messages.message_id"), nullable=True),
+    sa.Column("expected_outcome", sa.Text, nullable=False, server_default=""),
+    sa.Column("outcome_status", sa.Text, nullable=False, server_default="none"),
+    sa.Column("outcome_summary", sa.Text, nullable=False, server_default=""),
+    sa.Column("outcome_review_at_ns", INT64, nullable=True),
     sa.Column("version", INT64, nullable=False, server_default="1"),
     sa.Column("due_at_ns", INT64, nullable=True),
+    sa.Column("completed_at_ns", INT64, nullable=True),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("updated_at_ns", INT64, nullable=False),
+    sa.CheckConstraint("kind IN ('initiative', 'work')", name="ck_work_items_kind"),
+    sa.CheckConstraint("parent_id IS NULL OR parent_id <> work_id", name="ck_work_items_no_self"),
     sa.CheckConstraint("priority BETWEEN 0 AND 4", name="ck_work_items_priority"),
     sa.CheckConstraint(
-        "status IN ('open', 'in_progress', 'in_review', 'blocked', 'done', 'cancelled')",
+        "status IN ('triage', 'open', 'blocked', 'in_progress', 'needs_input', "
+        "'in_review', 'done', 'cancelled')",
         name="ck_work_items_status",
+    ),
+    sa.CheckConstraint(
+        "health IS NULL OR health IN ('on_track', 'at_risk', 'off_track')",
+        name="ck_work_items_health",
+    ),
+    sa.CheckConstraint(
+        "outcome_status IN ('none', 'pending', 'exceeded', 'met', 'missed', 'mixed')",
+        name="ck_work_items_outcome_status",
     ),
     sqlite_strict=True,
 )
@@ -299,19 +268,23 @@ sa.Index(
     postgresql_where=work_items_table.c.status.notin_(["done", "cancelled"]),
 )
 sa.Index("idx_work_items_assignee", work_items_table.c.assignee_id, work_items_table.c.status)
-
-work_dependencies_table = sa.Table(
-    "work_dependencies",
-    CORE_METADATA,
-    sa.Column("work_id", sa.Text, sa.ForeignKey("work_items.work_id"), primary_key=True),
-    sa.Column("blocked_by_work_id", sa.Text, sa.ForeignKey("work_items.work_id"), primary_key=True),
-    sa.CheckConstraint("work_id <> blocked_by_work_id", name="ck_work_deps_no_self"),
-    sqlite_strict=True,
+sa.Index(
+    "idx_work_items_parent",
+    work_items_table.c.parent_id,
+    work_items_table.c.status,
+    sqlite_where=work_items_table.c.parent_id.is_not(None),
+    postgresql_where=work_items_table.c.parent_id.is_not(None),
 )
 sa.Index(
-    "idx_work_deps_blocker",
-    work_dependencies_table.c.blocked_by_work_id,
-    work_dependencies_table.c.work_id,
+    "idx_work_items_pending_outcome",
+    work_items_table.c.outcome_status,
+    work_items_table.c.completed_at_ns,
+    sqlite_where=work_items_table.c.outcome_status == "pending",
+    postgresql_where=work_items_table.c.outcome_status == "pending",
+)
+
+work_entries_table, work_relations_table = build_work_extension_tables(
+    CORE_METADATA, int64_type=INT64
 )
 
 # 5. External Connectors (2 tables)

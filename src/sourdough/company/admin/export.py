@@ -17,7 +17,7 @@ def build_portable_export(
     repo: RepoStore,
     now_ns: int = 10**18,
 ) -> dict[str, Any]:
-    """Export /repo files + live DB org/policies/channels/schedules/accounts with zero secrets."""
+    """Export /repo files + live DB org/policies/schedules/accounts with zero secrets."""
     with state.begin_read() as ro:
         accounts = [
             {
@@ -28,11 +28,6 @@ def build_portable_export(
                 "minor_exponent": a.minor_exponent,
             }
             for a in ro.ledger.list_accounts()
-        ]
-        channels = [
-            {"name": c.name, "kind": c.kind, "topic": c.topic}
-            for c in ro.collab.list_channels()
-            if c.kind != "dm"
         ]
         pol_map: dict[str, str] = {}
         policies: list[dict[str, Any]] = []
@@ -104,7 +99,6 @@ def build_portable_export(
     team_spec = {
         "schema_version": 1,
         "ledger_accounts": accounts,
-        "channels": channels,
         "policies": policies,
         "agents": agents,
     }

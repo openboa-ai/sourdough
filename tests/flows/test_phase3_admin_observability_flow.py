@@ -249,8 +249,8 @@ def _verify_shifts_transcript_and_steer(
         AuditEventInput(
             actor_id="agent:ceo",
             shift_id=shift_id,
-            action="collab.post",
-            resource="channel:general",
+            action="work.comment",
+            resource="work:wrk-1",
             outcome="allowed",
             reason_code="policy_allow",
         )
@@ -316,28 +316,28 @@ def test_phase3_repo_shifts_steer_and_history_flow(tmp_path: pathlib.Path) -> No
             _verify_repo_audit_and_rollback(client, rt)
             _verify_shifts_transcript_and_steer(client, rt, data_dir)
 
-            # Verify collab.read(mode="history") returns messages without cursor drift.
-            chans = client.post(
+            # Verify work.comment + work.get returns entries deterministically without cursor drift.
+            created = client.post(
                 "/v1/admin/actions/call",
-                json={"action": "collab.list_channels", "args": {}},
-            ).json()["data"]["channels"]
-            gen_id = next(c["channel_id"] for c in chans if c["name"] == "general")
+                json={"action": "work.create", "args": {"title": "Board Check-in"}},
+            ).json()["data"]
+            wid = created["work_id"]
             post_res = client.post(
                 "/v1/admin/actions/call",
-                json={"action": "collab.post", "args": {"channel_id": gen_id, "body": "Board hi"}},
+                json={"action": "work.comment", "args": {"work_id": wid, "body": "Board hi"}},
             )
             assert post_res.status_code == 200
-            hist1 = client.post(
+            entries1 = client.post(
                 "/v1/admin/actions/call",
-                json={"action": "collab.read", "args": {"channel_id": gen_id, "mode": "history"}},
-            ).json()["data"]["messages"]
-            hist2 = client.post(
+                json={"action": "work.get", "args": {"work_id": wid}},
+            ).json()["data"]["entries"]
+            entries2 = client.post(
                 "/v1/admin/actions/call",
-                json={"action": "collab.read", "args": {"channel_id": gen_id, "mode": "history"}},
-            ).json()["data"]["messages"]
-            assert len(hist1) == len(hist2) >= 1
-            assert hist1[-1]["body"] == "Board hi"
-            assert isinstance(hist1[-1]["created_at_ns"], int)
+                json={"action": "work.get", "args": {"work_id": wid}},
+            ).json()["data"]["entries"]
+            assert len(entries1) == len(entries2) == 1
+            assert entries1[-1]["body"] == "Board hi"
+            assert isinstance(entries1[-1]["created_at_ns"], int)
     finally:
         rt.state.close()
         if isinstance(rt.events, SqlEventTransport):
