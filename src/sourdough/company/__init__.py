@@ -48,6 +48,12 @@ from sourdough.company.connectors import (
     SsrfPolicy,
     compute_request_hash,
 )
+from sourdough.company.context_vm import (
+    SessionDecision,
+    SessionLifecycleTracker,
+    resolve_session_scope,
+    work_scope_name,
+)
 from sourdough.company.dispatcher import CompanyDispatcher, DispatcherHooks, DispatchOutcome
 from sourdough.company.events import EventRouter, RouteStats, SourceRateLimit, resolve_recipients
 from sourdough.company.gateway import ActionGateway, DynamicConnectorBridge
@@ -116,6 +122,8 @@ __all__ = [
     "RouteStats",
     "ScheduleTimerInput",
     "SecretStoreAuthContext",
+    "SessionDecision",
+    "SessionLifecycleTracker",
     "SourceRateLimit",
     "SsrfPolicy",
     "TimerScheduler",
@@ -132,7 +140,9 @@ __all__ = [
     "is_board_escalated_work",
     "load_template_bundle",
     "resolve_recipients",
+    "resolve_session_scope",
     "run_bootstrap",
     "verify_non_escalating_delegation",
+    "work_scope_name",
     "write_export_bundle",
 ]

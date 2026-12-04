@@ -1,16 +1,17 @@
-"""ActionGateway: Pause -> Policy -> Tool-Repeat Guard -> 27 Core & Dynamic Actions."""
+"""ActionGateway: Pause -> Policy -> Repeat Guard -> Action Traces -> Core & Dynamic Actions."""
 
 from __future__ import annotations
 
 import difflib
 import json
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from sourdough.company.access import PolicyService
 from sourdough.company.handlers import ActionSpec
 from sourdough.company.pause import OperationalPauseService
+from sourdough.foundation.contracts.execution import ShiftActionTrace
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionCallResult,
@@ -20,11 +21,13 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PausedError,
     PolicyDeniedError,
+    SourdoughError,
     ThrashingDetectedError,
 )
 from sourdough.foundation.telemetry import current_trace_id
 
 DEFAULT_REPEAT_THRESHOLD = 3
+MAX_TRACED_ACTIONS_PER_SHIFT = 128
 
 
 class DynamicConnectorBridge(Protocol):
@@ -65,6 +68,30 @@ class _ToolRepeatGuard:
     def clear_shift(self, shift_id: str) -> None:
         with self._lock:
             self._state.pop(shift_id, None)
+
+
+class _ShiftActionRecorder:
+    """Thread-safe per-shift ActionGateway invocation recorder for ShiftReceipt (ADR-36)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, list[ShiftActionTrace]] = {}
+
+    def record(self, shift_id: str | None, trace: ShiftActionTrace) -> None:
+        if not shift_id:
+            return
+        with self._lock:
+            items = self._records.setdefault(shift_id, [])
+            if len(items) < MAX_TRACED_ACTIONS_PER_SHIFT:
+                items.append(trace)
+
+    def get_shift_actions(self, shift_id: str) -> tuple[ShiftActionTrace, ...]:
+        with self._lock:
+            return tuple(self._records.get(shift_id, ()))
+
+    def clear_shift(self, shift_id: str) -> None:
+        with self._lock:
+            self._records.pop(shift_id, None)
 
 
 def _extract_agent_id(actor_id: str) -> str | None:
@@ -111,10 +138,16 @@ class ActionGateway:
         self._pause = pause
         self._connectors = connector_bridge
         self._repeat_guard = _ToolRepeatGuard(threshold=repeat_threshold)
+        self._action_recorder = _ShiftActionRecorder()
+
+    def get_shift_actions(self, shift_id: str) -> tuple[ShiftActionTrace, ...]:
+        """Return ordered action traces observed during shift_id for ShiftReceipt (ADR-36)."""
+        return self._action_recorder.get_shift_actions(shift_id)
 
     def clear_shift(self, shift_id: str) -> None:
-        """Reset intra-shift tool-repeat tracking on shift settlement."""
+        """Reset intra-shift tool-repeat and action-trace tracking on shift settlement."""
         self._repeat_guard.clear_shift(shift_id)
+        self._action_recorder.clear_shift(shift_id)
 
     def _all_descriptors(self) -> list[ActionDescriptor]:
         items = [spec.descriptor for spec in self._catalog.values()]
@@ -174,23 +207,16 @@ class ActionGateway:
             )
         return desc
 
-    async def call_action(self, request: ActionCallRequest) -> ActionCallResult:
-        """Admission pipeline: Pause -> Lookup -> Policy -> Repeat Guard -> Execute."""
-        spec = self._catalog.get(request.action)
-        conn_name = _extract_connector_name(request.action)
-        paused = self._pause.is_paused(
-            agent_id=_extract_agent_id(request.actor_id),
-            connector_name=conn_name,
-        )
-        if paused is not None and not _is_board_read_only_call(request, spec):
-            raise PausedError(
-                f"Operation halted by Operational Pause ({paused.scope}): {paused.reason}",
-                hint="Wait for Board operator to resume operational pause.",
-            )
-
-        if spec is not None:
-            resource = spec.resource_fn(request) if spec.resource_fn else "*"
-            context = spec.context_fn(request) if spec.context_fn else {}
+    async def _run_authorized(
+        self,
+        request: ActionCallRequest,
+        *,
+        descriptor: ActionDescriptor,
+        resource: str,
+        context: Mapping[str, Any],
+        handler: Callable[[ActionCallRequest], Awaitable[Mapping[str, Any]]],
+    ) -> ActionCallResult:
+        try:
             self._policies.require_allowed(
                 actor_id=request.actor_id,
                 action=request.action,
@@ -199,30 +225,90 @@ class ActionGateway:
                 shift_id=request.shift_id,
             )
             self._repeat_guard.check_and_record(request.shift_id, request.action, request.args)
-            data = await spec.handler(request)
-            return ActionCallResult(
+            data = await handler(request)
+        except (PolicyDeniedError, ThrashingDetectedError) as exc:
+            self._action_recorder.record(
+                request.shift_id,
+                ShiftActionTrace(
+                    action=request.action,
+                    mutating=descriptor.mutating,
+                    outcome="denied",
+                    error_code=exc.code.value,
+                    resource=resource,
+                ),
+            )
+            raise
+        except SourdoughError as exc:
+            self._action_recorder.record(
+                request.shift_id,
+                ShiftActionTrace(
+                    action=request.action,
+                    mutating=descriptor.mutating,
+                    outcome="error",
+                    error_code=exc.code.value,
+                    resource=resource,
+                ),
+            )
+            raise
+        self._action_recorder.record(
+            request.shift_id,
+            ShiftActionTrace(
                 action=request.action,
-                data=data,
-                trace_id=request.trace_id or current_trace_id(),
+                mutating=descriptor.mutating,
+                outcome="allowed",
+                resource=resource,
+            ),
+        )
+        return ActionCallResult(
+            action=request.action,
+            data=data,
+            trace_id=request.trace_id or current_trace_id(),
+        )
+
+    async def call_action(self, request: ActionCallRequest) -> ActionCallResult:
+        """Admission pipeline: Pause -> Lookup -> Policy -> Repeat Guard -> Trace -> Execute."""
+        spec = self._catalog.get(request.action)
+        conn_name = _extract_connector_name(request.action)
+        paused = self._pause.is_paused(
+            agent_id=_extract_agent_id(request.actor_id),
+            connector_name=conn_name,
+        )
+        if paused is not None and not _is_board_read_only_call(request, spec):
+            self._action_recorder.record(
+                request.shift_id,
+                ShiftActionTrace(
+                    action=request.action,
+                    mutating=spec.descriptor.mutating if spec else True,
+                    outcome="denied",
+                    error_code="paused",
+                ),
+            )
+            raise PausedError(
+                f"Operation halted by Operational Pause ({paused.scope}): {paused.reason}",
+                hint="Wait for Board operator to resume operational pause.",
+            )
+
+        if spec is not None:
+            resource = spec.resource_fn(request) if spec.resource_fn else "*"
+            context = spec.context_fn(request) if spec.context_fn else {}
+            return await self._run_authorized(
+                request,
+                descriptor=spec.descriptor,
+                resource=resource,
+                context=context,
+                handler=spec.handler,
             )
 
         if self._connectors is not None:
             resolved = self._connectors.resolve_connector_action(request.action)
             if resolved is not None:
-                _, resource, context = resolved
-                self._policies.require_allowed(
-                    actor_id=request.actor_id,
-                    action=request.action,
+                desc, resource, context = resolved
+                return await self._run_authorized(
+                    request,
+                    descriptor=desc,
                     resource=resource,
                     context=context,
-                    shift_id=request.shift_id,
-                )
-                self._repeat_guard.check_and_record(request.shift_id, request.action, request.args)
-                data = await self._connectors.invoke_connector_action(request)
-                return ActionCallResult(
-                    action=request.action,
-                    data=data,
-                    trace_id=request.trace_id or current_trace_id(),
+                    handler=self._connectors.invoke_connector_action,
                 )
 
         raise self._fuzzy_unknown_error(request.actor_id, request.action)

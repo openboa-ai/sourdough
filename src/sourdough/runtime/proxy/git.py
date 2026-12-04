@@ -7,6 +7,7 @@ import os
 import pathlib
 import subprocess
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from starlette.requests import Request
@@ -16,6 +17,55 @@ from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
 from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError, SourdoughError
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+
+class GitPushTracker:
+    """Thread-safe per-shift tracker of branches pushed via Plane 1 Git Smart HTTP proxy."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._branches: dict[str, list[str]] = {}
+
+    def record(self, shift_id: str, branches: Sequence[str]) -> None:
+        if not shift_id or not branches:
+            return
+        with self._lock:
+            existing = self._branches.setdefault(shift_id, [])
+            for br in branches:
+                if br not in existing:
+                    existing.append(br)
+
+    def get_shift_branches(self, shift_id: str) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._branches.get(shift_id, ()))
+
+    def clear_shift(self, shift_id: str) -> None:
+        with self._lock:
+            self._branches.pop(shift_id, None)
+
+
+def _snapshot_heads(bare_repo_path: pathlib.Path) -> dict[str, str]:
+    proc = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(bare_repo_path),
+            "for-each-ref",
+            "--format=%(refname:short) %(objectname)",
+            "refs/heads",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    heads: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) == 2:
+            heads[parts[0]] = parts[1]
+    return heads
 
 
 def _parse_cgi_response(raw: bytes) -> tuple[int, dict[str, str], bytes]:
@@ -105,18 +155,22 @@ def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes
     return _parse_cgi_response(proc.stdout)
 
 
-async def handle_git_proxy(
-    request: Request,
-    *,
-    bare_repo_path: pathlib.Path,
-    repo_write_lock: threading.Lock,
-    tokens: ShiftTokenRegistry,
-    pause_guard: PauseGuard | None,
-    default_branch: str = "main",
-) -> Response:
+@dataclass(frozen=True, slots=True)
+class GitProxyDeps:
+    """Bundled dependencies for handle_git_proxy."""
+
+    bare_repo_path: pathlib.Path
+    repo_write_lock: threading.Lock
+    tokens: ShiftTokenRegistry
+    pause_guard: PauseGuard | None = None
+    default_branch: str = "main"
+    push_tracker: GitPushTracker | None = None
+
+
+async def handle_git_proxy(request: Request, *, deps: GitProxyDeps) -> Response:
     """Serve Git Smart HTTP with ShiftToken auth, concurrent reads, and serialized writes."""
     try:
-        principal = authenticate_shift(request, tokens, pause_guard)
+        principal = authenticate_shift(request, deps.tokens, deps.pause_guard)
         subpath = str(request.path_params.get("path", "")).lstrip("/")
         query = request.url.query
         is_write = subpath.endswith("git-receive-pack") or "service=git-receive-pack" in query
@@ -126,20 +180,28 @@ async def handle_git_proxy(
                 hint="Read-only shifts cannot push to /v1/git/repo.git.",
             )
         call = _GitCgiCall(
-            bare_repo_path=bare_repo_path,
+            bare_repo_path=deps.bare_repo_path,
             method=request.method,
             path_info=subpath,
             query_string=query,
             content_type=request.headers.get("content-type", ""),
             body=await request.body(),
             principal=principal,
-            default_branch=default_branch,
+            default_branch=deps.default_branch,
         )
 
         def _invoke() -> tuple[int, dict[str, str], bytes]:
             if is_write:
-                with repo_write_lock:
-                    return _run_git_http_backend(call)
+                with deps.repo_write_lock:
+                    tracker = deps.push_tracker
+                    should_track = tracker is not None and subpath.endswith("git-receive-pack")
+                    before = _snapshot_heads(deps.bare_repo_path) if should_track else {}
+                    result = _run_git_http_backend(call)
+                    if should_track and tracker is not None:
+                        after = _snapshot_heads(deps.bare_repo_path)
+                        pushed = [br for br, sha in after.items() if before.get(br) != sha]
+                        tracker.record(principal.shift_id, pushed)
+                    return result
             return _run_git_http_backend(call)
 
         status, headers, payload = await asyncio.to_thread(_invoke)

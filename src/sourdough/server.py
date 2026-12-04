@@ -10,7 +10,7 @@ import threading
 from dataclasses import dataclass
 
 from sourdough.agent.adapters.acp import AcpAdapter
-from sourdough.agent.runner import AgentShiftRunner, GitPushResult
+from sourdough.agent.runner import AgentShiftRunner, GitPullResult, GitPushResult, ShiftRunnerHooks
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     ActionGateway,
@@ -60,6 +60,7 @@ from sourdough.runtime.proxy import (
     AdminIngressDeps,
     AdminSecurityConfig,
     DualListenerServer,
+    GitPushTracker,
     LlmProxyService,
     ProviderEndpoint,
     SandboxProxyDeps,
@@ -69,6 +70,7 @@ from sourdough.runtime.proxy import (
     parse_cors_origins,
 )
 from sourdough.runtime.repos import (
+    GitSyncContext,
     LocalGitRepoStore,
     commit_and_push_safety_net,
     create_repo_store,
@@ -146,6 +148,25 @@ def _resolve_llm_endpoint(cfg: RuntimeConfig, provider: str) -> ProviderEndpoint
     return None
 
 
+def _git_pull_adapter(
+    rt: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    token: str,
+    agent_id: str,
+    shift_id: str,
+) -> GitPullResult:
+    conflicts: list[str] = []
+    sha = sync_repo_in_sandbox(
+        rt,
+        handle,
+        mount,
+        shift_token=token,
+        ctx=GitSyncContext(agent_id=agent_id, shift_id=shift_id, on_conflict=conflicts.append),
+    )
+    return GitPullResult(commit_sha=sha, conflict_branch=conflicts[0] if conflicts else None)
+
+
 def _git_push_adapter(
     rt: SandboxRuntime,
     handle: SandboxHandle,
@@ -162,6 +183,7 @@ def _git_push_adapter(
         commit_sha=res.commit_sha,
         conflict_branch=res.conflict_branch,
         detail=res.detail,
+        changed_files=res.changed_files,
     )
 
 
@@ -271,23 +293,33 @@ def build_control_plane(
         catalog=catalog, policies=policies, pause=pause, connector_bridge=connectors
     )
     sessions = JsonlSessionStore(data_dir)
-    runner = AgentShiftRunner(
-        sandbox=sandbox,
-        adapter=AcpAdapter(),
-        sessions=sessions,
-        git_pull=lambda rt, h, m, tok: sync_repo_in_sandbox(rt, h, m, shift_token=tok),
-        git_push=_git_push_adapter,
-    )
+    git_push_tracker = GitPushTracker()
     llm_proxy = LlmProxyService(
         endpoints={},
         secret_store=secrets,
         usage_sink=ledger,
         endpoint_resolver=lambda prov: _resolve_llm_endpoint(_cfg_provider(), prov),
     )
+    llm_proxy.set_max_requests_per_shift(
+        lambda: _cfg_provider().sandbox.policy.max_llm_requests_per_shift
+    )
+    runner = AgentShiftRunner(
+        sandbox=sandbox,
+        adapter=AcpAdapter(),
+        sessions=sessions,
+        git_pull=_git_pull_adapter,
+        git_push=_git_push_adapter,
+        hooks=ShiftRunnerHooks(
+            get_shift_actions=gateway.get_shift_actions,
+            get_shift_usage=llm_proxy.snapshot_shift_usage,
+            get_shift_pushed_branches=git_push_tracker.get_shift_branches,
+        ),
+    )
 
     def _on_shift_settled(shift_id: str) -> None:
         llm_proxy.flush_shift_usage(shift_id)
         gateway.clear_shift(shift_id)
+        git_push_tracker.clear_shift(shift_id)
 
     sandbox_ok, _ = sandbox.is_available()
     company_dispatcher = CompanyDispatcher(
@@ -298,6 +330,7 @@ def build_control_plane(
         hooks=DispatcherHooks(
             pause_guard=pause,
             transport=events,
+            sessions=sessions,
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
         ),
@@ -372,6 +405,7 @@ def build_control_plane(
             pause_guard=pause,
             llm_proxy=llm_proxy,
             default_branch=cfg.repo.default_branch,
+            git_push_tracker=git_push_tracker,
         )
     )
     admin_app = create_admin_ingress_app(

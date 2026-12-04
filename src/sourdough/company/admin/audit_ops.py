@@ -46,7 +46,9 @@ def _safe_utf8_slice(raw: bytes, cap: int) -> tuple[str, bool]:
         raise ValidationFailedError("File is not valid UTF-8 text.") from exc
 
 
-def _serialize_shift(shift: ShiftRecord) -> dict[str, Any]:
+def _serialize_shift(
+    shift: ShiftRecord, *, receipt: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     return {
         "shift_id": shift.shift_id,
         "agent_id": shift.agent_id,
@@ -58,7 +60,18 @@ def _serialize_shift(shift: ShiftRecord) -> dict[str, Any]:
         "repo_after_sha": shift.repo_after_sha,
         "started_at_ns": shift.started_at_ns,
         "finished_at_ns": shift.finished_at_ns,
+        "receipt": scrub_value(dict(receipt)) if isinstance(receipt, Mapping) else None,
     }
+
+
+def _extract_receipt(session_rows: Any) -> dict[str, Any] | None:
+    for rec in reversed(session_rows):
+        if rec.kind == "shift_end":
+            raw = rec.data.get("receipt")
+            if isinstance(raw, Mapping):
+                scrubbed = scrub_value(dict(raw))
+                return scrubbed if isinstance(scrubbed, dict) else dict(raw)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +260,15 @@ class CompanyAdminAuditOps:
         has_more = len(rows) > bounded
         page = rows[:bounded]
         next_cursor = str(offset + bounded) if has_more else None
-        return {"shifts": [_serialize_shift(s) for s in page], "next_cursor": next_cursor}
+        shifts_out = []
+        for s in page:
+            rec_rows = (
+                self._deps.sessions.read_shift(s.agent_id, s.shift_id)
+                if self._deps.sessions is not None
+                else ()
+            )
+            shifts_out.append(_serialize_shift(s, receipt=_extract_receipt(rec_rows)))
+        return {"shifts": shifts_out, "next_cursor": next_cursor}
 
     async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]:
         with self._deps.state.begin_read() as ro:
@@ -262,8 +283,10 @@ class CompanyAdminAuditOps:
             if self._deps.sessions is not None
             else ()
         )
+        receipt = _extract_receipt(session_rows)
         return {
-            "shift": _serialize_shift(shift),
+            "shift": _serialize_shift(shift, receipt=receipt),
+            "receipt": receipt,
             "session_entries": [
                 {
                     "shift_id": rec.shift_id,
@@ -298,6 +321,7 @@ class CompanyAdminAuditOps:
                     "input_tokens": u.input_tokens,
                     "output_tokens": u.output_tokens,
                     "cached_tokens": u.cached_tokens,
+                    "peak_context_tokens": u.peak_context_tokens,
                     "reasoning_tokens": u.reasoning_tokens,
                     "cost_minor": u.cost_minor,
                     "currency": u.currency,

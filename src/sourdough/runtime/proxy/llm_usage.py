@@ -1,0 +1,132 @@
+"""Per-shift LLM usage accumulator, peak context tracker & turn ceiling (ADR-36, ADR-37)."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+from starlette.responses import JSONResponse
+
+from sourdough.foundation.contracts.proxy import UsageRecordInput, UsageSink
+from sourdough.foundation.contracts.state_models import BillingMode
+from sourdough.runtime.proxy.llm_codec import ProviderEndpoint, extract_tokens_from_body
+
+
+@dataclass
+class _UsageTotals:
+    agent_id: str
+    shift_id: str
+    provider: str
+    model: str
+    billing_mode: BillingMode
+    request_count: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    peak_context_tokens: int = 0
+    reasoning_tokens: int = 0
+
+    def to_input(self) -> UsageRecordInput:
+        return UsageRecordInput(
+            agent_id=self.agent_id,
+            shift_id=self.shift_id,
+            provider=self.provider,
+            model=self.model,
+            billing_mode=self.billing_mode,
+            request_count=self.request_count,
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cached_tokens=self.cached_tokens,
+            peak_context_tokens=self.peak_context_tokens,
+            reasoning_tokens=self.reasoning_tokens,
+        )
+
+
+def shift_turn_limit_response(*, shift_id: str, limit: int) -> JSONResponse:
+    """Return provider-compatible HTTP 429 shift_turn_limit response (ADR-37, REQ-SYS-07)."""
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": {
+                "type": "rate_limit_error",
+                "code": "shift_turn_limit",
+                "message": (
+                    f"Shift '{shift_id}' reached operational ceiling "
+                    f"max_llm_requests_per_shift={limit} (shift_turn_limit)."
+                ),
+                "hint": (
+                    "Save state to your personal directory and exit cleanly; remaining work "
+                    "will resume in a fresh shift with your ShiftReceipt summary."
+                ),
+                "retryable": False,
+            },
+        },
+        status_code=429,
+    )
+
+
+class ShiftUsageTracker:
+    """Thread-safe per-shift LLM request counter, peak context & token accumulator."""
+
+    def __init__(self, usage_sink: UsageSink | None = None) -> None:
+        self._usage_sink = usage_sink
+        self._lock = threading.Lock()
+        self._totals: dict[tuple[str, str, str, BillingMode], _UsageTotals] = {}
+        self._request_counts: dict[str, int] = {}
+
+    def acquire_turn(self, shift_id: str, *, max_requests: int) -> bool:
+        """Increment per-shift request count; return False when operational ceiling is exceeded."""
+        with self._lock:
+            current = self._request_counts.get(shift_id, 0)
+            if max_requests > 0 and current >= max_requests:
+                return False
+            self._request_counts[shift_id] = current + 1
+            return True
+
+    def record_turn(
+        self,
+        *,
+        agent_id: str,
+        shift_id: str,
+        endpoint: ProviderEndpoint,
+        body: bytes,
+    ) -> None:
+        """Parse provider response tokens and update shift totals + peak single-request context."""
+        extracted = extract_tokens_from_body(body)
+        if extracted is None:
+            return
+        model, in_tok, out_tok, cached, reasoning = extracted
+        key = (shift_id, endpoint.provider, model, endpoint.billing_mode)
+        with self._lock:
+            totals = self._totals.get(key)
+            if totals is None:
+                totals = _UsageTotals(
+                    agent_id=agent_id,
+                    shift_id=shift_id,
+                    provider=endpoint.provider,
+                    model=model,
+                    billing_mode=endpoint.billing_mode,
+                )
+                self._totals[key] = totals
+            totals.request_count += 1
+            totals.input_tokens += in_tok
+            totals.output_tokens += out_tok
+            totals.cached_tokens += cached
+            totals.peak_context_tokens = max(totals.peak_context_tokens, in_tok)
+            totals.reasoning_tokens += reasoning
+
+    def snapshot_shift(self, shift_id: str) -> tuple[UsageRecordInput, ...]:
+        """Return non-destructive usage snapshot for ShiftReceipt assembly prior to flush."""
+        with self._lock:
+            return tuple(t.to_input() for k, t in self._totals.items() if k[0] == shift_id)
+
+    def flush_shift(self, shift_id: str) -> list[UsageRecordInput]:
+        """Flush accumulated token totals for one settled shift into UsageSink."""
+        with self._lock:
+            self._request_counts.pop(shift_id, None)
+            keys = [k for k in self._totals if k[0] == shift_id]
+            flushed = [self._totals.pop(k).to_input() for k in keys]
+        if self._usage_sink is not None:
+            for rec in flushed:
+                self._usage_sink.record_shift_usage(rec)
+        return flushed

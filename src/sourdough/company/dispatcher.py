@@ -1,7 +1,8 @@
-"""CompanyDispatcher orchestrating Inbox claim, ShiftToken lifecycle, ShiftRunner & recovery."""
+"""CompanyDispatcher orchestrating Shift FSM, Context VM, ShiftToken lifecycle & settlement."""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 from collections.abc import Callable, Sequence
@@ -9,9 +10,11 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 from urllib.parse import urlparse
 
+from sourdough.company.context_vm import SessionDecision, SessionLifecycleTracker
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.execution import (
+    SessionStore,
     ShiftExecutionInput,
     ShiftExecutionResult,
     ShiftRunner,
@@ -38,6 +41,16 @@ MAX_BACKOFF_SECONDS = 300
 def _retry_backoff_seconds(attempt: int) -> int:
     delay = 5 * (1 << max(0, attempt - 1))
     return min(MAX_BACKOFF_SECONDS, delay)
+
+
+def _classify_shift_exception(exc: Exception) -> str:
+    """Map unexpected provisioning/sync/runner exceptions to stable error codes (ADR-35)."""
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("git", "clone", "fetch", "reconcile", "conflict")):
+        return "git_sync_error"
+    if any(tok in msg for tok in ("sandbox", "acquire", "provision", "container", "layer1")):
+        return "provisioning_error"
+    return "runner_error"
 
 
 class ShiftTokenMinter(Protocol):
@@ -119,14 +132,69 @@ class DispatcherHooks:
 
     pause_guard: PauseGuard | None = None
     transport: EventTransport | None = None
+    sessions: SessionStore | None = None
     on_shift_settled: Callable[[str], None] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ShiftBuildParams:
+    cfg: RuntimeConfig
+    agent: AgentRecord
+    profile: ExecutionProfileConfig
+    shift_id: str
+    fencing: int
+    token: str
+    batch: Sequence[InboxItemRecord]
+    decision: SessionDecision
+    is_cons: bool
+    repo_proxy_url: str | None
+    authorized_actions: Sequence[str]
+
+
+def _build_shift_input(params: _ShiftBuildParams) -> ShiftExecutionInput:
+    cfg = params.cfg
+    agent = params.agent
+    profile = params.profile
+    proxy_url = params.repo_proxy_url or f"{cfg.sandbox_proxy.advertised_url}/v1/git/repo.git"
+    return ShiftExecutionInput(
+        instance_id=cfg.instance_id,
+        shift_id=params.shift_id,
+        agent_id=agent.agent_id,
+        display_name=agent.display_name,
+        fencing_token=params.fencing,
+        adapter=agent.adapter,
+        provider=agent.provider,
+        model=profile.model,
+        reasoning_effort=profile.reasoning_effort,
+        mission=agent.mission,
+        sandbox_image=profile.sandbox_image or cfg.sandbox.image,
+        sandbox_policy=_build_sandbox_policy(cfg),
+        repo_mount=RepoMountSpec(
+            mount_path="/repo",
+            agent_dir=agent.agent_dir,
+            proxy_url=proxy_url,
+            branch=cfg.repo.default_branch,
+            git_author_name=agent.display_name,
+            git_author_email=f"{agent.agent_id}@{cfg.instance_id}.sourdough",
+        ),
+        gateway_url=cfg.sandbox_proxy.advertised_url,
+        shift_token=params.token,
+        triggers=_to_triggers(params.batch),
+        authorized_actions=tuple(params.authorized_actions),
+        is_consolidation=params.is_cons,
+        reset_session=params.decision.reset_session,
+        shift_timeout_seconds=float(cfg.sandbox.policy.shift_timeout_seconds),
+        session_scope=params.decision.session_scope,
+        shift_kind="consolidation" if params.is_cons else "standard",
+        wake_context_md=params.decision.rollover_handoff_md,
+    )
+
+
 class CompanyDispatcher:
-    """Claims due Inbox work, enforces Pause & fencing, runs ShiftRunner, and settles receipts."""
+    """Transactional Shift FSM: CLAIMED -> PROVISIONING -> RUNNING -> FINALIZING -> SETTLED."""
 
     def __init__(
         self,
@@ -148,6 +216,11 @@ class CompanyDispatcher:
         self._reconcile_sandboxes = h.reconcile_sandboxes
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
+        self._context_vm = SessionLifecycleTracker(sessions=h.sessions)
+
+    def mark_work_closed(self, work_id: str) -> None:
+        """Mark a completed/cancelled work item's session scope for fresh reset on next touch."""
+        self._context_vm.mark_work_closed(work_id)
 
     async def _publish_lifecycle(
         self,
@@ -187,28 +260,19 @@ class CompanyDispatcher:
             report = self._reconcile_sandboxes(cfg.instance_id)
         return reclaimed, report
 
-    async def dispatch_agent(
+    def _claim_shift(
         self,
-        agent_id: str,
         *,
-        repo_proxy_url: str | None = None,
-        authorized_actions: Sequence[str] = (),
-    ) -> DispatchOutcome:
-        """Claim and execute at most one bounded Shift for agent_id."""
-        if self._pause_guard is not None:
-            paused = self._pause_guard.is_paused(agent_id=agent_id)
-            if paused is not None:
-                return DispatchOutcome(dispatched=False, reason=f"paused:{paused.scope}")
-
-        cfg = self._config_provider()
-        now_ns = self._clock.now_ns()
-        shift_id = self._ids.new_id("sh")
+        agent_id: str,
+        cfg: RuntimeConfig,
+        shift_id: str,
+        now_ns: int,
+    ) -> tuple[AgentRecord | None, ExecutionProfileConfig | None, int, Sequence[InboxItemRecord]]:
         lease_ns = int(cfg.sandbox.policy.shift_timeout_seconds * 1_000_000_000)
-
         with self._state.begin_write() as uow:
             agent = uow.agents.get(agent_id)
             if agent is None or agent.status != "active":
-                return DispatchOutcome(dispatched=False, reason="agent_inactive")
+                return None, None, 0, ()
             profile = _resolve_profile(agent, cfg)
             fencing, batch = uow.scheduler.claim_next_batch(
                 agent_id,
@@ -218,7 +282,7 @@ class CompanyDispatcher:
                 max_batch_size=MAX_INBOX_BATCH_SIZE,
             )
             if not batch:
-                return DispatchOutcome(dispatched=False, reason="inbox_empty")
+                return agent, profile, fencing, ()
             snapshot = json.dumps(profile.model_dump(mode="json"), sort_keys=True)
             uow.scheduler.insert_shift(
                 ShiftRecord(
@@ -231,75 +295,128 @@ class CompanyDispatcher:
                 )
             )
             uow.commit()
+            return agent, profile, fencing, batch
 
-        ttl_ns = cfg.sandbox_proxy.shift_token_ttl_seconds * 1_000_000_000
+    async def dispatch_agent(
+        self,
+        agent_id: str,
+        *,
+        repo_proxy_url: str | None = None,
+        authorized_actions: Sequence[str] = (),
+    ) -> DispatchOutcome:
+        """Claim and execute one Shift with guaranteed terminal settlement (ADR-35)."""
+        if self._pause_guard is not None:
+            paused = self._pause_guard.is_paused(agent_id=agent_id)
+            if paused is not None:
+                return DispatchOutcome(dispatched=False, reason=f"paused:{paused.scope}")
+
+        cfg = self._config_provider()
+        now_ns = self._clock.now_ns()
+        shift_id = self._ids.new_id("sh")
+        agent, profile, fencing, batch = self._claim_shift(
+            agent_id=agent_id, cfg=cfg, shift_id=shift_id, now_ns=now_ns
+        )
+        if agent is None or profile is None:
+            return DispatchOutcome(dispatched=False, reason="agent_inactive")
+        if not batch:
+            return DispatchOutcome(dispatched=False, reason="inbox_empty")
+
         is_cons = any(it.topic == "memory.consolidation_due" for it in batch)
-        token = self._tokens.mint(
-            ShiftPrincipal(
-                instance_id=cfg.instance_id,
+        decision = self._context_vm.decide(
+            agent_id,
+            batch,
+            is_consolidation=is_cons,
+            profile=profile,
+            agent_dir=agent.agent_dir,
+        )
+        settled_result: ShiftExecutionResult | None = None
+        token_minted = False
+        failure_reason = ""
+        try:
+            ttl_ns = cfg.sandbox_proxy.shift_token_ttl_seconds * 1_000_000_000
+            token = self._tokens.mint(
+                ShiftPrincipal(
+                    instance_id=cfg.instance_id,
+                    agent_id=agent_id,
+                    shift_id=shift_id,
+                    fencing_token=fencing,
+                    expires_at_ns=now_ns + ttl_ns,
+                    repo_access="rw",
+                    agent_dir=agent.agent_dir,
+                    is_consolidation=is_cons,
+                )
+            )
+            token_minted = True
+            shift_input = _build_shift_input(
+                _ShiftBuildParams(
+                    cfg=cfg,
+                    agent=agent,
+                    profile=profile,
+                    shift_id=shift_id,
+                    fencing=fencing,
+                    token=token,
+                    batch=batch,
+                    decision=decision,
+                    is_cons=is_cons,
+                    repo_proxy_url=repo_proxy_url,
+                    authorized_actions=authorized_actions,
+                )
+            )
+            await self._publish_lifecycle(
+                topic="shift.started",
                 agent_id=agent_id,
                 shift_id=shift_id,
-                fencing_token=fencing,
-                expires_at_ns=now_ns + ttl_ns,
-                repo_access="rw",
-                agent_dir=agent.agent_dir,
-                is_consolidation=is_cons,
+                occurred_at_ns=now_ns,
+                payload={
+                    "shift_id": shift_id,
+                    "agent_id": agent_id,
+                    "fencing_token": fencing,
+                    "trigger_count": len(batch),
+                    "is_consolidation": is_cons,
+                    "session_scope": decision.session_scope,
+                    "reset_session": decision.reset_session,
+                },
             )
-        )
-        proxy_url = repo_proxy_url or f"{cfg.sandbox_proxy.advertised_url}/v1/git/repo.git"
-        shift_input = ShiftExecutionInput(
-            instance_id=cfg.instance_id,
-            shift_id=shift_id,
-            agent_id=agent_id,
-            display_name=agent.display_name,
-            fencing_token=fencing,
-            adapter=agent.adapter,
-            provider=agent.provider,
-            model=profile.model,
-            reasoning_effort=profile.reasoning_effort,
-            mission=agent.mission,
-            sandbox_image=profile.sandbox_image or cfg.sandbox.image,
-            sandbox_policy=_build_sandbox_policy(cfg),
-            repo_mount=RepoMountSpec(
-                mount_path="/repo",
-                agent_dir=agent.agent_dir,
-                proxy_url=proxy_url,
-                branch=cfg.repo.default_branch,
-                git_author_name=agent.display_name,
-                git_author_email=f"{agent.agent_id}@{cfg.instance_id}.sourdough",
-            ),
-            gateway_url=cfg.sandbox_proxy.advertised_url,
-            shift_token=token,
-            triggers=_to_triggers(batch),
-            authorized_actions=tuple(authorized_actions),
-            is_consolidation=is_cons,
-            reset_session=is_cons,
-            shift_timeout_seconds=float(cfg.sandbox.policy.shift_timeout_seconds),
-        )
-
-        await self._publish_lifecycle(
-            topic="shift.started",
-            agent_id=agent_id,
-            shift_id=shift_id,
-            occurred_at_ns=now_ns,
-            payload={
-                "shift_id": shift_id,
-                "agent_id": agent_id,
-                "fencing_token": fencing,
-                "trigger_count": len(batch),
-                "is_consolidation": is_cons,
-            },
-        )
-
-        try:
-            result = await self._runner.run_shift(shift_input)
+            settled_result = await self._runner.run_shift(shift_input)
+        except asyncio.CancelledError:
+            settled_result = ShiftExecutionResult(
+                shift_id=shift_id,
+                status="interrupted",
+                error_code="shift_cancelled",
+            )
+            raise
+        except Exception as exc:
+            failure_reason = _classify_shift_exception(exc)
+            settled_result = ShiftExecutionResult(
+                shift_id=shift_id,
+                status="failed",
+                error_code=failure_reason,
+                summary=str(exc)[:400],
+            )
         finally:
-            self._tokens.revoke_shift(shift_id)
+            if token_minted:
+                self._tokens.revoke_shift(shift_id)
             if self._on_shift_settled is not None:
-                self._on_shift_settled(shift_id)
+                with contextlib.suppress(Exception):
+                    self._on_shift_settled(shift_id)
+            if settled_result is not None:
+                self._context_vm.record_outcome(
+                    agent_id=agent_id,
+                    session_scope=decision.session_scope,
+                    result=settled_result,
+                    profile=profile,
+                    agent_dir=agent.agent_dir,
+                )
+                await self._settle_shift(
+                    agent_id=agent_id,
+                    shift_id=shift_id,
+                    batch=batch,
+                    result=settled_result,
+                )
 
-        await self._settle_shift(agent_id=agent_id, shift_id=shift_id, batch=batch, result=result)
-        return DispatchOutcome(dispatched=True, shift_id=shift_id, result=result)
+        return DispatchOutcome(
+            dispatched=True, shift_id=shift_id, result=settled_result, reason=failure_reason
+        )
 
     async def _settle_shift(
         self,
@@ -356,9 +473,15 @@ class CompanyDispatcher:
                 "final_inbox_state": final_inbox,
                 "attempt_count": max_attempt,
                 "next_attempt_at_ns": next_attempt_ns,
+                "no_op": result.no_op,
             },
         )
-        if result.error_code == "sync_conflict" or "conflict/" in (result.summary or ""):
+        conflict_branch = result.sync_conflict_branch
+        if (
+            conflict_branch
+            or result.error_code == "sync_conflict"
+            or "conflict/" in (result.summary or "")
+        ):
             await self._publish_lifecycle(
                 topic="agent.sync_conflict",
                 agent_id=agent_id,
@@ -367,6 +490,7 @@ class CompanyDispatcher:
                 payload={
                     "shift_id": shift_id,
                     "agent_id": agent_id,
+                    "conflict_branch": conflict_branch or "",
                     "error_code": result.error_code or "sync_conflict",
                     "summary": result.summary or "",
                 },

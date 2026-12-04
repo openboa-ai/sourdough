@@ -6,12 +6,17 @@ from dataclasses import dataclass
 from typing import Literal
 
 from sourdough.foundation.contracts.sandbox import (
-    ExecRequest,
     RepoMountSpec,
     SandboxHandle,
     SandboxRuntime,
 )
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.runtime.repos.git_reconcile import (
+    GitSyncContext,
+    exec_git,
+    parse_porcelain_paths,
+    reconcile_clone_to_origin,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +28,7 @@ class SyncResult:
     branch: str = "main"
     conflict_branch: str | None = None
     detail: str = ""
+    changed_files: tuple[str, ...] = ()
 
 
 def build_git_auth_env(proxy_url: str, shift_token: str) -> dict[str, str]:
@@ -35,32 +41,17 @@ def build_git_auth_env(proxy_url: str, shift_token: str) -> dict[str, str]:
     }
 
 
-def _exec_git(
-    runtime: SandboxRuntime,
-    handle: SandboxHandle,
-    *,
-    argv: tuple[str, ...],
-    cwd: str,
-    env: dict[str, str],
-) -> tuple[int, str, str]:
-    res = runtime.start_exec(handle, ExecRequest(argv=argv, cwd=cwd, env=env)).wait()
-    return (
-        res.exit_code,
-        res.stdout.decode("utf-8", errors="replace").strip(),
-        res.stderr.decode("utf-8", errors="replace").strip(),
-    )
-
-
 def sync_repo_in_sandbox(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
     mount: RepoMountSpec,
     *,
     shift_token: str,
+    ctx: GitSyncContext | None = None,
 ) -> str:
-    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy (REQ-REPO-03)."""
+    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy (ADR-35)."""
     env = build_git_auth_env(mount.proxy_url, shift_token)
-    check_rc, _, _ = _exec_git(
+    check_rc, _, _ = exec_git(
         runtime,
         handle,
         argv=("git", "rev-parse", "--is-inside-work-tree"),
@@ -68,7 +59,7 @@ def sync_repo_in_sandbox(
         env=env,
     )
     if check_rc != 0:
-        rc, _, err = _exec_git(
+        rc, _, err = exec_git(
             runtime,
             handle,
             argv=("git", "clone", "--branch", mount.branch, mount.proxy_url, mount.mount_path),
@@ -78,7 +69,7 @@ def sync_repo_in_sandbox(
         if rc != 0:
             raise PreconditionFailedError(f"Sandbox git clone failed: {err}")
     else:
-        rc, _, err = _exec_git(
+        rc, _, err = exec_git(
             runtime,
             handle,
             argv=("git", "fetch", "origin", mount.branch),
@@ -87,20 +78,22 @@ def sync_repo_in_sandbox(
         )
         if rc != 0:
             raise PreconditionFailedError(f"Sandbox git fetch failed: {err}")
-        _exec_git(
+        co_rc, _, _ = exec_git(
             runtime, handle, argv=("git", "checkout", mount.branch), cwd=mount.mount_path, env=env
         )
-        rc, _, err = _exec_git(
-            runtime,
-            handle,
-            argv=("git", "pull", "--ff-only", "origin", mount.branch),
-            cwd=mount.mount_path,
-            env=env,
-        )
-        if rc != 0:
-            raise PreconditionFailedError(f"Sandbox git pull --ff-only failed: {err}")
+        pull_rc = 1
+        if co_rc == 0:
+            pull_rc, _, _ = exec_git(
+                runtime,
+                handle,
+                argv=("git", "pull", "--ff-only", "origin", mount.branch),
+                cwd=mount.mount_path,
+                env=env,
+            )
+        if co_rc != 0 or pull_rc != 0:
+            reconcile_clone_to_origin(runtime, handle, mount, env=env, ctx=ctx)
 
-    _, sha, _ = _exec_git(
+    _, sha, _ = exec_git(
         runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
     )
     return sha
@@ -117,7 +110,7 @@ def commit_and_push_safety_net(
 ) -> SyncResult:
     """Shift-end safety net: push uncommitted agents/<id>/ edits on main; never force-push."""
     env = build_git_auth_env(mount.proxy_url, shift_token)
-    _, branch, _ = _exec_git(
+    _, branch, _ = exec_git(
         runtime,
         handle,
         argv=("git", "rev-parse", "--abbrev-ref", "HEAD"),
@@ -125,13 +118,13 @@ def commit_and_push_safety_net(
         env=env,
     )
     if branch != mount.branch:
-        _, sha, _ = _exec_git(
+        _, sha, _ = exec_git(
             runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
         )
         return SyncResult(status="skipped_feature_branch", commit_sha=sha, branch=branch)
 
     agent_dir = mount.agent_dir.strip("/")
-    _, porcelain, _ = _exec_git(
+    _, porcelain, _ = exec_git(
         runtime,
         handle,
         argv=("git", "status", "--porcelain", "--", agent_dir),
@@ -139,15 +132,16 @@ def commit_and_push_safety_net(
         env=env,
     )
     if not porcelain:
-        _, sha, _ = _exec_git(
+        _, sha, _ = exec_git(
             runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
         )
         return SyncResult(status="clean", commit_sha=sha, branch=branch)
 
-    _exec_git(runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env)
+    changed = parse_porcelain_paths(porcelain)
+    exec_git(runtime, handle, argv=("git", "add", "--", agent_dir), cwd=mount.mount_path, env=env)
     author_name = mount.git_author_name or agent_id
     author_email = mount.git_author_email or f"{agent_id}@sourdough.local"
-    rc, _, err = _exec_git(
+    rc, _, err = exec_git(
         runtime,
         handle,
         argv=(
@@ -166,17 +160,19 @@ def commit_and_push_safety_net(
     if rc != 0:
         raise PreconditionFailedError(f"Shift-end git commit failed: {err}")
 
-    push_rc, _, _ = _exec_git(
+    push_rc, _, _ = exec_git(
         runtime, handle, argv=("git", "push", "origin", mount.branch), cwd=mount.mount_path, env=env
     )
     if push_rc == 0:
-        _, sha, _ = _exec_git(
+        _, sha, _ = exec_git(
             runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
         )
-        return SyncResult(status="synced", commit_sha=sha, branch=mount.branch)
+        return SyncResult(
+            status="synced", commit_sha=sha, branch=mount.branch, changed_files=changed
+        )
 
     # Non-fast-forward: rebase first; on conflict NEVER --force -> divert to conflict branch.
-    rebase_rc, _, rebase_err = _exec_git(
+    rebase_rc, _, rebase_err = exec_git(
         runtime,
         handle,
         argv=("git", "pull", "--rebase", "origin", mount.branch),
@@ -184,7 +180,7 @@ def commit_and_push_safety_net(
         env=env,
     )
     if rebase_rc == 0:
-        retry_rc, _, retry_err = _exec_git(
+        retry_rc, _, retry_err = exec_git(
             runtime,
             handle,
             argv=("git", "push", "origin", mount.branch),
@@ -192,23 +188,25 @@ def commit_and_push_safety_net(
             env=env,
         )
         if retry_rc == 0:
-            _, sha, _ = _exec_git(
+            _, sha, _ = exec_git(
                 runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
             )
-            return SyncResult(status="synced", commit_sha=sha, branch=mount.branch)
+            return SyncResult(
+                status="synced", commit_sha=sha, branch=mount.branch, changed_files=changed
+            )
         rebase_err = retry_err
     else:
-        _exec_git(runtime, handle, argv=("git", "rebase", "--abort"), cwd=mount.mount_path, env=env)
+        exec_git(runtime, handle, argv=("git", "rebase", "--abort"), cwd=mount.mount_path, env=env)
 
     conflict_branch = f"conflict/{agent_id}/{shift_id}"
-    _exec_git(
+    exec_git(
         runtime,
         handle,
         argv=("git", "push", "origin", f"HEAD:refs/heads/{conflict_branch}"),
         cwd=mount.mount_path,
         env=env,
     )
-    _, sha, _ = _exec_git(
+    _, sha, _ = exec_git(
         runtime, handle, argv=("git", "rev-parse", "HEAD"), cwd=mount.mount_path, env=env
     )
     return SyncResult(
@@ -217,4 +215,5 @@ def commit_and_push_safety_net(
         branch=mount.branch,
         conflict_branch=conflict_branch,
         detail=rebase_err,
+        changed_files=changed,
     )

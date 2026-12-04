@@ -52,6 +52,8 @@ class ExecutionProfileConfig(_StrictModel):
     auth_mode: Literal["subscription_oauth", "api_key"] = "subscription_oauth"
     secret_ref: str = "file:openai_codex_oauth"
     billing_mode: Literal["api_usage", "subscription"] = "subscription"
+    context_window_tokens: int = Field(default=200_000, ge=8192, le=4_000_000)
+    session_rollover_ratio: float = Field(default=0.25, ge=0.0, le=0.95)
     sandbox_image: str | None = None
     resource_limits: dict[str, Any] | None = None
 
@@ -101,6 +103,7 @@ class SandboxPolicyConfig(_StrictModel):
     disk_mb: int = Field(default=2048, ge=128)
     idle_timeout_seconds: int = Field(default=600, ge=30)
     shift_timeout_seconds: int = Field(default=300, ge=10)
+    max_llm_requests_per_shift: int = Field(default=24, ge=0, le=500)
     frozen: bool = True
 
 

@@ -1,0 +1,228 @@
+"""Work-scoped session virtualization, taint isolation & context-pressure rollover (ADR-35, 37)."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from sourdough.foundation.config import ExecutionProfileConfig
+from sourdough.foundation.contracts.execution import (
+    SessionStore,
+    ShiftExecutionResult,
+)
+from sourdough.foundation.contracts.state_models import InboxItemRecord
+
+_SCOPE_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]")
+_ABNORMAL_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
+_MAX_HANDOFF_SUMMARY_CHARS = 500
+
+
+def work_scope_name(work_id: str) -> str:
+    """Derive canonical work-scoped acpx session name `work-<short_work_id>`."""
+    cleaned = _SCOPE_SANITIZE_RE.sub("", work_id.strip())
+    short = cleaned[:24] or "item"
+    return f"work-{short}"
+
+
+def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> tuple[str, ...]:
+    found: list[str] = []
+    for item in batch:
+        try:
+            payload = json.loads(item.event_payload_json)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        wid = payload.get("work_id")
+        if isinstance(wid, str) and wid.strip():
+            clean = wid.strip()
+            if clean not in found:
+                found.append(clean)
+    return tuple(found)
+
+
+def resolve_session_scope(
+    batch: Sequence[InboxItemRecord], *, is_consolidation: bool = False
+) -> str:
+    """Resolve deterministic acpx session scope from claimed inbox batch (ADR-37.1)."""
+    if is_consolidation:
+        return "consolidation"
+    work_ids = _extract_batch_work_ids(batch)
+    if len(work_ids) == 1:
+        return work_scope_name(work_ids[0])
+    return "ops"
+
+
+def build_rollover_handoff_md(
+    *,
+    session_scope: str,
+    prior_shift_id: str,
+    peak_context_tokens: int,
+    threshold_tokens: int,
+    prior_summary: str,
+    agent_dir: str,
+) -> str:
+    """Build bounded Session Rollover Handoff block injected into /tmp/shift_prompt.md."""
+    trimmed = prior_summary.strip()[:_MAX_HANDOFF_SUMMARY_CHARS] or "(no text summary recorded)"
+    clean_dir = agent_dir.strip("/")
+    return (
+        "## Session Rollover Handoff\n"
+        f"- Scope `{session_scope}` rolled over cleanly after shift `{prior_shift_id}` "
+        f"reached peak context `{peak_context_tokens:,}` tokens "
+        f"(rollover threshold `{threshold_tokens:,}`).\n"
+        f"- Prior shift summary: {trimmed}\n"
+        f"- Review `/repo/{clean_dir}/MEMORY.md` and `/repo/{clean_dir}/memory/YYYY-MM-DD.md` "
+        "for detailed durable notes before continuing."
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SessionDecision:
+    """Per-shift session scope, reset flag, and optional rollover handoff markdown."""
+
+    session_scope: str
+    reset_session: bool
+    rollover_handoff_md: str = ""
+    reset_reason: str = ""
+
+
+class SessionLifecycleTracker:
+    """Tracks tainted scopes, context-pressure rollovers, and closed work scopes."""
+
+    def __init__(self, *, sessions: SessionStore | None = None) -> None:
+        self._sessions = sessions
+        self._lock = threading.Lock()
+        self._tainted: set[tuple[str, str]] = set()
+        self._rollover_pending: dict[tuple[str, str], str] = {}
+        self._closed_work_scopes: set[str] = set()
+        self._hydrated: set[tuple[str, str]] = set()
+
+    def _hydrate_from_store_if_needed(
+        self,
+        agent_id: str,
+        scope: str,
+        *,
+        profile: ExecutionProfileConfig,
+        agent_dir: str,
+    ) -> None:
+        """Recover taint/rollover state from AgentStateDir JSONL after Control Plane restart."""
+        key = (agent_id, scope)
+        if self._sessions is None or key in self._hydrated:
+            return
+        self._hydrated.add(key)
+        recent = self._sessions.read_recent(agent_id, limit=25)
+        for rec in reversed(recent):
+            if rec.kind != "shift_end":
+                continue
+            receipt = rec.data.get("receipt")
+            rec_scope = (
+                receipt.get("session_scope")
+                if isinstance(receipt, dict)
+                else rec.data.get("session_scope")
+            )
+            if rec_scope != scope:
+                continue
+            status = str(rec.data.get("status") or "")
+            if status in _ABNORMAL_STATUSES or rec.data.get("session_tainted") is True:
+                self._tainted.add(key)
+                return
+            if isinstance(receipt, dict) and profile.session_rollover_ratio > 0:
+                peak_raw = receipt.get("peak_context_tokens", 0)
+                peak = int(peak_raw) if isinstance(peak_raw, int) else 0
+                threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
+                if peak > threshold:
+                    self._rollover_pending[key] = build_rollover_handoff_md(
+                        session_scope=scope,
+                        prior_shift_id=rec.shift_id,
+                        peak_context_tokens=peak,
+                        threshold_tokens=threshold,
+                        prior_summary=str(receipt.get("outcome_summary") or ""),
+                        agent_dir=agent_dir,
+                    )
+            return
+
+    def decide(
+        self,
+        agent_id: str,
+        batch: Sequence[InboxItemRecord],
+        *,
+        is_consolidation: bool,
+        profile: ExecutionProfileConfig,
+        agent_dir: str,
+    ) -> SessionDecision:
+        """Determine session_scope, reset_session, and optional rollover handoff."""
+        scope = resolve_session_scope(batch, is_consolidation=is_consolidation)
+        if is_consolidation:
+            return SessionDecision(
+                session_scope=scope, reset_session=True, reset_reason="consolidation"
+            )
+        key = (agent_id, scope)
+        with self._lock:
+            self._hydrate_from_store_if_needed(
+                agent_id, scope, profile=profile, agent_dir=agent_dir
+            )
+            if key in self._tainted:
+                self._tainted.discard(key)
+                self._rollover_pending.pop(key, None)
+                return SessionDecision(
+                    session_scope=scope, reset_session=True, reset_reason="tainted"
+                )
+            if scope in self._closed_work_scopes:
+                self._closed_work_scopes.discard(scope)
+                self._rollover_pending.pop(key, None)
+                return SessionDecision(
+                    session_scope=scope, reset_session=True, reset_reason="work_closed"
+                )
+            handoff = self._rollover_pending.pop(key, "")
+            if handoff:
+                return SessionDecision(
+                    session_scope=scope,
+                    reset_session=True,
+                    rollover_handoff_md=handoff,
+                    reset_reason="context_rollover",
+                )
+        return SessionDecision(session_scope=scope, reset_session=False)
+
+    def record_outcome(
+        self,
+        *,
+        agent_id: str,
+        session_scope: str,
+        result: ShiftExecutionResult,
+        profile: ExecutionProfileConfig,
+        agent_dir: str,
+    ) -> None:
+        """Update taint or rollover state after a shift finishes (ADR-35.2, ADR-37.2)."""
+        key = (agent_id, session_scope)
+        with self._lock:
+            self._hydrated.add(key)
+            if result.status in _ABNORMAL_STATUSES:
+                self._tainted.add(key)
+                self._rollover_pending.pop(key, None)
+                return
+            if result.status != "succeeded" or profile.session_rollover_ratio <= 0:
+                return
+            peak = result.receipt.peak_context_tokens if result.receipt is not None else 0
+            threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
+            if peak > threshold:
+                summary = (
+                    result.receipt.outcome_summary if result.receipt is not None else result.summary
+                )
+                self._rollover_pending[key] = build_rollover_handoff_md(
+                    session_scope=session_scope,
+                    prior_shift_id=result.shift_id,
+                    peak_context_tokens=peak,
+                    threshold_tokens=threshold,
+                    prior_summary=summary,
+                    agent_dir=agent_dir,
+                )
+
+    def mark_work_closed(self, work_id: str) -> None:
+        """Mark a terminal work item's session scope for fresh reset on any future touch."""
+        if not work_id.strip():
+            return
+        with self._lock:
+            self._closed_work_scopes.add(work_scope_name(work_id))

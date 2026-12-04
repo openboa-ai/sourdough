@@ -28,6 +28,7 @@ from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRe
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.runtime.proxy import ShiftTokenRegistry
 from sourdough.runtime.repos import (
+    GitSyncContext,
     LocalGitRepoStore,
     commit_and_push_safety_net,
     sync_repo_in_sandbox,
@@ -108,7 +109,9 @@ async def test_phase1a_full_shift_lifecycle_and_crash_reconciliation(
         sandbox=sandbox,
         adapter=_ScriptedAgentAdapter(),
         sessions=sessions,
-        git_pull=lambda rt, h, m, tok: sync_repo_in_sandbox(rt, h, m, shift_token=tok),
+        git_pull=lambda rt, h, m, tok, aid, sid: sync_repo_in_sandbox(
+            rt, h, m, shift_token=tok, ctx=GitSyncContext(agent_id=aid, shift_id=sid)
+        ),
         git_push=_git_push,
     )
     dispatcher = CompanyDispatcher(

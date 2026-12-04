@@ -1,5 +1,6 @@
 """Port 2 single-repo RepoStore adapters, native pre-receive gate, and standard git_sync."""
 
+from sourdough.runtime.repos.git_reconcile import GitSyncContext
 from sourdough.runtime.repos.git_sync import (
     SyncResult,
     build_git_auth_env,
@@ -23,6 +24,7 @@ __all__ = [
     "MAX_PERSONAL_DOC_BYTES",
     "MAX_PERSONAL_DOC_LINES",
     "GitHubRepoStore",
+    "GitSyncContext",
     "LocalGitRepoStore",
     "PushEvaluationInput",
     "SyncResult",

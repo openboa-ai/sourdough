@@ -7,18 +7,27 @@ import contextlib
 import hashlib
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from sourdough.agent.receipt import (
+    ParsedAgentOutput,
+    ReceiptBuildInput,
+    build_shift_receipt,
+    parse_acp_ndjson,
+    serialize_receipt,
+)
 from sourdough.agent.state_dir import render_shift_prompt
 from sourdough.foundation.contracts.execution import (
     AgentAdapter,
     SessionRecord,
     SessionStore,
+    ShiftActionTrace,
     ShiftExecutionInput,
     ShiftExecutionResult,
 )
+from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.sandbox import (
     ExecHandle,
     ExecResult,
@@ -27,7 +36,16 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxRuntime,
     SandboxSpec,
 )
+from sourdough.foundation.contracts.state_models import ShiftStatus
 from sourdough.foundation.contracts.types import Clock, SystemClock
+
+
+@dataclass(frozen=True, slots=True)
+class GitPullResult:
+    """DIP-neutral result returned by the injected Shift-start git sync callback."""
+
+    commit_sha: str
+    conflict_branch: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,10 +56,23 @@ class GitPushResult:
     commit_sha: str = ""
     conflict_branch: str | None = None
     detail: str = ""
+    changed_files: tuple[str, ...] = ()
 
 
-GitPullFn = Callable[[SandboxRuntime, SandboxHandle, RepoMountSpec, str], str]
+GitPullFn = Callable[
+    [SandboxRuntime, SandboxHandle, RepoMountSpec, str, str, str], GitPullResult | str
+]
 GitPushFn = Callable[[SandboxRuntime, SandboxHandle, RepoMountSpec, str, str, str], GitPushResult]
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftRunnerHooks:
+    """Optional DIP telemetry callbacks wired by Tier 2 Composition Root (ADR-36)."""
+
+    get_shift_actions: Callable[[str], Sequence[ShiftActionTrace]] | None = None
+    get_shift_usage: Callable[[str], Sequence[UsageRecordInput]] | None = None
+    get_shift_pushed_branches: Callable[[str], Sequence[str]] | None = None
+    clock: Clock | None = None
 
 
 def _compute_policy_sha(shift: ShiftExecutionInput) -> str:
@@ -73,14 +104,18 @@ class AgentShiftRunner:
         sessions: SessionStore,
         git_pull: GitPullFn,
         git_push: GitPushFn,
-        clock: Clock | None = None,
+        hooks: ShiftRunnerHooks | None = None,
     ) -> None:
+        h = hooks or ShiftRunnerHooks()
         self._sandbox = sandbox
         self._adapter = adapter
         self._sessions = sessions
         self._git_pull = git_pull
         self._git_push = git_push
-        self._clock: Clock = clock or SystemClock()
+        self._get_actions = h.get_shift_actions
+        self._get_usage = h.get_shift_usage
+        self._get_pushed_branches = h.get_shift_pushed_branches
+        self._clock: Clock = h.clock or SystemClock()
         self._lock = threading.Lock()
         self._active: dict[
             str, tuple[SandboxHandle, ExecHandle, threading.Event, ShiftExecutionInput]
@@ -107,6 +142,21 @@ class AgentShiftRunner:
         exec_handle.kill()
         return True
 
+    def _pull_repo(
+        self, handle: SandboxHandle, shift: ShiftExecutionInput
+    ) -> tuple[str, str | None]:
+        pulled = self._git_pull(
+            self._sandbox,
+            handle,
+            shift.repo_mount,
+            shift.shift_token,
+            shift.agent_id,
+            shift.shift_id,
+        )
+        if isinstance(pulled, GitPullResult):
+            return pulled.commit_sha, pulled.conflict_branch
+        return pulled, None
+
     def _run_shift_sync(self, shift: ShiftExecutionInput) -> ShiftExecutionResult:
         self._sessions.append(
             shift.agent_id,
@@ -115,7 +165,13 @@ class AgentShiftRunner:
                 agent_id=shift.agent_id,
                 occurred_at_ns=self._clock.now_ns(),
                 kind="shift_start",
-                data={"provider": shift.provider, "model": shift.model},
+                data={
+                    "provider": shift.provider,
+                    "model": shift.model,
+                    "session_scope": shift.session_scope,
+                    "shift_kind": shift.shift_kind,
+                    "reset_session": shift.reset_session,
+                },
             ),
         )
         spec = SandboxSpec(
@@ -128,51 +184,103 @@ class AgentShiftRunner:
             ephemeral=False,
         )
         handle = self._sandbox.acquire(spec)
-        repo_before = self._git_pull(self._sandbox, handle, shift.repo_mount, shift.shift_token)
-
-        # Stage Layer 1 files strictly outside /repo + bounded /tmp/shift_prompt.md.
-        for path, content in self._adapter.layer1_files(shift).items():
-            self._sandbox.write_file(handle, path, content)
-        prompt_path = "/tmp/shift_prompt.md"
-        self._sandbox.write_file(handle, prompt_path, render_shift_prompt(shift))
-
-        prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
-        if callable(prepare_fn):
-            for prep_req in prepare_fn(shift, warm_sandbox=handle.reused):
-                prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=30.0)
-                if prep_res.exit_code != 0:
-                    return self._finalize(shift, handle, repo_before, prep_res, interrupted=False)
-
-        exec_req = self._adapter.build_exec_request(
-            shift, prompt_path=prompt_path, warm_sandbox=handle.reused
-        )
-        cancel_ev = threading.Event()
-        exec_handle = self._sandbox.start_exec(handle, exec_req)
-        with self._lock:
-            self._active[shift.shift_id] = (handle, exec_handle, cancel_ev, shift)
-
         try:
-            exec_res = exec_handle.wait(
-                cancel_event=cancel_ev, timeout_seconds=shift.shift_timeout_seconds
+            repo_before, sync_conflict = self._pull_repo(handle, shift)
+            for path, content in self._adapter.layer1_files(shift).items():
+                self._sandbox.write_file(handle, path, content)
+            prompt_path = "/tmp/shift_prompt.md"
+            self._sandbox.write_file(handle, prompt_path, render_shift_prompt(shift))
+
+            prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
+            if callable(prepare_fn):
+                for prep_req in prepare_fn(shift, warm_sandbox=handle.reused):
+                    prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=30.0)
+                    if prep_res.exit_code != 0:
+                        return self._finalize(
+                            shift,
+                            handle,
+                            repo_before,
+                            prep_res,
+                            interrupted=False,
+                            sync_conflict=sync_conflict,
+                        )
+
+            exec_req = self._adapter.build_exec_request(
+                shift, prompt_path=prompt_path, warm_sandbox=handle.reused
             )
-        finally:
+            cancel_ev = threading.Event()
+            exec_handle = self._sandbox.start_exec(handle, exec_req)
             with self._lock:
-                self._active.pop(shift.shift_id, None)
-            self._cleanup_prompt(handle, prompt_path)
+                self._active[shift.shift_id] = (handle, exec_handle, cancel_ev, shift)
+
+            try:
+                exec_res = exec_handle.wait(
+                    cancel_event=cancel_ev, timeout_seconds=shift.shift_timeout_seconds
+                )
+            finally:
+                with self._lock:
+                    self._active.pop(shift.shift_id, None)
+                self._cleanup_prompt(handle, prompt_path)
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._sandbox.release(handle, destroy=False)
+            raise
 
         return self._finalize(
             shift,
             handle,
             repo_before,
             exec_res,
-            cancel_ev.is_set(),
+            interrupted=cancel_ev.is_set(),
+            sync_conflict=sync_conflict,
         )
 
     def _cleanup_prompt(self, handle: SandboxHandle, prompt_path: str) -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._sandbox.write_file(handle, prompt_path, b"")
-        except Exception:
-            return
+
+    def _parse_adapter_output(self, exec_res: ExecResult) -> ParsedAgentOutput:
+        parse_fn = getattr(self._adapter, "parse_output", None)
+        if callable(parse_fn):
+            parsed = parse_fn(exec_res.stdout, exec_res.stderr)
+            if isinstance(parsed, ParsedAgentOutput):
+                return parsed
+        return parse_acp_ndjson(exec_res.stdout, exec_res.stderr)
+
+    def _best_effort_cancel(self, shift: ShiftExecutionInput, handle: SandboxHandle) -> None:
+        cancel_req = self._adapter.build_cancel_request(shift)
+        if cancel_req is not None:
+            with contextlib.suppress(Exception):
+                self._sandbox.start_exec(handle, cancel_req).wait(timeout_seconds=5.0)
+
+    def _classify_outcome(
+        self,
+        shift: ShiftExecutionInput,
+        handle: SandboxHandle,
+        repo_before: str,
+        exec_res: ExecResult,
+        *,
+        interrupted: bool,
+        parsed: ParsedAgentOutput,
+    ) -> tuple[ShiftStatus, str | None, str, str, GitPushResult | None]:
+        if interrupted:
+            return "interrupted", None, repo_before, "interrupted", None
+        if exec_res.timed_out:
+            self._best_effort_cancel(shift, handle)
+            return "timed_out", "shift_timeout", repo_before, "timed_out", None
+        if exec_res.exit_code != 0 or parsed.saw_system_error:
+            self._best_effort_cancel(shift, handle)
+            code = f"exit_{exec_res.exit_code}" if exec_res.exit_code != 0 else "agent_system_error"
+            return "failed", code, repo_before, "failed", None
+        push = self._git_push(
+            self._sandbox,
+            handle,
+            shift.repo_mount,
+            shift.shift_token,
+            shift.agent_id,
+            shift.shift_id,
+        )
+        return "succeeded", None, push.commit_sha or repo_before, push.status, push
 
     def _finalize(
         self,
@@ -180,54 +288,60 @@ class AgentShiftRunner:
         handle: SandboxHandle,
         repo_before: str,
         exec_res: ExecResult,
+        *,
         interrupted: bool,
+        sync_conflict: str | None = None,
     ) -> ShiftExecutionResult:
-        if interrupted:
-            result = ShiftExecutionResult(
-                shift_id=shift.shift_id,
-                status="interrupted",
-                sandbox_id=handle.sandbox_id,
-                repo_before_sha=repo_before,
-                repo_after_sha=repo_before,
-            )
-        elif exec_res.timed_out:
-            result = ShiftExecutionResult(
-                shift_id=shift.shift_id,
-                status="timed_out",
-                sandbox_id=handle.sandbox_id,
-                repo_before_sha=repo_before,
-                repo_after_sha=repo_before,
-                error_code="shift_timeout",
-            )
-        elif exec_res.exit_code != 0 or b'"type":"systemError"' in exec_res.stdout:
-            code = f"exit_{exec_res.exit_code}" if exec_res.exit_code != 0 else "agent_system_error"
-            result = ShiftExecutionResult(
-                shift_id=shift.shift_id,
-                status="failed",
-                sandbox_id=handle.sandbox_id,
-                repo_before_sha=repo_before,
-                repo_after_sha=repo_before,
-                error_code=code,
-            )
-        else:
-            push = self._git_push(
-                self._sandbox,
-                handle,
-                shift.repo_mount,
-                shift.shift_token,
-                shift.agent_id,
-                shift.shift_id,
-            )
-            result = ShiftExecutionResult(
-                shift_id=shift.shift_id,
-                status="succeeded",
-                sandbox_id=handle.sandbox_id,
-                repo_before_sha=repo_before,
-                repo_after_sha=push.commit_sha or repo_before,
-                no_op=push.status == "clean",
-                summary=push.conflict_branch or push.status,
-            )
+        parsed = self._parse_adapter_output(exec_res)
+        status, error_code, repo_after, git_status, push = self._classify_outcome(
+            shift,
+            handle,
+            repo_before,
+            exec_res,
+            interrupted=interrupted,
+            parsed=parsed,
+        )
+        actions = tuple(self._get_actions(shift.shift_id)) if self._get_actions else ()
+        usage = tuple(self._get_usage(shift.shift_id)) if self._get_usage else ()
+        pushed_branches = list(
+            self._get_pushed_branches(shift.shift_id) if self._get_pushed_branches else ()
+        )
+        if push is not None:
+            if push.status == "synced" and shift.repo_mount.branch not in pushed_branches:
+                pushed_branches.append(shift.repo_mount.branch)
+            if push.conflict_branch and push.conflict_branch not in pushed_branches:
+                pushed_branches.append(push.conflict_branch)
+        if sync_conflict and sync_conflict not in pushed_branches:
+            pushed_branches.append(sync_conflict)
 
+        receipt = build_shift_receipt(
+            shift,
+            ReceiptBuildInput(
+                status=status,
+                error_code=error_code,
+                git_status=git_status,
+                parsed_output=parsed,
+                actions=actions,
+                usage=usage,
+                changed_files=push.changed_files if push is not None else (),
+                branches_pushed=pushed_branches,
+                repo_changed=(repo_after != repo_before),
+            ),
+        )
+        conflict_branch = sync_conflict or (push.conflict_branch if push is not None else None)
+        summary = conflict_branch or receipt.outcome_summary or git_status
+        result = ShiftExecutionResult(
+            shift_id=shift.shift_id,
+            status=status,
+            sandbox_id=handle.sandbox_id,
+            repo_before_sha=repo_before,
+            repo_after_sha=repo_after,
+            no_op=receipt.no_op,
+            error_code=error_code,
+            summary=summary,
+            receipt=receipt,
+            sync_conflict_branch=conflict_branch,
+        )
         self._sessions.append(
             shift.agent_id,
             SessionRecord(
@@ -238,6 +352,9 @@ class AgentShiftRunner:
                 data={
                     "status": result.status,
                     "no_op": result.no_op,
+                    "session_scope": shift.session_scope,
+                    "session_tainted": status in {"failed", "timed_out", "interrupted"},
+                    "receipt": serialize_receipt(receipt),
                     "stdout_tail": exec_res.stdout.decode("utf-8", errors="replace")[-4096:],
                     "stderr_tail": exec_res.stderr.decode("utf-8", errors="replace")[-4096:],
                 },

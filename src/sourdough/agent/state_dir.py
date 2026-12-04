@@ -72,7 +72,8 @@ def build_layer1_playbooks() -> dict[str, bytes]:
             b"---\n"
             b"# Sourdough Org & Governance Playbook\n"
             b"- Hiring (`agent.hire`) binds immutable `(adapter, provider)` and "
-            b"non-escalating `boundary`.\n"
+            b"non-escalating `boundary`; match `execution_profile_ref` tier (`executive`, "
+            b"`worker`, `fast`, `default`) to task complexity.\n"
             b"- Tier 3 files (`CHARTER.md`, root `AGENTS.md`, root `.agents/skills/`) "
             b"require independent reviewer merge.\n"
         ),
@@ -101,14 +102,17 @@ def build_layer1_playbooks() -> dict[str, bytes]:
 
 
 def render_shift_prompt(shift: ShiftExecutionInput) -> bytes:
-    """Render bounded /tmp/shift_prompt.md with untrusted_external framing (REQ-CEXT-05)."""
+    """Render bounded /tmp/shift_prompt.md with optional wake context & untrusted framing."""
     header = (
         f"# Shift Trigger (`{shift.shift_id}`)\n"
         f"- Instance: `{shift.instance_id}` | Employee: `{shift.agent_id}`\n"
-        f"- Mode: {'memory_consolidation' if shift.is_consolidation else 'standard_shift'}\n\n"
-        "## Claimed Events\n"
+        f"- Session Scope: `{shift.session_scope}` | Mode: "
+        f"{'memory_consolidation' if shift.is_consolidation else 'standard_shift'}\n\n"
     )
     parts = [header]
+    if shift.wake_context_md.strip():
+        parts.append(f"{shift.wake_context_md.strip()}\n\n")
+    parts.append("## Claimed Events\n")
     for ev in shift.triggers:
         safe_payload = scrub_value(dict(ev.payload))
         src = ev.source or "internal"

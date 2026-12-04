@@ -40,8 +40,30 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+_NON_SECRET_COUNTER_KEYS: frozenset[str] = frozenset(
+    {
+        "fencing_token",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "peak_context_tokens",
+        "reasoning_tokens",
+        "total_input_tokens",
+        "total_output_tokens",
+        "total_cached_tokens",
+        "max_peak_context_tokens",
+        "total_reasoning_tokens",
+        "context_window_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+    }
+)
+
+
 def _is_sensitive_key(key: str) -> bool:
     normalized = key.lower().replace("-", "_")
+    if normalized in _NON_SECRET_COUNTER_KEYS:
+        return False
     return any(tok in normalized for tok in _SENSITIVE_KEY_TOKENS)
 
 

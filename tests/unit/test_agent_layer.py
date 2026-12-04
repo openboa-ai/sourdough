@@ -70,7 +70,8 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None
         warm_req = adapter.build_exec_request(
             shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=True
         )
-        assert "--ttl" in warm_req.argv and "0.05" in warm_req.argv
+        assert "--ttl" in warm_req.argv and "0" in warm_req.argv
+        assert "0.05" not in warm_req.argv
         assert "--approve-all" in warm_req.argv
         assert "--model" in warm_req.argv and "gpt-6-luna" in warm_req.argv
         assert "--mcp-config" not in warm_req.argv
