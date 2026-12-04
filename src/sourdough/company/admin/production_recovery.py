@@ -68,6 +68,12 @@ def list_briefings_rollup(
             for root in roots:
                 if since_ns is not None and root.created_at_ns <= since_ns:
                     continue
+                mentions = json.loads(root.mentions_json or "[]")
+                # Exclude outgoing Board-to-employee directives (@ceo ...) from Executive Briefings.
+                if root.sender_id.startswith("board:") and (
+                    len(mentions) > 0 or root.body.lstrip().startswith("@")
+                ):
+                    continue
                 replies = sorted(by_root.get(root.message_id, []), key=lambda r: r.created_at_ns)
                 items.append(
                     {
@@ -76,7 +82,7 @@ def list_briefings_rollup(
                         "channel_name": ch.name,
                         "sender_id": root.sender_id,
                         "body": root.body,
-                        "mentions": json.loads(root.mentions_json or "[]"),
+                        "mentions": mentions,
                         "links": json.loads(root.links_json or "[]"),
                         "created_at_ns": root.created_at_ns,
                         "reply_count": len(replies),

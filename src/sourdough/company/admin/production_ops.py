@@ -304,6 +304,19 @@ class CompanyAdminProductionOps:
         )
         return {"ack_at_ns": ts, "actor_id": actor_id}
 
+    def _resolve_work_branch(self, raw_branch: str | None, assignee_id: str | None) -> str | None:
+        if raw_branch is None:
+            return None
+        branches = {b.name for b in self._safe_branches(prefix="work/")}
+        if raw_branch in branches:
+            return raw_branch
+        if raw_branch.startswith("work/") and assignee_id:
+            clean_aid = assignee_id.removeprefix("agent:")
+            scoped = f"work/{clean_aid}/{raw_branch.removeprefix('work/')}"
+            if scoped in branches:
+                return scoped
+        return raw_branch
+
     async def approve_work(
         self,
         work_id: str,
@@ -319,7 +332,7 @@ class CompanyAdminProductionOps:
                 f"Work '{work_id}' version mismatch: "
                 f"expected {expected_version}, got {item.version}."
             )
-        branch = _extract_work_branch(item.links_json)
+        branch = self._resolve_work_branch(_extract_work_branch(item.links_json), item.assignee_id)
         merged_sha: str | None = None
         changed_files: list[str] = []
         if branch is not None:

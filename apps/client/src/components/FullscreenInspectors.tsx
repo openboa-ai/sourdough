@@ -113,8 +113,31 @@ function DiffReviewFullscreen({ workId }: { workId: string }) {
           .map((l) => l.replace(/^branch:/, ""))
           .find((l) => l.startsWith("work/"));
         if (branch) {
-          const res = await client.diffRepo("main", branch);
-          if (!cancelled) setDiffText(res.diff);
+          let resolved = branch;
+          if (
+            full.assignee_id &&
+            data.repoBranches.length > 0 &&
+            !data.repoBranches.some((b) => b.name === branch)
+          ) {
+            const cleanAid = full.assignee_id.replace(/^agent:/, "");
+            const scoped = `work/${cleanAid}/${branch.replace(/^work\//, "")}`;
+            if (data.repoBranches.some((b) => b.name === scoped)) {
+              resolved = scoped;
+            }
+          }
+          try {
+            const res = await client.diffRepo("main", resolved);
+            if (!cancelled) setDiffText(res.diff);
+          } catch (diffErr) {
+            if (full.assignee_id && resolved === branch) {
+              const cleanAid = full.assignee_id.replace(/^agent:/, "");
+              const scoped = `work/${cleanAid}/${branch.replace(/^work\//, "")}`;
+              const res = await client.diffRepo("main", scoped);
+              if (!cancelled) setDiffText(res.diff);
+            } else {
+              throw diffErr;
+            }
+          }
         } else if (!cancelled) {
           setDiffText("");
         }
