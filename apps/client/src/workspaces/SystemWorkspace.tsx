@@ -25,6 +25,7 @@ import {
   type DataRow,
 } from "@openboa/yogurt";
 import { AdminApiError } from "../api/client";
+import { openExternalUrl } from "../api/desktopBridge";
 import type { BackendHealthEntry, ConnectorItem } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { SchemaFormFields } from "../external/SchemaFormFields";
@@ -176,7 +177,7 @@ export function SystemWorkspace() {
     if (!client) return;
     try {
       const res = await client.startConnectorOauth(name);
-      window.open(res.authorize_url, "_blank", "noopener,noreferrer");
+      await openExternalUrl(res.authorize_url);
       pushToast(`Opened OAuth authorization for '${name}'.`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not start OAuth flow.");

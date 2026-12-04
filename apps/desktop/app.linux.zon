@@ -1,0 +1,112 @@
+.{
+    .id = "ai.openboa.sourdough.desktop",
+    .name = "sourdough-desktop",
+    .display_name = "Sourdough",
+    .version = "0.2.0",
+    .platforms = .{"linux"},
+    .permissions = .{ "notifications", "credentials", "command", "network" },
+    .capabilities = .{
+        "webview",
+        "js_bridge",
+        "notifications",
+        "credentials",
+        "menus",
+        "shortcuts",
+        "network",
+        "open_url",
+        "url_schemes",
+        "app_activation_events",
+    },
+    .url_schemes = .{
+        .{ .scheme = "sourdough", .role = "viewer" },
+    },
+    .commands = .{
+        .{ .id = "board.open", .title = "Open Board" },
+        .{ .id = "board.sync", .title = "Sync now" },
+        .{ .id = "board.switch_company", .title = "Switch company..." },
+        .{ .id = "board.quit", .title = "Quit Sourdough" },
+    },
+    .bridge = .{
+        .commands = .{
+            .{
+                .name = "native-sdk.os.openUrl",
+                .permissions = .{"network"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "native-sdk.os.showNotification",
+                .permissions = .{"notifications"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "native-sdk.credentials.set",
+                .permissions = .{"credentials"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "native-sdk.credentials.get",
+                .permissions = .{"credentials"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "native-sdk.credentials.delete",
+                .permissions = .{"credentials"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "native-sdk.command.invoke",
+                .permissions = .{"command"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "sourdough.desktop.setWatchTarget",
+                .permissions = .{"network"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "sourdough.desktop.syncTray",
+                .permissions = .{"notifications"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+        },
+    },
+    .frontend = .{
+        .dist = "dist",
+        .entry = "index.html",
+        .spa_fallback = true,
+        .dev = .{
+            .url = "http://127.0.0.1:5173/",
+            .command = .{ "npm", "--prefix", "../client", "run", "dev", "--", "--host", "127.0.0.1" },
+            .ready_path = "/",
+            .timeout_ms = 30000,
+        },
+    },
+    .security = .{
+        .navigation = .{
+            .allowed_origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            .external_links = .{
+                .action = "open_system_browser",
+                .allowed_urls = .{
+                    "http://127.0.0.1:8080/*",
+                    "http://127.0.0.1:18080/*",
+                    "https://openboa.ai/*",
+                    "https://github.com/openboa-ai/*",
+                },
+            },
+        },
+    },
+    .web_engine = "system",
+    .windows = .{
+        .{
+            .label = "main",
+            .title = "Sourdough",
+            .width = 1360,
+            .height = 860,
+            .min_width = 390,
+            .min_height = 600,
+            .titlebar = "hidden_inset_tall",
+            .restore_state = true,
+            .close_policy = "quit",
+        },
+    },
+}

@@ -17,6 +17,13 @@ import {
   saveBaseUrl,
   upsertSavedCompany,
 } from "../api/connection";
+import {
+  notifyDesktopWatchTarget,
+  readDesktopToken,
+  reportDesktopOverview,
+  saveDesktopToken,
+  subscribeDesktopEvents,
+} from "../api/desktopBridge";
 import { subscribeAdminEvents, type SseConnectionState } from "../api/sse";
 import type {
   ActiveAppView,
@@ -555,6 +562,14 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
             status.instance_id,
           ),
         );
+        void notifyDesktopWatchTarget(
+          api.baseUrl,
+          status.instance_id,
+          overviewRes?.company_name || status.instance_id,
+        );
+        if (overviewRes) {
+          void reportDesktopOverview(overviewRes);
+        }
 
         const channels = channelsRes?.channels ?? null;
         let channelMessages: Record<string, MessageItem[]> | null = null;
@@ -879,6 +894,9 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         if (activeInstanceIdRef.current && activeInstanceIdRef.current !== st.instance_id) {
           resetInstanceState();
         }
+        if (bearerToken) {
+          void saveDesktopToken(st.instance_id, bearerToken);
+        }
         saveBaseUrl(url);
         setBaseUrl(url);
         setToken(bearerToken);
@@ -907,14 +925,16 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     async (url: string) => {
       if (url === baseUrl && connected) return;
       resetInstanceState();
-      const ok = await connect(url, "");
+      const saved = savedCompanies.find((entry) => entry.baseUrl === url);
+      const cachedToken = saved?.instanceId ? (await readDesktopToken(saved.instanceId)) ?? "" : "";
+      const ok = await connect(url, cachedToken);
       if (!ok) {
         setBaseUrl(url);
         setConnected(false);
         setToken("");
       }
     },
-    [baseUrl, connected, connect, resetInstanceState],
+    [baseUrl, connected, connect, resetInstanceState, savedCompanies],
   );
 
   const disconnect = useCallback(() => {
@@ -933,10 +953,13 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     if (autoAttempted.current) return;
     autoAttempted.current = true;
     void (async () => {
-      const probe = new SourdoughAdminClient(baseUrl, "");
+      const saved = loadSavedCompanies().find((entry) => entry.baseUrl === baseUrl);
+      const storedToken = saved?.instanceId ? (await readDesktopToken(saved.instanceId)) ?? "" : "";
+      const probe = new SourdoughAdminClient(baseUrl, storedToken);
       try {
         await probe.health();
         await probe.status();
+        if (storedToken) setToken(storedToken);
         setConnected(true);
         await fetchSnapshot(probe);
       } catch {
@@ -944,6 +967,20 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       }
     })();
   }, [baseUrl, fetchSnapshot]);
+
+  // Listen for Native Desktop tray commands (Sync now / Switch company)
+  useEffect(() => {
+    return subscribeDesktopEvents({
+      onSync: () => {
+        if (client && connected) {
+          void fetchSnapshot(client);
+        }
+      },
+      onSwitchCompany: () => {
+        disconnect();
+      },
+    });
+  }, [client, connected, fetchSnapshot, disconnect]);
 
   // Topic-scoped SSE stream + mandatory resync on reconnecting -> live or sse.replay_gap
   const debounceTimer = useRef<number | null>(null);
