@@ -22,8 +22,11 @@ export function ConnectAppSheet() {
   const [connName, setConnName] = useState("");
   const [adapterType, setAdapterType] = useState("");
   const [env, setEnv] = useState<"sandbox" | "test" | "live">("sandbox");
-  const [authKind, setAuthKind] = useState<"none" | "bearer" | "oauth2" | "hmac">("none");
+  const [authKind, setAuthKind] = useState<"none" | "bearer" | "oauth2">("none");
   const [secretRef, setSecretRef] = useState("");
+  const [inboundMode, setInboundMode] = useState<"none" | "webhook" | "transport">("none");
+  const [webhookSecretRef, setWebhookSecretRef] = useState("");
+  const [allowedHosts, setAllowedHosts] = useState("");
   const [configValues, setConfigValues] = useState<Record<string, unknown>>({});
   const [liveConfirmed, setLiveConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -47,12 +50,22 @@ export function ConnectAppSheet() {
     setBusy(true);
     try {
       const targetName = connName.trim();
+      const parsedHosts = allowedHosts
+        .split(/[,\s]+/)
+        .map((h) => h.trim())
+        .filter(Boolean);
       await client.registerConnector({
         name: targetName,
         adapter_type: selectedAdapter.adapter_type,
         environment: env,
         auth_kind: authKind,
         secret_ref: secretRef.trim() || undefined,
+        inbound_mode: inboundMode,
+        webhook_secret_ref:
+          inboundMode === "webhook" && webhookSecretRef.trim()
+            ? webhookSecretRef.trim()
+            : undefined,
+        call_policy: parsedHosts.length > 0 ? { allowed_hosts: parsedHosts } : undefined,
         config: configValues,
         auto_sync: true,
       });
@@ -60,6 +73,9 @@ export function ConnectAppSheet() {
       setConnName("");
       setConfigValues({});
       setSecretRef("");
+      setInboundMode("none");
+      setWebhookSecretRef("");
+      setAllowedHosts("");
       setLiveConfirmed(false);
       setEnv("sandbox");
       closeConnectApp();
@@ -147,12 +163,11 @@ export function ConnectAppSheet() {
           <Select
             label="Authentication"
             value={authKind}
-            onValueChange={(v) => setAuthKind(v as "none" | "bearer" | "oauth2" | "hmac")}
+            onValueChange={(v) => setAuthKind(v as "none" | "bearer" | "oauth2")}
             options={[
               { id: "none", label: "No outbound credential" },
-              { id: "bearer", label: "Stored secret / bearer token" },
+              { id: "bearer", label: "Stored secret / bearer token (incl. HMAC JSON)" },
               { id: "oauth2", label: "OAuth 2.0" },
-              { id: "hmac", label: "HMAC signed secret" },
             ]}
           />
 
@@ -164,6 +179,34 @@ export function ConnectAppSheet() {
               onChange={(e) => setSecretRef(e.target.value)}
             />
           )}
+
+          <Select
+            label="Inbound events"
+            value={inboundMode}
+            onValueChange={(v) => setInboundMode(v as "none" | "webhook" | "transport")}
+            options={[
+              { id: "none", label: "Outbound / read-through only" },
+              { id: "webhook", label: "Signed inbound webhook" },
+              { id: "transport", label: "Managed event transport" },
+            ]}
+          />
+
+          {inboundMode === "webhook" && (
+            <TextField
+              label="Webhook signing secret name"
+              placeholder="e.g. billing_webhook_secret"
+              value={webhookSecretRef}
+              onChange={(e) => setWebhookSecretRef(e.target.value)}
+            />
+          )}
+
+          <TextField
+            label="Allowed outbound hosts (optional)"
+            placeholder="e.g. api.example.com, hooks.example.com"
+            help="Comma-separated host allowlist enforced by outbound network policy."
+            value={allowedHosts}
+            onChange={(e) => setAllowedHosts(e.target.value)}
+          />
 
           {selectedAdapter && (
             <SchemaFormFields

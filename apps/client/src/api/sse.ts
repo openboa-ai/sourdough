@@ -7,6 +7,7 @@ export interface SseSubscriptionOptions {
   token: string;
   onEvent: (event: SsePulseEvent) => void;
   onStateChange: (state: SseConnectionState) => void;
+  onUnauthorized?: () => void;
   fetchImpl?: typeof fetch;
 }
 
@@ -69,6 +70,12 @@ export function subscribeAdminEvents(opts: SseSubscriptionOptions): () => void {
           headers,
           signal: controller.signal,
         });
+        if (resp.status === 401) {
+          active = false;
+          opts.onStateChange("disconnected");
+          opts.onUnauthorized?.();
+          return;
+        }
         if (!resp.ok || !resp.body) {
           throw new Error(`SSE HTTP ${resp.status}`);
         }
@@ -95,7 +102,9 @@ export function subscribeAdminEvents(opts: SseSubscriptionOptions): () => void {
         if (!active || controller.signal.aborted) break;
       }
 
+      if (!active || controller.signal.aborted) break;
       attempt += 1;
+      opts.onStateChange("reconnecting");
       const delayMs = Math.min(8000, 500 * 2 ** Math.min(attempt, 4));
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }

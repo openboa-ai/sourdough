@@ -38,6 +38,29 @@ export function isBoardActor(actorId?: string | null): boolean {
   return Boolean(actorId && (actorId === "board" || actorId.startsWith("board:")));
 }
 
+export function stripAgentPrefix(actorId?: string | null): string {
+  if (!actorId) return "";
+  return actorId.startsWith("agent:") ? actorId.slice("agent:".length) : actorId;
+}
+
+export function isBoardEscalatedWork(item: WorkItem, agents: readonly AgentItem[]): boolean {
+  if (item.status !== "in_review") return false;
+  const reviewer = item.reviewer_id?.trim() ?? "";
+  if (!reviewer) return true;
+  if (isBoardActor(reviewer)) return true;
+  if (reviewer.startsWith("agent:")) return false;
+  if (agents.some((a) => a.agent_id === reviewer)) return false;
+  return true;
+}
+
+export function isInternalPeerReview(item: WorkItem, agents: readonly AgentItem[]): boolean {
+  return item.status === "in_review" && !isBoardEscalatedWork(item, agents);
+}
+
+export function activeAgentsOnly(agents: readonly AgentItem[]): AgentItem[] {
+  return agents.filter((a) => a.status !== "retired");
+}
+
 export function cleanBriefingCopy(raw: string): string {
   return raw
     .replace(/^(?:@[a-z0-9_-]+\s+)+/i, "")

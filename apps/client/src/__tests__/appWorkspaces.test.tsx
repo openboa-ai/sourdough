@@ -12,6 +12,8 @@ function jsonResponse(body: unknown, status = 200): Response {
 function makeSeededFetch(options?: {
   bootstrapped?: boolean;
   configConflict?: boolean;
+  sseUnauthorized?: boolean;
+  paused?: boolean;
 }) {
   let bootstrapped = options?.bootstrapped ?? true;
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -21,7 +23,7 @@ function makeSeededFetch(options?: {
       return jsonResponse({
         instance_id: "sourdough-main",
         agent_count: bootstrapped ? 2 : 0,
-        active_pauses: [],
+        active_pauses: options?.paused ? ["company:all"] : [],
         repo_backend: "local",
         repo_available: true,
         repo_error: null,
@@ -32,6 +34,9 @@ function makeSeededFetch(options?: {
       return jsonResponse({ agents_created: 2, accounts_created: 7 });
     }
     if (url.endsWith("/v1/admin/events/stream")) {
+      if (options?.sseUnauthorized) {
+        return jsonResponse({ detail: "Unauthorized" }, 401);
+      }
       const body = new ReadableStream({
         start(c) {
           c.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
@@ -189,6 +194,26 @@ function makeSeededFetch(options?: {
                 links: ["work/q1-cadence"],
                 description: "Draft weekly executive review rhythm.",
               },
+              {
+                work_id: "w-peer-bare",
+                title: "Internal Finance peer check",
+                status: "in_review",
+                priority: 2,
+                assignee_id: "finance",
+                reviewer_id: "ceo",
+                version: 1,
+                description: "Internal review handled autonomously by Executive Lead.",
+              },
+              {
+                work_id: "w-peer-prefixed",
+                title: "Internal prefixed peer check",
+                status: "in_review",
+                priority: 2,
+                assignee_id: "finance",
+                reviewer_id: "agent:ceo",
+                version: 1,
+                description: "Internal review with agent prefix.",
+              },
             ],
           },
         });
@@ -337,6 +362,62 @@ describe("Sourdough Board Client v2 workflows", () => {
       String(url).includes("/v1/admin/repos/file?"),
     ).length;
     expect(readsAfterSwitch).toBe(2);
+    vi.unstubAllGlobals();
+  });
+
+  it("filters internal peer reviews out of Needs Your Decision and gates connector removal behind confirmation", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Needs Your Decision (1)")).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("heading", { name: "Internal Finance peer check" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Internal prefixed peer check" })).not.toBeInTheDocument();
+
+    // Open System -> Connected Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
+    fireEvent.click(screen.getByRole("button", { name: "Live", hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /System settings/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /System settings/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Connected Apps & Outbox" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Connected Apps & Outbox" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Disconnect "deploy"?')).toBeInTheDocument();
+    });
+    const deleteCalls = fetchMock.mock.calls.filter(
+      ([url, init]) => String(url).includes("/v1/admin/connectors/deploy") && init?.method === "DELETE",
+    );
+    expect(deleteCalls.length).toBe(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("halts SSE retries on HTTP 401 and returns cleanly to ConnectionScreen", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true, sseUnauthorized: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/HTTP 401/)).toBeInTheDocument();
+    });
+    expect(screen.getByText("Attach to Control Plane")).toBeInTheDocument();
+    const sseCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).endsWith("/v1/admin/events/stream"),
+    );
+    expect(sseCalls.length).toBe(1);
     vi.unstubAllGlobals();
   });
 });

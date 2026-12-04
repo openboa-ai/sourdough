@@ -16,7 +16,7 @@ import { Text } from "@openboa/yogurt/text";
 import { TextField } from "@openboa/yogurt/text-field";
 import { Textarea } from "@openboa/yogurt/textarea";
 import { useCompany } from "../state/companyStore";
-import { encodeUtf8Base64 } from "../state/format";
+import { encodeUtf8Base64, isDesktopWebView } from "../state/format";
 
 const FOUNDING_TEAM_SPEC = {
   schema_version: 1,
@@ -105,7 +105,7 @@ const FOUNDING_TEAM_SPEC = {
       display_name: "Finance & Accounting",
       execution_profile_ref: "default",
       mission:
-        "Maintain balanced double-entry Corporate Ledger, reconcile usage.report, outbox.list, audit.list, and post settled revenues, fees, and invoices.",
+        "Maintain balanced double-entry Corporate Ledger, reconcile usage.report, outbox.list, audit.list, and bound read-only external statements, post settled revenues/fees/invoices, and alert anomalies or unreconciled outcome_unknown holds.",
       grant_policies: ["founding-finance-boundary"],
       boundary_policies: ["founding-finance-boundary"],
       subscriptions: [
@@ -125,6 +125,14 @@ const FOUNDING_TEAM_SPEC = {
     },
   ],
 };
+
+const DEFAULT_SHARED_AGENTS_MD = `# Company Shared Operating Conventions
+
+- Follow \`CHARTER.md\` as the institutional objective.
+- Collaborate via \`#general\`, \`#finance\`, and dependency-aware work items.
+- Never claim completion without verifiable DB, Git, or outbox receipts.
+- Shared repository changes (\`CHARTER.md\`, \`AGENTS.md\`, \`company/**\`) must be proposed via \`work/<agent_id>/<slug>\` and \`company.publish\`.
+`;
 
 const DEFAULT_CHARTER = `# Company Charter
 
@@ -156,7 +164,10 @@ export function FoundingWizard() {
     try {
       await client.bootstrap({
         team: FOUNDING_TEAM_SPEC,
-        repo_files_b64: { "CHARTER.md": encodeUtf8Base64(charter) },
+        repo_files_b64: {
+          "CHARTER.md": encodeUtf8Base64(charter),
+          "AGENTS.md": encodeUtf8Base64(DEFAULT_SHARED_AGENTS_MD),
+        },
         start: startKickoff,
         kickoff_message: kickoffMessage,
       });
@@ -170,8 +181,8 @@ export function FoundingWizard() {
   };
 
   return (
-    <div className="sd-center-stage">
-      <div className="sd-wizard-card">
+    <div className="sd-center-page" data-desktop={isDesktopWebView() ? "true" : "false"}>
+      <div className="sd-founding-card">
         <Stack gap={16}>
           <Inline justify="between" align="center" wrap>
             <Inline gap={12} align="center">
@@ -196,7 +207,7 @@ export function FoundingWizard() {
 
           <Card
             title="Initialize Your Autonomous Company"
-            description="Idempotent POST /v1/admin/bootstrap creates /repo/CHARTER.md, 7 double-entry accounts, #general & #finance channels, and the founding pair."
+            description="Creates your company Charter, shared conventions, double-entry accounts, team channels, and founding leadership pair safely."
           >
             <form onSubmit={(e) => void handleBootstrap(e)}>
               <Stack gap={16}>
@@ -207,8 +218,8 @@ export function FoundingWizard() {
                 )}
 
                 <Textarea
-                  label="Company Charter (/repo/CHARTER.md)"
-                  help="Becomes the authoritative Tier-3 mission charter read by every employee."
+                  label="Company Charter"
+                  help="Becomes the authoritative mission document read by every autonomous employee."
                   rows={8}
                   value={charter}
                   onChange={(e) => setCharter(e.target.value)}
@@ -218,14 +229,14 @@ export function FoundingWizard() {
                   <Text variant="cap">Founding Pair Separation of Duties</Text>
                   <List label="Founding employees" divided>
                     <ListRow
-                      title="Executive Lead (ceo)"
-                      description="Strategy, delegation, hiring, and policy management. Strictly denied ledger.post."
+                      title="Executive Lead"
+                      description="Leads strategy, hiring, and delegation within policy boundaries. Cannot post ledger entries directly."
                       leading={<AgentAvatar agent="Kai" state="ready" size={32} animated={false} />}
-                      trailing={<Badge tone="brand" dot={false}>CEO Boundary</Badge>}
+                      trailing={<Badge tone="brand" dot={false}>Executive Boundary</Badge>}
                     />
                     <ListRow
-                      title="Finance & Accounting (finance)"
-                      description="Owns General Ledger entries, P&L, and outbox reconciliation. Strictly denied agent.* and policy.*."
+                      title="Finance & Accounting"
+                      description="Owns General Ledger entries, P&L, and external reconciliation. Cannot hire employees or edit policies."
                       leading={<AgentAvatar agent="Sol" state="ready" size={32} animated={false} />}
                       trailing={<Badge tone="neutral" dot={false}>Finance Boundary</Badge>}
                     />
@@ -233,8 +244,8 @@ export function FoundingWizard() {
                 </Stack>
 
                 <Switch
-                  label="Post kickoff directive to #general on completion (--start)"
-                  help="Wakes @ceo immediately to begin autonomous planning once founding completes."
+                  label="Send founding kickoff directive to Executive Lead immediately"
+                  help="Wakes your Executive Lead right away to begin autonomous planning once founding completes."
                   checked={startKickoff}
                   onCheckedChange={setStartKickoff}
                 />

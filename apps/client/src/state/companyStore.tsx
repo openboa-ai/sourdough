@@ -214,6 +214,8 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
   const loadedChannelIdsRef = useRef<Set<string>>(new Set());
+  const snapshotSeqRef = useRef(0);
+  const prevSseStateRef = useRef<SseConnectionState>("disconnected");
 
   const client = useMemo(
     () => (connected ? new SourdoughAdminClient(baseUrl, token) : null),
@@ -308,11 +310,17 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const fetchSnapshot = useCallback(async (api: SourdoughAdminClient) => {
+    const seq = ++snapshotSeqRef.current;
     setLoadingData(true);
     try {
       const status = await api.status();
+      if (snapshotSeqRef.current !== seq) return;
+      // Commit authoritative status immediately so active_pauses / Resume never lock out.
+      setData((prev) => ({ ...prev, status }));
+
       if (status.agent_count === 0) {
         const configSnapshot = await api.getConfig().catch(() => null);
+        if (snapshotSeqRef.current !== seq) return;
         setData((prev) => ({
           ...EMPTY_DATA,
           status,
@@ -322,6 +330,11 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         setLastSyncedAt(Date.now());
         return;
       }
+
+      const rethrowUnauthorized = <T,>(fallback: T) => (err: unknown): T => {
+        if (err instanceof AdminApiError && err.status === 401) throw err;
+        return fallback;
+      };
 
       const [
         agentsRes,
@@ -344,28 +357,34 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         repoFilesRes,
         repoLogRes,
       ] = await Promise.all([
-        api.callAction<{ agents: AgentItem[] }>("agent.list", { limit: 100 }),
-        api.callAction<{ channels: ChannelItem[] }>("collab.list_channels", { limit: 100 }),
-        api.callAction<{ items: WorkItem[] }>("work.list", { concise: false, limit: 100 }),
-        api.listShifts(undefined, 40).catch(() => ({ shifts: [] })),
-        api.callAction<{ policies: PolicyItem[] }>("policy.list", { limit: 100 }).catch(() => ({
-          policies: [],
-        })),
-        api.callAction<{ timers: TimerItem[] }>("timer.list", { limit: 100 }).catch(() => ({
-          timers: [],
-        })),
-        api.callAction<{ accounts: LedgerAccountItem[] }>("ledger.accounts", { mode: "list" }).catch(
-          () => ({ accounts: [] }),
-        ),
-        api.callAction<{ transactions: LedgerTxItem[] }>("ledger.transactions", { limit: 100 }).catch(
-          () => ({ transactions: [] }),
-        ),
-        api.callAction<TrialBalanceReport>("ledger.report", { kind: "trial_balance" }).catch(
-          () => null,
-        ),
-        api.callAction<IncomeStatementReport>("ledger.report", { kind: "income_statement" }).catch(
-          () => null,
-        ),
+        api
+          .callAction<{ agents: AgentItem[] }>("agent.list", { limit: 100 })
+          .catch(rethrowUnauthorized<{ agents: AgentItem[] } | null>(null)),
+        api
+          .callAction<{ channels: ChannelItem[] }>("collab.list_channels", { limit: 100 })
+          .catch(rethrowUnauthorized<{ channels: ChannelItem[] } | null>(null)),
+        api
+          .callAction<{ items: WorkItem[] }>("work.list", { concise: false, limit: 100 })
+          .catch(rethrowUnauthorized<{ items: WorkItem[] } | null>(null)),
+        api.listShifts(undefined, 40).catch(rethrowUnauthorized({ shifts: [] })),
+        api
+          .callAction<{ policies: PolicyItem[] }>("policy.list", { limit: 100 })
+          .catch(rethrowUnauthorized({ policies: [] })),
+        api
+          .callAction<{ timers: TimerItem[] }>("timer.list", { limit: 100 })
+          .catch(rethrowUnauthorized({ timers: [] })),
+        api
+          .callAction<{ accounts: LedgerAccountItem[] }>("ledger.accounts", { mode: "list" })
+          .catch(rethrowUnauthorized({ accounts: [] })),
+        api
+          .callAction<{ transactions: LedgerTxItem[] }>("ledger.transactions", { limit: 100 })
+          .catch(rethrowUnauthorized({ transactions: [] })),
+        api
+          .callAction<TrialBalanceReport>("ledger.report", { kind: "trial_balance" })
+          .catch(rethrowUnauthorized<TrialBalanceReport | null>(null)),
+        api
+          .callAction<IncomeStatementReport>("ledger.report", { kind: "income_statement" })
+          .catch(rethrowUnauthorized<IncomeStatementReport | null>(null)),
         api
           .callAction<{
             total_records: number;
@@ -373,51 +392,57 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
             total_output_tokens: number;
             total_api_cost_minor: number;
           }>("usage.report", { mode: "summary" })
-          .catch(() => null),
-        api.callAction<{ records: UsageRecordItem[] }>("usage.report", { mode: "raw", limit: 100 }).catch(
-          () => ({ records: [] }),
-        ),
-        api.listConnectors().catch(() => ({ connectors: [] })),
-        api.listConnectorCatalog().catch(() => ({ adapters: [] })),
-        api.callAction<{ outbox: OutboxItem[] }>("outbox.list", { limit: 100 }).catch(() => ({
-          outbox: [],
-        })),
-        api.callAction<{ entries: AuditEntryItem[] }>("audit.list", { limit: 100 }).catch(() => ({
-          entries: [],
-        })),
-        api.getConfig().catch(() => null),
-        api.listRepoFiles("main", "").catch(() => ({ files: [] })),
-        api.listRepoLog(20, "", "main").catch(() => ({ commits: [] })),
+          .catch(rethrowUnauthorized(null)),
+        api
+          .callAction<{ records: UsageRecordItem[] }>("usage.report", { mode: "raw", limit: 100 })
+          .catch(rethrowUnauthorized({ records: [] })),
+        api.listConnectors().catch(rethrowUnauthorized({ connectors: [] })),
+        api.listConnectorCatalog().catch(rethrowUnauthorized({ adapters: [] })),
+        api
+          .callAction<{ outbox: OutboxItem[] }>("outbox.list", { limit: 100 })
+          .catch(rethrowUnauthorized({ outbox: [] })),
+        api
+          .callAction<{ entries: AuditEntryItem[] }>("audit.list", { limit: 100 })
+          .catch(rethrowUnauthorized({ entries: [] })),
+        api.getConfig().catch(rethrowUnauthorized(null)),
+        api.listRepoFiles("main", "").catch(rethrowUnauthorized({ files: [] })),
+        api.listRepoLog(20, "", "main").catch(rethrowUnauthorized({ commits: [] })),
       ]);
 
-      const channels = channelsRes.channels ?? [];
-      const validChannelIds = new Set(channels.map((ch) => ch.channel_id));
-      const channelsToFetch = Array.from(
-        new Set([
-          ...channels.slice(0, 6).map((ch) => ch.channel_id),
-          ...Array.from(loadedChannelIdsRef.current).filter((id) => validChannelIds.has(id)),
-        ]),
-      );
-      const messageEntries = await Promise.all(
-        channelsToFetch.map(async (channelId) => {
-          const res = await api
-            .callAction<{ messages: MessageItem[] }>("collab.read", {
-              channel_id: channelId,
-              mode: "history",
-              limit: 40,
-            })
-            .catch(() => ({ messages: [] }));
-          return [channelId, res.messages ?? []] as const;
-        }),
-      );
-      const channelMessages: Record<string, MessageItem[]> = Object.fromEntries(messageEntries);
+      if (snapshotSeqRef.current !== seq) return;
+
+      const channels = channelsRes?.channels ?? null;
+      let channelMessages: Record<string, MessageItem[]> | null = null;
+      if (channels !== null) {
+        const validChannelIds = new Set(channels.map((ch) => ch.channel_id));
+        const channelsToFetch = Array.from(
+          new Set([
+            ...channels.slice(0, 6).map((ch) => ch.channel_id),
+            ...Array.from(loadedChannelIdsRef.current).filter((id) => validChannelIds.has(id)),
+          ]),
+        );
+        const messageEntries = await Promise.all(
+          channelsToFetch.map(async (channelId) => {
+            const res = await api
+              .callAction<{ messages: MessageItem[] }>("collab.read", {
+                channel_id: channelId,
+                mode: "history",
+                limit: 40,
+              })
+              .catch(rethrowUnauthorized({ messages: [] }));
+            return [channelId, res.messages ?? []] as const;
+          }),
+        );
+        if (snapshotSeqRef.current !== seq) return;
+        channelMessages = Object.fromEntries(messageEntries);
+      }
 
       setData((prev) => ({
         status,
-        agents: agentsRes.agents ?? [],
-        channels,
-        channelMessages,
-        workItems: workRes.items ?? [],
+        agents: agentsRes ? agentsRes.agents ?? [] : prev.agents,
+        channels: channels ?? prev.channels,
+        channelMessages: channelMessages ?? prev.channelMessages,
+        workItems: workRes ? workRes.items ?? [] : prev.workItems,
         shifts: shiftsRes.shifts ?? [],
         policies: policiesRes.policies ?? [],
         timers: timersRes.timers ?? [],
@@ -438,8 +463,20 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       }));
       setLastSyncedAt(Date.now());
     } finally {
-      setLoadingData(false);
+      if (snapshotSeqRef.current === seq) {
+        setLoadingData(false);
+      }
     }
+  }, []);
+
+  const handleUnauthorized = useCallback(() => {
+    snapshotSeqRef.current += 1;
+    setConnected(false);
+    setToken("");
+    setSseState("disconnected");
+    setData(EMPTY_DATA);
+    setActiveAppView(null);
+    setConnectionError("Session access ended (HTTP 401). Sign in again to continue.");
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -448,13 +485,12 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
       await fetchSnapshot(client);
     } catch (err) {
       if (err instanceof AdminApiError && err.status === 401) {
-        setConnected(false);
-        setConnectionError("Session access ended (HTTP 401). Sign in again to continue.");
+        handleUnauthorized();
       } else {
         pushToast(err instanceof Error ? err.message : "Could not refresh company state.");
       }
     }
-  }, [client, fetchSnapshot, pushToast]);
+  }, [client, fetchSnapshot, handleUnauthorized, pushToast]);
 
   const connect = useCallback(
     async (url: string, bearerToken: string): Promise<boolean> => {
@@ -515,14 +551,26 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
     })();
   }, [baseUrl, fetchSnapshot]);
 
-  // Coalesced live SSE stream (200ms micro-batch to avoid layout thrashing)
+  // Coalesced live SSE stream (200ms micro-batch + mandatory resync on reconnecting -> live)
   const debounceTimer = useRef<number | null>(null);
   useEffect(() => {
     if (!connected || !client) return;
     const stop = subscribeAdminEvents({
       baseUrl,
       token,
-      onStateChange: setSseState,
+      onUnauthorized: handleUnauthorized,
+      onStateChange: (nextState) => {
+        const prev = prevSseStateRef.current;
+        prevSseStateRef.current = nextState;
+        setSseState(nextState);
+        if (prev === "reconnecting" && nextState === "live") {
+          void fetchSnapshot(client).catch((err) => {
+            if (err instanceof AdminApiError && err.status === 401) {
+              handleUnauthorized();
+            }
+          });
+        }
+      },
       onEvent: (ev) => {
         setData((prev) => ({
           ...prev,
@@ -535,7 +583,11 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
           window.clearTimeout(debounceTimer.current);
         }
         debounceTimer.current = window.setTimeout(() => {
-          void fetchSnapshot(client).catch(() => undefined);
+          void fetchSnapshot(client).catch((err) => {
+            if (err instanceof AdminApiError && err.status === 401) {
+              handleUnauthorized();
+            }
+          });
         }, 220);
       },
     });
@@ -546,7 +598,7 @@ export function CompanyProvider({ children }: { children: ReactNode }) {
         debounceTimer.current = null;
       }
     };
-  }, [connected, client, baseUrl, token, fetchSnapshot]);
+  }, [connected, client, baseUrl, token, fetchSnapshot, handleUnauthorized]);
 
   const value = useMemo<CompanyContextValue>(
     () => ({

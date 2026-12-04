@@ -26,6 +26,7 @@ import {
   formatNsTime,
   humanActorName,
   isBoardActor,
+  isBoardEscalatedWork,
 } from "../state/format";
 
 type BriefingsFilter = "all" | "decisions" | "resolved" | "channels";
@@ -57,8 +58,8 @@ export function BriefingsWorkspace() {
 
   const ceoAgent = data.agents.find((a) => a.agent_id === "ceo") ?? data.agents[0];
   const pendingDecisions = useMemo(
-    () => data.workItems.filter((w) => w.status === "in_review"),
-    [data.workItems],
+    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
+    [data.workItems, data.agents],
   );
   const resolvedItems = useMemo(
     () => data.workItems.filter((w) => w.status === "done"),
