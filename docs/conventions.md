@@ -14,7 +14,7 @@ These rules govern every architecture document, change specification, diagram, w
    - **Forces & Rejected Alternatives:** The failure modes, coupling risks, or scaling constraints that ruled out simpler or alternative approaches.
    - **Decision:** The exact contract, owner, and enforcement point selected.
    - **Consequences & Trade-Offs:** Both gained guarantees and explicitly accepted operational costs.
-3. **Specification Precedence:** [SPEC.md](SPEC.md) and [core-os-design.md](engineering/core-os-design.md) are the authoritative master specifications for runtime planes, ports, proxy contracts, storage, security, and Core OS schemas. Change specs MUST reference shared contracts by link rather than duplicating or contradicting them.
+3. **Specification Precedence & 1:1 Doc–Code Parity:** [intent.md](intent.md), [SPEC.md](SPEC.md), and the domain specifications under `docs/engineering/` are the authoritative master specifications for product intent, runtime planes, ports, proxy contracts, storage, security, and Core OS schemas. Change specs (`docs/engineering/<change>/spec.md`) define cross-cutting intent, boundaries, ADRs, and acceptance oracles prior to implementation and MUST reference shared contracts by link rather than duplicating them. Whenever an implementing PR lands on `main`, it MUST update every affected canonical master specification, the change spec, implementation code, and verification tests together in the same PR so merged documentation NEVER drifts ahead of or behind runtime code.
 
 ---
 
