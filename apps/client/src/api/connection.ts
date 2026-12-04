@@ -1,7 +1,8 @@
-import type { AppearanceMode } from "./types";
+import type { AppearanceMode, SavedCompanyEntry } from "./types";
 
 const URL_STORAGE_KEY = "sourdough.link.baseUrl";
 const APPEARANCE_STORAGE_KEY = "sourdough.link.appearance";
+const SAVED_COMPANIES_KEY = "sourdough.link.savedCompanies";
 const DEFAULT_LOCAL_URL = "http://127.0.0.1:8080";
 
 export interface ValidationResult {
@@ -18,7 +19,10 @@ export interface ValidationFailure {
 export function validateControlPlaneUrl(raw: string): ValidationResult | ValidationFailure {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { ok: false, error: "Enter a Control Plane URL (http://127.0.0.1:8080 or https://...)." };
+    return {
+      ok: false,
+      error: "Enter a Control Plane URL (http://127.0.0.1:8080 or https://...).",
+    };
   }
   if (/[\u0000-\u001F\u007F\s]/.test(trimmed)) {
     return { ok: false, error: "URL must not contain whitespace or control characters." };
@@ -27,10 +31,16 @@ export function validateControlPlaneUrl(raw: string): ValidationResult | Validat
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { ok: false, error: "Enter a valid URL such as http://127.0.0.1:8080 or https://host." };
+    return {
+      ok: false,
+      error: "Enter a valid URL such as http://127.0.0.1:8080 or https://host.",
+    };
   }
   if (parsed.username || parsed.password) {
-    return { ok: false, error: "Embedded credentials (user@host) are forbidden; use the Bearer token field." };
+    return {
+      ok: false,
+      error: "Embedded credentials (user@host) are forbidden; use the Bearer token field.",
+    };
   }
   if (parsed.search || parsed.hash) {
     return { ok: false, error: "Base URL must not include query strings or URL fragments." };
@@ -39,12 +49,16 @@ export function validateControlPlaneUrl(raw: string): ValidationResult | Validat
     if (parsed.hostname !== "127.0.0.1") {
       return {
         ok: false,
-        error: "Plaintext http:// is allowed ONLY for http://127.0.0.1:<port>. Use https:// for remote servers.",
+        error:
+          "Plaintext http:// is allowed ONLY for http://127.0.0.1:<port>. Use https:// for remote servers.",
       };
     }
     const portNum = Number(parsed.port);
     if (!parsed.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return { ok: false, error: "Loopback http://127.0.0.1 requires an explicit port (1-65535)." };
+      return {
+        ok: false,
+        error: "Loopback http://127.0.0.1 requires an explicit port (1-65535).",
+      };
     }
     return {
       ok: true,
@@ -92,6 +106,44 @@ export function saveBaseUrl(url: string): void {
   if (typeof window !== "undefined") {
     window.localStorage.setItem(URL_STORAGE_KEY, url);
   }
+}
+
+export function loadSavedCompanies(): SavedCompanyEntry[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(SAVED_COMPANIES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is SavedCompanyEntry =>
+          Boolean(x) && typeof x.baseUrl === "string" && typeof x.label === "string",
+      )
+      .filter((x) => validateControlPlaneUrl(x.baseUrl).ok)
+      .slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+export function upsertSavedCompany(
+  baseUrl: string,
+  label: string,
+  instanceId?: string,
+): SavedCompanyEntry[] {
+  const checked = validateControlPlaneUrl(baseUrl);
+  if (!checked.ok) return loadSavedCompanies();
+  const normalized = checked.normalizedUrl;
+  const existing = loadSavedCompanies().filter((c) => c.baseUrl !== normalized);
+  const next: SavedCompanyEntry[] = [
+    { baseUrl: normalized, label: label.trim() || normalized, instanceId },
+    ...existing,
+  ].slice(0, 12);
+  if (typeof window !== "undefined") {
+    window.localStorage.setItem(SAVED_COMPANIES_KEY, JSON.stringify(next));
+  }
+  return next;
 }
 
 export function loadAppearance(): AppearanceMode {

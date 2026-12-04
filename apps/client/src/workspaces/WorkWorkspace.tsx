@@ -5,6 +5,7 @@ import {
   Button,
   ButtonGroup,
   Card,
+  DisclosureRow,
   EmptyResult,
   Inline,
   List,
@@ -21,6 +22,7 @@ import type { WorkItem } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
+  activeAgentsOnly,
   avatarForAgent,
   humanActorName,
   humanCron,
@@ -29,7 +31,7 @@ import {
   isInternalPeerReview,
 } from "../state/format";
 
-type WorkTab = "review" | "active" | "done" | "schedules";
+type WorkTab = "review" | "exceptions" | "active" | "done" | "schedules";
 
 export function WorkWorkspace({
   createOpen,
@@ -38,19 +40,24 @@ export function WorkWorkspace({
   createOpen: boolean;
   onCreateOpenChange: (open: boolean) => void;
 }) {
-  const { client, data, openEmployeeDesk, refreshAll, pushToast } = useCompany();
+  const {
+    client,
+    data,
+    openEmployeeDesk,
+    openDiffReview,
+    loadMoreWork,
+    refreshAll,
+    pushToast,
+  } = useCompany();
 
-  const [tab, setTab] = useState<WorkTab>("active");
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
-  const [assigneeId, setAssigneeId] = useState("ceo");
-  const [creating, setCreating] = useState(false);
-  const [updatingId, setUpdatingId] = useState<string | null>(null);
-  const [pendingApproveItem, setPendingApproveItem] = useState<WorkItem | null>(null);
-
+  const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
   const reviewItems = useMemo(
     () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
     [data.workItems, data.agents],
+  );
+  const exceptionItems = useMemo(
+    () => data.workItems.filter((w) => w.status === "blocked"),
+    [data.workItems],
   );
   const activeItems = useMemo(
     () =>
@@ -58,7 +65,6 @@ export function WorkWorkspace({
         (w) =>
           w.status === "open" ||
           w.status === "in_progress" ||
-          w.status === "blocked" ||
           isInternalPeerReview(w, data.agents),
       ),
     [data.workItems, data.agents],
@@ -68,7 +74,32 @@ export function WorkWorkspace({
     [data.workItems],
   );
 
-  const visibleWork = tab === "review" ? reviewItems : tab === "done" ? doneItems : activeItems;
+  // Default to Needs Approval if escalations exist, else Exceptions if blocked, else Active (Q2)
+  const [tab, setTab] = useState<WorkTab>(() =>
+    reviewItems.length > 0 ? "review" : exceptionItems.length > 0 ? "exceptions" : "active",
+  );
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [assigneeId, setAssigneeId] = useState("ceo");
+  const [creating, setCreating] = useState(false);
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [feedbackId, setFeedbackId] = useState<string | null>(null);
+  const [feedbackText, setFeedbackText] = useState("");
+  const [pendingApproveItem, setPendingApproveItem] = useState<WorkItem | null>(null);
+
+  const visibleWork =
+    tab === "review"
+      ? reviewItems
+      : tab === "exceptions"
+        ? exceptionItems
+        : tab === "done"
+          ? doneItems
+          : activeItems;
+
+  const workById = useMemo(
+    () => new Map(data.workItems.map((w) => [w.work_id, w])),
+    [data.workItems],
+  );
 
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
@@ -78,13 +109,15 @@ export function WorkWorkspace({
       await client.callAction("work.create", {
         title: title.trim(),
         description: description.trim() || undefined,
-        assignee_id: assigneeId || undefined,
+        assignee_id: assigneeId || "ceo",
+        reviewer_id: "board:owner",
         priority: 1,
       });
       setTitle("");
       setDescription("");
+      setAssigneeId("ceo");
       onCreateOpenChange(false);
-      pushToast("Created work item and assigned to company backlog.");
+      pushToast(`Delegated goal to ${humanActorName(assigneeId || "ceo", data.agents)}.`);
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not create work item.");
@@ -93,28 +126,40 @@ export function WorkWorkspace({
     }
   };
 
-  const handleTransition = async (item: WorkItem, nextStatus: "done" | "open") => {
+  const handleApprove = async (item: WorkItem) => {
     if (!client) return;
     setUpdatingId(item.work_id);
     try {
-      if (nextStatus === "done") {
-        const { publishedBranch } = await approveWorkProposal(client, item);
-        pushToast(
-          publishedBranch
-            ? `Published ${publishedBranch} and approved "${item.title}".`
-            : `Approved "${item.title}".`,
-        );
-      } else {
-        await client.callAction("work.update", {
-          work_id: item.work_id,
-          expected_version: item.version,
-          status: nextStatus,
-        });
-        pushToast(`Reopened "${item.title}".`);
-      }
+      const { publishedBranch } = await approveWorkProposal(client, item);
+      pushToast(
+        publishedBranch
+          ? `Merged ${publishedBranch} and approved "${item.title}".`
+          : `Approved "${item.title}".`,
+      );
       await refreshAll();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not update work item.");
+      pushToast(err instanceof Error ? err.message : "Could not approve deliverable.");
+    } finally {
+      setUpdatingId(null);
+    }
+  };
+
+  const handleRequestChanges = async (item: WorkItem) => {
+    if (!client || !feedbackText.trim()) return;
+    setUpdatingId(item.work_id);
+    try {
+      await client.callAction("work.update", {
+        work_id: item.work_id,
+        expected_version: item.version,
+        status: "open",
+        review_feedback: feedbackText.trim(),
+      });
+      setFeedbackId(null);
+      setFeedbackText("");
+      pushToast(`Sent revision feedback on "${item.title}".`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not send feedback.");
     } finally {
       setUpdatingId(null);
     }
@@ -129,19 +174,20 @@ export function WorkWorkspace({
             value={tab}
             onValueChange={(v) => setTab(v as WorkTab)}
             options={[
-              { id: "active", label: `Active (${activeItems.length})` },
               { id: "review", label: `Needs Approval (${reviewItems.length})` },
+              { id: "exceptions", label: `Exceptions (${exceptionItems.length})` },
+              { id: "active", label: `Active (${activeItems.length})` },
               { id: "done", label: `Completed (${doneItems.length})` },
               { id: "schedules", label: `Schedules (${data.timers.length})` },
             ]}
           />
-          <Text variant="help">
-            Autonomous work items and recurring routines tracked across the company.
-          </Text>
         </Inline>
 
         {tab === "schedules" ? (
-          <Card title="Recurring Routines" description="Autonomous schedules executed without manual intervention.">
+          <Card
+            title="Recurring Routines"
+            description="Autonomous schedules executed without manual intervention."
+          >
             {data.timers.length === 0 ? (
               <EmptyResult empty="No scheduled routines configured yet." />
             ) : (
@@ -170,85 +216,142 @@ export function WorkWorkspace({
             title={
               tab === "review"
                 ? "Awaiting Board Approval"
-                : tab === "done"
-                  ? "Completed Outcomes"
-                  : "Active Company Initiatives"
+                : tab === "exceptions"
+                  ? "Blocked & Exception Work"
+                  : tab === "done"
+                    ? "Completed Outcomes"
+                    : "Active Company Initiatives"
             }
           >
             {visibleWork.length === 0 ? (
               <EmptyResult empty="No work items in this queue." />
             ) : (
-              <List label="Work items" divided>
-                {visibleWork.map((item) => {
-                  const isPeerReview = isInternalPeerReview(item, data.agents);
-                  const isBoardReview = isBoardEscalatedWork(item, data.agents);
-                  const st = isPeerReview
-                    ? { label: "Peer review", tone: "neutral" as const }
-                    : humanWorkStatus(item.status);
-                  const assigneeName = humanActorName(item.assignee_id, data.agents);
-                  const reviewerName = item.reviewer_id
-                    ? humanActorName(item.reviewer_id, data.agents)
-                    : null;
-                  return (
-                    <ListRow
-                      key={item.work_id}
-                      title={item.title}
-                      description={
-                        isPeerReview && reviewerName
-                          ? `${assigneeName} → ${reviewerName} (autonomous peer review)`
-                          : item.description
-                            ? `${assigneeName} · ${item.description}`
-                            : `Assigned to ${assigneeName}`
-                      }
-                      leading={
-                        item.assignee_id ? (
-                          <AgentAvatar
-                            agent={avatarForAgent(item.assignee_id)}
-                            size={24}
-                            state={item.status === "in_progress" ? "working" : "ready"}
-                          />
-                        ) : undefined
-                      }
-                      trailing={
-                        <Badge tone={st.tone} dot={false}>
-                          {st.label}
-                        </Badge>
-                      }
-                      actions={
-                        isBoardReview ? (
-                          <Inline gap={6}>
-                            <Button
+              <Stack gap={12}>
+                <List label="Work items" divided>
+                  {visibleWork.map((item) => {
+                    const isPeerReview = isInternalPeerReview(item, data.agents);
+                    const isBoardReview = isBoardEscalatedWork(item, data.agents);
+                    const st = isPeerReview
+                      ? { label: "Peer review", tone: "neutral" as const }
+                      : humanWorkStatus(item.status);
+                    const assigneeName = humanActorName(item.assignee_id, data.agents);
+                    const reviewerName = item.reviewer_id
+                      ? humanActorName(item.reviewer_id, data.agents)
+                      : null;
+                    const parentTitle = item.parent_id
+                      ? workById.get(item.parent_id)?.title ?? item.parent_id
+                      : null;
+                    const blockersCount = item.blocked_by_count ?? item.blocked_by?.length ?? 0;
+                    const depsCount = item.dependents?.length ?? 0;
+                    const dagParts: string[] = [];
+                    if (parentTitle) dagParts.push(`Goal: ${parentTitle}`);
+                    if (blockersCount > 0) dagParts.push(`Blocked by ${blockersCount}`);
+                    if (depsCount > 0) dagParts.push(`Unblocks ${depsCount}`);
+                    const dagSuffix = dagParts.length > 0 ? ` · ${dagParts.join(" · ")}` : "";
+
+                    return (
+                      <div key={item.work_id}>
+                        <ListRow
+                          title={item.title}
+                          description={
+                            (isPeerReview && reviewerName
+                              ? `${assigneeName} → ${reviewerName} (autonomous peer review)`
+                              : item.description
+                                ? `${assigneeName} · ${item.description}`
+                                : `Owned by ${assigneeName}`) + dagSuffix
+                          }
+                          leading={
+                            item.assignee_id ? (
+                              <AgentAvatar
+                                agent={avatarForAgent(item.assignee_id)}
+                                size={24}
+                                state={item.status === "in_progress" ? "working" : "ready"}
+                              />
+                            ) : undefined
+                          }
+                          trailing={
+                            <Badge tone={st.tone} dot={false}>
+                              {st.label}
+                            </Badge>
+                          }
+                          actions={
+                            isBoardReview ? (
+                              <Inline gap={6}>
+                                <Button
+                                  size="compact"
+                                  emphasis="quiet"
+                                  onClick={() => openDiffReview(item.work_id)}
+                                >
+                                  Review diff
+                                </Button>
+                                <Button
+                                  size="compact"
+                                  emphasis="soft"
+                                  disabled={updatingId === item.work_id}
+                                  onClick={() => {
+                                    setFeedbackId((cur) =>
+                                      cur === item.work_id ? null : item.work_id,
+                                    );
+                                    setFeedbackText("");
+                                  }}
+                                >
+                                  Request changes
+                                </Button>
+                                <Button
+                                  size="compact"
+                                  emphasis="filled"
+                                  tone="brand"
+                                  pending={updatingId === item.work_id}
+                                  onClick={() => setPendingApproveItem(item)}
+                                >
+                                  Approve
+                                </Button>
+                              </Inline>
+                            ) : item.assignee_id ? (
+                              <Button
+                                size="compact"
+                                emphasis="quiet"
+                                onClick={() => openEmployeeDesk(item.assignee_id!)}
+                              >
+                                Desk
+                              </Button>
+                            ) : undefined
+                          }
+                        />
+                        {feedbackId === item.work_id && (
+                          <div className="sd-inline-comment-form" style={{ padding: "8px 16px 12px" }}>
+                            <TextField
+                              label="Revision feedback"
+                              hiddenLabel
                               size="compact"
-                              emphasis="soft"
-                              disabled={updatingId === item.work_id}
-                              onClick={() => void handleTransition(item, "open")}
-                            >
-                              Request changes
-                            </Button>
+                              placeholder={`Explain what ${assigneeName} should revise...`}
+                              value={feedbackText}
+                              onChange={(e) => setFeedbackText(e.target.value)}
+                            />
                             <Button
                               size="compact"
                               emphasis="filled"
                               tone="brand"
                               pending={updatingId === item.work_id}
-                              onClick={() => setPendingApproveItem(item)}
+                              disabled={!feedbackText.trim()}
+                              onClick={() => void handleRequestChanges(item)}
                             >
-                              Approve
+                              Send feedback
                             </Button>
-                          </Inline>
-                        ) : item.assignee_id ? (
-                          <Button
-                            size="compact"
-                            emphasis="quiet"
-                            onClick={() => openEmployeeDesk(item.assignee_id!)}
-                          >
-                            Desk
-                          </Button>
-                        ) : undefined
-                      }
-                    />
-                  );
-                })}
-              </List>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </List>
+                {data.workNextCursor && (
+                  <Inline justify="center">
+                    <Button size="compact" emphasis="soft" onClick={() => void loadMoreWork()}>
+                      Load more work items
+                    </Button>
+                  </Inline>
+                )}
+              </Stack>
             )}
           </Card>
         )}
@@ -257,14 +360,14 @@ export function WorkWorkspace({
       <Sheet
         open={createOpen}
         onOpenChange={onCreateOpenChange}
-        title="New work item"
-        description="Assign an initiative to your Executive Lead or a specialist employee."
+        title="Delegate company goal"
+        description="Assign an objective to your Executive Lead, who breaks it into sub-tasks across your autonomous specialists."
       >
         <form onSubmit={(e) => void handleCreate(e)}>
           <Stack gap={16}>
             <TextField
               label="Outcome title"
-              placeholder="e.g. Prepare monthly Board summary"
+              placeholder="e.g. Prepare quarterly Board operating review"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               required
@@ -276,15 +379,24 @@ export function WorkWorkspace({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
             />
-            <Select
-              label="Owner"
-              value={assigneeId}
-              onValueChange={setAssigneeId}
-              options={data.agents.map((ag) => ({
-                id: ag.agent_id,
-                label: ag.display_name,
-              }))}
-            />
+            <div className="sd-override-box">
+              <DisclosureRow label="Emergency Board override (assign directly to a specialist)">
+                <Stack gap={8}>
+                  <Text variant="help">
+                    By default, new goals are owned by your Executive Lead (`ceo`). Expand only to route a task directly to a specialist.
+                  </Text>
+                  <Select
+                    label="Direct owner override"
+                    value={assigneeId}
+                    onValueChange={setAssigneeId}
+                    options={activeAgents.map((ag) => ({
+                      id: ag.agent_id,
+                      label: ag.display_name,
+                    }))}
+                  />
+                </Stack>
+              </DisclosureRow>
+            </div>
             <ButtonGroup label="Create work actions" justify="end">
               <Button
                 emphasis="quiet"
@@ -300,7 +412,7 @@ export function WorkWorkspace({
                 pending={creating}
                 disabled={!title.trim()}
               >
-                Create work
+                {assigneeId === "ceo" ? "Delegate goal to CEO" : "Create override task"}
               </Button>
             </ButtonGroup>
           </Stack>
@@ -314,10 +426,12 @@ export function WorkWorkspace({
         }}
         title={pendingApproveItem ? `Approve "${pendingApproveItem.title}"?` : "Approve proposal?"}
         whatChanges={(() => {
-          const branch = (pendingApproveItem?.links ?? []).find((l) => l.startsWith("work/"));
+          const branch = (pendingApproveItem?.links ?? [])
+            .map((l) => l.replace(/^branch:/, ""))
+            .find((l) => l.startsWith("work/"));
           return branch
-            ? `Merges branch ${branch} into main and marks this deliverable complete.`
-            : "Marks this deliverable approved and clears dependent work to proceed.";
+            ? `Atomically merges branch ${branch} into main before marking this deliverable complete.`
+            : "Marks this deliverable approved and unblocks dependent tasks.";
         })()}
         whatStaysUntouched="Company Charter, policies, and unrelated employee work remain unchanged."
         confirmLabel="Approve proposal"
@@ -334,7 +448,7 @@ export function WorkWorkspace({
           if (!pendingApproveItem) return;
           const target = pendingApproveItem;
           setPendingApproveItem(null);
-          await handleTransition(target, "done");
+          await handleApprove(target);
         }}
       />
     </div>

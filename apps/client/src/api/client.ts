@@ -1,9 +1,14 @@
 import type {
+  AdminOverview,
   AdminStatus,
+  BoardDigest,
+  BriefingItem,
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
   ConnectorViewResponse,
+  InboxItem,
+  RepoBranchItem,
   RepoCommitItem,
   RepoFileContent,
   RepoFileEntry,
@@ -83,21 +88,61 @@ export class SourdoughAdminClient {
     return this.request("/v1/admin/status");
   }
 
+  getOverview(): Promise<AdminOverview> {
+    return this.request("/v1/admin/overview");
+  }
+
+  getDigest(sinceNs?: number): Promise<BoardDigest> {
+    const q = sinceNs !== undefined ? `?since_ns=${encodeURIComponent(String(sinceNs))}` : "";
+    return this.request(`/v1/admin/digest${q}`);
+  }
+
+  ackBoardVisit(ackAtNs?: number): Promise<{ ack_at_ns: number; actor_id: string }> {
+    return this.request("/v1/admin/board/ack", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ackAtNs !== undefined ? { ack_at_ns: ackAtNs } : {}),
+    });
+  }
+
+  approveWork(
+    workId: string,
+    expectedVersion: number,
+    title = "",
+  ): Promise<{
+    work_id: string;
+    status: string;
+    version: number;
+    merged_branch: string | null;
+    commit_sha: string | null;
+    changed_files: string[];
+    unblocked_work_ids: string[];
+  }> {
+    return this.request(`/v1/admin/work/${encodeURIComponent(workId)}/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expected_version: expectedVersion, title }),
+    });
+  }
+
   async callAction<T = Record<string, unknown>>(
     action: string,
     args: Record<string, unknown> = {},
     options?: { idempotencyKey?: string; dryRun?: boolean },
   ): Promise<T> {
-    const res = await this.request<{ ok: boolean; action: string; data: T }>("/v1/admin/actions/call", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action,
-        args,
-        idempotency_key: options?.idempotencyKey,
-        dry_run: options?.dryRun ?? false,
-      }),
-    });
+    const res = await this.request<{ ok: boolean; action: string; data: T }>(
+      "/v1/admin/actions/call",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          args,
+          idempotency_key: options?.idempotencyKey,
+          dry_run: options?.dryRun ?? false,
+        }),
+      },
+    );
     return res.data;
   }
 
@@ -136,7 +181,11 @@ export class SourdoughAdminClient {
     patch: Record<string, unknown>;
     base_hash: string;
     replace_paths?: string[];
-  }): Promise<{ config: Record<string, unknown>; base_hash: string; env_overrides: Record<string, string> }> {
+  }): Promise<{
+    config: Record<string, unknown>;
+    base_hash: string;
+    env_overrides: Record<string, string>;
+  }> {
     return this.request("/v1/admin/config", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -163,6 +212,11 @@ export class SourdoughAdminClient {
     return this.request(`/v1/admin/repos/log?${q.toString()}`);
   }
 
+  listRepoBranches(prefix = ""): Promise<{ prefix: string; branches: RepoBranchItem[] }> {
+    const q = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
+    return this.request(`/v1/admin/repos/branches${q}`);
+  }
+
   diffRepo(base: string, head: string, path = ""): Promise<{ diff: string; truncated: boolean }> {
     const q = new URLSearchParams({ base, head, path });
     return this.request(`/v1/admin/repos/diff?${q.toString()}`);
@@ -180,14 +234,62 @@ export class SourdoughAdminClient {
     });
   }
 
-  listShifts(agentId?: string, limit = 30): Promise<{ shifts: ShiftItem[] }> {
+  listBriefings(opts?: {
+    cursor?: string;
+    limit?: number;
+    sinceNs?: number;
+  }): Promise<{ briefings: BriefingItem[]; next_cursor: string | null }> {
+    const q = new URLSearchParams({ limit: String(opts?.limit ?? 20) });
+    if (opts?.cursor) q.set("cursor", opts.cursor);
+    if (opts?.sinceNs !== undefined) q.set("since_ns", String(opts.sinceNs));
+    return this.request(`/v1/admin/briefings?${q.toString()}`);
+  }
+
+  listShifts(
+    agentId?: string,
+    limit = 30,
+    opts?: { status?: string; cursor?: string },
+  ): Promise<{ shifts: ShiftItem[]; next_cursor?: string | null }> {
     const q = new URLSearchParams({ limit: String(limit) });
     if (agentId) q.set("agent_id", agentId);
+    if (opts?.status) q.set("status", opts.status);
+    if (opts?.cursor) q.set("cursor", opts.cursor);
     return this.request(`/v1/admin/shifts?${q.toString()}`);
   }
 
   getShiftTranscript(shiftId: string): Promise<ShiftTranscript> {
     return this.request(`/v1/admin/shifts/${encodeURIComponent(shiftId)}/transcript`);
+  }
+
+  listInbox(opts?: {
+    agentId?: string;
+    state?: string;
+    limit?: number;
+  }): Promise<{ items: InboxItem[] }> {
+    const q = new URLSearchParams({ limit: String(opts?.limit ?? 100) });
+    if (opts?.agentId) q.set("agent_id", opts.agentId);
+    if (opts?.state) q.set("state", opts.state);
+    return this.request(`/v1/admin/inbox?${q.toString()}`);
+  }
+
+  retryInbox(itemId: string): Promise<{ item_id: string; agent_id: string; state: string }> {
+    return this.request(`/v1/admin/inbox/${encodeURIComponent(itemId)}/retry`, { method: "POST" });
+  }
+
+  cancelInbox(itemId: string): Promise<{ item_id: string; agent_id: string; state: string }> {
+    return this.request(`/v1/admin/inbox/${encodeURIComponent(itemId)}/cancel`, { method: "POST" });
+  }
+
+  resolveOutbox(
+    outboxId: string,
+    outcome: "succeeded" | "failed",
+    reason = "",
+  ): Promise<{ outbox_id: string; state: string; resolved_by: string }> {
+    return this.request(`/v1/admin/outbox/${encodeURIComponent(outboxId)}/resolve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ outcome, reason }),
+    });
   }
 
   steerAgent(
@@ -200,6 +302,8 @@ export class SourdoughAdminClient {
     inbox_item_id: string;
     interrupted_shift_id: string | null;
     interrupted: boolean;
+    paused?: boolean;
+    pause_scope?: string | null;
   }> {
     return this.request(`/v1/admin/agents/${encodeURIComponent(agentId)}/steer`, {
       method: "POST",
@@ -224,12 +328,40 @@ export class SourdoughAdminClient {
     });
   }
 
+  patchConnector(
+    name: string,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  startConnectorOauth(name: string): Promise<{
+    name: string;
+    state: string;
+    authorize_url: string;
+    token_url: string;
+    scopes: string[];
+    pkce_required: boolean;
+  }> {
+    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/oauth/start`, {
+      method: "POST",
+    });
+  }
+
   syncConnector(name: string): Promise<{ name: string; actions: string[] }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/sync`, { method: "POST" });
+    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/sync`, {
+      method: "POST",
+    });
   }
 
   testConnector(name: string): Promise<{ name: string; ok: boolean; detail: string }> {
-    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/test`, { method: "POST" });
+    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/test`, {
+      method: "POST",
+    });
   }
 
   reconcileConnector(

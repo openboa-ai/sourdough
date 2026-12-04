@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  Badge,
   Button,
   Command,
   Dialog,
@@ -33,6 +34,7 @@ import { ConnectAppSheet } from "./ConnectAppSheet";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
 import { DirectCeoSheet } from "./DirectCeoSheet";
 import { EmployeeDeskSheet } from "./EmployeeDeskSheet";
+import { FullscreenInspectors } from "./FullscreenInspectors";
 
 const VIEW_LABELS: Record<WorkspaceId, string> = {
   company: "Company",
@@ -53,11 +55,13 @@ interface AppShellProps {
 export function AppShell({ children, topbarAction, fillHeight = false }: AppShellProps) {
   const {
     baseUrl,
+    savedCompanies,
     sseState,
     lastSyncedAt,
     appearance,
     workspace,
     activeAppView,
+    fullscreenInspector,
     client,
     data,
     toasts,
@@ -66,7 +70,11 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     openDirectCeo,
     openConnectApp,
     openEmployeeDesk,
+    openCharterAuthority,
+    openDiffReview,
+    openRepoFile,
     toggleAppearance,
+    switchCompany,
     disconnect,
     refreshAll,
     pushToast,
@@ -76,6 +84,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
+  const [companySwitcherOpen, setCompanySwitcherOpen] = useState(false);
   const [pauseDialogOpen, setPauseDialogOpen] = useState(false);
 
   const isDesktop = useMemo(() => isDesktopWebView(), []);
@@ -92,7 +101,16 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [data.workItems, data.agents],
   );
   const unknownOutboxCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
-  const decisionCount = pendingReviewCount + unknownOutboxCount;
+  const escalationBranchesCount = data.repoBranches.filter(
+    (b) => b.kind === "consolidation" || b.kind === "conflict",
+  ).length;
+  const decisionCount = pendingReviewCount + unknownOutboxCount + escalationBranchesCount;
+  const exceptionCount =
+    data.overview?.exception_count ??
+    data.workItems.filter((w) => w.status === "blocked").length +
+      data.inboxItems.filter((i) => i.state === "dead_letter").length;
+  const attentionTotal = decisionCount + exceptionCount;
+
   const activeWorkCount = data.workItems.filter(
     (w) =>
       w.status === "open" ||
@@ -112,6 +130,9 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     const minor = data.usageSummary?.total_api_cost_minor ?? 0;
     return formatMinorAmount(minor, "USD", 6);
   }, [data.usageSummary]);
+
+  const companyDisplayName =
+    data.overview?.company_name || data.status?.instance_id || "Sourdough";
 
   const appViewEntries = useMemo(() => {
     const entries: Array<{
@@ -148,7 +169,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     return entries;
   }, [data.connectors, data.outbox]);
 
-  // Global keyboard shortcuts (Cmd+K, ?, Esc) — safely suppressed inside text inputs
+  // Global keyboard shortcuts (Cmd+K, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -180,7 +201,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         pushToast("Company resumed — autonomous employees are active.");
       } else {
         await client.engagePause("company:all", "Board Chairman paused operations");
-        pushToast("Company paused — all autonomous Shifts halted.");
+        pushToast("Company paused — all autonomous work halted.");
       }
       await refreshAll();
     } catch (err) {
@@ -188,38 +209,57 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     }
   };
 
+  // Rich ⌘K Command Palette indexing Work, Briefings, Files, Apps, Employees & Charter
   const commandItems = useMemo(() => {
     const base = [
-      { id: "direct-ceo", label: "Direct Executive Lead", hint: "Issue a goal or priority shift", icon: "send" as IconName },
+      { id: "direct-ceo", label: "Direct CEO", hint: "Delegate a goal or priority shift", icon: "send" as IconName },
+      { id: "charter", label: "Charter & Authority Boundaries", hint: "Governing charter & permissions", icon: "sliders" as IconName },
       { id: "connect-app", label: "Connect external app", hint: "Attach a service with live views", icon: "plus" as IconName },
       { id: "pause-toggle", label: isPaused ? "Resume company operations" : "Pause company operations", hint: "Global safety control", icon: "sliders" as IconName },
       { id: "nav:company", label: "Company", hint: "Living organization & executive feed", icon: "home" as IconName },
       { id: "nav:briefings", label: "Briefings", hint: "Executive reports, decisions & channels", icon: "chat" as IconName },
       { id: "nav:work", label: "Work", hint: "Initiatives, approvals & routines", icon: "workflow" as IconName },
       { id: "nav:finance", label: "Finance", hint: "Cash, ledger & AI spend", icon: "chart" as IconName },
-      { id: "nav:repository", label: "Repository", hint: "Company files, diffs & restore", icon: "folder" as IconName },
-      { id: "nav:system", label: "System", hint: "Settings, connected apps & audit log", icon: "sliders" as IconName },
+      { id: "nav:repository", label: "Repository", hint: "Company files, branches & restore", icon: "folder" as IconName },
+      { id: "nav:system", label: "System", hint: "Settings, apps, policies & audit log", icon: "sliders" as IconName },
       { id: "theme", label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`, hint: "Appearance", icon: (appearance === "light" ? "moon" : "sun") as IconName },
     ];
     const empItems = data.agents.map((ag) => ({
       id: `agent:${ag.agent_id}`,
       label: ag.display_name,
-      hint: "Employee desk",
+      hint: ag.status === "retired" ? "Retired employee" : "Employee desk",
       icon: "person" as IconName,
     }));
+    const workCmds = data.workItems.slice(0, 12).map((w) => ({
+      id: `work:${w.work_id}`,
+      label: w.title,
+      hint: `Work · ${w.status.replace(/_/g, " ")}`,
+      icon: "workflow" as IconName,
+    }));
+    const fileCmds = data.repoFiles
+      .filter((f) => f.kind === "file")
+      .slice(0, 12)
+      .map((f) => ({
+        id: `file:${f.path}`,
+        label: f.path,
+        hint: "Repository file",
+        icon: "folder" as IconName,
+      }));
     const appItems = appViewEntries.map((entry) => ({
       id: `app:${entry.connectorName}:${entry.viewId}`,
       label: entry.title,
       hint: `${entry.environment} app`,
       icon: "puzzle" as IconName,
     }));
-    return [...base, ...empItems, ...appItems];
-  }, [appearance, isPaused, data.agents, appViewEntries]);
+    return [...base, ...empItems, ...workCmds, ...fileCmds, ...appItems];
+  }, [appearance, isPaused, data.agents, data.workItems, data.repoFiles, appViewEntries]);
 
   const handleCommandSelect = (id: string) => {
     setPaletteOpen(false);
     if (id === "direct-ceo") {
       openDirectCeo();
+    } else if (id === "charter") {
+      openCharterAuthority();
     } else if (id === "connect-app") {
       openConnectApp();
     } else if (id === "pause-toggle") {
@@ -230,6 +270,10 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       setWorkspace(id.slice(4) as WorkspaceId);
     } else if (id.startsWith("agent:")) {
       openEmployeeDesk(id.slice(6));
+    } else if (id.startsWith("work:")) {
+      openDiffReview(id.slice(5));
+    } else if (id.startsWith("file:")) {
+      openRepoFile(id.slice(5));
     } else if (id.startsWith("app:")) {
       const [, connectorName, viewId] = id.split(":");
       if (connectorName && viewId) openAppView(connectorName, viewId);
@@ -251,8 +295,13 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         ? "Reconnecting"
         : "Offline";
 
-  const activeTitle =
-    workspace === "app" && activeAppView
+  const activeTitle = fullscreenInspector
+    ? fullscreenInspector.kind === "diff"
+      ? "Proposal Review"
+      : fullscreenInspector.kind === "trace"
+        ? "Execution Trace"
+        : "Charter & Authority"
+    : workspace === "app" && activeAppView
       ? appViewEntries.find(
           (e) =>
             e.connectorName === activeAppView.connectorName && e.viewId === activeAppView.viewId,
@@ -260,7 +309,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       : VIEW_LABELS[workspace];
 
   const primaryNav: Array<{ id: WorkspaceId; label: string; icon: IconName; count?: number }> = [
-    { id: "company", label: "Company", icon: "home", count: decisionCount || undefined },
+    { id: "company", label: "Company", icon: "home", count: attentionTotal || undefined },
     { id: "briefings", label: "Briefings", icon: "chat", count: pendingReviewCount || undefined },
     { id: "work", label: "Work", icon: "workflow", count: activeWorkCount || undefined },
   ];
@@ -270,32 +319,82 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     { id: "repository", label: "Repository", icon: "folder" },
   ];
 
+  const companySwitcherPopover = (
+    <Popover
+      label="Switch company"
+      side="bottom"
+      align="start"
+      open={companySwitcherOpen}
+      onOpenChange={setCompanySwitcherOpen}
+      trigger={
+        <Button size="compact" emphasis="quiet">
+          <span className="sd-brand-row">
+            <ProjectMark project="sourdough" size={20} label="" />
+            <Text className="sd-brand-name">{companyDisplayName}</Text>
+            <span className="sd-chevron-hint" aria-hidden="true">
+              ▾
+            </span>
+          </span>
+        </Button>
+      }
+    >
+      <div className="sd-popover-body">
+        <Stack gap={12}>
+          <Text variant="cap">Connected Companies</Text>
+          <Stack gap={4}>
+            {savedCompanies.map((entry) => (
+              <Button
+                key={entry.baseUrl}
+                size="compact"
+                emphasis={entry.baseUrl === baseUrl ? "soft" : "quiet"}
+                onClick={() => {
+                  setCompanySwitcherOpen(false);
+                  void switchCompany(entry.baseUrl);
+                }}
+              >
+                <span className="sd-switcher-item">
+                  <span>{entry.label}</span>
+                  {entry.baseUrl === baseUrl && (
+                    <Badge tone="brand" dot={false}>
+                      Active
+                    </Badge>
+                  )}
+                </span>
+              </Button>
+            ))}
+          </Stack>
+          <Divider />
+          <Button
+            size="compact"
+            emphasis="quiet"
+            onClick={() => {
+              setCompanySwitcherOpen(false);
+              disconnect();
+            }}
+          >
+            + Connect another server
+          </Button>
+        </Stack>
+      </div>
+    </Popover>
+  );
+
   const navigation = (
     <>
       <div className="sd-rail-head">
-        {!isDesktop && (
-          <span className="sd-brand-row">
-            <ProjectMark project="sourdough" size={22} label="" />
-            <Text className="sd-brand-name">{data.status?.instance_id || "Sourdough"}</Text>
-          </span>
-        )}
-        <IconButton
-          icon="search"
-          size="compact"
-          emphasis="quiet"
-          label="Open command palette"
+        {!isDesktop && companySwitcherPopover}
+        <button
+          type="button"
+          className="sd-kbd-pill"
+          aria-label="Open command palette"
           onClick={() => setPaletteOpen(true)}
-        />
+        >
+          <Icon name="search" />
+          <span>⌘K</span>
+        </button>
       </div>
 
-      {isDesktop && (
-        <div className="sd-rail-company-band">
-          <span className="sd-brand-row">
-            <ProjectMark project="sourdough" size={22} label="" />
-            <Text className="sd-brand-name">{data.status?.instance_id || "Sourdough"}</Text>
-          </span>
-        </div>
-      )}
+      {isDesktop && <div className="sd-rail-company-band">{companySwitcherPopover}</div>}
 
       <div className="sd-rail-body">
         <SidebarContent label="Workspace navigation">
@@ -305,7 +404,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 key={item.id}
                 label={item.label}
                 icon={<Icon name={item.icon} />}
-                active={workspace === item.id}
+                active={!fullscreenInspector && workspace === item.id}
                 badge={
                   item.count ? (
                     <span className="sd-nav-count" aria-label={`${item.count} pending`}>
@@ -321,6 +420,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <SidebarGroup label="Apps">
             {appViewEntries.map((entry) => {
               const isCurrent =
+                !fullscreenInspector &&
                 workspace === "app" &&
                 activeAppView?.connectorName === entry.connectorName &&
                 activeAppView?.viewId === entry.viewId;
@@ -331,21 +431,21 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                   icon={<Icon name="puzzle" />}
                   active={isCurrent}
                   badge={
-                    <Inline gap={4} align="center" wrap={false}>
-                      {entry.hasUnknown && (
-                        <span
-                          className="sd-env-dot"
-                          data-env="test"
-                          aria-label="Needs status reconciliation"
-                          title="Unresolved external action needs reconciliation"
-                        />
-                      )}
+                    entry.hasUnknown ? (
+                      <span
+                        className="sd-env-dot"
+                        data-env="test"
+                        aria-label="Needs status reconciliation"
+                        title="Unresolved external action needs reconciliation"
+                      />
+                    ) : entry.environment !== "sandbox" ? (
                       <span
                         className="sd-env-dot"
                         data-env={entry.environment}
                         aria-label={entry.environment}
+                        title={`Environment: ${entry.environment}`}
                       />
-                    </Inline>
+                    ) : undefined
                   }
                   onSelect={() => openAppView(entry.connectorName, entry.viewId)}
                 />
@@ -365,7 +465,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 key={item.id}
                 label={item.label}
                 icon={<Icon name={item.icon} />}
-                active={workspace === item.id}
+                active={!fullscreenInspector && workspace === item.id}
                 onSelect={() => setWorkspace(item.id)}
               />
             ))}
@@ -385,6 +485,14 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               <span className="sd-live-trigger">
                 <span className="sd-live-dot" data-state={liveDotState} aria-hidden="true" />
                 <span>{liveLabel}</span>
+                {attentionTotal > 0 && (
+                  <span className="sd-amber-pill" aria-label={`${attentionTotal} needing attention`}>
+                    {attentionTotal}
+                  </span>
+                )}
+                <span className="sd-chevron-hint" aria-hidden="true">
+                  ▾
+                </span>
               </span>
             </Button>
           }
@@ -392,13 +500,23 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <div className="sd-popover-body">
             <Stack gap={12}>
               <Stack gap={2}>
-                <Text className="sd-label">{data.status?.instance_id || "Sourdough"}</Text>
+                <Text className="sd-label">{companyDisplayName}</Text>
                 <Text variant="help" className="sd-tabular">
                   {baseUrl} · Synced {formatRelativeMs(lastSyncedAt)}
                 </Text>
               </Stack>
               <Divider />
               <Stack gap={6}>
+                <Button
+                  size="compact"
+                  emphasis="quiet"
+                  onClick={() => {
+                    setStatusPopoverOpen(false);
+                    openCharterAuthority();
+                  }}
+                >
+                  Charter &amp; authority boundaries
+                </Button>
                 <Button
                   size="compact"
                   emphasis="quiet"
@@ -485,25 +603,31 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               </span>
               <Text className="sd-topbar-title">{activeTitle}</Text>
               <span className="sd-verdict-strip" aria-label="Company verdict summary">
-                <span className="sd-verdict-sep" aria-hidden="true">·</span>
+                <span className="sd-verdict-sep" aria-hidden="true">
+                  ·
+                </span>
                 <Text variant="help">
                   {activeAgents.length} employee{activeAgents.length === 1 ? "" : "s"}
                 </Text>
                 {decisionCount > 0 && (
                   <>
-                    <span className="sd-verdict-sep" aria-hidden="true">·</span>
+                    <span className="sd-verdict-sep" aria-hidden="true">
+                      ·
+                    </span>
                     <Button
                       size="compact"
                       emphasis="quiet"
                       onClick={() => setWorkspace("briefings")}
                     >
-                      {decisionCount} awaiting approval
+                      {decisionCount} awaiting decision
                     </Button>
                   </>
                 )}
                 {operatingCash && (
                   <>
-                    <span className="sd-verdict-sep" aria-hidden="true">·</span>
+                    <span className="sd-verdict-sep" aria-hidden="true">
+                      ·
+                    </span>
                     <Button
                       size="compact"
                       emphasis="quiet"
@@ -513,7 +637,9 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                     </Button>
                   </>
                 )}
-                <span className="sd-verdict-sep" aria-hidden="true">·</span>
+                <span className="sd-verdict-sep" aria-hidden="true">
+                  ·
+                </span>
                 <Text variant="help">AI {apiSpendLabel}</Text>
               </span>
             </div>
@@ -551,7 +677,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                     </Button>
                   }
                 >
-                  All autonomous employee Shifts and scheduled routines are safely halted until you resume.
+                  All autonomous employees and scheduled routines are safely halted until you resume. Board read-only visibility stays active.
                 </Notice>
               ) : (
                 <Notice
@@ -570,8 +696,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             </div>
           )}
 
-          <main className="sd-stage" data-fill={fillHeight ? "true" : "false"}>
-            {children}
+          <main className="sd-stage" data-fill={!fullscreenInspector && fillHeight ? "true" : "false"}>
+            {fullscreenInspector ? <FullscreenInspectors /> : children}
           </main>
         </div>
       </SidebarLayout>
@@ -580,7 +706,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         title="Command palette"
-        description="Jump to any employee, briefing, app view, or governance action."
+        description="Jump to any employee, work proposal, repository file, app view, or governance action."
       >
         <Command
           presentation="inline"
@@ -601,8 +727,10 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <dd>Open Command Palette</dd>
           <dt>j / k</dt>
           <dd>Move across briefings and decisions</dd>
+          <dt>Enter / a / r</dt>
+          <dd>Inspect diff, approve, or request changes on selected decision</dd>
           <dt>Esc</dt>
-          <dd>Close active sheet or dialog</dd>
+          <dd>Return from fullscreen view or close active sheet</dd>
           <dt>?</dt>
           <dd>Show this keyboard guide</dd>
         </dl>
@@ -615,7 +743,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         whatChanges={
           isPaused
             ? "Autonomous employees resume scheduled routines and queued work immediately."
-            : "Halts active Shifts, prevents new autonomous runs, and holds outbound actions immediately."
+            : "Halts active autonomous runs and holds outbound actions immediately."
         }
         whatStaysUntouched="Published /repo history, financial ledger entries, and Board read-only access remain completely intact."
         confirmLabel={isPaused ? "Resume company" : "Pause company"}

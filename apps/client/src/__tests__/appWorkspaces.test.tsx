@@ -12,10 +12,13 @@ function jsonResponse(body: unknown, status = 200): Response {
 function makeSeededFetch(options?: {
   bootstrapped?: boolean;
   configConflict?: boolean;
+  approveConflict?: boolean;
   sseUnauthorized?: boolean;
   paused?: boolean;
+  sseEvents?: Array<{ id: number; event: string; data: Record<string, unknown> }>;
 }) {
   let bootstrapped = options?.bootstrapped ?? true;
+  let ackAtNs: number | null = null;
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith("/healthz")) return jsonResponse({ ok: true, service: "sourdough-server" });
@@ -29,6 +32,101 @@ function makeSeededFetch(options?: {
         repo_error: null,
       });
     }
+    if (url.endsWith("/v1/admin/overview")) {
+      return jsonResponse({
+        instance_id: "sourdough-main",
+        company_name: "Acme Autonomous Co",
+        agent_count: bootstrapped ? 2 : 0,
+        active_agents: bootstrapped ? 2 : 0,
+        running_shifts: 0,
+        pending_board_decisions: bootstrapped ? 1 : 0,
+        exception_count: 0,
+        unknown_outbox_count: 0,
+        escalation_branches_count: 0,
+        dead_letter_count: 0,
+        blocked_work_count: 0,
+        active_pauses: options?.paused ? ["company:all"] : [],
+        next_scheduled_wake_ns: null,
+        last_run_at_ns: Date.now() * 1_000_000,
+      });
+    }
+    if (url.endsWith("/v1/admin/digest")) {
+      return jsonResponse({
+        ack_at_ns: ackAtNs,
+        work_completed: 2,
+        shifts_completed: 4,
+        shifts_failed: 0,
+        new_briefings: 1,
+        new_decisions: 1,
+        new_exceptions: 0,
+        ledger_posts: 1,
+        last_run_at_ns: Date.now() * 1_000_000,
+      });
+    }
+    if (url.endsWith("/v1/admin/board/ack") && init?.method === "POST") {
+      ackAtNs = Date.now() * 1_000_000;
+      return jsonResponse({ ack_at_ns: ackAtNs });
+    }
+    if (url.includes("/v1/admin/work/") && url.endsWith("/approve") && init?.method === "POST") {
+      if (options?.approveConflict) {
+        return jsonResponse(
+          {
+            code: "merge_conflict",
+            detail: "Branch work/q1-cadence conflicts with main.",
+            hint: "Send back to Executive Lead to rebase onto main.",
+          },
+          409,
+        );
+      }
+      return jsonResponse({
+        work_id: "w-1",
+        status: "done",
+        merged_branch: "work/q1-cadence",
+        unblocked_work_ids: ["w-2"],
+      });
+    }
+    if (url.includes("/v1/admin/briefings")) {
+      return jsonResponse({
+        briefings: [
+          {
+            message_id: 1,
+            channel_id: "ch-gen",
+            channel_name: "general",
+            sender_id: "agent:ceo",
+            body: "Charter reviewed and initial operating plan ready in CHARTER.md.",
+            mentions: [],
+            links: [],
+            created_at_ns: Date.now() * 1_000_000,
+            replies: [],
+          },
+        ],
+        next_cursor: null,
+      });
+    }
+    if (url.includes("/v1/admin/inbox")) {
+      return jsonResponse({ items: [] });
+    }
+    if (url.includes("/v1/admin/repos/branches")) {
+      return jsonResponse({
+        prefix: "",
+        branches: [
+          {
+            name: "work/q1-cadence",
+            kind: "work",
+            sha: "abc1234def5678",
+            subject: "Draft Q1 cadence",
+            committed_at_ns: Date.now() * 1_000_000,
+          },
+        ],
+      });
+    }
+    if (url.includes("/v1/admin/repos/diff")) {
+      return jsonResponse({
+        base: "main",
+        head: "work/q1-cadence",
+        diff: "diff --git a/CHARTER.md b/CHARTER.md\n@@ -1 +1,2 @@\n # Charter\n+Weekly executive cadence\n",
+      });
+    }
     if (url.endsWith("/v1/admin/bootstrap")) {
       bootstrapped = true;
       return jsonResponse({ agents_created: 2, accounts_created: 7 });
@@ -37,9 +135,18 @@ function makeSeededFetch(options?: {
       if (options?.sseUnauthorized) {
         return jsonResponse({ detail: "Unauthorized" }, 401);
       }
+      const events = options?.sseEvents ?? [];
       const body = new ReadableStream({
         start(c) {
           c.enqueue(new TextEncoder().encode(": heartbeat\n\n"));
+          if (events.length > 0) {
+            setTimeout(() => {
+              for (const ev of events) {
+                const payload = `id: ${ev.id}\nevent: ${ev.event}\ndata: ${JSON.stringify(ev.data)}\n\n`;
+                c.enqueue(new TextEncoder().encode(payload));
+              }
+            }, 30);
+          }
         },
       });
       return new Response(body, { status: 200 });
@@ -51,15 +158,34 @@ function makeSeededFetch(options?: {
           409,
         );
       }
-      return jsonResponse({ ok: true });
+      return jsonResponse({
+        config: { company: { name: "sourdough-main", max_parallel_agents: 4 } },
+        base_hash: "hash-v2",
+      });
     }
     if (url.endsWith("/v1/admin/config")) {
       return jsonResponse({
         config: { company: { name: "sourdough-main", max_parallel_agents: 4 } },
         base_hash: "hash-v1",
-        json_schema: {},
+        json_schema: {
+          type: "object",
+          $defs: {
+            CompanySettings: {
+              type: "object",
+              properties: {
+                name: { type: "string", title: "Company Name" },
+                max_parallel_agents: { type: "integer", title: "Max Parallel Agents" },
+              },
+            },
+          },
+          properties: {
+            company: { $ref: "#/$defs/CompanySettings", title: "Company" },
+          },
+        },
         env_overrides: {},
-        backend_health: {},
+        backend_health: {
+          repo_store: { ok: true, backend: "local", detail: null },
+        },
       });
     }
     if (url.includes("/v1/admin/connectors/catalog")) {
@@ -114,10 +240,13 @@ function makeSeededFetch(options?: {
       return jsonResponse({ commits: [] });
     }
     if (url.includes("/v1/admin/shifts")) {
-      return jsonResponse({ shifts: [] });
+      return jsonResponse({ shifts: [], next_cursor: null });
     }
     if (url.endsWith("/v1/admin/actions/call")) {
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as { action: string };
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+        action: string;
+        args?: Record<string, unknown>;
+      };
       if (parsed.action === "agent.list") {
         return jsonResponse({
           ok: true,
@@ -177,6 +306,24 @@ function makeSeededFetch(options?: {
           },
         });
       }
+      if (parsed.action === "work.get") {
+        return jsonResponse({
+          ok: true,
+          action: "work.get",
+          data: {
+            work_id: "w-1",
+            title: "Publish Q1 operating cadence",
+            status: "in_review",
+            priority: 1,
+            assignee_id: "ceo",
+            reviewer_id: "board:owner",
+            version: 1,
+            links: ["work/q1-cadence"],
+            description: "Draft weekly executive review rhythm.",
+            dependents: ["w-2"],
+          },
+        });
+      }
       if (parsed.action === "work.list") {
         return jsonResponse({
           ok: true,
@@ -193,6 +340,7 @@ function makeSeededFetch(options?: {
                 version: 1,
                 links: ["work/q1-cadence"],
                 description: "Draft weekly executive review rhythm.",
+                dependents: ["w-2"],
               },
               {
                 work_id: "w-peer-bare",
@@ -215,6 +363,48 @@ function makeSeededFetch(options?: {
                 description: "Internal review with agent prefix.",
               },
             ],
+            next_cursor: null,
+          },
+        });
+      }
+      if (parsed.action === "policy.list") {
+        if (parsed.args?.mode === "bindings") {
+          return jsonResponse({
+            ok: true,
+            action: "policy.list",
+            data: {
+              bindings: [
+                {
+                  binding_id: "b-1",
+                  subject_type: "agent",
+                  subject_id: "ceo",
+                  policy_id: "pol-exec",
+                  policy_name: "executive-default",
+                  effect: "grant",
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          action: "policy.list",
+          data: {
+            policies: [
+              {
+                policy_id: "pol-exec",
+                name: "executive-default",
+                effect: "grant",
+                description: "Default executive authority",
+                statements: [
+                  {
+                    action: "work.*",
+                    resource: "*",
+                    effect: "allow",
+                  },
+                ],
+              },
+            ],
           },
         });
       }
@@ -224,7 +414,7 @@ function makeSeededFetch(options?: {
   });
 }
 
-describe("Sourdough Board Client v2 workflows", () => {
+describe("Sourdough Board Client v3 production workflows", () => {
   it("renders Day-0 Founding Wizard when agent_count == 0 and lands on Living Organization", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: false }));
 
@@ -244,7 +434,7 @@ describe("Sourdough Board Client v2 workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("displays Living Org, inline decision card, first-class external App, and Pause confirmation", async () => {
+  it("displays Living Org, pinned external App outcome, inline decision card, and Pause confirmation", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
 
     render(<App />);
@@ -259,6 +449,11 @@ describe("Sourdough Board Client v2 workflows", () => {
     expect(screen.getByText("Needs approval")).toBeInTheDocument();
     expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
 
+    // Pinned external App metric renders in top continuity strip
+    await waitFor(() => {
+      expect(screen.getByText("Active Releases")).toBeInTheDocument();
+    });
+
     // First-class App view appears directly in sidebar navigation
     fireEvent.click(screen.getByRole("button", { name: /deploy/i, hidden: true }));
     await waitFor(() => {
@@ -270,12 +465,12 @@ describe("Sourdough Board Client v2 workflows", () => {
     await waitFor(() => {
       expect(screen.getByText("Pause all autonomous operations?")).toBeInTheDocument();
     });
-    expect(screen.getByText("What changes")).toBeInTheDocument();
-    expect(screen.getByText("Stays untouched")).toBeInTheDocument();
+    expect(screen.getAllByText("What changes").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Stays untouched").length).toBeGreaterThanOrEqual(1);
     vi.unstubAllGlobals();
   });
 
-  it("handles CAS 409 conflict cleanly on System Settings", async () => {
+  it("handles CAS 409 conflict cleanly on System Settings with recursive schema form", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true, configConflict: true }));
 
     render(<App />);
@@ -284,7 +479,7 @@ describe("Sourdough Board Client v2 workflows", () => {
       expect(screen.getByText("Living Organization")).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Live", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Live/i, hidden: true }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /System settings/i })).toBeInTheDocument();
     });
@@ -293,39 +488,142 @@ describe("Sourdough Board Client v2 workflows", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Save settings" })).toBeInTheDocument();
     });
+    // Edit a nested field rendered via recursive $defs/$ref resolution
+    const companyNameInput = screen.getByLabelText("Company Name");
+    fireEvent.change(companyNameInput, { target: { value: "Acme Renamed" } });
+
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
 
     await waitFor(() => {
-      expect(screen.getByText("Settings changed while editing")).toBeInTheDocument();
+      expect(screen.getByText(/Settings changed while editing/i)).toBeInTheDocument();
     });
+    expect(screen.getByText("Your Unsaved Draft")).toBeInTheDocument();
+    expect(screen.getByText(/Server Latest/i)).toBeInTheDocument();
     vi.unstubAllGlobals();
   });
 
-  it("publishes work/ branch via company.publish before marking proposal approved", async () => {
+  it("approves proposal atomically via POST /v1/admin/work/{id}/approve", async () => {
     const fetchMock = makeSeededFetch({ bootstrapped: true });
     vi.stubGlobal("fetch", fetchMock);
 
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Merge & Approve" })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    fireEvent.click(screen.getByRole("button", { name: "Merge & Approve" }));
 
     await waitFor(() => {
-      const actionCalls = fetchMock.mock.calls
+      const approveCalls = fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          String(url).endsWith("/v1/admin/work/w-1/approve") && init?.method === "POST",
+      );
+      expect(approveCalls.length).toBe(1);
+      const payload = JSON.parse(String(approveCalls[0][1]?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      expect(payload).toMatchObject({ expected_version: 1 });
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("surfaces 409 merge conflict recovery button to send branch back for rebase", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true, approveConflict: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Merge & Approve" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Merge & Approve" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Merge conflict with main")).toBeInTheDocument();
+    });
+
+    const rebaseBtn = screen.getByRole("button", {
+      name: /Send back to Executive Lead to rebase/i,
+    });
+    fireEvent.click(rebaseBtn);
+
+    await waitFor(() => {
+      const updateCalls = fetchMock.mock.calls
         .filter(([url]) => String(url).endsWith("/v1/admin/actions/call"))
-        .map(([, init]) => JSON.parse(String(init?.body ?? "{}")) as { action: string; args?: Record<string, unknown> });
-      const publishIdx = actionCalls.findIndex((c) => c.action === "company.publish");
-      const updateIdx = actionCalls.findIndex((c) => c.action === "work.update");
-      expect(publishIdx).toBeGreaterThan(-1);
-      expect(updateIdx).toBeGreaterThan(publishIdx);
-      expect(actionCalls[publishIdx].args).toMatchObject({
-        mode: "merge",
-        branch: "work/q1-cadence",
+        .map(
+          ([, init]) =>
+            JSON.parse(String(init?.body ?? "{}")) as {
+              action: string;
+              args?: Record<string, unknown>;
+            },
+        )
+        .filter((c) => c.action === "work.update");
+      expect(updateCalls.length).toBe(1);
+      expect(updateCalls[0].args).toMatchObject({
         work_id: "w-1",
+        status: "open",
       });
+      expect(String(updateCalls[0].args?.review_feedback ?? "").toLowerCase()).toContain("rebase");
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("acknowledges digest only on explicit Board click (never auto-acking on load)", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Acknowledge" })).toBeInTheDocument();
+    });
+
+    // Must never auto-acknowledge on page load
+    const ackCallsBefore = fetchMock.mock.calls.filter(([url]) =>
+      String(url).endsWith("/v1/admin/board/ack"),
+    );
+    expect(ackCallsBefore.length).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Acknowledge" }));
+
+    await waitFor(() => {
+      const ackCallsAfter = fetchMock.mock.calls.filter(
+        ([url, init]) => String(url).endsWith("/v1/admin/board/ack") && init?.method === "POST",
+      );
+      expect(ackCallsAfter.length).toBe(1);
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("opens full-width Proposal Diff Review and Charter & Authority views with Breadcrumb return", async () => {
+    vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Review diff" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Review diff" }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Unified Git diff" })).toBeInTheDocument();
+    });
+    expect(screen.getByText(/Weekly executive cadence/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await waitFor(() => {
+      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Charter & Boundaries" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Propose Charter Amendment/i }),
+      ).toBeInTheDocument();
     });
     vi.unstubAllGlobals();
   });
@@ -337,14 +635,14 @@ describe("Sourdough Board Client v2 workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "CHARTER.md" })).toBeInTheDocument();
     });
 
-    // Click deliverable chip on Executive Lead card to deep-link into Repository
+    // Click artifact chip on briefing card to deep-link into Repository
     fireEvent.click(screen.getByRole("button", { name: "CHARTER.md" }));
 
     await waitFor(() => {
-      expect(screen.getByText("# Contents of CHARTER.md")).toBeInTheDocument();
+      expect(screen.getByText("Contents of CHARTER.md")).toBeInTheDocument();
     });
 
     const initialReads = fetchMock.mock.calls.filter(([url]) =>
@@ -353,9 +651,9 @@ describe("Sourdough Board Client v2 workflows", () => {
     expect(initialReads).toBe(1);
 
     // Selecting a second file sticks and does not get overridden by the consumed deep link
-    fireEvent.click(screen.getByRole("button", { name: /agents\/ceo\/AGENTS\.md/i }));
+    fireEvent.click(screen.getByRole("button", { name: /AGENTS\.md/i }));
     await waitFor(() => {
-      expect(screen.getByText("# Contents of agents/ceo/AGENTS.md")).toBeInTheDocument();
+      expect(screen.getByText("Contents of agents/ceo/AGENTS.md")).toBeInTheDocument();
     });
 
     const readsAfterSwitch = fetchMock.mock.calls.filter(([url]) =>
@@ -365,29 +663,29 @@ describe("Sourdough Board Client v2 workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("filters internal peer reviews out of Needs Your Decision and gates connector removal behind confirmation", async () => {
+  it("filters internal peer reviews out of Exceptions & Decisions and gates connector removal behind confirmation", async () => {
     const fetchMock = makeSeededFetch({ bootstrapped: true });
     vi.stubGlobal("fetch", fetchMock);
 
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Needs Your Decision (1)")).toBeInTheDocument();
+      expect(screen.getByText("Exceptions & Needs Your Decision (1)")).toBeInTheDocument();
     });
     expect(screen.queryByRole("heading", { name: "Internal Finance peer check" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Internal prefixed peer check" })).not.toBeInTheDocument();
 
     // Open System -> Connected Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
-    fireEvent.click(screen.getByRole("button", { name: "Live", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Live/i, hidden: true }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /System settings/i })).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole("button", { name: /System settings/i }));
 
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Connected Apps & Outbox" })).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: "Apps & Outbox" })).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Connected Apps & Outbox" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Apps & Outbox" }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
@@ -401,6 +699,73 @@ describe("Sourdough Board Client v2 workflows", () => {
       ([url, init]) => String(url).includes("/v1/admin/connectors/deploy") && init?.method === "DELETE",
     );
     expect(deleteCalls.length).toBe(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("gates non-CEO specialist steering behind Emergency Board override", async () => {
+    vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Finance & Accounting/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Finance & Accounting/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Direct" })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Direct" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Emergency Board override/i)).toBeInTheDocument();
+    });
+    vi.unstubAllGlobals();
+  });
+
+  it("performs topic-scoped SSE refresh without firing unrelated ledger or audit queries", async () => {
+    const fetchMock = makeSeededFetch({
+      bootstrapped: true,
+      sseEvents: [
+        {
+          id: 42,
+          event: "work.updated",
+          data: {
+            event_id: 42,
+            event_type: "work.updated",
+            actor_id: "agent:ceo",
+            subject_id: "w-1",
+            occurred_at_ns: Date.now() * 1_000_000,
+          },
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+    });
+
+    const countAction = (name: string) =>
+      fetchMock.mock.calls.filter(([url, init]) => {
+        if (!String(url).endsWith("/v1/admin/actions/call")) return false;
+        const body = JSON.parse(String(init?.body ?? "{}")) as { action?: string };
+        return body.action === name;
+      }).length;
+
+    await waitFor(
+      () => {
+        // work.updated triggers a second work.list call via topic-scoped invalidation
+        expect(countAction("work.list")).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 2000 },
+    );
+
+    // Unrelated domains must NOT be refetched by a work.updated SSE event
+    expect(countAction("ledger.accounts")).toBe(1);
+    expect(countAction("audit.list")).toBe(1);
     vi.unstubAllGlobals();
   });
 
