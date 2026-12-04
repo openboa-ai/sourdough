@@ -89,9 +89,10 @@ def evaluate_access(
     bindings: Sequence[ResolvedBinding],
     *,
     company_denied_actions: Sequence[str] = (),
+    allow_live_connectors: bool = False,
     now_ns: int,
 ) -> AccessDecision:
-    """Pure 5-step authorization evaluator (REQ-AUTH-01..03): zero I/O, zero wall-clock."""
+    """Pure 5-step authorization evaluator (REQ-AUTH-01..03, REQ-CON-03): zero I/O, zero clock."""
     active = [
         rb
         for rb in bindings
@@ -100,6 +101,13 @@ def evaluate_access(
     ]
     if any(action_matches(pat, req.action) for pat in company_denied_actions):
         return AccessDecision(allowed=False, reason_code="company_guardrail_deny")
+    if (
+        not allow_live_connectors
+        and req.action.startswith("connector.")
+        and req.action != "connector.list"
+        and req.context.get("env") == "live"
+    ):
+        return AccessDecision(allowed=False, reason_code="company_guardrail_live_denied")
     deny_hit = _first_match(active, req, effect="deny")
     if deny_hit is not None:
         return AccessDecision(False, "explicit_deny", deny_hit[0], deny_hit[1])

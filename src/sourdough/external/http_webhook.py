@@ -24,7 +24,11 @@ from sourdough.foundation.contracts.connector import (
     NormalizedInboundEvent,
     OAuthConfig,
     RawWebhookRequest,
+    ReconcileConfirmedFailed,
+    ReconcileConfirmedSucceeded,
+    ReconcileNotFound,
     ReconcileOutcome,
+    ReconcileStillPending,
     ReconcileUnsupported,
 )
 from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
@@ -46,7 +50,41 @@ class HttpWebhookConfig(BaseModel):
     timestamp_header: str = "x-timestamp"
     replay_window_seconds: int = Field(default=300, ge=1, le=3600)
     health_url: str | None = None
+    reconcile_url: str | None = None
     outbound_actions: dict[str, OutboundJsonAction] = Field(default_factory=dict)
+
+
+_URL_SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
+
+
+def _encode_query_value(value: str) -> str:
+    return "".join(chr(b) if b in _URL_SAFE_BYTES else f"%{b:02X}" for b in value.encode("utf-8"))
+
+
+def _parse_reconcile_body(status_code: int, raw: bytes) -> ReconcileOutcome:
+    if status_code == 404:
+        return ReconcileNotFound()
+    if status_code >= 500:
+        return ReconcileStillPending()
+    if status_code >= 400:
+        return ReconcileConfirmedFailed(
+            error_code=f"http_{status_code}",
+            message=raw.decode("utf-8", errors="replace")[:200],
+        )
+    body: Any = json.loads(raw.decode("utf-8")) if raw else {}
+    data = body if isinstance(body, dict) else {"value": body}
+    state = str(data.get("status", "succeeded")).lower()
+    if state == "not_found":
+        return ReconcileNotFound()
+    if state == "failed":
+        return ReconcileConfirmedFailed(message=str(data.get("error", "")))
+    if state in {"pending", "processing"}:
+        return ReconcileStillPending()
+    ext_ref = data.get("external_ref") or data.get("order_id") or data.get("id")
+    return ReconcileConfirmedSucceeded(
+        data=data,
+        external_ref_id=str(ext_ref) if isinstance(ext_ref, str) and ext_ref else None,
+    )
 
 
 class HttpWebhookAdapter:
@@ -54,7 +92,10 @@ class HttpWebhookAdapter:
 
     adapter_type = "http_webhook"
     capabilities = ConnectorCapabilities(
-        supports_outbound=True, supports_webhook_inbound=True, supports_idempotency_key=True
+        supports_outbound=True,
+        supports_webhook_inbound=True,
+        supports_idempotency_key=True,
+        supports_reconcile=True,
     )
 
     def config_schema(self) -> type[BaseModel]:
@@ -142,8 +183,21 @@ class HttpWebhookAdapter:
     async def reconcile(
         self, config: BaseModel, idempotency_key: str, *, http: HttpClient, auth: AuthContext | None
     ) -> ReconcileOutcome:
-        del config, idempotency_key, http, auth
-        return ReconcileUnsupported(reason="HttpWebhookAdapter does not implement reconcile().")
+        assert isinstance(config, HttpWebhookConfig)
+        if not config.reconcile_url:
+            return ReconcileUnsupported(
+                reason="HttpWebhookAdapter requires reconcile_url to reconcile outbox records."
+            )
+        sep = "&" if "?" in config.reconcile_url else "?"
+        url = f"{config.reconcile_url}{sep}idempotency_key={_encode_query_value(idempotency_key)}"
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if auth is not None:
+            auth.apply_outbound_headers(headers)
+        try:
+            resp = await http.request("GET", url, headers=headers, timeout_seconds=10.0)
+        except TimeoutError:
+            return ReconcileStillPending()
+        return _parse_reconcile_body(resp.status_code, resp.body)
 
     async def parse_webhook(
         self, config: BaseModel, raw_request: RawWebhookRequest, *, webhook_auth: AuthContext | None

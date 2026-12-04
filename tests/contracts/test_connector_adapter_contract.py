@@ -31,6 +31,9 @@ from sourdough.foundation.contracts.connector import (
     InvokeSucceeded,
     InvokeUnknown,
     RawWebhookRequest,
+    ReconcileConfirmedSucceeded,
+    ReconcileNotFound,
+    ReconcileUnsupported,
 )
 from sourdough.foundation.errors import PreconditionFailedError, UnauthorizedError
 from sourdough.runtime.secrets import EnvSecretStore
@@ -225,3 +228,22 @@ def test_discover_connector_adapters_includes_builtins() -> None:
     found = discover_connector_adapters()
     assert "http_webhook" in found
     assert "mcp" in found
+
+
+async def test_http_webhook_adapter_reconcile_query_and_unsupported() -> None:
+    adapter = HttpWebhookAdapter()
+    http = _make_mock_http(
+        lambda req: (
+            httpx.Response(200, json={"status": "succeeded", "external_ref": "fill_9"})
+            if "idempotency_key=ik-ok" in str(req.url)
+            else httpx.Response(404, json={"status": "not_found"})
+        )
+    )
+    unsup = await adapter.reconcile(HttpWebhookConfig(), "ik-ok", http=http, auth=None)
+    assert isinstance(unsup, ReconcileUnsupported)
+
+    cfg = HttpWebhookConfig(reconcile_url="https://api.vendor.test/v1/reconcile")
+    ok = await adapter.reconcile(cfg, "ik-ok", http=http, auth=None)
+    assert isinstance(ok, ReconcileConfirmedSucceeded) and ok.external_ref_id == "fill_9"
+    missing = await adapter.reconcile(cfg, "ik-missing", http=http, auth=None)
+    assert isinstance(missing, ReconcileNotFound)

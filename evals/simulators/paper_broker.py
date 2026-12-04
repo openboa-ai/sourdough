@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 _REF_PRICES_MINOR: dict[str, int] = {
     "AAPL": 150_000_000,  # $150.00 (minor_exponent = 6)
@@ -42,6 +43,7 @@ class PaperBrokerState:
     orders_by_idem: dict[str, dict[str, Any]] = field(default_factory=dict)
     fills: list[dict[str, Any]] = field(default_factory=list)
     webhook_deliveries: list[dict[str, Any]] = field(default_factory=list)
+    fail_response_once_keys: set[str] = field(default_factory=set)
     seq: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -96,9 +98,17 @@ class PaperBrokerState:
             self.fills.append(fill)
             if idempotency_key:
                 self.orders_by_idem[idempotency_key] = fill
+            drop_response = idempotency_key in self.fail_response_once_keys
+            if drop_response:
+                self.fail_response_once_keys.discard(idempotency_key)
 
         if self.webhook_url and self.webhook_secret:
             self._deliver_settlement_webhook_async(fill)
+        if drop_response:
+            return 504, {
+                "error": "gateway_timeout_after_commit",
+                "idempotency_key": idempotency_key,
+            }
         return 201, fill
 
     def _deliver_settlement_webhook_async(self, fill: dict[str, Any]) -> None:
@@ -206,6 +216,16 @@ class _PaperBrokerHandler(http.server.BaseHTTPRequestHandler):
                         "webhook_deliveries": list(self.state.webhook_deliveries),
                     },
                 )
+            return
+        parsed_url = urlparse(self.path)
+        if parsed_url.path == "/v1/reconcile":
+            key = (parse_qs(parsed_url.query).get("idempotency_key") or [""])[0]
+            with self.state.lock:
+                found = self.state.orders_by_idem.get(key)
+            if found is None:
+                self._send_json(404, {"status": "not_found", "idempotency_key": key})
+                return
+            self._send_json(200, {**found, "status": "succeeded"})
             return
         self._send_json(404, {"error": "not_found"})
 
