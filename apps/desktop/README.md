@@ -13,7 +13,7 @@ Opening or closing the desktop window never starts, pauses, or stops the autonom
 - **Pinned WebView origins (`app.zon` + `src/main.zig`)**: `zero://app`, `zero://inline`, and local Vite HMR (`http://127.0.0.1:5173`).
 - **External navigation**: denied by default (`external_links.action = "deny"`).
 - **Minimal capabilities**: `capabilities = .{ "webview" }`, `permissions = .{}`, `web_engine = "system"`.
-- **Window persistence**: `restore_state = true` restores desktop window size and position across launches.
+- **Native unified chrome**: `titlebar = "hidden_inset_tall"` (`52pt` unified macOS toolbar height with vertically centered traffic lights) and `restore_state = true` across launches.
 
 ## Build, Test & Run
 

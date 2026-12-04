@@ -1,5 +1,6 @@
 import type { AgentVariant } from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
+import type { AgentItem, WorkItem } from "../api/types";
 
 const FAMILY_VARIANTS = Object.keys(getAgentFamily().variants) as AgentVariant[];
 
@@ -14,12 +15,102 @@ export function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
   return FAMILY_VARIANTS[hash % FAMILY_VARIANTS.length] ?? "Kai";
 }
 
+export function isDesktopWebView(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.location.origin.startsWith("zero://")) return true;
+  return new URLSearchParams(window.location.search).get("desktop") === "1";
+}
+
+export function humanActorName(actorId: string | null | undefined, agents: readonly AgentItem[]): string {
+  if (!actorId) return "Unassigned";
+  if (actorId === "board:owner" || actorId === "board" || actorId.startsWith("board:")) {
+    return "Board Chairman";
+  }
+  const normalized = actorId.startsWith("agent:") ? actorId.slice("agent:".length) : actorId;
+  const matched = agents.find((a) => a.agent_id === normalized);
+  if (matched) return matched.display_name;
+  return normalized
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function isBoardActor(actorId?: string | null): boolean {
+  return Boolean(actorId && (actorId === "board" || actorId.startsWith("board:")));
+}
+
+export function cleanBriefingCopy(raw: string): string {
+  return raw
+    .replace(/^(?:@[a-z0-9_-]+\s+)+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function humanWorkStatus(status: WorkItem["status"]): {
+  label: string;
+  tone: "warning" | "brand" | "danger" | "success" | "neutral";
+} {
+  switch (status) {
+    case "in_review":
+      return { label: "Needs approval", tone: "warning" };
+    case "in_progress":
+      return { label: "In progress", tone: "brand" };
+    case "blocked":
+      return { label: "Blocked", tone: "danger" };
+    case "done":
+      return { label: "Completed", tone: "success" };
+    case "cancelled":
+      return { label: "Cancelled", tone: "neutral" };
+    default:
+      return { label: "Queued", tone: "neutral" };
+  }
+}
+
+export function humanShiftStatus(status: string): {
+  label: string;
+  tone: "brand" | "success" | "danger" | "warning" | "neutral";
+} {
+  switch (status) {
+    case "running":
+      return { label: "Working", tone: "brand" };
+    case "succeeded":
+      return { label: "Completed", tone: "success" };
+    case "failed":
+    case "timed_out":
+      return { label: "Failed", tone: "danger" };
+    case "cancelled":
+    case "paused":
+      return { label: "Paused", tone: "warning" };
+    default:
+      return { label: status.replace(/_/g, " "), tone: "neutral" };
+  }
+}
+
+export function humanCron(cronExpr?: string | null): string {
+  if (!cronExpr) return "One-time schedule";
+  const parts = cronExpr.trim().split(/\s+/);
+  if (parts.length !== 5) return cronExpr;
+  const [min, hour, dom, mon, dow] = parts;
+  const pad = (v: string) => v.padStart(2, "0");
+  if (dom === "*" && mon === "*" && dow === "*" && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
+    return `Every day at ${pad(hour)}:${pad(min)}`;
+  }
+  const days = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
+  if (dom === "*" && mon === "*" && /^\d+$/.test(dow) && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
+    const dayLabel = days[Number(dow) % 7] ?? `Day ${dow}`;
+    return `${dayLabel} at ${pad(hour)}:${pad(min)}`;
+  }
+  if (min.startsWith("*/") && hour === "*") {
+    return `Every ${min.slice(2)} minutes`;
+  }
+  return cronExpr;
+}
+
 export function formatNsTime(ns?: number | null): string {
   if (!ns || !Number.isFinite(ns)) return "—";
   const ms = Math.floor(ns / 1_000_000);
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 export function formatNsDateTime(ns?: number | null): string {
@@ -33,6 +124,23 @@ export function formatNsDateTime(ns?: number | null): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+export function formatRelativeMs(timestampMs?: number | null): string {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return "Just now";
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestampMs) / 1000));
+  if (diffSec < 15) return "Just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return `${Math.floor(diffHr / 24)}d ago`;
+}
+
+export function formatRelativeNs(ns?: number | null): string {
+  if (!ns || !Number.isFinite(ns)) return "—";
+  return formatRelativeMs(Math.floor(ns / 1_000_000));
 }
 
 export function formatMinorAmount(
@@ -49,8 +157,36 @@ export function formatMinorAmount(
   return `${currency} ${formatted}`;
 }
 
+export function splitMinorAmount(
+  minor: number,
+  currency = "USD",
+  minorExponent = 6,
+): { currency: string; whole: string; decimals: string } {
+  const scale = 10 ** Math.max(0, Math.min(9, minorExponent));
+  const major = minor / scale;
+  const formatted = major.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: Math.min(4, Math.max(2, minorExponent)),
+  });
+  const dotIdx = formatted.indexOf(".");
+  if (dotIdx === -1) {
+    return { currency, whole: formatted, decimals: ".00" };
+  }
+  return {
+    currency,
+    whole: formatted.slice(0, dotIdx),
+    decimals: formatted.slice(dotIdx),
+  };
+}
+
 export function formatTokenCount(count: number): string {
   return count.toLocaleString();
+}
+
+export function extractRepoPaths(text: string): string[] {
+  const matches = text.match(/(?:\/repo\/)?[A-Za-z0-9._/-]+\.(?:md|yaml|yml|json|py|ts|tsx|csv)/g) ?? [];
+  const cleaned = matches.map((m) => (m.startsWith("/repo/") ? m.slice("/repo/".length) : m));
+  return Array.from(new Set(cleaned)).slice(0, 3);
 }
 
 export function encodeUtf8Base64(text: string): string {

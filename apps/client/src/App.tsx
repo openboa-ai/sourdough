@@ -1,45 +1,77 @@
-import { Yogurt } from "@openboa/yogurt/yogurt";
+import { useState } from "react";
+import { Button, Yogurt } from "@openboa/yogurt";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
 import { FoundingWizard } from "./components/FoundingWizard";
 import { CompanyProvider, useCompany } from "./state/companyStore";
-import { ChannelsWorkspace } from "./workspaces/ChannelsWorkspace";
-import { ConnectorsSettingsWorkspace } from "./workspaces/ConnectorsSettingsWorkspace";
+import { BriefingsWorkspace } from "./workspaces/BriefingsWorkspace";
+import { CompanyWorkspace } from "./workspaces/CompanyWorkspace";
+import { ExternalAppWorkspace } from "./workspaces/ExternalAppWorkspace";
 import { FinanceWorkspace } from "./workspaces/FinanceWorkspace";
-import { OverviewWorkspace } from "./workspaces/OverviewWorkspace";
-import { TeamRepoWorkspace } from "./workspaces/TeamRepoWorkspace";
+import { RepositoryWorkspace } from "./workspaces/RepositoryWorkspace";
+import { SystemWorkspace } from "./workspaces/SystemWorkspace";
 import { WorkWorkspace } from "./workspaces/WorkWorkspace";
 
-function ActiveWorkspace() {
-  const { workspace } = useCompany();
-  switch (workspace) {
-    case "channels":
-      return <ChannelsWorkspace />;
-    case "work":
-      return <WorkWorkspace />;
-    case "team":
-      return <TeamRepoWorkspace />;
-    case "finance":
-      return <FinanceWorkspace />;
-    case "connectors":
-      return <ConnectorsSettingsWorkspace />;
-    default:
-      return <OverviewWorkspace />;
-  }
-}
+function RoutedClient() {
+  const { appearance, connected, workspace, data, openDirectCeo, openConnectApp } = useCompany();
+  const [workCreateOpen, setWorkCreateOpen] = useState(false);
 
-function BoardClientRoot() {
-  const { appearance, connected, data } = useCompany();
+  const needsFounding = connected && data.status !== null && data.status.agent_count === 0;
+
+  let content = <CompanyWorkspace />;
+  let topbarAction = (
+    <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
+      Direct CEO
+    </Button>
+  );
+  let fillHeight = false;
+
+  if (workspace === "briefings") {
+    content = <BriefingsWorkspace />;
+    topbarAction = (
+      <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
+        New directive
+      </Button>
+    );
+  } else if (workspace === "work") {
+    content = (
+      <WorkWorkspace createOpen={workCreateOpen} onCreateOpenChange={setWorkCreateOpen} />
+    );
+    topbarAction = (
+      <Button
+        size="compact"
+        emphasis="filled"
+        tone="brand"
+        onClick={() => setWorkCreateOpen(true)}
+      >
+        New work
+      </Button>
+    );
+  } else if (workspace === "app") {
+    content = <ExternalAppWorkspace />;
+    topbarAction = (
+      <Button size="compact" emphasis="soft" onClick={openConnectApp}>
+        Connect app
+      </Button>
+    );
+  } else if (workspace === "finance") {
+    content = <FinanceWorkspace />;
+  } else if (workspace === "repository") {
+    content = <RepositoryWorkspace />;
+    fillHeight = true;
+  } else if (workspace === "system") {
+    content = <SystemWorkspace />;
+  }
 
   return (
     <Yogurt appearance={appearance} material="neutral">
       {!connected ? (
         <ConnectionScreen />
-      ) : data.status && data.status.agent_count === 0 ? (
+      ) : needsFounding ? (
         <FoundingWizard />
       ) : (
-        <AppShell>
-          <ActiveWorkspace />
+        <AppShell topbarAction={topbarAction} fillHeight={fillHeight}>
+          {content}
         </AppShell>
       )}
     </Yogurt>
@@ -49,7 +81,7 @@ function BoardClientRoot() {
 export function App() {
   return (
     <CompanyProvider>
-      <BoardClientRoot />
+      <RoutedClient />
     </CompanyProvider>
   );
 }

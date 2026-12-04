@@ -28,10 +28,11 @@
         .{
             .label = "main",
             .title = "Sourdough",
-            .width = 1280,
-            .height = 840,
+            .width = 1320,
+            .height = 860,
             .min_width = 390,
             .min_height = 600,
+            .titlebar = "hidden_inset_tall",
             .restore_state = true,
         },
     },
