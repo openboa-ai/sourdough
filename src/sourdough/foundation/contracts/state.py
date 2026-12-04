@@ -1,4 +1,4 @@
-"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (20 Core OS tables)."""
+"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (18 Core OS tables)."""
 
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ from sourdough.foundation.contracts.state_models import (
     AuditLogRecord,
     AuditOutcome,
     BindingKind,
-    ChannelMemberRecord,
-    ChannelRecord,
     ConnectorOutboxRecord,
     ConnectorRecord,
     EventSubscriptionRecord,
@@ -24,7 +22,6 @@ from sourdough.foundation.contracts.state_models import (
     LedgerEntryRecord,
     LedgerTransactionRecord,
     LedgerTxStatus,
-    MessageRecord,
     OutboxState,
     PolicyBindingRecord,
     PolicyRecord,
@@ -34,8 +31,14 @@ from sourdough.foundation.contracts.state_models import (
     TimerRecord,
     TimerStatus,
     UsageRecord,
-    WorkDependencyRecord,
+    WorkEntryKind,
+    WorkEntryRecord,
+    WorkExecutionStats,
     WorkItemRecord,
+    WorkKind,
+    WorkOutcomeStatus,
+    WorkRelationKind,
+    WorkRelationRecord,
     WorkStatus,
 )
 
@@ -162,6 +165,7 @@ class SchedulerStore(Protocol):
         *,
         agent_id: str | None = None,
         status: ShiftStatus | None = None,
+        work_id: str | None = None,
         limit: int = 30,
         offset: int = 0,
     ) -> Sequence[ShiftRecord]: ...
@@ -179,38 +183,62 @@ class SchedulerStore(Protocol):
 
 
 class CollabStore(Protocol):
-    def create_channel(self, channel: ChannelRecord) -> None: ...
-    def get_channel(self, channel_id: str) -> ChannelRecord | None: ...
-    def get_channel_by_name(self, name: str) -> ChannelRecord | None: ...
-    def list_channels(self, *, member_id: str | None = None) -> Sequence[ChannelRecord]: ...
-    def add_member(self, member: ChannelMemberRecord) -> None: ...
-    def list_members(self, channel_id: str) -> Sequence[ChannelMemberRecord]: ...
-    def advance_read_cursor(
-        self, channel_id: str, member_id: str, *, last_read_message_id: int, updated_at_ns: int
-    ) -> None: ...
-    def post_message(self, message: MessageRecord) -> MessageRecord: ...
-    def list_unread_messages(
-        self, channel_id: str, member_id: str, *, limit: int = 20
-    ) -> Sequence[MessageRecord]: ...
-    def list_recent_messages(
-        self, channel_id: str, *, limit: int = 50
-    ) -> Sequence[MessageRecord]: ...
-    def list_thread_messages(
-        self, thread_root_id: int, *, limit: int = 50
-    ) -> Sequence[MessageRecord]: ...
     def create_work_item(self, item: WorkItemRecord) -> WorkItemRecord: ...
     def get_work_item(self, work_id: str) -> WorkItemRecord | None: ...
     def list_work_items(
-        self, *, status: WorkStatus | None = None, assignee_id: str | None = None, limit: int = 20
+        self,
+        *,
+        status: WorkStatus | None = None,
+        assignee_id: str | None = None,
+        kind: WorkKind | None = None,
+        outcome_status: WorkOutcomeStatus | None = None,
+        parent_id: str | None = None,
+        limit: int = 20,
     ) -> Sequence[WorkItemRecord]: ...
     def list_children(self, parent_id: str) -> Sequence[WorkItemRecord]: ...
     def find_work_items_by_branch(self, branch: str) -> Sequence[WorkItemRecord]: ...
     def update_work_item_cas(
         self, item: WorkItemRecord, *, expected_version: int
     ) -> WorkItemRecord: ...
-    def add_dependency(self, edge: WorkDependencyRecord) -> None: ...
     def list_blockers(self, work_id: str) -> Sequence[str]: ...
     def list_dependents(self, blocked_by_work_id: str) -> Sequence[str]: ...
+    def add_relation(self, edge: WorkRelationRecord) -> None: ...
+    def remove_relation(
+        self, source_work_id: str, target_work_id: str, relation_kind: WorkRelationKind
+    ) -> bool: ...
+    def list_relations(
+        self,
+        work_id: str,
+        *,
+        relation_kind: WorkRelationKind | None = None,
+    ) -> tuple[Sequence[WorkRelationRecord], Sequence[WorkRelationRecord]]: ...
+    def add_work_entry(self, entry: WorkEntryRecord) -> tuple[WorkEntryRecord, bool]: ...
+    def get_work_entry(self, entry_id: int) -> WorkEntryRecord | None: ...
+    def list_work_entries(
+        self,
+        work_id: str,
+        *,
+        kind: WorkEntryKind | None = None,
+        limit: int = 50,
+        after_entry_id: int | None = None,
+    ) -> Sequence[WorkEntryRecord]: ...
+    def update_work_entry_meta(self, entry_id: int, *, meta_json: str) -> None: ...
+    def list_entries_by_kinds(
+        self,
+        kinds: Sequence[WorkEntryKind],
+        *,
+        since_ns: int | None = None,
+        after_entry_id: int | None = None,
+        limit: int = 200,
+    ) -> Sequence[WorkEntryRecord]: ...
+    def list_entry_replies(self, root_entry_ids: Sequence[int]) -> Sequence[WorkEntryRecord]: ...
+    def list_open_elicitations(
+        self, *, work_id: str | None = None, target_id: str | None = None
+    ) -> Sequence[WorkEntryRecord]: ...
+    def list_outcomes_for_agent(
+        self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
+    ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]: ...
+    def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats: ...
 
 
 class ConnectorStore(Protocol):
@@ -326,8 +354,6 @@ __all__ = [
     "AgentStore",
     "AuditLogRecord",
     "AuditStore",
-    "ChannelMemberRecord",
-    "ChannelRecord",
     "CollabStore",
     "ConnectorOutboxRecord",
     "ConnectorRecord",
@@ -339,7 +365,6 @@ __all__ = [
     "LedgerEntryRecord",
     "LedgerStore",
     "LedgerTransactionRecord",
-    "MessageRecord",
     "PolicyBindingRecord",
     "PolicyRecord",
     "PolicyStatementRecord",
@@ -350,6 +375,8 @@ __all__ = [
     "TimerRecord",
     "UnitOfWork",
     "UsageRecord",
-    "WorkDependencyRecord",
+    "WorkEntryRecord",
+    "WorkExecutionStats",
     "WorkItemRecord",
+    "WorkRelationRecord",
 ]

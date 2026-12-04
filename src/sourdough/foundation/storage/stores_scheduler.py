@@ -28,6 +28,7 @@ from sourdough.foundation.storage.schema import (
 from sourdough.foundation.storage.stores_scheduler_rows import (
     mark_inbox_cancelled,
     query_inbox_items,
+    query_shifts,
     reset_inbox_for_retry,
 )
 from sourdough.foundation.storage.stores_scheduler_rows import (
@@ -334,6 +335,8 @@ class SqlSchedulerStore:
                 repo_after_sha=shift.repo_after_sha,
                 status=shift.status,
                 error_code=shift.error_code,
+                work_id=shift.work_id,
+                session_scope=shift.session_scope,
                 started_at_ns=shift.started_at_ns,
                 finished_at_ns=shift.finished_at_ns,
             )
@@ -418,18 +421,18 @@ class SqlSchedulerStore:
         *,
         agent_id: str | None = None,
         status: ShiftStatus | None = None,
+        work_id: str | None = None,
         limit: int = 30,
         offset: int = 0,
     ) -> Sequence[ShiftRecord]:
-        stmt = sa.select(shifts_table).order_by(shifts_table.c.started_at_ns.desc())
-        if agent_id is not None:
-            stmt = stmt.where(shifts_table.c.agent_id == agent_id)
-        if status is not None:
-            stmt = stmt.where(shifts_table.c.status == status)
-        if offset > 0:
-            stmt = stmt.offset(offset)
-        stmt = stmt.limit(max(1, min(limit, 5000)))
-        return [_row_to_shift(r) for r in self._conn.execute(stmt).mappings()]
+        return query_shifts(
+            self._conn,
+            agent_id=agent_id,
+            status=status,
+            work_id=work_id,
+            limit=limit,
+            offset=offset,
+        )
 
     def get_running_shift(self, agent_id: str) -> ShiftRecord | None:
         stmt = (

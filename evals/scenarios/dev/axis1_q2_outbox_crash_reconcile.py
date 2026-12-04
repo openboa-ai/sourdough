@@ -22,7 +22,6 @@ def _grant_ceo_sandbox_connector(inst: BlackBoxInstance) -> None:
             "description": ceo_pol["description"],
             "expected_version": ceo_pol["version"],
             "statements": [
-                {"effect": "allow", "action_pattern": "collab.*"},
                 {"effect": "allow", "action_pattern": "work.*"},
                 {"effect": "allow", "action_pattern": "company.*"},
                 {"effect": "allow", "action_pattern": "outbox.list"},

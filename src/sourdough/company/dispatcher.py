@@ -9,11 +9,17 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-from sourdough.company.context_vm import SessionDecision, SessionLifecycleTracker
+from sourdough.company.context_vm import (
+    SessionDecision,
+    SessionLifecycleTracker,
+    extract_primary_work_id,
+    resolve_session_scope,
+)
 from sourdough.company.dispatch_inputs import (
     ShiftBuildParams,
     build_shift_input,
     classify_shift_exception,
+    load_agent_consolidation_outcomes,
     resolve_execution_profile,
     retry_backoff_seconds,
 )
@@ -82,6 +88,7 @@ class _ClaimedShift:
     batch: Sequence[InboxItemRecord]
     is_cons: bool
     decision: SessionDecision
+    work_id: str | None = None
 
 
 class CompanyDispatcher:
@@ -172,6 +179,11 @@ class CompanyDispatcher:
             )
             if not batch:
                 return None, "inbox_empty"
+            is_cons = any(it.topic == "memory.consolidation_due" for it in batch)
+            primary_work_id = extract_primary_work_id(batch, is_consolidation=is_cons)
+            if primary_work_id and uow.collab.get_work_item(primary_work_id) is None:
+                primary_work_id = None
+            scope = resolve_session_scope(batch, is_consolidation=is_cons)
             snapshot = json.dumps(profile.model_dump(mode="json"), sort_keys=True)
             uow.scheduler.insert_shift(
                 ShiftRecord(
@@ -181,15 +193,18 @@ class CompanyDispatcher:
                     execution_profile_snapshot_json=snapshot,
                     status="running",
                     started_at_ns=now_ns,
+                    work_id=primary_work_id,
+                    session_scope=scope,
                 )
             )
             uow.commit()
-        is_cons = any(it.topic == "memory.consolidation_due" for it in batch)
         decision = self._context_vm.decide(
             agent_id, batch, is_consolidation=is_cons, profile=profile, agent_dir=agent.agent_dir
         )
         return (
-            _ClaimedShift(agent, profile, shift_id, fencing, now_ns, batch, is_cons, decision),
+            _ClaimedShift(
+                agent, profile, shift_id, fencing, now_ns, batch, is_cons, decision, primary_work_id
+            ),
             "",
         )
 
@@ -197,7 +212,11 @@ class CompanyDispatcher:
         if not claimed.is_cons or self._consolidation is None or self._sessions is None:
             return None
         recent = self._sessions.read_recent(claimed.agent.agent_id, limit=200)
-        return self._consolidation.plan(claimed.agent.agent_id, recent)
+        after_entry = self._consolidation.read_outcome_cursor(claimed.agent.agent_id)
+        outcomes = load_agent_consolidation_outcomes(
+            self._state, claimed.agent.agent_id, after_entry_id=after_entry
+        )
+        return self._consolidation.plan(claimed.agent.agent_id, recent, recent_outcomes=outcomes)
 
     def _provision_shift_input(
         self,
@@ -206,7 +225,7 @@ class CompanyDispatcher:
         cfg: RuntimeConfig,
         repo_proxy_url: str | None,
         authorized_actions: Sequence[str],
-        consolidation_digest: bytes | None = None,
+        cons_plan: ConsolidationPlan | None = None,
     ) -> ShiftExecutionInput:
         trigger_depth, corr_id, caus_id = extract_batch_causal_context(claimed.batch)
         wake_ctx = build_wake_context_md(
@@ -246,7 +265,10 @@ class CompanyDispatcher:
                 repo_proxy_url=repo_proxy_url,
                 authorized_actions=authorized_actions,
                 wake_context_md=wake_ctx,
-                consolidation_digest=consolidation_digest,
+                consolidation_digest=cons_plan.digest_bytes if cons_plan else None,
+                consolidation_outcomes_digest=(
+                    cons_plan.outcome_digest_bytes if cons_plan else None
+                ),
             )
         )
 
@@ -291,7 +313,7 @@ class CompanyDispatcher:
                     cfg=cfg,
                     repo_proxy_url=repo_proxy_url,
                     authorized_actions=authorized_actions,
-                    consolidation_digest=cons_plan.digest_bytes if cons_plan else None,
+                    cons_plan=cons_plan,
                 )
                 await self._publish_lifecycle(
                     topic="shift.started",
@@ -301,6 +323,7 @@ class CompanyDispatcher:
                     payload={
                         "shift_id": claimed.shift_id,
                         "agent_id": agent_id,
+                        "work_id": claimed.work_id,
                         "fencing_token": claimed.fencing,
                         "trigger_count": len(claimed.batch),
                         "is_consolidation": claimed.is_cons,
@@ -374,12 +397,15 @@ class CompanyDispatcher:
         if (
             cons_plan is not None
             and cons_plan.should_run
-            and cons_plan.newest_shift_id
+            and (cons_plan.newest_shift_id or cons_plan.newest_outcome_entry_id is not None)
             and result.status == "succeeded"
             and self._consolidation is not None
         ):
             self._consolidation.advance_cursor(
-                agent_id, cons_plan.newest_shift_id, updated_at_ns=finished_ns
+                agent_id,
+                cons_plan.newest_shift_id,
+                updated_at_ns=finished_ns,
+                outcome_entry_id=cons_plan.newest_outcome_entry_id,
             )
 
     async def _settle_shift(

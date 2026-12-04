@@ -1,4 +1,4 @@
-"""Backend-agnostic Port 3 StateStore Contract Test Suite covering all 20 Core OS tables."""
+"""Backend-agnostic Port 3 StateStore Contract Test Suite covering all 18 Core OS tables."""
 
 from __future__ import annotations
 
@@ -11,22 +11,20 @@ import sqlalchemy as sa
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     AuditLogRecord,
-    ChannelMemberRecord,
-    ChannelRecord,
     ConnectorOutboxRecord,
     ConnectorRecord,
     InboxItemRecord,
     LedgerAccountRecord,
     LedgerEntryRecord,
     LedgerTransactionRecord,
-    MessageRecord,
     PolicyBindingRecord,
     PolicyRecord,
     PolicyStatementRecord,
     ShiftRecord,
     UsageRecord,
-    WorkDependencyRecord,
+    WorkEntryRecord,
     WorkItemRecord,
+    WorkRelationRecord,
 )
 from sourdough.foundation.errors import (
     DomainRefused,
@@ -65,10 +63,10 @@ def _seed_agent(store: SqlStateStore, agent_id: str = "ceo") -> None:
         uow.commit()
 
 
-def test_schema_has_exact_20_core_tables_and_enforces_writer_lease(
+def test_schema_has_exact_18_core_tables_and_enforces_writer_lease(
     tmp_path: pathlib.Path,
 ) -> None:
-    assert len(CORE_METADATA.tables) == 20
+    assert len(CORE_METADATA.tables) == 18
     data_a = tmp_path / "inst-a"
     data_b = tmp_path / "inst-b"
     store_a = SqlStateStore.from_data_dir(data_a)
@@ -167,49 +165,157 @@ def test_scheduler_inbox_batching_single_running_and_reclaim(state_store: SqlSta
         uow.commit()
 
 
-def test_collab_idempotency_threads_cas_and_acyclic_dag(state_store: SqlStateStore) -> None:
+def test_collab_entries_single_level_replies_cas_relations_and_shift_stats(
+    state_store: SqlStateStore,
+) -> None:
     _seed_agent(state_store, "ceo")
     with state_store.begin_write() as uow:
-        uow.collab.create_channel(ChannelRecord("ch-1", "public", "general", "", "board:owner", 10))
-        uow.collab.add_member(ChannelMemberRecord("ch-1", "agent:ceo", 10, 10))
-        m1 = uow.collab.post_message(
-            MessageRecord(0, "ch-1", "board:owner", "Hello", "[]", "[]", 20, idempotency_key="k1")
-        )
-        m1_dup = uow.collab.post_message(
-            MessageRecord(0, "ch-1", "board:owner", "Hello", "[]", "[]", 21, idempotency_key="k1")
-        )
-        assert m1.message_id == m1_dup.message_id
-
-        reply = uow.collab.post_message(
-            MessageRecord(
-                0, "ch-1", "agent:ceo", "Reply", "[]", "[]", 22, thread_root_id=m1.message_id
+        w1 = uow.collab.create_work_item(
+            WorkItemRecord(
+                work_id="W-1",
+                title="Task 1",
+                description="",
+                priority=2,
+                status="open",
+                created_by="board:owner",
+                links_json="[]",
+                version=1,
+                created_at_ns=10,
+                updated_at_ns=10,
             )
         )
-        with pytest.raises(ValidationFailedError, match="Nested sub-threads"):
-            uow.collab.post_message(
-                MessageRecord(
-                    0, "ch-1", "agent:ceo", "Sub", "[]", "[]", 23, thread_root_id=reply.message_id
+        w2 = uow.collab.create_work_item(
+            WorkItemRecord(
+                work_id="W-2",
+                title="Task 2",
+                description="",
+                priority=2,
+                status="open",
+                created_by="board:owner",
+                links_json="[]",
+                version=1,
+                created_at_ns=11,
+                updated_at_ns=11,
+            )
+        )
+        # Idempotent work_entries + single-level reply cap.
+        e1, dup1 = uow.collab.add_work_entry(
+            WorkEntryRecord(
+                entry_id=0,
+                work_id="W-1",
+                author_id="board:owner",
+                kind="comment",
+                body="Hello",
+                created_at_ns=20,
+                idempotency_key="k1",
+            )
+        )
+        e1_dup, dup2 = uow.collab.add_work_entry(
+            WorkEntryRecord(
+                entry_id=0,
+                work_id="W-1",
+                author_id="board:owner",
+                kind="comment",
+                body="Hello",
+                created_at_ns=21,
+                idempotency_key="k1",
+            )
+        )
+        assert dup1 is False and dup2 is True
+        assert e1.entry_id == e1_dup.entry_id
+
+        reply, _ = uow.collab.add_work_entry(
+            WorkEntryRecord(
+                entry_id=0,
+                work_id="W-1",
+                author_id="agent:ceo",
+                kind="comment",
+                body="Reply",
+                reply_to_entry_id=e1.entry_id,
+                created_at_ns=22,
+            )
+        )
+        with pytest.raises(ValidationFailedError, match="single-level"):
+            uow.collab.add_work_entry(
+                WorkEntryRecord(
+                    entry_id=0,
+                    work_id="W-1",
+                    author_id="agent:ceo",
+                    kind="comment",
+                    body="Sub-reply",
+                    reply_to_entry_id=reply.entry_id,
+                    created_at_ns=23,
                 )
             )
 
-        w1 = uow.collab.create_work_item(
-            WorkItemRecord("W-1", "Task 1", "", 2, "open", "board:owner", "[]", 1, 10, 10)
-        )
-        w2 = uow.collab.create_work_item(
-            WorkItemRecord("W-2", "Task 2", "", 2, "open", "board:owner", "[]", 1, 11, 11)
-        )
-        uow.collab.add_dependency(WorkDependencyRecord("W-2", "W-1"))
+        # Acyclic directed work_relations for blocks & follows_up.
+        uow.collab.add_relation(WorkRelationRecord("W-1", "W-2", "blocks", "board:owner", 25))
         with pytest.raises(PreconditionFailedError, match="cycle"):
-            uow.collab.add_dependency(WorkDependencyRecord("W-1", "W-2"))
+            uow.collab.add_relation(WorkRelationRecord("W-2", "W-1", "blocks", "board:owner", 26))
+        uow.collab.add_relation(WorkRelationRecord("W-2", "W-1", "follows_up", "board:owner", 27))
+        with pytest.raises(PreconditionFailedError, match="cycle"):
+            uow.collab.add_relation(
+                WorkRelationRecord("W-1", "W-2", "follows_up", "board:owner", 28)
+            )
 
+        # CAS version check.
         updated = uow.collab.update_work_item_cas(
-            WorkItemRecord("W-1", "Task 1", "", 2, "in_progress", "board:owner", "[]", 1, 10, 20),
+            WorkItemRecord(
+                work_id="W-1",
+                title="Task 1",
+                description="",
+                priority=2,
+                status="in_progress",
+                created_by="board:owner",
+                links_json="[]",
+                version=1,
+                created_at_ns=10,
+                updated_at_ns=30,
+            ),
             expected_version=1,
         )
         assert updated.version == 2
         with pytest.raises(VersionConflictError):
             uow.collab.update_work_item_cas(w1, expected_version=1)
         assert w2.work_id == "W-2"
+
+        # Shift work_id attribution & execution_stats rollup.
+        uow.scheduler.insert_shift(
+            ShiftRecord(
+                "sh-w1",
+                "ceo",
+                1,
+                "{}",
+                "succeeded",
+                100,
+                finished_at_ns=200,
+                work_id="W-1",
+                session_scope="work:W-1",
+            )
+        )
+        uow.ledger.record_usage(
+            UsageRecord(
+                "u-w1",
+                200,
+                "ceo",
+                "sh-w1",
+                "openai_codex",
+                "gpt-6-luna",
+                "api_usage",
+                2,
+                1000,
+                250,
+                cached_tokens=400,
+                cost_minor=1500,
+            )
+        )
+        stats = uow.collab.get_work_execution_stats("W-1")
+        assert stats.shift_count == 1
+        assert stats.total_input_tokens == 1000
+        assert stats.total_cached_tokens == 400
+        assert stats.total_output_tokens == 250
+        assert stats.total_api_cost_minor == 1500
+        assert stats.last_shift_id == "sh-w1"
         uow.commit()
 
 

@@ -24,7 +24,6 @@ def _setup_board_agents(admin: TestClient) -> None:
                 "description": "Collab & Work",
                 "statements": [
                     {"effect": "allow", "action_pattern": "work.*"},
-                    {"effect": "allow", "action_pattern": "collab.*"},
                 ],
             },
         },
@@ -69,10 +68,10 @@ async def test_connected_dual_listener_collab_work_review_and_thrashing_guard(
         )
         headers = {"Authorization": f"Bearer {tok}"}
 
-        # Partial evaluation on :8000 GET /v1/actions exposes ONLY authorized 8 collab/work actions.
+        # Partial evaluation on :8000 GET /v1/actions exposes ONLY authorized 6 work.* actions.
         listed = proxy.get("/v1/actions", headers=headers)
         assert listed.status_code == 200
-        assert len(listed.json()["data"]["actions"]) == 8
+        assert len(listed.json()["data"]["actions"]) == 6
 
         w_res = proxy.post(
             "/v1/actions/call",

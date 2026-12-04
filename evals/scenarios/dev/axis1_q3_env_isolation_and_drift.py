@@ -88,7 +88,6 @@ def _grant_broad_connector_policy(inst: BlackBoxInstance) -> None:
             "description": ceo["description"],
             "expected_version": ceo["version"],
             "statements": [
-                {"effect": "allow", "action_pattern": "collab.*"},
                 {"effect": "allow", "action_pattern": "work.*"},
                 {"effect": "allow", "action_pattern": "company.*"},
                 {"effect": "allow", "action_pattern": "connector.*"},

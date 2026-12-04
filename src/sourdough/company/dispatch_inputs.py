@@ -10,13 +10,18 @@ from urllib.parse import urlparse
 
 from sourdough.company.context_vm import SessionDecision
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
-from sourdough.foundation.contracts.execution import ShiftExecutionInput, ShiftTriggerEvent
+from sourdough.foundation.contracts.execution import (
+    ConsolidationOutcomeInput,
+    ShiftExecutionInput,
+    ShiftTriggerEvent,
+)
 from sourdough.foundation.contracts.sandbox import (
     NetworkEndpointRule,
     RepoMountSpec,
     SandboxPolicy,
     SandboxResourceLimits,
 )
+from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
 from sourdough.foundation.errors import DomainRefused
 
@@ -111,6 +116,7 @@ class ShiftBuildParams:
     authorized_actions: Sequence[str]
     wake_context_md: str = ""
     consolidation_digest: bytes | None = None
+    consolidation_outcomes_digest: bytes | None = None
 
 
 def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
@@ -150,4 +156,33 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         shift_kind="consolidation" if params.is_cons else "standard",
         wake_context_md=params.wake_context_md,
         consolidation_digest=params.consolidation_digest,
+        consolidation_outcomes_digest=params.consolidation_outcomes_digest,
     )
+
+
+def load_agent_consolidation_outcomes(
+    state: StateStore, agent_id: str, *, after_entry_id: int
+) -> tuple[ConsolidationOutcomeInput, ...]:
+    """Load post-cursor work_entries(kind='outcome') for an employee's consolidation shift."""
+    with state.begin_read() as ro:
+        pairs = ro.collab.list_outcomes_for_agent(agent_id, after_entry_id=after_entry_id, limit=50)
+    out: list[ConsolidationOutcomeInput] = []
+    for entry, work in pairs:
+        try:
+            meta = json.loads(entry.meta_json or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        out.append(
+            ConsolidationOutcomeInput(
+                entry_id=entry.entry_id,
+                work_id=work.work_id,
+                title=work.title,
+                expected_outcome=work.expected_outcome,
+                outcome_status=work.outcome_status,
+                summary=work.outcome_summary,
+                body=entry.body,
+                meta=meta if isinstance(meta, dict) else {},
+                created_at_ns=entry.created_at_ns,
+            )
+        )
+    return tuple(out)

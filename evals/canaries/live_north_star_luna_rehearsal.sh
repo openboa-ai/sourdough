@@ -181,7 +181,7 @@ shifts = [dict(r) for r in conn.execute("SELECT shift_id, agent_id, status, erro
 usage = [dict(r) for r in conn.execute("SELECT agent_id, shift_id, provider, model, billing_mode, request_count, input_tokens, cached_tokens, output_tokens, reasoning_tokens, peak_context_tokens, cost_minor FROM usage_records ORDER BY recorded_at_ns")]
 audits = [dict(r) for r in conn.execute("SELECT actor_id, action, outcome, reason_code, metadata_redacted_json FROM audit_log WHERE outcome != 'allowed' ORDER BY occurred_at_ns")]
 inbox = [dict(r) for r in conn.execute("SELECT agent_id, topic, state, attempt_count, last_error FROM inbox ORDER BY created_at_ns")]
-messages = [dict(r) for r in conn.execute("SELECT message_id, sender_id, thread_root_id, body FROM messages ORDER BY message_id")]
+work_entries = [dict(r) for r in conn.execute("SELECT entry_id, work_id, author_id, kind, reply_to_entry_id, body FROM work_entries ORDER BY entry_id")]
 
 # Inspect Git repo on main & work/* branches
 bare = "/data/repo.git"
@@ -258,7 +258,7 @@ summary = {
     "all_work_branches": all_work_br,
     "orphan_work_branches": orphan_work_br,
     "denied_audits": audits,
-    "messages": messages,
+    "work_entries": work_entries,
     "inbox_all": inbox,
     "inbox_dead_letters": [i for i in inbox if i["state"] == "dead_letter"],
     "usage_records": usage,

@@ -1,4 +1,4 @@
-"""Unit tests for 5-table Collaboration Layer and 27-action ActionGateway (WP-P1.6)."""
+"""Unit tests for Work-Centric Collaboration Layer and 25-action ActionGateway (ADR-41..43)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from sourdough.company import (
     BindPolicyInput,
     CoreCatalogDeps,
     HireAgentInput,
-    MessengerService,
     OperationalPauseService,
     PolicyService,
     PolicyServiceHooks,
@@ -38,15 +37,13 @@ from sourdough.foundation.errors import (
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.runtime.repos import LocalGitRepoStore
 
-EXPECTED_27_CORE_ACTIONS = {
-    "collab.list_channels",
-    "collab.manage_channel",
-    "collab.read",
-    "collab.post",
+EXPECTED_25_CORE_ACTIONS = {
     "work.list",
     "work.get",
     "work.create",
     "work.update",
+    "work.comment",
+    "work.record_outcome",
     "timer.list",
     "timer.set",
     "subscription.list",
@@ -88,7 +85,6 @@ class _TestEnv:
             config_provider=lambda: self.cfg_mgr.get().config,
             hooks=AgentServiceHooks(repo=self.repo, audit=self.audit),
         )
-        self.messenger = MessengerService(state=self.state, transport=self.transport)
         self.work_board = WorkBoardService(state=self.state, transport=self.transport)
         self.timers = TimerScheduler(
             state=self.state, transport=self.transport, pause_guard=self.pause
@@ -101,7 +97,6 @@ class _TestEnv:
                 pause=self.pause,
                 policies=self.policies,
                 agents=self.agents,
-                messenger=self.messenger,
                 work_board=self.work_board,
                 timers=self.timers,
             )
@@ -112,17 +107,22 @@ class _TestEnv:
         self.state.close()
 
 
-async def test_gateway_exact_27_actions_partial_eval_fuzzy_steering_and_repeat_guard(
+async def test_gateway_exact_25_actions_partial_eval_fuzzy_steering_and_repeat_guard(
     tmp_path: pathlib.Path,
 ) -> None:
     env = _TestEnv(tmp_path)
     try:
-        # 1. Exact 27 Core actions registered (ADR-24).
+        # 1. Exact 25 Core actions registered (ADR-24, ADR-41).
         board_actions = await env.gateway.list_actions("board:owner")
-        assert {a.name for a in board_actions} == EXPECTED_27_CORE_ACTIONS
-        assert len(board_actions) == 27
+        assert {a.name for a in board_actions} == EXPECTED_25_CORE_ACTIONS
+        assert len(board_actions) == 25
 
-        # 2. Employee granted ONLY work.* sees strictly 4 actions (REQ-AUTH-05).
+        # Calling retired collab.* gives a self-correcting work.comment hint.
+        with pytest.raises(NotFoundError) as retired_exc:
+            await env.gateway.call_action(ActionCallRequest("board:owner", "collab.post", {}))
+        assert "work.comment" in (retired_exc.value.hint or "")
+
+        # 2. Employee granted ONLY work.* sees strictly 6 actions (REQ-AUTH-05).
         env.agents.hire(
             HireAgentInput(
                 agent_id="worker",
@@ -150,6 +150,8 @@ async def test_gateway_exact_27_actions_partial_eval_fuzzy_steering_and_repeat_g
             "work.get",
             "work.create",
             "work.update",
+            "work.comment",
+            "work.record_outcome",
         }
 
         # Unauthorized describe_action raises PolicyDeniedError.
@@ -189,7 +191,7 @@ async def test_gateway_exact_27_actions_partial_eval_fuzzy_steering_and_repeat_g
         env.close()
 
 
-async def test_collab_messenger_watermarks_mentions_and_work_dag_auto_unblock(
+async def test_work_comments_idempotency_mentions_and_work_dag_auto_unblock(
     tmp_path: pathlib.Path,
 ) -> None:
     env = _TestEnv(tmp_path)
@@ -213,55 +215,6 @@ async def test_collab_messenger_watermarks_mentions_and_work_dag_auto_unblock(
             )
         )
 
-        # Create #general & post idempotent message with targeted @analyst mention.
-        ch_res = await env.gateway.call_action(
-            ActionCallRequest(
-                "board:owner",
-                "collab.manage_channel",
-                {
-                    "mode": "create",
-                    "name": "general",
-                    "kind": "public",
-                    "members": ["agent:ceo", "agent:analyst"],
-                },
-            )
-        )
-        cid = str(ch_res.data["channel_id"])
-
-        post1 = await env.gateway.call_action(
-            ActionCallRequest(
-                "agent:ceo" if False else "board:owner",
-                "collab.post",
-                {"channel_id": cid, "body": "Hello @analyst please review!"},
-                idempotency_key="msg-k1",
-            )
-        )
-        assert post1.data["targeted_agents"] == ["analyst"]
-        assert post1.data["deduplicated"] is False
-        assert len(env.transport.events) == 1
-
-        # Idempotent retry does NOT duplicate message or emit duplicate event.
-        post1_retry = await env.gateway.call_action(
-            ActionCallRequest(
-                "board:owner",
-                "collab.post",
-                {"channel_id": cid, "body": "Hello @analyst please review!"},
-                idempotency_key="msg-k1",
-            )
-        )
-        assert post1_retry.data["message_id"] == post1.data["message_id"]
-        assert len(env.transport.events) == 1
-
-        # Unread watermark read returns message once, then empty on second read.
-        unread1 = await env.gateway.call_action(
-            ActionCallRequest("board:owner", "collab.read", {"mode": "unread", "channel_id": cid})
-        )
-        assert len(unread1.data["messages"]) == 1
-        unread2 = await env.gateway.call_action(
-            ActionCallRequest("board:owner", "collab.read", {"mode": "unread", "channel_id": cid})
-        )
-        assert unread2.data["messages"] == []
-
         # Work DAG: W2 blocked_by W1 -> W2 starts blocked, cannot claim; completing W1 unblocks W2!
         w1 = await env.gateway.call_action(
             ActionCallRequest(
@@ -269,6 +222,30 @@ async def test_collab_messenger_watermarks_mentions_and_work_dag_auto_unblock(
             )
         )
         w1_id = str(w1.data["work_id"])
+        # Idempotent work.comment with @analyst mention emits exactly one work.commented event.
+        c1 = await env.gateway.call_action(
+            ActionCallRequest(
+                "board:owner",
+                "work.comment",
+                {"work_id": w1_id, "body": "Hello @analyst please inspect!"},
+                idempotency_key="cmt-k1",
+            )
+        )
+        assert c1.data["targeted_agents"] == ["analyst"]
+        assert c1.data["deduplicated"] is False
+        ev_count = len(env.transport.events)
+        c1_retry = await env.gateway.call_action(
+            ActionCallRequest(
+                "board:owner",
+                "work.comment",
+                {"work_id": w1_id, "body": "Hello @analyst please inspect!"},
+                idempotency_key="cmt-k1",
+            )
+        )
+        assert c1_retry.data["deduplicated"] is True
+        assert c1_retry.data["entry"]["entry_id"] == c1.data["entry"]["entry_id"]
+        assert len(env.transport.events) == ev_count
+
         w2 = await env.gateway.call_action(
             ActionCallRequest(
                 "board:owner",
@@ -412,7 +389,7 @@ async def test_gateway_ledger_governance_scheduling_and_company_actions(
 
         # Every Core action descriptor MUST expose properties covering all required args.
         listed = await env.gateway.list_actions("board:owner")
-        assert len(listed) == 27
+        assert len(listed) == 25
         for desc in listed:
             schema = desc.input_schema
             assert "properties" in schema, f"{desc.name} missing input_schema.properties"

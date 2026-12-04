@@ -32,7 +32,6 @@ from sourdough.company import (
     DispatcherHooks,
     EventRouter,
     EventRouterHooks,
-    MessengerService,
     OperationalPauseService,
     OrchestratorDeps,
     PolicyService,
@@ -41,11 +40,10 @@ from sourdough.company import (
     WorkBoardService,
 )
 from sourdough.company.collab import (
+    AddWorkEntryInput,
     CreateWorkInput,
-    PostMessageInput,
     UpdateWorkInput,
 )
-from sourdough.company.handlers.collab import build_collab_actions
 from sourdough.company.handlers.company import build_company_actions
 from sourdough.company.handlers.work import build_work_actions
 from sourdough.foundation.config import CompanyConfig, ConfigManager, ExecutionProfileConfig
@@ -56,11 +54,11 @@ from sourdough.foundation.contracts.repos import PublishRequest
 from sourdough.foundation.contracts.sandbox import ExecRequest
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
-    ChannelRecord,
     EventSubscriptionRecord,
     PolicyBindingRecord,
     PolicyRecord,
     PolicyStatementRecord,
+    ShiftRecord,
 )
 from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError
 from sourdough.foundation.storage import SqlStateStore
@@ -122,7 +120,6 @@ class _Harness:
     repo: LocalGitRepoStore
     transport: FakeEventTransport
     audit: AuditService
-    messenger: MessengerService
     work_board: WorkBoardService
     gateway: ActionGateway
     router: EventRouter
@@ -242,13 +239,11 @@ def _build_harness(
                     f"bind-{aid}", f"agent:{aid}", "pol-full", "grant", "*", "board:owner", now
                 )
             )
-        uow.collab.create_channel(
-            ChannelRecord("ch-general", "public", "general", "General", "board:owner", now)
-        )
+        if agent_ids:
+            uow.scheduler.insert_shift(ShiftRecord("sh-1", agent_ids[0], 1, "{}", "running", now))
         uow.commit()
     transport = FakeEventTransport()
     audit = AuditService(state=state, clock=clock)
-    messenger = MessengerService(state=state, transport=transport, clock=clock)
     work_board = WorkBoardService(
         state=state,
         transport=transport,
@@ -258,7 +253,6 @@ def _build_harness(
     policies = PolicyService(state=state, config_provider=lambda: cfg_mgr.get().config)
     pause = OperationalPauseService()
     specs = [
-        *build_collab_actions(messenger),
         *build_work_actions(work_board),
         *build_company_actions(
             state=state,
@@ -278,9 +272,7 @@ def _build_harness(
             config_provider=lambda: cfg_mgr.get().config, transport=transport, audit=audit
         ),
     )
-    return _Harness(
-        clock, state, cfg_mgr, repo, transport, audit, messenger, work_board, gateway, router
-    )
+    return _Harness(clock, state, cfg_mgr, repo, transport, audit, work_board, gateway, router)
 
 
 def _req(
@@ -502,10 +494,10 @@ async def test_wake_context_injection_bounded_and_scrubbed(tmp_path: pathlib.Pat
                 blocked_by=(blocker.work_id,),
             )
         )
-        await h.messenger.post_message(
-            PostMessageInput(
-                channel_id="ch-general",
-                sender_id="agent:alpha",
+        await h.work_board.add_entry(
+            AddWorkEntryInput(
+                work_id=work.work_id,
+                author_id="agent:alpha",
                 body=(
                     f"Ready @beta on work:{work.work_id}. "
                     "Leak sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456."
@@ -566,10 +558,15 @@ async def test_causal_loop_depth_propagation_escalation_and_exogenous_reset(
             )
             uow.commit()
 
+        w_loop, _ = await h.work_board.create_item(
+            CreateWorkInput(title="Causal Loop Check", created_by="board:owner")
+        )
+        await _drain_events(h.transport)
+
         await h.gateway.call_action(
             _req(
-                "collab.post",
-                {"channel_id": "ch-general", "body": "Hi @beta"},
+                "work.comment",
+                {"work_id": w_loop.work_id, "body": "Hi @beta"},
                 actor_id="agent:alpha",
                 trigger_loop_depth=5,
                 correlation_id="corr-1",
@@ -582,8 +579,8 @@ async def test_causal_loop_depth_propagation_escalation_and_exogenous_reset(
 
         await h.gateway.call_action(
             _req(
-                "collab.post",
-                {"channel_id": "ch-general", "body": "Loop @beta"},
+                "work.comment",
+                {"work_id": w_loop.work_id, "body": "Loop @beta"},
                 actor_id="agent:alpha",
                 trigger_loop_depth=11,
                 correlation_id="corr-runaway",
@@ -596,7 +593,7 @@ async def test_causal_loop_depth_propagation_escalation_and_exogenous_reset(
             [
                 EventEnvelope(
                     event_id="ev-runaway-2",
-                    topic="message.posted",
+                    topic="work.commented",
                     source="core.collab",
                     actor_id="agent:alpha",
                     target_ids=("beta",),
@@ -623,8 +620,8 @@ async def test_causal_loop_depth_propagation_escalation_and_exogenous_reset(
 
         await h.gateway.call_action(
             _req(
-                "collab.post",
-                {"channel_id": "ch-general", "body": "@beta override"},
+                "work.comment",
+                {"work_id": w_loop.work_id, "body": "@beta override"},
                 actor_id="board:owner",
                 trigger_loop_depth=11,
                 correlation_id="corr-runaway",

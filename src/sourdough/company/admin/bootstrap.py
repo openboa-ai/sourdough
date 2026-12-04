@@ -11,13 +11,12 @@ from typing import Any, Literal
 from sourdough.company.access import PolicyService
 from sourdough.company.agents import AgentService, HireAgentInput
 from sourdough.company.audit import AuditEventInput, AuditService
-from sourdough.company.collab import MessengerService, PostMessageInput
+from sourdough.company.collab import CreateWorkInput, WorkBoardService
 from sourdough.company.scheduler import ScheduleTimerInput, TimerScheduler
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     AccountType,
-    ChannelKind,
     EventSubscriptionRecord,
     LedgerAccountRecord,
     PolicyStatementRecord,
@@ -45,7 +44,7 @@ class BootstrapDeps:
     repo: RepoStore
     policies: PolicyService
     agents: AgentService
-    messenger: MessengerService
+    work_board: WorkBoardService
     timers: TimerScheduler
     audit: AuditService
     clock: Clock | None = None
@@ -241,19 +240,6 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
         deps, req.template_spec, policy_ids, req.actor_id, now_ns, idg
     )
 
-    channels_seeded: list[str] = []
-    for raw_ch in req.template_spec.get("channels", ()):
-        raw_kind = str(raw_ch.get("kind", "public"))
-        ckind: ChannelKind = raw_kind if raw_kind in {"public", "private", "dm"} else "public"  # type: ignore[assignment]
-        ch = deps.messenger.create_channel(
-            name=str(raw_ch["name"]),
-            kind=ckind,
-            actor_id=req.actor_id,
-            topic=str(raw_ch.get("topic", "")),
-            members=[f"agent:{aid}" for aid in agent_ids],
-        )
-        channels_seeded.append(ch.name)
-
     # Filter out any accidental team.yaml from repo_files (3-SSOT invariant ADR-22).
     clean_files = {k: v for k, v in req.repo_files.items() if k.lstrip("/") != "team.yaml"}
     repo_sha = deps.repo.ensure_repo(initial_files=clean_files or None)
@@ -268,25 +254,27 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
             metadata={
                 "accounts_created": accts_created,
                 "agents_created": agents_created,
-                "channels": channels_seeded,
                 "repo_sha": repo_sha,
             },
         )
     )
 
-    kickoff_msg_id: int | None = None
-    if req.start and "general" in channels_seeded:
-        mentions = " ".join(f"@{aid}" for aid in agent_ids)
-        posted = await deps.messenger.post_message(
-            PostMessageInput(
-                channel_id="general",
-                sender_id=req.actor_id,
-                body=f"{mentions} {req.kickoff_message}".strip(),
-                mentions=tuple(agent_ids),
+    kickoff_work_id: str | None = None
+    if req.start and agent_ids:
+        lead = "ceo" if "ceo" in agent_ids else agent_ids[0]
+        saved_work, _ = await deps.work_board.create_item(
+            CreateWorkInput(
+                title="Company Kickoff Initiative",
+                kind="initiative",
+                description=req.kickoff_message.strip(),
+                priority=1,
+                assignee_id=lead,
+                reviewer_id="board:owner",
+                created_by=req.actor_id,
                 idempotency_key="bootstrap:kickoff:v1",
             )
         )
-        kickoff_msg_id = posted.message.message_id
+        kickoff_work_id = saved_work.work_id
 
     return {
         "ok": True,
@@ -294,7 +282,6 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
         "policies_count": len(policy_ids),
         "agents_created": agents_created,
         "agents": agent_ids,
-        "channels": channels_seeded,
         "repo_sha": repo_sha,
-        "kickoff_message_id": kickoff_msg_id,
+        "kickoff_work_id": kickoff_work_id,
     }

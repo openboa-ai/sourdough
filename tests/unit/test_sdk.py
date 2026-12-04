@@ -78,17 +78,6 @@ class _StubGatewayHandler(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8"))
         _StubGatewayHandler.last_request = body
         _StubGatewayHandler.posted_requests.append(body)
-        if body.get("action") == "collab.list_channels":
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "action": "collab.list_channels",
-                    "data": {"channels": [{"channel_id": "ch-gen", "name": "general"}]},
-                    "meta": {"trace_id": "trace-200"},
-                },
-            )
-            return
         if body.get("action") == "work.conflict":
             self._send_json(
                 409,
@@ -280,7 +269,13 @@ def test_sd_verify_empty_passing_bounded_and_post_thread(
     assert [c["name"] for c in receipt["checks"]] == ["bounded-pass"]
     assert "truncated" in receipt["checks"][0]["stdout"]
     assert len(receipt["checks"][0]["stdout"].encode("utf-8")) <= 16 * 1024 + 64
-    assert any(r.get("action") == "collab.post" for r in _StubGatewayHandler.posted_requests)
+    verif_calls = [
+        r for r in _StubGatewayHandler.posted_requests if r.get("action") == "work.comment"
+    ]
+    assert len(verif_calls) == 1
+    assert verif_calls[0]["args"]["work_id"] == "W-1"
+    assert verif_calls[0]["args"]["kind"] == "verification"
+    assert verif_calls[0]["args"]["verification"]["passed"] is True
 
 
 def test_sd_verify_failures_timeouts_and_security_rejections(tmp_path: pathlib.Path) -> None:

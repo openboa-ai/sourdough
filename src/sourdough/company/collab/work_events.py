@@ -11,11 +11,9 @@ from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import UnitOfWork
-from sourdough.foundation.contracts.state_models import MessageRecord, WorkItemRecord
+from sourdough.foundation.contracts.state_models import WorkEntryRecord, WorkItemRecord
 from sourdough.foundation.contracts.types import IdGenerator
 from sourdough.foundation.errors import PreconditionFailedError
-
-_CHANGES_PREFIX = "[Changes Requested"
 
 
 def clean_agent_id(actor_or_agent: str | None) -> str | None:
@@ -64,16 +62,13 @@ def work_branch_aliases(links_json: str, assignee_id: str | None = None) -> tupl
     return tuple(base)
 
 
-def is_repeated_feedback(existing_thread: Sequence[MessageRecord], feedback: str) -> bool:
-    """Return True if feedback matches the immediately preceding Changes Requested round."""
-    prev_msgs = [m for m in existing_thread if m.body.startswith(_CHANGES_PREFIX)]
-    if not prev_msgs:
+def is_repeated_feedback(existing_entries: Sequence[WorkEntryRecord], feedback: str) -> bool:
+    """Return True if feedback matches the immediately preceding review_feedback entry hash."""
+    prev = [e for e in existing_entries if e.kind == "review_feedback"]
+    if not prev:
         return False
-    last_body = prev_msgs[-1].body
-    _, sep, prev_text = last_body.partition("] ")
-    if not sep:
-        return False
-    return normalize_feedback_hash(prev_text) == normalize_feedback_hash(feedback)
+    prev_hash = prev[-1].body_hash or normalize_feedback_hash(prev[-1].body)
+    return prev_hash == normalize_feedback_hash(feedback)
 
 
 def resolve_escalation_target(
@@ -271,6 +266,5 @@ def build_escalation_event(params: EscalationEventInput, *, ids: IdGenerator) ->
             "review_round": params.review_round,
             "escalation_target": target,
             "review_feedback": params.feedback,
-            "thread_root_id": params.saved.thread_root_id,
         },
     )

@@ -61,7 +61,7 @@ def build_layer1_playbooks() -> dict[str, bytes]:
     return {
         "sourdough-core/SKILL.md": (
             b"---\nname: sourdough-core\n"
-            b"description: Core sd CLI, sd verify, sourdough_client, Git branches, collab/work.\n"
+            b"description: Core sd CLI, sd verify, sourdough_client, Git branches, Work OS.\n"
             b"---\n"
             b"# Sourdough Core Playbook\n"
             b"- Discover tools & exact args: `sd actions`, `sd describe <action>`, "
@@ -72,28 +72,36 @@ def build_layer1_playbooks() -> dict[str, bytes]:
             b"- Shared deliverables (`$SOURDOUGH_REPO_ROOT/company/`, `CHARTER.md`, "
             b"root `AGENTS.md`): branch `work/<id>/<slug>`, write under "
             b"`$SOURDOUGH_REPO_ROOT/company/` (never under `agents/<id>/company/`), "
-            b"run `sd verify` if `.sourdough/checks.json` exists, push branch, then "
-            b'`sd call company.publish --json \'{"mode":"propose","branch":"work/...",'
-            b'"work_id":"..."}\'` (atomically links branch, sets `in_review`, and wakes '
-            b"`reviewer_id`).\n"
+            b"run `sd verify --work-id <id> --post-thread` if `.sourdough/checks.json` exists, "
+            b"push branch, then `sd call company.publish --json "
+            b'\'{"mode":"propose","branch":"work/...","work_id":"..."}\'` (links branch, '
+            b"sets `in_review`, and wakes `reviewer_id`).\n"
+            b"- Need colleague or Board input mid-task? Post a scoped elicitation on the work: "
+            b'`sd call work.comment --json \'{"work_id":"...","kind":"elicitation",'
+            b'"target_id":"<agent_id|board:owner>","body":"..."}\'` (pauses to `needs_input` at '
+            b"$0 cost until answered; reply with `reply_to_entry_id` to auto-resume).\n"
+            b"- Post Board-facing executive progress updates on initiatives via "
+            b'`work.comment(kind="status_update", health="on_track|at_risk|off_track")`.\n'
+            b"- Record observed post-completion results via `work.record_outcome` (spawning "
+            b"`follow_ups` when missed/mixed) and execute routine `timers` silently, creating "
+            b"`status='triage'` work only on anomalies/exceptions.\n"
             b"- Independent reviewers inspect the branch and merge + complete atomically: "
             b'`sd call company.publish --json \'{"mode":"merge","branch":"work/...",'
             b'"work_id":"...","complete_work":true,"expected_work_version":N}\'`.\n'
         ),
         "sourdough-org/SKILL.md": (
             b"---\nname: sourdough-org\n"
-            b"description: Least-privilege agent.hire, Permissions Boundary, policy, work DAGs.\n"
+            b"description: Least-privilege agent.hire, Boundaries, policy, shallow Work DAGs.\n"
             b"---\n"
             b"# Sourdough Org & Governance Playbook\n"
             b"- Hiring (`agent.hire`): pass `agent_id`, `role`, `mission`, `grant_policy_ids`, "
             b"`boundary_policy_ids` (accepts policy_id or exact name from `policy.list`, e.g. "
             b"`specialist-contributor-policy`, `independent-reviewer-policy`); omit "
             b"`name`/`avatar` for distinct auto-allocation.\n"
-            b"- Work DAGs (`work.create`): set `parent_id`, `assignee_id`, and independent "
-            b"`reviewer_id` directly on each deliverable work item (do NOT create a separate "
-            b"blocked review ticket; `company.publish(mode='propose')` wakes `reviewer_id` via "
-            b"`work.review_requested`, and completed children roll up via "
-            b"`work.children_completed`).\n"
+            b"- Shallow Work Hierarchy (`work.create`): use `kind='initiative'` for company goals "
+            b"and `kind='work'` for execution units (max depth 3; avoid over-splitting sequential "
+            b"tasks that one employee can finish cleanly). Set `expected_outcome` upfront, attach "
+            b"`parent_id`, `assignee_id`, and independent `reviewer_id` directly on deliverables.\n"
             b"- Tier 3 files (`CHARTER.md`, root `AGENTS.md`, root `.agents/skills/`) and "
             b"`reviewer_id`-assigned deliverables strictly prohibit author self-merge.\n"
         ),
@@ -132,9 +140,11 @@ def render_shift_prompt(shift: ShiftExecutionInput) -> bytes:
     parts = [header]
     if shift.is_consolidation:
         parts.append(
-            "## Memory Consolidation Instructions (ADR-19 / ADR-40)\n"
-            "Review `/tmp/consolidation_input/recent_shifts.jsonl` and crystallize durable "
-            "institutional knowledge across three tiers:\n"
+            "## Memory Consolidation Instructions (ADR-19 / ADR-40 / ADR-43)\n"
+            "Review `/tmp/consolidation_input/recent_shifts.jsonl` and (when present) "
+            "`/tmp/consolidation_input/recent_outcomes.jsonl` (comparing upfront "
+            "`expected_outcome` against observed business outcomes and attributions), then "
+            "crystallize durable institutional knowledge across three tiers:\n"
             "1. **Tier 1 (`MEMORY.md` & `memory/<topic>.md`):** Distill durable facts, decisions, "
             "and failure lessons into your personal `MEMORY.md` (`<= 200 lines / 16 KiB`; never "
             "drop `> 50%` of existing lines in one pass) and move deep notes to `memory/`.\n"

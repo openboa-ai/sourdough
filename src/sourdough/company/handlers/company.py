@@ -39,16 +39,22 @@ def build_company_actions(
         cfg = config_provider()
         with state.begin_read() as ro:
             active_agents = ro.agents.list(status="active")
+            triage_work = ro.collab.list_work_items(status="triage", limit=5000)
             open_work = ro.collab.list_work_items(status="open", limit=5000)
+            needs_input = ro.collab.list_work_items(status="needs_input", limit=5000)
             in_review = ro.collab.list_work_items(status="in_review", limit=5000)
+            pending_outcomes = ro.collab.list_work_items(outcome_status="pending", limit=5000)
             unknown_outbox = ro.connectors.list_outbox(states=("outcome_unknown",), limit=5000)
         repo_ok, repo_err = repo.is_available()
         return {
             "instance_id": cfg.instance_id,
             "company_name": cfg.company.name,
             "active_agents": len(active_agents),
+            "triage_work_items": len(triage_work),
             "open_work_items": len(open_work),
+            "needs_input_work_items": len(needs_input),
             "in_review_work_items": len(in_review),
+            "pending_outcome_reviews": len(pending_outcomes),
             "outcome_unknown_outbox": len(unknown_outbox),
             "active_pauses": sorted(pause.list_active().keys()),
             "repo_backend": repo.backend_name,

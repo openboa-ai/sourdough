@@ -160,6 +160,14 @@ class ActionGateway:
         return self._policies.filter_authorized_actions(actor_id, all_names)
 
     def _fuzzy_unknown_error(self, actor_id: str, action: str) -> NotFoundError:
+        if action.startswith("collab."):
+            return NotFoundError(
+                f"Unknown action '{action}'.",
+                hint=(
+                    f"Action '{action}' was removed in the Work-Centric OS (ADR-41); "
+                    "use 'work.comment' on a work_id (run 'sd describe work.comment')."
+                ),
+            )
         authorized = self._authorized_names(actor_id)
         matches = difflib.get_close_matches(action, authorized, n=3, cutoff=0.5)
         if matches:

@@ -193,16 +193,6 @@ def _post_receipt_to_thread(
     work_id: str, receipt: dict[str, Any], client: SourdoughClient | None = None
 ) -> dict[str, Any] | None:
     cli = client or SourdoughClient()
-    work_resp = cli.call("work.get", {"work_id": work_id})
-    work_data = work_resp.get("data", {})
-    thread_root = work_data.get("thread_root_id")
-    channels_resp = cli.call("collab.list_channels", {})
-    channels = channels_resp.get("data", {}).get("channels", [])
-    ch_id = next((c["channel_id"] for c in channels if c.get("name") == "general"), None)
-    if ch_id is None and channels:
-        ch_id = channels[0]["channel_id"]
-    if not ch_id:
-        return None
     status_word = "PASSED" if receipt["passed"] else "FAILED"
     lines = [
         f"[Verification Receipt · {status_word}] commit `{str(receipt['commit_sha'])[:12]}`",
@@ -210,14 +200,28 @@ def _post_receipt_to_thread(
     for chk in receipt["checks"]:
         mark = "PASS" if chk["passed"] else f"FAIL (exit {chk['exit_code']})"
         lines.append(f"- `{chk['name']}`: {mark} ({chk['duration_ms']}ms)")
-    args: dict[str, Any] = {
-        "channel_id": ch_id,
-        "body": "\n".join(lines),
-        "links": [f"work:{work_id}"],
-    }
-    if isinstance(thread_root, int):
-        args["thread_root_id"] = thread_root
-    return cli.call("collab.post", args)
+    compact_checks = [
+        {
+            "name": chk["name"],
+            "exit_code": chk["exit_code"],
+            "passed": chk["passed"],
+            "duration_ms": chk["duration_ms"],
+        }
+        for chk in receipt["checks"]
+    ]
+    return cli.call(
+        "work.comment",
+        {
+            "work_id": work_id,
+            "kind": "verification",
+            "body": "\n".join(lines),
+            "verification": {
+                "commit_sha": str(receipt["commit_sha"]),
+                "passed": bool(receipt["passed"]),
+                "checks": compact_checks,
+            },
+        },
+    )
 
 
 def run_verify(

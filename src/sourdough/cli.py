@@ -30,7 +30,9 @@ def _build_parser() -> argparse.ArgumentParser:
     init_p = sub.add_parser("init", help="Idempotent Day-0 company bootstrap via :8080.")
     init_p.add_argument("--template", default="templates/founding", help="External template dir.")
     init_p.add_argument("--charter", default=None, help="Optional custom CHARTER.md path.")
-    init_p.add_argument("--start", action="store_true", help="Post kickoff message to #general.")
+    init_p.add_argument(
+        "--start", action="store_true", help="Create founding kickoff initiative for CEO."
+    )
 
     exp_p = sub.add_parser("export", help="Export secret-free portable team bundle via :8080.")
     exp_p.add_argument("--out", required=True, help="Output directory for portable team bundle.")

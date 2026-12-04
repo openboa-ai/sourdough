@@ -340,7 +340,7 @@ async def test_paper_connector_end_to_end_sod_outbox_and_webhook_settlement(
                 repo=runtime.repo,
                 policies=runtime.policies,
                 agents=runtime.agents,
-                messenger=runtime.messenger,
+                work_board=runtime.work_board,
                 timers=runtime.timer_scheduler,
                 audit=runtime.audit,
             ),

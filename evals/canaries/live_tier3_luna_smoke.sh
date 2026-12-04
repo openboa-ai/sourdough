@@ -61,15 +61,11 @@ curl -fsS -X PATCH "http://127.0.0.1:${PORT}/v1/admin/config" \
 PYTHONPATH="${REPO_ROOT}/src" "${REPO_ROOT}/.venv/bin/python" -m sourdough.cli \
   --admin-url "http://127.0.0.1:${PORT}" init --template "${REPO_ROOT}/templates/founding" >/dev/null
 
-CH_ID=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
+echo "[3/7] Triggering Two-Agent Handoff (Board -> ceo -> finance via unified Work OS)..."
+ROOT_WORK_ID=$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
   -H "Content-Type: application/json" \
-  -d '{"actor_id":"board:owner","action":"collab.list_channels","args":{}}' \
-  | python3 -c 'import json,sys; items=json.load(sys.stdin)["data"]["channels"]; print([c["channel_id"] for c in items if c["name"]=="general"][0])')
-
-echo "[3/7] Triggering Two-Agent Handoff (Board -> @ceo -> @finance)..."
-curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
-  -H "Content-Type: application/json" \
-  -d "{\"actor_id\":\"board:owner\",\"action\":\"collab.post\",\"args\":{\"channel_id\":\"${CH_ID}\",\"body\":\"@ceo Two-agent workflow: (1) Run 'sd call work.create --json {\\\"title\\\":\\\"Book Seed Capital\\\",\\\"description\\\":\\\"Record USD 100.00 paid-in capital (100000000 minor units)\\\",\\\"assignee_id\\\":\\\"finance\\\"}' to create the task. (2) Post ONE concise message in channel ${CH_ID} via 'sd call collab.post' mentioning @finance with the created work_id and instructing them to: (a) inspect 'sd describe ledger.post' and post a balanced USD 100.00 (100000000 minor, minor_exponent 6) entry debiting asset:cash:operating and crediting equity:capital, (b) mark the work item done via 'sd call work.update', (c) append '- Booked USD 100.00 seed capital' to /repo/agents/finance/MEMORY.md, and (d) reply briefly in channel ${CH_ID} without mentioning ceo. Finish immediately after posting.\"}}" >/dev/null
+  -d '{"actor_id":"board:owner","action":"work.create","args":{"kind":"initiative","title":"Seed Capital Booking","assignee_id":"ceo","description":"Two-agent workflow: (1) Run sd call work.create --json {\"title\":\"Book Seed Capital\",\"parent_id\":\"<this work_id>\",\"description\":\"Record USD 100.00 paid-in capital (100000000 minor units). Inspect sd describe ledger.post, post balanced USD 100.00 (100000000 minor, minor_exponent 6) entry debiting asset:cash:operating and crediting equity:capital, mark this work done via sd call work.update, append - Booked USD 100.00 seed capital to /repo/agents/finance/MEMORY.md, and add a brief work.comment.\",\"assignee_id\":\"finance\"} to delegate to finance. (2) Finish immediately."}}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["work_id"])')
 
 echo "[4/7] Waiting for BOTH ceo (Shift 1) and finance (Shift 1) to complete autonomously..."
 for _ in $(seq 1 90); do
@@ -98,7 +94,7 @@ done
 echo "[5/7] Triggering Warm-Sandbox Continuity (ceo Shift 2 with fresh ShiftToken, reading Trial Balance)..."
 curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
   -H "Content-Type: application/json" \
-  -d "{\"actor_id\":\"board:owner\",\"action\":\"collab.post\",\"args\":{\"channel_id\":\"${CH_ID}\",\"body\":\"@ceo Follow-up check (warm resume): Run 'sd call ledger.report --json {\\\"report_type\\\":\\\"trial_balance\\\"}' and post ONE brief confirmation in channel ${CH_ID} reporting the operating cash balance (do not mention finance).\"}}" >/dev/null
+  -d "{\"actor_id\":\"board:owner\",\"action\":\"work.comment\",\"args\":{\"work_id\":\"${ROOT_WORK_ID}\",\"body\":\"@ceo Follow-up check (warm resume): Run 'sd call ledger.report --json {\\\"report_type\\\":\\\"trial_balance\\\"}' and post ONE brief status_update on ${ROOT_WORK_ID} via 'sd call work.comment' reporting the operating cash balance (do not mention finance).\"}}" >/dev/null
 
 for _ in $(seq 1 60); do
   CEO_SHIFTS=$(docker exec "${INSTANCE}-control-plane-1" python3 -c '
@@ -126,7 +122,7 @@ print(conn.execute("SELECT COUNT(*) FROM shifts").fetchone()[0])
 ')
 PAUSED_HTTP=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:${PORT}/v1/admin/actions/call" \
   -H "Content-Type: application/json" \
-  -d "{\"actor_id\":\"board:owner\",\"action\":\"collab.post\",\"args\":{\"channel_id\":\"${CH_ID}\",\"body\":\"@ceo Should be rejected while paused.\"}}")
+  -d "{\"actor_id\":\"board:owner\",\"action\":\"work.comment\",\"args\":{\"work_id\":\"${ROOT_WORK_ID}\",\"body\":\"@ceo Should be rejected while paused.\"}}")
 if [[ "${PAUSED_HTTP}" != "503" ]]; then
   echo "ERROR: Expected HTTP 503 during Operational Pause, got ${PAUSED_HTTP}" >&2
   exit 1
@@ -156,14 +152,14 @@ usage = [dict(r) for r in conn.execute("SELECT agent_id, shift_id, provider, mod
 work = [dict(r) for r in conn.execute("SELECT work_id, title, status, assignee_id, created_by FROM work_items")]
 txs = [dict(r) for r in conn.execute("SELECT tx_id, status, description, actor_id, shift_id FROM ledger_transactions")]
 entries = [dict(r) for r in conn.execute("SELECT tx_id, account_id, direction, amount_minor, currency FROM ledger_entries")]
-msgs = [dict(r) for r in conn.execute("SELECT message_id, sender_id, body FROM messages ORDER BY message_id")]
+work_entries = [dict(r) for r in conn.execute("SELECT entry_id, work_id, author_id, kind, body FROM work_entries ORDER BY entry_id")]
 
 print("SHIFTS:", json.dumps(shifts, indent=2))
 print("USAGE_RECORDS:", json.dumps(usage, indent=2))
 print("WORK_ITEMS:", json.dumps(work, indent=2))
 print("LEDGER_TRANSACTIONS:", json.dumps(txs, indent=2))
 print("LEDGER_ENTRIES:", json.dumps(entries, indent=2))
-print("MESSAGES:", json.dumps(msgs, indent=2))
+print("WORK_ENTRIES:", json.dumps(work_entries, indent=2))
 
 fin_mem = subprocess.check_output(["git", "--git-dir", "/data/repo.git", "show", "main:agents/finance/MEMORY.md"], text=True)
 print("FINANCE_MEMORY_MD:\n" + fin_mem)

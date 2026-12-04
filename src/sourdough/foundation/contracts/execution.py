@@ -88,6 +88,7 @@ class ShiftExecutionInput:
     wake_context_md: str = ""
     role: str = ""
     consolidation_digest: bytes | None = None
+    consolidation_outcomes_digest: bytes | None = None
 
     @property
     def name(self) -> str:
@@ -112,13 +113,31 @@ class ShiftExecutionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ConsolidationOutcomeInput:
+    """Outcome record from a completed WorkItem staged into Memory Consolidation (ADR-43)."""
+
+    entry_id: int
+    work_id: str
+    title: str
+    expected_outcome: str
+    outcome_status: str
+    summary: str
+    body: str
+    meta: Mapping[str, Any] = field(default_factory=dict)
+    created_at_ns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ConsolidationPlan:
-    """Decision whether to skip Consolidation at $0 or stage a redacted session digest."""
+    """Decision whether to skip Consolidation at $0 or stage redacted shift & outcome digests."""
 
     should_run: bool
     newest_shift_id: str | None = None
     digest_bytes: bytes = b""
     activity_shift_count: int = 0
+    newest_outcome_entry_id: int | None = None
+    outcome_digest_bytes: bytes = b""
+    outcome_count: int = 0
 
 
 class ConsolidationPlannerPort(Protocol):
@@ -126,9 +145,24 @@ class ConsolidationPlannerPort(Protocol):
 
     def read_cursor(self, agent_id: str) -> str | None: ...
 
-    def plan(self, agent_id: str, recent_records: Sequence[SessionRecord]) -> ConsolidationPlan: ...
+    def read_outcome_cursor(self, agent_id: str) -> int: ...
 
-    def advance_cursor(self, agent_id: str, shift_id: str, *, updated_at_ns: int) -> None: ...
+    def plan(
+        self,
+        agent_id: str,
+        recent_records: Sequence[SessionRecord],
+        *,
+        recent_outcomes: Sequence[ConsolidationOutcomeInput] = (),
+    ) -> ConsolidationPlan: ...
+
+    def advance_cursor(
+        self,
+        agent_id: str,
+        shift_id: str | None,
+        *,
+        updated_at_ns: int,
+        outcome_entry_id: int | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)

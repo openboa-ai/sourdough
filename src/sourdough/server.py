@@ -36,7 +36,6 @@ from sourdough.company import (
     EventRouterHooks,
     HealthWatchdog,
     LedgerService,
-    MessengerService,
     OperationalPauseService,
     OrchestratorDeps,
     PauseHooks,
@@ -90,7 +89,6 @@ class ControlPlaneRuntime:
     pause: OperationalPauseService
     policies: PolicyService
     agents: AgentService
-    messenger: MessengerService
     work_board: WorkBoardService
     connectors: ConnectorService
     ledger: LedgerService
@@ -143,7 +141,6 @@ def build_control_plane(
         hooks=EventRouterHooks(config_provider=_cfg_provider, transport=events, audit=audit),
     )
     timer_scheduler = TimerScheduler(state=state, transport=events, pause_guard=pause)
-    messenger = MessengerService(state=state, transport=events)
     work_board = WorkBoardService(
         state=state,
         transport=events,
@@ -165,7 +162,6 @@ def build_control_plane(
             pause=pause,
             policies=policies,
             agents=agents,
-            messenger=messenger,
             work_board=work_board,
             timers=timer_scheduler,
             transport=events,
@@ -248,7 +244,7 @@ def build_control_plane(
                 repo=repo,
                 policies=policies,
                 agents=agents,
-                messenger=messenger,
+                work_board=work_board,
                 timers=timer_scheduler,
                 audit=audit,
             ),
@@ -326,7 +322,6 @@ def build_control_plane(
         pause=pause,
         policies=policies,
         agents=agents,
-        messenger=messenger,
         work_board=work_board,
         connectors=connectors,
         ledger=ledger,

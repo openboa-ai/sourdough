@@ -150,7 +150,7 @@ async def _init_founding(runtime: ControlPlaneRuntime) -> None:
             repo=runtime.repo,
             policies=runtime.policies,
             agents=runtime.agents,
-            messenger=runtime.messenger,
+            work_board=runtime.work_board,
             timers=runtime.timer_scheduler,
             audit=runtime.audit,
         ),

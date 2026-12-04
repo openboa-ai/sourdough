@@ -1,16 +1,36 @@
-"""Active Blackboard Shared Work Board service (REQ-COL-04..05, ADR-38, ADR-39)."""
+"""Unified Work-Centric OS board service (ADR-38, ADR-39, ADR-41..ADR-43)."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 
-from sourdough.company.audit import AuditService
+from sourdough.company.collab.work_board_ops import (
+    ResolvedWorkUpdate,
+    apply_relation_edits,
+    attach_create_relations,
+    build_create_events,
+    build_updated_record,
+    check_create_targets,
+    validate_create_input,
+)
+from sourdough.company.collab.work_entries_ops import (
+    AddWorkEntryInput,
+    WorkEntryResult,
+    execute_add_entry,
+    has_open_blocking_elicitations,
+    validate_parent_hierarchy,
+)
 from sourdough.company.collab.work_events import (
     clean_agent_id,
     verify_linked_branches_merged,
     verify_linked_branches_pushed,
+)
+from sourdough.company.collab.work_outcomes_ops import (
+    OutcomeRecordResult,
+    RecordOutcomeInput,
+    execute_record_outcome,
+    schedule_outcome_review_timer,
 )
 from sourdough.company.collab.work_transitions import (
     FeedbackOutcome,
@@ -20,89 +40,26 @@ from sourdough.company.collab.work_transitions import (
     record_review_feedback,
     unresolved_blockers,
 )
-from sourdough.company.events.causal import next_causal_fields
-from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.company.collab.work_types import (
+    CreateWorkInput,
+    UpdateWorkInput,
+    WorkBoardHooks,
+    WorkItemDetails,
+)
+from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
-    WorkDependencyRecord,
+    WorkExecutionStats,
     WorkItemRecord,
+    WorkQueryFilter,
     WorkStatus,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import (
-    NotFoundError,
-    PreconditionFailedError,
-    ValidationFailedError,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class CreateWorkInput:
-    """Parameters for creating a domain-neutral WorkItem with optional DAG blockers."""
-
-    title: str
-    created_by: str
-    description: str = ""
-    priority: int = 2
-    assignee_id: str | None = None
-    reviewer_id: str | None = None
-    parent_id: str | None = None
-    links: tuple[str, ...] = ()
-    thread_root_id: int | None = None
-    blocked_by: tuple[str, ...] = ()
-    idempotency_key: str | None = None
-    due_at_ns: int | None = None
-    trigger_loop_depth: int = 0
-    correlation_id: str = ""
-    causation_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class UpdateWorkInput:
-    """Consolidated CAS update (claim, status, assignment, links, DAG edges)."""
-
-    work_id: str
-    expected_version: int
-    actor_id: str
-    claim: bool = False
-    override_blockers: bool = False
-    status: WorkStatus | None = None
-    title: str | None = None
-    description: str | None = None
-    priority: int | None = None
-    assignee_id: str | None = None
-    reviewer_id: str | None = None
-    links: tuple[str, ...] | None = None
-    add_blocked_by: tuple[str, ...] = ()
-    review_feedback: str | None = None
-    trigger_loop_depth: int = 0
-    correlation_id: str = ""
-    causation_id: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class WorkItemDetails:
-    """Rich work item view bundling item, blockers, dependents & linked thread root."""
-
-    item: WorkItemRecord
-    blocked_by: tuple[str, ...]
-    dependents: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class WorkBoardHooks:
-    """Optional collaborator hooks for WorkBoardService (config, repo, audit, scope cleanup)."""
-
-    config_provider: Callable[[], RuntimeConfig] | None = None
-    repo: RepoStore | None = None
-    audit: AuditService | None = None
-    on_work_closed: Callable[[str], None] | None = None
+from sourdough.foundation.errors import NotFoundError, PreconditionFailedError
 
 
 class WorkBoardService:
-    """Manages active Blackboard work_items, CAS claiming, DAG unblocking & parent rollup."""
+    """Manages unified WorkItems, work_entries, directed relations, elicitations & outcomes."""
 
     def __init__(
         self,
@@ -124,7 +81,6 @@ class WorkBoardService:
         self._on_work_closed = h.on_work_closed
 
     def set_on_work_closed(self, callback: Callable[[str], None]) -> None:
-        """Register post-wiring callback notifying Context VM when work reaches done/cancelled."""
         self._on_work_closed = callback
 
     def _max_review_rounds(self) -> int:
@@ -137,159 +93,158 @@ class WorkBoardService:
             return self._config_provider().repo.default_branch
         return "main"
 
-    def list_items(
-        self,
-        *,
-        status: WorkStatus | None = None,
-        assignee_id: str | None = None,
-        reviewer_id: str | None = None,
-        limit: int = 20,
-    ) -> Sequence[WorkItemRecord]:
+    def list_items(self, filt: WorkQueryFilter | None = None) -> Sequence[WorkItemRecord]:
+        f = filt or WorkQueryFilter()
         with self._state.begin_read() as ro:
             rows = ro.collab.list_work_items(
-                status=status, assignee_id=clean_agent_id(assignee_id), limit=limit
+                status=f.status,
+                assignee_id=clean_agent_id(f.assignee_id),
+                kind=f.kind,
+                outcome_status=f.outcome_status,
+                parent_id=f.parent_id,
+                limit=f.limit,
             )
-        if reviewer_id is not None:
-            clean_rev = reviewer_id.strip()
+        if f.reviewer_id is not None:
+            clean_rev = f.reviewer_id.strip()
             rows = [
                 w
                 for w in rows
                 if (w.reviewer_id or "") == clean_rev
                 or clean_agent_id(w.reviewer_id) == clean_agent_id(clean_rev)
             ]
+        if f.priority_max is not None:
+            rows = [w for w in rows if w.priority <= f.priority_max]
         return rows
+
+    def _assemble_details(
+        self,
+        ro: UnitOfWork,
+        item: WorkItemRecord,
+        *,
+        include_entries: bool,
+        entries_limit: int = 20,
+        after_entry_id: int | None = None,
+    ) -> WorkItemDetails:
+        outgoing, incoming = ro.collab.list_relations(item.work_id)
+        blocked_by = tuple(r.source_work_id for r in incoming if r.relation_kind == "blocks")
+        dependents = tuple(r.target_work_id for r in outgoing if r.relation_kind == "blocks")
+        follows_up = tuple(r.target_work_id for r in outgoing if r.relation_kind == "follows_up")
+        followed_by = tuple(r.source_work_id for r in incoming if r.relation_kind == "follows_up")
+        relates = tuple(
+            dict.fromkeys(
+                [r.target_work_id for r in outgoing if r.relation_kind == "relates_to"]
+                + [r.source_work_id for r in incoming if r.relation_kind == "relates_to"]
+            )
+        )
+        parent = ro.collab.get_work_item(item.parent_id) if item.parent_id else None
+        children = tuple(ro.collab.list_children(item.work_id))
+        entries = (
+            tuple(
+                ro.collab.list_work_entries(
+                    item.work_id, limit=entries_limit, after_entry_id=after_entry_id
+                )
+            )
+            if include_entries
+            else ()
+        )
+        open_els = tuple(ro.collab.list_open_elicitations(work_id=item.work_id))
+        stats = (
+            ro.collab.get_work_execution_stats(item.work_id)
+            if include_entries
+            else WorkExecutionStats()
+        )
+        return WorkItemDetails(
+            item=item,
+            blocked_by=blocked_by,
+            dependents=dependents,
+            follows_up=follows_up,
+            followed_by=followed_by,
+            relates_to=relates,
+            parent_title=parent.title if parent is not None else None,
+            children=children,
+            entries=entries,
+            open_elicitations=open_els,
+            execution_stats=stats,
+        )
 
     def get_details_batch(self, work_ids: Sequence[str]) -> list[WorkItemDetails]:
         out: list[WorkItemDetails] = []
         with self._state.begin_read() as ro:
             for wid in work_ids:
                 item = ro.collab.get_work_item(wid)
-                if item is None:
-                    continue
-                out.append(
-                    WorkItemDetails(
-                        item=item,
-                        blocked_by=tuple(ro.collab.list_blockers(wid)),
-                        dependents=tuple(ro.collab.list_dependents(wid)),
-                    )
-                )
+                if item is not None:
+                    out.append(self._assemble_details(ro, item, include_entries=False))
         return out
 
-    def get_details(self, work_id: str) -> WorkItemDetails:
+    def get_details(
+        self,
+        work_id: str,
+        *,
+        entries_limit: int = 20,
+        after_entry_id: int | None = None,
+    ) -> WorkItemDetails:
         with self._state.begin_read() as ro:
             item = ro.collab.get_work_item(work_id)
             if item is None:
                 raise NotFoundError(f"Work item '{work_id}' not found.")
-            blockers = tuple(ro.collab.list_blockers(work_id))
-            dependents = tuple(ro.collab.list_dependents(work_id))
-        return WorkItemDetails(item=item, blocked_by=blockers, dependents=dependents)
+            return self._assemble_details(
+                ro,
+                item,
+                include_entries=True,
+                entries_limit=entries_limit,
+                after_entry_id=after_entry_id,
+            )
 
     async def create_item(self, req: CreateWorkInput) -> tuple[WorkItemRecord, bool]:
-        """Create a work item idempotently, validate DAG blockers & emit work.assigned."""
-        if not req.title.strip():
-            raise ValidationFailedError("Work item title cannot be empty.")
-        if not (0 <= req.priority <= 4):
-            raise ValidationFailedError("Work item priority must be between 0 and 4.")
+        """Create an initiative or work item idempotently, validate hierarchy/DAG & emit wakes."""
+        validate_create_input(req)
         now_ns = self._clock.now_ns()
         new_id = self._ids.new_id("wrk")
 
         with self._state.begin_write() as uow:
-            has_open_blocker = False
-            for bid in req.blocked_by:
-                blocker = uow.collab.get_work_item(bid)
-                if blocker is None:
-                    raise NotFoundError(f"Blocker work item '{bid}' not found.")
-                if blocker.status != "done":
-                    has_open_blocker = True
-            initial_status: WorkStatus = "blocked" if has_open_blocker else "open"
-            candidate = WorkItemRecord(
-                work_id=new_id,
-                parent_id=req.parent_id,
-                idempotency_key=req.idempotency_key,
-                title=req.title.strip(),
-                description=req.description,
-                priority=req.priority,
-                status=initial_status,
-                assignee_id=clean_agent_id(req.assignee_id),
-                reviewer_id=req.reviewer_id,
-                created_by=req.created_by,
-                links_json=json.dumps(list(req.links)),
-                thread_root_id=req.thread_root_id,
-                version=1,
-                due_at_ns=req.due_at_ns,
-                created_at_ns=now_ns,
-                updated_at_ns=now_ns,
+            validate_parent_hierarchy(uow, child_kind=req.kind, parent_id=req.parent_id)
+            has_open_blocker = check_create_targets(uow, req)
+            initial_status: WorkStatus = (
+                "triage" if req.status == "triage" else ("blocked" if has_open_blocker else "open")
             )
-            saved = uow.collab.create_work_item(candidate)
+            saved = uow.collab.create_work_item(
+                WorkItemRecord(
+                    work_id=new_id,
+                    kind=req.kind,
+                    parent_id=req.parent_id,
+                    idempotency_key=req.idempotency_key,
+                    title=req.title.strip(),
+                    description=req.description,
+                    priority=req.priority,
+                    status=initial_status,
+                    assignee_id=clean_agent_id(req.assignee_id),
+                    reviewer_id=req.reviewer_id,
+                    created_by=req.created_by,
+                    links_json=json.dumps(list(req.links)),
+                    expected_outcome=req.expected_outcome.strip(),
+                    outcome_review_at_ns=req.outcome_review_at_ns,
+                    version=1,
+                    due_at_ns=req.due_at_ns,
+                    created_at_ns=now_ns,
+                    updated_at_ns=now_ns,
+                )
+            )
             deduped = saved.work_id != new_id
             if not deduped:
-                for bid in req.blocked_by:
-                    uow.collab.add_dependency(WorkDependencyRecord(saved.work_id, bid))
+                attach_create_relations(uow, saved, req, now_ns=now_ns)
+            triage_target = None
+            if not deduped and saved.status == "triage":
+                ceo = uow.agents.get("ceo")
+                if ceo is not None and ceo.status == "active":
+                    triage_target = "ceo"
             uow.commit()
 
         if not deduped:
-            await self._publish_create_events(saved, req, now_ns=now_ns)
+            for env in build_create_events(
+                saved, req, now_ns=now_ns, triage_target=triage_target, ids=self._ids
+            ):
+                await self._transport.publish(env)
         return saved, deduped
-
-    async def _publish_create_events(
-        self, saved: WorkItemRecord, req: CreateWorkInput, *, now_ns: int
-    ) -> None:
-        ev_id = self._ids.new_id("ev")
-        depth, corr, caus = next_causal_fields(
-            actor_id=req.created_by,
-            trigger_loop_depth=req.trigger_loop_depth,
-            correlation_id=req.correlation_id,
-            causation_id=req.causation_id,
-            fallback_correlation_id=ev_id,
-        )
-        actor_agent = clean_agent_id(req.created_by)
-        should_wake_assignee = bool(
-            saved.assignee_id and saved.assignee_id != actor_agent and saved.status != "blocked"
-        )
-        await self._transport.publish(
-            EventEnvelope(
-                event_id=ev_id,
-                topic="work.created",
-                source="core.collab",
-                actor_id=req.created_by,
-                resource_ref=f"work:{saved.work_id}",
-                target_ids=(),
-                dedupe_key=f"work-created:{saved.work_id}",
-                correlation_id=corr,
-                causation_id=caus,
-                loop_depth=depth,
-                occurred_at_ns=now_ns,
-                payload={
-                    "work_id": saved.work_id,
-                    "title": saved.title,
-                    "status": saved.status,
-                    "parent_id": saved.parent_id,
-                    "assignee_id": saved.assignee_id,
-                },
-            )
-        )
-        if should_wake_assignee and saved.assignee_id:
-            await self._transport.publish(
-                EventEnvelope(
-                    event_id=self._ids.new_id("ev"),
-                    topic="work.assigned",
-                    source="core.collab",
-                    actor_id=req.created_by,
-                    resource_ref=f"work:{saved.work_id}",
-                    target_ids=(saved.assignee_id,),
-                    dedupe_key=f"work-assigned:{saved.work_id}:v{saved.version}:{saved.assignee_id}",
-                    correlation_id=corr,
-                    causation_id=caus,
-                    loop_depth=depth,
-                    occurred_at_ns=now_ns,
-                    payload={
-                        "work_id": saved.work_id,
-                        "title": saved.title,
-                        "status": saved.status,
-                        "assignee_id": saved.assignee_id,
-                    },
-                )
-            )
 
     def _apply_claim_guard(
         self, uow: UnitOfWork, cur: WorkItemRecord, req: UpdateWorkInput
@@ -298,7 +253,14 @@ class WorkBoardService:
             next_assignee = (
                 clean_agent_id(req.assignee_id) if req.assignee_id is not None else cur.assignee_id
             )
-            return req.status or cur.status, next_assignee
+            next_status = req.status or cur.status
+            if (
+                cur.status == "triage"
+                and next_status == "open"
+                and unresolved_blockers(uow, cur.work_id)
+            ):
+                next_status = "blocked"
+            return next_status, next_assignee
         if cur.status != "open":
             raise PreconditionFailedError(
                 f"Cannot claim work '{cur.work_id}' in status '{cur.status}'."
@@ -311,8 +273,44 @@ class WorkBoardService:
             )
         return "in_progress", clean_agent_id(req.actor_id)
 
+    def _check_transition_guards(
+        self,
+        uow: UnitOfWork,
+        cur: WorkItemRecord,
+        *,
+        next_status: WorkStatus,
+        next_assignee: str | None,
+        next_links_json: str,
+        actor_id: str,
+    ) -> None:
+        if (
+            cur.status == "needs_input"
+            and next_status in {"in_review", "done"}
+            and has_open_blocking_elicitations(uow, cur.work_id)
+        ):
+            raise PreconditionFailedError(
+                f"Work '{cur.work_id}' has unresolved elicitation(s) awaiting input.",
+                hint="Reply to the open elicitation via work.comment first.",
+            )
+        if cur.status != "in_review" and next_status == "in_review":
+            verify_linked_branches_pushed(
+                self._repo,
+                work_id=cur.work_id,
+                links_json=next_links_json,
+                assignee_id=next_assignee,
+                actor_id=actor_id,
+            )
+        if cur.status != "done" and next_status == "done":
+            verify_linked_branches_merged(
+                self._repo,
+                work_id=cur.work_id,
+                links_json=next_links_json,
+                assignee_id=next_assignee,
+                default_branch=self._default_branch(),
+            )
+
     async def update_item(self, req: UpdateWorkInput) -> tuple[WorkItemRecord, tuple[str, ...]]:
-        """Apply CAS update, claim/merge guards, review escalation & parent rollup events."""
+        """Apply CAS update, guards, review feedback, parent rollup & outcome timer scheduling."""
         now_ns = self._clock.now_ns()
         clean_fb = req.review_feedback.strip() if req.review_feedback else ""
 
@@ -320,34 +318,25 @@ class WorkBoardService:
             cur = uow.collab.get_work_item(req.work_id)
             if cur is None:
                 raise NotFoundError(f"Work item '{req.work_id}' not found.")
-            for bid in req.add_blocked_by:
-                if uow.collab.get_work_item(bid) is None:
-                    raise NotFoundError(f"Blocker work item '{bid}' not found.")
-                uow.collab.add_dependency(WorkDependencyRecord(cur.work_id, bid))
-
+            next_parent = req.parent_id if req.parent_id is not None else cur.parent_id
+            if req.parent_id is not None and req.parent_id != cur.parent_id:
+                validate_parent_hierarchy(
+                    uow, child_kind=cur.kind, parent_id=next_parent, work_id=cur.work_id
+                )
+            apply_relation_edits(uow, cur, req, now_ns=now_ns)
             next_status, next_assignee = self._apply_claim_guard(uow, cur, req)
             next_links_json = (
                 json.dumps(list(req.links)) if req.links is not None else cur.links_json
             )
-            if cur.status != "in_review" and next_status == "in_review":
-                verify_linked_branches_pushed(
-                    self._repo,
-                    work_id=cur.work_id,
-                    links_json=next_links_json,
-                    assignee_id=next_assignee,
-                    actor_id=req.actor_id,
-                )
-            if cur.status != "done" and next_status == "done":
-                verify_linked_branches_merged(
-                    self._repo,
-                    work_id=cur.work_id,
-                    links_json=next_links_json,
-                    assignee_id=next_assignee,
-                    default_branch=self._default_branch(),
-                )
-
+            self._check_transition_guards(
+                uow,
+                cur,
+                next_status=next_status,
+                next_assignee=next_assignee,
+                next_links_json=next_links_json,
+                actor_id=req.actor_id,
+            )
             next_reviewer = req.reviewer_id if req.reviewer_id is not None else cur.reviewer_id
-            next_thread_root = cur.thread_root_id
             fb: FeedbackOutcome | None = None
             if clean_fb:
                 fb = record_review_feedback(
@@ -360,35 +349,32 @@ class WorkBoardService:
                         feedback=clean_fb,
                         max_review_rounds=self._max_review_rounds(),
                         now_ns=now_ns,
+                        shift_id=req.shift_id,
                     ),
-                    ids=self._ids,
                 )
-                next_thread_root = fb.thread_root_id
                 if fb.escalated_to is not None:
                     next_status = "in_review"
                     next_reviewer = fb.escalated_to
 
-            updated_rec = WorkItemRecord(
-                work_id=cur.work_id,
-                parent_id=cur.parent_id,
-                idempotency_key=cur.idempotency_key,
-                title=req.title.strip() if req.title is not None else cur.title,
-                description=req.description if req.description is not None else cur.description,
-                priority=req.priority if req.priority is not None else cur.priority,
-                status=next_status,
-                assignee_id=next_assignee,
-                reviewer_id=next_reviewer,
-                created_by=cur.created_by,
-                links_json=next_links_json,
-                thread_root_id=next_thread_root,
-                version=cur.version,
-                due_at_ns=cur.due_at_ns,
-                created_at_ns=cur.created_at_ns,
-                updated_at_ns=now_ns,
+            updated_rec = build_updated_record(
+                cur,
+                req,
+                ResolvedWorkUpdate(
+                    parent_id=next_parent,
+                    status=next_status,
+                    assignee_id=next_assignee,
+                    reviewer_id=next_reviewer,
+                    links_json=next_links_json,
+                    now_ns=now_ns,
+                ),
             )
             saved = uow.collab.update_work_item_cas(
                 updated_rec, expected_version=req.expected_version
             )
+            if cur.status != "done" and saved.status == "done":
+                schedule_outcome_review_timer(
+                    uow, work=saved, actor_id=req.actor_id, now_ns=now_ns, ids=self._ids
+                )
             unblocked_ids, emitted_events = collect_work_transition_events(
                 uow,
                 TransitionContext(
@@ -412,3 +398,32 @@ class WorkBoardService:
         for env in emitted_events:
             await self._transport.publish(env)
         return saved, tuple(unblocked_ids)
+
+    async def add_entry(self, req: AddWorkEntryInput) -> WorkEntryResult:
+        """Append a typed entry (comment, elicitation, status_update, verification) onto a Work."""
+        now_ns = self._clock.now_ns()
+        with self._state.begin_write() as uow:
+            res = execute_add_entry(uow, req, now_ns=now_ns, ids=self._ids)
+            uow.commit()
+        for env in res.events:
+            await self._transport.publish(env)
+        return res
+
+    async def record_outcome(self, req: RecordOutcomeInput) -> OutcomeRecordResult:
+        """Record observed post-completion outcome & optionally spawn follow-up works."""
+        now_ns = self._clock.now_ns()
+        with self._state.begin_write() as uow:
+            res = execute_record_outcome(uow, req, now_ns=now_ns, ids=self._ids)
+            uow.commit()
+        for env in res.events:
+            await self._transport.publish(env)
+        return res
+
+
+__all__ = [
+    "CreateWorkInput",
+    "UpdateWorkInput",
+    "WorkBoardHooks",
+    "WorkBoardService",
+    "WorkItemDetails",
+]
