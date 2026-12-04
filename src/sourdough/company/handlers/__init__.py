@@ -18,6 +18,7 @@ from sourdough.company.handlers.work import build_work_actions
 from sourdough.company.pause import OperationalPauseService
 from sourdough.company.scheduler import TimerScheduler
 from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.types import Clock, IdGenerator
@@ -36,6 +37,7 @@ class CoreCatalogDeps:
     messenger: MessengerService
     work_board: WorkBoardService
     timers: TimerScheduler
+    transport: EventTransport | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -48,13 +50,26 @@ def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
         *build_scheduling_actions(
             state=deps.state, timers=deps.timers, clock=deps.clock, ids=deps.ids
         ),
-        *build_governance_actions(state=deps.state, agents=deps.agents, policies=deps.policies),
-        *build_finance_and_oversight_actions(state=deps.state, clock=deps.clock, ids=deps.ids),
+        *build_governance_actions(
+            state=deps.state,
+            agents=deps.agents,
+            policies=deps.policies,
+            transport=deps.transport,
+            clock=deps.clock,
+            ids=deps.ids,
+        ),
+        *build_finance_and_oversight_actions(
+            state=deps.state,
+            transport=deps.transport,
+            clock=deps.clock,
+            ids=deps.ids,
+        ),
         *build_company_actions(
             state=deps.state,
             config_provider=deps.config_provider,
             repo=deps.repo,
             pause=deps.pause,
+            transport=deps.transport,
         ),
     ]
     return {s.descriptor.name: s for s in specs}

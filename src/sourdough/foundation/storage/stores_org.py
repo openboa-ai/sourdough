@@ -362,5 +362,5 @@ class SqlAuditStore:
             stmt = stmt.where(audit_log_table.c.trace_id == trace_id)
         if shift_id is not None:
             stmt = stmt.where(audit_log_table.c.shift_id == shift_id)
-        stmt = stmt.limit(max(1, min(limit, 500)))
+        stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_audit(r) for r in self._conn.execute(stmt).mappings()]

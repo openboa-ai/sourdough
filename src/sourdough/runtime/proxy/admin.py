@@ -18,6 +18,7 @@ from sourdough.foundation.contracts.proxy import (
     AdminAuditHandler,
     AdminHandler,
     AdminOpsHandler,
+    AdminProductionHandler,
     AdminSseEvent,
     ConnectorAdminHandler,
     WebhookIngress,
@@ -36,6 +37,7 @@ class AdminIngressDeps:
     dispatcher: ActionDispatcher
     admin_ops: AdminOpsHandler | None = None
     admin_audit: AdminAuditHandler | None = None
+    admin_prod: AdminProductionHandler | None = None
     connector_admin: ConnectorAdminHandler | None = None
     webhook_ingress: WebhookIngress | None = None
     security: AdminSecurityConfig | None = None

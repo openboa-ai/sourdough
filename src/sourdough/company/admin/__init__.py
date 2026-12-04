@@ -10,16 +10,24 @@ from sourdough.company.admin.bootstrap import (
 from sourdough.company.admin.events import AdminEventHub
 from sourdough.company.admin.export import build_portable_export, write_export_bundle
 from sourdough.company.admin.handler import AdminHandlerDeps, CompanyAdminHandler
+from sourdough.company.admin.production_ops import (
+    AdminProductionDeps,
+    CompanyAdminProductionOps,
+    is_board_escalated_work,
+)
 
 __all__ = [
     "AdminAuditDeps",
     "AdminEventHub",
     "AdminHandlerDeps",
+    "AdminProductionDeps",
     "BootstrapDeps",
     "BootstrapRequest",
     "CompanyAdminAuditOps",
     "CompanyAdminHandler",
+    "CompanyAdminProductionOps",
     "build_portable_export",
+    "is_board_escalated_work",
     "load_template_bundle",
     "run_bootstrap",
     "write_export_bundle",

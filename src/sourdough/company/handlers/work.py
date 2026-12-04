@@ -31,7 +31,13 @@ def _parse_status(raw: str | None) -> WorkStatus | None:
     return st
 
 
-def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, Any]:
+def _serialize_work(
+    item: WorkItemRecord,
+    *,
+    concise: bool = True,
+    blocked_by: tuple[str, ...] | None = None,
+    dependents: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {
         "work_id": item.work_id,
         "title": item.title,
@@ -40,12 +46,21 @@ def _serialize_work(item: WorkItemRecord, *, concise: bool = True) -> dict[str, 
         "assignee_id": item.assignee_id,
         "reviewer_id": item.reviewer_id,
         "version": item.version,
+        "updated_at_ns": item.updated_at_ns,
     }
     if not concise:
         out["description"] = item.description
+        out["created_by"] = item.created_by
         out["links"] = json.loads(item.links_json)
         out["thread_root_id"] = item.thread_root_id
         out["parent_id"] = item.parent_id
+        out["created_at_ns"] = item.created_at_ns
+        out["due_at_ns"] = item.due_at_ns
+        if blocked_by is not None:
+            out["blocked_by"] = list(blocked_by)
+            out["blocked_by_count"] = len(blocked_by)
+        if dependents is not None:
+            out["dependents"] = list(dependents)
     return out
 
 
@@ -60,14 +75,31 @@ def build_work_actions(board: WorkBoardService) -> list[ActionSpec]:
     async def _list(req: ActionCallRequest) -> Mapping[str, Any]:
         status = _parse_status(optional_str(req.args, "status"))
         assignee = optional_str(req.args, "assignee_id")
-        items = board.list_items(status=status, assignee_id=assignee, limit=100)
+        reviewer = optional_str(req.args, "reviewer_id")
+        items = board.list_items(
+            status=status, assignee_id=assignee, reviewer_id=reviewer, limit=5000
+        )
         page, nxt = paginate_items(
             items,
             cursor=optional_str(req.args, "cursor"),
             limit=optional_int(req.args, "limit"),
         )
         concise = bool(req.args.get("concise", True))
-        return {"items": [_serialize_work(w, concise=concise) for w in page], "next_cursor": nxt}
+        if concise:
+            return {"items": [_serialize_work(w, concise=True) for w in page], "next_cursor": nxt}
+        details = board.get_details_batch([w.work_id for w in page])
+        return {
+            "items": [
+                _serialize_work(
+                    d.item,
+                    concise=False,
+                    blocked_by=d.blocked_by,
+                    dependents=d.dependents,
+                )
+                for d in details
+            ],
+            "next_cursor": nxt,
+        }
 
     async def _get(req: ActionCallRequest) -> Mapping[str, Any]:
         wid = require_str(req.args, "work_id")
@@ -132,6 +164,7 @@ def build_work_actions(board: WorkBoardService) -> list[ActionSpec]:
                 reviewer_id=optional_str(req.args, "reviewer_id"),
                 links=links,
                 add_blocked_by=str_tuple(req.args, "add_blocked_by"),
+                review_feedback=optional_str(req.args, "review_feedback"),
             )
         )
         out = _serialize_work(saved, concise=False)

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 from sourdough.company.handlers.common import ActionSpec, optional_str, require_str
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.repos import PublishRequest, RepoStore
 from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
 
 
@@ -20,17 +23,20 @@ def build_company_actions(
     config_provider: Callable[[], RuntimeConfig],
     repo: RepoStore,
     pause: OperationalPauseService,
+    transport: EventTransport | None = None,
 ) -> list[ActionSpec]:
     """Build company.status and company.publish (2 actions)."""
+    clk: Clock = SystemClock()
+    idg: IdGenerator = UuidIdGenerator()
 
     async def _status(req: ActionCallRequest) -> Mapping[str, Any]:
         del req
         cfg = config_provider()
         with state.begin_read() as ro:
             active_agents = ro.agents.list(status="active")
-            open_work = ro.collab.list_work_items(status="open", limit=100)
-            in_review = ro.collab.list_work_items(status="in_review", limit=100)
-            unknown_outbox = ro.connectors.list_outbox(states=("outcome_unknown",), limit=50)
+            open_work = ro.collab.list_work_items(status="open", limit=5000)
+            in_review = ro.collab.list_work_items(status="in_review", limit=5000)
+            unknown_outbox = ro.connectors.list_outbox(states=("outcome_unknown",), limit=5000)
         repo_ok, repo_err = repo.is_available()
         return {
             "instance_id": cfg.instance_id,
@@ -51,6 +57,7 @@ def build_company_actions(
             raise ValidationFailedError("company.publish mode must be 'propose' or 'merge'.")
         mode: Literal["propose", "merge"] = mode_raw  # type: ignore[assignment]
         branch = require_str(req.args, "branch")
+        work_id = optional_str(req.args, "work_id")
         res = repo.publish_change(
             PublishRequest(
                 mode=mode,
@@ -58,10 +65,32 @@ def build_company_actions(
                 actor_id=req.actor_id,
                 title=optional_str(req.args, "title") or "",
                 body=optional_str(req.args, "body") or "",
-                work_id=optional_str(req.args, "work_id"),
+                work_id=work_id,
                 dry_run=req.dry_run,
             )
         )
+        if transport is not None and res.status == "merged":
+            ev_id = idg.new_id("ev")
+            with contextlib.suppress(Exception):
+                await transport.publish(
+                    EventEnvelope(
+                        event_id=ev_id,
+                        topic="company.published",
+                        source="core.company",
+                        actor_id=req.actor_id,
+                        resource_ref=f"repo:{res.branch}",
+                        target_ids=(),
+                        dedupe_key=f"published:{res.commit_sha or ev_id}",
+                        occurred_at_ns=clk.now_ns(),
+                        payload={
+                            "branch": res.branch,
+                            "base_branch": res.base_branch,
+                            "commit_sha": res.commit_sha,
+                            "work_id": work_id,
+                            "changed_files": list(res.changed_files),
+                        },
+                    )
+                )
         return {
             "status": res.status,
             "branch": res.branch,

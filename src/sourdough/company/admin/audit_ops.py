@@ -11,9 +11,10 @@ from typing import Any
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.execution import SessionStore
+from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import InboxItemRecord, ShiftRecord
+from sourdough.foundation.contracts.state_models import InboxItemRecord, ShiftRecord, ShiftStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import (
     NotFoundError,
@@ -69,6 +70,7 @@ class AdminAuditDeps:
     transport: EventTransport | None = None
     sessions: SessionStore | None = None
     audit: AuditService | None = None
+    pause_guard: PauseGuard | None = None
     revoke_shift_token: Callable[[str], bool] | None = None
     interrupt_shift: Callable[[str, str], Awaitable[bool]] | None = None
     clock: Clock | None = None
@@ -112,6 +114,9 @@ class CompanyAdminAuditOps:
     ) -> Mapping[str, Any]:
         bounded = max(1, min(limit, 100))
         commits = self._deps.repo.log(ref=ref, path=path, limit=bounded)
+        with self._deps.state.begin_read() as ro:
+            recent_shifts = ro.scheduler.list_shifts(limit=500)
+        shift_by_sha = {s.repo_after_sha: s for s in recent_shifts if s.repo_after_sha}
         return {
             "ref": ref,
             "path": path,
@@ -122,6 +127,8 @@ class CompanyAdminAuditOps:
                     "author_email": c.author_email,
                     "timestamp_ns": c.timestamp_ns,
                     "subject": c.subject,
+                    "shift_id": shift_by_sha[c.sha].shift_id if c.sha in shift_by_sha else None,
+                    "agent_id": shift_by_sha[c.sha].agent_id if c.sha in shift_by_sha else None,
                 }
                 for c in commits
             ],
@@ -199,12 +206,48 @@ class CompanyAdminAuditOps:
         }
 
     async def list_shifts(
-        self, *, agent_id: str | None = None, limit: int = 30
+        self,
+        *,
+        agent_id: str | None = None,
+        status: str | None = None,
+        cursor: str | None = None,
+        limit: int = 30,
     ) -> Mapping[str, Any]:
         bounded = max(1, min(limit, 200))
+        valid_status: ShiftStatus | None = None
+        if status is not None and status.strip():
+            raw_st = status.strip()
+            if raw_st not in {
+                "running",
+                "succeeded",
+                "failed",
+                "timed_out",
+                "paused",
+                "interrupted",
+                "cancelled",
+            }:
+                raise ValidationFailedError(f"Invalid shift status '{raw_st}'.")
+            valid_status = raw_st  # type: ignore[assignment]
+        offset = 0
+        if cursor is not None and cursor.strip():
+            try:
+                offset = max(0, int(cursor.strip()))
+            except ValueError as exc:
+                raise ValidationFailedError("Invalid shifts cursor.") from exc
+        clean_aid = agent_id.removeprefix("agent:") if agent_id else None
         with self._deps.state.begin_read() as ro:
-            shifts = ro.scheduler.list_shifts(agent_id=agent_id, limit=bounded)
-        return {"shifts": [_serialize_shift(s) for s in shifts]}
+            rows = list(
+                ro.scheduler.list_shifts(
+                    agent_id=clean_aid,
+                    status=valid_status,
+                    limit=bounded + 1,
+                    offset=offset,
+                )
+            )
+        has_more = len(rows) > bounded
+        page = rows[:bounded]
+        next_cursor = str(offset + bounded) if has_more else None
+        return {"shifts": [_serialize_shift(s) for s in page], "next_cursor": next_cursor}
 
     async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]:
         with self._deps.state.begin_read() as ro:
@@ -272,12 +315,18 @@ class CompanyAdminAuditOps:
         message: str,
         actor_id: str = "board:owner",
     ) -> Mapping[str, Any]:
+        agent_id = agent_id.removeprefix("agent:").strip()
         if mode not in {"follow_up", "interrupt_redirect"}:
             raise ValidationFailedError("Steer mode must be 'follow_up' or 'interrupt_redirect'.")
         clean_msg = message.strip()
         if not clean_msg:
             raise ValidationFailedError("Steer message cannot be empty.")
 
+        paused_state = (
+            self._deps.pause_guard.is_paused(agent_id=agent_id)
+            if self._deps.pause_guard is not None
+            else None
+        )
         now_ns = self._clock.now_ns()
         event_id = self._ids.new_id("ev")
         item_id = self._ids.new_id("inb")
@@ -366,6 +415,8 @@ class CompanyAdminAuditOps:
             "inbox_item_id": item_id,
             "interrupted_shift_id": interrupted_shift_id,
             "interrupted": interrupted,
+            "paused": paused_state is not None,
+            "pause_scope": paused_state.scope if paused_state is not None else None,
         }
 
 

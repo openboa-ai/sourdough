@@ -6,11 +6,12 @@ from collections.abc import Sequence
 from typing import Literal
 
 import sqlalchemy as sa
-from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.engine import Connection
 
 from sourdough.foundation.contracts.state_models import (
     EventSubscriptionRecord,
     InboxItemRecord,
+    InboxState,
     ShiftRecord,
     ShiftStatus,
     TimerRecord,
@@ -24,77 +25,23 @@ from sourdough.foundation.storage.schema import (
     shifts_table,
     timers_table,
 )
-
-
-def _row_to_sub(row: RowMapping) -> EventSubscriptionRecord:
-    return EventSubscriptionRecord(
-        subscription_id=row["subscription_id"],
-        agent_id=row["agent_id"],
-        label=row["label"],
-        topic_pattern=row["topic_pattern"],
-        resource_filter=row["resource_filter"],
-        enabled=bool(row["enabled"]),
-        assigned_by=row["assigned_by"],
-        created_at_ns=int(row["created_at_ns"]),
-        updated_at_ns=int(row["updated_at_ns"]),
-    )
-
-
-def _row_to_timer(row: RowMapping) -> TimerRecord:
-    return TimerRecord(
-        timer_id=row["timer_id"],
-        agent_id=row["agent_id"],
-        kind=row["kind"],
-        label=row["label"],
-        due_at_ns=int(row["due_at_ns"]),
-        cron_expr=row["cron_expr"],
-        interval_ns=int(row["interval_ns"]) if row["interval_ns"] is not None else None,
-        timezone=row["timezone"],
-        payload_json=row["payload_json"],
-        status=row["status"],
-        fire_count=int(row["fire_count"]),
-        created_by=row["created_by"],
-        created_at_ns=int(row["created_at_ns"]),
-        updated_at_ns=int(row["updated_at_ns"]),
-    )
-
-
-def _row_to_inbox(row: RowMapping) -> InboxItemRecord:
-    return InboxItemRecord(
-        item_id=row["item_id"],
-        agent_id=row["agent_id"],
-        event_id=row["event_id"],
-        topic=row["topic"],
-        event_payload_json=row["event_payload_json"],
-        priority=int(row["priority"]),
-        state=row["state"],
-        attempt_count=int(row["attempt_count"]),
-        next_attempt_at_ns=int(row["next_attempt_at_ns"]),
-        shift_id=row["shift_id"],
-        fencing_token=int(row["fencing_token"]) if row["fencing_token"] is not None else None,
-        lease_expires_at_ns=(
-            int(row["lease_expires_at_ns"]) if row["lease_expires_at_ns"] is not None else None
-        ),
-        last_error=row["last_error"],
-        created_at_ns=int(row["created_at_ns"]),
-        updated_at_ns=int(row["updated_at_ns"]),
-    )
-
-
-def _row_to_shift(row: RowMapping) -> ShiftRecord:
-    return ShiftRecord(
-        shift_id=row["shift_id"],
-        agent_id=row["agent_id"],
-        fencing_token=int(row["fencing_token"]),
-        execution_profile_snapshot_json=row["execution_profile_snapshot_json"],
-        status=row["status"],
-        started_at_ns=int(row["started_at_ns"]),
-        sandbox_id=row["sandbox_id"],
-        repo_before_sha=row["repo_before_sha"],
-        repo_after_sha=row["repo_after_sha"],
-        error_code=row["error_code"],
-        finished_at_ns=int(row["finished_at_ns"]) if row["finished_at_ns"] is not None else None,
-    )
+from sourdough.foundation.storage.stores_scheduler_rows import (
+    mark_inbox_cancelled,
+    query_inbox_items,
+    reset_inbox_for_retry,
+)
+from sourdough.foundation.storage.stores_scheduler_rows import (
+    row_to_inbox as _row_to_inbox,
+)
+from sourdough.foundation.storage.stores_scheduler_rows import (
+    row_to_shift as _row_to_shift,
+)
+from sourdough.foundation.storage.stores_scheduler_rows import (
+    row_to_sub as _row_to_sub,
+)
+from sourdough.foundation.storage.stores_scheduler_rows import (
+    row_to_timer as _row_to_timer,
+)
 
 
 class SqlSchedulerStore:
@@ -200,12 +147,27 @@ class SqlSchedulerStore:
             )
         )
 
+    def list_timers(
+        self,
+        *,
+        agent_id: str | None = None,
+        status: TimerStatus | None = None,
+        limit: int = 500,
+    ) -> Sequence[TimerRecord]:
+        stmt = sa.select(timers_table).order_by(timers_table.c.due_at_ns.asc())
+        if agent_id is not None:
+            stmt = stmt.where(timers_table.c.agent_id == agent_id)
+        if status is not None:
+            stmt = stmt.where(timers_table.c.status == status)
+        stmt = stmt.limit(max(1, min(limit, 5000)))
+        return [_row_to_timer(r) for r in self._conn.execute(stmt).mappings()]
+
     def list_due_timers(self, *, now_ns: int, limit: int = 50) -> Sequence[TimerRecord]:
         stmt = (
             sa.select(timers_table)
             .where(timers_table.c.status == "active", timers_table.c.due_at_ns <= now_ns)
             .order_by(timers_table.c.due_at_ns.asc())
-            .limit(max(1, min(limit, 500)))
+            .limit(max(1, min(limit, 5000)))
         )
         return [_row_to_timer(r) for r in self._conn.execute(stmt).mappings()]
 
@@ -439,11 +401,22 @@ class SqlSchedulerStore:
         row = self._conn.execute(stmt).mappings().first()
         return _row_to_shift(row) if row is not None else None
 
-    def list_shifts(self, *, agent_id: str | None = None, limit: int = 30) -> Sequence[ShiftRecord]:
+    def list_shifts(
+        self,
+        *,
+        agent_id: str | None = None,
+        status: ShiftStatus | None = None,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> Sequence[ShiftRecord]:
         stmt = sa.select(shifts_table).order_by(shifts_table.c.started_at_ns.desc())
         if agent_id is not None:
             stmt = stmt.where(shifts_table.c.agent_id == agent_id)
-        stmt = stmt.limit(max(1, min(limit, 200)))
+        if status is not None:
+            stmt = stmt.where(shifts_table.c.status == status)
+        if offset > 0:
+            stmt = stmt.offset(offset)
+        stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_shift(r) for r in self._conn.execute(stmt).mappings()]
 
     def get_running_shift(self, agent_id: str) -> ShiftRecord | None:
@@ -455,6 +428,21 @@ class SqlSchedulerStore:
         )
         row = self._conn.execute(stmt).mappings().first()
         return _row_to_shift(row) if row is not None else None
+
+    def list_inbox_items(
+        self,
+        *,
+        agent_id: str | None = None,
+        state: InboxState | None = None,
+        limit: int = 100,
+    ) -> Sequence[InboxItemRecord]:
+        return query_inbox_items(self._conn, agent_id=agent_id, state=state, limit=limit)
+
+    def retry_inbox_item(self, item_id: str, *, now_ns: int) -> InboxItemRecord | None:
+        return reset_inbox_for_retry(self._conn, item_id, now_ns=now_ns)
+
+    def cancel_inbox_item(self, item_id: str, *, now_ns: int) -> InboxItemRecord | None:
+        return mark_inbox_cancelled(self._conn, item_id, now_ns=now_ns)
 
     def reclaim_expired_shifts(self, *, now_ns: int) -> Sequence[str]:
         expired = list(

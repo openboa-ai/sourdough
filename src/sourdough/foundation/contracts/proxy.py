@@ -247,7 +247,12 @@ class AdminAuditHandler(Protocol):
     ) -> Mapping[str, Any]: ...
 
     async def list_shifts(
-        self, *, agent_id: str | None = None, limit: int = 30
+        self,
+        *,
+        agent_id: str | None = None,
+        status: str | None = None,
+        cursor: str | None = None,
+        limit: int = 30,
     ) -> Mapping[str, Any]: ...
 
     async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]: ...
@@ -259,4 +264,74 @@ class AdminAuditHandler(Protocol):
         mode: str,
         message: str,
         actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...
+
+
+class AdminProductionHandler(Protocol):
+    """Additive :8080 production oversight routes (overview, digest, ack, approve, recovery)."""
+
+    async def get_overview(self) -> Mapping[str, Any]: ...
+
+    async def get_digest(self, *, since_ns: int | None = None) -> Mapping[str, Any]: ...
+
+    async def ack_board_visit(
+        self, *, ack_at_ns: int | None = None, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def approve_work(
+        self,
+        work_id: str,
+        *,
+        expected_version: int,
+        title: str = "",
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...
+
+    async def list_repo_branches(self, *, prefix: str = "") -> Mapping[str, Any]: ...
+
+    async def list_briefings(
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 20,
+        since_ns: int | None = None,
+    ) -> Mapping[str, Any]: ...
+
+    async def list_inbox(
+        self,
+        *,
+        agent_id: str | None = None,
+        state: str | None = None,
+        limit: int = 100,
+    ) -> Mapping[str, Any]: ...
+
+    async def retry_inbox(
+        self, item_id: str, *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def cancel_inbox(
+        self, item_id: str, *, actor_id: str = "board:owner"
+    ) -> Mapping[str, Any]: ...
+
+    async def resolve_outbox(
+        self,
+        outbox_id: str,
+        *,
+        outcome: str,
+        reason: str = "",
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...
+
+    async def patch_connector(
+        self,
+        name: str,
+        payload: Mapping[str, Any],
+        *,
+        actor_id: str = "board:owner",
+    ) -> Mapping[str, Any]: ...
+
+    async def start_connector_oauth(self, name: str) -> Mapping[str, Any]: ...
+
+    async def callback_connector_oauth(
+        self, name: str, *, code: str, state: str
     ) -> Mapping[str, Any]: ...
