@@ -60,11 +60,13 @@ class BlackBoxInstance:
         self.proxy_port = _free_port()
         self.admin_url = f"http://127.0.0.1:{self.admin_port}"
         self.proxy_url = f"http://127.0.0.1:{self.proxy_port}"
+        self.extra_env: dict[str, str] = {}
         self._proc: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
         env = {
             **os.environ,
+            **self.extra_env,
             "SOURDOUGH_DATA_DIR": str(self.data_dir),
             "SOURDOUGH_INSTANCE_ID": f"eval-{self.work_dir.name}",
             "SOURDOUGH_ADMIN_BIND_HOST": "127.0.0.1",
@@ -98,14 +100,23 @@ class BlackBoxInstance:
                 time.sleep(0.05)
         raise RuntimeError("sourdough.server did not become healthy within 10s.")
 
-    def stop(self) -> None:
+    def stop(self, *, abrupt: bool = False) -> None:
         if self._proc is not None:
-            self._proc.terminate()
+            if abrupt:
+                self._proc.kill()
+            else:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+                self._proc.wait(timeout=5)
             self._proc = None
+
+    def restart(self, *, abrupt: bool = False) -> None:
+        """Stop (optionally via SIGKILL crash) and reboot against the SAME data_dir."""
+        self.stop(abrupt=abrupt)
+        self.start()
 
     def run_cli(self, *args: str) -> tuple[int, str, str]:
         proc = subprocess.run(
@@ -158,9 +169,11 @@ class BlackBoxInstance:
             headers={"X-Sourdough-Actor": actor},
         )
 
-    def query_ro_sqlite(self, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    def query_ro_sqlite(
+        self, sql: str, params: tuple[Any, ...] = (), *, db_name: str = "company.sqlite"
+    ) -> list[tuple[Any, ...]]:
         """Independent read-only SQLite grader inspection (mode=ro, zero mutation)."""
-        db_uri = f"file:{self.data_dir / 'company.sqlite'}?mode=ro"
+        db_uri = f"file:{self.data_dir / db_name}?mode=ro"
         conn = sqlite3.connect(db_uri, uri=True)
         try:
             return list(conn.execute(sql, params).fetchall())

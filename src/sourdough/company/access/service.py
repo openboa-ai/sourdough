@@ -110,6 +110,7 @@ class PolicyService:
                 ),
                 resolved,
                 company_denied_actions=cfg.company.denied_actions,
+                allow_live_connectors=cfg.company.allow_live_connectors,
                 now_ns=now_ns,
             )
         if record_audit and self._audit is not None:

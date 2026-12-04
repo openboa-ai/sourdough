@@ -31,6 +31,11 @@ from sourdough.foundation.contracts.connector import (
     InvokeSucceeded,
     InvokeUnknown,
     RawWebhookRequest,
+    ReconcileConfirmedFailed,
+    ReconcileConfirmedSucceeded,
+    ReconcileNotFound,
+    ReconcileStillPending,
+    ReconcileUnsupported,
 )
 from sourdough.foundation.errors import PreconditionFailedError, UnauthorizedError
 from sourdough.runtime.secrets import EnvSecretStore
@@ -225,3 +230,40 @@ def test_discover_connector_adapters_includes_builtins() -> None:
     found = discover_connector_adapters()
     assert "http_webhook" in found
     assert "mcp" in found
+
+
+async def test_http_webhook_adapter_reconcile_query_and_unsupported() -> None:
+    adapter = HttpWebhookAdapter()
+
+    def _reconcile_handler(req: httpx.Request) -> httpx.Response:
+        q = str(req.url)
+        if "idempotency_key=ik-ok" in q:
+            return httpx.Response(200, json={"status": "succeeded", "external_ref": "fill_9"})
+        if "idempotency_key=ik-failed" in q:
+            return httpx.Response(200, json={"status": "failed", "error": "rejected"})
+        if "idempotency_key=ik-401" in q:
+            return httpx.Response(401, json={"error": "expired_token"})
+        if "idempotency_key=ik-429" in q:
+            return httpx.Response(429, json={"error": "rate_limited"})
+        if "idempotency_key=ik-202" in q:
+            return httpx.Response(202, content=b"")
+        if "idempotency_key=ik-queued" in q:
+            return httpx.Response(200, json={"status": "queued"})
+        return httpx.Response(404, json={"status": "not_found"})
+
+    http = _make_mock_http(_reconcile_handler)
+    unsup = await adapter.reconcile(HttpWebhookConfig(), "ik-ok", http=http, auth=None)
+    assert isinstance(unsup, ReconcileUnsupported)
+
+    cfg = HttpWebhookConfig(reconcile_url="https://api.vendor.test/v1/reconcile")
+    ok = await adapter.reconcile(cfg, "ik-ok", http=http, auth=None)
+    assert isinstance(ok, ReconcileConfirmedSucceeded) and ok.external_ref_id == "fill_9"
+    failed = await adapter.reconcile(cfg, "ik-failed", http=http, auth=None)
+    assert isinstance(failed, ReconcileConfirmedFailed)
+    missing = await adapter.reconcile(cfg, "ik-missing", http=http, auth=None)
+    assert isinstance(missing, ReconcileNotFound)
+    # Lookup auth/rate-limit failures & non-terminal responses MUST stay ReconcileStillPending.
+    for key in ("ik-401", "ik-429", "ik-202", "ik-queued"):
+        assert isinstance(
+            await adapter.reconcile(cfg, key, http=http, auth=None), ReconcileStillPending
+        )
