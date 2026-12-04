@@ -1,0 +1,17 @@
+{
+  "name": "@openboa/sourdough-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Attach-First native desktop shell for the Sourdough Board Client (Native SDK + system WebView).",
+  "scripts": {
+    "sync-client": "node -e \"const fs=require('fs'); if(!fs.existsSync('../client/dist/index.html')){console.error('Run npm run build in apps/client first.'); process.exit(1);} fs.rmSync('dist',{recursive:true,force:true}); fs.cpSync('../client/dist','dist',{recursive:true});\"",
+    "validate": "native validate app.zon",
+    "check": "native check",
+    "test": "native test",
+    "build": "npm run sync-client && native build",
+    "dev": "native dev"
+  },
+  "devDependencies": {
+    "@native-sdk/cli": "^0.11.1"
+  }
+}
