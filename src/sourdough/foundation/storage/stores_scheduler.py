@@ -8,6 +8,7 @@ from typing import Literal
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
+from sourdough.foundation.contracts.state import InboxSettlementUpdate
 from sourdough.foundation.contracts.state_models import (
     EventSubscriptionRecord,
     InboxItemRecord,
@@ -32,6 +33,7 @@ from sourdough.foundation.storage.stores_scheduler_rows import (
     reclaim_expired_shift_leases,
     reset_inbox_for_retry,
     select_partitioned_batch,
+    settle_shift_inbox_rows,
 )
 from sourdough.foundation.storage.stores_scheduler_rows import (
     row_to_inbox as _row_to_inbox,
@@ -307,26 +309,19 @@ class SqlSchedulerStore:
         next_attempt_at_ns: int | None = None,
         last_error: str | None = None,
     ) -> int:
-        values: dict[str, object] = {
-            "state": final_state,
-            "updated_at_ns": updated_at_ns,
-            "lease_expires_at_ns": None,
-            "last_error": last_error,
-        }
-        if final_state == "queued":
-            values["shift_id"] = None
-            values["fencing_token"] = None
-            if next_attempt_at_ns is not None:
-                values["next_attempt_at_ns"] = next_attempt_at_ns
-        res = self._conn.execute(
-            sa.update(inbox_table)
-            .where(
-                inbox_table.c.shift_id == shift_id,
-                inbox_table.c.state.in_(["running", "batched"]),
-            )
-            .values(**values)
+        return settle_shift_inbox_rows(
+            self._conn,
+            InboxSettlementUpdate(
+                shift_id=shift_id,
+                final_state=final_state,
+                updated_at_ns=updated_at_ns,
+                next_attempt_at_ns=next_attempt_at_ns,
+                last_error=last_error,
+            ),
         )
-        return int(res.rowcount)
+
+    def settle_inbox_shift_fenced(self, update: InboxSettlementUpdate) -> int:
+        return settle_shift_inbox_rows(self._conn, update)
 
     def insert_shift(self, shift: ShiftRecord) -> None:
         self._conn.execute(
@@ -404,10 +399,19 @@ class SqlSchedulerStore:
         finished_at_ns: int,
         repo_after_sha: str | None = None,
         error_code: str | None = None,
-    ) -> None:
-        self._conn.execute(
+        fencing_token: int | None = None,
+    ) -> bool:
+        conditions = [shifts_table.c.shift_id == shift_id]
+        if fencing_token is not None:
+            conditions.extend(
+                [
+                    shifts_table.c.status == "running",
+                    shifts_table.c.fencing_token == fencing_token,
+                ]
+            )
+        res = self._conn.execute(
             sa.update(shifts_table)
-            .where(shifts_table.c.shift_id == shift_id)
+            .where(*conditions)
             .values(
                 status=status,
                 finished_at_ns=finished_at_ns,
@@ -415,6 +419,7 @@ class SqlSchedulerStore:
                 error_code=error_code,
             )
         )
+        return int(res.rowcount) > 0
 
     def get_shift(self, shift_id: str) -> ShiftRecord | None:
         stmt = sa.select(shifts_table).where(shifts_table.c.shift_id == shift_id)
@@ -464,5 +469,18 @@ class SqlSchedulerStore:
     def cancel_inbox_item(self, item_id: str, *, now_ns: int) -> InboxItemRecord | None:
         return mark_inbox_cancelled(self._conn, item_id, now_ns=now_ns)
 
-    def reclaim_expired_shifts(self, *, now_ns: int) -> Sequence[str]:
-        return reclaim_expired_shift_leases(self._conn, now_ns=now_ns)
+    def reclaim_expired_shifts(
+        self,
+        *,
+        now_ns: int,
+        reclaim_all_running: bool = False,
+        max_attempts: int = 5,
+        limit: int = 64,
+    ) -> Sequence[str]:
+        return reclaim_expired_shift_leases(
+            self._conn,
+            now_ns=now_ns,
+            reclaim_all_running=reclaim_all_running,
+            max_attempts=max_attempts,
+            limit=limit,
+        )

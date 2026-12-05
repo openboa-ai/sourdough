@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import os
 import pathlib
 import threading
@@ -35,6 +36,7 @@ from sourdough.company import (
     EventRouter,
     EventRouterHooks,
     HealthWatchdog,
+    InboxCoordinator,
     LedgerService,
     OperationalPauseService,
     OrchestratorDeps,
@@ -178,7 +180,11 @@ def build_control_plane(
         )
     )
     gateway = ActionGateway(
-        catalog=catalog, policies=policies, pause=pause, connector_bridge=connectors
+        catalog=catalog,
+        policies=policies,
+        pause=pause,
+        connector_bridge=connectors,
+        fencing_validator=InboxCoordinator(state).assert_current_fencing,
     )
     sessions = JsonlSessionStore(data_dir)
     git_push_tracker = GitPushTracker()
@@ -224,6 +230,7 @@ def build_control_plane(
             consolidation=consolidation_planner,
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
+            destroy_agent_sandbox=(destroy_fn if sandbox_ok and callable(destroy_fn) else None),
         ),
     )
     work_board.set_on_work_closed(company_dispatcher.mark_work_closed)
@@ -346,24 +353,34 @@ def build_control_plane(
     )
 
 
+async def _close_event_transport(events: object) -> None:
+    close_fn = getattr(events, "close", None)
+    if not callable(close_fn):
+        return
+    with contextlib.suppress(Exception):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
+
+
 async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bool) -> None:
     await runtime.event_hub.start()
-    if not run_loop:
-        try:
-            await runtime.server.serve()
-        finally:
-            await runtime.event_hub.stop()
-        return
     stop_event = asyncio.Event()
-    loop_task = asyncio.create_task(runtime.orchestrator.run(stop_event), name="sourdough-loop")
+    loop_task = (
+        asyncio.create_task(runtime.orchestrator.run(stop_event), name="sourdough-loop")
+        if run_loop
+        else None
+    )
     try:
         await runtime.server.serve()
     finally:
-        stop_event.set()
-        with contextlib.suppress(Exception):
-            await loop_task
+        if loop_task is not None:
+            stop_event.set()
+            with contextlib.suppress(Exception):
+                await loop_task
         with contextlib.suppress(Exception):
             await runtime.event_hub.stop()
+        await _close_event_transport(runtime.events)
 
 
 def main() -> int:
@@ -373,16 +390,23 @@ def main() -> int:
     run_loop = os.environ.get("SOURDOUGH_DISABLE_ORCHESTRATOR", "0") != "1"
     runtime = build_control_plane(data_dir, require_sandbox_available=require_sbx)
     logger = get_logger("sourdough.server")
-    reclaimed, report = runtime.dispatcher.startup_reconcile()
-    logger.info(
-        "control_plane_ready",
-        reclaimed_shifts=len(reclaimed),
-        destroyed_sandboxes=report.destroyed_sandboxes if report else 0,
-        orchestrator_enabled=run_loop,
-    )
+    loop_entered = False
     try:
+        reclaimed, report = runtime.dispatcher.startup_reconcile()
+        logger.info(
+            "control_plane_ready",
+            reclaimed_shifts=len(reclaimed),
+            destroyed_sandboxes=report.destroyed_sandboxes if report else 0,
+            orchestrator_enabled=run_loop,
+        )
+        loop_entered = True
         asyncio.run(_serve_with_orchestrator(runtime, run_loop=run_loop))
     finally:
+        if not loop_entered:
+            close_fn = getattr(runtime.events, "close", None)
+            if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
         runtime.state.close()
     return 0
 

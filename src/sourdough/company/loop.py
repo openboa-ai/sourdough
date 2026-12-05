@@ -75,24 +75,27 @@ class ControlPlaneOrchestrator:
         interval_ns = int(self._deps.reclaim_interval_seconds * 1_000_000_000)
         if now_ns - self._last_reclaim_ns >= interval_ns:
             self._last_reclaim_ns = now_ns
-            with contextlib.suppress(Exception), self._deps.state.begin_write() as uow:
-                reclaimed = list(uow.scheduler.reclaim_expired_shifts(now_ns=now_ns))
+            try:
+                reclaimed = list(await self._deps.dispatcher.reclaim_expired_shifts())
                 if reclaimed:
-                    uow.commit()
                     self._logger.warning(
                         "reclaimed_expired_shifts",
                         count=len(reclaimed),
                         shift_ids=reclaimed,
                     )
+            except Exception as exc:
+                self._logger.exception("reclaim_expired_shifts_error", error=str(exc))
         if (
             self._deps.sweep_idle_sandboxes is not None
             and now_ns - self._last_idle_sweep_ns >= interval_ns
         ):
             self._last_idle_sweep_ns = now_ns
-            with contextlib.suppress(Exception):
+            try:
                 destroyed = await asyncio.to_thread(self._deps.sweep_idle_sandboxes)
                 if destroyed > 0:
                     self._logger.info("swept_idle_sandboxes", destroyed=destroyed)
+            except Exception as exc:
+                self._logger.exception("sweep_idle_sandboxes_error", error=str(exc))
 
     async def tick_once(self) -> list[str]:
         """Fire due timers, run bounded maintenance/watchdog, and dispatch eligible shifts."""
@@ -147,9 +150,14 @@ class ControlPlaneOrchestrator:
                     continue
         finally:
             await consumer.stop()
+            try:
+                await self._deps.dispatcher.interrupt_active_shifts()
+            except Exception as exc:
+                self._logger.warning("orchestrator_shutdown_interrupt_failed", error=str(exc))
             tasks = list(self._in_flight.values())
-            for task in tasks:
-                task.cancel()
             if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=2.0)
+                for task in pending:
+                    task.cancel()
                 with contextlib.suppress(Exception):
                     await asyncio.gather(*tasks, return_exceptions=True)

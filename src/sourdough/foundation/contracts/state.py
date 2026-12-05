@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Protocol
+from typing import Literal, Protocol
 
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
@@ -96,6 +96,19 @@ class PolicyStore(Protocol):
     def revoke_binding(self, binding_id: str, *, revoked_at_ns: int) -> bool: ...
 
 
+@dataclass(frozen=True, slots=True)
+class InboxSettlementUpdate:
+    """Fenced inbox settlement parameters supporting per-item dead-lettering."""
+
+    shift_id: str
+    final_state: Literal["done", "queued", "dead_letter"]
+    updated_at_ns: int
+    next_attempt_at_ns: int | None = None
+    last_error: str | None = None
+    fencing_token: int | None = None
+    max_attempts: int | None = None
+
+
 class SchedulerStore(Protocol):
     def upsert_subscription(self, sub: EventSubscriptionRecord) -> None: ...
     def delete_subscription(self, agent_id: str, label: str) -> bool: ...
@@ -142,6 +155,7 @@ class SchedulerStore(Protocol):
         next_attempt_at_ns: int | None = None,
         last_error: str | None = None,
     ) -> int: ...
+    def settle_inbox_shift_fenced(self, update: InboxSettlementUpdate) -> int: ...
     def insert_shift(self, shift: ShiftRecord) -> None: ...
     def set_shift_metadata(
         self,
@@ -158,7 +172,8 @@ class SchedulerStore(Protocol):
         finished_at_ns: int,
         repo_after_sha: str | None = None,
         error_code: str | None = None,
-    ) -> None: ...
+        fencing_token: int | None = None,
+    ) -> bool: ...
     def get_shift(self, shift_id: str) -> ShiftRecord | None: ...
     def list_shifts(
         self,
@@ -179,7 +194,14 @@ class SchedulerStore(Protocol):
     ) -> Sequence[InboxItemRecord]: ...
     def retry_inbox_item(self, item_id: str, *, now_ns: int) -> InboxItemRecord | None: ...
     def cancel_inbox_item(self, item_id: str, *, now_ns: int) -> InboxItemRecord | None: ...
-    def reclaim_expired_shifts(self, *, now_ns: int) -> Sequence[str]: ...
+    def reclaim_expired_shifts(
+        self,
+        *,
+        now_ns: int,
+        reclaim_all_running: bool = False,
+        max_attempts: int = 5,
+        limit: int = 64,
+    ) -> Sequence[str]: ...
 
 
 class CollabStore(Protocol):
@@ -352,9 +374,6 @@ class StateStore(Protocol):
     def close(self) -> None: ...
 
 
-# Re-export Literal for static typing consumers and keep DTO imports accessible.
-from typing import Literal  # noqa: E402
-
 __all__ = [
     "AgentRecord",
     "AgentStore",
@@ -367,6 +386,7 @@ __all__ = [
     "DerivedAccountBalance",
     "EventSubscriptionRecord",
     "InboxItemRecord",
+    "InboxSettlementUpdate",
     "LedgerAccountRecord",
     "LedgerEntryRecord",
     "LedgerStore",

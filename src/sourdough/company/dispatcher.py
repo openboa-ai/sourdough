@@ -6,22 +6,25 @@ import asyncio
 import contextlib
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from typing import Literal
 
 from sourdough.company.context_vm import (
-    SessionDecision,
     SessionLifecycleTracker,
     extract_primary_work_id,
     resolve_session_scope,
 )
 from sourdough.company.dispatch_inputs import (
+    ClaimedShift,
     DispatcherHooks,
     DispatchOutcome,
     LifecycleEventSpec,
     ShiftBuildParams,
     ShiftTokenMinter,
+    build_consolidation_flagged_spec,
+    build_shift_finished_spec,
     build_shift_input,
+    build_shift_started_spec,
+    build_sync_conflict_spec,
     build_wake_context_options,
     classify_shift_exception,
     plan_agent_consolidation,
@@ -30,8 +33,9 @@ from sourdough.company.dispatch_inputs import (
     retry_backoff_seconds,
 )
 from sourdough.company.events.causal import extract_batch_causal_context
+from sourdough.company.scheduler.inbox import InboxCoordinator, ShiftSettlementRequest
 from sourdough.company.wake_context import build_wake_context_md
-from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.execution import (
     ConsolidationPlan,
@@ -42,25 +46,14 @@ from sourdough.foundation.contracts.execution import (
 from sourdough.foundation.contracts.proxy import ShiftPrincipal
 from sourdough.foundation.contracts.sandbox import ReconcileReport
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord, ShiftRecord
+from sourdough.foundation.contracts.state_models import ShiftRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.telemetry import get_logger
 
 MAX_INBOX_BATCH_SIZE = 16
 MAX_INBOX_ATTEMPTS = 5
+LEASE_FINALIZE_GRACE_SECONDS = 60
 __all__ = ["CompanyDispatcher", "DispatchOutcome", "DispatcherHooks", "ShiftTokenMinter"]
-
-
-@dataclass(frozen=True, slots=True)
-class _ClaimedShift:
-    agent: AgentRecord
-    profile: ExecutionProfileConfig
-    shift_id: str
-    fencing: int
-    now_ns: int
-    batch: Sequence[InboxItemRecord]
-    is_cons: bool
-    decision: SessionDecision
-    work_id: str | None = None
 
 
 class CompanyDispatcher:
@@ -87,9 +80,13 @@ class CompanyDispatcher:
         self._consolidation = h.consolidation
         self._on_shift_settled = h.on_shift_settled
         self._reconcile_sandboxes = h.reconcile_sandboxes
+        self._destroy_agent_sandbox = h.destroy_agent_sandbox
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
+        self._inbox = InboxCoordinator(state, clock=self._clock)
         self._context_vm = SessionLifecycleTracker(sessions=h.sessions)
+        self._active_shifts: dict[str, str] = {}
+        self._logger = get_logger("sourdough.dispatcher")
 
     def mark_work_closed(self, work_id: str) -> None:
         """Mark a completed/cancelled work item's session scope for fresh reset on next touch."""
@@ -98,7 +95,7 @@ class CompanyDispatcher:
     async def _publish_lifecycle(self, spec: LifecycleEventSpec) -> None:
         if self._transport is None:
             return
-        with contextlib.suppress(Exception):
+        try:
             await self._transport.publish(
                 EventEnvelope(
                     event_id=self._ids.new_id("ev"),
@@ -112,23 +109,81 @@ class CompanyDispatcher:
                     payload=spec.payload,
                 )
             )
+        except Exception as exc:
+            self._logger.warning("lifecycle_event_publish_failed", topic=spec.topic, error=str(exc))
 
     def startup_reconcile(self) -> tuple[Sequence[str], ReconcileReport | None]:
-        """Reclaim expired pre-crash shift leases and reconcile instance-scoped sandboxes."""
-        now_ns = self._clock.now_ns()
-        with self._state.begin_write() as uow:
-            reclaimed = list(uow.scheduler.reclaim_expired_shifts(now_ns=now_ns))
-            uow.commit()
+        """Reclaim all pre-crash running shifts immediately and reconcile instance sandboxes."""
+        reclaimed: list[str] = []
+        agents_to_destroy: set[str] = set()
+        for _ in range(128):
+            pairs = self._inbox.reclaim_expired(
+                reclaim_all_running=True, max_attempts=MAX_INBOX_ATTEMPTS
+            )
+            if not pairs:
+                break
+            for sid, agent_id in pairs:
+                reclaimed.append(sid)
+                self._tokens.revoke_shift(sid)
+                if agent_id:
+                    agents_to_destroy.add(agent_id)
+            if len(pairs) < 64:
+                break
+        cfg = self._config_provider()
+        if self._destroy_agent_sandbox is not None:
+            for agent_id in sorted(agents_to_destroy):
+                try:
+                    self._destroy_agent_sandbox(cfg.instance_id, agent_id)
+                except Exception as exc:
+                    self._logger.warning(
+                        "startup_destroy_sandbox_failed", agent_id=agent_id, error=str(exc)
+                    )
         report: ReconcileReport | None = None
         if self._reconcile_sandboxes is not None:
-            cfg = self._config_provider()
             report = self._reconcile_sandboxes(cfg.instance_id)
         return reclaimed, report
 
+    async def reclaim_expired_shifts(self) -> list[str]:
+        """Reclaim expired running leases, revoke tokens, and interrupt superseded shifts."""
+        reclaimed_pairs = self._inbox.reclaim_expired(
+            reclaim_all_running=False, max_attempts=MAX_INBOX_ATTEMPTS
+        )
+        reclaimed: list[str] = []
+        for sid, agent_id in reclaimed_pairs:
+            self._tokens.revoke_shift(sid)
+            if agent_id:
+                try:
+                    await self._runner.interrupt_shift(agent_id, sid)
+                except Exception as exc:
+                    self._logger.warning(
+                        "reclaim_interrupt_failed",
+                        agent_id=agent_id,
+                        shift_id=sid,
+                        error=str(exc),
+                    )
+            reclaimed.append(sid)
+        return reclaimed
+
+    async def interrupt_active_shifts(self) -> int:
+        """Cooperatively interrupt all in-flight shifts prior to graceful shutdown."""
+        active = list(self._active_shifts.items())
+        interrupted = 0
+        for sid, agent_id in active:
+            self._tokens.revoke_shift(sid)
+            try:
+                if await self._runner.interrupt_shift(agent_id, sid):
+                    interrupted += 1
+            except Exception as exc:
+                self._logger.warning(
+                    "shutdown_interrupt_failed", agent_id=agent_id, shift_id=sid, error=str(exc)
+                )
+        return interrupted
+
     def _claim_shift(
         self, *, agent_id: str, cfg: RuntimeConfig, shift_id: str, now_ns: int
-    ) -> tuple[_ClaimedShift | None, str]:
-        lease_ns = int(cfg.sandbox.policy.shift_timeout_seconds * 1_000_000_000)
+    ) -> tuple[ClaimedShift | None, str]:
+        lease_s = cfg.sandbox.policy.shift_timeout_seconds + LEASE_FINALIZE_GRACE_SECONDS
+        lease_ns = int(lease_s * 1_000_000_000)
         with self._state.begin_write() as uow:
             agent = uow.agents.get(agent_id)
             if agent is None or agent.status != "active":
@@ -166,13 +221,13 @@ class CompanyDispatcher:
             agent_id, batch, is_consolidation=is_cons, profile=profile, agent_dir=agent.agent_dir
         )
         return (
-            _ClaimedShift(
+            ClaimedShift(
                 agent, profile, shift_id, fencing, now_ns, batch, is_cons, decision, primary_work_id
             ),
             "",
         )
 
-    def _plan_consolidation(self, claimed: _ClaimedShift) -> ConsolidationPlan | None:
+    def _plan_consolidation(self, claimed: ClaimedShift) -> ConsolidationPlan | None:
         if not claimed.is_cons or self._consolidation is None or self._sessions is None:
             return None
         return plan_agent_consolidation(
@@ -185,7 +240,7 @@ class CompanyDispatcher:
 
     def _provision_shift_input(
         self,
-        claimed: _ClaimedShift,
+        claimed: ClaimedShift,
         *,
         cfg: RuntimeConfig,
         repo_proxy_url: str | None,
@@ -275,6 +330,7 @@ class CompanyDispatcher:
         cons_plan: ConsolidationPlan | None = None
         settled_result: ShiftExecutionResult | None = None
         failure_reason = ""
+        self._active_shifts[claimed.shift_id] = agent_id
         try:
             cons_plan = self._plan_consolidation(claimed)
             if cons_plan is not None and not cons_plan.should_run:
@@ -292,24 +348,7 @@ class CompanyDispatcher:
                     authorized_actions=authorized_actions,
                     cons_plan=cons_plan,
                 )
-                await self._publish_lifecycle(
-                    LifecycleEventSpec(
-                        topic="shift.started",
-                        agent_id=agent_id,
-                        shift_id=claimed.shift_id,
-                        occurred_at_ns=claimed.now_ns,
-                        payload={
-                            "shift_id": claimed.shift_id,
-                            "agent_id": agent_id,
-                            "work_id": claimed.work_id,
-                            "fencing_token": claimed.fencing,
-                            "trigger_count": len(claimed.batch),
-                            "is_consolidation": claimed.is_cons,
-                            "session_scope": claimed.decision.session_scope,
-                            "reset_session": claimed.decision.reset_session,
-                        },
-                    )
-                )
+                await self._publish_lifecycle(build_shift_started_spec(claimed))
                 settled_result = await self._runner.run_shift(shift_input)
         except asyncio.CancelledError:
             settled_result = ShiftExecutionResult(
@@ -325,24 +364,14 @@ class CompanyDispatcher:
                 summary=str(exc)[:400],
             )
         finally:
+            self._active_shifts.pop(claimed.shift_id, None)
             self._tokens.revoke_shift(claimed.shift_id)
             if self._on_shift_settled is not None:
                 with contextlib.suppress(Exception):
                     self._on_shift_settled(claimed.shift_id)
             if settled_result is not None:
-                self._context_vm.record_outcome(
-                    agent_id=agent_id,
-                    session_scope=claimed.decision.session_scope,
-                    result=settled_result,
-                    profile=claimed.profile,
-                    agent_dir=claimed.agent.agent_dir,
-                )
                 await self._settle_shift(
-                    agent_id=agent_id,
-                    shift_id=claimed.shift_id,
-                    batch=claimed.batch,
-                    result=settled_result,
-                    cons_plan=cons_plan,
+                    claimed=claimed, result=settled_result, cons_plan=cons_plan
                 )
 
         return DispatchOutcome(
@@ -367,18 +396,8 @@ class CompanyDispatcher:
                     updated_at_ns=finished_ns,
                 )
             await self._publish_lifecycle(
-                LifecycleEventSpec(
-                    topic="agent.consolidation_flagged",
-                    agent_id=agent_id,
-                    shift_id=shift_id,
-                    occurred_at_ns=finished_ns,
-                    payload={
-                        "shift_id": shift_id,
-                        "agent_id": agent_id,
-                        "branch": result.consolidation_diverted_branch,
-                        "reason": "memory_drop_exceeds_50_percent",
-                        "summary": result.summary or "",
-                    },
+                build_consolidation_flagged_spec(
+                    agent_id=agent_id, shift_id=shift_id, finished_ns=finished_ns, result=result
                 )
             )
             return
@@ -404,62 +423,66 @@ class CompanyDispatcher:
     async def _settle_shift(
         self,
         *,
-        agent_id: str,
-        shift_id: str,
-        batch: Sequence[InboxItemRecord],
+        claimed: ClaimedShift,
         result: ShiftExecutionResult,
         cons_plan: ConsolidationPlan | None = None,
     ) -> None:
+        agent_id, shift_id, fencing_token, batch = (
+            claimed.agent.agent_id,
+            claimed.shift_id,
+            claimed.fencing,
+            claimed.batch,
+        )
         finished_ns = self._clock.now_ns()
         max_attempt = max((it.attempt_count for it in batch), default=1)
+        all_exhausted = bool(batch) and all(it.attempt_count >= MAX_INBOX_ATTEMPTS for it in batch)
         final_inbox: Literal["done", "queued", "dead_letter"]
         next_attempt_ns = finished_ns
         if result.status == "succeeded":
             final_inbox = "done"
-        elif max_attempt >= MAX_INBOX_ATTEMPTS:
+        elif all_exhausted:
             final_inbox = "dead_letter"
         else:
             final_inbox = "queued"
             next_attempt_ns = finished_ns + retry_backoff_seconds(max_attempt) * 1_000_000_000
-        with self._state.begin_write() as uow:
-            uow.scheduler.set_shift_metadata(
-                shift_id,
-                sandbox_id=result.sandbox_id,
-                repo_before_sha=result.repo_before_sha,
-            )
-            uow.scheduler.finish_shift(
-                shift_id,
-                status=result.status,
-                finished_at_ns=finished_ns,
-                repo_after_sha=result.repo_after_sha,
-                error_code=result.error_code,
-            )
-            uow.scheduler.settle_inbox_shift(
-                shift_id,
-                final_state=final_inbox,
-                updated_at_ns=finished_ns,
-                next_attempt_at_ns=next_attempt_ns,
-                last_error=result.error_code,
-            )
-            uow.commit()
-        await self._publish_lifecycle(
-            LifecycleEventSpec(
-                topic="shift.finished",
+        settled_ok, _ = self._inbox.try_settle(
+            ShiftSettlementRequest(
                 agent_id=agent_id,
                 shift_id=shift_id,
-                occurred_at_ns=finished_ns,
-                payload={
-                    "shift_id": shift_id,
-                    "agent_id": agent_id,
-                    "status": result.status,
-                    "error_code": result.error_code,
-                    "repo_before_sha": result.repo_before_sha,
-                    "repo_after_sha": result.repo_after_sha,
-                    "final_inbox_state": final_inbox,
-                    "attempt_count": max_attempt,
-                    "next_attempt_at_ns": next_attempt_ns,
-                    "no_op": result.no_op,
-                },
+                fencing_token=fencing_token,
+                shift_status=result.status,
+                final_inbox_state=final_inbox,
+                finished_at_ns=finished_ns,
+                next_attempt_at_ns=next_attempt_ns,
+                sandbox_id=result.sandbox_id,
+                repo_before_sha=result.repo_before_sha,
+                repo_after_sha=result.repo_after_sha,
+                error_code=result.error_code,
+                max_attempts=MAX_INBOX_ATTEMPTS if final_inbox == "queued" else None,
+            )
+        )
+        if not settled_ok:
+            self._logger.warning(
+                "stale_shift_settlement_fenced",
+                agent_id=agent_id,
+                shift_id=shift_id,
+                fencing_token=fencing_token,
+            )
+            return
+        self._context_vm.record_outcome(
+            agent_id=agent_id,
+            session_scope=claimed.decision.session_scope,
+            result=result,
+            profile=claimed.profile,
+            agent_dir=claimed.agent.agent_dir,
+        )
+        await self._publish_lifecycle(
+            build_shift_finished_spec(
+                claimed,
+                result,
+                finished_ns=finished_ns,
+                final_inbox=final_inbox,
+                next_attempt_ns=next_attempt_ns,
             )
         )
         await self._finalize_consolidation_outcome(
@@ -469,28 +492,8 @@ class CompanyDispatcher:
             cons_plan=cons_plan,
             finished_ns=finished_ns,
         )
-        conflict_branch = result.sync_conflict_branch
-        if (
-            conflict_branch
-            or result.error_code == "sync_conflict"
-            or "conflict/" in (result.summary or "")
-        ):
-            conflict_targets = tuple(dict.fromkeys((agent_id, "ceo")))
-            await self._publish_lifecycle(
-                LifecycleEventSpec(
-                    topic="agent.sync_conflict",
-                    agent_id=agent_id,
-                    shift_id=shift_id,
-                    occurred_at_ns=finished_ns,
-                    actor_id="system",
-                    resource_ref=f"agent:{agent_id}",
-                    target_ids=conflict_targets,
-                    payload={
-                        "shift_id": shift_id,
-                        "agent_id": agent_id,
-                        "conflict_branch": conflict_branch or "",
-                        "error_code": result.error_code or "sync_conflict",
-                        "summary": result.summary or "",
-                    },
-                )
-            )
+        conflict_spec = build_sync_conflict_spec(
+            agent_id=agent_id, shift_id=shift_id, finished_ns=finished_ns, result=result
+        )
+        if conflict_spec is not None:
+            await self._publish_lifecycle(conflict_spec)
