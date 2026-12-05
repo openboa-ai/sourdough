@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
@@ -108,7 +108,7 @@ class AdminEventHub:
                 return snapshot[idx + 1 :], False
         return [], True
 
-    def subscribe(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:
+    def subscribe(self, *, last_event_id: str | None = None) -> _ReservedEventStream:
         """Reserve a subscriber slot eagerly and stream replayed + live AdminSseEvents."""
         if len(self._subscribers) >= self._max_subscribers:
             raise PreconditionFailedError(
@@ -120,33 +120,65 @@ class AdminEventHub:
 
         async def _iter() -> AsyncIterator[AdminSseEvent]:
             replayed_ids: set[str] = set()
-            try:
-                await self.start()
-                replayed, has_gap = self.replay_with_gap(last_event_id)
-                if has_gap:
-                    yield AdminSseEvent(
-                        event_id="replay-gap",
-                        event_type="sse.replay_gap",
-                        data={
-                            "topic": "sse.replay_gap",
-                            "last_event_id": last_event_id,
-                            "reason": "ring_evicted_or_restarted",
-                        },
-                    )
-                for ev in replayed:
-                    replayed_ids.add(ev.event_id)
-                    yield ev
-                while not self._closed:
-                    nxt = await queue.get()
-                    if nxt is None:
-                        break
-                    if nxt.event_id in replayed_ids:
-                        continue
-                    yield nxt
-            finally:
-                self._subscribers.discard(queue)
+            await self.start()
+            replayed, has_gap = self.replay_with_gap(last_event_id)
+            if has_gap:
+                yield AdminSseEvent(
+                    event_id="replay-gap",
+                    event_type="sse.replay_gap",
+                    data={
+                        "topic": "sse.replay_gap",
+                        "last_event_id": last_event_id,
+                        "reason": "ring_evicted_or_restarted",
+                    },
+                )
+            for ev in replayed:
+                replayed_ids.add(ev.event_id)
+                yield ev
+            while not self._closed:
+                nxt = await queue.get()
+                if nxt is None:
+                    break
+                if nxt.event_id in replayed_ids:
+                    continue
+                yield nxt
 
-        return _iter()
+        return _ReservedEventStream(_iter(), release=lambda: self._subscribers.discard(queue))
+
+
+class _ReservedEventStream(AsyncIterator[AdminSseEvent]):
+    """Async iterator wrapper guaranteeing subscriber slot release even if never started."""
+
+    def __init__(self, inner: AsyncIterator[AdminSseEvent], *, release: Callable[[], None]) -> None:
+        self._inner = inner
+        self._release = release
+        self._released = False
+
+    def _finish(self) -> None:
+        if not self._released:
+            self._released = True
+            self._release()
+
+    def __aiter__(self) -> AsyncIterator[AdminSseEvent]:
+        return self
+
+    async def __anext__(self) -> AdminSseEvent:
+        try:
+            return await self._inner.__anext__()
+        except StopAsyncIteration:
+            self._finish()
+            raise
+        except BaseException:
+            self._finish()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            aclose = getattr(self._inner, "aclose", None)
+            if callable(aclose):
+                await aclose()
+        finally:
+            self._finish()
 
 
 __all__ = ["DEFAULT_RING_SIZE", "DEFAULT_SUBSCRIBER_QUEUE_SIZE", "AdminEventHub"]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import pathlib
 import struct
@@ -121,10 +122,11 @@ async def test_wave3_http_sse_max_subscribers_returns_409() -> None:
             res = await cli.get("/v1/admin/events/stream")
         assert res.status_code == 409
         assert "application/problem+json" in res.headers.get("content-type", "")
+        # Closing an unstarted subscription MUST release its reserved subscriber slot.
+        await held.aclose()
+        second = hub.subscribe()
+        await second.aclose()
     finally:
-        aclose = getattr(held, "aclose", None)
-        if callable(aclose):
-            await aclose()
         await hub.stop()
 
 
@@ -168,6 +170,21 @@ async def test_wave3_llm_capture_midrange_and_send_error_cleanup() -> None:
             _StreamRequest("POST", "https://api.example.test/v1/r", {}, b"{}", "ceo", "sh-1", ep)
         )
     fake_client.aclose.assert_awaited_once()
+
+    # Non-streaming _send strips content-encoding after aiter_bytes() decompresses gzip.
+    gz_payload = gzip.compress(b'{"model":"gpt-gz","ok":true}')
+    gz_transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, headers={"Content-Encoding": "gzip"}, content=gz_payload)
+    )
+    async with httpx.AsyncClient(transport=gz_transport) as gz_cli:
+        svc_gz = LlmProxyService(
+            endpoints={"openai_codex": ep},
+            secret_store=EnvSecretStore(environ={}),
+            http_client=gz_cli,
+        )
+        rebuilt = await svc_gz._send("POST", "https://api.example.test/v1/r", {}, b"{}")
+    assert rebuilt.content == b'{"model":"gpt-gz","ok":true}'
+    assert "content-encoding" not in {k.lower() for k in rebuilt.headers}
 
 
 def test_wave3_docker_demux_truncated_frame_strips_header() -> None:

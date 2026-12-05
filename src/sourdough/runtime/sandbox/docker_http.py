@@ -111,11 +111,8 @@ class _HttpDockerApi:
                 if not chunk:
                     continue
                 remaining = self._max_output_bytes - len(buf)
-                if remaining <= 0:
-                    break
-                buf.extend(chunk[:remaining])
-                if len(buf) >= self._max_output_bytes:
-                    break
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
         raw = bytes(buf)
         if demux:
             return demux_docker_stream(raw)

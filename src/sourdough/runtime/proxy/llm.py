@@ -17,6 +17,9 @@ from sourdough.foundation.telemetry import inject_traceparent
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
 from sourdough.runtime.proxy.body import MAX_LLM_BODY_BYTES, read_bounded_body
 from sourdough.runtime.proxy.llm_codec import (
+    HOP_BY_HOP_HEADERS as _HOP_BY_HOP,
+)
+from sourdough.runtime.proxy.llm_codec import (
     ProviderEndpoint,
     extract_tokens,
     normalize_upstream_body,
@@ -28,27 +31,6 @@ from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 _extract_tokens = extract_tokens
 _normalize_upstream_body = normalize_upstream_body
 _parse_credential_headers = parse_credential_headers
-
-_HOP_BY_HOP = frozenset(
-    {
-        "host",
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-        "content-length",
-        "content-encoding",
-        "accept-encoding",
-        "authorization",
-        "x-api-key",
-        "x-goog-api-key",
-        "chatgpt-account-id",
-    }
-)
 
 
 _MAX_USAGE_HEAD_BYTES = 64 * 1024
@@ -282,11 +264,15 @@ class LlmProxyService:
             async with cli.stream(method, url, headers=headers, content=content) as r:
                 buf = bytearray()
                 async for chunk in r.aiter_bytes():
-                    rem = MAX_LLM_BODY_BYTES - len(buf)
-                    if rem <= 0:
+                    if (rem := MAX_LLM_BODY_BYTES - len(buf)) <= 0:
                         break
                     buf.extend(chunk[:rem])
-                return httpx.Response(r.status_code, headers=r.headers, content=bytes(buf))
+                hdrs = {
+                    k: v
+                    for k, v in r.headers.items()
+                    if k.lower() not in {"content-encoding", "content-length"}
+                }
+                return httpx.Response(r.status_code, headers=hdrs, content=bytes(buf))
 
         if self._http is not None:
             return await _bounded_fetch(self._http)

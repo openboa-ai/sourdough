@@ -8,6 +8,27 @@ from typing import Any
 
 from sourdough.foundation.contracts.state_models import BillingMode
 
+HOP_BY_HOP_HEADERS = frozenset(
+    {
+        "host",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "content-encoding",
+        "accept-encoding",
+        "authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "chatgpt-account-id",
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class ProviderEndpoint:

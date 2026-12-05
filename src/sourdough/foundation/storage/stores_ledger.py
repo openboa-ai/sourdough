@@ -306,33 +306,86 @@ class SqlLedgerStore:
 
     def compute_balances(self) -> Sequence[DerivedAccountBalance]:
         accounts = self.list_accounts()
+        if not accounts:
+            return ()
         e = ledger_entries_table
         t = ledger_transactions_table
+        acct_ids = [a.account_id for a in accounts]
         stmt = (
             sa.select(
                 e.c.account_id,
-                t.c.status,
-                e.c.direction,
-                sa.func.sum(e.c.amount_minor).label("total"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "posted", e.c.direction == "debit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("posted_debit"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "posted", e.c.direction == "credit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("posted_credit"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "pending", e.c.direction == "debit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("pending_debit"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "pending", e.c.direction == "credit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("pending_credit"),
             )
             .join(t, e.c.tx_id == t.c.tx_id)
-            .where(t.c.status.in_(["posted", "pending"]))
-            .group_by(e.c.account_id, t.c.status, e.c.direction)
+            .where(t.c.status.in_(["posted", "pending"]), e.c.account_id.in_(acct_ids))
+            .group_by(e.c.account_id)
             .limit(MAX_STORAGE_ROWS)
         )
-        agg: dict[tuple[str, str, str], int] = {}
+        agg: dict[str, tuple[int, int, int, int]] = {}
         for r in self._conn.execute(stmt).mappings():
-            agg[(r["account_id"], r["status"], r["direction"])] = int(r["total"] or 0)
+            agg[str(r["account_id"])] = (
+                int(r["posted_debit"] or 0),
+                int(r["posted_credit"] or 0),
+                int(r["pending_debit"] or 0),
+                int(r["pending_credit"] or 0),
+            )
         return [
             DerivedAccountBalance(
                 account_id=a.account_id,
                 code=a.code,
                 currency=a.currency,
                 minor_exponent=a.minor_exponent,
-                posted_debit_minor=agg.get((a.account_id, "posted", "debit"), 0),
-                posted_credit_minor=agg.get((a.account_id, "posted", "credit"), 0),
-                pending_debit_minor=agg.get((a.account_id, "pending", "debit"), 0),
-                pending_credit_minor=agg.get((a.account_id, "pending", "credit"), 0),
+                posted_debit_minor=agg.get(a.account_id, (0, 0, 0, 0))[0],
+                posted_credit_minor=agg.get(a.account_id, (0, 0, 0, 0))[1],
+                pending_debit_minor=agg.get(a.account_id, (0, 0, 0, 0))[2],
+                pending_credit_minor=agg.get(a.account_id, (0, 0, 0, 0))[3],
             )
             for a in accounts
         ]

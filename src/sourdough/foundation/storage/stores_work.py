@@ -364,6 +364,19 @@ def query_entry_replies(
     return [row_to_work_entry(r) for r in conn.execute(stmt).mappings()]
 
 
+def _matches_open_elicitation(rec: WorkEntryRecord, target_id: str | None) -> bool:
+    try:
+        meta = json.loads(rec.meta_json or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    if not isinstance(meta, dict) or meta.get("resolved") is True:
+        return False
+    if target_id is None:
+        return True
+    raw_target = str(meta.get("target_id") or "")
+    return raw_target.removeprefix("agent:") == target_id.removeprefix("agent:")
+
+
 def query_open_elicitations(
     conn: Connection, *, work_id: str | None = None, target_id: str | None = None
 ) -> Sequence[WorkEntryRecord]:
@@ -371,31 +384,32 @@ def query_open_elicitations(
     has_reply = sa.exists(
         sa.select(sa.literal(1)).where(replies.c.reply_to_entry_id == work_entries_table.c.entry_id)
     )
-    stmt = (
-        sa.select(work_entries_table)
-        .where(
-            work_entries_table.c.kind == "elicitation",
-            ~has_reply,
-        )
-        .order_by(work_entries_table.c.entry_id.asc())
-        .limit(500)
-    )
-    if work_id is not None:
-        stmt = stmt.where(work_entries_table.c.work_id == work_id)
+    batch_size = 500
     found: list[WorkEntryRecord] = []
-    for row in conn.execute(stmt).mappings():
-        rec = row_to_work_entry(row)
-        try:
-            meta = json.loads(rec.meta_json or "{}")
-        except json.JSONDecodeError:
-            meta = {}
-        if not isinstance(meta, dict) or meta.get("resolved") is True:
-            continue
-        if target_id is not None:
-            raw_target = str(meta.get("target_id") or "")
-            if raw_target.removeprefix("agent:") != target_id.removeprefix("agent:"):
-                continue
-        found.append(rec)
+    after_id = 0
+    while len(found) < batch_size:
+        stmt = (
+            sa.select(work_entries_table)
+            .where(
+                work_entries_table.c.kind == "elicitation",
+                work_entries_table.c.entry_id > after_id,
+                ~has_reply,
+            )
+            .order_by(work_entries_table.c.entry_id.asc())
+            .limit(batch_size)
+        )
+        if work_id is not None:
+            stmt = stmt.where(work_entries_table.c.work_id == work_id)
+        rows = list(conn.execute(stmt).mappings())
+        for row in rows:
+            rec = row_to_work_entry(row)
+            after_id = rec.entry_id
+            if _matches_open_elicitation(rec, target_id):
+                found.append(rec)
+                if len(found) >= batch_size:
+                    break
+        if len(rows) < batch_size:
+            break
     return found
 
 
