@@ -8,7 +8,6 @@ from contextlib import redirect_stderr
 
 from sourdough.foundation.scrubbing import REDACTED_SENTINEL
 from sourdough.foundation.telemetry import (
-    GEN_AI_OPERATION_NAME,
     TelemetryConfig,
     configure_telemetry,
     current_trace_id,
@@ -17,10 +16,9 @@ from sourdough.foundation.telemetry import (
 )
 
 
-def test_telemetry_defaults_content_capture_off_and_falls_back_locally() -> None:
+def test_telemetry_defaults_and_falls_back_locally() -> None:
     cfg = TelemetryConfig()
-    assert cfg.capture_content is False
-    assert GEN_AI_OPERATION_NAME == "gen_ai.operation.name"
+    assert cfg.otlp_endpoint is None
     assert configure_telemetry(cfg) is False
     assert get_tracer("sourdough.test") is not None
     assert current_trace_id() == ""

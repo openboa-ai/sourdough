@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
@@ -308,26 +307,6 @@ class SqlSchedulerStore:
             .all()
         )
         return fencing_token, [row_to_inbox(r) for r in updated_rows]
-
-    def settle_inbox_shift(
-        self,
-        shift_id: str,
-        *,
-        final_state: Literal["done", "queued", "dead_letter"],
-        updated_at_ns: int,
-        next_attempt_at_ns: int | None = None,
-        last_error: str | None = None,
-    ) -> int:
-        return settle_shift_inbox_rows(
-            self._conn,
-            InboxSettlementUpdate(
-                shift_id=shift_id,
-                final_state=final_state,
-                updated_at_ns=updated_at_ns,
-                next_attempt_at_ns=next_attempt_at_ns,
-                last_error=last_error,
-            ),
-        )
 
     def settle_inbox_shift_fenced(self, update: InboxSettlementUpdate) -> int:
         return settle_shift_inbox_rows(self._conn, update)

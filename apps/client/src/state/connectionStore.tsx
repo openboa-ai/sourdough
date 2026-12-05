@@ -25,7 +25,7 @@ import type { SavedCompanyEntry } from "../api/types";
 import { useCompanySnapshot, type SnapshotSyncCallbacks } from "./snapshotStore";
 import { useUiState } from "./uiStateStore";
 
-export interface ConnectionContextValue {
+interface ConnectionContextValue {
   baseUrl: string;
   token: string;
   savedCompanies: SavedCompanyEntry[];

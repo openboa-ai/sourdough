@@ -28,7 +28,7 @@ from sourdough.foundation.errors import DomainRefused
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.handlers.governance")
-_IMMUTABLE_AGENT_KEYS = ("name", "display_name", "avatar", "avatar_type", "avatar_color")
+_IMMUTABLE_AGENT_KEYS = ("name", "avatar", "avatar_type", "avatar_color")
 
 
 class AgentListArgs(ActionArgsModel):
@@ -47,7 +47,6 @@ class AgentHireArgs(ActionArgsModel):
     name: str | None = Field(
         default=None, description="Optional immutable unique display name (omit to auto-assign)."
     )
-    display_name: str | None = None
     role: str = Field(default="", description="Descriptive mutable role title (not an auth key).")
     mission: str = Field(default="", description="Layer 1 standing mission statement.")
     execution_profile_ref: str = Field(
@@ -103,7 +102,6 @@ def _serialize_agent(a: AgentRecord) -> dict[str, Any]:
     return {
         "agent_id": a.agent_id,
         "name": a.name,
-        "display_name": a.name,
         "role": a.role,
         "avatar": {"type": a.avatar_type, "color": a.avatar_color},
         "agent_dir": a.agent_dir,
@@ -188,7 +186,6 @@ async def _agent_hire(
         HireAgentInput(
             agent_id=args.agent_id,
             name=args.name,
-            display_name=args.display_name,
             role=args.role,
             avatar_type=av_type,
             avatar_color=av_color,

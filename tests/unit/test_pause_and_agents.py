@@ -122,7 +122,7 @@ def test_agent_service_hire_immutable_provider_boundary_and_retire(tmp_path: pat
         ceo = agents.hire(
             HireAgentInput(
                 agent_id="ceo",
-                display_name="Executive Lead",
+                name="Executive Lead",
                 mission="Deliver Charter",
                 execution_profile_ref="default",
                 actor_id="board:owner",
@@ -152,7 +152,7 @@ def test_agent_service_hire_immutable_provider_boundary_and_retire(tmp_path: pat
             agents.hire(
                 HireAgentInput(
                     agent_id="analyst",
-                    display_name="Analyst",
+                    name="Analyst",
                     mission="Analyze",
                     execution_profile_ref="default",
                     actor_id="agent:ceo",
@@ -169,7 +169,7 @@ def test_agent_service_hire_immutable_provider_boundary_and_retire(tmp_path: pat
         analyst = agents.hire(
             HireAgentInput(
                 agent_id="analyst",
-                display_name="Analyst",
+                name="Analyst",
                 mission="Analyze",
                 execution_profile_ref="claude_main",
                 actor_id="agent:ceo",

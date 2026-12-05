@@ -130,10 +130,10 @@ export function EmployeeDeskSheet() {
       setSteerMsg("");
       pushToast(
         res.paused
-          ? `Queued override for ${agent.display_name} (paused — will run on resume).`
+          ? `Queued override for ${agentDisplayName(agent)} (paused — will run on resume).`
           : res.interrupted_shift_id
-            ? `Interrupted active run and redirected ${agent.display_name}.`
-            : `Queued priority follow-up for ${agent.display_name}.`,
+            ? `Interrupted active run and redirected ${agentDisplayName(agent)}.`
+            : `Queued priority follow-up for ${agentDisplayName(agent)}.`,
       );
       await refreshAll();
     } catch (err) {
@@ -321,7 +321,7 @@ export function EmployeeDeskSheet() {
   const filesPanel = agent ? (
     <Stack gap={12}>
       <Text variant="help">
-        Published workspace files for {agent.display_name}. Unpublished scratchpad drafts stay private to the employee.
+        Published workspace files for {agentDisplayName(agent)}. Unpublished scratchpad drafts stay private to the employee.
       </Text>
       {agentFiles.length === 0 ? (
         <EmptyResult empty="No published files in this employee workspace yet." />
@@ -384,7 +384,7 @@ export function EmployeeDeskSheet() {
         ]}
       />
       <Textarea
-        label={`Directive for ${agent.display_name}`}
+        label={`Directive for ${agentDisplayName(agent)}`}
         placeholder="Provide clear direction or constraint..."
         rows={4}
         value={steerMsg}
@@ -420,8 +420,8 @@ export function EmployeeDeskSheet() {
               onClick={() => {
                 closeEmployeeDesk();
                 openDirectCeo({
-                  contextLabel: `Regarding ${agent.display_name}`,
-                  initialText: `Coordinate with ${agent.display_name} on: `,
+                  contextLabel: `Regarding ${agentDisplayName(agent)}`,
+                  initialText: `Coordinate with ${agentDisplayName(agent)} on: `,
                 });
               }}
             >
@@ -435,7 +435,7 @@ export function EmployeeDeskSheet() {
           <DisclosureRow label="Emergency Board override (direct specialist steering)">
             <Stack gap={12}>
               <Text variant="help">
-                Bypasses your Executive Lead and injects a Board directive directly into {agent.display_name}&apos;s wake queue. Audited in the governance log.
+                Bypasses your Executive Lead and injects a Board directive directly into {agentDisplayName(agent)}&apos;s wake queue. Audited in the governance log.
               </Text>
               {steerControls}
             </Stack>

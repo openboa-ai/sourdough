@@ -52,7 +52,6 @@ class RepoMountSpec:
     agent_dir: str = ""
     proxy_url: str = ""
     branch: str = "main"
-    sparse_paths: tuple[str, ...] = ()
     access: Literal["ro", "rw"] = "rw"
     git_author_name: str = ""
     git_author_email: str = ""

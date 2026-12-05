@@ -9,7 +9,7 @@ Document Class: **Scoped Change Specification** · Conventions: RFC 2119 (`MUST`
 This specification locks the architectural boundaries, invariants, failure semantics, and acceptance oracles for two vertical refactoring waves addressing high-severity runtime safety and contract-boundary defects:
 
 - **Wave 1 (Safety Kernel — PR 1):**
-  - `REQ-REF-01`: Live monotonic `fencing_token` enforcement across `ActionGateway`, `CompanyDispatcher`, `InboxCoordinator`, and `SqlSchedulerStore` (`finish_shift`, `settle_inbox_shift`), eliminating split-brain execution and stale shift overwrites.
+  - `REQ-REF-01`: Live monotonic `fencing_token` enforcement across `ActionGateway`, `CompanyDispatcher`, `InboxCoordinator`, and `SqlSchedulerStore` (`finish_shift`, `settle_inbox_shift_fenced`), eliminating split-brain execution and stale shift overwrites.
   - `REQ-REF-02`: Lease reclamation with synchronous `ShiftToken` revocation, active shift interruption, bounded batch size (`LIMIT`), explicit lease finalize grace margin, and per-item `MAX_INBOX_ATTEMPTS` dead-lettering (eliminating collateral batch dead-lettering).
   - `REQ-REF-03`: Unified startup and crash recovery (`startup_reconcile` immediately reclaims all pre-crash `running` shifts regardless of future lease expiry), graceful shutdown interrupting live shifts and closing `EventTransport`.
   - `REQ-REF-04`: Fail-safe sandbox lifecycle (`AgentShiftRunner` `try...finally` release wrapping `_finalize()`, forced destroy on failed `drain_req` or Docker transport errors, honoring `prep_req.timeout_seconds` with `"prepare_failed"`).

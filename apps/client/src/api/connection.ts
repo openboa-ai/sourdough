@@ -5,13 +5,13 @@ const APPEARANCE_STORAGE_KEY = "sourdough.link.appearance";
 const SAVED_COMPANIES_KEY = "sourdough.link.savedCompanies";
 const DEFAULT_LOCAL_URL = "http://127.0.0.1:8080";
 
-export interface ValidationResult {
+interface ValidationResult {
   ok: true;
   normalizedUrl: string;
   isLoopback: boolean;
 }
 
-export interface ValidationFailure {
+interface ValidationFailure {
   ok: false;
   error: string;
 }

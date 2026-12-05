@@ -46,7 +46,6 @@ from sourdough.company.pause import OperationalPauseService
 from sourdough.company.scheduler import TimerScheduler
 from sourdough.company.wake_context import build_wake_context_md
 from sourdough.foundation.config import (
-    BackendHealthReport,
     ConfigManager,
     ExecutionProfileConfig,
     SandboxPolicyConfig,
@@ -182,7 +181,6 @@ class _DummyAdapterConfig(BaseModel):
 
 class _DummyConnectorAdapter:
     adapter_type = "dummy_wave4"
-    display_name = "Dummy Wave4"
     category = "test"
     capabilities = ConnectorCapabilities(supports_reconcile=True)
 
@@ -516,8 +514,6 @@ async def test_req_ref_13_publish_result_and_config_hardening(tmp_path: pathlib.
     assert pub_res.to_action_data()["branch"] == "work/ceo/demo"
     assert pub_res.to_action_data()["changed_files"] == ["deliverable.md"]
 
-    snap = cfg_mgr.get()
-    assert isinstance(snap.backend_health, BackendHealthReport)
     with pytest.raises(ValidationError):
         ExecutionProfileConfig(
             adapter="acp",

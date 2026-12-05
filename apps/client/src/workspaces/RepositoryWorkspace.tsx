@@ -19,7 +19,7 @@ import type { RepoBranchItem, RepoCommitItem, RepoFileContent } from "../api/typ
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { MarkdownView } from "../components/MarkdownView";
 import { useCompany } from "../state/companyStore";
-import { formatNsDateTime, humanActorName } from "../state/format";
+import { agentDisplayName, formatNsDateTime, humanActorName } from "../state/format";
 
 type RepoTab = "files" | "branches" | "commits";
 
@@ -380,7 +380,7 @@ export function RepositoryWorkspace() {
                   onValueChange={setRestoreAgentId}
                   options={data.agents.map((ag) => ({
                     id: ag.agent_id,
-                    label: ag.display_name,
+                    label: agentDisplayName(ag),
                   }))}
                 />
                 <TextField

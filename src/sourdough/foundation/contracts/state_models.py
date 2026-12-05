@@ -60,11 +60,6 @@ class AgentRecord:
     avatar_color: str = ""
     retired_at_ns: int | None = None
 
-    @property
-    def display_name(self) -> str:
-        """Backward-compatible read alias for canonical `name` (ADR-40)."""
-        return self.name
-
 
 @dataclass(frozen=True, slots=True)
 class PolicyRecord:

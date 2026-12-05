@@ -54,8 +54,7 @@ data:
       },
       "repo": {
         "backend": "local",
-        "default_branch": "main",
-        "publish_mode": "review"
+        "default_branch": "main"
       },
       "secrets": {
         "backend": "file",

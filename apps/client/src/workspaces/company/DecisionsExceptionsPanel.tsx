@@ -21,7 +21,7 @@ import {
   humanActorName,
 } from "../../state/format";
 
-export interface DecisionsExceptionsPanelProps {
+interface DecisionsExceptionsPanelProps {
   pendingApprovals: WorkItem[];
   blockedWork: WorkItem[];
   deadLetterItems: InboxItem[];

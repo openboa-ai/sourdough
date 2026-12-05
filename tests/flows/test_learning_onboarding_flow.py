@@ -334,6 +334,20 @@ async def test_consolidation_wipeout_diverts_branch_emits_flagged_and_holds_curs
         state.close()
 
 
+async def _assert_canonical_name_wire_and_rejection(
+    gateway: ActionGateway, hired_rows: list[dict[str, Any]]
+) -> None:
+    assert all("display_name" not in r for r in hired_rows)
+    for action_name, bad_payload in (
+        ("agent.hire", {"agent_id": "legacy_hire", "display_name": "Legacy", "mission": "X"}),
+        ("agent.update", {"agent_id": "emp00", "display_name": "Renamed"}),
+    ):
+        with pytest.raises(ValidationFailedError):
+            await gateway.call_action(
+                ActionCallRequest(actor_id="board:owner", action=action_name, args=bad_payload)
+            )
+
+
 async def test_unified_onboarding_15_hires_maximal_distinctness_and_immutability(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -435,6 +449,9 @@ async def test_unified_onboarding_15_hires_maximal_distinctness_and_immutability
                 await gateway.call_action(
                     ActionCallRequest(actor_id="board:owner", action="agent.update", args=bad_args)
                 )
+
+        # Canonical wire omits display_name and legacy display_name args fail closed (422).
+        await _assert_canonical_name_wire_and_rejection(gateway, hired_rows)
 
         # Retiring emp00 frees its active name for reuse.
         await gateway.call_action(

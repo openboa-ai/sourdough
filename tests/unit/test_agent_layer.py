@@ -25,7 +25,7 @@ def _shift(provider: str = "openai_codex", *, reset_session: bool = False) -> Sh
         instance_id="inst-a",
         shift_id="sh-1",
         agent_id="ceo",
-        display_name="CEO",
+        name="CEO",
         fencing_token=2,
         adapter="acp",
         provider=provider,

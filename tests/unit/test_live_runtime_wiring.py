@@ -28,12 +28,11 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
 )
 from sourdough.foundation.contracts.secrets import MaskedSecret
-from sourdough.runtime.proxy.llm import (
-    LlmProxyService,
-    ProviderEndpoint,
-    _extract_tokens,
-    _normalize_upstream_body,
-    _parse_credential_headers,
+from sourdough.runtime.proxy.llm import LlmProxyService, ProviderEndpoint
+from sourdough.runtime.proxy.llm_codec import (
+    extract_tokens,
+    normalize_upstream_body,
+    parse_credential_headers,
 )
 from sourdough.runtime.proxy.server import SandboxProxyDeps, create_sandbox_proxy_app
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
@@ -63,14 +62,14 @@ def test_llm_proxy_oauth_json_headers_nested_usage_and_store_false() -> None:
     oauth_secret = (
         '{"auth_mode":"chatgpt","tokens":{"access_token":"tok-abc","account_id":"acct-123"}}'
     )
-    headers = _parse_credential_headers(ep, oauth_secret)
+    headers = parse_credential_headers(ep, oauth_secret)
     assert headers["Authorization"] == "Bearer tok-abc"
     assert headers["ChatGPT-Account-Id"] == "acct-123"
 
-    normalized = _normalize_upstream_body(ep, b'{"model":"gpt-6-luna","stream":true}')
+    normalized = normalize_upstream_body(ep, b'{"model":"gpt-6-luna","stream":true}')
     assert b'"store": false' in normalized
 
-    model, in_t, out_t, cached_t, reason_t = _extract_tokens(
+    model, in_t, out_t, cached_t, reason_t = extract_tokens(
         {
             "response": {
                 "model": "gpt-6-luna",

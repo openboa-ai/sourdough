@@ -13,7 +13,7 @@ import type {
 const FAMILY_VARIANTS = Object.keys(getAgentFamily().variants) as AgentVariant[];
 const FAMILY_VARIANT_SET = new Set<string>(FAMILY_VARIANTS);
 
-export function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
+function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
   if (agentId === "ceo") return "Kai";
   if (agentId === "finance") return "Sol";
   if (FAMILY_VARIANTS.length === 0) return "Kai";
@@ -41,8 +41,8 @@ export function avatarPropsForAgent(
   return { agent: avatarForAgent(normalized) };
 }
 
-export function agentDisplayName(agent: Pick<AgentItem, "agent_id" | "name" | "display_name">): string {
-  return agent.name?.trim() || agent.display_name?.trim() || agent.agent_id;
+export function agentDisplayName(agent: Pick<AgentItem, "agent_id" | "name">): string {
+  return agent.name?.trim() || agent.agent_id;
 }
 
 export function agentRoleLabel(
@@ -74,13 +74,8 @@ export function humanActorName(actorId: string | null | undefined, agents: reado
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-export function isBoardActor(actorId?: string | null): boolean {
+function isBoardActor(actorId?: string | null): boolean {
   return Boolean(actorId && (actorId === "board" || actorId.startsWith("board:")));
-}
-
-export function stripAgentPrefix(actorId?: string | null): string {
-  if (!actorId) return "";
-  return actorId.startsWith("agent:") ? actorId.slice("agent:".length) : actorId;
 }
 
 export function isBoardEscalatedWork(item: WorkItem, agents: readonly AgentItem[]): boolean {

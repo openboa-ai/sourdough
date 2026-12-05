@@ -92,9 +92,6 @@ class _FakeContainer:
     def exec_run(self, cmd: list[str]) -> tuple[int, bytes]:
         return 0, b""
 
-    def put_archive(self, path: str, data: bytes) -> bool:
-        return True
-
 
 class _FakeContainers:
     def __init__(self, captured_run: dict[str, Any]) -> None:

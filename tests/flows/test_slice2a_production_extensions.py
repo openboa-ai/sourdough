@@ -147,7 +147,7 @@ def test_overview_digest_ack_branches_and_backend_health(tmp_path: pathlib.Path)
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             boot = client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+                json={"team": {"agents": [{"agent_id": "ceo", "name": "CEO"}]}},
             )
             assert boot.status_code == 200, boot.text
             health = client.get("/v1/admin/config").json()["backend_health"]
@@ -197,7 +197,7 @@ def test_briefings_rollup_and_cursor_pagination_past_100(tmp_path: pathlib.Path)
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+                json={"team": {"agents": [{"agent_id": "ceo", "name": "CEO"}]}},
             )
             init_w = _call(
                 client,
@@ -281,7 +281,7 @@ def test_atomic_approve_resolves_agent_scoped_work_branch(tmp_path: pathlib.Path
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+                json={"team": {"agents": [{"agent_id": "ceo", "name": "CEO"}]}},
             )
             _push_branch(
                 tmp_path / "repo.git",
@@ -323,8 +323,8 @@ def test_atomic_approve_work_conflict_and_review_feedback(tmp_path: pathlib.Path
                 json={
                     "team": {
                         "agents": [
-                            {"agent_id": "ceo", "display_name": "CEO"},
-                            {"agent_id": "builder", "display_name": "Builder"},
+                            {"agent_id": "ceo", "name": "CEO"},
+                            {"agent_id": "builder", "name": "Builder"},
                         ]
                     }
                 },
@@ -445,7 +445,7 @@ async def test_dispatcher_backoff_dead_letter_and_sse_replay_gap(tmp_path: pathl
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+                json={"team": {"agents": [{"agent_id": "ceo", "name": "CEO"}]}},
             )
 
         class _FailRunner:
@@ -514,7 +514,7 @@ def test_connector_patch_oauth_and_outbox_resolve(tmp_path: pathlib.Path) -> Non
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+                json={"team": {"agents": [{"agent_id": "ceo", "name": "CEO"}]}},
             )
             reg = client.post(
                 "/v1/admin/connectors",
@@ -601,7 +601,7 @@ def test_policy_inspection_shift_cursor_and_pause_aware_steer(tmp_path: pathlib.
                         "agents": [
                             {
                                 "agent_id": "ceo",
-                                "display_name": "CEO",
+                                "name": "CEO",
                                 "grant_policies": ["ceo-base"],
                             }
                         ],

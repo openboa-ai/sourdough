@@ -14,11 +14,6 @@ export interface ActiveAppView {
 
 export type AppearanceMode = "light" | "dark";
 
-export interface ConnectionTarget {
-  baseUrl: string;
-  token: string;
-}
-
 export interface SavedCompanyEntry {
   baseUrl: string;
   label: string;
@@ -58,7 +53,7 @@ export interface AdminOverview {
   board_ack_at_ns: number | null;
 }
 
-export interface DigestHighlight {
+interface DigestHighlight {
   kind: "decision" | "exception" | "outcome" | string;
   title: string;
   ref: string;
@@ -83,15 +78,14 @@ export interface BoardDigest {
   highlights: DigestHighlight[];
 }
 
-export interface AgentAvatarSpec {
+interface AgentAvatarSpec {
   type: string;
   color: string;
 }
 
 export interface AgentItem {
   agent_id: string;
-  name?: string;
-  display_name: string;
+  name: string;
   role?: string;
   avatar?: AgentAvatarSpec;
   agent_dir: string;
@@ -102,10 +96,10 @@ export interface AgentItem {
   status: string;
 }
 
-export type WorkKind = "initiative" | "work";
+type WorkKind = "initiative" | "work";
 export type WorkHealth = "on_track" | "at_risk" | "off_track";
 export type WorkOutcomeStatus = "none" | "pending" | "exceeded" | "met" | "missed" | "mixed";
-export type WorkStatus =
+type WorkStatus =
   | "triage"
   | "open"
   | "blocked"
@@ -114,7 +108,7 @@ export type WorkStatus =
   | "in_review"
   | "done"
   | "cancelled";
-export type WorkEntryKind =
+type WorkEntryKind =
   | "comment"
   | "elicitation"
   | "status_update"
@@ -137,7 +131,7 @@ export interface WorkEntryItem {
   created_at_ns: number;
 }
 
-export interface WorkExecutionStats {
+interface WorkExecutionStats {
   shift_count: number;
   total_input_tokens: number;
   total_cached_tokens: number;
@@ -147,7 +141,7 @@ export interface WorkExecutionStats {
   last_shift_at_ns: number | null;
 }
 
-export interface WorkChildSummary {
+interface WorkChildSummary {
   work_id: string;
   kind: WorkKind;
   title: string;
@@ -156,7 +150,7 @@ export interface WorkChildSummary {
   outcome_status: WorkOutcomeStatus;
 }
 
-export interface BriefingReplyItem {
+interface BriefingReplyItem {
   entry_id: number;
   author_id: string;
   body: string;
@@ -217,7 +211,7 @@ export interface WorkItem {
   completed_at_ns?: number | null;
 }
 
-export interface ShiftActionTrace {
+interface ShiftActionTrace {
   action: string;
   mutating: boolean;
   outcome: "allowed" | "denied" | "error" | string;
@@ -225,7 +219,7 @@ export interface ShiftActionTrace {
   resource?: string;
 }
 
-export interface ShiftReceiptItem {
+interface ShiftReceiptItem {
   shift_id: string;
   agent_id: string;
   shift_kind: "standard" | "consolidation" | string;
@@ -392,7 +386,7 @@ export interface UsageRecordItem {
   recorded_at_ns?: number;
 }
 
-export interface UsageAgentBreakdown {
+interface UsageAgentBreakdown {
   agent_id: string;
   records: number;
   request_count: number;
@@ -418,7 +412,7 @@ export interface UsageSummary {
   by_agent?: UsageAgentBreakdown[];
 }
 
-export interface PolicyStatementItem {
+interface PolicyStatementItem {
   statement_id: string;
   effect: "allow" | "deny";
   action_pattern: string;
@@ -457,7 +451,7 @@ export interface TimerItem {
   status: string;
 }
 
-export interface ConnectorViewSpec {
+interface ConnectorViewSpec {
   view_id: string;
   title: string;
   layout: "metrics" | "table" | "series" | "json";

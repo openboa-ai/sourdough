@@ -275,14 +275,14 @@ outbox = [dict(r) for r in conn.execute("SELECT outbox_id, idempotency_key, requ
 txs = [dict(r) for r in conn.execute("SELECT tx_id, idempotency_key, status, description, actor_id, source_ref FROM ledger_transactions")]
 entries = [dict(r) for r in conn.execute("SELECT tx_id, account_id, direction, amount_minor, currency FROM ledger_entries")]
 usage = [dict(r) for r in conn.execute("SELECT agent_id, shift_id, provider, model, billing_mode, request_count, input_tokens, output_tokens, cached_tokens, reasoning_tokens FROM usage_records ORDER BY recorded_at_ns")]
-msgs = [dict(r) for r in conn.execute("SELECT message_id, sender_id, body FROM messages ORDER BY message_id")]
+work_entries = [dict(r) for r in conn.execute("SELECT entry_id, work_id, author_id, kind, body FROM work_entries ORDER BY entry_id")]
 
 print("SHIFTS:", json.dumps(shifts, indent=2))
 print("CONNECTOR_OUTBOX:", json.dumps(outbox, indent=2))
 print("LEDGER_TRANSACTIONS:", json.dumps(txs, indent=2))
 print("LEDGER_ENTRIES:", json.dumps(entries, indent=2))
 print("USAGE_RECORDS:", json.dumps(usage, indent=2))
-print("MESSAGES:", json.dumps(msgs, indent=2))
+print("WORK_ENTRIES:", json.dumps(work_entries, indent=2))
 
 # Strict assertions verifying every architectural boundary
 assert len(broker_fills["fills"]) == 1, f"Expected 1 paper fill, got {broker_fills}"

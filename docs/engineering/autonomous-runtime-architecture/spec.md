@@ -230,7 +230,7 @@ All changes are strictly additive on existing Core tables (`src/sourdough/founda
 
 ### 3.3 Cross-Layer DIP Contracts (`foundation/contracts/`)
 - **`execution.py`:**
-  - `ShiftExecutionInput`: add `name: str` (keep `display_name` alias or migrate cleanly), `role: str = ""`, `session_scope: str = "main"`, `shift_kind: Literal["standard", "consolidation"] = "standard"`, `wake_context_md: str = ""`, `consolidation_digest: bytes | None = None`.
+  - `ShiftExecutionInput`: use canonical `name: str`, `role: str = ""`, `session_scope: str = "main"`, `shift_kind: Literal["standard", "consolidation"] = "standard"`, `wake_context_md: str = ""`, `consolidation_digest: bytes | None = None`.
   - `ShiftReceipt` (`@dataclass(frozen=True, slots=True)`): `shift_id`, `agent_id`, `shift_kind`, `session_scope`, `status`, `no_op`, `error_code`, `mutating_action_count`, `actions: tuple[ShiftActionTrace, ...]`, `llm_requests`, `input_tokens`, `cached_tokens`, `peak_context_tokens`, `output_tokens`, `reasoning_tokens`, `changed_files: tuple[str, ...]`, `branches_pushed: tuple[str, ...]`, `outcome_summary: str`.
   - `ShiftExecutionResult`: add optional `receipt: ShiftReceipt | None = None`, `consolidation_diverted_branch: str | None = None`.
 - **`proxy.py`:**
@@ -242,7 +242,7 @@ All changes are strictly additive on existing Core tables (`src/sourdough/founda
 ### 3.4 Action & Wire Contract Updates
 - **`agent.hire` / `agent.update` / `agent.list` (`company/handlers/governance.py`):**
   - Canonical output fields on every agent object: `agent_id`, `name`, `role`, `avatar: {"type": "...", "color": "..."}`, `agent_dir`, `mission`, `adapter`, `provider`, `execution_profile_ref`, `status`.
-  - `agent.hire` input: accepts `agent_id`, optional `name` (auto-assigned if omitted), optional `role` (default `""`), optional `avatar: {"type", "color"}` (auto-assigned maximally distinct if omitted), `mission`, `execution_profile_ref`, `grant_policy_ids`, `boundary_policy_ids`, `resource_scope`. Accepts legacy `display_name` on input strictly as a backward-compatible alias when `name` is omitted.
+  - `agent.hire` input: accepts `agent_id`, optional `name` (auto-assigned if omitted), optional `role` (default `""`), optional `avatar: {"type", "color"}` (auto-assigned maximally distinct if omitted), `mission`, `execution_profile_ref`, `grant_policy_ids`, `boundary_policy_ids`, `resource_scope`.
   - `agent.update` input: permits updating `role`, `mission`, `execution_profile_ref` (same immutable `adapter`/`provider`), and `mode="retire"`. Passing `name` or `avatar` MUST fail closed with `DomainRefused`.
 - **`company.publish` (`company/handlers/company.py`):**
   - Accepts optional `work_id`, `complete_work: bool`, `expected_work_version: int`. `mode="propose"` with `work_id` records `branch` in `work_items.links_json`; `mode="merge"` resolves all server-side branch-to-work associations independently of caller-supplied `work_id`, enforces independent reviewer SoD fail-closed, rejects mismatched `work_id`, and executes merge-before-`done` atomically.
@@ -328,7 +328,7 @@ Following `ADR-29` ([eval-design.md](../eval-design.md)) and [code-standards.md 
 
 ### 7.1 Backward Compatibility
 - **Database Upgrade:** One reversible Alembic migration upgrades existing SQLite/PostgreSQL instances in place, preserving all active/retired employee rows, work items, ledger balances, and usage history.
-- **API Input Compatibility:** `agent.hire` continues accepting `display_name` as a fallback input alias for `name`; `config.json` files lacking the new optional fields load seamlessly via Pydantic defaults; existing `:8080` clients degrade gracefully if they ignore additive telemetry fields.
+- **API Input Compatibility:** `config.json` files lacking the new optional fields load seamlessly via Pydantic defaults; existing `:8080` clients degrade gracefully if they ignore additive telemetry fields.
 - **Module Size & AST Discipline (`code-standards.md §2`):** New cohesive logic MUST be decomposed into focused sibling modules (`agent/receipt.py`, `company/wake_context.py`, `company/identity_catalog.py`, `company/watchdog.py`, `sdk/verify.py`) so every module stays within `test_architecture.py` LOC limits (`<= 350` soft / `<= 500` hard; `<= 300` for adapters) and zero cross-Tier-1 imports occur.
 
 ### 7.2 Strict 1:1 Spec-Code Synchronization Policy & Delivery Plan
@@ -364,7 +364,7 @@ Following [conventions.md §1.3](../../conventions.md) and [lifecycle.md §1](..
 - **PR 3 (`openboa-ai/sourdough#267`, `1a34d44`):** `ADR-40` + `ADR-36.4` Watchdog + `apps/client` / `apps/desktop` (`REQ-SYS-15`..`17`), Alembic `0003_agent_identity`, `tests/flows/test_learning_onboarding_flow.py`, `tests/unit/test_architecture.py` `ADR-10` AST guard, 19/19 client Vitest + Yogurt + Desktop checks.
 - **PR 4 (This PR, `REQ-SYS-18`):**
   - Black-box `evals/scenarios/dev/axis3_north_star_autonomy_economics.py` (**0** imports from `src/sourdough/`, enforced by `test_evals_zero_src_imports`): **7/7** `evals/run_evals.py --suite dev` scenarios passed (`pass@1 = 1.0`, `pass^1 = 1.0`).
-  - Live rehearsal structural hardening baked into PR 4: bundled `src/sourdough/sdk/verify.py` in `deploy/agent-sandbox.Dockerfile` (+ mechanical Dockerfile guard in `test_architecture.py`), complete 27-action JSON Schemas (`company/handlers/schemas.py`) for `sd describe`, exact policy-name resolution + fail-closed `validate_resource_scope()` in `AgentService.hire()`/`PolicyService.bind_policy()`, zero premature `work.assigned` on `blocked` work items, symmetric atomic `company.publish(mode="propose", work_id=...)` -> `in_review` + `work.review_requested`, and fail-closed `verify_linked_branches_pushed()` (`409`) on `work.update(status="in_review")`.
+  - Live rehearsal structural hardening baked into PR 4: bundled `src/sourdough/sdk/verify.py` in `deploy/agent-sandbox.Dockerfile` (+ mechanical Dockerfile guard in `test_architecture.py`), complete 27-action JSON Schemas (`company/handlers/schemas.py`, subsequently replaced by Wave 2 Pydantic models and consolidated to 25 actions under `ADR-41`) for `sd describe`, exact policy-name resolution + fail-closed `validate_resource_scope()` in `AgentService.hire()`/`PolicyService.bind_policy()`, zero premature `work.assigned` on `blocked` work items, symmetric atomic `company.publish(mode="propose", work_id=...)` -> `in_review` + `work.review_requested`, and fail-closed `verify_linked_branches_pushed()` (`409`) on `work.update(status="in_review")`.
 
 ### 9.2 Live 1-Sentence Mandate Rehearsal (`evals/canaries/live_north_star_luna_rehearsal.sh`)
 Executed unattended inside fail-closed Docker Compose (`SOURDOUGH_SANDBOX_RUNTIME=docker`, `SOURDOUGH_ALLOW_UNAVAILABLE_SANDBOX=0`) from a single 1-sentence Board mandate with zero manual steering afterward:

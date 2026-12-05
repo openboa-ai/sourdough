@@ -28,7 +28,7 @@ export interface DirectCeoPrefill {
   createGoal?: boolean;
 }
 
-export interface UiStateContextValue {
+interface UiStateContextValue {
   appearance: AppearanceMode;
   workspace: WorkspaceId;
   activeAppView: ActiveAppView | null;

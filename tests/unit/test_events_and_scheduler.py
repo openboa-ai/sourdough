@@ -302,13 +302,19 @@ class _InboxLeaseFencingMachine(RuleBasedStateMachine):
         if self.active_shift is None:
             return
         sid, tok, _ = self.active_shift
-        self.coord.settle(
-            agent_id="ceo",
-            shift_id=sid,
-            fencing_token=tok,
-            shift_status="succeeded" if succeed else "failed",
-            final_inbox_state="done" if succeed else "queued",
+        now_ns = self.clock.now_ns()
+        ok, settled = self.coord.try_settle(
+            ShiftSettlementRequest(
+                agent_id="ceo",
+                shift_id=sid,
+                fencing_token=tok,
+                shift_status="succeeded" if succeed else "failed",
+                final_inbox_state="done" if succeed else "queued",
+                finished_at_ns=now_ns,
+                next_attempt_at_ns=now_ns,
+            )
         )
+        assert ok is True and settled >= 1
         self.active_shift = None
 
     @rule()
@@ -318,14 +324,18 @@ class _InboxLeaseFencingMachine(RuleBasedStateMachine):
         sid, stale_tok = self.stale_shifts[-1]
         with pytest.raises(ShiftFencedError):
             self.coord.assert_current_fencing("ceo", stale_tok)
-        with pytest.raises(ShiftFencedError):
-            self.coord.settle(
+        now_ns = self.clock.now_ns()
+        assert self.coord.try_settle(
+            ShiftSettlementRequest(
                 agent_id="ceo",
                 shift_id=sid,
                 fencing_token=stale_tok,
                 shift_status="succeeded",
                 final_inbox_state="done",
+                finished_at_ns=now_ns,
+                next_attempt_at_ns=now_ns,
             )
+        ) == (False, 0)
         with self.state.begin_read() as ro:
             sh = ro.scheduler.get_shift(sid)
             assert sh is not None and sh.status == "timed_out"

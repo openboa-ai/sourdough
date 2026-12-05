@@ -109,10 +109,10 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
       if (confirmAction === "pause") {
         if (agentPaused) {
           await client.resumePause(`agent:${agent.agent_id}`);
-          pushToast(`Resumed ${agent.display_name}.`);
+          pushToast(`Resumed ${agentDisplayName(agent)}.`);
         } else {
           await client.engagePause(`agent:${agent.agent_id}`, "Board scoped pause");
-          pushToast(`Paused ${agent.display_name}.`);
+          pushToast(`Paused ${agentDisplayName(agent)}.`);
         }
       } else {
         await client.callAction("agent.update", {
@@ -120,7 +120,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
           mode: "retire",
           reason: "Retired by Board governance action",
         });
-        pushToast(`Retired ${agent.display_name}.`);
+        pushToast(`Retired ${agentDisplayName(agent)}.`);
       }
       await refreshAll();
     } catch (err) {
@@ -246,7 +246,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
             <Stack gap={8}>
               <Text variant="cap">Pending &amp; Failed Wake Queue ({agentInbox.length})</Text>
               {agentInbox.length === 0 ? (
-                <Text variant="help">Inbox queue is clear for {agent.display_name}.</Text>
+                <Text variant="help">Inbox queue is clear for {agentDisplayName(agent)}.</Text>
               ) : (
                 <List label="Employee inbox items" divided>
                   {agentInbox.slice(0, 10).map((it) => (
@@ -309,7 +309,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                   tone={agentPaused ? "brand" : "danger"}
                   onClick={() => setConfirmAction("pause")}
                 >
-                  {agentPaused ? `Resume ${agent.display_name}` : `Pause ${agent.display_name}`}
+                  {agentPaused ? `Resume ${agentDisplayName(agent)}` : `Pause ${agentDisplayName(agent)}`}
                 </Button>
                 {agent.agent_id !== "ceo" && (
                   <Button
@@ -336,10 +336,10 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
         }}
         title={
           confirmAction === "retire"
-            ? `Retire ${agent?.display_name ?? "employee"}?`
+            ? `Retire ${agent ? agentDisplayName(agent) : "employee"}?`
             : agentPaused
-              ? `Resume ${agent?.display_name ?? "employee"}?`
-              : `Pause ${agent?.display_name ?? "employee"}?`
+              ? `Resume ${agent ? agentDisplayName(agent) : "employee"}?`
+              : `Pause ${agent ? agentDisplayName(agent) : "employee"}?`
         }
         whatChanges={
           confirmAction === "retire"

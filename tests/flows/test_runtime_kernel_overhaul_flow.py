@@ -43,6 +43,7 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxPolicy,
     SandboxSpec,
 )
+from sourdough.foundation.contracts.state import InboxSettlementUpdate
 from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord, ShiftRecord
 from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.foundation.storage import SqlStateStore
@@ -176,19 +177,25 @@ def test_claim_next_batch_partitions_by_consolidation_work_id_and_ops(
             "ceo", shift_id="sh-1", now_ns=100, lease_expires_at_ns=500, max_batch_size=16
         )
         assert [i.item_id for i in b1] == ["i-steer"]
-        uow.scheduler.settle_inbox_shift("sh-1", final_state="done", updated_at_ns=101)
+        uow.scheduler.settle_inbox_shift_fenced(
+            InboxSettlementUpdate(shift_id="sh-1", final_state="done", updated_at_ns=101)
+        )
 
         _, b2 = uow.scheduler.claim_next_batch(
             "ceo", shift_id="sh-2", now_ns=102, lease_expires_at_ns=500, max_batch_size=16
         )
         assert [i.item_id for i in b2] == ["i-w1-a", "i-w1-b"]
-        uow.scheduler.settle_inbox_shift("sh-2", final_state="done", updated_at_ns=103)
+        uow.scheduler.settle_inbox_shift_fenced(
+            InboxSettlementUpdate(shift_id="sh-2", final_state="done", updated_at_ns=103)
+        )
 
         _, b3 = uow.scheduler.claim_next_batch(
             "ceo", shift_id="sh-3", now_ns=104, lease_expires_at_ns=500, max_batch_size=16
         )
         assert [i.item_id for i in b3] == ["i-w2-a"]
-        uow.scheduler.settle_inbox_shift("sh-3", final_state="done", updated_at_ns=105)
+        uow.scheduler.settle_inbox_shift_fenced(
+            InboxSettlementUpdate(shift_id="sh-3", final_state="done", updated_at_ns=105)
+        )
 
         _, b4 = uow.scheduler.claim_next_batch(
             "ceo", shift_id="sh-4", now_ns=106, lease_expires_at_ns=500, max_batch_size=16
@@ -392,7 +399,7 @@ def _make_shift_input(shift_id: str = "sh-1") -> ShiftExecutionInput:
         instance_id="inst-a",
         shift_id=shift_id,
         agent_id="ceo",
-        display_name="CEO",
+        name="CEO",
         fencing_token=1,
         adapter="acp",
         provider="openai_codex",

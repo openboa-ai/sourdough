@@ -661,7 +661,7 @@ async def test_runner_finalize_session_failure_still_destroys_sandbox_once() -> 
         instance_id="inst-1",
         shift_id="sh-fin-1",
         agent_id="ceo",
-        display_name="CEO",
+        name="CEO",
         role="CEO",
         fencing_token=1,
         adapter="acp",

@@ -219,7 +219,7 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         instance_id=cfg.instance_id,
         shift_id=params.shift_id,
         agent_id=agent.agent_id,
-        display_name=agent.name,
+        name=agent.name,
         role=agent.role,
         fencing_token=params.fencing,
         adapter=agent.adapter,

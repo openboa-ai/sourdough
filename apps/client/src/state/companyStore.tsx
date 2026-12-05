@@ -22,10 +22,9 @@ import {
   type ToastNotice,
 } from "./uiStateStore";
 
-export { approveWorkProposal, useCompanySnapshot, useConnection, useUiState };
-export type { CompanyDataState, DirectCeoPrefill, ToastNotice };
+export { approveWorkProposal };
 
-export interface CompanyContextValue {
+interface CompanyContextValue {
   baseUrl: string;
   token: string;
   savedCompanies: SavedCompanyEntry[];

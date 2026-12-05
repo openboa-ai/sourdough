@@ -12,8 +12,6 @@ from typing import Any, Literal
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
 
-VALID_VIEW_LAYOUTS = frozenset({"metrics", "table", "series", "json"})
-
 
 def validate_view_layout(
     layout: Literal["metrics", "table", "series", "json"], data: Mapping[str, Any]

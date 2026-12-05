@@ -10,7 +10,7 @@ interface PinnedAppMetric {
   value: string;
 }
 
-export interface ContinuityStripProps {
+interface ContinuityStripProps {
   totalDecisions: number;
   totalExceptions: number;
 }

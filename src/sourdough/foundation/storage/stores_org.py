@@ -172,19 +172,6 @@ class SqlAgentStore:
             raise NotFoundError(f"Agent '{agent_id}' not found.")
         return updated
 
-    def bump_fencing_token(self, agent_id: str) -> int:
-        res = self._conn.execute(
-            sa.update(agents_table)
-            .where(agents_table.c.agent_id == agent_id)
-            .values(fencing_token=agents_table.c.fencing_token + 1)
-        )
-        if res.rowcount == 0:
-            raise NotFoundError(f"Agent '{agent_id}' not found.")
-        agent = self.get(agent_id)
-        if agent is None:
-            raise NotFoundError(f"Agent '{agent_id}' not found.")
-        return agent.fencing_token
-
     def retire(self, agent_id: str, *, retired_at_ns: int) -> AgentRecord:
         res = self._conn.execute(
             sa.update(agents_table)

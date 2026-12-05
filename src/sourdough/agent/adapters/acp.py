@@ -110,7 +110,7 @@ class AcpAdapter:
 
     def _provider_env(self, shift: ShiftExecutionInput) -> dict[str, str]:
         base = shift.gateway_url.rstrip("/")
-        author_name = shift.repo_mount.git_author_name or shift.display_name or shift.agent_id
+        author_name = shift.repo_mount.git_author_name or shift.name or shift.agent_id
         author_email = (
             shift.repo_mount.git_author_email or f"{shift.agent_id}@{shift.instance_id}.sourdough"
         )

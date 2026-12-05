@@ -70,7 +70,6 @@ class AgentStore(Protocol):
         mission: str,
         role: str | None = None,
     ) -> AgentRecord: ...
-    def bump_fencing_token(self, agent_id: str) -> int: ...
     def retire(self, agent_id: str, *, retired_at_ns: int) -> AgentRecord: ...
 
 
@@ -153,15 +152,6 @@ class SchedulerStore(Protocol):
         lease_expires_at_ns: int,
         max_batch_size: int,
     ) -> tuple[int, Sequence[InboxItemRecord]]: ...
-    def settle_inbox_shift(
-        self,
-        shift_id: str,
-        *,
-        final_state: Literal["done", "queued", "dead_letter"],
-        updated_at_ns: int,
-        next_attempt_at_ns: int | None = None,
-        last_error: str | None = None,
-    ) -> int: ...
     def settle_inbox_shift_fenced(self, update: InboxSettlementUpdate) -> int: ...
     def insert_shift(self, shift: ShiftRecord) -> None: ...
     def set_shift_metadata(

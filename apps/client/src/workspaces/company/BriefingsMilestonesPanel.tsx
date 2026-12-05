@@ -36,7 +36,7 @@ interface MilestoneRow {
   sortKey: number;
 }
 
-export interface BriefingsMilestonesPanelProps {
+interface BriefingsMilestonesPanelProps {
   runningAgentIds: Set<string>;
   pendingApprovals: WorkItem[];
 }

@@ -29,9 +29,6 @@ class SandboxRuntimeRegistry:
             ),
         }
 
-    def register(self, name: str, factory: SandboxFactory) -> None:
-        self._factories[name] = factory
-
     def resolve(self, config: SandboxConfig, *, require_available: bool = True) -> SandboxRuntime:
         factory = self._factories.get(config.runtime)
         if factory is None:

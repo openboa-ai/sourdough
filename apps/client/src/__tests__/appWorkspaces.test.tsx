@@ -261,7 +261,7 @@ function makeSeededFetch(options?: {
             agents: [
               {
                 agent_id: "ceo",
-                display_name: "Executive Lead",
+                name: "Executive Lead",
                 agent_dir: "agents/ceo",
                 mission: "Deliver CHARTER.md objectives",
                 adapter: "acp",
@@ -271,7 +271,7 @@ function makeSeededFetch(options?: {
               },
               {
                 agent_id: "finance",
-                display_name: "Finance & Accounting",
+                name: "Finance & Accounting",
                 agent_dir: "agents/finance",
                 mission: "Maintain balanced general ledger",
                 adapter: "acp",

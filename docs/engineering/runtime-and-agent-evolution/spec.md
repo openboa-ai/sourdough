@@ -7,7 +7,7 @@ Document Class: **Normative Change Specification** · Status: **Verified (PR A #
 ## 1. Intent, Scope & Structural Problem Statement
 
 ### 1.1 Product & Operator Intent
-Live multi-agent rehearsals on the `18`-table / `25`-action Work-Centric OS (`ADR-41`..`ADR-44`) exposed structural failure classes across execution lifecycle management, inbox batching, domain event completeness, employee onboarding, memory consolidation, and per-shift token efficiency that cannot be resolved with prompt tweaks or edge-case retries:
+Live multi-agent rehearsals on the `19`-table / `25`-action Work-Centric OS (`ADR-41`..`ADR-44`, incl. `board_state`) exposed structural failure classes across execution lifecycle management, inbox batching, domain event completeness, employee onboarding, memory consolidation, and per-shift token efficiency that cannot be resolved with prompt tweaks or edge-case retries:
 
 1. **Process & Token Lifecycle Exhaustion in Warm Sandboxes:** Passing `--ttl 0` to `acpx` configures an infinite idle queue-owner lifetime rather than immediate shutdown. Every distinct `session_scope` leaked an immortal queue-owner and harness process tree (~60 OS threads per scope), saturating `PidsLimit=256` after four scopes, crashing containers (`exit_134`), and pinning expired `ShiftToken` environments across consecutive warm shifts (`Authentication required` failures). Containers also lacked PID 1 zombie reaping (`Init: True` / `tini`), never destroyed poisoned containers (`release(..., destroy=True)`), hardcoded a `300.0s` HTTP Docker exec timeout, and had Claude/Gemini harness staging asymmetries.
 2. **Mixed-Scope Inbox Batching & Consolidation Hijack:** `SqlSchedulerStore.claim_next_batch()` grouped up to `16` due rows across unrelated `work_id`s, `memory.consolidation_due`, and `board.steer`. Mixed `work_id` batches collapsed `shifts.work_id` to `NULL` and `session_scope` to `"ops"`; worse, batching `memory.consolidation_due` with normal work or steer events caused a `$0` consolidation idle-skip to mark the entire batch `done`, silently dropping `work.assigned` and `board.steer`.
@@ -18,7 +18,7 @@ Live multi-agent rehearsals on the `18`-table / `25`-action Work-Centric OS (`AD
 
 ### 1.2 Strict Non-Goals & Preserved Core Invariants
 This specification MUST NOT violate any locked architectural boundary in [SPEC.md](../../SPEC.md) or [core-os-design.md](../core-os-design.md):
-- **Locked `18`-Table Schema & `25`-Action Core Catalog:** Core `StateStore` MUST remain at **18** normalized domain tables and **25** Core actions (`REQ-WRK-01`, `REQ-WRK-12`).
+- **Locked `19`-Table Schema & `25`-Action Core Catalog:** Core `StateStore` MUST remain at **19** normalized domain tables (18 `ADR-41` tables + `board_state`) and **25** Core actions (`REQ-WRK-01`, `REQ-WRK-12`, `REQ-REF-15`).
 - **Pure Cron `TimerScheduler` (Zero DB-Peeking Heuristics):** `TimerScheduler` MUST remain pure cron/interval infrastructure and MUST NOT query `work_items`, `triage`, or `CHARTER.md` to decide whether to fire timers. Proactive judgment belongs strictly to the waking employee guided by shared skills and Desk instructions.
 - **Zero Bespoke Role-Hardcoded Founding Timers:** Founding templates MUST NOT hardcode role-specific review/reconciliation schedules. Every employee receives the universal 2-rhythm baseline (`work-checkin` + `dreaming`) at `AgentService.hire()` and self-manages domain-specific schedules via `timer.set`.
 - **Zero Pre-Call Financial Budget Locks (`REQ-FIN-04`):** Retain post-hoc telemetry only.

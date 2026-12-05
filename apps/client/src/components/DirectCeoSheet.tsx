@@ -86,19 +86,19 @@ export function DirectCeoSheet() {
           reviewer_id: "board:owner",
           priority: 1,
         });
-        pushToast(`Delegated initiative "${title}" to ${ceoAgent?.display_name ?? "Executive Lead"}.`);
+        pushToast(`Delegated initiative "${title}" to ${ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"}.`);
       } else {
         const mode = urgentInterrupt ? "interrupt_redirect" : "follow_up";
         const res = await client.steerAgent(ceoId, mode, body);
         if (res.paused) {
           pushToast(
-            `Directive queued for ${ceoAgent?.display_name ?? "Executive Lead"} (will execute once pause is lifted).`,
+            `Directive queued for ${ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"} (will execute once pause is lifted).`,
           );
         } else {
           pushToast(
             res.interrupted_shift_id
-              ? `Interrupted active run and redirected ${ceoAgent?.display_name ?? "Executive Lead"}.`
-              : `Directive queued for ${ceoAgent?.display_name ?? "Executive Lead"}.`,
+              ? `Interrupted active run and redirected ${ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"}.`
+              : `Directive queued for ${ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"}.`,
           );
         }
       }
@@ -138,7 +138,7 @@ export function DirectCeoSheet() {
         onOpenChange={(open) => {
           if (!open) closeDirectCeo();
         }}
-        title={`Direct ${ceoAgent?.display_name ?? "Executive Lead"}`}
+        title={`Direct ${ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"}`}
         description="Your single strategic contact. Issue an outcome or priority shift — your Executive Lead delegates and coordinates the team autonomously."
       >
         <form onSubmit={handleSubmit}>
@@ -185,7 +185,7 @@ export function DirectCeoSheet() {
                   onCheckedChange={setCreateGoal}
                 />
                 <Text variant="help">
-                  Creates a top-level objective owned by {ceoAgent?.display_name ?? "CEO"} so sub-tasks and deliverables link back automatically.
+                  Creates a top-level objective owned by {ceoAgent ? agentDisplayName(ceoAgent) : "CEO"} so sub-tasks and deliverables link back automatically.
                 </Text>
               </Stack>
             </Surface>
@@ -282,7 +282,7 @@ export function DirectCeoSheet() {
       <ConsequenceConfirmDialog
         open={confirmInterruptOpen}
         onOpenChange={setConfirmInterruptOpen}
-        title={`Interrupt ${ceoAgent?.display_name ?? "Executive Lead"}'s active work?`}
+        title={`Interrupt ${ceoAgent ? agentDisplayName(ceoAgent) : "Executive Lead"}'s active work?`}
         whatChanges="Revokes the active execution token immediately and starts a fresh cycle with your new directive."
         whatStaysUntouched="Already committed /repo changes, posted ledger entries, and other employees remain untouched."
         confirmLabel="Interrupt & redirect"
