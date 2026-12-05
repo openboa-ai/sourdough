@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sourdough.foundation.config import ExecutionProfileConfig
 from sourdough.foundation.contracts.execution import (
+    SessionRecord,
     SessionStore,
     ShiftExecutionResult,
 )
@@ -106,32 +108,48 @@ class SessionDecision:
     is_fresh_scope: bool = False
 
 
+_MAX_TRACKED_SCOPES = 2048
+
+
+def _lru_put[K, V](mapping: OrderedDict[K, V], key: K, value: V, *, limit: int) -> None:
+    if key in mapping:
+        mapping.move_to_end(key)
+    mapping[key] = value
+    while len(mapping) > limit:
+        mapping.popitem(last=False)
+
+
 class SessionLifecycleTracker:
     """Tracks tainted scopes, context-pressure rollovers, and closed work scopes."""
 
-    def __init__(self, *, sessions: SessionStore | None = None) -> None:
-        self._sessions = sessions
-        self._lock = threading.Lock()
-        self._tainted: set[tuple[str, str]] = set()
-        self._rollover_pending: dict[tuple[str, str], str] = {}
-        self._closed_work_scopes: set[str] = set()
-        self._hydrated: set[tuple[str, str]] = set()
-        self._seen_scopes: set[tuple[str, str]] = set()
-
-    def _hydrate_from_store_if_needed(
+    def __init__(
         self,
-        agent_id: str,
-        scope: str,
+        *,
+        sessions: SessionStore | None = None,
+        max_tracked_scopes: int = _MAX_TRACKED_SCOPES,
+    ) -> None:
+        self._sessions = sessions
+        self._max_scopes = max(1, max_tracked_scopes)
+        self._lock = threading.Lock()
+        self._tainted: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._rollover_pending: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._closed_work_scopes: OrderedDict[str, None] = OrderedDict()
+        self._hydrated: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._seen_scopes: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+    def _apply_hydrated_records(
+        self,
+        key: tuple[str, str],
+        recent: Sequence[SessionRecord],
         *,
         profile: ExecutionProfileConfig,
         agent_dir: str,
     ) -> None:
-        """Recover taint/rollover state from AgentStateDir JSONL after Control Plane restart."""
-        key = (agent_id, scope)
-        if self._sessions is None or key in self._hydrated:
+        """Apply JSONL records read outside the lock to recover taint/rollover state."""
+        if key in self._hydrated:
             return
-        self._hydrated.add(key)
-        recent = self._sessions.read_recent(agent_id, limit=25)
+        _lru_put(self._hydrated, key, None, limit=self._max_scopes)
+        scope = key[1]
         for rec in reversed(recent):
             if rec.kind != "shift_end":
                 continue
@@ -143,23 +161,28 @@ class SessionLifecycleTracker:
             )
             if rec_scope != scope:
                 continue
-            self._seen_scopes.add(key)
+            _lru_put(self._seen_scopes, key, None, limit=self._max_scopes)
             status = str(rec.data.get("status") or "")
             if status in _ABNORMAL_STATUSES or rec.data.get("session_tainted") is True:
-                self._tainted.add(key)
+                _lru_put(self._tainted, key, None, limit=self._max_scopes)
                 return
             if isinstance(receipt, dict) and profile.session_rollover_ratio > 0:
                 peak_raw = receipt.get("peak_context_tokens", 0)
                 peak = int(peak_raw) if isinstance(peak_raw, int) else 0
                 threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
                 if peak > threshold:
-                    self._rollover_pending[key] = build_rollover_handoff_md(
-                        session_scope=scope,
-                        prior_shift_id=rec.shift_id,
-                        peak_context_tokens=peak,
-                        threshold_tokens=threshold,
-                        prior_summary=str(receipt.get("outcome_summary") or ""),
-                        agent_dir=agent_dir,
+                    _lru_put(
+                        self._rollover_pending,
+                        key,
+                        build_rollover_handoff_md(
+                            session_scope=scope,
+                            prior_shift_id=rec.shift_id,
+                            peak_context_tokens=peak,
+                            threshold_tokens=threshold,
+                            prior_summary=str(receipt.get("outcome_summary") or ""),
+                            agent_dir=agent_dir,
+                        ),
+                        limit=self._max_scopes,
                     )
             return
 
@@ -180,11 +203,15 @@ class SessionLifecycleTracker:
             )
         key = (agent_id, scope)
         with self._lock:
-            self._hydrate_from_store_if_needed(
-                agent_id, scope, profile=profile, agent_dir=agent_dir
-            )
+            needs_hydrate = self._sessions is not None and key not in self._hydrated
+        recent: Sequence[SessionRecord] = ()
+        if needs_hydrate and self._sessions is not None:
+            recent = self._sessions.read_recent(agent_id, limit=25)
+        with self._lock:
+            if needs_hydrate:
+                self._apply_hydrated_records(key, recent, profile=profile, agent_dir=agent_dir)
             if key in self._tainted:
-                self._tainted.discard(key)
+                self._tainted.pop(key, None)
                 self._rollover_pending.pop(key, None)
                 return SessionDecision(
                     session_scope=scope,
@@ -193,7 +220,7 @@ class SessionLifecycleTracker:
                     is_fresh_scope=True,
                 )
             if scope in self._closed_work_scopes:
-                self._closed_work_scopes.discard(scope)
+                self._closed_work_scopes.pop(scope, None)
                 self._rollover_pending.pop(key, None)
                 return SessionDecision(
                     session_scope=scope,
@@ -225,10 +252,10 @@ class SessionLifecycleTracker:
         """Update taint or rollover state after a shift finishes (ADR-35.2, ADR-37.2)."""
         key = (agent_id, session_scope)
         with self._lock:
-            self._hydrated.add(key)
-            self._seen_scopes.add(key)
+            _lru_put(self._hydrated, key, None, limit=self._max_scopes)
+            _lru_put(self._seen_scopes, key, None, limit=self._max_scopes)
             if result.status in _ABNORMAL_STATUSES:
-                self._tainted.add(key)
+                _lru_put(self._tainted, key, None, limit=self._max_scopes)
                 self._rollover_pending.pop(key, None)
                 return
             if result.status != "succeeded" or profile.session_rollover_ratio <= 0:
@@ -239,13 +266,18 @@ class SessionLifecycleTracker:
                 summary = (
                     result.receipt.outcome_summary if result.receipt is not None else result.summary
                 )
-                self._rollover_pending[key] = build_rollover_handoff_md(
-                    session_scope=session_scope,
-                    prior_shift_id=result.shift_id,
-                    peak_context_tokens=peak,
-                    threshold_tokens=threshold,
-                    prior_summary=summary,
-                    agent_dir=agent_dir,
+                _lru_put(
+                    self._rollover_pending,
+                    key,
+                    build_rollover_handoff_md(
+                        session_scope=session_scope,
+                        prior_shift_id=result.shift_id,
+                        peak_context_tokens=peak,
+                        threshold_tokens=threshold,
+                        prior_summary=summary,
+                        agent_dir=agent_dir,
+                    ),
+                    limit=self._max_scopes,
                 )
 
     def mark_work_closed(self, work_id: str) -> None:
@@ -253,4 +285,6 @@ class SessionLifecycleTracker:
         if not work_id.strip():
             return
         with self._lock:
-            self._closed_work_scopes.add(work_scope_name(work_id))
+            _lru_put(
+                self._closed_work_scopes, work_scope_name(work_id), None, limit=self._max_scopes
+            )

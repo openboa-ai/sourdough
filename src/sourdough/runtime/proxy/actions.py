@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from starlette.requests import Request
@@ -21,6 +20,7 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 from sourdough.foundation.telemetry import current_trace_id
+from sourdough.runtime.proxy.body import read_json_object
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
 MAX_ACTION_BODY_BYTES = 1024 * 1024
@@ -134,14 +134,10 @@ async def handle_call_action(
 ) -> JSONResponse:
     try:
         principal = authenticate_shift(request, tokens, pause_guard)
-        raw = await request.body()
-        if len(raw) > MAX_ACTION_BODY_BYTES:
-            raise ValidationFailedError("Action request body exceeds 1 MiB limit.")
-        try:
-            body: Any = json.loads(raw.decode("utf-8"))
-        except UnicodeDecodeError, json.JSONDecodeError:
-            raise ValidationFailedError("Request body must be valid JSON.") from None
-        if not isinstance(body, dict) or not isinstance(body.get("action"), str):
+        body = await read_json_object(
+            request, max_bytes=MAX_ACTION_BODY_BYTES, label="Action request body"
+        )
+        if not isinstance(body.get("action"), str):
             raise ValidationFailedError("Request body must include string 'action'.")
         raw_args = body.get("args")
         args: Any = {} if raw_args is None else raw_args

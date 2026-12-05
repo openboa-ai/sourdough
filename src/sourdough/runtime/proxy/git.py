@@ -16,7 +16,10 @@ from starlette.responses import Response
 from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
 from sourdough.foundation.errors import PolicyDeniedError, PreconditionFailedError, SourdoughError
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
+from sourdough.runtime.proxy.body import MAX_GIT_BODY_BYTES, read_bounded_body
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
+
+_GIT_SUBPROCESS_TIMEOUT_SECONDS = 60.0
 
 
 class GitPushTracker:
@@ -57,6 +60,7 @@ def _snapshot_heads(bare_repo_path: pathlib.Path) -> dict[str, str]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0:
         return {}
@@ -148,6 +152,7 @@ def _run_git_http_backend(call: _GitCgiCall) -> tuple[int, dict[str, str], bytes
         env=env,
         capture_output=True,
         check=False,
+        timeout=_GIT_SUBPROCESS_TIMEOUT_SECONDS,
     )
     if proc.returncode != 0 and not proc.stdout:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -185,7 +190,9 @@ async def handle_git_proxy(request: Request, *, deps: GitProxyDeps) -> Response:
             path_info=subpath,
             query_string=query,
             content_type=request.headers.get("content-type", ""),
-            body=await request.body(),
+            body=await read_bounded_body(
+                request, max_bytes=MAX_GIT_BODY_BYTES, label="Git HTTP body"
+            ),
             principal=principal,
             default_branch=deps.default_branch,
         )

@@ -66,7 +66,6 @@ from sourdough.runtime.proxy import (
     create_admin_ingress_app,
     create_sandbox_proxy_app,
 )
-from sourdough.runtime.repos import LocalGitRepoStore
 from sourdough.server_wiring import (
     git_pull_adapter,
     git_push_adapter,
@@ -248,7 +247,7 @@ def build_control_plane(
             sweep_idle_sandboxes=getattr(sandbox, "sweep_idle", None),
         )
     )
-    write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()
+    write_lock = getattr(repo, "repo_write_lock", None) or threading.Lock()
     event_hub = AdminEventHub(events)
     admin_handler = CompanyAdminHandler(
         AdminHandlerDeps(

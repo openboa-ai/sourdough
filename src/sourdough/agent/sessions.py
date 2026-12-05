@@ -9,6 +9,9 @@ from collections.abc import Sequence
 from sourdough.agent.state_dir import AgentStateDir
 from sourdough.foundation.contracts.execution import SessionRecord
 from sourdough.foundation.scrubbing import scrub_value
+from sourdough.foundation.telemetry import get_logger
+
+_log = get_logger("sourdough.sessions")
 
 
 class JsonlSessionStore:
@@ -73,19 +76,32 @@ class JsonlSessionStore:
         return self._read_file(path)
 
     @staticmethod
+    def _parse_line(raw: str) -> SessionRecord:
+        row = json.loads(raw)
+        if not isinstance(row, dict):
+            raise TypeError("Session JSONL row must be an object.")
+        return SessionRecord(
+            shift_id=str(row["shift_id"]),
+            agent_id=str(row["agent_id"]),
+            occurred_at_ns=int(row["occurred_at_ns"]),
+            kind=row["kind"],
+            data=row.get("data") or {},
+        )
+
+    @staticmethod
     def _read_file(path: pathlib.Path) -> list[SessionRecord]:
         records: list[SessionRecord] = []
-        for raw in path.read_text(encoding="utf-8").splitlines():
+        raw_text = path.read_bytes().decode("utf-8", errors="replace")
+        for line_no, raw in enumerate(raw_text.splitlines(), start=1):
             if not raw.strip():
                 continue
-            row = json.loads(raw)
-            records.append(
-                SessionRecord(
-                    shift_id=str(row["shift_id"]),
-                    agent_id=str(row["agent_id"]),
-                    occurred_at_ns=int(row["occurred_at_ns"]),
-                    kind=row["kind"],
-                    data=row.get("data") or {},
+            try:
+                records.append(JsonlSessionStore._parse_line(raw))
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                _log.warning(
+                    "session_jsonl_corrupt_line_skipped",
+                    path=str(path),
+                    line=line_no,
+                    error=str(exc),
                 )
-            )
         return records

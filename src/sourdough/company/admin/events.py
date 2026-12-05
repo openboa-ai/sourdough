@@ -8,10 +8,12 @@ from collections.abc import AsyncIterator, Sequence
 
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
+from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.foundation.scrubbing import scrub_value
 
 DEFAULT_RING_SIZE = 500
 DEFAULT_SUBSCRIBER_QUEUE_SIZE = 128
+DEFAULT_MAX_SUBSCRIBERS = 64
 
 
 def _envelope_to_sse(env: EventEnvelope) -> AdminSseEvent:
@@ -42,11 +44,13 @@ class AdminEventHub:
         consumer_name: str = "admin_sse_hub",
         ring_size: int = DEFAULT_RING_SIZE,
         subscriber_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE,
+        max_subscribers: int = DEFAULT_MAX_SUBSCRIBERS,
     ) -> None:
         self._transport = transport
         self._consumer_name = consumer_name
         self._ring: deque[AdminSseEvent] = deque(maxlen=max(1, ring_size))
         self._queue_size = max(1, subscriber_queue_size)
+        self._max_subscribers = max(1, max_subscribers)
         self._subscribers: set[asyncio.Queue[AdminSseEvent | None]] = set()
         self._handle: ConsumerHandle | None = None
         self._start_lock = asyncio.Lock()
@@ -104,36 +108,45 @@ class AdminEventHub:
                 return snapshot[idx + 1 :], False
         return [], True
 
-    async def subscribe(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:
-        """Subscribe to replayed + live scrubbed AdminSseEvents without blocking Plane 1."""
-        await self.start()
+    def subscribe(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:
+        """Reserve a subscriber slot eagerly and stream replayed + live AdminSseEvents."""
+        if len(self._subscribers) >= self._max_subscribers:
+            raise PreconditionFailedError(
+                f"Maximum concurrent SSE subscribers ({self._max_subscribers}) reached.",
+                hint="Close idle event stream connections before opening a new one.",
+            )
         queue: asyncio.Queue[AdminSseEvent | None] = asyncio.Queue(maxsize=self._queue_size)
         self._subscribers.add(queue)
-        replayed_ids: set[str] = set()
-        try:
-            replayed, has_gap = self.replay_with_gap(last_event_id)
-            if has_gap:
-                yield AdminSseEvent(
-                    event_id="replay-gap",
-                    event_type="sse.replay_gap",
-                    data={
-                        "topic": "sse.replay_gap",
-                        "last_event_id": last_event_id,
-                        "reason": "ring_evicted_or_restarted",
-                    },
-                )
-            for ev in replayed:
-                replayed_ids.add(ev.event_id)
-                yield ev
-            while not self._closed:
-                nxt = await queue.get()
-                if nxt is None:
-                    break
-                if nxt.event_id in replayed_ids:
-                    continue
-                yield nxt
-        finally:
-            self._subscribers.discard(queue)
+
+        async def _iter() -> AsyncIterator[AdminSseEvent]:
+            replayed_ids: set[str] = set()
+            try:
+                await self.start()
+                replayed, has_gap = self.replay_with_gap(last_event_id)
+                if has_gap:
+                    yield AdminSseEvent(
+                        event_id="replay-gap",
+                        event_type="sse.replay_gap",
+                        data={
+                            "topic": "sse.replay_gap",
+                            "last_event_id": last_event_id,
+                            "reason": "ring_evicted_or_restarted",
+                        },
+                    )
+                for ev in replayed:
+                    replayed_ids.add(ev.event_id)
+                    yield ev
+                while not self._closed:
+                    nxt = await queue.get()
+                    if nxt is None:
+                        break
+                    if nxt.event_id in replayed_ids:
+                        continue
+                    yield nxt
+            finally:
+                self._subscribers.discard(queue)
+
+        return _iter()
 
 
 __all__ = ["DEFAULT_RING_SIZE", "DEFAULT_SUBSCRIBER_QUEUE_SIZE", "AdminEventHub"]

@@ -13,6 +13,7 @@ from sourdough.foundation.contracts.state_models import (
     OutboxState,
 )
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS, insert_or_ignore
 from sourdough.foundation.storage.schema import connector_outbox_table, connectors_table
 
 
@@ -108,7 +109,11 @@ class SqlConnectorStore:
         return _row_to_connector(row) if row is not None else None
 
     def list_connectors(self) -> Sequence[ConnectorRecord]:
-        stmt = sa.select(connectors_table).order_by(connectors_table.c.name.asc())
+        stmt = (
+            sa.select(connectors_table)
+            .order_by(connectors_table.c.name.asc())
+            .limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_connector(r) for r in self._conn.execute(stmt).mappings()]
 
     def delete_connector(self, name: str) -> bool:
@@ -133,36 +138,42 @@ class SqlConnectorStore:
         return res.rowcount > 0
 
     def prepare_outbox(self, record: ConnectorOutboxRecord) -> ConnectorOutboxRecord:
-        existing = self.get_outbox_by_key(record.idempotency_key)
-        if existing is not None:
-            if existing.request_hash != record.request_hash:
-                raise PreconditionFailedError(
-                    f"Idempotency key '{record.idempotency_key}' was already used with "
-                    "different request parameters (idempotency_key_conflict).",
-                    hint="Use a fresh idempotency_key for distinct request arguments.",
-                )
-            return existing
-        self._conn.execute(
-            sa.insert(connector_outbox_table).values(
-                outbox_id=record.outbox_id,
-                idempotency_key=record.idempotency_key,
-                request_hash=record.request_hash,
-                connector_id=record.connector_id,
-                action_name=record.action_name,
-                actor_id=record.actor_id,
-                shift_id=record.shift_id,
-                state=record.state,
-                attempt_count=record.attempt_count,
-                external_ref_id=record.external_ref_id,
-                request_redacted_json=record.request_redacted_json,
-                receipt_redacted_json=record.receipt_redacted_json,
-                next_reconcile_at_ns=record.next_reconcile_at_ns,
-                error_code=record.error_code,
-                created_at_ns=record.created_at_ns,
-                updated_at_ns=record.updated_at_ns,
-            )
+        inserted = insert_or_ignore(
+            self._conn,
+            connector_outbox_table,
+            {
+                "outbox_id": record.outbox_id,
+                "idempotency_key": record.idempotency_key,
+                "request_hash": record.request_hash,
+                "connector_id": record.connector_id,
+                "action_name": record.action_name,
+                "actor_id": record.actor_id,
+                "shift_id": record.shift_id,
+                "state": record.state,
+                "attempt_count": record.attempt_count,
+                "external_ref_id": record.external_ref_id,
+                "request_redacted_json": record.request_redacted_json,
+                "receipt_redacted_json": record.receipt_redacted_json,
+                "next_reconcile_at_ns": record.next_reconcile_at_ns,
+                "error_code": record.error_code,
+                "created_at_ns": record.created_at_ns,
+                "updated_at_ns": record.updated_at_ns,
+            },
         )
-        return record
+        if inserted:
+            return record
+        existing = self.get_outbox_by_key(record.idempotency_key)
+        if existing is None:
+            raise PreconditionFailedError(
+                f"Failed to prepare outbox record for idempotency_key '{record.idempotency_key}'."
+            )
+        if existing.request_hash != record.request_hash:
+            raise PreconditionFailedError(
+                f"Idempotency key '{record.idempotency_key}' was already used with "
+                "different request parameters (idempotency_key_conflict).",
+                hint="Use a fresh idempotency_key for distinct request arguments.",
+            )
+        return existing
 
     def get_outbox(self, outbox_id: str) -> ConnectorOutboxRecord | None:
         row = (

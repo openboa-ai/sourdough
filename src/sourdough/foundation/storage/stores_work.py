@@ -11,7 +11,6 @@ from sqlalchemy.engine import Connection, RowMapping
 from sourdough.foundation.contracts.state_models import (
     WorkEntryKind,
     WorkEntryRecord,
-    WorkExecutionStats,
     WorkItemRecord,
     WorkQueryFilter,
     WorkRelationKind,
@@ -22,9 +21,8 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS, insert_or_ignore
 from sourdough.foundation.storage.schema import (
-    shifts_table,
-    usage_records_table,
     work_entries_table,
     work_items_table,
     work_relations_table,
@@ -110,14 +108,20 @@ def query_work_items(conn: Connection, filt: WorkQueryFilter) -> Sequence[WorkIt
     return [row_to_work(r) for r in conn.execute(stmt).mappings()]
 
 
+_MAX_DAG_NODES = 1000
+_MAX_DAG_DEPTH = 64
+
+
 def _outgoing_targets(
     conn: Connection, source_id: str, relation_kind: WorkRelationKind
 ) -> list[str]:
     rows = conn.execute(
-        sa.select(work_relations_table.c.target_work_id).where(
+        sa.select(work_relations_table.c.target_work_id)
+        .where(
             work_relations_table.c.source_work_id == source_id,
             work_relations_table.c.relation_kind == relation_kind,
         )
+        .limit(MAX_STORAGE_ROWS)
     ).scalars()
     return [str(r) for r in rows]
 
@@ -135,10 +139,10 @@ def add_work_relation(conn: Connection, edge: WorkRelationRecord) -> None:
     if existing is not None:
         return
     if edge.relation_kind in _ACYCLIC_RELATION_KINDS:
-        frontier = [edge.target_work_id]
+        frontier: list[tuple[str, int]] = [(edge.target_work_id, 1)]
         visited: set[str] = set()
         while frontier:
-            node = frontier.pop()
+            node, depth = frontier.pop()
             if node == edge.source_work_id:
                 raise PreconditionFailedError(
                     f"Relation cycle ({edge.relation_kind}) detected involving "
@@ -146,16 +150,25 @@ def add_work_relation(conn: Connection, edge: WorkRelationRecord) -> None:
                 )
             if node in visited:
                 continue
+            if depth > _MAX_DAG_DEPTH or len(visited) >= _MAX_DAG_NODES:
+                raise PreconditionFailedError(
+                    f"Relation DAG bound exceeded ({edge.relation_kind}: "
+                    f"depth<={_MAX_DAG_DEPTH}, nodes<={_MAX_DAG_NODES})."
+                )
             visited.add(node)
-            frontier.extend(_outgoing_targets(conn, node, edge.relation_kind))
-    conn.execute(
-        sa.insert(work_relations_table).values(
-            source_work_id=edge.source_work_id,
-            target_work_id=edge.target_work_id,
-            relation_kind=edge.relation_kind,
-            created_by=edge.created_by,
-            created_at_ns=edge.created_at_ns,
-        )
+            frontier.extend(
+                (nxt, depth + 1) for nxt in _outgoing_targets(conn, node, edge.relation_kind)
+            )
+    insert_or_ignore(
+        conn,
+        work_relations_table,
+        {
+            "source_work_id": edge.source_work_id,
+            "target_work_id": edge.target_work_id,
+            "relation_kind": edge.relation_kind,
+            "created_by": edge.created_by,
+            "created_at_ns": edge.created_at_ns,
+        },
     )
 
 
@@ -181,11 +194,15 @@ def query_work_relations(
     *,
     relation_kind: WorkRelationKind | None = None,
 ) -> tuple[Sequence[WorkRelationRecord], Sequence[WorkRelationRecord]]:
-    out_stmt = sa.select(work_relations_table).where(
-        work_relations_table.c.source_work_id == work_id
+    out_stmt = (
+        sa.select(work_relations_table)
+        .where(work_relations_table.c.source_work_id == work_id)
+        .limit(MAX_STORAGE_ROWS)
     )
-    in_stmt = sa.select(work_relations_table).where(
-        work_relations_table.c.target_work_id == work_id
+    in_stmt = (
+        sa.select(work_relations_table)
+        .where(work_relations_table.c.target_work_id == work_id)
+        .limit(MAX_STORAGE_ROWS)
     )
     if relation_kind is not None:
         out_stmt = out_stmt.where(work_relations_table.c.relation_kind == relation_kind)
@@ -342,6 +359,7 @@ def query_entry_replies(
         sa.select(work_entries_table)
         .where(work_entries_table.c.reply_to_entry_id.in_(list(root_entry_ids)))
         .order_by(work_entries_table.c.entry_id.asc())
+        .limit(MAX_STORAGE_ROWS)
     )
     return [row_to_work_entry(r) for r in conn.execute(stmt).mappings()]
 
@@ -349,10 +367,18 @@ def query_entry_replies(
 def query_open_elicitations(
     conn: Connection, *, work_id: str | None = None, target_id: str | None = None
 ) -> Sequence[WorkEntryRecord]:
+    replies = work_entries_table.alias("elicitation_replies")
+    has_reply = sa.exists(
+        sa.select(sa.literal(1)).where(replies.c.reply_to_entry_id == work_entries_table.c.entry_id)
+    )
     stmt = (
         sa.select(work_entries_table)
-        .where(work_entries_table.c.kind == "elicitation")
+        .where(
+            work_entries_table.c.kind == "elicitation",
+            ~has_reply,
+        )
         .order_by(work_entries_table.c.entry_id.asc())
+        .limit(500)
     )
     if work_id is not None:
         stmt = stmt.where(work_entries_table.c.work_id == work_id)
@@ -440,38 +466,3 @@ def query_feedback_for_agent(
                 continue
         out.append((entry, row_to_work(w_map)))  # type: ignore[arg-type]
     return out
-
-
-def query_work_execution_stats(conn: Connection, work_id: str) -> WorkExecutionStats:
-    sh_rows = list(
-        conn.execute(
-            sa.select(
-                shifts_table.c.shift_id,
-                shifts_table.c.started_at_ns,
-                shifts_table.c.finished_at_ns,
-            )
-            .where(shifts_table.c.work_id == work_id)
-            .order_by(shifts_table.c.started_at_ns.desc())
-        ).mappings()
-    )
-    if not sh_rows:
-        return WorkExecutionStats()
-    shift_ids = [str(r["shift_id"]) for r in sh_rows]
-    latest = sh_rows[0]
-    agg = conn.execute(
-        sa.select(
-            sa.func.coalesce(sa.func.sum(usage_records_table.c.input_tokens), 0),
-            sa.func.coalesce(sa.func.sum(usage_records_table.c.cached_tokens), 0),
-            sa.func.coalesce(sa.func.sum(usage_records_table.c.output_tokens), 0),
-            sa.func.coalesce(sa.func.sum(usage_records_table.c.cost_minor), 0),
-        ).where(usage_records_table.c.shift_id.in_(shift_ids))
-    ).one()
-    return WorkExecutionStats(
-        shift_count=len(sh_rows),
-        total_input_tokens=int(agg[0]),
-        total_cached_tokens=int(agg[1]),
-        total_output_tokens=int(agg[2]),
-        total_api_cost_minor=int(agg[3]),
-        last_shift_id=str(latest["shift_id"]),
-        last_shift_at_ns=int(latest["finished_at_ns"] or latest["started_at_ns"]),
-    )

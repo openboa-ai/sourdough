@@ -22,6 +22,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
 from sourdough.foundation.storage.schema import (
     connector_outbox_table,
     ledger_accounts_table,
@@ -127,13 +128,26 @@ class SqlLedgerStore:
         return _row_to_account(row) if row is not None else None
 
     def list_accounts(self) -> Sequence[LedgerAccountRecord]:
-        stmt = sa.select(ledger_accounts_table).order_by(ledger_accounts_table.c.code.asc())
+        stmt = (
+            sa.select(ledger_accounts_table)
+            .order_by(ledger_accounts_table.c.code.asc())
+            .limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_account(r) for r in self._conn.execute(stmt).mappings()]
 
     def _validate_entries(self, entries: Sequence[LedgerEntryRecord]) -> None:
         if len(entries) < 2:
             raise ValidationFailedError("Double-entry transaction requires at least 2 legs.")
-        accounts = {a.account_id: a for a in self.list_accounts()}
+        needed_ids = sorted({entry.account_id for entry in entries})
+        acct_stmt = (
+            sa.select(ledger_accounts_table)
+            .where(ledger_accounts_table.c.account_id.in_(needed_ids))
+            .limit(len(needed_ids))
+        )
+        accounts = {
+            a.account_id: a
+            for a in (_row_to_account(r) for r in self._conn.execute(acct_stmt).mappings())
+        }
         totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
         exponents: dict[str, int] = {}
         for entry in entries:
@@ -236,11 +250,18 @@ class SqlLedgerStore:
             updates["posted_at_ns"] = at_ns
         else:
             updates["voided_at_ns"] = at_ns
-        self._conn.execute(
+        res = self._conn.execute(
             sa.update(ledger_transactions_table)
-            .where(ledger_transactions_table.c.tx_id == tx_id)
+            .where(
+                ledger_transactions_table.c.tx_id == tx_id,
+                ledger_transactions_table.c.status == "pending",
+            )
             .values(**updates)
         )
+        if res.rowcount == 0:
+            raise PreconditionFailedError(
+                f"Cannot transition non-pending transaction '{tx_id}' concurrently."
+            )
         refreshed = (
             self._conn.execute(
                 sa.select(ledger_transactions_table).where(
@@ -276,7 +297,11 @@ class SqlLedgerStore:
         return [_row_to_tx(r) for r in self._conn.execute(stmt).mappings()]
 
     def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]:
-        stmt = sa.select(ledger_entries_table).where(ledger_entries_table.c.tx_id == tx_id)
+        stmt = (
+            sa.select(ledger_entries_table)
+            .where(ledger_entries_table.c.tx_id == tx_id)
+            .limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_entry(r) for r in self._conn.execute(stmt).mappings()]
 
     def compute_balances(self) -> Sequence[DerivedAccountBalance]:
@@ -293,6 +318,7 @@ class SqlLedgerStore:
             .join(t, e.c.tx_id == t.c.tx_id)
             .where(t.c.status.in_(["posted", "pending"]))
             .group_by(e.c.account_id, t.c.status, e.c.direction)
+            .limit(MAX_STORAGE_ROWS)
         )
         agg: dict[tuple[str, str, str], int] = {}
         for r in self._conn.execute(stmt).mappings():

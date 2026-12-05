@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -31,6 +30,9 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
     VersionConflictError,
 )
+from sourdough.foundation.telemetry import get_logger
+
+_log = get_logger("sourdough.publish")
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,13 +228,34 @@ class PublishCoordinator:
                 req, res.branch, res.base_branch, res.commit_sha, res.changed_files
             )
             if req.complete_work and target_work is not None and not req.dry_run:
-                links: list[str] = json.loads(target_work.links_json or "[]")
-                if res.commit_sha and f"commit:{res.commit_sha}" not in links:
-                    links.append(f"commit:{res.commit_sha}")
-                saved, unblocked = await self._work_board.update_item(
+                saved, unblocked = await self._complete_merged_work(
+                    req, target_work, commit_sha=res.commit_sha
+                )
+                out["work_id"] = saved.work_id
+                out["work_status"] = saved.status
+                out["work_version"] = saved.version
+                out["unblocked_work_ids"] = list(unblocked)
+        return out
+
+    async def _complete_merged_work(
+        self,
+        req: PublishFlowInput,
+        target_work: WorkItemRecord,
+        *,
+        commit_sha: str | None,
+    ) -> tuple[WorkItemRecord, tuple[str, ...]]:
+        """Transition already-merged work to done with bounded CAS retries on version drift."""
+        current = target_work
+        expected_ver = req.expected_work_version or current.version
+        for attempt in range(3):
+            links: list[str] = json.loads(current.links_json or "[]")
+            if commit_sha and f"commit:{commit_sha}" not in links:
+                links.append(f"commit:{commit_sha}")
+            try:
+                return await self._work_board.update_item(
                     UpdateWorkInput(
-                        work_id=target_work.work_id,
-                        expected_version=req.expected_work_version or target_work.version,
+                        work_id=current.work_id,
+                        expected_version=expected_ver,
                         actor_id=req.actor_id,
                         status="done",
                         links=tuple(links),
@@ -241,11 +264,18 @@ class PublishCoordinator:
                         causation_id=req.causation_id,
                     )
                 )
-                out["work_id"] = saved.work_id
-                out["work_status"] = saved.status
-                out["work_version"] = saved.version
-                out["unblocked_work_ids"] = list(unblocked)
-        return out
+            except VersionConflictError:
+                if attempt >= 2:
+                    raise
+                with self._state.begin_read() as ro:
+                    refreshed = ro.collab.get_work_item(current.work_id)
+                if refreshed is None:
+                    raise NotFoundError(f"Work item '{current.work_id}' not found.") from None
+                if refreshed.status == "done":
+                    return refreshed, ()
+                current = refreshed
+                expected_ver = refreshed.version
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def _emit_published(
         self,
@@ -265,7 +295,7 @@ class PublishCoordinator:
             causation_id=req.causation_id,
             fallback_correlation_id=ev_id,
         )
-        with contextlib.suppress(Exception):
+        try:
             await self._transport.publish(
                 EventEnvelope(
                     event_id=ev_id,
@@ -288,3 +318,5 @@ class PublishCoordinator:
                     },
                 )
             )
+        except Exception as exc:
+            _log.warning("publish_event_emit_failed", branch=branch, error=str(exc))

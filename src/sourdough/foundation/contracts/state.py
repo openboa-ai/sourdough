@@ -123,7 +123,13 @@ class SchedulerStore(Protocol):
         status: TimerStatus | None = None,
         limit: int = 500,
     ) -> Sequence[TimerRecord]: ...
-    def list_due_timers(self, *, now_ns: int, limit: int = 50) -> Sequence[TimerRecord]: ...
+    def list_due_timers(
+        self,
+        *,
+        now_ns: int,
+        limit: int = 50,
+        exclude_agent_ids: Sequence[str] = (),
+    ) -> Sequence[TimerRecord]: ...
     def update_timer_schedule(
         self,
         timer_id: str,

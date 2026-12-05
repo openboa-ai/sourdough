@@ -3,42 +3,14 @@
 from __future__ import annotations
 
 import json
-import struct
 from collections.abc import Mapping
 from typing import Any
 
 import httpx
 
-_DEMUX_HEADER_LEN = 8
+from sourdough.runtime.sandbox.docker_exec import demux_docker_stream
 
-
-def demux_docker_stream(raw: bytes) -> tuple[bytes, bytes]:
-    """Demultiplex Docker Engine 8-byte framed stdout/stderr streams cleanly."""
-    if not raw:
-        return b"", b""
-    stdout_parts: list[bytes] = []
-    stderr_parts: list[bytes] = []
-    pos = 0
-    total = len(raw)
-    while pos + _DEMUX_HEADER_LEN <= total:
-        stream_type = raw[pos]
-        if stream_type not in (1, 2) or raw[pos + 1 : pos + 4] != b"\x00\x00\x00":
-            stdout_parts.append(raw[pos:])
-            return b"".join(stdout_parts), b"".join(stderr_parts)
-        frame_len = int(struct.unpack(">I", raw[pos + 4 : pos + 8])[0])
-        end = pos + _DEMUX_HEADER_LEN + frame_len
-        if end > total:
-            stdout_parts.append(raw[pos:])
-            return b"".join(stdout_parts), b"".join(stderr_parts)
-        chunk = raw[pos + _DEMUX_HEADER_LEN : end]
-        if stream_type == 1:
-            stdout_parts.append(chunk)
-        else:
-            stderr_parts.append(chunk)
-        pos = end
-    if pos < total:
-        stdout_parts.append(raw[pos:])
-    return b"".join(stdout_parts), b"".join(stderr_parts)
+DEFAULT_MAX_EXEC_OUTPUT_BYTES = 4 * 1024 * 1024
 
 
 def _parse_mem_limit(value: Any) -> int | None:
@@ -69,9 +41,18 @@ def _normalize_filters(filters: Mapping[str, Any] | None) -> dict[str, list[str]
 class _HttpDockerApi:
     """Low-level Docker Engine HTTP exec adapter matching docker-py .api methods."""
 
-    def __init__(self, base_url: str, *, timeout: float = 300.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 300.0,
+        max_output_bytes: int = DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._max_output_bytes = max(1024, max_output_bytes)
+        self._transport = transport
         self._exec_timeouts: dict[str, float] = {}
 
     def set_exec_timeout(self, exec_id: str, timeout_seconds: float) -> None:
@@ -113,14 +94,29 @@ class _HttpDockerApi:
     ) -> tuple[bytes, bytes] | bytes:
         del stream
         effective_timeout = self._exec_timeouts.pop(exec_id, self._timeout)
-        with httpx.Client(base_url=self._base_url, timeout=effective_timeout) as client:
-            resp = client.post(
+        buf = bytearray()
+        with (
+            httpx.Client(
+                base_url=self._base_url, timeout=effective_timeout, transport=self._transport
+            ) as client,
+            client.stream(
+                "POST",
                 f"/exec/{exec_id}/start",
                 json={"Detach": False, "Tty": False},
                 headers={"Connection": "close"},
-            )
+            ) as resp,
+        ):
             resp.raise_for_status()
-            raw = resp.content
+            for chunk in resp.iter_bytes():
+                if not chunk:
+                    continue
+                remaining = self._max_output_bytes - len(buf)
+                if remaining <= 0:
+                    break
+                buf.extend(chunk[:remaining])
+                if len(buf) >= self._max_output_bytes:
+                    break
+        raw = bytes(buf)
         if demux:
             return demux_docker_stream(raw)
         return raw
@@ -266,9 +262,17 @@ class _HttpContainers:
 class HttpDockerClient:
     """Zero-extra-dependency Docker Engine HTTP client speaking over restricted socket proxy."""
 
-    def __init__(self, *, base_url: str) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        max_output_bytes: int = DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self._base_url = base_url.rstrip("/")
-        self.api = _HttpDockerApi(self._base_url)
+        self.api = _HttpDockerApi(
+            self._base_url, max_output_bytes=max_output_bytes, transport=transport
+        )
         self.containers = _HttpContainers(self._base_url, self.api)
 
     def ping(self) -> bool:

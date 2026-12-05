@@ -17,7 +17,9 @@ from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import TimerKind, TimerRecord, TimerStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.telemetry import get_logger
 
+_log = get_logger("sourdough.timers")
 _ALLOWED_LIFECYCLE_TOPICS = frozenset({"memory.consolidation_due", "work.outcome_due"})
 
 
@@ -130,19 +132,62 @@ class TimerScheduler:
             uow.commit()
         return record
 
+    def _paused_agent_ids(self) -> list[str]:
+        list_active = getattr(self._pause_guard, "list_active", None)
+        if not callable(list_active):
+            return []
+        return [
+            scope.removeprefix("agent:")
+            for scope in list_active()
+            if isinstance(scope, str) and scope.startswith("agent:")
+        ]
+
+    def _build_timer_envelope(
+        self, timer: TimerRecord, *, next_count: int, now_ns: int
+    ) -> EventEnvelope:
+        try:
+            raw_payload = json.loads(timer.payload_json)
+        except json.JSONDecodeError:
+            raw_payload = {}
+        explicit_topic = raw_payload.get("topic") if isinstance(raw_payload, dict) else None
+        emitted_topic = (
+            str(explicit_topic)
+            if isinstance(explicit_topic, str) and explicit_topic in _ALLOWED_LIFECYCLE_TOPICS
+            else "timer.due"
+        )
+        payload: dict[str, Any] = {
+            "timer_id": timer.timer_id,
+            "label": timer.label,
+            "fire_count": next_count,
+            "data": raw_payload,
+        }
+        if isinstance(raw_payload, dict) and isinstance(raw_payload.get("work_id"), str):
+            payload["work_id"] = raw_payload["work_id"]
+        return EventEnvelope(
+            event_id=self._ids.new_id("ev"),
+            topic=emitted_topic,
+            source="core.scheduler",
+            actor_id="system",
+            resource_ref=f"timer:{timer.timer_id}",
+            target_ids=(timer.agent_id,),
+            dedupe_key=f"timer:{timer.timer_id}:{next_count}",
+            occurred_at_ns=now_ns,
+            payload=payload,
+        )
+
     async def tick(self, *, limit: int = 50) -> list[EventEnvelope]:
         """Fire due timers via EventTransport; coalesce missed recurring intervals after Pause."""
         if self._pause_guard is not None and self._pause_guard.is_paused() is not None:
             return []
         now_ns = self._clock.now_ns()
         to_emit: list[EventEnvelope] = []
+        paused_agents = self._paused_agent_ids()
 
         with self._state.begin_write() as uow:
-            due = uow.scheduler.list_due_timers(now_ns=now_ns, limit=limit)
+            due = uow.scheduler.list_due_timers(
+                now_ns=now_ns, limit=limit, exclude_agent_ids=paused_agents
+            )
             for timer in due:
-                agent = uow.agents.get(timer.agent_id)
-                if agent is None or agent.status != "active":
-                    continue
                 if (
                     self._pause_guard is not None
                     and self._pause_guard.is_paused(agent_id=timer.agent_id) is not None
@@ -169,41 +214,22 @@ class TimerScheduler:
                     fire_count=next_count,
                     updated_at_ns=now_ns,
                 )
-                try:
-                    raw_payload = json.loads(timer.payload_json)
-                except json.JSONDecodeError:
-                    raw_payload = {}
-                explicit_topic = raw_payload.get("topic") if isinstance(raw_payload, dict) else None
-                emitted_topic = (
-                    str(explicit_topic)
-                    if isinstance(explicit_topic, str)
-                    and explicit_topic in _ALLOWED_LIFECYCLE_TOPICS
-                    else "timer.due"
-                )
-                payload: dict[str, Any] = {
-                    "timer_id": timer.timer_id,
-                    "label": timer.label,
-                    "fire_count": next_count,
-                    "data": raw_payload,
-                }
-                if isinstance(raw_payload, dict) and isinstance(raw_payload.get("work_id"), str):
-                    payload["work_id"] = raw_payload["work_id"]
                 to_emit.append(
-                    EventEnvelope(
-                        event_id=self._ids.new_id("ev"),
-                        topic=emitted_topic,
-                        source="core.scheduler",
-                        actor_id="system",
-                        resource_ref=f"timer:{timer.timer_id}",
-                        target_ids=(timer.agent_id,),
-                        dedupe_key=f"timer:{timer.timer_id}:{next_count}",
-                        occurred_at_ns=now_ns,
-                        payload=payload,
-                    )
+                    self._build_timer_envelope(timer, next_count=next_count, now_ns=now_ns)
                 )
             uow.commit()
 
-        # Publish strictly outside the SQL write transaction (implementation-architecture §4).
+        # Publish strictly outside the SQL write transaction; isolate per-timer publish errors.
+        published: list[EventEnvelope] = []
         for env in to_emit:
-            await self._transport.publish(env)
-        return to_emit
+            try:
+                await self._transport.publish(env)
+                published.append(env)
+            except Exception as exc:
+                _log.warning(
+                    "timer_event_publish_failed",
+                    topic=env.topic,
+                    resource_ref=env.resource_ref,
+                    error=str(exc),
+                )
+        return published

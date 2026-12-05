@@ -9,7 +9,10 @@ from collections.abc import Awaitable, Callable, Sequence
 
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, PublishReceipt
 from sourdough.foundation.storage.event_stream import SqlEventStreamStore
+from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.events.topic import topic_matches, validate_topic, validate_topic_filter
+
+_log = get_logger("sourdough.events.sql")
 
 
 class _SqlConsumerHandle:
@@ -95,21 +98,41 @@ class SqlEventTransport:
         self._notify_events.add(wakeup_ev)
 
         async def _loop() -> None:
+            consecutive_errors = 0
             try:
                 while not stop_ev.is_set():
                     wakeup_ev.clear()
                     delivered = 0
-                    with contextlib.suppress(Exception):
+                    try:
                         delivered = await self.drain_once(
                             consumer_name=consumer_name,
                             topic_filter=topic_filter,
                             batch_size=batch_size,
                             handler=handler,
                         )
+                        consecutive_errors = 0
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        _log.warning(
+                            "sql_event_consumer_error",
+                            consumer=consumer_name,
+                            consecutive_errors=consecutive_errors,
+                            error=str(exc),
+                        )
                     if delivered > 0:
                         continue
+                    wait_s = (
+                        min(
+                            10.0, max(0.05, self._poll_interval) * (2 ** min(consecutive_errors, 8))
+                        )
+                        if consecutive_errors > 0
+                        else self._poll_interval
+                    )
+                    wait_ev = stop_ev if consecutive_errors > 0 else wakeup_ev
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(wakeup_ev.wait(), timeout=self._poll_interval)
+                        await asyncio.wait_for(wait_ev.wait(), timeout=wait_s)
             finally:
                 self._notify_events.discard(wakeup_ev)
 

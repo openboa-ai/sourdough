@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -103,8 +102,10 @@ class ControlPlaneOrchestrator:
         await self._run_periodic_maintenance(now_ns)
         await self._deps.timers.tick()
         if self._deps.watchdog is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await self._deps.watchdog.check_if_due()
+            except Exception as exc:
+                self._logger.warning("orchestrator_watchdog_error", error=str(exc))
         cfg = self._deps.config_provider()
         capacity = max(0, cfg.company.max_parallel_agents - len(self._in_flight))
         if capacity <= 0:
@@ -136,16 +137,27 @@ class ControlPlaneOrchestrator:
         consumer: ConsumerHandle = await self._deps.event_router.start_consumer(
             self._deps.events, consumer_name="sourdough-router"
         )
+        consecutive_errors = 0
         try:
             while not stop_event.is_set():
                 try:
                     await self.tick_once()
+                    consecutive_errors = 0
                 except Exception as exc:
-                    self._logger.exception("orchestrator_tick_error", error=str(exc))
-                try:
-                    await asyncio.wait_for(
-                        stop_event.wait(), timeout=self._deps.poll_interval_seconds
+                    consecutive_errors += 1
+                    self._logger.exception(
+                        "orchestrator_tick_error",
+                        error=str(exc),
+                        consecutive_errors=consecutive_errors,
                     )
+                base_wait = max(0.05, self._deps.poll_interval_seconds)
+                wait_s = (
+                    min(30.0, base_wait * (2 ** min(consecutive_errors, 8)))
+                    if consecutive_errors > 0
+                    else base_wait
+                )
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
                 except TimeoutError:
                     continue
         finally:
@@ -159,5 +171,7 @@ class ControlPlaneOrchestrator:
                 _, pending = await asyncio.wait(tasks, timeout=2.0)
                 for task in pending:
                     task.cancel()
-                with contextlib.suppress(Exception):
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                        self._logger.warning("orchestrator_shutdown_task_error", error=str(res))

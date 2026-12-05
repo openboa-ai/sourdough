@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +27,10 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
     normalize_agent_id,
 )
+from sourdough.foundation.telemetry import get_logger
+
+_log = get_logger("sourdough.watchdog")
+_MAX_EMITTED_KEYS = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +131,8 @@ def _detect_unmerged_done_work(
         return []
     try:
         unmerged_names = {b.name for b in repo.list_branches(prefix="work/") if not b.merged}
-    except Exception:
+    except Exception as exc:
+        _log.warning("watchdog_list_branches_failed", error=str(exc))
         return []
     if not unmerged_names:
         return []
@@ -327,7 +332,13 @@ class HealthWatchdog:
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = ids or UuidIdGenerator()
         self._last_check_ns: int | None = None
-        self._emitted_keys: set[str] = set()
+        self._emitted_keys: OrderedDict[str, None] = OrderedDict()
+
+    def _record_emitted(self, key: str) -> None:
+        self._emitted_keys[key] = None
+        self._emitted_keys.move_to_end(key)
+        while len(self._emitted_keys) > _MAX_EMITTED_KEYS:
+            self._emitted_keys.popitem(last=False)
 
     async def check_if_due(self, *, force: bool = False) -> list[HealthAlert]:
         """Run bounded read-only health scan when interval has elapsed; emit new alerts."""
@@ -378,10 +389,8 @@ class HealthWatchdog:
         for alert in alerts:
             if alert.dedupe_key in self._emitted_keys:
                 continue
-            self._emitted_keys.add(alert.dedupe_key)
-            newly_emitted.append(alert)
             ev_id = self._ids.new_id("ev")
-            with contextlib.suppress(Exception):
+            try:
                 await self._transport.publish(
                     EventEnvelope(
                         event_id=ev_id,
@@ -401,4 +410,13 @@ class HealthWatchdog:
                         },
                     )
                 )
+            except Exception as exc:
+                _log.warning(
+                    "watchdog_alert_publish_failed",
+                    dedupe_key=alert.dedupe_key,
+                    error=str(exc),
+                )
+                continue
+            self._record_emitted(alert.dedupe_key)
+            newly_emitted.append(alert)
         return newly_emitted

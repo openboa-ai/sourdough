@@ -49,6 +49,10 @@ class GitHubRepoStore:
     def bare_repo_path(self) -> pathlib.Path:
         return self._mirror.bare_repo_path
 
+    @property
+    def repo_write_lock(self) -> Any:
+        return self._mirror.repo_write_lock
+
     def _github(self) -> Any:
         if self._injected_client is not None:
             return self._injected_client
