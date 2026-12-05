@@ -29,6 +29,7 @@ Document Class: **Canonical Navigation Map** · Start with **[Product & System I
 | **[`engineering/work-centric-collaboration/spec.md`](engineering/work-centric-collaboration/spec.md)** | **Work-Centric Collaboration Change Specification (`ADR-41`..`ADR-44`, `REQ-WRK-01`..`14`):** Retires free-form channels (`channels`, `channel_members`, `messages`, `collab.*`) and `work_dependencies` cleanly (`20 -> 18` Core tables, `27 -> 25` Core actions); introduces typed `work_entries`, `work_relations` (`blocks`/`follows_up`/`relates_to`/`duplicates`), `needs_input` peer/Board `elicitation` with DFS mutual-wait deadlock prevention, post-completion `outcome` timers & `work.record_outcome` feeding outcome-grounded `Memory Consolidation`, `shifts.work_id` attribution, and Work-projected Board Briefings. |
 | **[`engineering/bounds-and-transactions/spec.md`](engineering/bounds-and-transactions/spec.md)** | **Bounds, Transactions & I/O Isolation Specification (`REQ-REF-09`..`12`):** Streaming HTTP/Docker/LLM byte caps, RFC 9457 404/405/500 exception handlers, zero Git/external I/O inside DB UoWs (`BEGIN DEFERRED` SQLite reads, timer fairness, post-merge CAS retry, shared `repo_write_lock`), bounded storage queries & SQLite/PostgreSQL dialect parity, mandatory subprocess timeouts, bounded in-memory caches/SSE caps, corrupt-JSONL tolerance, and control/event loop backoff. |
 | **[`engineering/cohesive-architecture/spec.md`](engineering/cohesive-architecture/spec.md)** | **Cohesive Domain Architecture, Canonical Codecs & Typed Seams Specification (`REQ-REF-13`..`16`):** Frozen Admin DTOs (`contracts/admin.py`), single Tier 0 codecs (`inbox_payload.py`, `work_branches.py`, `AGENT_ID_RE`), normalized stdlib `sdk/client.py`, domain service ownership (`LedgerService`, `TimerScheduler`, `AgentService.retire`, Composition-Root `PublishCoordinator`), atomic UoW audits, durable `board_state` (Alembic `0005_board_ack`, 19 Core tables), and cohesive admin/connector/dispatch decomposition. |
+| **[`engineering/fitness-and-client-resilience/spec.md`](engineering/fitness-and-client-resilience/spec.md)** | **AST Fitness Gates & Board Client SPA Resilience Specification (`REQ-REF-17`..`18`):** Mechanical AST guards (`server_wiring.py` Tier 2 boundary, zero broad `contextlib.suppress`, mandatory subprocess timeouts, bounded multi-row storage selects), failure-mode contract coverage, fail-closed timeout-bounded Board Client transport (`client.ts`, `sse.ts`), error-preserving 3-slice state architecture (`connectionStore`/`snapshotStore`/`uiStateStore`), and cohesive workspace/inspector subviews. |
 
 ---
 
@@ -37,7 +38,7 @@ Document Class: **Canonical Navigation Map** · Start with **[Product & System I
 ```text
 Sourdough
 ├─ Plane 1: Control Plane (sourdough-server — 1 Instance = 1 Company, Single-Writer Control Plane)
-│  ├─ Core Company OS (18-Table Zero-Base Modular Core — engineering/core-os-design.md):
+│  ├─ Core Company OS (19-Table Zero-Base Modular Core — engineering/core-os-design.md):
 │  │    Agents · Dynamic Policy Engine · Operational Pause · Event Router & Scheduler
 │  │    Work-Centric Collaboration · ActionGateway (25 Actions) · ConnectorService · AuditService · Corporate Ledger & Usage
 │  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner via foundation/contracts/execution.py)

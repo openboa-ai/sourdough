@@ -688,7 +688,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     expect(screen.queryByRole("heading", { name: "Internal prefixed peer check" })).not.toBeInTheDocument();
 
     // Open System -> Connected Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
-    fireEvent.click(screen.getByRole("button", { name: /^Live/i, hidden: true }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Live/i, hidden: true }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /System settings/i })).toBeInTheDocument();
     });

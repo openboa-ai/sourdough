@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import json
 from collections.abc import Mapping
@@ -24,6 +23,9 @@ from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import BindingKind, PolicyStatementRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator
 from sourdough.foundation.errors import NotFoundError
+from sourdough.foundation.telemetry import get_logger
+
+_log = get_logger("sourdough.handlers.policies")
 
 
 class PolicyListArgs(ActionArgsModel):
@@ -113,7 +115,7 @@ async def _emit_policy(
     if transport is None:
         return
     ev_id = idg.new_id("ev")
-    with contextlib.suppress(Exception):
+    try:
         await transport.publish(
             EventEnvelope(
                 event_id=ev_id,
@@ -126,6 +128,8 @@ async def _emit_policy(
                 payload=dict(payload),
             )
         )
+    except Exception as exc:
+        _log.warning("policy_event_publish_failed", resource=resource_ref, error=str(exc))
 
 
 async def _policy_list(

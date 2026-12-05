@@ -16,6 +16,13 @@ import type {
   ShiftTranscript,
 } from "./types";
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
+export interface RequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 export class AdminApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -30,19 +37,99 @@ export class AdminApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof AdminApiError && err.code === "aborted") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+function normalizeHeaders(headers?: HeadersInit): Record<string, string> {
+  if (!headers) return {};
+  if (headers instanceof Headers) {
+    const out: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headers)) {
+    return Object.fromEntries(headers);
+  }
+  return { ...headers };
+}
+
+function createTimedSignal(
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+): {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onCallerAbort = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!controller.signal.aborted) {
+      controller.abort(callerSignal?.reason);
+    }
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+      return {
+        signal: controller.signal,
+        didTimeout: () => false,
+        cleanup: () => undefined,
+      };
+    }
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+    timer = setTimeout(() => {
+      timer = null;
+      if (controller.signal.aborted) return;
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (callerSignal) callerSignal.removeEventListener("abort", onCallerAbort);
+    },
+  };
+}
+
 export class SourdoughAdminClient {
   readonly baseUrl: string;
   private readonly token: string;
+  private readonly defaultTimeoutMs: number;
 
-  constructor(baseUrl: string, token = "") {
+  constructor(baseUrl: string, token = "", defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.token = token.trim();
+    this.defaultTimeoutMs = defaultTimeoutMs;
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
+  private headers(extra?: HeadersInit): Record<string, string> {
     const out: Record<string, string> = {
       Accept: "application/json",
-      ...extra,
+      ...normalizeHeaders(extra),
     };
     if (this.token) {
       out.Authorization = `Bearer ${this.token}`;
@@ -50,20 +137,71 @@ export class SourdoughAdminClient {
     return out;
   }
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      headers: this.headers(init?.headers as Record<string, string> | undefined),
-    });
-    const text = await res.text();
+  private async request<T>(
+    path: string,
+    init?: RequestInit,
+    opts?: RequestOptions,
+  ): Promise<T> {
+    const callerSignal = opts?.signal ?? init?.signal ?? undefined;
+    const timeoutMs = opts?.timeoutMs ?? this.defaultTimeoutMs;
+    const { signal, didTimeout, cleanup } = createTimedSignal(timeoutMs, callerSignal);
+
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        signal,
+        headers: this.headers(init?.headers),
+      });
+    } catch (err) {
+      cleanup();
+      if (didTimeout()) {
+        throw new AdminApiError(
+          408,
+          "request_timeout",
+          `Request timed out after ${timeoutMs}ms.`,
+          "Check Control Plane responsiveness and retry.",
+        );
+      }
+      if (callerSignal?.aborted || isAbortError(err)) {
+        throw new AdminApiError(0, "aborted", "Request aborted.");
+      }
+      const message = err instanceof Error ? err.message : "Network request failed.";
+      throw new AdminApiError(0, "network_error", message);
+    }
+
+    let text: string;
+    try {
+      text = await res.text();
+    } catch (err) {
+      if (didTimeout()) {
+        throw new AdminApiError(
+          408,
+          "request_timeout",
+          `Response body timed out after ${timeoutMs}ms.`,
+          "Check Control Plane responsiveness and retry.",
+        );
+      }
+      if (callerSignal?.aborted || isAbortError(err)) {
+        throw new AdminApiError(0, "aborted", "Request aborted.");
+      }
+      const message = err instanceof Error ? err.message : "Failed reading response body.";
+      throw new AdminApiError(0, "network_error", message);
+    } finally {
+      cleanup();
+    }
+
     let parsed: unknown = {};
-    if (text) {
+    let jsonParseFailed = false;
+    if (text.trim()) {
       try {
         parsed = JSON.parse(text);
       } catch {
+        jsonParseFailed = true;
         parsed = { detail: text };
       }
     }
+
     if (!res.ok) {
       const obj = (parsed && typeof parsed === "object" ? parsed : {}) as Record<string, unknown>;
       throw new AdminApiError(
@@ -77,24 +215,34 @@ export class SourdoughAdminClient {
         typeof obj.hint === "string" ? obj.hint : undefined,
       );
     }
+
+    if (jsonParseFailed) {
+      throw new AdminApiError(
+        res.status,
+        "invalid_json",
+        "Control Plane returned malformed JSON response.",
+        "Verify proxy/server integrity before retrying mutating actions.",
+      );
+    }
+
     return parsed as T;
   }
 
-  health(): Promise<{ ok: boolean; service: string }> {
-    return this.request("/healthz");
+  health(opts?: RequestOptions): Promise<{ ok: boolean; service: string }> {
+    return this.request("/healthz", undefined, opts);
   }
 
-  status(): Promise<AdminStatus> {
-    return this.request("/v1/admin/status");
+  status(opts?: RequestOptions): Promise<AdminStatus> {
+    return this.request("/v1/admin/status", undefined, opts);
   }
 
-  getOverview(): Promise<AdminOverview> {
-    return this.request("/v1/admin/overview");
+  getOverview(opts?: RequestOptions): Promise<AdminOverview> {
+    return this.request("/v1/admin/overview", undefined, opts);
   }
 
-  getDigest(sinceNs?: number): Promise<BoardDigest> {
+  getDigest(sinceNs?: number, opts?: RequestOptions): Promise<BoardDigest> {
     const q = sinceNs !== undefined ? `?since_ns=${encodeURIComponent(String(sinceNs))}` : "";
-    return this.request(`/v1/admin/digest${q}`);
+    return this.request(`/v1/admin/digest${q}`, undefined, opts);
   }
 
   ackBoardVisit(ackAtNs?: number): Promise<{ ack_at_ns: number; actor_id: string }> {
@@ -128,7 +276,12 @@ export class SourdoughAdminClient {
   async callAction<T = Record<string, unknown>>(
     action: string,
     args: Record<string, unknown> = {},
-    options?: { idempotencyKey?: string; dryRun?: boolean },
+    options?: {
+      idempotencyKey?: string;
+      dryRun?: boolean;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    },
   ): Promise<T> {
     const res = await this.request<{ ok: boolean; action: string; data: T }>(
       "/v1/admin/actions/call",
@@ -142,6 +295,7 @@ export class SourdoughAdminClient {
           dry_run: options?.dryRun ?? false,
         }),
       },
+      { signal: options?.signal, timeoutMs: options?.timeoutMs },
     );
     return res.data;
   }
@@ -173,8 +327,8 @@ export class SourdoughAdminClient {
     });
   }
 
-  getConfig(): Promise<ConfigSnapshot> {
-    return this.request("/v1/admin/config");
+  getConfig(opts?: RequestOptions): Promise<ConfigSnapshot> {
+    return this.request("/v1/admin/config", undefined, opts);
   }
 
   patchConfig(payload: {
@@ -197,29 +351,46 @@ export class SourdoughAdminClient {
     return this.request("/v1/admin/export", { method: "POST" });
   }
 
-  listRepoFiles(ref = "main", prefix = ""): Promise<{ files: RepoFileEntry[] }> {
+  listRepoFiles(
+    ref = "main",
+    prefix = "",
+    opts?: RequestOptions,
+  ): Promise<{ files: RepoFileEntry[] }> {
     const q = new URLSearchParams({ ref, prefix });
-    return this.request(`/v1/admin/repos/files?${q.toString()}`);
+    return this.request(`/v1/admin/repos/files?${q.toString()}`, undefined, opts);
   }
 
-  readRepoFile(path: string, ref = "main"): Promise<RepoFileContent> {
+  readRepoFile(path: string, ref = "main", opts?: RequestOptions): Promise<RepoFileContent> {
     const q = new URLSearchParams({ path, ref });
-    return this.request(`/v1/admin/repos/file?${q.toString()}`);
+    return this.request(`/v1/admin/repos/file?${q.toString()}`, undefined, opts);
   }
 
-  listRepoLog(limit = 20, path = "", ref = "main"): Promise<{ commits: RepoCommitItem[] }> {
+  listRepoLog(
+    limit = 20,
+    path = "",
+    ref = "main",
+    opts?: RequestOptions,
+  ): Promise<{ commits: RepoCommitItem[] }> {
     const q = new URLSearchParams({ ref, path, limit: String(limit) });
-    return this.request(`/v1/admin/repos/log?${q.toString()}`);
+    return this.request(`/v1/admin/repos/log?${q.toString()}`, undefined, opts);
   }
 
-  listRepoBranches(prefix = ""): Promise<{ prefix: string; branches: RepoBranchItem[] }> {
+  listRepoBranches(
+    prefix = "",
+    opts?: RequestOptions,
+  ): Promise<{ prefix: string; branches: RepoBranchItem[] }> {
     const q = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
-    return this.request(`/v1/admin/repos/branches${q}`);
+    return this.request(`/v1/admin/repos/branches${q}`, undefined, opts);
   }
 
-  diffRepo(base: string, head: string, path = ""): Promise<{ diff: string; truncated: boolean }> {
+  diffRepo(
+    base: string,
+    head: string,
+    path = "",
+    opts?: RequestOptions,
+  ): Promise<{ diff: string; truncated: boolean }> {
     const q = new URLSearchParams({ base, head, path });
-    return this.request(`/v1/admin/repos/diff?${q.toString()}`);
+    return this.request(`/v1/admin/repos/diff?${q.toString()}`, undefined, opts);
   }
 
   rollbackAgentRepo(
@@ -234,42 +405,59 @@ export class SourdoughAdminClient {
     });
   }
 
-  listBriefings(opts?: {
-    cursor?: string;
-    limit?: number;
-    sinceNs?: number;
-  }): Promise<{ briefings: BriefingItem[]; next_cursor: string | null }> {
+  listBriefings(
+    opts?: {
+      cursor?: string;
+      limit?: number;
+      sinceNs?: number;
+    } & RequestOptions,
+  ): Promise<{ briefings: BriefingItem[]; next_cursor: string | null }> {
     const q = new URLSearchParams({ limit: String(opts?.limit ?? 20) });
     if (opts?.cursor) q.set("cursor", opts.cursor);
     if (opts?.sinceNs !== undefined) q.set("since_ns", String(opts.sinceNs));
-    return this.request(`/v1/admin/briefings?${q.toString()}`);
+    return this.request(`/v1/admin/briefings?${q.toString()}`, undefined, {
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    });
   }
 
   listShifts(
     agentId?: string,
     limit = 30,
-    opts?: { status?: string; cursor?: string },
+    opts?: { status?: string; cursor?: string } & RequestOptions,
   ): Promise<{ shifts: ShiftItem[]; next_cursor?: string | null }> {
     const q = new URLSearchParams({ limit: String(limit) });
     if (agentId) q.set("agent_id", agentId);
     if (opts?.status) q.set("status", opts.status);
     if (opts?.cursor) q.set("cursor", opts.cursor);
-    return this.request(`/v1/admin/shifts?${q.toString()}`);
+    return this.request(`/v1/admin/shifts?${q.toString()}`, undefined, {
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    });
   }
 
-  getShiftTranscript(shiftId: string): Promise<ShiftTranscript> {
-    return this.request(`/v1/admin/shifts/${encodeURIComponent(shiftId)}/transcript`);
+  getShiftTranscript(shiftId: string, opts?: RequestOptions): Promise<ShiftTranscript> {
+    return this.request(
+      `/v1/admin/shifts/${encodeURIComponent(shiftId)}/transcript`,
+      undefined,
+      opts,
+    );
   }
 
-  listInbox(opts?: {
-    agentId?: string;
-    state?: string;
-    limit?: number;
-  }): Promise<{ items: InboxItem[] }> {
+  listInbox(
+    opts?: {
+      agentId?: string;
+      state?: string;
+      limit?: number;
+    } & RequestOptions,
+  ): Promise<{ items: InboxItem[] }> {
     const q = new URLSearchParams({ limit: String(opts?.limit ?? 100) });
     if (opts?.agentId) q.set("agent_id", opts.agentId);
     if (opts?.state) q.set("state", opts.state);
-    return this.request(`/v1/admin/inbox?${q.toString()}`);
+    return this.request(`/v1/admin/inbox?${q.toString()}`, undefined, {
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    });
   }
 
   retryInbox(itemId: string): Promise<{ item_id: string; agent_id: string; state: string }> {
@@ -312,12 +500,12 @@ export class SourdoughAdminClient {
     });
   }
 
-  listConnectorCatalog(): Promise<{ adapters: ConnectorCatalogEntry[] }> {
-    return this.request("/v1/admin/connectors/catalog");
+  listConnectorCatalog(opts?: RequestOptions): Promise<{ adapters: ConnectorCatalogEntry[] }> {
+    return this.request("/v1/admin/connectors/catalog", undefined, opts);
   }
 
-  listConnectors(): Promise<{ connectors: ConnectorItem[] }> {
-    return this.request("/v1/admin/connectors");
+  listConnectors(opts?: RequestOptions): Promise<{ connectors: ConnectorItem[] }> {
+    return this.request("/v1/admin/connectors", undefined, opts);
   }
 
   registerConnector(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -383,10 +571,13 @@ export class SourdoughAdminClient {
     name: string,
     viewId: string,
     refresh = false,
+    opts?: RequestOptions,
   ): Promise<ConnectorViewResponse> {
     const q = refresh ? "?refresh=true" : "";
     return this.request(
       `/v1/connectors/${encodeURIComponent(name)}/views/${encodeURIComponent(viewId)}${q}`,
+      undefined,
+      opts,
     );
   }
 }

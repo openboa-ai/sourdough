@@ -31,6 +31,14 @@ if (typeof Element !== "undefined" && !Element.prototype.getAnimations) {
   Element.prototype.getAnimations = () => [];
 }
 
+if (typeof globalThis.CSS === "undefined") {
+  (globalThis as unknown as { CSS: { supports: () => boolean } }).CSS = {
+    supports: () => false,
+  };
+} else if (typeof globalThis.CSS.supports !== "function") {
+  (globalThis.CSS as unknown as { supports: () => boolean }).supports = () => false;
+}
+
 if (typeof HTMLDialogElement !== "undefined") {
   if (!HTMLDialogElement.prototype.showModal) {
     HTMLDialogElement.prototype.showModal = function showModal() {

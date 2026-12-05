@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import threading
 import time
@@ -120,19 +119,18 @@ class DockerSandboxRuntime:
                 destroyed += 1
             else:
                 cid = str(container.id)
-                with contextlib.suppress(Exception):
-                    container.exec_run(
-                        ["/bin/sh", "-c", "pkill -9 -f 'acpx|codex|claude|gemini' || true"]
-                    )
+                cmd = ["/bin/sh", "-c", "pkill -9 -f 'acpx|codex|claude|gemini' || true"]
+                try:
+                    container.exec_run(cmd)
+                except Exception as exc:
+                    self._logger.warning("reconcile_pkill_failed", sandbox_id=cid, error=str(exc))
                 with self._idle_lock:
                     if cid not in self._in_use:
                         timeout_s = self._idle_timeouts.get(cid, _DEFAULT_IDLE_TIMEOUT_SECONDS)
                         self._idle_since[cid] = (time.monotonic(), timeout_s)
                 preserved += 1
         return ReconcileReport(
-            instance_id=instance_id,
-            destroyed_sandboxes=destroyed,
-            preserved_sandboxes=preserved,
+            instance_id=instance_id, destroyed_sandboxes=destroyed, preserved_sandboxes=preserved
         )
 
     def _agent_filters(self, instance_id: str, agent_id: str) -> dict[str, list[str]]:

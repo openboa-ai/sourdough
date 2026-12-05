@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import os
 import pathlib
@@ -341,13 +340,16 @@ async def _close_event_transport(events: object) -> None:
     close_fn = getattr(events, "close", None)
     if not callable(close_fn):
         return
-    with contextlib.suppress(Exception):
+    try:
         res = close_fn()
         if inspect.isawaitable(res):
             await res
+    except Exception as exc:
+        get_logger("sourdough.server").warning("event_transport_close_failed", error=str(exc))
 
 
 async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bool) -> None:
+    logger = get_logger("sourdough.server")
     await runtime.event_hub.start()
     stop_event = asyncio.Event()
     loop_task = (
@@ -360,10 +362,16 @@ async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bo
     finally:
         if loop_task is not None:
             stop_event.set()
-            with contextlib.suppress(Exception):
+            try:
                 await loop_task
-        with contextlib.suppress(Exception):
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("orchestrator_stop_failed", error=str(exc))
+        try:
             await runtime.event_hub.stop()
+        except Exception as exc:
+            logger.warning("event_hub_stop_failed", error=str(exc))
         await _close_event_transport(runtime.events)
 
 
@@ -389,8 +397,10 @@ def main() -> int:
         if not loop_entered:
             close_fn = getattr(runtime.events, "close", None)
             if callable(close_fn) and not inspect.iscoroutinefunction(close_fn):
-                with contextlib.suppress(Exception):
+                try:
                     close_fn()
+                except Exception as exc:
+                    logger.warning("event_transport_close_failed", error=str(exc))
         runtime.state.close()
     return 0
 

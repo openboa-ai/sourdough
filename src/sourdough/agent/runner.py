@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import threading
@@ -164,10 +163,12 @@ class AgentShiftRunner:
         cancel_ev.set()
         cancel_req = self._adapter.build_cancel_request(shift)
         if cancel_req is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await asyncio.to_thread(
                     lambda: self._sandbox.start_exec(handle, cancel_req).wait(timeout_seconds=5.0)
                 )
+            except Exception as exc:
+                self._logger.warning("shift_cancel_exec_failed", shift_id=shift_id, error=str(exc))
         exec_handle.kill()
         return True
 
@@ -290,23 +291,23 @@ class AgentShiftRunner:
             )
         except Exception as exc:
             should_destroy = True
-            with contextlib.suppress(Exception):
-                self._sessions.append(
-                    shift.agent_id,
-                    SessionRecord(
-                        shift_id=shift.shift_id,
-                        agent_id=shift.agent_id,
-                        occurred_at_ns=self._clock.now_ns(),
-                        kind="shift_end",
-                        data={
-                            "status": "failed",
-                            "no_op": False,
-                            "session_scope": shift.session_scope,
-                            "session_tainted": True,
-                            "error": str(exc)[:400],
-                        },
-                    ),
-                )
+            err_rec = SessionRecord(
+                shift.shift_id,
+                shift.agent_id,
+                self._clock.now_ns(),
+                "shift_end",
+                {
+                    "status": "failed",
+                    "no_op": False,
+                    "session_scope": shift.session_scope,
+                    "session_tainted": True,
+                    "error": str(exc)[:400],
+                },
+            )
+            try:
+                self._sessions.append(shift.agent_id, err_rec)
+            except Exception as sess_exc:
+                self._logger.warning("shift_error_session_append_failed", err=str(sess_exc))
             raise
         else:
             return result
@@ -315,15 +316,14 @@ class AgentShiftRunner:
                 self._sandbox.release(handle, destroy=should_destroy)
             except Exception as rel_exc:
                 self._logger.warning(
-                    "sandbox_release_failed",
-                    sandbox_id=handle.sandbox_id,
-                    destroy=should_destroy,
-                    error=str(rel_exc),
+                    "sandbox_release_failed", sandbox_id=handle.sandbox_id, error=str(rel_exc)
                 )
 
     def _cleanup_prompt(self, handle: SandboxHandle, prompt_path: str) -> None:
-        with contextlib.suppress(Exception):
+        try:
             self._sandbox.write_file(handle, prompt_path, b"")
+        except Exception as exc:
+            self._logger.warning("prompt_cleanup_failed", path=prompt_path, error=str(exc))
 
     def _parse_adapter_output(self, exec_res: ExecResult) -> ParsedAgentOutput:
         parse_fn = getattr(self._adapter, "parse_output", None)
@@ -335,9 +335,12 @@ class AgentShiftRunner:
 
     def _best_effort_cancel(self, shift: ShiftExecutionInput, handle: SandboxHandle) -> None:
         cancel_req = self._adapter.build_cancel_request(shift)
-        if cancel_req is not None:
-            with contextlib.suppress(Exception):
-                self._sandbox.start_exec(handle, cancel_req).wait(timeout_seconds=5.0)
+        if cancel_req is None:
+            return
+        try:
+            self._sandbox.start_exec(handle, cancel_req).wait(timeout_seconds=5.0)
+        except Exception as exc:
+            self._logger.warning("best_effort_cancel_failed", shift_id=shift.shift_id, err=str(exc))
 
     def _classify_outcome(
         self,

@@ -57,7 +57,9 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     baseUrl,
     savedCompanies,
     sseState,
+    ssePermanentError,
     lastSyncedAt,
+    syncError,
     appearance,
     workspace,
     activeAppView,
@@ -90,7 +92,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   const isDesktop = useMemo(() => isDesktopWebView(), []);
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const isReconnecting = sseState === "connecting" || sseState === "reconnecting";
-  const isOffline = sseState === "reconnecting" || sseState === "disconnected";
+  const isOffline =
+    sseState === "reconnecting" || (sseState === "disconnected" && !ssePermanentError);
   const isLoopbackTarget = useMemo(
     () => /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(baseUrl),
     [baseUrl],
@@ -663,40 +666,81 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             </div>
           </header>
 
-          {(isPaused || isReconnecting || isOffline) && (
+          {(isPaused ||
+            isReconnecting ||
+            isOffline ||
+            Boolean(syncError) ||
+            Boolean(ssePermanentError)) && (
             <div className="sd-banner-slot">
-              {isPaused ? (
-                <Notice
-                  tone="danger"
-                  title="Company operations are paused"
-                  action={
-                    <Button
-                      size="compact"
-                      emphasis="filled"
-                      tone="brand"
-                      disabled={isOffline}
-                      onClick={() => setPauseDialogOpen(true)}
-                    >
-                      Resume company
-                    </Button>
-                  }
-                >
-                  All autonomous employees and scheduled routines are safely halted until you resume. Board read-only visibility stays active.
-                </Notice>
-              ) : (
-                <Notice
-                  tone="warning"
-                  title={
-                    isLoopbackTarget
-                      ? "Reconnecting to local company server"
-                      : "Reconnecting to remote company server"
-                  }
-                >
-                  {isLoopbackTarget
-                    ? `Local daemon at ${baseUrl} appears stopped or restarting. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`
-                    : `Network connection to ${baseUrl} interrupted. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`}
-                </Notice>
-              )}
+              <Stack gap={8}>
+                {isPaused && (
+                  <Notice
+                    tone="danger"
+                    title="Company operations are paused"
+                    action={
+                      <Button
+                        size="compact"
+                        emphasis="filled"
+                        tone="brand"
+                        disabled={isOffline}
+                        onClick={() => setPauseDialogOpen(true)}
+                      >
+                        Resume company
+                      </Button>
+                    }
+                  >
+                    All autonomous employees and scheduled routines are safely halted until you resume. Board read-only visibility stays active.
+                  </Notice>
+                )}
+                {!isPaused && (isReconnecting || isOffline) && (
+                  <Notice
+                    tone="warning"
+                    title={
+                      isLoopbackTarget
+                        ? "Reconnecting to local company server"
+                        : "Reconnecting to remote company server"
+                    }
+                  >
+                    {isLoopbackTarget
+                      ? `Local daemon at ${baseUrl} appears stopped or restarting. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`
+                      : `Network connection to ${baseUrl} interrupted. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`}
+                  </Notice>
+                )}
+                {syncError && (
+                  <Notice
+                    tone="warning"
+                    title="Showing last verified snapshot"
+                    action={
+                      <Button
+                        size="compact"
+                        emphasis="quiet"
+                        onClick={() => void refreshAll()}
+                      >
+                        Retry sync
+                      </Button>
+                    }
+                  >
+                    {syncError}
+                  </Notice>
+                )}
+                {ssePermanentError && (
+                  <Notice
+                    tone="warning"
+                    title="Live event stream unavailable"
+                    action={
+                      <Button
+                        size="compact"
+                        emphasis="quiet"
+                        onClick={() => void refreshAll()}
+                      >
+                        Refresh now
+                      </Button>
+                    }
+                  >
+                    {ssePermanentError}
+                  </Notice>
+                )}
+              </Stack>
             </div>
           )}
 
