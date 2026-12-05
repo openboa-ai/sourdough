@@ -197,7 +197,16 @@ class SourdoughClient:
                         message="Gateway response exceeded maximum allowed byte limit.",
                         status_code=resp.status,
                     )
-                parsed = json.loads(raw.decode("utf-8"))
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ActionClientError(
+                        code="outcome_unknown",
+                        message=f"Gateway returned malformed JSON response: {exc}",
+                        hint="Do not blind-retry mutating calls; verify state before retrying.",
+                        retryable=False,
+                        status_code=resp.status,
+                    ) from None
                 return parsed if isinstance(parsed, dict) else {"ok": True, "data": parsed}
         except urllib.error.HTTPError as exc:
             raise _parse_http_error(exc) from None

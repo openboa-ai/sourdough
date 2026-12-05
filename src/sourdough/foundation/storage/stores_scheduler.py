@@ -302,6 +302,7 @@ class SqlSchedulerStore:
                     inbox_table.c.shift_id == shift_id,
                 )
                 .order_by(inbox_table.c.priority.asc(), inbox_table.c.created_at_ns.asc())
+                .limit(len(actually_claimed))
             )
             .mappings()
             .all()

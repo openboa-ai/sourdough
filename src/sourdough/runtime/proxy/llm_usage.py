@@ -42,6 +42,17 @@ class _UsageTotals:
         )
 
 
+def llm_transport_error_response(*, status_code: int, code: str, message: str) -> JSONResponse:
+    """Return structured retryable 502/504 response when upstream LLM transport fails."""
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": {"code": code, "message": message, "retryable": True},
+        },
+        status_code=status_code,
+    )
+
+
 def shift_turn_limit_response(*, shift_id: str, limit: int) -> JSONResponse:
     """Return provider-compatible HTTP 429 shift_turn_limit response (ADR-37, REQ-SYS-07)."""
     return JSONResponse(

@@ -25,7 +25,11 @@ from sourdough.runtime.proxy.llm_codec import (
     normalize_upstream_body,
     parse_credential_headers,
 )
-from sourdough.runtime.proxy.llm_usage import ShiftUsageTracker, shift_turn_limit_response
+from sourdough.runtime.proxy.llm_usage import (
+    ShiftUsageTracker,
+    llm_transport_error_response,
+    shift_turn_limit_response,
+)
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
 _extract_tokens = extract_tokens
@@ -256,6 +260,18 @@ class LlmProxyService:
             return Response(content=resp.content, status_code=resp.status_code, headers=out_headers)
         except SourdoughError as exc:
             return error_response(exc)
+        except httpx.TimeoutException as exc:
+            return llm_transport_error_response(
+                status_code=504,
+                code="gateway_timeout",
+                message=f"Upstream LLM request timed out: {exc}",
+            )
+        except httpx.RequestError as exc:
+            return llm_transport_error_response(
+                status_code=502,
+                code="bad_gateway",
+                message=f"Upstream LLM transport error: {exc}",
+            )
 
     async def _send(
         self, method: str, url: str, headers: dict[str, str], content: bytes

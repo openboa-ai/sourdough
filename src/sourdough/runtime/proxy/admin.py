@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -25,7 +24,7 @@ from sourdough.foundation.contracts.proxy import (
 )
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
-from sourdough.foundation.telemetry import current_trace_id
+from sourdough.foundation.telemetry import current_trace_id, get_logger
 from sourdough.runtime.proxy.admin_security import AdminSecurityConfig, validate_admin_actor
 from sourdough.runtime.proxy.body import (
     MAX_BOOTSTRAP_BODY_BYTES,
@@ -147,6 +146,31 @@ async def handle_admin_action_call(request: Request, deps: AdminIngressDeps) -> 
         return problem_response(exc, request)
 
 
+async def _cleanup_sse_stream(
+    pending: asyncio.Task[AdminSseEvent] | None, it: AsyncIterator[AdminSseEvent]
+) -> None:
+    if pending is not None:
+        pending.cancel()
+        try:
+            await pending
+        except asyncio.CancelledError, StopAsyncIteration:
+            pass
+        except Exception as exc:
+            get_logger("sourdough.runtime.proxy.admin").warning(
+                "sse_stream_pending_task_failed", error=str(exc)
+            )
+    aclose = getattr(it, "aclose", None)
+    if callable(aclose):
+        try:
+            await aclose()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            get_logger("sourdough.runtime.proxy.admin").warning(
+                "sse_stream_aclose_failed", error=str(exc)
+            )
+
+
 async def _stream_sse_events(
     request: Request, it: AsyncIterator[AdminSseEvent], heartbeat: float
 ) -> AsyncIterator[str]:
@@ -172,14 +196,7 @@ async def _stream_sse_events(
             payload = json.dumps(dict(ev.data), ensure_ascii=False)
             yield f"id: {ev.event_id}\nevent: {ev.event_type}\ndata: {payload}\n\n"
     finally:
-        if pending is not None:
-            pending.cancel()
-            with contextlib.suppress(BaseException):
-                await pending
-        aclose = getattr(it, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(BaseException):
-                await aclose()
+        await _cleanup_sse_stream(pending, it)
 
 
 async def handle_sse_stream(
