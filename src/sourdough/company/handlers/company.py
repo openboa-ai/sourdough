@@ -5,15 +5,38 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
+from pydantic import Field, StrictBool, StrictInt
+
 from sourdough.company.collab import PublishCoordinator, PublishFlowInput, WorkBoardService
-from sourdough.company.handlers.common import ActionSpec, optional_int, optional_str, require_str
+from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.errors import ValidationFailedError
+
+
+class CompanyStatusArgs(ActionArgsModel):
+    """Empty arguments for company.status."""
+
+
+class CompanyPublishArgs(ActionArgsModel):
+    """Strict input model for company.publish."""
+
+    mode: Literal["propose", "merge"]
+    branch: NonEmptyStr = Field(description="Feature branch name (e.g. 'work/<agent_id>/<slug>').")
+    title: str = ""
+    body: str = ""
+    work_id: str | None = Field(
+        default=None, description="Linked WorkItem ID (required for atomic complete_work=true)."
+    )
+    complete_work: StrictBool = Field(
+        default=False, description="Atomically mark linked work_id 'done' after merge."
+    )
+    expected_work_version: StrictInt | None = Field(
+        default=None, description="CAS version of work_id when complete_work=true."
+    )
 
 
 def build_company_actions(
@@ -34,8 +57,8 @@ def build_company_actions(
         transport=transport,
     )
 
-    async def _status(req: ActionCallRequest) -> Mapping[str, Any]:
-        del req
+    async def _status(req: ActionCallRequest, args: CompanyStatusArgs) -> Mapping[str, Any]:
+        del req, args
         cfg = config_provider()
         with state.begin_read() as ro:
             active_agents = ro.agents.list(status="active")
@@ -62,22 +85,18 @@ def build_company_actions(
             "repo_error": repo_err,
         }
 
-    async def _publish(req: ActionCallRequest) -> Mapping[str, Any]:
-        mode_raw = require_str(req.args, "mode")
-        if mode_raw not in {"propose", "merge"}:
-            raise ValidationFailedError("company.publish mode must be 'propose' or 'merge'.")
-        mode: Literal["propose", "merge"] = mode_raw  # type: ignore[assignment]
+    async def _publish(req: ActionCallRequest, args: CompanyPublishArgs) -> Mapping[str, Any]:
         return await coordinator.publish(
             PublishFlowInput(
-                mode=mode,
-                branch=require_str(req.args, "branch"),
+                mode=args.mode,
+                branch=args.branch,
                 actor_id=req.actor_id,
-                title=optional_str(req.args, "title") or "",
-                body=optional_str(req.args, "body") or "",
-                work_id=optional_str(req.args, "work_id"),
+                title=args.title,
+                body=args.body,
+                work_id=args.work_id,
                 dry_run=req.dry_run,
-                complete_work=bool(req.args.get("complete_work", False)),
-                expected_work_version=optional_int(req.args, "expected_work_version"),
+                complete_work=args.complete_work,
+                expected_work_version=args.expected_work_version,
                 trigger_loop_depth=req.trigger_loop_depth,
                 correlation_id=req.correlation_id,
                 causation_id=req.causation_id,
@@ -85,16 +104,19 @@ def build_company_actions(
         )
 
     return [
-        ActionSpec(
+        typed_action(
+            CompanyStatusArgs,
+            _status,
             descriptor=ActionDescriptor(
                 name="company.status",
                 namespace="company",
                 summary="Compact snapshot of instance health, active work, pauses & repo state.",
-                input_schema={"type": "object"},
+                input_schema={},
             ),
-            handler=_status,
         ),
-        ActionSpec(
+        typed_action(
+            CompanyPublishArgs,
+            _publish,
             descriptor=ActionDescriptor(
                 name="company.publish",
                 namespace="company",
@@ -102,10 +124,9 @@ def build_company_actions(
                     "Propose or atomically merge work/<id>/<slug> "
                     "(enforces SoD & optional complete_work)."
                 ),
-                input_schema={"type": "object", "required": ["mode", "branch"]},
+                input_schema={},
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=_publish,
         ),
     ]

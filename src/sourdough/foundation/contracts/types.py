@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Sequence
 from typing import NewType, Protocol
 
 InstanceId = NewType("InstanceId", str)
@@ -15,6 +16,21 @@ FencingToken = NewType("FencingToken", int)
 MinorAmount = NewType("MinorAmount", int)
 CommitSha = NewType("CommitSha", str)
 TraceId = NewType("TraceId", str)
+
+
+def normalize_agent_id(actor_or_agent: str) -> str:
+    """Strip optional '@' and 'agent:' prefixes from an agent identifier."""
+    return actor_or_agent.strip().removeprefix("@").removeprefix("agent:").strip()
+
+
+def is_board_principal(actor_id: str | None, admin_ids: Sequence[str] | None = None) -> bool:
+    """Return True iff actor_id is an authorized Board principal."""
+    if not actor_id:
+        return False
+    clean = actor_id.strip()
+    if admin_ids is not None:
+        return clean in admin_ids
+    return clean == "board" or clean.startswith("board:")
 
 
 class Clock(Protocol):

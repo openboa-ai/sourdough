@@ -9,15 +9,22 @@ from typing import Any
 
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
+from sourdough.foundation.contracts.types import Clock, SystemClock
 
 
 def build_portable_export(
     *,
     state: StateStore,
     repo: RepoStore,
-    now_ns: int = 10**18,
+    clock: Clock | None = None,
+    now_ns: int | None = None,
 ) -> dict[str, Any]:
     """Export /repo files + live DB org/policies/schedules/accounts with zero secrets."""
+    effective_now_ns = (
+        now_ns
+        if now_ns is not None
+        else (clock.now_ns() if clock is not None else SystemClock().now_ns())
+    )
     with state.begin_read() as ro:
         accounts = [
             {
@@ -44,10 +51,12 @@ def build_portable_export(
             ]
             policies.append({"name": p.name, "description": p.description, "statements": stmts})
 
-        all_timers = ro.scheduler.list_due_timers(now_ns=now_ns + 10**18, limit=500)
+        all_timers = ro.scheduler.list_timers(status="active", limit=5000)
         agents: list[dict[str, Any]] = []
         for ag in ro.agents.list(status="active"):
-            bindings = ro.policies.list_active_bindings(f"agent:{ag.agent_id}", now_ns=0)
+            bindings = ro.policies.list_active_bindings(
+                f"agent:{ag.agent_id}", now_ns=effective_now_ns
+            )
             grants = sorted(
                 {
                     pol_map[b.policy_id]

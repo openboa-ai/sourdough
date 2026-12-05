@@ -12,6 +12,7 @@ from typing import Any
 from sourdough.company.admin.bootstrap import BootstrapDeps, BootstrapRequest, run_bootstrap
 from sourdough.company.admin.events import AdminEventHub
 from sourdough.company.admin.export import build_portable_export
+from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.connectors import ConnectorService, RegisterConnectorInput
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import ConfigManager
@@ -43,6 +44,7 @@ class AdminHandlerDeps:
     sandbox_health_fn: Callable[[], tuple[bool, str | None]] | None = None
     events_backend_name: str = "sqlite_polling"
     sandbox_backend_name: str = "docker"
+    audit: AuditService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -137,8 +139,23 @@ class CompanyAdminHandler:
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
     ) -> Mapping[str, Any]:
-        del actor_id
         snap = self._deps.config_mgr.patch(patch, base_hash=base_hash, replace_paths=replace_paths)
+        audit = self._deps.audit or self._deps.bootstrap_deps.audit
+        if audit is not None:
+            audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="config.patch",
+                    resource="config:runtime",
+                    outcome="allowed",
+                    reason_code="board_updated",
+                    metadata={
+                        "patched_keys": sorted(str(k) for k in patch),
+                        "replace_paths": list(replace_paths),
+                        "new_hash": snap.base_hash,
+                    },
+                )
+            )
         return {
             "config": snap.config.model_dump(mode="json"),
             "base_hash": snap.base_hash,
@@ -156,13 +173,16 @@ class CompanyAdminHandler:
         files = {
             str(k): base64.b64decode(str(v).encode("ascii")) for k, v in dict(raw_files).items()
         }
+        start_val = payload.get("start", False)
+        if not isinstance(start_val, bool):
+            raise ValidationFailedError("Bootstrap 'start' field must be a boolean.")
         return await run_bootstrap(
             self._deps.bootstrap_deps,
             BootstrapRequest(
                 template_spec=dict(team) if isinstance(team, Mapping) else {},
                 repo_files=files,
                 actor_id=actor_id,
-                start=bool(payload.get("start", False)),
+                start=start_val,
                 kickoff_message=str(
                     payload.get(
                         "kickoff_message",
@@ -173,7 +193,9 @@ class CompanyAdminHandler:
         )
 
     async def export_bundle(self) -> Mapping[str, Any]:
-        return build_portable_export(state=self._deps.state, repo=self._deps.repo)
+        return build_portable_export(
+            state=self._deps.state, repo=self._deps.repo, clock=self._clock
+        )
 
     async def engage_pause(
         self, scope: str, *, reason: str, actor_id: str = "board:owner"
@@ -262,6 +284,15 @@ class CompanyAdminHandler:
                 f"Invalid connector inbound_mode '{in_raw}'.",
                 hint="Use 'none', 'webhook', or 'transport'.",
             )
+        raw_cfg = payload.get("config")
+        if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+            raise ValidationFailedError("Field 'config' must be a JSON object.")
+        raw_pol = payload.get("call_policy")
+        if raw_pol is not None and not isinstance(raw_pol, Mapping):
+            raise ValidationFailedError("Field 'call_policy' must be a JSON object.")
+        auto_sync = payload.get("auto_sync", True)
+        if not isinstance(auto_sync, bool):
+            raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
         env: ConnectorEnv = env_raw  # type: ignore[assignment]
         auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
         inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
@@ -270,7 +301,7 @@ class CompanyAdminHandler:
                 name=name,
                 adapter_type=adapter_type,
                 environment=env,
-                config=dict(payload.get("config") or {}),
+                config=dict(raw_cfg) if raw_cfg is not None else {},
                 auth_kind=auth_kind,
                 inbound_mode=inbound_mode,
                 secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,
@@ -279,11 +310,11 @@ class CompanyAdminHandler:
                     if payload.get("webhook_secret_ref")
                     else None
                 ),
-                call_policy=dict(payload.get("call_policy") or {}),
+                call_policy=dict(raw_pol) if raw_pol is not None else {},
             )
         )
         synced: list[str] = []
-        if payload.get("auto_sync", True):
+        if auto_sync:
             specs = await self._deps.connectors.sync_actions(rec.name, actor_id=actor_id)
             synced = [f"connector.{rec.name}.{s.name}" for s in specs]
         return {

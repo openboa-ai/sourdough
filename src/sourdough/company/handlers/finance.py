@@ -8,12 +8,14 @@ from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from pydantic import Field, StrictInt, model_validator
+
 from sourdough.company.handlers.common import (
+    ActionArgsModel,
     ActionSpec,
-    optional_int,
-    optional_str,
+    NonEmptyStr,
     paginate_items,
-    require_str,
+    typed_action,
 )
 from sourdough.company.handlers.oversight import build_oversight_actions
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -31,58 +33,110 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock
 from sourdough.foundation.errors import NotFoundError, ValidationFailedError
 
 
-def _build_entries(raw_entries: Any, *, tx_id: str, idg: IdGenerator) -> list[LedgerEntryRecord]:
-    if not isinstance(raw_entries, list) or len(raw_entries) < 2:
-        raise ValidationFailedError("ledger.post requires 'entries' list with at least 2 legs.")
-    out: list[LedgerEntryRecord] = []
-    for item in raw_entries:
-        if not isinstance(item, Mapping):
-            raise ValidationFailedError("Each ledger entry must be a JSON object.")
-        direction = item.get("direction")
-        if direction not in {"debit", "credit"}:
-            raise ValidationFailedError(f"Invalid entry direction '{direction}'.")
-        dir_lit: EntryDirection = direction
-        amt = item.get("amount_minor")
-        if isinstance(amt, bool) or not isinstance(amt, int) or amt <= 0:
-            raise ValidationFailedError("Ledger entry 'amount_minor' must be a positive integer.")
-        out.append(
-            LedgerEntryRecord(
-                entry_id=idg.new_id("ent"),
-                tx_id=tx_id,
-                account_id=require_str(item, "account_id"),
-                direction=dir_lit,
-                amount_minor=amt,
-                currency=require_str(item, "currency"),
-            )
+class LedgerAccountsArgs(ActionArgsModel):
+    mode: Literal["list", "create"] = "list"
+    code: str | None = None
+    name: str | None = None
+    account_type: AccountType | None = None
+    currency: str = "USD"
+    minor_exponent: StrictInt = 6
+    owner_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_create_fields(self) -> LedgerAccountsArgs:
+        if self.mode == "create":
+            if not self.code or not self.code.strip():
+                raise ValueError("code is required when mode='create'")
+            if not self.name or not self.name.strip():
+                raise ValueError("name is required when mode='create'")
+            if self.account_type is None:
+                raise ValueError("account_type is required when mode='create'")
+            self.code = self.code.strip()
+            self.name = self.name.strip()
+        return self
+
+
+class LedgerEntryArg(ActionArgsModel):
+    account_id: NonEmptyStr
+    direction: EntryDirection
+    amount_minor: StrictInt = Field(gt=0)
+    currency: NonEmptyStr
+
+
+class LedgerPostArgs(ActionArgsModel):
+    mode: Literal["posted", "pending", "finalize", "void", "reverse"] = "posted"
+    description: str = ""
+    source_ref: str = "manual"
+    tx_id: str | None = None
+    reversal_of_tx_id: str | None = None
+    idempotency_key: str | None = None
+    outbox_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    entries: tuple[LedgerEntryArg, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_mode_fields(self) -> LedgerPostArgs:
+        if self.mode in {"finalize", "void"}:
+            if not self.tx_id or not self.tx_id.strip():
+                raise ValueError(f"tx_id is required when mode='{self.mode}'")
+            self.tx_id = self.tx_id.strip()
+        elif self.mode == "reverse":
+            if not self.reversal_of_tx_id or not self.reversal_of_tx_id.strip():
+                raise ValueError("reversal_of_tx_id is required when mode='reverse'")
+            self.reversal_of_tx_id = self.reversal_of_tx_id.strip()
+        elif len(self.entries) < 2:
+            raise ValueError("entries must contain at least 2 legs for posted/pending transactions")
+        return self
+
+
+class LedgerTransactionsArgs(ActionArgsModel):
+    status: LedgerTxStatus | None = None
+    cursor: str | None = None
+    limit: StrictInt | None = None
+
+
+class LedgerReportArgs(ActionArgsModel):
+    kind: Literal["trial_balance", "income_statement"] = "trial_balance"
+
+
+def _to_ledger_entries(
+    raw_entries: tuple[LedgerEntryArg, ...], *, tx_id: str, idg: IdGenerator
+) -> list[LedgerEntryRecord]:
+    return [
+        LedgerEntryRecord(
+            entry_id=idg.new_id("ent"),
+            tx_id=tx_id,
+            account_id=item.account_id,
+            direction=item.direction,
+            amount_minor=item.amount_minor,
+            currency=item.currency,
         )
-    return out
+        for item in raw_entries
+    ]
 
 
 async def _ledger_accounts(
-    req: ActionCallRequest, *, state: StateStore, clk: Clock, idg: IdGenerator
+    req: ActionCallRequest,
+    args: LedgerAccountsArgs,
+    *,
+    state: StateStore,
+    clk: Clock,
+    idg: IdGenerator,
 ) -> Mapping[str, Any]:
-    mode = optional_str(req.args, "mode") or "list"
-    if mode == "create":
-        code = require_str(req.args, "code")
-        name = require_str(req.args, "name")
-        raw_type = require_str(req.args, "account_type")
-        if raw_type not in {"asset", "liability", "equity", "revenue", "expense"}:
-            raise ValidationFailedError(f"Invalid account_type '{raw_type}'.")
-        acct_type: AccountType = raw_type  # type: ignore[assignment]
-        currency = optional_str(req.args, "currency") or "USD"
-        minor_exp = optional_int(req.args, "minor_exponent")
+    if args.mode == "create":
+        assert args.code is not None and args.name is not None and args.account_type is not None
         if req.dry_run:
-            return {"dry_run": True, "code": code, "account_type": acct_type}
+            return {"dry_run": True, "code": args.code, "account_type": args.account_type}
         rec = LedgerAccountRecord(
             account_id=idg.new_id("acct"),
-            code=code,
-            name=name,
-            account_type=acct_type,
-            currency=currency,
-            minor_exponent=6 if minor_exp is None else minor_exp,
+            code=args.code,
+            name=args.name,
+            account_type=args.account_type,
+            currency=args.currency or "USD",
+            minor_exponent=args.minor_exponent,
             status="active",
             created_at_ns=clk.now_ns(),
-            owner_id=optional_str(req.args, "owner_id"),
+            owner_id=args.owner_id,
         )
         with state.begin_write() as uow:
             uow.ledger.create_account(rec)
@@ -111,9 +165,16 @@ async def _ledger_accounts(
 
 
 def _post_reversal(
-    req: ActionCallRequest, *, state: StateStore, clk: Clock, idg: IdGenerator, idem: str
+    req: ActionCallRequest,
+    args: LedgerPostArgs,
+    *,
+    state: StateStore,
+    clk: Clock,
+    idg: IdGenerator,
+    idem: str,
 ) -> Mapping[str, Any]:
-    orig_id = require_str(req.args, "reversal_of_tx_id")
+    assert args.reversal_of_tx_id is not None
+    orig_id = args.reversal_of_tx_id
     if req.dry_run:
         return {"dry_run": True, "mode": "reverse", "reversal_of_tx_id": orig_id}
     now_ns = clk.now_ns()
@@ -138,7 +199,7 @@ def _post_reversal(
                 tx_id=new_tx_id,
                 idempotency_key=idem,
                 status="posted",
-                description=optional_str(req.args, "description") or f"Reversal of {orig_id}",
+                description=args.description or f"Reversal of {orig_id}",
                 actor_id=req.actor_id,
                 source_ref=f"reversal:{orig_id}",
                 metadata_json="{}",
@@ -180,32 +241,32 @@ async def _emit_ledger(
 
 async def _ledger_post(
     req: ActionCallRequest,
+    args: LedgerPostArgs,
     *,
     state: StateStore,
     clk: Clock,
     idg: IdGenerator,
     transport: EventTransport | None = None,
 ) -> Mapping[str, Any]:
-    mode = optional_str(req.args, "mode") or "posted"
-    if mode in {"finalize", "void"}:
-        tx_id = require_str(req.args, "tx_id")
+    if args.mode in {"finalize", "void"}:
+        assert args.tx_id is not None
         if req.dry_run:
-            return {"dry_run": True, "mode": mode, "tx_id": tx_id}
-        new_st: Literal["posted", "voided"] = "posted" if mode == "finalize" else "voided"
+            return {"dry_run": True, "mode": args.mode, "tx_id": args.tx_id}
+        new_st: Literal["posted", "voided"] = "posted" if args.mode == "finalize" else "voided"
         with state.begin_write() as uow:
             tx = uow.ledger.transition_pending_transaction(
-                tx_id, new_status=new_st, at_ns=clk.now_ns()
+                args.tx_id, new_status=new_st, at_ns=clk.now_ns()
             )
             uow.commit()
         await _emit_ledger(
             transport, tx_id=tx.tx_id, status=tx.status, actor_id=req.actor_id, clk=clk, idg=idg
         )
         return {"tx_id": tx.tx_id, "status": tx.status}
-    idem = req.idempotency_key or optional_str(req.args, "idempotency_key")
-    if not idem:
+    idem = req.idempotency_key or args.idempotency_key
+    if not idem or not idem.strip():
         raise ValidationFailedError("ledger.post requires a deterministic 'idempotency_key'.")
-    if mode == "reverse":
-        rev_res = _post_reversal(req, state=state, clk=clk, idg=idg, idem=idem)
+    if args.mode == "reverse":
+        rev_res = _post_reversal(req, args, state=state, clk=clk, idg=idg, idem=idem)
         if not req.dry_run and isinstance(rev_res.get("tx_id"), str):
             await _emit_ledger(
                 transport,
@@ -216,30 +277,25 @@ async def _ledger_post(
                 idg=idg,
             )
         return rev_res
-    if mode not in {"posted", "pending"}:
-        raise ValidationFailedError(
-            "ledger.post mode must be 'posted', 'pending', 'finalize', 'void', or 'reverse'."
-        )
     tx_id = idg.new_id("tx")
-    entries = _build_entries(req.args.get("entries"), tx_id=tx_id, idg=idg)
+    entries = _to_ledger_entries(args.entries, tx_id=tx_id, idg=idg)
     if req.dry_run:
-        return {"dry_run": True, "mode": mode, "entry_count": len(entries)}
+        return {"dry_run": True, "mode": args.mode, "entry_count": len(entries)}
     now_ns = clk.now_ns()
-    st_lit: LedgerTxStatus = mode  # type: ignore[assignment]
-    meta = req.args.get("metadata")
+    st_lit: LedgerTxStatus = "posted" if args.mode == "posted" else "pending"
     with state.begin_write() as uow:
         saved = uow.ledger.post_transaction(
             LedgerTransactionRecord(
                 tx_id=tx_id,
                 idempotency_key=idem,
                 status=st_lit,
-                description=optional_str(req.args, "description") or "",
+                description=args.description,
                 actor_id=req.actor_id,
-                source_ref=optional_str(req.args, "source_ref") or "manual",
-                metadata_json=json.dumps(dict(meta) if isinstance(meta, Mapping) else {}),
+                source_ref=args.source_ref or "manual",
+                metadata_json=json.dumps(args.metadata, sort_keys=True),
                 created_at_ns=now_ns,
                 shift_id=req.shift_id,
-                outbox_id=optional_str(req.args, "outbox_id"),
+                outbox_id=args.outbox_id,
                 posted_at_ns=now_ns if st_lit == "posted" else None,
             ),
             entries,
@@ -251,16 +307,13 @@ async def _ledger_post(
     return {"tx_id": saved.tx_id, "status": saved.status, "idempotency_key": saved.idempotency_key}
 
 
-async def _ledger_transactions(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    raw_st = optional_str(req.args, "status")
-    if raw_st is not None and raw_st not in {"pending", "posted", "voided"}:
-        raise ValidationFailedError(f"Invalid ledger status '{raw_st}'.")
-    st_lit: LedgerTxStatus | None = raw_st  # type: ignore[assignment]
+async def _ledger_transactions(
+    req: ActionCallRequest, args: LedgerTransactionsArgs, *, state: StateStore
+) -> Mapping[str, Any]:
+    del req
     with state.begin_read() as ro:
-        txs = ro.ledger.list_transactions(status=st_lit, limit=5000)
-        page, nxt = paginate_items(
-            txs, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-        )
+        txs = ro.ledger.list_transactions(status=args.status, limit=5000)
+        page, nxt = paginate_items(txs, cursor=args.cursor, limit=args.limit)
         entries_by_tx = {t.tx_id: ro.ledger.list_entries(t.tx_id) for t in page}
     rows = []
     for t in page:
@@ -286,12 +339,14 @@ async def _ledger_transactions(req: ActionCallRequest, *, state: StateStore) -> 
     return {"transactions": rows, "next_cursor": nxt}
 
 
-async def _ledger_report(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    kind = optional_str(req.args, "kind") or "trial_balance"
+async def _ledger_report(
+    req: ActionCallRequest, args: LedgerReportArgs, *, state: StateStore
+) -> Mapping[str, Any]:
+    del req
     with state.begin_read() as ro:
         accts = {a.account_id: a for a in ro.ledger.list_accounts()}
         balances = ro.ledger.compute_balances()
-    if kind == "trial_balance":
+    if args.kind == "trial_balance":
         totals: dict[str, dict[str, int]] = defaultdict(lambda: {"debit": 0, "credit": 0})
         rows = []
         for b in balances:
@@ -313,28 +368,26 @@ async def _ledger_report(req: ActionCallRequest, *, state: StateStore) -> Mappin
             "totals_by_currency": dict(totals),
             "balanced": all(v["debit"] == v["credit"] for v in totals.values()),
         }
-    if kind == "income_statement":
-        rev: dict[str, int] = defaultdict(int)
-        exp: dict[str, int] = defaultdict(int)
-        for b in balances:
-            at = accts[b.account_id].account_type
-            if at == "revenue":
-                rev[b.currency] += b.posted_credit_minor - b.posted_debit_minor
-            elif at == "expense":
-                exp[b.currency] += b.posted_debit_minor - b.posted_credit_minor
-        currencies = sorted(set(rev) | set(exp))
-        return {
-            "kind": "income_statement",
-            "by_currency": {
-                c: {
-                    "revenue_minor": rev[c],
-                    "expense_minor": exp[c],
-                    "net_income_minor": rev[c] - exp[c],
-                }
-                for c in currencies
-            },
-        }
-    raise ValidationFailedError("ledger.report kind must be 'trial_balance' or 'income_statement'.")
+    rev: dict[str, int] = defaultdict(int)
+    exp: dict[str, int] = defaultdict(int)
+    for b in balances:
+        at = accts[b.account_id].account_type
+        if at == "revenue":
+            rev[b.currency] += b.posted_credit_minor - b.posted_debit_minor
+        elif at == "expense":
+            exp[b.currency] += b.posted_debit_minor - b.posted_credit_minor
+    currencies = sorted(set(rev) | set(exp))
+    return {
+        "kind": "income_statement",
+        "by_currency": {
+            c: {
+                "revenue_minor": rev[c],
+                "expense_minor": exp[c],
+                "net_income_minor": rev[c] - exp[c],
+            }
+            for c in currencies
+        },
+    }
 
 
 def build_finance_and_oversight_actions(
@@ -348,47 +401,49 @@ def build_finance_and_oversight_actions(
     clk: Clock = clock or SystemClock()
     idg: IdGenerator = ids or UuidIdGenerator()
     return [
-        ActionSpec(
+        typed_action(
+            LedgerAccountsArgs,
+            functools.partial(_ledger_accounts, state=state, clk=clk, idg=idg),
             descriptor=ActionDescriptor(
                 "ledger.accounts",
                 "ledger",
                 "List ledger accounts with derived balances, or create an account.",
-                {"type": "object", "properties": {"mode": {"type": "string"}}},
+                {},
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(_ledger_accounts, state=state, clk=clk, idg=idg),
         ),
-        ActionSpec(
+        typed_action(
+            LedgerPostArgs,
+            functools.partial(_ledger_post, state=state, clk=clk, idg=idg, transport=transport),
             descriptor=ActionDescriptor(
                 "ledger.post",
                 "ledger",
                 "Post/pending double-entry transaction, finalize/void hold, or reverse.",
-                {"type": "object", "properties": {"mode": {"type": "string"}}},
+                {},
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(
-                _ledger_post, state=state, clk=clk, idg=idg, transport=transport
-            ),
         ),
-        ActionSpec(
+        typed_action(
+            LedgerTransactionsArgs,
+            functools.partial(_ledger_transactions, state=state),
             descriptor=ActionDescriptor(
                 "ledger.transactions",
                 "ledger",
                 "List ledger transactions with cursor pagination.",
-                {"type": "object", "properties": {"status": {"type": "string"}}},
+                {},
             ),
-            handler=functools.partial(_ledger_transactions, state=state),
         ),
-        ActionSpec(
+        typed_action(
+            LedgerReportArgs,
+            functools.partial(_ledger_report, state=state),
             descriptor=ActionDescriptor(
                 "ledger.report",
                 "ledger",
-                "Generate trial_balance or income_statement from immutable entries.",
-                {"type": "object", "properties": {"kind": {"type": "string"}}},
+                "Generate live Trial Balance or Income Statement from ledger entries.",
+                {},
             ),
-            handler=functools.partial(_ledger_report, state=state),
         ),
         *build_oversight_actions(state=state),
     ]

@@ -31,7 +31,11 @@ from sourdough.foundation.contracts.connector import (
     ReconcileStillPending,
     ReconcileUnsupported,
 )
-from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    ExternalTransportError,
+    UnauthorizedError,
+    ValidationFailedError,
+)
 
 
 class OutboundJsonAction(BaseModel):
@@ -168,10 +172,13 @@ class HttpWebhookAdapter:
                 json_body=dict(request.args) if spec.method == "POST" else None,
                 timeout_seconds=request.timeout_seconds,
             )
-        except TimeoutError as exc:
-            return InvokeUnknown(message=f"HTTP request timed out: {exc}")
+        except (TimeoutError, ExternalTransportError) as exc:
+            return InvokeUnknown(message=f"HTTP transport error: {exc}")
         if 200 <= resp.status_code < 300:
-            body: Any = json.loads(resp.body.decode("utf-8")) if resp.body else {}
+            try:
+                body: Any = json.loads(resp.body.decode("utf-8")) if resp.body else {}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return InvokeUnknown(message=f"Malformed 2xx JSON response: {exc}")
             data = body if isinstance(body, dict) else {"value": body}
             ext_ref = data.get("external_ref") or data.get("order_id") or data.get("id")
             return InvokeSucceeded(
@@ -200,7 +207,7 @@ class HttpWebhookAdapter:
             auth.apply_outbound_headers(headers)
         try:
             resp = await http.request("GET", url, headers=headers, timeout_seconds=10.0)
-        except TimeoutError:
+        except TimeoutError, ExternalTransportError:
             return ReconcileStillPending()
         return _parse_reconcile_body(resp.status_code, resp.body)
 

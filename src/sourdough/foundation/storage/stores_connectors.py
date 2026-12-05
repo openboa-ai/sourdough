@@ -197,10 +197,13 @@ class SqlConnectorStore:
         external_ref_id: str | None = None,
         receipt_redacted_json: str | None = None,
         error_code: str | None = None,
-    ) -> None:
-        self._conn.execute(
+    ) -> bool:
+        res = self._conn.execute(
             sa.update(connector_outbox_table)
-            .where(connector_outbox_table.c.outbox_id == outbox_id)
+            .where(
+                connector_outbox_table.c.outbox_id == outbox_id,
+                connector_outbox_table.c.state.notin_(["succeeded", "failed"]),
+            )
             .values(
                 state=state,
                 updated_at_ns=updated_at_ns,
@@ -209,6 +212,7 @@ class SqlConnectorStore:
                 error_code=error_code,
             )
         )
+        return bool(res.rowcount)
 
     def list_outbox(
         self, *, states: Sequence[OutboxState] | None = None, limit: int = 50

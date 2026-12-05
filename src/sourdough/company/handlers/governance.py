@@ -1,21 +1,22 @@
-"""6 workflow-consolidated agent.* and policy.* Core actions."""
+"""6 workflow-consolidated agent.* and policy.* Core actions (REQ-REF-06)."""
 
 from __future__ import annotations
 
 import contextlib
 import functools
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import Field, StrictInt, model_validator
 
 from sourdough.company.access import PolicyService
 from sourdough.company.agents import AgentService, HireAgentInput
 from sourdough.company.handlers.common import (
+    ActionArgsModel,
     ActionSpec,
-    optional_int,
-    optional_str,
+    NonEmptyStr,
     paginate_items,
-    require_str,
-    str_tuple,
+    typed_action,
 )
 from sourdough.company.handlers.policies import build_policy_actions
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -23,7 +24,77 @@ from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescri
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AgentRecord, AgentStatus
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.foundation.errors import DomainRefused
+
+_IMMUTABLE_AGENT_KEYS = ("name", "display_name", "avatar", "avatar_type", "avatar_color")
+
+
+class AgentListArgs(ActionArgsModel):
+    status: AgentStatus | None = None
+    cursor: str | None = None
+    limit: StrictInt | None = None
+
+
+class AvatarArg(ActionArgsModel):
+    type: str | None = None
+    color: str | None = None
+
+
+class AgentHireArgs(ActionArgsModel):
+    agent_id: NonEmptyStr = Field(description="Immutable slug matching ^[a-z][a-z0-9_-]{1,47}$.")
+    name: str | None = Field(
+        default=None, description="Optional immutable unique display name (omit to auto-assign)."
+    )
+    display_name: str | None = None
+    role: str = Field(default="", description="Descriptive mutable role title (not an auth key).")
+    mission: str = Field(default="", description="Layer 1 standing mission statement.")
+    execution_profile_ref: str = Field(
+        default="default", description="Compute profile preset in config.json."
+    )
+    grant_policy_ids: tuple[str, ...] = Field(
+        default=(), description="Policy IDs or exact names (from policy.list) to grant."
+    )
+    boundary_policy_ids: tuple[str, ...] = Field(
+        default=(),
+        description="Permissions Boundary policy IDs or exact names (required for non-Board).",
+    )
+    resource_scope: str = Field(
+        default="*",
+        description="Core OS resource scope (default '*' for standard employees).",
+    )
+    avatar: AvatarArg | None = Field(
+        default=None, description="Optional explicit neutral avatar (omit to auto-allocate)."
+    )
+    avatar_type: str | None = None
+    avatar_color: str | None = None
+
+
+class AgentUpdateArgs(ActionArgsModel):
+    agent_id: NonEmptyStr
+    mode: Literal["update", "retire"] = "update"
+    role: str | None = Field(default=None, description="Updated descriptive role title.")
+    mission: str | None = Field(default=None, description="Updated standing mission.")
+    execution_profile_ref: str | None = Field(
+        default=None, description="Same-provider execution profile ref."
+    )
+    reason: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_immutable_identity_fields(cls, raw: Any) -> Any:
+        if isinstance(raw, Mapping):
+            aid = str(raw.get("agent_id") or "")
+            for forbidden in _IMMUTABLE_AGENT_KEYS:
+                if forbidden in raw and raw[forbidden] is not None:
+                    raise DomainRefused(
+                        f"Cannot mutate immutable identity field '{forbidden}' "
+                        f"on agent '{aid}' (ADR-40).",
+                        hint=(
+                            "Update 'role', 'mission', or same-provider "
+                            "'execution_profile_ref' instead."
+                        ),
+                    )
+        return raw
 
 
 def _serialize_agent(a: AgentRecord) -> dict[str, Any]:
@@ -40,17 +111,6 @@ def _serialize_agent(a: AgentRecord) -> dict[str, Any]:
         "execution_profile_ref": a.execution_profile_ref,
         "status": a.status,
     }
-
-
-def _parse_avatar_arg(args: Mapping[str, Any]) -> tuple[str | None, str | None]:
-    raw_av = args.get("avatar")
-    if raw_av is not None:
-        if not isinstance(raw_av, Mapping):
-            raise ValidationFailedError("'avatar' must be an object with 'type' and 'color'.")
-        av_t = str(raw_av.get("type") or "").strip() or None
-        av_c = str(raw_av.get("color") or "").strip() or None
-        return av_t, av_c
-    return optional_str(args, "avatar_type"), optional_str(args, "avatar_color")
 
 
 async def _emit_agent_event(
@@ -81,43 +141,45 @@ async def _emit_agent_event(
         )
 
 
-async def _agent_list(req: ActionCallRequest, *, agents: AgentService) -> Mapping[str, Any]:
-    raw_st = optional_str(req.args, "status")
-    if raw_st is not None and raw_st not in {"active", "retired"}:
-        raise ValidationFailedError(f"Invalid agent status '{raw_st}'.")
-    st_val: AgentStatus | None = raw_st  # type: ignore[assignment]
-    rows = agents.list(status=st_val)
-    page, nxt = paginate_items(
-        rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
-    return {
-        "agents": [_serialize_agent(a) for a in page],
-        "next_cursor": nxt,
-    }
+async def _agent_list(
+    req: ActionCallRequest, args: AgentListArgs, *, agents: AgentService
+) -> Mapping[str, Any]:
+    del req
+    rows = agents.list(status=args.status)
+    page, nxt = paginate_items(rows, cursor=args.cursor, limit=args.limit)
+    return {"agents": [_serialize_agent(a) for a in page], "next_cursor": nxt}
 
 
 async def _agent_hire(
-    req: ActionCallRequest, *, agents: AgentService, transport: EventTransport | None
+    req: ActionCallRequest,
+    args: AgentHireArgs,
+    *,
+    agents: AgentService,
+    transport: EventTransport | None,
 ) -> Mapping[str, Any]:
-    aid = require_str(req.args, "agent_id")
-    prof = optional_str(req.args, "execution_profile_ref") or "default"
+    prof = args.execution_profile_ref.strip() or "default"
     if req.dry_run:
-        return {"dry_run": True, "agent_id": aid, "execution_profile_ref": prof}
-    av_type, av_color = _parse_avatar_arg(req.args)
+        return {"dry_run": True, "agent_id": args.agent_id, "execution_profile_ref": prof}
+    av_type = (
+        (args.avatar.type or "").strip() or None if args.avatar is not None else args.avatar_type
+    )
+    av_color = (
+        (args.avatar.color or "").strip() or None if args.avatar is not None else args.avatar_color
+    )
     hired = agents.hire(
         HireAgentInput(
-            agent_id=aid,
-            name=optional_str(req.args, "name"),
-            display_name=optional_str(req.args, "display_name"),
-            role=optional_str(req.args, "role") or "",
+            agent_id=args.agent_id,
+            name=args.name,
+            display_name=args.display_name,
+            role=args.role,
             avatar_type=av_type,
             avatar_color=av_color,
-            mission=optional_str(req.args, "mission") or "",
+            mission=args.mission,
             execution_profile_ref=prof,
             actor_id=req.actor_id,
-            grant_policy_ids=str_tuple(req.args, "grant_policy_ids"),
-            boundary_policy_ids=str_tuple(req.args, "boundary_policy_ids"),
-            resource_scope=optional_str(req.args, "resource_scope") or "*",
+            grant_policy_ids=args.grant_policy_ids,
+            boundary_policy_ids=args.boundary_policy_ids,
+            resource_scope=args.resource_scope or "*",
         )
     )
     await _emit_agent_event(
@@ -138,25 +200,16 @@ async def _agent_hire(
 
 async def _agent_update(
     req: ActionCallRequest,
+    args: AgentUpdateArgs,
     *,
     state: StateStore,
     agents: AgentService,
     transport: EventTransport | None,
 ) -> Mapping[str, Any]:
-    aid = require_str(req.args, "agent_id")
-    mode = optional_str(req.args, "mode") or "update"
-    immutable_keys = ("name", "display_name", "avatar", "avatar_type", "avatar_color")
-    for forbidden in immutable_keys:
-        if forbidden in req.args and req.args[forbidden] is not None:
-            raise DomainRefused(
-                f"Cannot mutate immutable identity field '{forbidden}' on agent '{aid}' (ADR-40).",
-                hint="Update 'role', 'mission', or same-provider 'execution_profile_ref' instead.",
-            )
     if req.dry_run:
-        return {"dry_run": True, "agent_id": aid, "mode": mode}
-    if mode == "retire":
-        reason = optional_str(req.args, "reason") or ""
-        retired = agents.retire(aid, actor_id=req.actor_id, reason=reason)
+        return {"dry_run": True, "agent_id": args.agent_id, "mode": args.mode}
+    if args.mode == "retire":
+        retired = agents.retire(args.agent_id, actor_id=req.actor_id, reason=args.reason)
         with state.begin_read() as ro:
             orphaned_ids = [
                 w.work_id
@@ -175,7 +228,7 @@ async def _agent_update(
             agent_id=retired.agent_id,
             payload={
                 "agent_id": retired.agent_id,
-                "reason": reason,
+                "reason": args.reason,
                 "fencing_token": retired.fencing_token,
                 "orphaned_work_ids": orphaned_ids,
             },
@@ -187,16 +240,16 @@ async def _agent_update(
             "fencing_token": retired.fencing_token,
             "orphaned_work_ids": orphaned_ids,
         }
-    mission = optional_str(req.args, "mission")
-    role = optional_str(req.args, "role")
     updated = agents.update(
-        aid,
-        execution_profile_ref=optional_str(req.args, "execution_profile_ref"),
-        mission=mission,
-        role=role,
+        args.agent_id,
+        execution_profile_ref=args.execution_profile_ref,
+        mission=args.mission,
+        role=args.role,
         actor_id=req.actor_id,
     )
-    targets: tuple[str, ...] = ("ceo",) if mission is not None and updated.agent_id != "ceo" else ()
+    targets: tuple[str, ...] = (
+        ("ceo",) if args.mission is not None and updated.agent_id != "ceo" else ()
+    )
     await _emit_agent_event(
         transport,
         topic="agent.updated",
@@ -206,7 +259,7 @@ async def _agent_update(
             "agent_id": updated.agent_id,
             "role": updated.role,
             "execution_profile_ref": updated.execution_profile_ref,
-            "mission_updated": mission is not None,
+            "mission_updated": args.mission is not None,
         },
         target_ids=targets,
     )
@@ -226,37 +279,38 @@ def build_governance_actions(
     clk: Clock = clock or SystemClock()
     idg: IdGenerator = ids or UuidIdGenerator()
     return [
-        ActionSpec(
+        typed_action(
+            AgentListArgs,
+            functools.partial(_agent_list, agents=agents),
             descriptor=ActionDescriptor(
                 name="agent.list",
                 namespace="agent",
                 summary="List autonomous employees with profile & status.",
-                input_schema={"type": "object", "properties": {"status": {"type": "string"}}},
+                input_schema={},
             ),
-            handler=functools.partial(_agent_list, agents=agents),
         ),
-        ActionSpec(
+        typed_action(
+            AgentHireArgs,
+            functools.partial(_agent_hire, agents=agents, transport=transport),
             descriptor=ActionDescriptor(
                 name="agent.hire",
                 namespace="agent",
                 summary="Hire an employee with immutable (adapter, provider) & boundary checks.",
-                input_schema={"type": "object", "required": ["agent_id"]},
+                input_schema={},
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(_agent_hire, agents=agents, transport=transport),
         ),
-        ActionSpec(
+        typed_action(
+            AgentUpdateArgs,
+            functools.partial(_agent_update, state=state, agents=agents, transport=transport),
             descriptor=ActionDescriptor(
                 name="agent.update",
                 namespace="agent",
                 summary="Update same-provider profile/mission or retire an employee.",
-                input_schema={"type": "object", "required": ["agent_id"]},
+                input_schema={},
                 mutating=True,
                 supports_dry_run=True,
-            ),
-            handler=functools.partial(
-                _agent_update, state=state, agents=agents, transport=transport
             ),
         ),
         *build_policy_actions(

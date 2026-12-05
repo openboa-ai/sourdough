@@ -9,7 +9,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
-from sourdough.runtime.proxy.admin import AdminIngressDeps, problem_response
+from sourdough.runtime.proxy.admin import (
+    AdminIngressDeps,
+    extract_admin_actor,
+    problem_response,
+)
 
 
 def _parse_int_query(request: Request, name: str, default: int) -> int:
@@ -78,7 +82,7 @@ async def handle_repo_agent_rollback(request: Request, deps: AdminIngressDeps) -
         if not isinstance(body, dict) or not isinstance(body.get("target_sha"), str):
             raise ValidationFailedError("Rollback requires JSON object with string 'target_sha'.")
         agent_id = str(request.path_params["agent_id"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.admin_audit.rollback_agent_repo(
             agent_id,
             target_sha=body["target_sha"],
@@ -135,7 +139,7 @@ async def handle_agent_steer(request: Request, deps: AdminIngressDeps) -> JSONRe
                 "Steer requires JSON object with string 'mode' and 'message'."
             )
         agent_id = str(request.path_params["agent_id"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.admin_audit.steer_agent(
             agent_id,
             mode=body["mode"],

@@ -36,7 +36,13 @@ from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    normalize_agent_id,
+)
 from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
@@ -143,7 +149,13 @@ class CompanyAdminProductionOps:
         with self._deps.state.begin_read() as ro:
             agents = ro.agents.list()
             work_items = ro.collab.list_work_items(limit=5000)
-            board_elicitations = ro.collab.list_open_elicitations(target_id="board:owner")
+            board_elicitations = list(
+                {
+                    e.entry_id: e
+                    for aid in (cfg.company.admin_ids or ("board:owner",))
+                    for e in ro.collab.list_open_elicitations(target_id=aid)
+                }.values()
+            )
             shifts = ro.scheduler.list_shifts(limit=500)
             dead_letters = ro.scheduler.list_inbox_items(state="dead_letter", limit=500)
             unknown_outbox = ro.connectors.list_outbox(states=("outcome_unknown",), limit=500)
@@ -299,7 +311,7 @@ class CompanyAdminProductionOps:
         if raw_branch in branches:
             return raw_branch
         if raw_branch.startswith("work/") and assignee_id:
-            clean_aid = assignee_id.removeprefix("agent:")
+            clean_aid = normalize_agent_id(assignee_id)
             scoped = f"work/{clean_aid}/{raw_branch.removeprefix('work/')}"
             if scoped in branches:
                 return scoped
@@ -465,15 +477,15 @@ class CompanyAdminProductionOps:
         return start_oauth_flow(self._deps.connectors, self._oauth_states, name, clock=self._clock)
 
     async def callback_connector_oauth(
-        self, name: str, *, code: str, state: str
+        self, name: str, *, code: str, state: str, actor_id: str = "board:owner"
     ) -> Mapping[str, Any]:
         return finish_oauth_callback(
-            self._deps.connectors,
+            self._recovery_ctx(),
             self._oauth_states,
             name,
             code=code,
             state_param=state,
-            record_audit=self._record_audit,
+            actor_id=actor_id,
         )
 
 

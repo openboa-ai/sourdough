@@ -542,7 +542,14 @@ def test_connector_patch_oauth_and_outbox_resolve(tmp_path: pathlib.Path) -> Non
             cb = client.get(
                 f"/v1/admin/connectors/crm/oauth/callback?code=a&state={started['state']}"
             )
-            assert cb.status_code == 200 and cb.json()["connected"] is True
+            # REQ-REF-08: PKCE state verified, but unconfigured token exchange fails closed (409).
+            assert cb.status_code == 409
+            assert cb.json()["code"] == "precondition_failed"
+            # Replay of already-consumed OAuth state fails with 422.
+            replay_cb = client.get(
+                f"/v1/admin/connectors/crm/oauth/callback?code=a&state={started['state']}"
+            )
+            assert replay_cb.status_code == 422
 
             with rt.state.begin_write() as uow:
                 uow.connectors.prepare_outbox(

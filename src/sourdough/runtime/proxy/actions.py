@@ -143,9 +143,13 @@ async def handle_call_action(
             raise ValidationFailedError("Request body must be valid JSON.") from None
         if not isinstance(body, dict) or not isinstance(body.get("action"), str):
             raise ValidationFailedError("Request body must include string 'action'.")
-        args = body.get("args") or {}
+        raw_args = body.get("args")
+        args: Any = {} if raw_args is None else raw_args
         if not isinstance(args, dict):
             raise ValidationFailedError("'args' must be a JSON object.")
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise ValidationFailedError("'dry_run' must be a boolean.")
 
         result = await dispatcher.call_action(
             ActionCallRequest(
@@ -157,7 +161,7 @@ async def handle_call_action(
                 idempotency_key=(
                     str(body["idempotency_key"]) if body.get("idempotency_key") else None
                 ),
-                dry_run=bool(body.get("dry_run", False)),
+                dry_run=dry_run,
                 trace_id=current_trace_id(),
                 trigger_loop_depth=principal.trigger_loop_depth,
                 correlation_id=principal.correlation_id,

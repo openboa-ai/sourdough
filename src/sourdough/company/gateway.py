@@ -99,13 +99,11 @@ def _extract_agent_id(actor_id: str) -> str | None:
     return actor_id.removeprefix("agent:") if actor_id.startswith("agent:") else None
 
 
-def _is_board_actor(actor_id: str) -> bool:
-    return actor_id == "board" or actor_id.startswith("board:")
-
-
-def _is_board_read_only_call(request: ActionCallRequest, spec: ActionSpec | None) -> bool:
+def _is_board_read_only_call(
+    request: ActionCallRequest, spec: ActionSpec | None, *, is_board: bool
+) -> bool:
     """Permit non-mutating Core reads for Board actors during Operational Pause (REQ-UI-01)."""
-    if not _is_board_actor(request.actor_id) or spec is None:
+    if not is_board or spec is None:
         return False
     if not spec.descriptor.mutating:
         return True
@@ -305,7 +303,9 @@ class ActionGateway:
             agent_id=_extract_agent_id(request.actor_id),
             connector_name=conn_name,
         )
-        if paused is not None and not _is_board_read_only_call(request, spec):
+        if paused is not None and not _is_board_read_only_call(
+            request, spec, is_board=self._policies.is_board_actor(request.actor_id)
+        ):
             self._action_recorder.record(
                 request.shift_id,
                 ShiftActionTrace(

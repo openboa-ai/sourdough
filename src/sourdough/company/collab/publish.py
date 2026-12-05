@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -17,7 +17,13 @@ from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import PublishRequest, RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import WorkItemRecord, WorkStatus
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    is_board_principal,
+)
 from sourdough.foundation.errors import (
     NotFoundError,
     PolicyDeniedError,
@@ -56,6 +62,7 @@ def _enforce_independent_reviewer_sod(
     actor_id: str,
     is_board: bool,
     associated: list[WorkItemRecord],
+    admin_ids: Sequence[str] | None = None,
 ) -> None:
     """Fail-closed Separation of Duties across EVERY non-cancelled WorkItem linked to branch."""
     if is_board:
@@ -76,11 +83,7 @@ def _enforce_independent_reviewer_sod(
                 f"(designated reviewer: '{reviewer_raw}').",
                 hint=f"Request '{reviewer_raw}' or Board to run company.publish(mode='merge').",
             )
-        if (
-            reviewer_raw.startswith("board:")
-            or reviewer_raw == "board"
-            or actor_norm != reviewer_norm
-        ):
+        if is_board_principal(reviewer_raw, admin_ids) or actor_norm != reviewer_norm:
             raise PolicyDeniedError(
                 f"Only designated reviewer '{reviewer_raw}' or Board may merge branch '{branch}' "
                 f"for work item '{item.work_id}'.",
@@ -179,6 +182,7 @@ class PublishCoordinator:
             actor_id=req.actor_id,
             is_board=is_board,
             associated=associated,
+            admin_ids=cfg.company.admin_ids,
         )
         return target, associated
 

@@ -9,7 +9,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from sourdough.foundation.errors import SourdoughError, ValidationFailedError
-from sourdough.runtime.proxy.admin import AdminIngressDeps, problem_response
+from sourdough.runtime.proxy.admin import (
+    AdminIngressDeps,
+    extract_admin_actor,
+    problem_response,
+)
 
 
 async def handle_list_connector_catalog(request: Request, deps: AdminIngressDeps) -> JSONResponse:
@@ -37,7 +41,7 @@ async def handle_register_connector(request: Request, deps: AdminIngressDeps) ->
         body: Any = json.loads((await request.body()).decode("utf-8"))
         if not isinstance(body, dict):
             raise ValidationFailedError("Connector registration requires a JSON object.")
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.connector_admin.register_connector(body, actor_id=actor)
         return JSONResponse(dict(res), status_code=201)
     except UnicodeDecodeError, json.JSONDecodeError:
@@ -51,7 +55,7 @@ async def handle_sync_connector(request: Request, deps: AdminIngressDeps) -> JSO
         return JSONResponse({"detail": "Connector admin not enabled."}, status_code=404)
     try:
         name = str(request.path_params["name"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.connector_admin.sync_connector(name, actor_id=actor)))
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -87,7 +91,7 @@ async def handle_reconcile_connector(request: Request, deps: AdminIngressDeps) -
                 "Reconcile requires JSON object with string 'idempotency_key'."
             )
         name = str(request.path_params["name"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.connector_admin.reconcile_connector(
             name, idempotency_key=body["idempotency_key"], actor_id=actor
         )

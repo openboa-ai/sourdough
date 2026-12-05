@@ -5,6 +5,7 @@ from __future__ import annotations
 import pathlib
 from typing import Literal
 
+import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
@@ -19,6 +20,7 @@ from sourdough.foundation.contracts.state_models import (
     LedgerTransactionRecord,
     ShiftRecord,
 )
+from sourdough.foundation.errors import ValidationFailedError
 from sourdough.foundation.storage import SqlStateStore
 
 
@@ -134,6 +136,10 @@ def test_ledger_service_billing_mode_separation_and_external_settlement(
         assert tx1.tx_id == tx2.tx_id
         assert tx1.idempotency_key == "ext:stripe:settle_001"
         assert ledger.verify_conservation() == {"USD": (13_500_000, 13_500_000)}
+
+        # 4. Invalid settlement payload raises ValidationFailedError (not raw ValidationError).
+        with pytest.raises(ValidationFailedError):
+            ledger.post_external_settlement("stripe", {"kind": "invalid"}, actor_id="agent:finance")
     finally:
         state.close()
 

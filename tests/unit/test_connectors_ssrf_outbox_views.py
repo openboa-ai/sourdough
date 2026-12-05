@@ -40,9 +40,12 @@ from sourdough.foundation.contracts.connector import (
 )
 from sourdough.foundation.contracts.proxy import ActionCallRequest
 from sourdough.foundation.errors import (
+    ExternalTransportError,
     OutcomeUnknownError,
     PolicyDeniedError,
     PreconditionFailedError,
+    SchemaDriftError,
+    ValidationFailedError,
 )
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.runtime.secrets import EnvSecretStore
@@ -319,5 +322,297 @@ async def test_bounded_view_cache_ttl_lru_and_stale_while_error(tmp_path: pathli
         view = await svc.fetch_view("demo", "summary", params={})
         assert view["layout"] == "metrics"
         assert view["data"]["items"][0]["value"] == 42
+    finally:
+        state.close()
+
+
+async def test_wave2_ssrf_http_client_normalizes_timeout_and_transport_errors() -> None:
+    """REQ-REF-07: PinnedSsrfHttpClient normalizes TimeoutException & ConnectError."""
+    policy = SsrfPolicy(allowed_hosts=("api.vendor.test",))
+    c_to = PinnedSsrfHttpClient(
+        policy,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ReadTimeout("slow"))),
+    )
+    with pytest.raises(TimeoutError):
+        await c_to.request("POST", "https://api.vendor.test/charge")
+
+    c_net = PinnedSsrfHttpClient(
+        policy,
+        resolver=lambda _h, _p: ["93.184.216.34"],
+        transport=httpx.MockTransport(lambda req: (_ for _ in ()).throw(httpx.ConnectError("rst"))),
+    )
+    with pytest.raises(ExternalTransportError):
+        await c_net.request("POST", "https://api.vendor.test/charge")
+
+
+async def test_wave2_outbox_unknown_terminal_guard_and_strict_policy(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-07: Transport/JSON errors -> outcome_unknown; terminal guard; strict call_policy."""
+    mode = {"behavior": "connect_err"}
+
+    def _flaky_vendor(req: httpx.Request) -> httpx.Response:
+        if mode["behavior"] == "connect_err":
+            raise httpx.ConnectError("connection reset mid-flight")
+        if mode["behavior"] == "bad_json":
+            return httpx.Response(200, content=b"{not-valid-json")
+        return httpx.Response(200, json={"id": "ok-1"})
+
+    state = SqlStateStore.from_data_dir(tmp_path / "w2db")
+    svc = ConnectorService(
+        state=state,
+        secrets=EnvSecretStore(prefix="W2_", environ={}),
+        transport=FakeEventTransport(),
+        adapters={"http_webhook": HttpWebhookAdapter()},
+        hooks=ConnectorServiceHooks(
+            dns_resolver=lambda _h, _p: ["93.184.216.34"],
+            http_transport=httpx.MockTransport(_flaky_vendor),
+        ),
+    )
+    try:
+        for bad_pol in ({"allowed_host": ["x"]}, {"allow_http": "false"}):
+            with pytest.raises(ValidationFailedError):
+                svc.register_connector(
+                    RegisterConnectorInput("bad", "http_webhook", "test", {}, call_policy=bad_pol)
+                )
+
+        svc.register_connector(
+            RegisterConnectorInput(
+                name="pay",
+                adapter_type="http_webhook",
+                environment="test",
+                config={
+                    "outbound_actions": {
+                        "charge": {"url": "https://api.vendor.test/charge", "method": "POST"}
+                    }
+                },
+                call_policy={"allowed_hosts": ["api.vendor.test"]},
+            )
+        )
+        await svc.sync_actions("pay")
+
+        for key, beh in (("ik-net", "connect_err"), ("ik-json", "bad_json")):
+            mode["behavior"] = beh
+            with pytest.raises(OutcomeUnknownError):
+                await svc.invoke_connector_action(
+                    ActionCallRequest("agent:ceo", "connector.pay.charge", {}, idempotency_key=key)
+                )
+            with state.begin_read() as ro:
+                ob = ro.connectors.get_outbox_by_key(key)
+                assert ob is not None and ob.state == "outcome_unknown"
+
+        mode["behavior"] = "ok"
+        res = await svc.invoke_connector_action(
+            ActionCallRequest("agent:ceo", "connector.pay.charge", {}, idempotency_key="ik-ok")
+        )
+        ob_id = str(res["outbox_id"])
+        with state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob_id, state="failed", updated_at_ns=999, error_code="x"
+            )
+            uow.commit()
+        with state.begin_read() as ro:
+            ob_ok = ro.connectors.get_outbox(ob_id)
+            assert ob_ok is not None and ob_ok.state == "succeeded"
+
+        assert "pay" in svc._cached_actions
+        patched = svc.patch_connector("pay", {"status": "disabled"})
+        assert patched.status == "disabled" and "pay" not in svc._cached_actions
+    finally:
+        state.close()
+
+
+async def test_wave2_patch_connector_atomic_reject_and_view_cache_invalidation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-07: Invalid patch rolls back atomically; valid patch invalidates view cache."""
+    calls = {"n": 0}
+
+    class _CountingViewAdapter(_DemoViewAdapter):
+        adapter_type = "view_cnt"
+
+        async def fetch_view(
+            self,
+            config: BaseModel,
+            view_id: str,
+            params: Mapping[str, Any],
+            *,
+            http: HttpClient,
+            auth: AuthContext | None,
+        ) -> Mapping[str, Any]:
+            calls["n"] += 1
+            return {"items": [{"label": "Cash", "value": calls["n"]}]}
+
+    state = SqlStateStore.from_data_dir(tmp_path / "patchdb")
+    svc = ConnectorService(
+        state=state,
+        secrets=EnvSecretStore(prefix="P_", environ={}),
+        transport=FakeEventTransport(),
+        adapters={"view_cnt": _CountingViewAdapter(), "http_webhook": HttpWebhookAdapter()},
+    )
+    try:
+        svc.register_connector(
+            RegisterConnectorInput("demo", "view_cnt", "sandbox", {}, call_policy={})
+        )
+        first = await svc.fetch_view("demo", "summary", params={})
+        assert first["data"]["items"][0]["value"] == 1
+
+        # Invalid patches (bad call_policy, unknown key, invalid status) MUST NOT mutate DB.
+        for bad_patch in (
+            {"environment": "live", "call_policy": {"allow_http": "false"}},
+            {"unknown_field": 123},
+            {"status": ""},
+        ):
+            with pytest.raises(ValidationFailedError):
+                svc.patch_connector("demo", bad_patch)
+        assert svc.get_connector("demo").environment == "sandbox"
+        assert svc.get_connector("demo").status == "active"
+
+        # Valid patch invalidates cached views so next fetch_view hits upstream again.
+        svc.patch_connector("demo", {"environment": "test"})
+        second = await svc.fetch_view("demo", "summary", params={})
+        assert second["data"]["items"][0]["value"] == 2
+    finally:
+        state.close()
+
+
+async def test_wave2_outbox_separates_schema_drift_precondition_and_unexpected_errors(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-07: Only SchemaDriftError marks schema_drift; unexpected errors fail closed."""
+    exc_box: dict[str, Exception] = {}
+
+    class _ErrAdapter(_DemoViewAdapter):
+        adapter_type = "err_demo"
+
+        async def list_actions(
+            self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
+        ) -> Sequence[ConnectorActionSpec]:
+            return (
+                ConnectorActionSpec(name="act", summary="test", input_schema={"type": "object"}),
+            )
+
+        async def invoke(
+            self,
+            config: BaseModel,
+            request: ActionInvokeRequest,
+            *,
+            http: HttpClient,
+            auth: AuthContext | None,
+        ) -> InvokeOutcome:
+            raise exc_box["exc"]
+
+    state = SqlStateStore.from_data_dir(tmp_path / "errdb")
+    transport = FakeEventTransport()
+    svc = ConnectorService(
+        state=state,
+        secrets=EnvSecretStore(prefix="E_", environ={}),
+        transport=transport,
+        adapters={"err_demo": _ErrAdapter()},
+    )
+    try:
+        svc.register_connector(RegisterConnectorInput("demo", "err_demo", "test", {}))
+        await svc.sync_actions("demo")
+
+        exc_box["exc"] = PreconditionFailedError("upstream locked")
+        with pytest.raises(PreconditionFailedError):
+            await svc.invoke_connector_action(
+                ActionCallRequest("agent:ceo", "connector.demo.act", {}, idempotency_key="ik-pre")
+            )
+        with state.begin_read() as ro:
+            ob_pre = ro.connectors.get_outbox_by_key("ik-pre")
+            assert ob_pre is not None and ob_pre.state == "failed"
+            assert ob_pre.error_code == "precondition_failed"
+        assert not any(ev.topic == "connector.demo.schema_drift" for ev in transport.events)
+
+        exc_box["exc"] = SchemaDriftError("pin mismatch")
+        with pytest.raises(SchemaDriftError):
+            await svc.invoke_connector_action(
+                ActionCallRequest("agent:ceo", "connector.demo.act", {}, idempotency_key="ik-drift")
+            )
+        with state.begin_read() as ro:
+            ob_drift = ro.connectors.get_outbox_by_key("ik-drift")
+            assert ob_drift is not None and ob_drift.state == "failed"
+            assert ob_drift.error_code == "schema_drift"
+        assert any(ev.topic == "connector.demo.schema_drift" for ev in transport.events)
+
+        exc_box["exc"] = RuntimeError("unexpected decoder crash")
+        with pytest.raises(OutcomeUnknownError):
+            await svc.invoke_connector_action(
+                ActionCallRequest("agent:ceo", "connector.demo.act", {}, idempotency_key="ik-crash")
+            )
+        with state.begin_read() as ro:
+            ob_crash = ro.connectors.get_outbox_by_key("ik-crash")
+            assert ob_crash is not None and ob_crash.state == "outcome_unknown"
+        assert any(ev.topic == "connector.demo.outcome_unknown" for ev in transport.events)
+    finally:
+        state.close()
+
+
+async def test_wave2_outbox_blocks_inflight_reconcile_and_handles_rejected_finalize(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-07: In-flight reconcile rejected (409); rejected finalize fails closed (504)."""
+    import asyncio
+
+    started_ev = asyncio.Event()
+    release_ev = asyncio.Event()
+    race_mark_failed = {"on": False}
+
+    class _SlowAdapter(_DemoViewAdapter):
+        adapter_type = "slow_demo"
+
+        async def list_actions(
+            self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
+        ) -> Sequence[ConnectorActionSpec]:
+            return (
+                ConnectorActionSpec(name="pay", summary="pay", input_schema={"type": "object"}),
+            )
+
+        async def invoke(
+            self,
+            config: BaseModel,
+            request: ActionInvokeRequest,
+            *,
+            http: HttpClient,
+            auth: AuthContext | None,
+        ) -> InvokeOutcome:
+            started_ev.set()
+            await release_ev.wait()
+            if race_mark_failed["on"]:
+                with state.begin_write() as uow:
+                    ob = uow.connectors.get_outbox_by_key(request.idempotency_key or "")
+                    assert ob is not None
+                    uow.connectors.update_outbox_state(
+                        ob.outbox_id, state="failed", updated_at_ns=999, error_code="raced"
+                    )
+                    uow.commit()
+            return InvokeSucceeded(data={"ok": True}, external_ref_id="ext-99")
+
+    state = SqlStateStore.from_data_dir(tmp_path / "inflightdb")
+    svc = ConnectorService(
+        state=state,
+        secrets=EnvSecretStore(prefix="I_", environ={}),
+        transport=FakeEventTransport(),
+        adapters={"slow_demo": _SlowAdapter()},
+    )
+    try:
+        svc.register_connector(RegisterConnectorInput("demo", "slow_demo", "test", {}))
+        await svc.sync_actions("demo")
+
+        task = asyncio.create_task(
+            svc.invoke_connector_action(
+                ActionCallRequest("agent:ceo", "connector.demo.pay", {}, idempotency_key="ik-live")
+            )
+        )
+        await started_ev.wait()
+        with pytest.raises(PreconditionFailedError, match="in flight"):
+            await svc.reconcile_outbox("demo", idempotency_key="ik-live")
+
+        race_mark_failed["on"] = True
+        release_ev.set()
+        with pytest.raises(OutcomeUnknownError, match="already finalized"):
+            await task
     finally:
         state.close()

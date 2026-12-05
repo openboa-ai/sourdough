@@ -11,9 +11,14 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 
 from sourdough.foundation.contracts.connector import HttpResponse
-from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    ExternalTransportError,
+    PolicyDeniedError,
+    ValidationFailedError,
+)
 from sourdough.foundation.telemetry import current_trace_id
 
 DnsResolver = Callable[[str, int], Sequence[str]]
@@ -41,6 +46,35 @@ class SsrfPolicy:
     allow_private_ips: bool = False
     allow_redirects: bool = False
     max_response_bytes: int = 256 * 1024
+
+
+class ConnectorCallPolicyConfig(BaseModel):
+    """Strict validated schema for connector call_policy JSON (REQ-REF-07)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_hosts: tuple[str, ...] = ()
+    allow_http: StrictBool = False
+    allow_private_ips: StrictBool = False
+    allow_redirects: StrictBool = False
+    max_response_bytes: StrictInt = Field(default=256 * 1024, gt=0, le=10 * 1024 * 1024)
+
+    def to_ssrf_policy(self) -> SsrfPolicy:
+        return SsrfPolicy(
+            allowed_hosts=self.allowed_hosts,
+            allow_http=self.allow_http,
+            allow_private_ips=self.allow_private_ips,
+            allow_redirects=self.allow_redirects,
+            max_response_bytes=self.max_response_bytes,
+        )
+
+
+def parse_call_policy(raw: Mapping[str, Any] | None) -> ConnectorCallPolicyConfig:
+    """Validate raw connector call_policy dict strictly; convert ValidationError to 422."""
+    try:
+        return ConnectorCallPolicyConfig.model_validate(dict(raw or {}))
+    except ValidationError as exc:
+        raise ValidationFailedError(f"Invalid connector call_policy: {exc}") from exc
 
 
 def _default_resolve(host: str, port: int) -> list[str]:
@@ -151,19 +185,24 @@ class PinnedSsrfHttpClient:
             if scheme == "https":
                 extensions["sni_hostname"] = host
 
-        async with httpx.AsyncClient(
-            transport=self._transport,
-            follow_redirects=False,
-            timeout=timeout_seconds,
-        ) as client:
-            resp = await client.request(
-                method,
-                target_url,
-                headers=req_headers,
-                json=json_body,
-                content=content,
-                extensions=extensions or None,
-            )
+        try:
+            async with httpx.AsyncClient(
+                transport=self._transport,
+                follow_redirects=False,
+                timeout=timeout_seconds,
+            ) as client:
+                resp = await client.request(
+                    method,
+                    target_url,
+                    headers=req_headers,
+                    json=json_body,
+                    content=content,
+                    extensions=extensions or None,
+                )
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(f"Connector HTTP request timed out: {exc}") from exc
+        except httpx.TransportError as exc:
+            raise ExternalTransportError(f"Connector HTTP transport error: {exc}") from exc
         if 300 <= resp.status_code < 400 and not self._policy.allow_redirects:
             raise PolicyDeniedError(
                 f"HTTP redirect ({resp.status_code}) blocked by SSRF policy (REQ-CEXT-03)."
