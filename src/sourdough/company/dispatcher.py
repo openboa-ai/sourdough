@@ -18,12 +18,15 @@ from sourdough.company.context_vm import (
 from sourdough.company.dispatch_inputs import (
     DispatcherHooks,
     DispatchOutcome,
+    LifecycleEventSpec,
     ShiftBuildParams,
     ShiftTokenMinter,
     build_shift_input,
+    build_wake_context_options,
     classify_shift_exception,
     plan_agent_consolidation,
     resolve_execution_profile,
+    resolve_shift_max_turns,
     retry_backoff_seconds,
 )
 from sourdough.company.events.causal import extract_batch_causal_context
@@ -60,18 +63,6 @@ class _ClaimedShift:
     work_id: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _LifecycleEventSpec:
-    topic: str
-    agent_id: str
-    shift_id: str
-    occurred_at_ns: int
-    payload: dict[str, object]
-    actor_id: str | None = None
-    resource_ref: str | None = None
-    target_ids: tuple[str, ...] = ()
-
-
 class CompanyDispatcher:
     """Transactional Shift FSM: CLAIMED -> PROVISIONING -> RUNNING -> FINALIZING -> SETTLED."""
 
@@ -104,7 +95,7 @@ class CompanyDispatcher:
         """Mark a completed/cancelled work item's session scope for fresh reset on next touch."""
         self._context_vm.mark_work_closed(work_id)
 
-    async def _publish_lifecycle(self, spec: _LifecycleEventSpec) -> None:
+    async def _publish_lifecycle(self, spec: LifecycleEventSpec) -> None:
         if self._transport is None:
             return
         with contextlib.suppress(Exception):
@@ -142,7 +133,6 @@ class CompanyDispatcher:
             agent = uow.agents.get(agent_id)
             if agent is None or agent.status != "active":
                 return None, "agent_inactive"
-            profile = resolve_execution_profile(agent, cfg)
             fencing, batch = uow.scheduler.claim_next_batch(
                 agent_id,
                 shift_id=shift_id,
@@ -153,6 +143,7 @@ class CompanyDispatcher:
             if not batch:
                 return None, "inbox_empty"
             is_cons = any(it.topic == "memory.consolidation_due" for it in batch)
+            profile = resolve_execution_profile(agent, cfg, is_consolidation=is_cons)
             primary_work_id = extract_primary_work_id(batch, is_consolidation=is_cons)
             if primary_work_id and uow.collab.get_work_item(primary_work_id) is None:
                 primary_work_id = None
@@ -202,12 +193,19 @@ class CompanyDispatcher:
         cons_plan: ConsolidationPlan | None = None,
     ) -> ShiftExecutionInput:
         trigger_depth, corr_id, caus_id = extract_batch_causal_context(claimed.batch)
+        max_turns = resolve_shift_max_turns(claimed.batch, cfg)
         wake_ctx = build_wake_context_md(
             self._state,
             claimed.batch,
             repo=self._repo,
             default_branch=cfg.repo.default_branch,
             rollover_handoff_md=claimed.decision.rollover_handoff_md,
+            options=build_wake_context_options(
+                claimed.agent,
+                claimed.decision,
+                is_cons=claimed.is_cons,
+                authorized_actions=authorized_actions,
+            ),
         )
         ttl_ns = cfg.sandbox_proxy.shift_token_ttl_seconds * 1_000_000_000
         token = self._tokens.mint(
@@ -223,6 +221,7 @@ class CompanyDispatcher:
                 trigger_loop_depth=trigger_depth,
                 correlation_id=corr_id,
                 causation_id=caus_id,
+                max_llm_requests=max_turns,
             )
         )
         return build_shift_input(
@@ -246,6 +245,7 @@ class CompanyDispatcher:
                 consolidation_feedback_digest=(
                     cons_plan.feedback_digest_bytes if cons_plan else None
                 ),
+                max_turns=max_turns,
             )
         )
 
@@ -293,7 +293,7 @@ class CompanyDispatcher:
                     cons_plan=cons_plan,
                 )
                 await self._publish_lifecycle(
-                    _LifecycleEventSpec(
+                    LifecycleEventSpec(
                         topic="shift.started",
                         agent_id=agent_id,
                         shift_id=claimed.shift_id,
@@ -367,7 +367,7 @@ class CompanyDispatcher:
                     updated_at_ns=finished_ns,
                 )
             await self._publish_lifecycle(
-                _LifecycleEventSpec(
+                LifecycleEventSpec(
                     topic="agent.consolidation_flagged",
                     agent_id=agent_id,
                     shift_id=shift_id,
@@ -443,7 +443,7 @@ class CompanyDispatcher:
             )
             uow.commit()
         await self._publish_lifecycle(
-            _LifecycleEventSpec(
+            LifecycleEventSpec(
                 topic="shift.finished",
                 agent_id=agent_id,
                 shift_id=shift_id,
@@ -477,7 +477,7 @@ class CompanyDispatcher:
         ):
             conflict_targets = tuple(dict.fromkeys((agent_id, "ceo")))
             await self._publish_lifecycle(
-                _LifecycleEventSpec(
+                LifecycleEventSpec(
                     topic="agent.sync_conflict",
                     agent_id=agent_id,
                     shift_id=shift_id,

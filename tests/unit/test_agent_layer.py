@@ -92,7 +92,10 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl2() -> None
         warm_preps = adapter.build_prepare_requests(shift, warm_sandbox=True)
         assert "sessions" in warm_preps[0].argv and "ensure" in warm_preps[0].argv
         if provider == "openai_codex":
-            assert any("agent-full-access" in req.argv for req in fresh_preps)
+            assert (
+                warm_req.env["INITIAL_AGENT_MODE"] == "agent-full-access"
+                and fresh_preps[0].env["INITIAL_AGENT_MODE"] == "agent-full-access"
+            )
         if provider == "anthropic_claude":
             assert any(".claude" in " ".join(req.argv) for req in fresh_preps)
 

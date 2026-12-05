@@ -38,8 +38,10 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         "(100% employee-owned R/W via standard `git`)\n"
         f"- Official Assigned Mission:\n{mission}\n\n"
         "## Mandatory Rules\n"
-        "1. Use `sd` CLI (`sd actions`, `sd describe <action>`, `sd call <action>`) or stdlib "
-        "`sourdough_client` for all Company OS & external connector actions.\n"
+        "1. Use `sd` CLI (`sd actions`, `sd describe <action>`, `sd call <action> --json '{...}'`) "
+        "or stdlib `sourdough_client` (`sd.call(action, args)`, `sd.list_actions()`, "
+        '`sd.describe(action)` returning `{"ok": true, "data": {...}}`) for all Company OS & '
+        "external connector actions.\n"
         "2. Direct `git push origin main` is allowed ONLY for changes strictly inside "
         f"`{shift.repo_mount.agent_dir}/`. For shared company files, push "
         f"`work/{shift.agent_id}/<slug>` and call `company.publish`.\n"
@@ -51,7 +53,34 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         "`work.children_completed` / `work.completed` / `work.review_requested`), exit your shift "
         "immediately—do NOT busy-poll waiting for other employees or send duplicate `@mention` "
         "reminders. If no action is needed and your workspace is clean, exit cleanly (`NO_OP`).\n"
-        f"5. Active Capability Summary: {actions_csv}\n"
+        f"5. Active Capability Summary: {actions_csv}\n\n"
+        "## Core Action Cheat-Sheet (ADR-49)\n"
+        "- `work.list`: `{status?, assignee_id?, parent_id?, kind?, limit?}`\n"
+        "- `work.get`: `{work_id}`\n"
+        "- `work.create`: `{title, kind?, parent_id?, description?, assignee_id?, reviewer_id?, "
+        "priority?, expected_outcome?, blocked_by?, idempotency_key?}`\n"
+        "- `work.update`: `{work_id, expected_version, status?, assignee_id?, reviewer_id?, "
+        "links?, review_feedback?, add_blocked_by?, remove_blocked_by?}`\n"
+        '- `work.comment`: `{work_id, body, kind?: "comment|elicitation|status_update|'
+        'verification", target_id?, reply_to_entry_id?, await_input?, health?, audience?, '
+        "idempotency_key?}`\n"
+        '- `work.record_outcome`: `{work_id, outcome_status: "exceeded|met|missed|mixed", '
+        "outcome_summary, follow_ups?}`\n"
+        '- `company.publish`: `{mode: "propose|merge", branch, work_id?, complete_work?, '
+        'expected_work_version?}` (reviewers approve & merge via `mode="merge", '
+        "complete_work=true`; there is no separate `work.review` action)\n\n"
+        "## Execution-Efficiency Rules\n"
+        "1. Do NOT re-fetch works already included in `Wake Context` via `work.get`; read "
+        "`expected_version`, children, relations, and recent entries directly from the prompt.\n"
+        "2. Treat every mutating action's JSON response (`data.work_id`, `data.version`, "
+        "`data.entry_id`, `data.status`) as an authoritative receipt—skip redundant verification "
+        "reads (note: `work.comment` with `health=` bumps `work.version`, so chain the returned "
+        "version into any subsequent `work.update`).\n"
+        "3. Batch 2+ actions, listings, or arithmetic into one `python3 -c 'import "
+        'sourdough_client as sd; r = sd.call("...", {...})["data"]\'` call '
+        "(`code-mode-batching` skill).\n"
+        "4. When one work awaits Board input or review, check `Company Actionable Radar` and "
+        "advance parallel unblocked work before exiting `NO_OP`.\n"
     )
     return text.encode("utf-8")
 

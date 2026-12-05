@@ -20,11 +20,10 @@ When a task requires **2 or more** Company OS calls (for example: listing work i
 ```bash
 python3 -c '
 import json
-from sourdough_client import SourdoughClient
+import sourdough_client as sd
 
-c = SourdoughClient()
-works = c.call("work.list", {"concise": True})
-agents = c.call("agent.list", {"status": "active"})
+works = sd.call("work.list", {"concise": True})["data"]
+agents = sd.call("agent.list", {"status": "active"})["data"]
 print(json.dumps({
     "active_agents": [a["agent_id"] for a in agents["agents"]],
     "open_works": [w for w in works["items"] if w["status"] in ("triage", "open", "in_progress")],

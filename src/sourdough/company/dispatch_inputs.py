@@ -9,6 +9,7 @@ from typing import Literal, Protocol
 from urllib.parse import urlparse
 
 from sourdough.company.context_vm import SessionDecision
+from sourdough.company.wake_context import WakeContextOptions
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.execution import (
@@ -53,6 +54,20 @@ class DispatchOutcome:
     shift_id: str | None = None
     result: ShiftExecutionResult | None = None
     reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class LifecycleEventSpec:
+    """Parameters for publishing one lifecycle EventEnvelope from CompanyDispatcher."""
+
+    topic: str
+    agent_id: str
+    shift_id: str
+    occurred_at_ns: int
+    payload: dict[str, object]
+    actor_id: str | None = None
+    resource_ref: str | None = None
+    target_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,18 +122,39 @@ def build_sandbox_policy(config: RuntimeConfig) -> SandboxPolicy:
     )
 
 
-def resolve_execution_profile(agent: AgentRecord, config: RuntimeConfig) -> ExecutionProfileConfig:
-    profile = config.execution_profiles.get(agent.execution_profile_ref)
+def resolve_execution_profile(
+    agent: AgentRecord, config: RuntimeConfig, *, is_consolidation: bool = False
+) -> ExecutionProfileConfig:
+    ref = (
+        config.company.dreaming_profile_ref
+        if (is_consolidation and config.company.dreaming_profile_ref)
+        else agent.execution_profile_ref
+    )
+    profile = config.execution_profiles.get(ref)
     if profile is None:
-        raise DomainRefused(
-            f"ExecutionProfile '{agent.execution_profile_ref}' missing for '{agent.agent_id}'."
-        )
+        raise DomainRefused(f"ExecutionProfile '{ref}' missing for '{agent.agent_id}'.")
     if profile.adapter != agent.adapter or profile.provider != agent.provider:
         raise DomainRefused(
-            f"ExecutionProfile '{agent.execution_profile_ref}' provider mismatch for "
+            f"ExecutionProfile '{ref}' provider mismatch for "
             f"agent '{agent.agent_id}' (immutable {agent.adapter}/{agent.provider}, REQ-AGT-03)."
         )
     return profile
+
+
+def resolve_shift_max_turns(batch: Sequence[InboxItemRecord], config: RuntimeConfig) -> int:
+    """Resolve event-class adaptive turn ceiling capped by max_llm_requests_per_shift (ADR-49)."""
+    limits = config.sandbox.policy.event_turn_limits
+    topics = [item.topic for item in batch]
+    if "memory.consolidation_due" in topics:
+        chosen = int(limits.get("memory.consolidation_due", 14))
+    else:
+        matched = [int(limits[t]) for t in topics if t in limits]
+        chosen = max(matched) if matched else int(limits.get("default", 20))
+    chosen = max(0, chosen)
+    hard_cap = int(config.sandbox.policy.max_llm_requests_per_shift)
+    if hard_cap > 0 and chosen > 0:
+        return min(chosen, hard_cap)
+    return chosen or hard_cap
 
 
 def to_shift_triggers(items: Sequence[InboxItemRecord]) -> tuple[ShiftTriggerEvent, ...]:
@@ -160,6 +196,23 @@ class ShiftBuildParams:
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None
     consolidation_feedback_digest: bytes | None = None
+    max_turns: int = 0
+
+
+def build_wake_context_options(
+    agent: AgentRecord,
+    decision: SessionDecision,
+    *,
+    is_cons: bool,
+    authorized_actions: Sequence[str],
+) -> WakeContextOptions:
+    """Build WakeContextOptions for employee radar & fresh-session MEMORY.md hydration (ADR-49)."""
+    return WakeContextOptions(
+        agent_id=agent.agent_id,
+        agent_dir=agent.agent_dir,
+        hydrate_memory=not is_cons and (decision.reset_session or decision.is_fresh_scope),
+        include_org_radar=agent.agent_id == "ceo" or "agent.hire" in authorized_actions,
+    )
 
 
 def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
@@ -201,6 +254,7 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         consolidation_digest=params.consolidation_digest,
         consolidation_outcomes_digest=params.consolidation_outcomes_digest,
         consolidation_feedback_digest=params.consolidation_feedback_digest,
+        max_turns=params.max_turns,
     )
 
 

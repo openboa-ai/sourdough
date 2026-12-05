@@ -90,6 +90,7 @@ class ShiftExecutionInput:
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None
     consolidation_feedback_digest: bytes | None = None
+    max_turns: int = 0
 
     @property
     def name(self) -> str:

@@ -180,6 +180,12 @@ class LlmProxyService:
             if endpoint is None:
                 raise NotFoundError(f"LLM proxy provider '{provider}' is not configured.")
             limit = self._current_turn_limit()
+            if principal.max_llm_requests > 0:
+                limit = (
+                    min(limit, principal.max_llm_requests)
+                    if limit > 0
+                    else principal.max_llm_requests
+                )
             if not self._tracker.acquire_turn(principal.shift_id, max_requests=limit):
                 return shift_turn_limit_response(shift_id=principal.shift_id, limit=limit)
             subpath = str(request.path_params.get("path", "")).lstrip("/")

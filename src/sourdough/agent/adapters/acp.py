@@ -134,6 +134,9 @@ class AcpAdapter:
             env["OPENAI_BASE_URL"] = f"{base}/v1/llm/openai_codex"
             env["OPENAI_API_KEY"] = shift.shift_token
             env["CODEX_API_KEY"] = shift.shift_token
+            # Plane 2 container already enforces kernel/network isolation; initialize codex-acp
+            # in agent-full-access on both fresh & resumed shifts (zero nested bubblewrap/Guardian).
+            env["INITIAL_AGENT_MODE"] = "agent-full-access"
         elif shift.provider == "anthropic_claude":
             env["ANTHROPIC_BASE_URL"] = f"{base}/v1/llm/anthropic_claude"
             env["ANTHROPIC_AUTH_TOKEN"] = shift.shift_token
@@ -175,28 +178,7 @@ class AcpAdapter:
                 timeout_seconds=30.0,
             )
         ]
-        # Plane 2 container already enforces kernel/network isolation; disable nested codex seccomp
-        # so `sd` CLI can reach Plane 1 :8000 and avoid extra auto-review model calls.
-        if shift.provider == "openai_codex":
-            reqs.append(
-                ExecRequest(
-                    argv=(
-                        "acpx",
-                        "--ttl",
-                        _ACP_IDLE_TTL_SECONDS,
-                        "--approve-all",
-                        target,
-                        "set-mode",
-                        "-s",
-                        scope,
-                        "agent-full-access",
-                    ),
-                    cwd=cwd,
-                    env=env,
-                    timeout_seconds=15.0,
-                )
-            )
-        elif shift.provider == "anthropic_claude":
+        if shift.provider == "anthropic_claude":
             reqs.append(
                 ExecRequest(
                     argv=(
@@ -235,6 +217,8 @@ class AcpAdapter:
             "--model",
             shift.model,
         ]
+        if shift.max_turns > 0:
+            argv.extend(["--max-turns", str(shift.max_turns)])
         if shift.provider == "anthropic_claude":
             argv.extend(["--append-system-prompt", render_layer1_system_md(shift).decode("utf-8")])
         argv.extend([target, "prompt", "-s", scope, "--file", prompt_path])

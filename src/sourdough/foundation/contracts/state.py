@@ -222,6 +222,9 @@ class CollabStore(Protocol):
         limit: int = 50,
         after_entry_id: int | None = None,
     ) -> Sequence[WorkEntryRecord]: ...
+    def list_recent_work_entries(
+        self, work_id: str, *, limit: int = 8
+    ) -> Sequence[WorkEntryRecord]: ...
     def update_work_entry_meta(self, entry_id: int, *, meta_json: str) -> None: ...
     def list_entries_by_kinds(
         self,
