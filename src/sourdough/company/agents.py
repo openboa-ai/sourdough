@@ -59,6 +59,7 @@ class AgentServiceHooks:
 
     repo: RepoStore | None = None
     revoke_agent_tokens: Callable[[str], int] | None = None
+    destroy_agent_sandbox: Callable[[str], int] | None = None
     audit: AuditService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
@@ -74,17 +75,42 @@ def _resolve_profile(config: RuntimeConfig, profile_ref: str) -> ExecutionProfil
     return profile
 
 
-def _default_agent_scaffold(agent_id: str, name: str, role: str = "") -> dict[str, bytes]:
+def _default_agent_scaffold(
+    agent_id: str, name: str, role: str = "", mission: str = ""
+) -> dict[str, bytes]:
     header = f"# {name} (`{agent_id}`)" + (f" — {role}" if role else "")
+    mission_note = mission.strip() or "Deliver CHARTER.md within your authorized policy boundary."
     return {
         f"agents/{agent_id}/AGENTS.md": (
             f"{header} Operating Manual\n\n"
-            "Personal operating playbook owned 100% by this employee.\n"
+            "Personal operating playbook owned 100% by this employee "
+            "(keep <= 200 lines / 16 KiB).\n\n"
+            f"## Role & Mission\n- {mission_note}\n\n"
+            "## Operating Habits\n"
+            "- Inherit and apply company shared skills in `/repo/.agents/skills/` "
+            "(`code-mode-batching`, `work-execution-protocol`, `proactive-operations`, "
+            "`financial-reconciliation`).\n"
+            "- On periodic `work-checkin` wakes, follow `proactive-operations/SKILL.md`: advance "
+            "unblocked work or parallel tracks when blocked on Board; exit `NO_OP` when idle.\n"
+            "- Register any role-specific recurring cadence yourself via `timer.set`.\n"
+            "- Keep durable learnings in `MEMORY.md`, daily observations in `memory/daily/`, "
+            "deep notes in `memory/topics/`, checkpoints in `state/progress.json`, and personal "
+            "reusable workflows in `.agents/skills/`.\n"
         ).encode(),
         f"agents/{agent_id}/MEMORY.md": (
             f"{header} Curated Memory\n\n"
-            "High-signal durable facts & lessons (keep <= 200 lines / 16 KiB).\n"
+            "High-signal durable facts, decisions & verified lessons "
+            "(keep <= 200 lines / 16 KiB).\n\n"
+            "## Facts & Conventions\n\n"
+            "## Verified Lessons\n\n"
+            "## Skill References\n"
         ).encode(),
+        f"agents/{agent_id}/memory/daily/.gitkeep": b"",
+        f"agents/{agent_id}/memory/topics/.gitkeep": b"",
+        f"agents/{agent_id}/state/progress.json": (
+            json.dumps({"schema_version": 1, "active_work_id": None, "notes": []}, indent=2) + "\n"
+        ).encode(),
+        f"agents/{agent_id}/.agents/skills/.gitkeep": b"",
     }
 
 
@@ -97,13 +123,14 @@ def _provision_default_lifecycle(
     now_ns: int,
     ids: IdGenerator,
 ) -> None:
-    """Atomically provision default sync-conflict subscription & staggered consolidation timer."""
+    """Provision scoped sync-conflict sub and universal 2-rhythm timers."""
     uow.scheduler.upsert_subscription(
         EventSubscriptionRecord(
             subscription_id=ids.new_id("sub"),
             agent_id=agent_id,
             label="sync-conflicts",
             topic_pattern="agent.sync_conflict",
+            resource_filter=f"agent:{agent_id}",
             enabled=True,
             assigned_by=actor_id,
             created_at_ns=now_ns,
@@ -113,25 +140,50 @@ def _provision_default_lifecycle(
     existing_labels = {
         t.label for t in uow.scheduler.list_timers(agent_id=agent_id, status="active")
     }
-    if "weekly-consolidation" not in existing_labels:
-        stagger_min = (active_count * 7) % 60
-        cron_expr = f"{stagger_min} 3 * * 0"
-        due_ns = compute_next_cron_ns(cron_expr, "UTC", after_ns=now_ns)
+    if "work-checkin" not in existing_labels:
+        checkin_min = (active_count * 11) % 60
+        checkin_cron = f"{checkin_min} */4 * * *"
+        checkin_due = compute_next_cron_ns(checkin_cron, "UTC", after_ns=now_ns)
         uow.scheduler.upsert_timer(
             TimerRecord(
-                timer_id=f"tmr_cons_{agent_id}",
+                timer_id=f"tmr_checkin_{agent_id}",
                 agent_id=agent_id,
                 kind="recurring",
-                label="weekly-consolidation",
-                due_at_ns=due_ns,
+                label="work-checkin",
+                due_at_ns=checkin_due,
                 timezone="UTC",
-                payload_json=json.dumps({"topic": "memory.consolidation_due"}, sort_keys=True),
+                payload_json=json.dumps(
+                    {"kind": "work_checkin", "skill": "proactive-operations"}, sort_keys=True
+                ),
                 status="active",
                 fire_count=0,
                 created_by=actor_id,
                 created_at_ns=now_ns,
                 updated_at_ns=now_ns,
-                cron_expr=cron_expr,
+                cron_expr=checkin_cron,
+            )
+        )
+    if "dreaming" not in existing_labels:
+        dream_min = (active_count * 7) % 60
+        dream_cron = f"{dream_min} 3 * * *"
+        dream_due = compute_next_cron_ns(dream_cron, "UTC", after_ns=now_ns)
+        uow.scheduler.upsert_timer(
+            TimerRecord(
+                timer_id=f"tmr_dream_{agent_id}",
+                agent_id=agent_id,
+                kind="recurring",
+                label="dreaming",
+                due_at_ns=dream_due,
+                timezone="UTC",
+                payload_json=json.dumps(
+                    {"topic": "memory.consolidation_due", "min_shifts": 3}, sort_keys=True
+                ),
+                status="active",
+                fire_count=0,
+                created_by=actor_id,
+                created_at_ns=now_ns,
+                updated_at_ns=now_ns,
+                cron_expr=dream_cron,
             )
         )
 
@@ -151,6 +203,7 @@ class AgentService:
         self._config_provider = config_provider
         self._repo = h.repo
         self._revoke_agent = h.revoke_agent_tokens
+        self._destroy_sandbox = h.destroy_agent_sandbox
         self._audit = h.audit
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
@@ -320,7 +373,9 @@ class AgentService:
     def _ensure_agent_dir_scaffold(self, agent: AgentRecord) -> None:
         assert self._repo is not None
         self._repo.ensure_repo(
-            initial_files=_default_agent_scaffold(agent.agent_id, agent.name, agent.role)
+            initial_files=_default_agent_scaffold(
+                agent.agent_id, agent.name, agent.role, agent.mission
+            )
         )
 
     def update(
@@ -372,10 +427,25 @@ class AgentService:
             return updated
 
     def retire(self, agent_id: str, *, actor_id: str, reason: str = "") -> AgentRecord:
-        """Retire an employee, bump fencing_token, revoke active ShiftTokens, and audit."""
+        """Retire an employee, cancel timers/inbox, destroy warm sandbox & audit (ADR-46)."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
             retired = uow.agents.retire(agent_id, retired_at_ns=now_ns)
+            cancelled_timers = 0
+            for timer in uow.scheduler.list_timers(agent_id=agent_id, status="active", limit=500):
+                uow.scheduler.update_timer_schedule(
+                    timer.timer_id,
+                    due_at_ns=timer.due_at_ns,
+                    status="cancelled",
+                    fire_count=timer.fire_count,
+                    updated_at_ns=now_ns,
+                )
+                cancelled_timers += 1
+            cancelled_inbox = 0
+            for item in uow.scheduler.list_inbox_items(agent_id=agent_id, limit=500):
+                if item.state in {"queued", "batched"}:
+                    uow.scheduler.cancel_inbox_item(item.item_id, now_ns=now_ns)
+                    cancelled_inbox += 1
             if self._audit is not None:
                 self._audit.record_in_uow(
                     uow,
@@ -385,11 +455,18 @@ class AgentService:
                         resource=f"agent:{agent_id}",
                         outcome="allowed",
                         reason_code="agent_retired",
-                        metadata={"reason": reason, "fencing_token": retired.fencing_token},
+                        metadata={
+                            "reason": reason,
+                            "fencing_token": retired.fencing_token,
+                            "cancelled_timers": cancelled_timers,
+                            "cancelled_inbox": cancelled_inbox,
+                        },
                     ),
                     now_ns=now_ns,
                 )
             uow.commit()
         if self._revoke_agent is not None:
             self._revoke_agent(agent_id)
+        if self._destroy_sandbox is not None:
+            self._destroy_sandbox(agent_id)
         return retired

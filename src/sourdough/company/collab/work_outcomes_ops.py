@@ -122,7 +122,7 @@ def schedule_outcome_review_timer(
     )
 
 
-def _cancel_outcome_review_timers(uow: UnitOfWork, work_id: str, *, now_ns: int) -> None:
+def cancel_outcome_review_timers(uow: UnitOfWork, work_id: str, *, now_ns: int) -> None:
     label = f"outcome-review-{work_id}"
     for timer in uow.scheduler.list_timers(status="active", limit=500):
         if timer.label == label:
@@ -133,6 +133,9 @@ def _cancel_outcome_review_timers(uow: UnitOfWork, work_id: str, *, now_ns: int)
                 fire_count=timer.fire_count,
                 updated_at_ns=now_ns,
             )
+
+
+_cancel_outcome_review_timers = cancel_outcome_review_timers
 
 
 def _validate_outcome_request(

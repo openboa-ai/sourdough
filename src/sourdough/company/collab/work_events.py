@@ -201,7 +201,7 @@ def build_parent_rollup_event(
         event_id=ev_id,
         topic="work.children_completed",
         source="core.collab",
-        actor_id=actor_id,
+        actor_id="system",
         resource_ref=f"work:{parent.work_id}",
         target_ids=(target,) if target else (),
         dedupe_key=f"work-children-done:{parent.work_id}:by:{saved.work_id}",
@@ -214,6 +214,7 @@ def build_parent_rollup_event(
             "parent_id": parent.work_id,
             "parent_title": parent.title,
             "completed_child_id": saved.work_id,
+            "triggered_by_actor": actor_id,
             "child_count": len(active_siblings),
         },
     )

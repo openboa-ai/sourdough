@@ -131,10 +131,20 @@ def build_control_plane(
     policies = PolicyService(
         state=state, config_provider=_cfg_provider, hooks=PolicyServiceHooks(audit=audit)
     )
+    destroy_fn = getattr(sandbox, "destroy_agent_sandbox", None)
     agents = AgentService(
         state=state,
         config_provider=_cfg_provider,
-        hooks=AgentServiceHooks(repo=repo, revoke_agent_tokens=tokens.revoke_agent, audit=audit),
+        hooks=AgentServiceHooks(
+            repo=repo,
+            revoke_agent_tokens=tokens.revoke_agent,
+            destroy_agent_sandbox=(
+                (lambda aid: destroy_fn(_cfg_provider().instance_id, aid))
+                if callable(destroy_fn)
+                else None
+            ),
+            audit=audit,
+        ),
     )
     event_router = EventRouter(
         state=state,

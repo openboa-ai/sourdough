@@ -27,6 +27,7 @@ from sourdough.foundation.storage.stores_work import (
     insert_work_entry,
     query_entries_by_kinds,
     query_entry_replies,
+    query_feedback_for_agent,
     query_open_elicitations,
     query_outcomes_for_agent,
     query_work_entries,
@@ -279,6 +280,13 @@ class SqlCollabStore:
         self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
     ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]:
         return query_outcomes_for_agent(
+            self._conn, agent_id, after_entry_id=after_entry_id, limit=limit
+        )
+
+    def list_feedback_for_agent(
+        self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
+    ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]:
+        return query_feedback_for_agent(
             self._conn, agent_id, after_entry_id=after_entry_id, limit=limit
         )
 

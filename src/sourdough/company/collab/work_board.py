@@ -233,7 +233,9 @@ class WorkBoardService:
             if not deduped:
                 attach_create_relations(uow, saved, req, now_ns=now_ns)
             triage_target = None
-            if not deduped and saved.status == "triage":
+            if not deduped and (
+                saved.status == "triage" or (saved.status == "open" and saved.assignee_id is None)
+            ):
                 ceo = uow.agents.get("ceo")
                 if ceo is not None and ceo.status == "active":
                     triage_target = "ceo"
@@ -325,6 +327,15 @@ class WorkBoardService:
                 )
             apply_relation_edits(uow, cur, req, now_ns=now_ns)
             next_status, next_assignee = self._apply_claim_guard(uow, cur, req)
+            unblocked_self = (
+                not req.claim
+                and cur.status == "blocked"
+                and bool(req.remove_blocked_by)
+                and req.status is None
+                and not unresolved_blockers(uow, cur.work_id)
+            )
+            if unblocked_self:
+                next_status = "open"
             next_links_json = (
                 json.dumps(list(req.links)) if req.links is not None else cur.links_json
             )
@@ -387,6 +398,7 @@ class WorkBoardService:
                     trigger_loop_depth=req.trigger_loop_depth,
                     correlation_id=req.correlation_id,
                     causation_id=req.causation_id,
+                    unblocked_self=unblocked_self,
                 ),
                 ids=self._ids,
                 audit=self._audit,

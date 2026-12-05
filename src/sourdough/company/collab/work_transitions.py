@@ -16,6 +16,7 @@ from sourdough.company.collab.work_events import (
     resolve_completed_target,
     resolve_escalation_target,
 )
+from sourdough.company.collab.work_outcomes_ops import cancel_outcome_review_timers
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
@@ -52,6 +53,7 @@ class TransitionContext:
     trigger_loop_depth: int = 0
     correlation_id: str = ""
     causation_id: str | None = None
+    unblocked_self: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +169,7 @@ def _unblock_dependents(
                 event_id=ev_id,
                 topic="work.unblocked",
                 source="core.collab",
-                actor_id=actor_id,
+                actor_id="system",
                 resource_ref=f"work:{dep_id}",
                 target_ids=(dep.assignee_id,) if dep.assignee_id else (),
                 dedupe_key=f"work-unblocked:{dep_id}:by:{done_work_id}",
@@ -175,7 +177,11 @@ def _unblock_dependents(
                 causation_id=caus,
                 loop_depth=depth,
                 occurred_at_ns=now_ns,
-                payload={"work_id": dep_id, "unblocked_by": done_work_id},
+                payload={
+                    "work_id": dep_id,
+                    "unblocked_by": done_work_id,
+                    "triggered_by_actor": actor_id,
+                },
             )
         )
     return unblocked, events
@@ -260,7 +266,65 @@ def _should_wake_assignee(cur: WorkItemRecord, saved: WorkItemRecord, actor_id: 
         return False
     if saved.assignee_id == clean_agent_id(actor_id):
         return False
-    return saved.assignee_id != cur.assignee_id or cur.status == "triage"
+    return saved.assignee_id != cur.assignee_id or (
+        saved.status == "open" and cur.status in {"triage", "done", "cancelled", "blocked"}
+    )
+
+
+def _append_cancelled_events(
+    uow: UnitOfWork,
+    ctx: TransitionContext,
+    *,
+    causal: tuple[int, str, str | None],
+    ids: IdGenerator,
+) -> list[EventEnvelope]:
+    saved = ctx.saved
+    depth, corr, caus = causal
+    cancel_outcome_review_timers(uow, saved.work_id, now_ns=ctx.now_ns)
+    blocked_deps: list[str] = []
+    targets: list[str] = []
+    for dep_id in uow.collab.list_dependents(saved.work_id):
+        dep = uow.collab.get_work_item(dep_id)
+        if dep is None or dep.status in {"done", "cancelled"}:
+            continue
+        blocked_deps.append(dep_id)
+        owner = clean_agent_id(dep.assignee_id)
+        if owner:
+            ag = uow.agents.get(owner)
+            if ag is not None and ag.status == "active" and owner not in targets:
+                targets.append(owner)
+    if blocked_deps and not targets:
+        ceo = uow.agents.get("ceo")
+        if ceo is not None and ceo.status == "active":
+            targets.append("ceo")
+    events: list[EventEnvelope] = [
+        EventEnvelope(
+            event_id=ids.new_id("ev"),
+            topic="work.cancelled",
+            source="core.collab",
+            actor_id="system" if blocked_deps else ctx.actor_id,
+            resource_ref=f"work:{saved.work_id}",
+            target_ids=tuple(targets),
+            dedupe_key=f"work-cancelled:{saved.work_id}:v{saved.version}",
+            correlation_id=corr,
+            causation_id=caus,
+            loop_depth=depth,
+            occurred_at_ns=ctx.now_ns,
+            payload={
+                "work_id": saved.work_id,
+                "title": saved.title,
+                "parent_id": saved.parent_id,
+                "blocked_dependent_ids": blocked_deps,
+                "triggered_by_actor": ctx.actor_id,
+            },
+        )
+    ]
+    rollup = build_parent_rollup_event(
+        uow, saved=saved, actor_id=ctx.actor_id, now_ns=ctx.now_ns, ids=ids, causal=causal
+    )
+    if rollup is not None:
+        events.append(rollup)
+    return events
 
 
 def collect_work_transition_events(
@@ -283,7 +347,29 @@ def collect_work_transition_events(
     unblocked_ids: list[str] = []
     cur, saved = ctx.cur, ctx.saved
 
-    if _should_wake_assignee(cur, saved, ctx.actor_id) and saved.assignee_id:
+    if ctx.unblocked_self and saved.status == "open":
+        unblocked_ids.append(saved.work_id)
+        events.append(
+            EventEnvelope(
+                event_id=ids.new_id("ev"),
+                topic="work.unblocked",
+                source="core.collab",
+                actor_id="system",
+                resource_ref=f"work:{saved.work_id}",
+                target_ids=(saved.assignee_id,) if saved.assignee_id else (),
+                dedupe_key=f"work-unblocked:{saved.work_id}:v{saved.version}",
+                correlation_id=corr,
+                causation_id=caus,
+                loop_depth=depth,
+                occurred_at_ns=ctx.now_ns,
+                payload={
+                    "work_id": saved.work_id,
+                    "unblocked_by": "relation_removed",
+                    "triggered_by_actor": ctx.actor_id,
+                },
+            )
+        )
+    elif _should_wake_assignee(cur, saved, ctx.actor_id) and saved.assignee_id:
         events.append(
             EventEnvelope(
                 event_id=ids.new_id("ev"),
@@ -305,6 +391,30 @@ def collect_work_transition_events(
                 },
             )
         )
+    elif cur.status == "triage" and saved.status == "open" and saved.assignee_id is None:
+        ceo = uow.agents.get("ceo")
+        if ceo is not None and ceo.status == "active" and clean_agent_id(ctx.actor_id) != "ceo":
+            events.append(
+                EventEnvelope(
+                    event_id=ids.new_id("ev"),
+                    topic="work.ready_unassigned",
+                    source="core.collab",
+                    actor_id=ctx.actor_id,
+                    resource_ref=f"work:{saved.work_id}",
+                    target_ids=("ceo",),
+                    dedupe_key=f"work-ready-unassigned:{saved.work_id}:v{saved.version}",
+                    correlation_id=corr,
+                    causation_id=caus,
+                    loop_depth=depth,
+                    occurred_at_ns=ctx.now_ns,
+                    payload={
+                        "work_id": saved.work_id,
+                        "title": saved.title,
+                        "priority": saved.priority,
+                        "status": saved.status,
+                    },
+                )
+            )
 
     fb = ctx.feedback_outcome
     entered_review = cur.status != "in_review" and saved.status == "in_review"
@@ -377,5 +487,7 @@ def collect_work_transition_events(
         )
         if rollup is not None:
             events.append(rollup)
+    elif cur.status != "cancelled" and saved.status == "cancelled":
+        events.extend(_append_cancelled_events(uow, ctx, causal=causal, ids=ids))
 
     return unblocked_ids, events

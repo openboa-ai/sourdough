@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "checks": [
+    {
+      "name": "charter-present",
+      "argv": [
+        "python3",
+        "-c",
+        "import pathlib, sys; p = pathlib.Path('CHARTER.md'); assert p.is_file() and p.read_text(encoding='utf-8').strip(), 'CHARTER.md must be non-empty'"
+      ],
+      "timeout_seconds": 15
+    },
+    {
+      "name": "valid-json-files",
+      "argv": [
+        "python3",
+        "-c",
+        "import json, pathlib; [json.loads(p.read_text(encoding='utf-8')) for p in pathlib.Path('.').rglob('*.json') if '.git' not in p.parts]"
+      ],
+      "timeout_seconds": 15
+    },
+    {
+      "name": "desk-doc-size-cap",
+      "argv": [
+        "python3",
+        "-c",
+        "import pathlib; [None if len(p.read_bytes()) <= 16384 and len(p.read_text(encoding='utf-8').splitlines()) <= 200 else (_ for _ in ()).throw(AssertionError(f'{p} exceeds 200L/16KiB')) for p in list(pathlib.Path('agents').glob('*/AGENTS.md')) + list(pathlib.Path('agents').glob('*/MEMORY.md'))]"
+      ],
+      "timeout_seconds": 15
+    }
+  ]
+}

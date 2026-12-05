@@ -69,8 +69,16 @@ async def _timer_set(
             return {"dry_run": True, "mode": "cancel", "timer_id": tid}
         now_ns = clk.now_ns()
         with state.begin_write() as uow:
+            existing = next(
+                (t for t in uow.scheduler.list_timers(limit=5000) if t.timer_id == tid),
+                None,
+            )
             uow.scheduler.update_timer_schedule(
-                tid, due_at_ns=now_ns, status="cancelled", fire_count=0, updated_at_ns=now_ns
+                tid,
+                due_at_ns=existing.due_at_ns if existing is not None else now_ns,
+                status="cancelled",
+                fire_count=existing.fire_count if existing is not None else 0,
+                updated_at_ns=now_ns,
             )
             uow.commit()
         return {"timer_id": tid, "status": "cancelled"}

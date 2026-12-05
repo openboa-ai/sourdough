@@ -175,6 +175,32 @@ class AgentShiftRunner:
             return pulled.commit_sha, pulled.conflict_branch
         return pulled, None
 
+    def _stage_shift_inputs(self, handle: SandboxHandle, shift: ShiftExecutionInput) -> list[str]:
+        for path, content in self._adapter.layer1_files(shift).items():
+            self._sandbox.write_file(handle, path, content)
+        staged = ["/tmp/shift_prompt.md"]
+        self._sandbox.write_file(handle, staged[0], render_shift_prompt(shift))
+        optional_inputs = (
+            ("/tmp/consolidation_input/recent_shifts.jsonl", shift.consolidation_digest),
+            ("/tmp/consolidation_input/recent_outcomes.jsonl", shift.consolidation_outcomes_digest),
+            ("/tmp/consolidation_input/recent_feedback.jsonl", shift.consolidation_feedback_digest),
+        )
+        for path, blob in optional_inputs:
+            if blob:
+                self._sandbox.write_file(handle, path, blob)
+                staged.append(path)
+        return staged
+
+    def _run_prepare(self, handle: SandboxHandle, shift: ShiftExecutionInput) -> ExecResult | None:
+        prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
+        if not callable(prepare_fn):
+            return None
+        for prep_req in prepare_fn(shift, warm_sandbox=handle.reused):
+            prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=30.0)
+            if prep_res.exit_code != 0:
+                return prep_res
+        return None
+
     def _run_shift_sync(self, shift: ShiftExecutionInput) -> ShiftExecutionResult:
         self._sessions.append(
             shift.agent_id,
@@ -204,36 +230,23 @@ class AgentShiftRunner:
         handle = self._sandbox.acquire(spec)
         try:
             repo_before, sync_conflict = self._pull_repo(handle, shift)
-            for path, content in self._adapter.layer1_files(shift).items():
-                self._sandbox.write_file(handle, path, content)
-            prompt_path = "/tmp/shift_prompt.md"
-            digest_path = "/tmp/consolidation_input/recent_shifts.jsonl"
-            outcomes_path = "/tmp/consolidation_input/recent_outcomes.jsonl"
-            self._sandbox.write_file(handle, prompt_path, render_shift_prompt(shift))
-            if shift.consolidation_digest:
-                self._sandbox.write_file(handle, digest_path, shift.consolidation_digest)
-            if shift.consolidation_outcomes_digest:
-                self._sandbox.write_file(handle, outcomes_path, shift.consolidation_outcomes_digest)
-
-            prepare_fn = getattr(self._adapter, "build_prepare_requests", None)
-            if callable(prepare_fn):
-                for prep_req in prepare_fn(shift, warm_sandbox=handle.reused):
-                    prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=30.0)
-                    if prep_res.exit_code != 0:
-                        return self._finalize(
-                            shift,
-                            handle,
-                            _FinalizeContext(
-                                repo_before=repo_before,
-                                exec_res=prep_res,
-                                interrupted=False,
-                                sync_conflict=sync_conflict,
-                                destroy_sandbox=True,
-                            ),
-                        )
+            staged_paths = self._stage_shift_inputs(handle, shift)
+            prep_fail = self._run_prepare(handle, shift)
+            if prep_fail is not None:
+                return self._finalize(
+                    shift,
+                    handle,
+                    _FinalizeContext(
+                        repo_before=repo_before,
+                        exec_res=prep_fail,
+                        interrupted=False,
+                        sync_conflict=sync_conflict,
+                        destroy_sandbox=True,
+                    ),
+                )
 
             exec_req = self._adapter.build_exec_request(
-                shift, prompt_path=prompt_path, warm_sandbox=handle.reused
+                shift, prompt_path=staged_paths[0], warm_sandbox=handle.reused
             )
             cancel_ev = threading.Event()
             exec_handle = self._sandbox.start_exec(handle, exec_req)
@@ -247,11 +260,8 @@ class AgentShiftRunner:
             finally:
                 with self._lock:
                     self._active.pop(shift.shift_id, None)
-                self._cleanup_prompt(handle, prompt_path)
-                if shift.consolidation_digest:
-                    self._cleanup_prompt(handle, digest_path)
-                if shift.consolidation_outcomes_digest:
-                    self._cleanup_prompt(handle, outcomes_path)
+                for path in staged_paths:
+                    self._cleanup_prompt(handle, path)
         except Exception as exc:
             with contextlib.suppress(Exception):
                 self._sessions.append(

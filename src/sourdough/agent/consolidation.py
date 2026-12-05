@@ -1,14 +1,16 @@
-"""Guardrailed Memory Consolidation planner: $0 skip, shift & outcome digests, post-push cursor."""
+"""3-Stage Dreaming & Memory Consolidation planner ($0 skip, contrastive digests, safe cursors)."""
 
 from __future__ import annotations
 
 import json
 import os
 import pathlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from sourdough.agent.state_dir import AgentStateDir
 from sourdough.foundation.contracts.execution import (
+    ConsolidationFeedbackInput,
     ConsolidationOutcomeInput,
     ConsolidationPlan,
     SessionRecord,
@@ -17,10 +19,81 @@ from sourdough.foundation.scrubbing import scrub_value
 
 MAX_CONSOLIDATION_DIGEST_BYTES = 24 * 1024
 MAX_OUTCOME_DIGEST_BYTES = 16 * 1024
+MAX_FEEDBACK_DIGEST_BYTES = 12 * 1024
+
+
+def _pack_jsonl_lines_tail(lines: Sequence[str], max_bytes: int) -> bytes:
+    """Pack newest JSONL lines within max_bytes without splitting UTF-8 or corrupting line 1."""
+    if not lines or max_bytes <= 0:
+        return b""
+    kept: list[bytes] = []
+    total = 0
+    for line in reversed(lines):
+        encoded = (line + "\n").encode("utf-8")
+        if len(encoded) > max_bytes:
+            if not kept:
+                # Truncate single oversized line gracefully into valid JSON summary.
+                fallback = (
+                    json.dumps({"truncated": True, "preview": line[: max(64, max_bytes // 2)]})
+                    + "\n"
+                ).encode("utf-8")
+                if len(fallback) <= max_bytes:
+                    kept.append(fallback)
+            break
+        if total + len(encoded) > max_bytes:
+            break
+        kept.append(encoded)
+        total += len(encoded)
+    kept.reverse()
+    return b"".join(kept)
+
+
+def _is_consolidation_shift(recs: Sequence[SessionRecord]) -> bool:
+    for rec in recs:
+        if rec.data.get("shift_kind") == "consolidation":
+            return True
+        if rec.data.get("session_scope") == "consolidation":
+            return True
+        receipt = rec.data.get("receipt")
+        if isinstance(receipt, Mapping):
+            if receipt.get("shift_kind") == "consolidation":
+                return True
+            if receipt.get("session_scope") == "consolidation":
+                return True
+    return False
+
+
+def _compact_shift_entry(recs: Sequence[SessionRecord]) -> dict[str, Any]:
+    """Emit compact structured ShiftReceipt data without 4 KiB raw stdout/stderr tails."""
+    end_rec = next((r for r in reversed(recs) if r.kind == "shift_end"), recs[-1])
+    receipt = end_rec.data.get("receipt")
+    if isinstance(receipt, Mapping):
+        compact = {
+            "shift_id": end_rec.shift_id,
+            "occurred_at_ns": end_rec.occurred_at_ns,
+            "session_scope": receipt.get("session_scope", end_rec.data.get("session_scope", "")),
+            "status": receipt.get("status", end_rec.data.get("status", "")),
+            "error_code": receipt.get("error_code"),
+            "mutating_action_count": receipt.get("mutating_action_count", 0),
+            "actions": receipt.get("actions", []),
+            "changed_files": receipt.get("changed_files", []),
+            "branches_pushed": receipt.get("branches_pushed", []),
+            "outcome_summary": receipt.get("outcome_summary", ""),
+        }
+        scrubbed = scrub_value(compact)
+        return scrubbed if isinstance(scrubbed, dict) else compact
+    cleaned = {k: v for k, v in end_rec.data.items() if k not in {"stdout_tail", "stderr_tail"}}
+    raw_entry = {
+        "shift_id": end_rec.shift_id,
+        "kind": end_rec.kind,
+        "occurred_at_ns": end_rec.occurred_at_ns,
+        "data": scrub_value(cleaned),
+    }
+    return raw_entry
 
 
 class ConsolidationPlanner:
-    """Manages per-agent Consolidation cursors strictly in Plane 1 AgentStateDir (ADR-19/43)."""
+    """Manages per-agent Dreaming cursors strictly in Plane 1 AgentStateDir (ADR-19/43/48)."""
 
     def __init__(self, data_dir: pathlib.Path) -> None:
         self._data_dir = data_dir
@@ -29,8 +102,23 @@ class ConsolidationPlanner:
         path = AgentStateDir(self._data_dir, agent_id).cursor_path
         if not path.exists():
             return {}
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
         return parsed if isinstance(parsed, dict) else {}
+
+    def _write_cursor_doc(self, agent_id: str, doc: Mapping[str, object]) -> None:
+        state_dir = AgentStateDir(self._data_dir, agent_id)
+        state_dir.ensure_dirs()
+        tmp = state_dir.cursor_path.with_suffix(".json.tmp")
+        payload = json.dumps(dict(doc), sort_keys=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, state_dir.cursor_path)
 
     def read_cursor(self, agent_id: str) -> str | None:
         val = self._read_cursor_doc(agent_id).get("last_consolidated_shift_id")
@@ -40,6 +128,10 @@ class ConsolidationPlanner:
         val = self._read_cursor_doc(agent_id).get("last_consolidated_entry_id")
         return int(val) if isinstance(val, int) else 0
 
+    def read_feedback_cursor(self, agent_id: str) -> int:
+        val = self._read_cursor_doc(agent_id).get("last_consolidated_feedback_id")
+        return int(val) if isinstance(val, int) else 0
+
     def advance_cursor(
         self,
         agent_id: str,
@@ -47,10 +139,9 @@ class ConsolidationPlanner:
         *,
         updated_at_ns: int,
         outcome_entry_id: int | None = None,
+        feedback_entry_id: int | None = None,
     ) -> None:
-        """Advance shift and/or outcome cursor atomically STRICTLY after Git push succeeds."""
-        state_dir = AgentStateDir(self._data_dir, agent_id)
-        state_dir.ensure_dirs()
+        """Advance cursors atomically STRICTLY after Git push succeeds; clears diversion hold."""
         prev = self._read_cursor_doc(agent_id)
         next_shift = shift_id or prev.get("last_consolidated_shift_id")
         prev_entry = prev.get("last_consolidated_entry_id")
@@ -59,21 +150,36 @@ class ConsolidationPlanner:
             if outcome_entry_id is not None
             else (int(prev_entry) if isinstance(prev_entry, int) else 0)
         )
-        tmp = state_dir.cursor_path.with_suffix(".json.tmp")
-        payload = json.dumps(
+        prev_fb = prev.get("last_consolidated_feedback_id")
+        next_fb = (
+            feedback_entry_id
+            if feedback_entry_id is not None
+            else (int(prev_fb) if isinstance(prev_fb, int) else 0)
+        )
+        self._write_cursor_doc(
+            agent_id,
             {
                 "last_consolidated_shift_id": next_shift,
                 "last_consolidated_entry_id": next_entry,
+                "last_consolidated_feedback_id": next_fb,
                 "updated_at_ns": updated_at_ns,
             },
-            sort_keys=True,
         )
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, state_dir.cursor_path)
+
+    def record_diversion(
+        self,
+        agent_id: str,
+        branch: str,
+        *,
+        shift_id: str | None,
+        updated_at_ns: int,
+    ) -> None:
+        """Hold cursors while suppressing redundant re-runs until new activity arrives."""
+        prev = dict(self._read_cursor_doc(agent_id))
+        prev["diverted_branch"] = branch
+        prev["diverted_at_shift_id"] = shift_id
+        prev["diverted_at_ns"] = updated_at_ns
+        self._write_cursor_doc(agent_id, prev)
 
     def _build_shift_digest(
         self, agent_id: str, recent_records: Sequence[SessionRecord]
@@ -92,24 +198,15 @@ class ConsolidationPlanner:
         digest_lines: list[str] = []
         for sid in shifts_seen[start_idx:]:
             recs = by_shift[sid]
+            if _is_consolidation_shift(recs):
+                continue
             if any(r.kind == "shift_end" and bool(r.data.get("no_op", False)) for r in recs):
                 continue
             active_shifts.append(sid)
-            for rec in recs:
-                digest_lines.append(
-                    json.dumps(
-                        {
-                            "shift_id": rec.shift_id,
-                            "kind": rec.kind,
-                            "occurred_at_ns": rec.occurred_at_ns,
-                            "data": scrub_value(dict(rec.data)),
-                        },
-                        sort_keys=True,
-                        ensure_ascii=False,
-                    )
-                )
-        raw = ("\n".join(digest_lines) + "\n").encode("utf-8") if digest_lines else b""
-        return active_shifts, raw[-MAX_CONSOLIDATION_DIGEST_BYTES:]
+            digest_lines.append(
+                json.dumps(_compact_shift_entry(recs), sort_keys=True, ensure_ascii=False)
+            )
+        return active_shifts, _pack_jsonl_lines_tail(digest_lines, MAX_CONSOLIDATION_DIGEST_BYTES)
 
     def _build_outcome_digest(
         self, agent_id: str, recent_outcomes: Sequence[ConsolidationOutcomeInput]
@@ -136,8 +233,35 @@ class ConsolidationPlanner:
             )
             for o in fresh
         ]
-        raw = ("\n".join(lines) + "\n").encode("utf-8")
-        return max(o.entry_id for o in fresh), len(fresh), raw[-MAX_OUTCOME_DIGEST_BYTES:]
+        packed = _pack_jsonl_lines_tail(lines, MAX_OUTCOME_DIGEST_BYTES)
+        return max(o.entry_id for o in fresh), len(fresh), packed
+
+    def _build_feedback_digest(
+        self, agent_id: str, recent_feedback: Sequence[ConsolidationFeedbackInput]
+    ) -> tuple[int | None, int, bytes]:
+        after_id = self.read_feedback_cursor(agent_id)
+        fresh = [f for f in recent_feedback if f.entry_id == 0 or f.entry_id > after_id]
+        if not fresh:
+            return None, 0, b""
+        lines = [
+            json.dumps(
+                {
+                    "entry_id": f.entry_id,
+                    "source_kind": f.source_kind,
+                    "work_id": f.work_id,
+                    "summary": scrub_value(f.summary),
+                    "body": scrub_value(f.body),
+                    "created_at_ns": f.created_at_ns,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            for f in fresh
+        ]
+        positive_ids = [f.entry_id for f in fresh if f.entry_id > 0]
+        newest_id = max(positive_ids) if positive_ids else None
+        packed = _pack_jsonl_lines_tail(lines, MAX_FEEDBACK_DIGEST_BYTES)
+        return newest_id, len(fresh), packed
 
     def plan(
         self,
@@ -145,20 +269,48 @@ class ConsolidationPlanner:
         recent_records: Sequence[SessionRecord],
         *,
         recent_outcomes: Sequence[ConsolidationOutcomeInput] = (),
+        recent_feedback: Sequence[ConsolidationFeedbackInput] = (),
+        min_shifts: int = 1,
     ) -> ConsolidationPlan:
-        """Return should_run=False ($0 skip) only if zero new shifts AND zero new work outcomes."""
+        """Return should_run=False ($0 skip) when below activity threshold or awaiting diversion."""
         active_shifts, shift_bytes = self._build_shift_digest(agent_id, recent_records)
         newest_entry, outcome_count, outcome_bytes = self._build_outcome_digest(
             agent_id, recent_outcomes
         )
-        if not active_shifts and outcome_count == 0:
+        newest_fb, feedback_count, feedback_bytes = self._build_feedback_digest(
+            agent_id, recent_feedback
+        )
+        newest_shift = active_shifts[-1] if active_shifts else None
+
+        # Suppress redundant re-runs after a >50% diversion until genuinely new activity arrives.
+        doc = self._read_cursor_doc(agent_id)
+        diverted_shift = doc.get("diverted_at_shift_id")
+        if (
+            diverted_shift
+            and newest_shift == diverted_shift
+            and outcome_count == 0
+            and feedback_count == 0
+        ):
+            return ConsolidationPlan(should_run=False)
+
+        shift_threshold = max(1, min_shifts)
+        feedback_threshold = 2 if shift_threshold > 1 else 1
+        meets_threshold = (
+            len(active_shifts) >= shift_threshold
+            or outcome_count >= 1
+            or feedback_count >= feedback_threshold
+        )
+        if not meets_threshold:
             return ConsolidationPlan(should_run=False)
         return ConsolidationPlan(
             should_run=True,
-            newest_shift_id=active_shifts[-1] if active_shifts else None,
+            newest_shift_id=newest_shift,
             digest_bytes=shift_bytes,
             activity_shift_count=len(active_shifts),
             newest_outcome_entry_id=newest_entry,
             outcome_digest_bytes=outcome_bytes,
             outcome_count=outcome_count,
+            newest_feedback_entry_id=newest_fb,
+            feedback_digest_bytes=feedback_bytes,
+            feedback_count=feedback_count,
         )

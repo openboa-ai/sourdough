@@ -363,8 +363,11 @@ def _build_entry_events(
             )
         ]
     wake_list = list(mentions)
-    if _is_board_actor(ctx.req.author_id) and ctx.entry.reply_to_entry_id is not None:
-        wake_list.append(ctx.work.assignee_id or "ceo")
+    if _is_board_actor(ctx.req.author_id):
+        if ctx.work.assignee_id:
+            wake_list.append(ctx.work.assignee_id)
+        elif not wake_list:
+            wake_list.append("ceo")
     targets = resolve_active_agents(uow, wake_list, exclude_actor=ctx.req.author_id)
     return targets, [
         EventEnvelope(
