@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import pathlib
 import sys
+from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "sourdough"
@@ -12,6 +13,19 @@ EVALS_ROOT = REPO_ROOT / "evals"
 
 STANDARD_MAX_LOC = 500
 ADAPTER_MAX_LOC = 300
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedLocException:
+    """Bounded, documented exception preventing forced shallow-wrapper splits."""
+
+    max_loc: int
+    rationale: str
+    compensating_control: str
+    burn_down_trigger: str
+
+
+SCOPED_LOC_EXCEPTIONS: dict[str, ScopedLocException] = {}
 TIER1_PACKAGES = frozenset({"runtime", "agent", "company", "external"})
 DB_MODULES = frozenset({"sqlite3", "sqlalchemy", "alembic"})
 RAW_NET_MODULES = frozenset({"httpx", "urllib", "socket"})
@@ -151,16 +165,52 @@ def _check_access_role_free(rel: str, tree: ast.AST) -> list[str]:
     return violations
 
 
-def check_source_violations(rel: str, source: str) -> list[str]:
-    """Validate one relative path under src/sourdough/ against all architecture rules."""
-    violations: list[str] = []
-    lines = source.splitlines()
-    max_loc = ADAPTER_MAX_LOC if rel.startswith(ADAPTER_LOC_PREFIXES) else STANDARD_MAX_LOC
-    if len(lines) > max_loc:
-        violations.append(
-            f"{rel}: Module has {len(lines)} lines (hard cap {max_loc}). "
-            "Split cohesive helpers into focused sibling modules."
+def _validate_scoped_exception(rel: str, exc: ScopedLocException, default_cap: int) -> list[str]:
+    errors: list[str] = []
+    if exc.max_loc <= default_cap:
+        errors.append(
+            f"{rel}: ScopedLocException max_loc ({exc.max_loc}) must exceed default cap "
+            f"({default_cap}); remove the obsolete exception entry."
         )
+    if not exc.rationale.strip():
+        errors.append(f"{rel}: ScopedLocException requires a non-empty technical rationale.")
+    if not exc.compensating_control.strip():
+        errors.append(f"{rel}: ScopedLocException requires a non-empty compensating_control.")
+    if not exc.burn_down_trigger.strip():
+        errors.append(f"{rel}: ScopedLocException requires a non-empty burn_down_trigger.")
+    return errors
+
+
+def _check_loc_cap(
+    rel: str,
+    line_count: int,
+    exceptions: dict[str, ScopedLocException],
+) -> list[str]:
+    violations: list[str] = []
+    default_cap = ADAPTER_MAX_LOC if rel.startswith(ADAPTER_LOC_PREFIXES) else STANDARD_MAX_LOC
+    max_loc = default_cap
+    if rel in exceptions:
+        exc = exceptions[rel]
+        violations.extend(_validate_scoped_exception(rel, exc, default_cap))
+        max_loc = exc.max_loc
+    if line_count > max_loc:
+        violations.append(
+            f"{rel}: Module has {line_count} lines (cap {max_loc}). "
+            "Split along a genuine domain boundary or pure-vs.-effectful seam—never into shallow "
+            "pass-through wrappers—or record a bounded ScopedLocException in test_architecture.py."
+        )
+    return violations
+
+
+def check_source_violations(
+    rel: str,
+    source: str,
+    *,
+    scoped_exceptions: dict[str, ScopedLocException] | None = None,
+) -> list[str]:
+    """Validate one relative path under src/sourdough/ against all architecture rules."""
+    exceptions = SCOPED_LOC_EXCEPTIONS if scoped_exceptions is None else scoped_exceptions
+    violations = _check_loc_cap(rel, len(source.splitlines()), exceptions)
 
     tree = ast.parse(source, filename=rel)
     top = rel.split("/", 1)[0]
@@ -223,6 +273,38 @@ def test_sandbox_dockerfile_bundles_all_sdk_modules() -> None:
     assert not missing, (
         "deploy/agent-sandbox.Dockerfile is missing Plane 2 SDK modules: " + ", ".join(missing)
     )
+
+
+def test_scoped_loc_exceptions_metadata_and_bounds() -> None:
+    """Scoped LOC exceptions must fail closed on missing metadata or exceeded ceilings."""
+    for rel, exc in SCOPED_LOC_EXCEPTIONS.items():
+        assert (SRC_ROOT / rel).is_file(), f"Stale ScopedLocException target: {rel}"
+        default_cap = ADAPTER_MAX_LOC if rel.startswith(ADAPTER_LOC_PREFIXES) else STANDARD_MAX_LOC
+        assert not _validate_scoped_exception(rel, exc, default_cap)
+
+    valid_exc = {
+        "company/fsm.py": ScopedLocException(
+            max_loc=560,
+            rationale="Single cohesive transition table; splitting adds shallow wrappers.",
+            compensating_control="tests/flows/test_shift_fsm.py boundary & Hypothesis invariants",
+            burn_down_trigger="Extract transport serialization when protocol v2 ships.",
+        )
+    }
+    assert not check_source_violations("company/fsm.py", "\n" * 540, scoped_exceptions=valid_exc)
+    assert check_source_violations("company/fsm.py", "\n" * 570, scoped_exceptions=valid_exc)
+
+    incomplete_exc = {
+        "company/fsm.py": ScopedLocException(
+            max_loc=560,
+            rationale="",
+            compensating_control="",
+            burn_down_trigger="",
+        )
+    }
+    incomplete_errors = check_source_violations(
+        "company/fsm.py", "\n" * 540, scoped_exceptions=incomplete_exc
+    )
+    assert len(incomplete_errors) == 3
 
 
 def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:

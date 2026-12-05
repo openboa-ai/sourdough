@@ -30,7 +30,7 @@ Quality and architectural boundaries MUST be enforced mechanically on every PR o
 |---|---|---|
 | **1. Format, Lint & Complexity** | `ruff` | `ruff format --check src tests` and `ruff check src tests` covering `E`, `F`, `I`, `UP`, `B`, `SIM`, `TRY`, `RUF`, `T20` (no `print()`), plus complexity ceilings (`C901` max complexity `<= 10`, `PLR0912` max branches `<= 10`, `PLR0913` max args `<= 6`, `PLR0915` max statements `<= 40`). |
 | **2. Strict Static Typing** | `ty` or `basedpyright` (`strict`) + `src/sourdough/py.typed` | Zero implicit `Any` on public boundaries, strict `NewType` checking, unused code detection, and static exhaustiveness checking (`assert_never`) on all state-machine and disposition unions. |
-| **3. Actionable AST Architecture Guard** | `tests/unit/test_architecture.py` *(stdlib `ast`, zero extra deps)* | (a) Strict 3-tier layer import rules (zero cross-imports among `runtime/`, `agent/`, `company/`, `external/`; zero `sqlite3`/`sqlalchemy` outside `foundation/storage/`; zero raw `httpx`/`SecretStore` in `external/`; zero `tests/fakes/` or `evals/` in `src/`; zero `src/sourdough/` imports in `evals/`); (b) Module size guard (**soft target `<= 350` LOC**, **hard cap `<= 500` LOC** for standard modules and **`<= 300` LOC** for thin adapters); (c) Zero direct `time.time()`/`datetime.now()`/`print()` inside pure decision modules under `company/access/`, `company/pause.py`, `company/events/`, `company/ledger/`. Every failure MUST emit an **actionable remediation message** stating *why* the rule exists and *which pattern/module* to refactor into. |
+| **3. Actionable AST Architecture Guard** | `tests/unit/test_architecture.py` *(stdlib `ast`, zero extra deps)* | (a) Strict 3-tier layer import rules (zero cross-imports among `runtime/`, `agent/`, `company/`, `external/`; zero `sqlite3`/`sqlalchemy` outside `foundation/storage/`; zero raw `httpx`/`SecretStore` in `external/`; zero `tests/fakes/` or `evals/` in `src/`; zero `src/sourdough/` imports in `evals/`); (b) Module size guard (**soft target `<= 350` LOC**, **hard cap `<= 500` LOC** for standard modules and **`<= 300` LOC** for thin adapters, governed by the cohesion guardrail and `ScopedLocException` protocol in §6); (c) Zero direct `time.time()`/`datetime.now()`/`print()` inside pure decision modules under `company/access/`, `company/pause.py`, `company/events/`, `company/ledger/`. Every failure MUST emit an **actionable remediation message** stating *why* the rule exists and *which pattern/module* to refactor into. |
 | **4. Contract-, Boundary- & Invariant-First Tests (`< 60s`, `$0`)** | `pytest` + `pytest-asyncio` *(+ targeted `hypothesis`)* | Implementation-decoupled verification (avoiding brittle mocks of private helpers, `ADR-29`): (a) Offline `$0` unit & public-boundary flow suites (`tests/unit/`, `tests/flows/`); (b) Backend-agnostic **Contract Test Suites** (`tests/contracts/` for all 5 Pluggable Ports — `SandboxRuntime`, `RepoStore`, `StateStore`, `SecretStore`, `EventTransport` — plus `ConnectorAdapter`) that every implementation MUST pass identically; (c) Stateful property-based tests (`Hypothesis` `RuleBasedStateMachine`) on the three highest-risk core invariants: **double-entry `Ledger` conservation & immutability**, **dynamic `Policy` + `Permissions Boundary` evaluation & non-escalating delegation**, and **`Inbox` Work Lease / `fencing_token` concurrency**. |
 
 ### Baseline `pyproject.toml` Tooling Shape
@@ -72,7 +72,7 @@ flowchart LR
 3. **Structured Machine-Readable Progress & Default-FAIL Criteria:** Multi-session milestones MUST track feature/requirement checklists in structured JSON where every criterion starts as `passes: false` and flips to `true` ONLY when linked to objective command/trace verification evidence.
 4. **Incremental Single-Slice Commits & 1:1 Doc–Code–Test Parity:** Deliver one narrow, reviewable vertical slice per PR (e.g., one architectural boundary + Port/flow tests), synchronizing the change spec, all affected canonical master docs, implementation code, and boundary/contract/flow tests together in the same PR so `main` documentation and runtime code never diverge.
 5. **Generator vs. Fresh-Context Evaluator Separation:** For consequential changes (authority, secrets, sandbox isolation, proxy policies, storage transactions, financial accounting), an independent fresh-context review MUST inspect the diff, boundary compliance, negative-space/failure paths, and real execution traces.
-6. **Periodic Anti-Entropy & Doc-Gardening:** At the close of each delivery milestone, run a dedicated cleanup pass to remove dead code, split modules approaching the 350-LOC soft target, and verify zero broken doc links or stale specification references.
+6. **Periodic Anti-Entropy & Doc-Gardening:** At the close of each delivery milestone, run a dedicated cleanup pass to remove dead code, review modules approaching the `350`-LOC soft target for genuine domain or pure-vs.-effectful splits (§6), and verify zero broken doc links or stale specification references.
 
 ---
 
@@ -83,3 +83,33 @@ flowchart LR
 - A mandatory `foundation/scrubbing.py` processor MUST run at the front of every telemetry, logging, JSONL, and `audit_log` serialization path so credentials, `ShiftToken`s, and authorization headers can NEVER leak to stdout, stderr, OTLP exports, or database rows.
 - Security and governance mutations MUST append to `audit_log` inside the same `UnitOfWork` transaction as the state change (and boundary denials synchronously before returning), carrying the active W3C `trace_id`; `AuditStore` MUST NEVER expose `UPDATE` or `DELETE` methods on `audit_log`.
 - `print()` in `src/sourdough/` (excluding stdout JSON emission inside Plane 2 `sdk/cli.py` and operator `cli.py`) is prohibited (enforced by `ruff` `T20`).
+
+---
+
+## 6. Proportionality, Cohesion Guardrails & Scoped Exceptions
+
+Concrete repository standards MUST strengthen architectural safety without forcing artificial ceremony or fracturing cohesive modules.
+
+### 6.1 Cohesion Over Arbitrary Line Counters
+- The `<= 500` LOC standard cap (`<= 300` LOC thin-adapter cap) and `350`-LOC soft target in `tests/unit/test_architecture.py` guard against incohesive monoliths—they MUST NEVER be satisfied by splitting one cohesive state machine or protocol owner into thin pass-through wrappers.
+- When a module approaches its ceiling, split strictly along a genuine hidden design decision, a distinct domain authority, or a pure-decision vs. imperative-shell seam.
+- Centralize every safety, authorization, conservation, and lifecycle-transition invariant in its single authoritative owner (`foundation/` or owning `company/` domain core); keep volatile feature orchestration and presentation surfaces local, concrete, and easy to delete or replace.
+
+### 6.2 Deliberately Omitted Ceremony (Domain Proportionality)
+| Omitted Mechanism | Why It Is Disproportionate in Sourdough | Condition That Would Reintroduce It |
+|---|---|---|
+| **Static-memory / zero-dynamic-allocation rules** | Plane 1 is a Python control plane operating over bounded SQLite transactions, bounded queues, and external LLM/sandbox I/O rather than a hard real-time kernel. | Introducing a sub-millisecond embedded execution kernel inside Sourdough itself. |
+| **Multi-region distributed consensus across Plane 1 stores** | `1 Instance = 1 Company` (`ADR-08`) uses a single authoritative transactional `StateStore` (`SQLite` default / swappable `Postgres`) with monotonic fencing tokens on worker leases. | Multi-active geo-replicated Plane 1 control planes serving one company simultaneously. |
+| **Heavyweight DI containers or dynamic plugin registries** | Explicit constructor wiring in `server.py` plus stdlib `importlib.metadata.entry_points` satisfies all 5 pluggable ports and `external/` connectors without hidden resolution magic. | Proven runtime requirement for hot-reloading arbitrary untrusted in-process code. |
+
+### 6.3 Scoped Exception Protocol (`SCOPED_LOC_EXCEPTIONS`)
+- Any temporary deviation from a module size cap MUST be declared explicitly in `SCOPED_LOC_EXCEPTIONS` inside `tests/unit/test_architecture.py`—never via undocumented check disabling or silent threshold inflation.
+- Every entry MUST carry four non-empty fields enforced fail-closed by `test_architecture.py`:
+  1. **Bounded cap (`max_loc`)**: A concrete ceiling above the default cap (never unbounded).
+  2. **Technical rationale**: Why splitting immediately would harm module cohesion or interface depth.
+  3. **Compensating safety control**: Existing boundary, contract, or property tests preserving behavioral invariants.
+  4. **Expiry / burn-down trigger**: Concrete milestone or structural condition under which the exception will be reduced or removed.
+
+| Exception ID & Scope | Technical Rationale | Compensating Control | Expiry / Burn-Down Trigger |
+|---|---|---|---|
+| *(None active — `SCOPED_LOC_EXCEPTIONS = {}`)* | — | — | — |
