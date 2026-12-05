@@ -20,6 +20,7 @@ from tests.fakes.events import FakeEventTransport
 
 from sourdough.company.access import PolicyService
 from sourdough.company.admin.audit_ops import AdminAuditDeps, CompanyAdminAuditOps
+from sourdough.company.admin.board_overview import import_legacy_board_ack
 from sourdough.company.admin.production_ops import AdminProductionDeps, CompanyAdminProductionOps
 from sourdough.company.agents import AgentService, AgentServiceHooks, HireAgentInput
 from sourdough.company.audit import AuditService
@@ -40,7 +41,7 @@ from sourdough.company.dispatch_inputs import compute_settlement_disposition
 from sourdough.company.events.causal import extract_batch_causal_context
 from sourdough.company.gateway import ActionGateway
 from sourdough.company.handlers import CoreCatalogDeps, build_core_action_catalog
-from sourdough.company.ledger import LedgerService
+from sourdough.company.ledger import LedgerLegInput, LedgerService, ManualTransactionInput
 from sourdough.company.pause import OperationalPauseService
 from sourdough.company.scheduler import TimerScheduler
 from sourdough.company.wake_context import build_wake_context_md
@@ -1053,3 +1054,66 @@ async def test_req_ref_16_connector_fail_closed_pure_dispatch_and_gateway_predic
         RepoBranch,
     )
     state.close()
+
+
+def test_ledger_list_transactions_paginates_before_loading_entries(
+    tmp_path: pathlib.Path,
+) -> None:
+    cfg_mgr = _make_config_manager(tmp_path)
+    state = SqlStateStore.from_data_dir(tmp_path / "db")
+    clock = _FixedClock(1_000)
+    ids = _SeqIdGen()
+    ledger = LedgerService(
+        state=state, config_provider=lambda: cfg_mgr.get().config, clock=clock, ids=ids
+    )
+    cash = ledger.create_account(code="1000", name="Cash", account_type="asset")
+    rev = ledger.create_account(code="4000", name="Revenue", account_type="revenue")
+    for idx in range(5):
+        ledger.post_manual_transaction(
+            ManualTransactionInput(
+                status="posted",
+                idempotency_key=f"tx-k-{idx}",
+                description=f"Sale {idx}",
+                actor_id="board:owner",
+                source_ref="manual",
+                entries=(
+                    LedgerLegInput(cash.account_id, "debit", 100, "USD"),
+                    LedgerLegInput(rev.account_id, "credit", 100, "USD"),
+                ),
+            )
+        )
+    page, nxt, entries_by_tx = ledger.list_transactions(limit=2)
+    assert len(page) == 2
+    assert nxt is not None
+    assert set(entries_by_tx.keys()) == {t.tx_id for t in page}
+    assert len(entries_by_tx) == 2
+    state.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_board_ack_import_preserves_upgrade_and_never_overwrites(
+    tmp_path: pathlib.Path,
+) -> None:
+    state, _counting, _connectors, prod = _build_prod_stack(tmp_path)
+    try:
+        legacy_file = tmp_path / "state" / "board_ack.json"
+        legacy_file.parent.mkdir(parents=True, exist_ok=True)
+        legacy_file.write_text(
+            json.dumps({"ack_at_ns": 77_000, "actor_id": "board:legacy"}), encoding="utf-8"
+        )
+        imported = import_legacy_board_ack(state, tmp_path, clock=_FixedClock(90_000))
+        assert imported is not None
+        assert imported.ack_at_ns == 77_000
+        assert imported.ack_by == "board:legacy"
+        digest = await prod.get_digest()
+        assert digest.ack_at_ns == 77_000
+        assert digest.since_ns == 77_000
+
+        # Updating DB ack and re-running import MUST NOT overwrite the newer DB acknowledgement.
+        await prod.ack_board_visit(ack_at_ns=99_000, actor_id="board:owner")
+        reimported = import_legacy_board_ack(state, tmp_path, clock=_FixedClock(100_000))
+        assert reimported is not None
+        assert reimported.ack_at_ns == 99_000
+        assert reimported.ack_by == "board:owner"
+    finally:
+        state.close()

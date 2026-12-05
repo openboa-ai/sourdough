@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from sourdough.company.handlers.common import paginate_items
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state import StateStore
@@ -245,12 +246,21 @@ class LedgerService:
         return saved
 
     def list_transactions(
-        self, *, status: LedgerTxStatus | None = None, limit: int = 5000
-    ) -> tuple[Sequence[LedgerTransactionRecord], dict[str, Sequence[LedgerEntryRecord]]]:
+        self,
+        *,
+        status: LedgerTxStatus | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[
+        Sequence[LedgerTransactionRecord],
+        str | None,
+        dict[str, Sequence[LedgerEntryRecord]],
+    ]:
         with self._state.begin_read() as ro:
-            txs = ro.ledger.list_transactions(status=status, limit=limit)
-            entries = {t.tx_id: ro.ledger.list_entries(t.tx_id) for t in txs}
-        return txs, entries
+            txs = ro.ledger.list_transactions(status=status, limit=5000)
+            page, nxt = paginate_items(txs, cursor=cursor, limit=limit)
+            entries = {t.tx_id: ro.ledger.list_entries(t.tx_id) for t in page}
+        return page, nxt, entries
 
     def generate_report(self, kind: Literal["trial_balance", "income_statement"]) -> dict[str, Any]:
         with self._state.begin_read() as ro:

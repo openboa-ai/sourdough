@@ -443,3 +443,17 @@ class SqlBoardStateStore:
             update_columns=("ack_at_ns", "ack_by", "updated_at_ns"),
         )
         return record
+
+    def insert_board_ack_if_absent(self, record: BoardAckRecord) -> bool:
+        from sourdough.foundation.storage.dialect import insert_or_ignore
+
+        return insert_or_ignore(
+            self._conn,
+            board_state_table,
+            {
+                "scope": record.scope,
+                "ack_at_ns": record.ack_at_ns,
+                "ack_by": record.ack_by,
+                "updated_at_ns": record.updated_at_ns,
+            },
+        )

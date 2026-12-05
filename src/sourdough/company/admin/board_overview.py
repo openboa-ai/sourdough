@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,6 +29,47 @@ from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.admin.overview")
 _DAY_NS = 24 * 60 * 60 * 1_000_000_000
+
+
+def import_legacy_board_ack(
+    state: StateStore,
+    data_dir: pathlib.Path,
+    *,
+    clock: Clock | None = None,
+) -> BoardAckRecord | None:
+    """One-time idempotent import of legacy <data_dir>/state/board_ack.json into board_state."""
+    ack_path = data_dir / "state" / "board_ack.json"
+    if not ack_path.is_file():
+        return None
+    try:
+        raw = json.loads(ack_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _log.warning("legacy_board_ack_read_failed", path=str(ack_path), error=str(exc))
+        return None
+    if not isinstance(raw, dict):
+        return None
+    ack_ns = raw.get("ack_at_ns")
+    if not isinstance(ack_ns, int) or isinstance(ack_ns, bool) or ack_ns < 0:
+        return None
+    actor_raw = raw.get("actor_id")
+    ack_by = (
+        actor_raw.strip() if isinstance(actor_raw, str) and actor_raw.strip() else "board:owner"
+    )
+    now_ns = (clock or SystemClock()).now_ns()
+    candidate = BoardAckRecord(
+        scope="board",
+        ack_at_ns=ack_ns,
+        ack_by=ack_by,
+        updated_at_ns=now_ns,
+    )
+    with state.begin_write() as uow:
+        existing = uow.board.get_board_ack("board")
+        if existing is not None:
+            return existing
+        uow.board.insert_board_ack_if_absent(candidate)
+        saved = uow.board.get_board_ack("board")
+        uow.commit()
+    return saved
 
 
 def is_board_escalated_work(item: WorkItemRecord, known_agent_ids: set[str]) -> bool:

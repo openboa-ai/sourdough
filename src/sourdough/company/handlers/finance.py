@@ -12,7 +12,6 @@ from sourdough.company.handlers.common import (
     ActionArgsModel,
     ActionSpec,
     NonEmptyStr,
-    paginate_items,
     typed_action,
 )
 from sourdough.company.handlers.oversight import build_oversight_actions
@@ -224,8 +223,9 @@ async def _ledger_transactions(
     req: ActionCallRequest, args: LedgerTransactionsArgs, *, ledger: LedgerService
 ) -> Mapping[str, Any]:
     del req
-    txs, entries_by_tx = ledger.list_transactions(status=args.status, limit=5000)
-    page, nxt = paginate_items(txs, cursor=args.cursor, limit=args.limit)
+    page, nxt, entries_by_tx = ledger.list_transactions(
+        status=args.status, cursor=args.cursor, limit=args.limit
+    )
     rows = []
     for t in page:
         ents = entries_by_tx.get(t.tx_id, ())

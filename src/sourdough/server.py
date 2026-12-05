@@ -42,6 +42,7 @@ from sourdough.company import (
     WorkBoardService,
     build_core_action_catalog,
 )
+from sourdough.company.admin.board_overview import import_legacy_board_ack
 from sourdough.external import discover_connector_adapters
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
@@ -110,6 +111,7 @@ def build_control_plane(
         sandbox_override=sandbox_override,
         require_sandbox_available=require_sandbox_available,
     )
+    import_legacy_board_ack(state, data_dir)
     cfg = config_mgr.get().config
     tokens = ShiftTokenRegistry()
     audit = AuditService(state)
