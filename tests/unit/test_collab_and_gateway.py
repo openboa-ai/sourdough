@@ -509,6 +509,22 @@ async def test_wave2_pydantic_action_models_strict_booleans_and_drift_fixes(
         assert "owner_id" in listed["ledger.accounts"].input_schema["properties"]
         assert "mode" in listed["agent.update"].input_schema["properties"]
         assert "retire" not in listed["agent.update"].input_schema["properties"]
+        assert set(listed["work.comment"].input_schema["properties"]["kind"]["enum"]) == {
+            "comment",
+            "elicitation",
+            "status_update",
+            "verification",
+        }
+        for unsupported_kind in ("review_feedback", "escalation", "outcome"):
+            with pytest.raises(ValidationFailedError):
+                await env.gateway.call_action(
+                    ActionCallRequest(
+                        "board:owner",
+                        "work.comment",
+                        {"work_id": "wrk_1", "body": "x", "kind": unsupported_kind},
+                        dry_run=True,
+                    )
+                )
         cancelled = await env.gateway.call_action(
             ActionCallRequest("board:owner", "timer.list", {"status": "cancelled"})
         )

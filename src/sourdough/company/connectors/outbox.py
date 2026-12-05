@@ -94,6 +94,7 @@ class OutboxCallTarget:
     http: HttpClient
     auth: AuthContext | None
     act_name: str
+    in_flight_ids: set[str] | None = None
 
 
 async def invoke_via_outbox(
@@ -132,44 +133,50 @@ async def invoke_via_outbox(
     if ob.outbox_id != new_ob_id:
         return _replay_existing_outbox(rec.name, ob)
 
+    if target.in_flight_ids is not None:
+        target.in_flight_ids.add(ob.outbox_id)
     try:
-        outcome = await target.adapter.invoke(
-            target.cfg,
-            ActionInvokeRequest(action_name=act_name, args=request.args, idempotency_key=idem),
-            http=target.http,
-            auth=target.auth,
-        )
-    except SchemaDriftError as exc:
-        with deps.state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
-                ob.outbox_id,
-                state="failed",
-                updated_at_ns=deps.clock.now_ns(),
-                error_code="schema_drift",
+        try:
+            outcome = await target.adapter.invoke(
+                target.cfg,
+                ActionInvokeRequest(action_name=act_name, args=request.args, idempotency_key=idem),
+                http=target.http,
+                auth=target.auth,
             )
-            uow.commit()
-        await deps.on_schema_drift(rec, request.actor_id, exc.message)
-        raise
-    except (PreconditionFailedError, ValidationFailedError, UnauthorizedError) as exc:
-        with deps.state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
-                ob.outbox_id,
-                state="failed",
-                updated_at_ns=deps.clock.now_ns(),
-                error_code=exc.code.value,
+        except SchemaDriftError as exc:
+            with deps.state.begin_write() as uow:
+                uow.connectors.update_outbox_state(
+                    ob.outbox_id,
+                    state="failed",
+                    updated_at_ns=deps.clock.now_ns(),
+                    error_code="schema_drift",
+                )
+                uow.commit()
+            await deps.on_schema_drift(rec, request.actor_id, exc.message)
+            raise
+        except (PreconditionFailedError, ValidationFailedError, UnauthorizedError) as exc:
+            with deps.state.begin_write() as uow:
+                uow.connectors.update_outbox_state(
+                    ob.outbox_id,
+                    state="failed",
+                    updated_at_ns=deps.clock.now_ns(),
+                    error_code=exc.code.value,
+                )
+                uow.commit()
+            raise
+        except Exception as exc:
+            return await _finalize_outbox(
+                deps=deps,
+                rec=rec,
+                ob=ob,
+                act_name=act_name,
+                outcome=InvokeUnknown(message=str(exc)),
             )
-            uow.commit()
-        raise
-    except Exception as exc:
-        return await _finalize_outbox(
-            deps=deps,
-            rec=rec,
-            ob=ob,
-            act_name=act_name,
-            outcome=InvokeUnknown(message=str(exc)),
-        )
 
-    return await _finalize_outbox(deps=deps, rec=rec, ob=ob, act_name=act_name, outcome=outcome)
+        return await _finalize_outbox(deps=deps, rec=rec, ob=ob, act_name=act_name, outcome=outcome)
+    finally:
+        if target.in_flight_ids is not None:
+            target.in_flight_ids.discard(ob.outbox_id)
 
 
 def _replay_existing_outbox(connector_name: str, ob: ConnectorOutboxRecord) -> Mapping[str, Any]:
@@ -198,14 +205,28 @@ async def _finalize_outbox(
     if isinstance(outcome, InvokeSucceeded):
         safe_receipt = scrub_value(dict(outcome.data))
         with deps.state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
+            updated = uow.connectors.update_outbox_state(
                 ob.outbox_id,
                 state="succeeded",
                 updated_at_ns=fin_ns,
                 external_ref_id=outcome.external_ref_id,
                 receipt_redacted_json=json.dumps(safe_receipt, sort_keys=True),
             )
+            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
             uow.commit()
+        if not updated:
+            if current is not None and current.state == "succeeded":
+                return _replay_existing_outbox(rec.name, current)
+            raise OutcomeUnknownError(
+                f"Outbox '{ob.outbox_id}' was already finalized as "
+                f"'{current.state if current is not None else 'missing'}' "
+                f"before dispatch receipt could be recorded "
+                f"(external_ref={outcome.external_ref_id}).",
+                hint=(
+                    "Inspect external state and resolve manually; "
+                    "external effect may have occurred."
+                ),
+            )
         framed = frame_untrusted_result(rec.name, outcome.data)
         framed["outbox_id"] = ob.outbox_id
         framed["external_ref_id"] = outcome.external_ref_id
@@ -335,6 +356,12 @@ async def reconcile_outbox_record(
             "state": ob.state,
             "external_ref_id": ob.external_ref_id,
         }
+    if target.in_flight_ids is not None and ob.outbox_id in target.in_flight_ids:
+        raise PreconditionFailedError(
+            f"Outbox '{ob.outbox_id}' is currently in flight; wait for dispatch to settle "
+            "before reconciling.",
+            hint="Retry reconciliation only after the in-flight call times out or terminates.",
+        )
 
     outcome = await target.adapter.reconcile(
         target.cfg, idempotency_key, http=target.http, auth=target.auth

@@ -124,6 +124,7 @@ class ConnectorService:
         self._http_transport = h.http_transport
         self._view_cache = BoundedViewCache(clock=self._clock)
         self._cached_actions: dict[str, list[ConnectorActionSpec]] = {}
+        self._inflight_outbox_ids: set[str] = set()
 
     def _adapter_for(self, adapter_type: str) -> ConnectorAdapter:
         adapter = self._adapters.get(adapter_type)
@@ -372,15 +373,21 @@ class ConnectorService:
                 ids=self._ids,
                 on_schema_drift=self._record_schema_drift,
             ),
-            target=OutboxCallTarget(
-                rec=rec,
-                adapter=adapter,
-                cfg=cfg,
-                http=self._build_http(rec),
-                auth=self._build_auth(rec),
-                act_name=act_name,
-            ),
+            target=self._outbox_target(rec, adapter, cfg, act_name),
             request=request,
+        )
+
+    def _outbox_target(
+        self, rec: ConnectorRecord, adapter: ConnectorAdapter, cfg: BaseModel, act_name: str
+    ) -> OutboxCallTarget:
+        return OutboxCallTarget(
+            rec=rec,
+            adapter=adapter,
+            cfg=cfg,
+            http=self._build_http(rec),
+            auth=self._build_auth(rec),
+            act_name=act_name,
+            in_flight_ids=self._inflight_outbox_ids,
         )
 
     async def reconcile_outbox(
@@ -396,14 +403,7 @@ class ConnectorService:
         return await reconcile_outbox_record(
             state=self._state,
             clock=self._clock,
-            target=OutboxCallTarget(
-                rec=rec,
-                adapter=adapter,
-                cfg=cfg,
-                http=self._build_http(rec),
-                auth=self._build_auth(rec),
-                act_name="reconcile",
-            ),
+            target=self._outbox_target(rec, adapter, cfg, "reconcile"),
             idempotency_key=idempotency_key,
             actor_id=actor_id,
             audit=self._audit,

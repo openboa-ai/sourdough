@@ -9,7 +9,6 @@ from pydantic import Field, StrictBool, StrictInt
 from sourdough.company.collab import OutcomeAttribution, OutcomeVerdict
 from sourdough.company.handlers.common import ActionArgsModel, NonEmptyStr
 from sourdough.foundation.contracts.state_models import (
-    WorkEntryKind,
     WorkHealth,
     WorkKind,
     WorkOutcomeStatus,
@@ -95,7 +94,7 @@ class WorkUpdateArgs(ActionArgsModel):
 class WorkCommentArgs(ActionArgsModel):
     work_id: NonEmptyStr = Field(description="Target work_id owning this thread.")
     body: NonEmptyStr = Field(description="Markdown remark, question, or status update.")
-    kind: WorkEntryKind = "comment"
+    kind: Literal["comment", "elicitation", "status_update", "verification"] = "comment"
     reply_to_entry_id: StrictInt | None = Field(
         default=None, description="Root entry_id for 1-level reply (resolves open elicitation)."
     )

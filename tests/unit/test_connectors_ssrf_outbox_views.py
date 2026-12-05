@@ -548,3 +548,71 @@ async def test_wave2_outbox_separates_schema_drift_precondition_and_unexpected_e
         assert any(ev.topic == "connector.demo.outcome_unknown" for ev in transport.events)
     finally:
         state.close()
+
+
+async def test_wave2_outbox_blocks_inflight_reconcile_and_handles_rejected_finalize(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-07: In-flight reconcile rejected (409); rejected finalize fails closed (504)."""
+    import asyncio
+
+    started_ev = asyncio.Event()
+    release_ev = asyncio.Event()
+    race_mark_failed = {"on": False}
+
+    class _SlowAdapter(_DemoViewAdapter):
+        adapter_type = "slow_demo"
+
+        async def list_actions(
+            self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
+        ) -> Sequence[ConnectorActionSpec]:
+            return (
+                ConnectorActionSpec(name="pay", summary="pay", input_schema={"type": "object"}),
+            )
+
+        async def invoke(
+            self,
+            config: BaseModel,
+            request: ActionInvokeRequest,
+            *,
+            http: HttpClient,
+            auth: AuthContext | None,
+        ) -> InvokeOutcome:
+            started_ev.set()
+            await release_ev.wait()
+            if race_mark_failed["on"]:
+                with state.begin_write() as uow:
+                    ob = uow.connectors.get_outbox_by_key(request.idempotency_key or "")
+                    assert ob is not None
+                    uow.connectors.update_outbox_state(
+                        ob.outbox_id, state="failed", updated_at_ns=999, error_code="raced"
+                    )
+                    uow.commit()
+            return InvokeSucceeded(data={"ok": True}, external_ref_id="ext-99")
+
+    state = SqlStateStore.from_data_dir(tmp_path / "inflightdb")
+    svc = ConnectorService(
+        state=state,
+        secrets=EnvSecretStore(prefix="I_", environ={}),
+        transport=FakeEventTransport(),
+        adapters={"slow_demo": _SlowAdapter()},
+    )
+    try:
+        svc.register_connector(RegisterConnectorInput("demo", "slow_demo", "test", {}))
+        await svc.sync_actions("demo")
+
+        task = asyncio.create_task(
+            svc.invoke_connector_action(
+                ActionCallRequest("agent:ceo", "connector.demo.pay", {}, idempotency_key="ik-live")
+            )
+        )
+        await started_ev.wait()
+        with pytest.raises(PreconditionFailedError, match="in flight"):
+            await svc.reconcile_outbox("demo", idempotency_key="ik-live")
+
+        race_mark_failed["on"] = True
+        release_ev.set()
+        with pytest.raises(OutcomeUnknownError, match="already finalized"):
+            await task
+    finally:
+        state.close()
