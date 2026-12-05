@@ -31,8 +31,10 @@ class OrchestratorDeps:
     dispatcher: CompanyDispatcher
     gateway: ActionGateway
     watchdog: HealthWatchdog | None = None
+    sweep_idle_sandboxes: Callable[[], int] | None = None
     clock: Clock | None = None
     poll_interval_seconds: float = 0.25
+    reclaim_interval_seconds: float = 30.0
 
 
 class ControlPlaneOrchestrator:
@@ -43,6 +45,8 @@ class ControlPlaneOrchestrator:
         self._clock: Clock = deps.clock or SystemClock()
         self._logger = get_logger("sourdough.orchestrator")
         self._in_flight: dict[str, asyncio.Task[DispatchOutcome]] = {}
+        self._last_reclaim_ns: int = 0
+        self._last_idle_sweep_ns: int = 0
 
     async def _run_agent_shift(self, agent_id: str) -> DispatchOutcome:
         try:
@@ -67,8 +71,33 @@ class ControlPlaneOrchestrator:
         finally:
             self._in_flight.pop(agent_id, None)
 
+    async def _run_periodic_maintenance(self, now_ns: int) -> None:
+        interval_ns = int(self._deps.reclaim_interval_seconds * 1_000_000_000)
+        if now_ns - self._last_reclaim_ns >= interval_ns:
+            self._last_reclaim_ns = now_ns
+            with contextlib.suppress(Exception), self._deps.state.begin_write() as uow:
+                reclaimed = list(uow.scheduler.reclaim_expired_shifts(now_ns=now_ns))
+                if reclaimed:
+                    uow.commit()
+                    self._logger.warning(
+                        "reclaimed_expired_shifts",
+                        count=len(reclaimed),
+                        shift_ids=reclaimed,
+                    )
+        if (
+            self._deps.sweep_idle_sandboxes is not None
+            and now_ns - self._last_idle_sweep_ns >= interval_ns
+        ):
+            self._last_idle_sweep_ns = now_ns
+            with contextlib.suppress(Exception):
+                destroyed = await asyncio.to_thread(self._deps.sweep_idle_sandboxes)
+                if destroyed > 0:
+                    self._logger.info("swept_idle_sandboxes", destroyed=destroyed)
+
     async def tick_once(self) -> list[str]:
-        """Fire due timers, run bounded health watchdog, and dispatch eligible agent shifts."""
+        """Fire due timers, run bounded maintenance/watchdog, and dispatch eligible shifts."""
+        now_ns = self._clock.now_ns()
+        await self._run_periodic_maintenance(now_ns)
         await self._deps.timers.tick()
         if self._deps.watchdog is not None:
             with contextlib.suppress(Exception):

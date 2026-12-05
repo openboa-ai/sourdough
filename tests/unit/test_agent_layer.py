@@ -55,7 +55,7 @@ def _shift(provider: str = "openai_codex", *, reset_session: bool = False) -> Sh
     )
 
 
-def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None:
+def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl2() -> None:
     adapter = AcpAdapter()
     for provider in ("openai_codex", "anthropic_claude", "google_gemini"):
         shift = _shift(provider)
@@ -66,11 +66,17 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None
         # All 4 Layer 1 OS SKILL.md playbooks present.
         skill_paths = [p for p in files if p.endswith("/SKILL.md")]
         assert len(skill_paths) == 4
+        if provider == "anthropic_claude":
+            assert "/tmp/sourdough/system.md" not in files
+        if provider == "google_gemini":
+            gem_cfg = files["/home/agent/.gemini/settings.json"].decode("utf-8")
+            assert '"GEMINI.md"' in gem_cfg and '"AGENTS.md"' in gem_cfg
 
         warm_req = adapter.build_exec_request(
             shift, prompt_path="/tmp/shift_prompt.md", warm_sandbox=True
         )
-        assert "--ttl" in warm_req.argv and "0" in warm_req.argv
+        assert "--ttl" in warm_req.argv and "2" in warm_req.argv
+        assert "0" not in warm_req.argv
         assert "0.05" not in warm_req.argv
         assert "--approve-all" in warm_req.argv
         assert "--model" in warm_req.argv and "gpt-6-luna" in warm_req.argv
@@ -82,10 +88,16 @@ def test_acp_adapter_stages_layer1_strictly_outside_repo_and_uses_ttl0() -> None
 
         fresh_preps = adapter.build_prepare_requests(shift, warm_sandbox=False)
         assert "sessions" in fresh_preps[0].argv and "new" in fresh_preps[0].argv
+        assert "--ttl" in fresh_preps[0].argv and "2" in fresh_preps[0].argv
         warm_preps = adapter.build_prepare_requests(shift, warm_sandbox=True)
         assert "sessions" in warm_preps[0].argv and "ensure" in warm_preps[0].argv
         if provider == "openai_codex":
             assert any("agent-full-access" in req.argv for req in fresh_preps)
+        if provider == "anthropic_claude":
+            assert any(".claude" in " ".join(req.argv) for req in fresh_preps)
+
+        drain_req = adapter.build_drain_request(shift)
+        assert ".acpx/queues" in " ".join(drain_req.argv)
 
         cancel_req = adapter.build_cancel_request(shift)
         assert "cancel" in cancel_req.argv

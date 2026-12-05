@@ -18,6 +18,7 @@ RUN apt-get update \
         git \
         gnupg \
         ripgrep \
+        tini \
     && mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
         | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
@@ -51,4 +52,5 @@ RUN printf '"""Plane 2 namespace for stdlib Sourdough SDK."""\n' > /opt/sourdoug
 USER 1000:1000
 WORKDIR /repo
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["sleep", "infinity"]

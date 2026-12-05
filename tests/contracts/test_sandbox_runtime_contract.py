@@ -138,22 +138,31 @@ class _FakeDockerClient:
 
 def test_docker_sandbox_enforces_hardened_oci_flags_and_network() -> None:
     captured_run: dict[str, Any] = {}
+    fake_client = _FakeDockerClient(captured_run)
     rt = DockerSandboxRuntime(
         socket_proxy_url="http://docker-proxy:2375",
         network_name="sourdough_sandbox_internal",
-        client=_FakeDockerClient(captured_run),
+        client=fake_client,
     )
     assert rt.is_available() == (True, None)
     handle = rt.acquire(_spec())
+    assert captured_run["init"] is True
     assert captured_run["read_only"] is True
     assert captured_run["cap_drop"] == ["ALL"]
     assert captured_run["security_opt"] == ["no-new-privileges:true"]
     assert captured_run["network"] == "sourdough_sandbox_internal"
+    assert "size=512m" in captured_run["tmpfs"]["/home/agent"]
     assert captured_run["labels"]["sourdough.instance_id"] == "inst-a"
     rt.write_file(handle, "/tmp/test.txt", b"data")
     result = rt.start_exec(handle, ExecRequest(argv=("echo", "ok"), cwd="/repo")).wait()
     assert result.exit_code == 0
     assert result.stdout == b"ok"
+
+    # Idle warm sandbox sweep destroys containers idle past idle_timeout_seconds (ADR-45).
+    rt.release(handle, destroy=False)
+    assert rt.sweep_idle(now_monotonic=0.0) == 0
+    assert rt.sweep_idle(now_monotonic=10**12) == 1
+    assert fake_client.containers.items[0].removed is True
 
 
 def test_openshell_policy_mapping_and_wait_deleted_replacement() -> None:

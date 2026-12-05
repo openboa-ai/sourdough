@@ -13,7 +13,7 @@ All five Track A design decisions (`ADR-17`..`ADR-21`) are locked prior to imple
 | ADR | Scope | Status |
 |---|---|---|
 | **`ADR-17`** | Two-Layer Harness Context Separation (Company Global/System Layer + 4 `SKILL.md` Playbooks Outside `/repo` vs. 100% Employee-Owned `/repo/agents/<id>/` & Shared `/repo` Conventions) | **LOCKED (Normative)** |
-| **`ADR-18`** | Immutable Provider Identity, Unified ACP Single-Adapter Execution (`acpx --ttl 0`, Zero Plane 2 MCP), Two-Line Session Lifecycle & Clean 3-Mode Steer | **LOCKED (Normative)** |
+| **`ADR-18`** | Immutable Provider Identity, Unified ACP Single-Adapter Execution (`acpx --ttl 2` + drain per `ADR-45`, Zero Plane 2 MCP), Two-Line Session Lifecycle & Clean 3-Mode Steer | **LOCKED (Normative)** |
 | **`ADR-19`** | Git-Native File Memory (`/repo/agents/<id>/MEMORY.md` + `memory/YYYY-MM-DD.md` + `memory/<topic>.md`), Disabled Ephemeral CLI Memory & Guardrailed `Memory Consolidation` | **LOCKED (Normative)** |
 | **`ADR-20`** | Operational Hygiene (`NO_OP`, Intra-Shift Tool-Repeat Guard), Ephemeral Subagent vs. Company Delegation Layering & 4-Tier Self-Modification Safety | **LOCKED (Normative)** |
 | **`ADR-21`** | Role-Free Founding Team Starter Kit (Executive + Finance/Accounting Day-1 Separation of Duties, Starter Chart of Accounts & Channels) | **LOCKED (Normative)** |
@@ -86,9 +86,10 @@ Plane 2 Container Runtime (Ephemeral per Sandbox — Never Committed to /repo Gi
   - *Requiring persistent `stdin` streams or vendor-specific RPC servers* breaks uniform `no-stdin` cloud sandbox portability and fails on harnesses lacking headless live-steer support.
 - **Decision:** Lock four cohesive execution invariants:
   1. **Immutable Provider Identity:** Every `agents` record binds immutable `(adapter, provider)` columns directly in DB at `agent.hire` time. `agent.update` MAY update `execution_profile_ref` (model version, `reasoning_effort`, billing tier, resource limits) strictly within the **same `(adapter, provider)`**; any cross-provider change MUST fail closed (`DomainRefused`) and be executed as `agent.update(retire)` + `agent.hire`.
-  2. **Unified `AcpAdapter` via `acpx --ttl 0` (`src/sourdough/agent/adapters/acp.py`):**
-     - Standardizes Phase 1 execution on **one** adapter driving `codex` (`@agentclientprotocol/codex-acp`), `claude` (`@agentclientprotocol/claude-agent-acp`), `gemini` (`gemini --acp`), and future ACP-compliant harnesses through identical `no-stdin` commands (`acpx --ttl 0 --format json <agent> ...`, `cwd = /repo/agents/<id>`, zero `--mcp-config`; actions execute via pre-installed `sd` CLI & stdlib `sourdough_client`, `ADR-23`).
-     - **`--ttl 0` Lifetime Rule:** The `acpx` owner process stays alive strictly for the duration of the active Shift (supporting cooperative `acpx <agent> cancel -s main` mid-shift) and exits cleanly the instant the Shift ends (zero idle background daemons, zero zombie processes). Every subsequent Shift launches fresh with the newly minted `ShiftToken` env while natively reusing the warm session ledger on sandbox disk (`resume -> load -> fresh` automatic fallback).
+  2. **Unified `AcpAdapter` via `acpx --ttl 2` (`src/sourdough/agent/adapters/acp.py`, `ADR-45`):**
+     - Standardizes Phase 1 execution on **one** adapter driving `codex` (`@agentclientprotocol/codex-acp`), `claude` (`@agentclientprotocol/claude-agent-acp`), `gemini` (`gemini --acp`), and future ACP-compliant harnesses through identical `no-stdin` commands (`acpx --ttl 2 --format json <agent> ...`, `cwd = /repo/agents/<id>`, zero `--mcp-config`; actions execute via pre-installed `sd` CLI & stdlib `sourdough_client`, `ADR-23`, `ADR-45`).
+     - **`--ttl 2` Lifetime & Drain Rule (`ADR-45`):** Because `acpx --ttl 0` keeps the queue owner alive forever, `AcpAdapter` invokes `acpx --ttl 2` (2-second idle shutdown) paired with a bounded shift-end queue drain (`build_drain_request`) before warm container reuse. The queue owner flushes its ACP session snapshot cleanly to `~/.acpx/sessions/` and exits with all child threads (zero `PidsLimit` exhaustion, zero zombie processes under `Init: True`/`tini`), ensuring every subsequent Shift launches with the freshly minted `ShiftToken` env while natively reusing the warm session ledger (`resume -> load -> fresh` automatic fallback).
+     - **Three-Harness Parity (`ADR-45`):** `openai_codex` uses `~/.codex/AGENTS.md` + `config.toml`; `anthropic_claude` receives Layer 1 via `--append-system-prompt` and mounts untracked `.claude/skills -> .agents/skills` symlinks excluded via `.git/info/exclude`; `google_gemini` configures `settings.json` `context.fileName: ["GEMINI.md", "AGENTS.md"]`.
      - `AgentAdapter` Protocol remains extensible so a direct-CLI or future ACP v2 HTTP/WS adapter can be plugged in without modifying Core OS if a specific provider requires it.
   3. **Work-Scoped Session Virtualization, Taint Isolation & Context-Pressure Rollover (`ADR-35`, `ADR-37`):**
      - **Scoped Sessions (`acpx -s <scope>`):** `CompanyDispatcher` (`company/context_vm.py`) routes every shift deterministically to `work-<short_work_id>` (single primary `work_id`), `consolidation` (always fresh), or `ops` (general coordination) rather than sharing one immortal `-s main` session across unrelated tasks.
@@ -103,8 +104,8 @@ Plane 2 Container Runtime (Ephemeral per Sandbox — Never Committed to /repo Gi
 | **3. `Emergency Pause`** *(Kill Switch)* | `Operational Pause` (`company:all`, `agent:<id>`, `connector:<name>`) | Synchronous `0ms` `ShiftToken` revocation + `ExecHandle.kill()` + dispatch halt until explicitly released. |
 
 - **Consequences & Trade-Offs:**
-  - *Gained:* Single adapter covering all 3 frontier harnesses + future ACP harnesses; uniform NDJSON telemetry, cooperative `cancel`, and `resume -> load -> fresh` recovery; zero per-shift token staleness (`--ttl 0`); zero `--mcp-config` fragility; zero cold-cache rewrite bills.
-  - *Accepted Trade-Off:* `deploy/agent-sandbox.Dockerfile` bundles `acpx`, official ACP adapter packages, provider CLIs, `sd` CLI, and `sourdough_client` (verified in Phase 1A/Phase 2 live container smoke tests; direct-CLI fallback remains cleanly supported via `AgentAdapter`).
+  - *Gained:* Single adapter covering all 3 frontier harnesses + future ACP harnesses; uniform NDJSON telemetry, cooperative `cancel`, and `resume -> load -> fresh` recovery; zero per-shift token staleness (`--ttl 2` + drain); zero `--mcp-config` fragility; zero cold-cache rewrite bills.
+  - *Accepted Trade-Off:* `deploy/agent-sandbox.Dockerfile` bundles `tini`, `acpx`, official ACP adapter packages, provider CLIs, `sd` CLI, and `sourdough_client` (verified in Phase 1A/Phase 2 live container smoke tests; direct-CLI fallback remains cleanly supported via `AgentAdapter`).
 
 ### 2.2 Shift Execution, Warm Resume & 3-Mode Steer Flow
 
@@ -112,8 +113,8 @@ Plane 2 Container Runtime (Ephemeral per Sandbox — Never Committed to /repo Gi
 flowchart TB
   IN["New Event -> Inbox"] --> BUSY{"Employee currently\nrunning a Shift?"}
   BUSY -->|"No"| WARM{"Warm Sandbox alive &\nnot post-Consolidation?"}
-  WARM -->|"Yes"| RES["acpx --ttl 0 --format json\nprompt -s main (resume -> load -> fresh)\nwith fresh ShiftToken env (0 MCP config)"]
-  WARM -->|"No (Cold / Reset)"| FRESH["acpx --ttl 0 --format json\nsessions new -> prompt -s main\n(Clean Fresh Context)"]
+  WARM -->|"Yes"| RES["acpx --ttl 2 --format json\nprompt -s <scope> (resume -> load -> fresh)\nwith fresh ShiftToken env (0 MCP config)"]
+  WARM -->|"No (Cold / Reset)"| FRESH["acpx --ttl 2 --format json\nsessions new -> prompt -s <scope>\n(Clean Fresh Context)"]
 
   BUSY -->|"Yes: Follow-up (Default)"| Q["Stay queued in Inbox (Board priority=0)\nRuns immediately after current Shift finishes"]
   BUSY -->|"Yes: Interrupt & Redirect"| CANCEL["acpx cancel -s main (fallback SIGINT/SIGTERM)\nSettle Shift='interrupted' (keep Warm tree)\n-> Immediate next Shift with priority=0 steer"]
@@ -195,7 +196,7 @@ flowchart TB
 - `REQ-AGT-01` (**Physical Two-Layer Context Split**): Company-enforced rules, `agents.mission`, and 4 Layer 1 OS `SKILL.md` playbooks MUST stage exclusively into the external harness's global/system layer outside `/repo`; `/repo/agents/<id>/` MUST remain 100% employee-owned R/W with zero Control-Plane-projected files.
 - `REQ-AGT-02` (**Standard Hierarchical Skill Discovery Path**): Employee skills MUST reside under `/repo/agents/<id>/.agents/skills/<name>/SKILL.md` and company shared skills under `/repo/.agents/skills/<name>/SKILL.md`, relying on native external harness Progressive Disclosure from `cwd = /repo/agents/<id>` (with ephemeral `.git/info/exclude`d symlinks for `anthropic_claude` if needed so Git remains vendor-neutral).
 - `REQ-AGT-03` (**Immutable Provider Identity**): `agents` MUST persist immutable `(adapter, provider)` columns at `agent.hire`; `agent.update` MUST reject cross-provider changes fail-closed (`DomainRefused`).
-- `REQ-AGT-04` (**ACP Single-Adapter & `--ttl 0` Fencing**): Default Phase 1 execution MUST use `AcpAdapter` (`acpx --ttl 0 --format json`, zero `--mcp-config`) so every Shift receives a fresh `ShiftToken` env for `sd` CLI / `sourdough_client` and leaves zero idle background socket daemons after completion.
+- `REQ-AGT-04` (**ACP Single-Adapter & `--ttl 2` Bounded Lifecycle**, updated by `ADR-45`): Default Phase 1 execution MUST use `AcpAdapter` (`acpx --ttl 2 --format json` + shift-end queue drain, zero `--mcp-config`) so every Shift receives a fresh `ShiftToken` env for `sd` CLI / `sourdough_client` and leaves zero immortal background queue owners after completion.
 - `REQ-AGT-05` (**Two-Line Session Lifecycle**): `AcpAdapter` MUST resume the warm session (`resume -> load -> fresh`) while the sandbox stays alive, and MUST start a fresh session (`sessions new`) on cold sandbox acquisition or immediately following `Memory Consolidation`.
 - `REQ-AGT-06` (**Clean 3-Mode Steer**): Control Plane MUST distinguish `Follow-up` (non-interrupting `Inbox` enqueue), `Interrupt & Redirect` (`acpx cancel` -> `interrupted` without pushing partial edits -> immediate `priority = 0` Shift), and `Emergency Pause` (`0ms` token revoke + `kill`), and MUST NOT inject steer text into unrelated action responses.
 - `REQ-AGT-07` (**Git-Only Durable Memory**): Staged CLI configs MUST disable container-local ephemeral auto-memory directories; durable employee memory MUST reside exclusively in `/repo/agents/<id>/MEMORY.md` and `/repo/agents/<id>/memory/`.

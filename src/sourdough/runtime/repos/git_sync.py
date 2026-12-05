@@ -13,6 +13,7 @@ from sourdough.foundation.contracts.sandbox import (
 from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.runtime.repos.git_reconcile import (
     GitSyncContext,
+    clear_stale_index_lock,
     exec_git,
     parse_porcelain_paths,
     reconcile_clone_to_origin,
@@ -71,6 +72,7 @@ def sync_repo_in_sandbox(
         if rc != 0:
             raise PreconditionFailedError(f"Sandbox git clone failed: {err}")
     else:
+        clear_stale_index_lock(runtime, handle, mount, env=env)
         rc, _, err = exec_git(
             runtime,
             handle,
@@ -139,13 +141,15 @@ def _divert_branch(
     detail: str,
     changed: tuple[str, ...],
 ) -> SyncResult:
-    exec_git(
+    rc, _, err = exec_git(
         ctx.runtime,
         ctx.handle,
         argv=("git", "push", "origin", f"HEAD:refs/heads/{divert_ref}"),
         cwd=ctx.mount.mount_path,
         env=ctx.env,
     )
+    if rc != 0:
+        raise PreconditionFailedError(f"Failed to push diversion branch '{divert_ref}': {err}")
     return SyncResult(
         status=status,
         commit_sha=_head_sha(ctx),
@@ -205,6 +209,8 @@ def commit_and_push_safety_net(
                 "commit",
                 "-m",
                 f"chore({agent_id}): save shift {shift_id} workspace updates",
+                "--",
+                agent_dir,
             ),
             cwd=mount.mount_path,
             env=env,

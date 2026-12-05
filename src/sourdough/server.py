@@ -228,6 +228,7 @@ def build_control_plane(
             dispatcher=company_dispatcher,
             gateway=gateway,
             watchdog=watchdog,
+            sweep_idle_sandboxes=getattr(sandbox, "sweep_idle", None),
         )
     )
     write_lock = repo.repo_write_lock if isinstance(repo, LocalGitRepoStore) else threading.Lock()
