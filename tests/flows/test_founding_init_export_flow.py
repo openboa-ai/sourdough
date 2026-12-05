@@ -12,6 +12,9 @@ from starlette.testclient import TestClient
 from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.cli import main as cli_main
+from sourdough.company.access import BindPolicyInput
+from sourdough.company.admin.export import build_portable_export
+from sourdough.foundation.contracts.state_models import PolicyStatementRecord
 from sourdough.foundation.errors import NotFoundError
 from sourdough.runtime.events import SqlEventTransport
 from sourdough.server import ControlPlaneRuntime, build_control_plane
@@ -114,3 +117,57 @@ def test_day0_founding_init_idempotency_sod_and_portable_export_roundtrip(
         rt1.state.close()
         if isinstance(rt1.events, SqlEventTransport):
             rt1.events.close()
+
+
+def test_wave2_export_excludes_expired_policy_bindings(tmp_path: pathlib.Path) -> None:
+    """REQ-REF-08: build_portable_export filters bindings at clock.now_ns()."""
+
+    class _FixedClock:
+        def __init__(self, t: int) -> None:
+            self.t = t
+
+        def now_ns(self) -> int:
+            return self.t
+
+    rt = build_control_plane(tmp_path / "exp-inst", sandbox_override=FakeSandboxRuntime(tmp_path))
+    try:
+        with TestClient(rt.server.admin_app, base_url="http://admin.local") as client:
+            _run_cli(client, ["init", "--template", str(FOUNDING_TEMPLATE)])
+        pol_exp = rt.policies.upsert_policy(
+            name="expired-only-policy",
+            description="Should never be exported after expiry",
+            statements=(PolicyStatementRecord("s-exp", "", "allow", "work.list", "*"),),
+            actor_id="board:owner",
+        )
+        pol_live = rt.policies.upsert_policy(
+            name="active-live-policy",
+            description="Should be exported while active",
+            statements=(PolicyStatementRecord("s-live", "", "allow", "work.list", "*"),),
+            actor_id="board:owner",
+        )
+        rt.policies.bind_policy(
+            BindPolicyInput(
+                subject_id="agent:ceo",
+                policy_id=pol_exp.policy_id,
+                binding_kind="grant",
+                actor_id="board:owner",
+                expires_at_ns=500,
+            )
+        )
+        rt.policies.bind_policy(
+            BindPolicyInput(
+                subject_id="agent:ceo",
+                policy_id=pol_live.policy_id,
+                binding_kind="grant",
+                actor_id="board:owner",
+                expires_at_ns=5_000,
+            )
+        )
+        exported = build_portable_export(state=rt.state, repo=rt.repo, clock=_FixedClock(1_000))
+        ceo_entry = next(a for a in exported["team"]["agents"] if a["agent_id"] == "ceo")
+        assert "active-live-policy" in ceo_entry["grant_policies"]
+        assert "expired-only-policy" not in ceo_entry["grant_policies"]
+    finally:
+        rt.state.close()
+        if isinstance(rt.events, SqlEventTransport):
+            rt.events.close()

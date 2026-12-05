@@ -6,16 +6,17 @@ import json
 from collections.abc import Sequence
 
 from sourdough.foundation.contracts.state_models import InboxItemRecord
+from sourdough.foundation.contracts.types import is_board_principal
 
 _EXOGENOUS_TOPICS = frozenset({"board.steer", "timer.due", "memory.consolidation_due"})
 _EXOGENOUS_SOURCES = frozenset({"board", "admin", "core.scheduler"})
 
 
-def is_exogenous_actor(actor_id: str | None) -> bool:
+def is_exogenous_actor(actor_id: str | None, *, admin_ids: Sequence[str] | None = None) -> bool:
     """Return True for Board or system actors that reset causal loop_depth to 0."""
-    if not actor_id:
+    if not actor_id or actor_id == "system":
         return True
-    return actor_id in {"board", "system"} or actor_id.startswith("board:")
+    return is_board_principal(actor_id, admin_ids)
 
 
 def next_causal_fields(
@@ -25,10 +26,11 @@ def next_causal_fields(
     correlation_id: str = "",
     causation_id: str | None = None,
     fallback_correlation_id: str = "",
+    admin_ids: Sequence[str] | None = None,
 ) -> tuple[int, str, str | None]:
     """Compute (loop_depth, correlation_id, causation_id) for an emitted child EventEnvelope."""
     corr = correlation_id.strip() or fallback_correlation_id
-    if is_exogenous_actor(actor_id):
+    if is_exogenous_actor(actor_id, admin_ids=admin_ids):
         return 0, corr, causation_id
     return max(0, trigger_loop_depth) + 1, corr, causation_id
 

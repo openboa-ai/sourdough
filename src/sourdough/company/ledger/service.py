@@ -6,6 +6,8 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from pydantic import ValidationError
+
 from sourdough.company.ledger.settlement import (
     FinancialSettledEvent,
     deterministic_external_idempotency_key,
@@ -19,7 +21,7 @@ from sourdough.foundation.contracts.state_models import (
     UsageRecord,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
 
 
 def compute_api_cost_minor(
@@ -131,7 +133,10 @@ class LedgerService:
         shift_id: str | None = None,
     ) -> LedgerTransactionRecord:
         """Validate connector.<name>.financial.settled & post balanced double-entry (ADR-27)."""
-        event = FinancialSettledEvent.model_validate(dict(raw_payload))
+        try:
+            event = FinancialSettledEvent.model_validate(dict(raw_payload))
+        except ValidationError as exc:
+            raise ValidationFailedError(f"Invalid external settlement payload: {exc}") from exc
         idem_key = deterministic_external_idempotency_key(connector_name, event.external_ref)
         now_ns = self._clock.now_ns()
 

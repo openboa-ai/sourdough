@@ -12,16 +12,23 @@ from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import WorkEntryRecord, WorkItemRecord
-from sourdough.foundation.contracts.types import IdGenerator
+from sourdough.foundation.contracts.types import (
+    IdGenerator,
+    is_board_principal,
+    normalize_agent_id,
+)
 from sourdough.foundation.errors import PreconditionFailedError
 
 
 def clean_agent_id(actor_or_agent: str | None) -> str | None:
     if actor_or_agent is None:
         return None
-    if actor_or_agent.startswith("agent:"):
-        return actor_or_agent.removeprefix("agent:")
-    return actor_or_agent.strip() or None
+    cleaned = (
+        normalize_agent_id(actor_or_agent)
+        if actor_or_agent.startswith("agent:")
+        else actor_or_agent.strip()
+    )
+    return cleaned or None
 
 
 def normalize_feedback_hash(feedback: str) -> str:
@@ -162,7 +169,7 @@ def resolve_completed_target(
     """Target work.completed to active creator agent when distinct from completing actor."""
     creator = clean_agent_id(created_by)
     actor = clean_agent_id(actor_id)
-    if not creator or creator == actor or created_by.startswith("board:") or created_by == "board":
+    if not creator or creator == actor or is_board_principal(created_by):
         return ()
     rec = uow.agents.get(creator)
     return (creator,) if rec is not None and rec.status == "active" else ()
@@ -189,7 +196,7 @@ def build_parent_rollup_event(
         return None
     target: str | None = None
     for candidate in (parent.assignee_id, clean_agent_id(parent.created_by), "ceo"):
-        if not candidate or candidate.startswith("board:") or candidate == "board":
+        if not candidate or is_board_principal(candidate):
             continue
         ag = uow.agents.get(candidate)
         if ag is not None and ag.status == "active":
@@ -247,7 +254,7 @@ def build_escalation_event(params: EscalationEventInput, *, ids: IdGenerator) ->
         fallback_correlation_id=ev_id,
     )
     target = params.escalation_target
-    targets = (target,) if not target.startswith("board:") else ()
+    targets = (target,) if not is_board_principal(target) else ()
     return EventEnvelope(
         event_id=ev_id,
         topic="board.escalation",

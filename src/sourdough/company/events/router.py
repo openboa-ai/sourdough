@@ -14,7 +14,14 @@ from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import EventSubscriptionRecord, InboxItemRecord
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    is_board_principal,
+    normalize_agent_id,
+)
 from sourdough.foundation.topics import topic_matches
 
 MAX_LOOP_DEPTH = 12
@@ -51,7 +58,7 @@ class EventRouterHooks:
 
 def _actor_agent_id(actor_id: str | None) -> str | None:
     if actor_id and actor_id.startswith("agent:"):
-        return actor_id.removeprefix("agent:")
+        return normalize_agent_id(actor_id)
     return None
 
 
@@ -119,8 +126,10 @@ class _SlidingSourceLimiter:
         return True
 
 
-def _priority_for_topic(topic: str, *, actor_id: str | None = None) -> int:
-    is_board = bool(actor_id and (actor_id == "board" or actor_id.startswith("board:")))
+def _priority_for_topic(
+    topic: str, *, actor_id: str | None = None, admin_ids: Sequence[str] | None = None
+) -> int:
+    is_board = is_board_principal(actor_id, admin_ids)
     if topic == "board.steer" or is_board:
         return 0
     if topic.startswith(
@@ -277,7 +286,12 @@ class EventRouter:
                     sort_keys=True,
                     ensure_ascii=False,
                 )
-                prio = _priority_for_topic(env.topic, actor_id=env.actor_id)
+                admin_ids = (
+                    self._config_provider().company.admin_ids
+                    if self._config_provider is not None
+                    else None
+                )
+                prio = _priority_for_topic(env.topic, actor_id=env.actor_id, admin_ids=admin_ids)
                 for agent_id in recipients:
                     inserted = uow.scheduler.enqueue_inbox_idempotent(
                         InboxItemRecord(

@@ -319,7 +319,11 @@ def build_control_plane(
             connector_admin=admin_handler,
             dispatcher=gateway,
             webhook_ingress=connectors,
-            security=resolve_admin_security(cfg, secrets),
+            security=resolve_admin_security(
+                cfg,
+                secrets,
+                admin_ids_provider=lambda: config_mgr.get().config.company.admin_ids,
+            ),
         )
     )
     server = DualListenerServer(

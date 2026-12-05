@@ -34,6 +34,9 @@ from sourdough.foundation.errors import (
     NotFoundError,
     OutcomeUnknownError,
     PreconditionFailedError,
+    SchemaDriftError,
+    UnauthorizedError,
+    ValidationFailedError,
 )
 from sourdough.foundation.scrubbing import scrub_value
 
@@ -136,9 +139,7 @@ async def invoke_via_outbox(
             http=target.http,
             auth=target.auth,
         )
-    except PreconditionFailedError as exc:
-        if "schema_drift" in exc.message:
-            await deps.on_schema_drift(rec, request.actor_id, exc.message)
+    except SchemaDriftError as exc:
         with deps.state.begin_write() as uow:
             uow.connectors.update_outbox_state(
                 ob.outbox_id,
@@ -147,7 +148,26 @@ async def invoke_via_outbox(
                 error_code="schema_drift",
             )
             uow.commit()
+        await deps.on_schema_drift(rec, request.actor_id, exc.message)
         raise
+    except (PreconditionFailedError, ValidationFailedError, UnauthorizedError) as exc:
+        with deps.state.begin_write() as uow:
+            uow.connectors.update_outbox_state(
+                ob.outbox_id,
+                state="failed",
+                updated_at_ns=deps.clock.now_ns(),
+                error_code=exc.code.value,
+            )
+            uow.commit()
+        raise
+    except Exception as exc:
+        return await _finalize_outbox(
+            deps=deps,
+            rec=rec,
+            ob=ob,
+            act_name=act_name,
+            outcome=InvokeUnknown(message=str(exc)),
+        )
 
     return await _finalize_outbox(deps=deps, rec=rec, ob=ob, act_name=act_name, outcome=outcome)
 
@@ -246,39 +266,45 @@ def _apply_reconcile_outcome(
         ext_ref = outcome.external_ref_id or ob.external_ref_id
         safe_receipt = scrub_value(dict(outcome.data))
         with state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
+            updated = uow.connectors.update_outbox_state(
                 ob.outbox_id,
                 state="succeeded",
                 updated_at_ns=now_ns,
                 external_ref_id=ext_ref,
                 receipt_redacted_json=json.dumps(safe_receipt, sort_keys=True),
             )
+            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
             uow.commit()
     elif isinstance(outcome, ReconcileConfirmedFailed):
         new_state = "failed"
         detail = outcome.message
         with state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
+            updated = uow.connectors.update_outbox_state(
                 ob.outbox_id, state="failed", updated_at_ns=now_ns, error_code=outcome.error_code
             )
+            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
             uow.commit()
     elif isinstance(outcome, ReconcileNotFound):
         new_state = "failed"
         with state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
+            updated = uow.connectors.update_outbox_state(
                 ob.outbox_id, state="failed", updated_at_ns=now_ns, error_code="not_found_external"
             )
+            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
             uow.commit()
     else:
         new_state = "outcome_unknown"
         with state.begin_write() as uow:
-            uow.connectors.update_outbox_state(
+            updated = uow.connectors.update_outbox_state(
                 ob.outbox_id,
                 state="outcome_unknown",
                 updated_at_ns=now_ns,
                 error_code="still_pending",
             )
+            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
             uow.commit()
+    if current is not None:
+        return current.state, current.external_ref_id, "already_terminal"
     return new_state, ext_ref, detail
 
 

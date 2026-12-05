@@ -341,5 +341,5 @@ class AdminProductionHandler(Protocol):
     async def start_connector_oauth(self, name: str) -> Mapping[str, Any]: ...
 
     async def callback_connector_oauth(
-        self, name: str, *, code: str, state: str
+        self, name: str, *, code: str, state: str, actor_id: str = "board:owner"
     ) -> Mapping[str, Any]: ...

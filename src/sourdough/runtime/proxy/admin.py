@@ -26,7 +26,7 @@ from sourdough.foundation.contracts.proxy import (
 from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
 from sourdough.foundation.telemetry import current_trace_id
-from sourdough.runtime.proxy.admin_security import AdminSecurityConfig
+from sourdough.runtime.proxy.admin_security import AdminSecurityConfig, validate_admin_actor
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +52,11 @@ def problem_response(exc: SourdoughError, request: Request) -> JSONResponse:
         status_code=exc.status_code,
         media_type="application/problem+json",
     )
+
+
+def extract_admin_actor(request: Request, deps: AdminIngressDeps) -> str:
+    """Validate optional X-Sourdough-Actor header against syntax and live Board admin_ids."""
+    return validate_admin_actor(request.headers.get("x-sourdough-actor"), deps.security)
 
 
 async def handle_healthz(request: Request, deps: AdminIngressDeps) -> JSONResponse:
@@ -81,8 +86,14 @@ async def handle_patch_config(request: Request, deps: AdminIngressDeps) -> JSONR
         patch = body.get("patch")
         if not isinstance(patch, dict):
             raise ValidationFailedError("'patch' must be a JSON object.")
-        replace_paths = body.get("replace_paths") or []
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        raw_replace = body.get("replace_paths")
+        if raw_replace is None:
+            replace_paths: list[str] = []
+        elif isinstance(raw_replace, list) and all(isinstance(p, str) for p in raw_replace):
+            replace_paths = raw_replace
+        else:
+            raise ValidationFailedError("'replace_paths' must be a list of strings.")
+        actor = extract_admin_actor(request, deps)
         snap = await deps.admin.patch_config(
             patch,
             base_hash=body["base_hash"],
@@ -101,14 +112,21 @@ async def handle_admin_action_call(request: Request, deps: AdminIngressDeps) -> 
         body: Any = json.loads((await request.body()).decode("utf-8"))
         if not isinstance(body, dict) or not isinstance(body.get("action"), str):
             raise ValidationFailedError("Requires JSON object with 'action'.")
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
+        raw_args = body.get("args")
+        args: Any = {} if raw_args is None else raw_args
+        if not isinstance(args, dict):
+            raise ValidationFailedError("Field 'args' must be a JSON object.")
+        dry_run = body.get("dry_run", False)
+        if not isinstance(dry_run, bool):
+            raise ValidationFailedError("Field 'dry_run' must be a boolean.")
         res = await deps.dispatcher.call_action(
             ActionCallRequest(
                 actor_id=actor,
                 action=body["action"],
-                args=body.get("args") or {},
+                args=args,
                 idempotency_key=body.get("idempotency_key"),
-                dry_run=bool(body.get("dry_run", False)),
+                dry_run=dry_run,
                 trace_id=current_trace_id(),
             )
         )
@@ -211,7 +229,7 @@ async def handle_bootstrap(request: Request, deps: AdminIngressDeps) -> JSONResp
         body: Any = json.loads((await request.body()).decode("utf-8"))
         if not isinstance(body, dict):
             raise ValidationFailedError("Bootstrap body must be a JSON object.")
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.admin_ops.bootstrap(body, actor_id=actor)))
     except UnicodeDecodeError, json.JSONDecodeError:
         return problem_response(ValidationFailedError("Invalid JSON body."), request)
@@ -235,7 +253,7 @@ async def handle_pause_engage(request: Request, deps: AdminIngressDeps) -> JSONR
         body: Any = json.loads((await request.body()).decode("utf-8"))
         if not isinstance(body, dict) or not isinstance(body.get("scope"), str):
             raise ValidationFailedError("POST /v1/admin/pause requires string 'scope'.")
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.admin_ops.engage_pause(
             body["scope"], reason=str(body.get("reason", "")), actor_id=actor
         )
@@ -251,7 +269,7 @@ async def handle_pause_resume(request: Request, deps: AdminIngressDeps) -> JSONR
         return problem_response(NotFoundError("Pause endpoint not enabled."), request)
     try:
         scope = str(request.path_params["scope"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.admin_ops.resume_pause(scope, actor_id=actor)
         return JSONResponse(dict(res))
     except SourdoughError as exc:

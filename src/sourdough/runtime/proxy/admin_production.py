@@ -9,7 +9,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
-from sourdough.runtime.proxy.admin import AdminIngressDeps, problem_response
+from sourdough.runtime.proxy.admin import (
+    AdminIngressDeps,
+    extract_admin_actor,
+    problem_response,
+)
 from sourdough.runtime.proxy.admin_audit import _parse_int_query
 
 
@@ -55,7 +59,7 @@ async def handle_board_ack(request: Request, deps: AdminIngressDeps) -> JSONResp
             isinstance(ack_at_ns, bool) or not isinstance(ack_at_ns, int)
         ):
             raise ValidationFailedError("'ack_at_ns' must be an integer.")
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(
             dict(await deps.admin_prod.ack_board_visit(ack_at_ns=ack_at_ns, actor_id=actor))
         )
@@ -76,7 +80,7 @@ async def handle_approve_work(request: Request, deps: AdminIngressDeps) -> JSONR
         if isinstance(exp_ver, bool) or not isinstance(exp_ver, int):
             raise ValidationFailedError("Approve requires integer 'expected_version'.")
         work_id = str(request.path_params["work_id"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.admin_prod.approve_work(
             work_id,
             expected_version=exp_ver,
@@ -135,7 +139,7 @@ async def handle_retry_inbox(request: Request, deps: AdminIngressDeps) -> JSONRe
         return problem_response(NotFoundError("Inbox retry endpoint not enabled."), request)
     try:
         item_id = str(request.path_params["item_id"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.admin_prod.retry_inbox(item_id, actor_id=actor)))
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -146,7 +150,7 @@ async def handle_cancel_inbox(request: Request, deps: AdminIngressDeps) -> JSONR
         return problem_response(NotFoundError("Inbox cancel endpoint not enabled."), request)
     try:
         item_id = str(request.path_params["item_id"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.admin_prod.cancel_inbox(item_id, actor_id=actor)))
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -160,7 +164,7 @@ async def handle_resolve_outbox(request: Request, deps: AdminIngressDeps) -> JSO
         if not isinstance(body, dict) or not isinstance(body.get("outcome"), str):
             raise ValidationFailedError("Outbox resolve requires JSON object with 'outcome'.")
         outbox_id = str(request.path_params["outbox_id"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         res = await deps.admin_prod.resolve_outbox(
             outbox_id,
             outcome=body["outcome"],
@@ -182,7 +186,7 @@ async def handle_patch_connector(request: Request, deps: AdminIngressDeps) -> JS
         if not isinstance(body, dict):
             raise ValidationFailedError("PATCH connector requires a JSON object body.")
         name = str(request.path_params["name"])
-        actor = request.headers.get("x-sourdough-actor", "board:owner")
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.admin_prod.patch_connector(name, body, actor_id=actor)))
     except UnicodeDecodeError, json.JSONDecodeError:
         return problem_response(ValidationFailedError("Invalid JSON body."), request)
@@ -212,8 +216,13 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
             if isinstance(body, dict):
                 code = str(body.get("code", ""))
                 state = str(body.get("state", ""))
+        actor = extract_admin_actor(request, deps)
         return JSONResponse(
-            dict(await deps.admin_prod.callback_connector_oauth(name, code=code, state=state))
+            dict(
+                await deps.admin_prod.callback_connector_oauth(
+                    name, code=code, state=state, actor_id=actor
+                )
+            )
         )
     except UnicodeDecodeError, json.JSONDecodeError:
         return problem_response(ValidationFailedError("Invalid JSON body."), request)

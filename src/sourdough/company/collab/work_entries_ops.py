@@ -19,7 +19,11 @@ from sourdough.foundation.contracts.state_models import (
     WorkItemRecord,
     WorkKind,
 )
-from sourdough.foundation.contracts.types import IdGenerator
+from sourdough.foundation.contracts.types import (
+    IdGenerator,
+    is_board_principal,
+    normalize_agent_id,
+)
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
@@ -85,14 +89,14 @@ class _EntryEventCtx:
 def extract_entry_mentions(body: str, explicit: Sequence[str] = ()) -> tuple[str, ...]:
     seen: list[str] = []
     for raw in (*explicit, *_MENTION_RE.findall(body)):
-        clean = raw.removeprefix("@").removeprefix("agent:").strip()
+        clean = normalize_agent_id(raw)
         if clean and clean not in seen:
             seen.append(clean)
     return tuple(seen)
 
 
 def _is_board_actor(actor_id: str) -> bool:
-    return actor_id == "board" or actor_id.startswith("board:")
+    return is_board_principal(actor_id)
 
 
 def replace_work(cur: WorkItemRecord, **changes: Any) -> WorkItemRecord:

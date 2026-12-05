@@ -4,24 +4,53 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
-from sourdough.company.handlers.common import ActionSpec, optional_int, optional_str, paginate_items
+from pydantic import StrictInt
+
+from sourdough.company.handlers.common import (
+    ActionArgsModel,
+    ActionSpec,
+    paginate_items,
+    typed_action,
+)
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AuditOutcome, OutboxState
-from sourdough.foundation.errors import ValidationFailedError
 
 
-async def _usage_report(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    mode = optional_str(req.args, "mode") or "summary"
-    aid = optional_str(req.args, "agent_id")
+class UsageReportArgs(ActionArgsModel):
+    mode: Literal["summary", "raw"] = "summary"
+    agent_id: str | None = None
+    cursor: str | None = None
+    limit: StrictInt | None = None
+
+
+class OutboxListArgs(ActionArgsModel):
+    connector_name: str | None = None
+    connector_id: str | None = None
+    state: OutboxState | None = None
+    cursor: str | None = None
+    limit: StrictInt | None = None
+
+
+class AuditListArgs(ActionArgsModel):
+    actor_id: str | None = None
+    action: str | None = None
+    outcome: AuditOutcome | None = None
+    trace_id: str | None = None
+    cursor: str | None = None
+    limit: StrictInt | None = None
+
+
+async def _usage_report(
+    req: ActionCallRequest, args: UsageReportArgs, *, state: StateStore
+) -> Mapping[str, Any]:
+    del req
     with state.begin_read() as ro:
-        rows = ro.ledger.list_usage(agent_id=aid, limit=5000)
-    if mode == "raw":
-        page, nxt = paginate_items(
-            rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-        )
+        rows = ro.ledger.list_usage(agent_id=args.agent_id, limit=5000)
+    if args.mode == "raw":
+        page, nxt = paginate_items(rows, cursor=args.cursor, limit=args.limit)
         return {
             "records": [
                 {
@@ -90,19 +119,23 @@ async def _usage_report(req: ActionCallRequest, *, state: StateStore) -> Mapping
     }
 
 
-async def _outbox_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    raw_state = optional_str(req.args, "state")
-    states: tuple[OutboxState, ...] | None = None
-    if raw_state is not None:
-        if raw_state not in {"pending", "dispatching", "outcome_unknown", "succeeded", "failed"}:
-            raise ValidationFailedError(f"Invalid outbox state '{raw_state}'.")
-        st_one: OutboxState = raw_state  # type: ignore[assignment]
-        states = (st_one,)
+async def _outbox_list(
+    req: ActionCallRequest, args: OutboxListArgs, *, state: StateStore
+) -> Mapping[str, Any]:
+    del req
+    states = (args.state,) if args.state is not None else None
     with state.begin_read() as ro:
-        rows = ro.connectors.list_outbox(states=states, limit=5000)
-    page, nxt = paginate_items(
-        rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
+        rows = list(ro.connectors.list_outbox(states=states, limit=5000))
+        target_conn_id = args.connector_id
+        if args.connector_name is not None:
+            conn = ro.connectors.get_connector(args.connector_name)
+            if conn is None or (target_conn_id is not None and conn.connector_id != target_conn_id):
+                rows = []
+            else:
+                target_conn_id = conn.connector_id
+    if target_conn_id is not None:
+        rows = [r for r in rows if r.connector_id == target_conn_id]
+    page, nxt = paginate_items(rows, cursor=args.cursor, limit=args.limit)
     return {
         "outbox": [
             {
@@ -121,21 +154,22 @@ async def _outbox_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[
     }
 
 
-async def _audit_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[str, Any]:
-    raw_out = optional_str(req.args, "outcome")
-    if raw_out is not None and raw_out not in {"allowed", "denied", "error"}:
-        raise ValidationFailedError(f"Invalid audit outcome '{raw_out}'.")
-    out_lit: AuditOutcome | None = raw_out  # type: ignore[assignment]
+async def _audit_list(
+    req: ActionCallRequest, args: AuditListArgs, *, state: StateStore
+) -> Mapping[str, Any]:
+    del req
     with state.begin_read() as ro:
-        rows = ro.audit.list_entries(
-            actor_id=optional_str(req.args, "actor_id"),
-            outcome=out_lit,
-            trace_id=optional_str(req.args, "trace_id"),
-            limit=5000,
+        rows = list(
+            ro.audit.list_entries(
+                actor_id=args.actor_id,
+                outcome=args.outcome,
+                trace_id=args.trace_id,
+                limit=5000,
+            )
         )
-    page, nxt = paginate_items(
-        rows, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
+    if args.action is not None:
+        rows = [e for e in rows if e.action == args.action]
+    page, nxt = paginate_items(rows, cursor=args.cursor, limit=args.limit)
     return {
         "entries": [
             {
@@ -157,31 +191,34 @@ async def _audit_list(req: ActionCallRequest, *, state: StateStore) -> Mapping[s
 def build_oversight_actions(*, state: StateStore) -> list[ActionSpec]:
     """Build read-only usage.report, outbox.list, and audit.list action specs."""
     return [
-        ActionSpec(
+        typed_action(
+            UsageReportArgs,
+            functools.partial(_usage_report, state=state),
             descriptor=ActionDescriptor(
                 "usage.report",
                 "usage",
                 "Read-only AI token & API usage report (summary or raw).",
-                {"type": "object", "properties": {"mode": {"type": "string"}}},
+                {},
             ),
-            handler=functools.partial(_usage_report, state=state),
         ),
-        ActionSpec(
+        typed_action(
+            OutboxListArgs,
+            functools.partial(_outbox_list, state=state),
             descriptor=ActionDescriptor(
                 "outbox.list",
                 "outbox",
                 "Read-only inspection of connector_outbox receipts & holds.",
-                {"type": "object", "properties": {"state": {"type": "string"}}},
+                {},
             ),
-            handler=functools.partial(_outbox_list, state=state),
         ),
-        ActionSpec(
+        typed_action(
+            AuditListArgs,
+            functools.partial(_audit_list, state=state),
             descriptor=ActionDescriptor(
                 "audit.list",
                 "audit",
                 "Read-only inspection of append-only security audit_log.",
-                {"type": "object", "properties": {"actor_id": {"type": "string"}}},
+                {},
             ),
-            handler=functools.partial(_audit_list, state=state),
         ),
     ]

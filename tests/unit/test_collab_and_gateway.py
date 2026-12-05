@@ -444,3 +444,89 @@ async def test_gateway_ledger_governance_scheduling_and_company_actions(
         assert "Git repository paths" in (bad_scope.value.hint or "")
     finally:
         env.close()
+
+
+async def test_wave2_pydantic_action_models_strict_booleans_and_drift_fixes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-06: Single-source Pydantic models reject string bools, extras & all 8 drifts."""
+    env = _TestEnv(tmp_path)
+    try:
+        schemas_file = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "src"
+            / "sourdough"
+            / "company"
+            / "handlers"
+            / "schemas.py"
+        )
+        assert not schemas_file.exists()
+
+        listed = {d.name: d for d in await env.gateway.list_actions("board:owner")}
+        assert len(listed) == 25
+        for name, desc in listed.items():
+            assert desc.input_schema.get("additionalProperties") is False, name
+
+        # String "false" on StrictBool MUST fail with 422 ValidationFailedError (never True!).
+        for action, bad_args in (
+            ("work.list", {"concise": "false"}),
+            (
+                "company.publish",
+                {"mode": "propose", "branch": "work/ceo/a", "complete_work": "false"},
+            ),
+            (
+                "subscription.set",
+                {"mode": "upsert", "label": "s1", "topic_pattern": "work.*", "enabled": "false"},
+            ),
+            ("policy.list", {"include_statements": "false"}),
+        ):
+            with pytest.raises(ValidationFailedError):
+                await env.gateway.call_action(ActionCallRequest("board:owner", action, bad_args))
+
+        # Unknown extra fields and disallowed work.create status fail closed even on dry_run.
+        with pytest.raises(ValidationFailedError):
+            await env.gateway.call_action(
+                ActionCallRequest("board:owner", "company.status", {"extra": 1})
+            )
+        with pytest.raises(ValidationFailedError):
+            await env.gateway.call_action(
+                ActionCallRequest(
+                    "board:owner", "work.create", {"title": "Bad", "status": "done"}, dry_run=True
+                )
+            )
+        # Drifted modes fail closed instead of silently falling through.
+        for action, bad_mode in (
+            ("timer.set", {"mode": "create", "label": "t1"}),
+            ("ledger.accounts", {"mode": "bogus"}),
+            ("policy.list", {"mode": "bogus"}),
+            ("usage.report", {"mode": "bogus"}),
+        ):
+            with pytest.raises(ValidationFailedError):
+                await env.gateway.call_action(ActionCallRequest("board:owner", action, bad_mode))
+
+        # timer.list honors explicit status filter; schemas expose previously missing fields.
+        assert "reversal_of_tx_id" in listed["ledger.post"].input_schema["properties"]
+        assert "owner_id" in listed["ledger.accounts"].input_schema["properties"]
+        assert "mode" in listed["agent.update"].input_schema["properties"]
+        assert "retire" not in listed["agent.update"].input_schema["properties"]
+        cancelled = await env.gateway.call_action(
+            ActionCallRequest("board:owner", "timer.list", {"status": "cancelled"})
+        )
+        assert cancelled.data["timers"] == []
+    finally:
+        env.close()
+
+
+async def test_wave2_gateway_board_pause_bypass_uses_configured_admin_ids(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-08: Only configured admin_ids bypass Operational Pause for read-only calls."""
+    env = _TestEnv(tmp_path)
+    try:
+        env.pause.engage("company:all", reason="Drill", actor_id="board:owner")
+        ok = await env.gateway.call_action(ActionCallRequest("board:owner", "work.list"))
+        assert "items" in ok.data
+        with pytest.raises(PausedError):
+            await env.gateway.call_action(ActionCallRequest("board:spoof", "work.list"))
+    finally:
+        env.close()

@@ -1,11 +1,13 @@
-"""Shared ActionSpec, cursor pagination (default 20 / max 100) & argument helpers."""
+"""Shared ActionSpec, typed Pydantic v2 action wrapper & cursor pagination (REQ-REF-06)."""
 
 from __future__ import annotations
 
 import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.errors import ValidationFailedError
@@ -17,6 +19,14 @@ ActionHandlerFn = Callable[[ActionCallRequest], Awaitable[Mapping[str, Any]]]
 ResourceFn = Callable[[ActionCallRequest], str]
 ContextFn = Callable[[ActionCallRequest], Mapping[str, Any]]
 
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ActionArgsModel(BaseModel):
+    """Base Pydantic v2 model for Core action inputs (strict unknown-field rejection)."""
+
+    model_config = ConfigDict(extra="forbid")
+
 
 @dataclass(frozen=True, slots=True)
 class ActionSpec:
@@ -26,6 +36,46 @@ class ActionSpec:
     handler: ActionHandlerFn
     resource_fn: ResourceFn | None = None
     context_fn: ContextFn | None = None
+
+
+def format_validation_error(action: str, exc: ValidationError) -> ValidationFailedError:
+    """Convert Pydantic ValidationError into a self-correcting 422 ValidationFailedError."""
+    parts: list[str] = []
+    for err in exc.errors()[:5]:
+        loc = ".".join(str(p) for p in err.get("loc", ()))
+        msg = str(err.get("msg", "invalid value"))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    detail = "; ".join(parts) or str(exc)
+    return ValidationFailedError(
+        f"Invalid arguments for '{action}': {detail}",
+        hint=f"Run 'sd describe {action}' to inspect the exact JSON schema and required fields.",
+    )
+
+
+def typed_action[M: ActionArgsModel](
+    model_cls: type[M],
+    handler: Callable[[ActionCallRequest, M], Awaitable[Mapping[str, Any]]],
+    *,
+    descriptor: ActionDescriptor,
+    resource_fn: ResourceFn | None = None,
+    context_fn: ContextFn | None = None,
+) -> ActionSpec:
+    """Bind a Pydantic v2 input model as the single source for schema & runtime validation."""
+    bound_desc = replace(descriptor, input_schema=model_cls.model_json_schema())
+
+    async def _wrapped(req: ActionCallRequest) -> Mapping[str, Any]:
+        try:
+            parsed = model_cls.model_validate(dict(req.args))
+        except ValidationError as exc:
+            raise format_validation_error(bound_desc.name, exc) from exc
+        return await handler(req, parsed)
+
+    return ActionSpec(
+        descriptor=bound_desc,
+        handler=_wrapped,
+        resource_fn=resource_fn,
+        context_fn=context_fn,
+    )
 
 
 def encode_cursor(offset: int) -> str:
@@ -57,37 +107,3 @@ def paginate_items[T](
     page = list(items[offset : offset + page_size])
     next_cursor = encode_cursor(offset + page_size) if offset + page_size < len(items) else None
     return page, next_cursor
-
-
-def require_str(args: Mapping[str, Any], key: str) -> str:
-    val = args.get(key)
-    if not isinstance(val, str) or not val.strip():
-        raise ValidationFailedError(f"Required string field '{key}' is missing or empty.")
-    return val.strip()
-
-
-def optional_str(args: Mapping[str, Any], key: str) -> str | None:
-    val = args.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, str):
-        raise ValidationFailedError(f"Field '{key}' must be a string.")
-    return val
-
-
-def optional_int(args: Mapping[str, Any], key: str) -> int | None:
-    val = args.get(key)
-    if val is None:
-        return None
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValidationFailedError(f"Field '{key}' must be an integer.")
-    return val
-
-
-def str_tuple(args: Mapping[str, Any], key: str) -> tuple[str, ...]:
-    val = args.get(key)
-    if val is None:
-        return ()
-    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
-        raise ValidationFailedError(f"Field '{key}' must be a list of strings.")
-    return tuple(val)

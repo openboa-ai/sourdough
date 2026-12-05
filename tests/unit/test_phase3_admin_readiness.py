@@ -5,18 +5,28 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import pathlib
 from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import redirect_stderr, redirect_stdout
 from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
 from tests.fakes.events import FakeEventTransport
+from tests.fakes.sandbox import FakeSandboxRuntime
 
+from sourdough.cli import main as cli_main
 from sourdough.company.admin.events import AdminEventHub
+from sourdough.company.admin.production_recovery import (
+    RecoveryCtx,
+    finish_oauth_callback,
+    start_oauth_flow,
+)
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.external.webhook_verify import verify_webhook_signature
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.connector import RawWebhookRequest
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.proxy import (
@@ -24,15 +34,25 @@ from sourdough.foundation.contracts.proxy import (
     ActionCallResult,
     ActionDescriptor,
     AdminSseEvent,
+    ShiftPrincipal,
     WebhookDispatchResult,
 )
 from sourdough.foundation.contracts.secrets import MaskedSecret
-from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    NotFoundError,
+    PolicyDeniedError,
+    UnauthorizedError,
+    ValidationFailedError,
+)
 from sourdough.runtime.proxy import (
     AdminIngressDeps,
     AdminSecurityConfig,
     create_admin_ingress_app,
 )
+from sourdough.runtime.proxy.admin_security import validate_admin_actor
+from sourdough.runtime.secrets import EnvSecretStore
+from sourdough.server import build_control_plane
+from sourdough.server_wiring import resolve_admin_security
 
 
 class _DictSecretStore:
@@ -378,3 +398,300 @@ def test_shared_webhook_verify_presets_and_replay_window() -> None:
             ),
             auth=auth,
         )
+
+
+def test_wave2_admin_actor_validation_patch_audit_and_cli_bearer(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-REF-08: :8080 validates X-Sourdough-Actor, audits patch_config & CLI sends Bearer."""
+    monkeypatch.setenv("SOURDOUGH_ADMIN_TOKEN", "wave2-secret-tok")
+    rt = build_control_plane(tmp_path / "sec", sandbox_override=FakeSandboxRuntime(tmp_path))
+    try:
+        with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
+            # CLI automatically sends Authorization: Bearer <SOURDOUGH_ADMIN_TOKEN>.
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = cli_main(["--admin-url", "http://127.0.0.1:8080", "status"], client=client)
+            assert rc == 0
+            assert json.loads(out_buf.getvalue())["instance_id"] == "sourdough-main"
+
+            # Malformed or unauthorized X-Sourdough-Actor rejected cleanly (422 / 403).
+            auth_hdr = {"Authorization": "Bearer wave2-secret-tok"}
+            cfg_snap = client.get("/v1/admin/config", headers=auth_hdr).json()
+            bad_fmt = client.patch(
+                "/v1/admin/config",
+                headers={**auth_hdr, "X-Sourdough-Actor": "bad actor!"},
+                json={"base_hash": cfg_snap["base_hash"], "patch": {}},
+            )
+            assert bad_fmt.status_code == 422
+            bad_spoof = client.patch(
+                "/v1/admin/config",
+                headers={**auth_hdr, "X-Sourdough-Actor": "board:spoof"},
+                json={"base_hash": cfg_snap["base_hash"], "patch": {}},
+            )
+            assert bad_spoof.status_code == 403
+
+            # Valid PATCH /v1/admin/config writes append-only audit_log entry with real actor_id.
+            ok_patch = client.patch(
+                "/v1/admin/config",
+                headers={**auth_hdr, "X-Sourdough-Actor": "board:owner"},
+                json={
+                    "base_hash": cfg_snap["base_hash"],
+                    "patch": {"company": {"name": "Audited Corp"}},
+                },
+            )
+            assert ok_patch.status_code == 200
+            entries = rt.audit.list_entries(actor_id="board:owner")
+            assert any(e.action == "config.patch" and e.outcome == "allowed" for e in entries)
+
+            # CLI formats RFC 9457 error response cleanly to stderr on 401.
+            monkeypatch.delenv("SOURDOUGH_ADMIN_TOKEN", raising=False)
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_unauth = cli_main(
+                    ["--admin-url", "http://127.0.0.1:8080", "status"], client=client
+                )
+            assert rc_unauth == 1
+            err_json = json.loads(err_buf.getvalue())
+            assert err_json["ok"] is False and err_json["status"] == 401
+    finally:
+        rt.state.close()
+
+
+def test_wave2_admin_token_secret_error_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQ-REF-08: Non-NotFoundError secret failure fails closed on admin security wiring."""
+    monkeypatch.delenv("SOURDOUGH_ADMIN_TOKEN", raising=False)
+    cfg = RuntimeConfig()
+
+    class _MissingStore:
+        store_name = "file"
+
+        def has_secret(self, secret_ref: str) -> bool:
+            return False
+
+        def resolve_secret(self, secret_ref: str) -> MaskedSecret:
+            raise NotFoundError(f"missing {secret_ref}")
+
+        def put_secret(self, key: str, secret: str) -> str:
+            return f"file://{key}"
+
+        def delete_secret(self, key: str) -> bool:
+            return False
+
+    class _BrokenStore:
+        store_name = "file"
+
+        def has_secret(self, secret_ref: str) -> bool:
+            return True
+
+        def resolve_secret(self, secret_ref: str) -> MaskedSecret:
+            raise RuntimeError("keychain locked")
+
+        def put_secret(self, key: str, secret: str) -> str:
+            return f"file://{key}"
+
+        def delete_secret(self, key: str) -> bool:
+            return False
+
+    assert resolve_admin_security(cfg, _MissingStore()).admin_token is None
+    with pytest.raises(RuntimeError, match="keychain locked"):
+        resolve_admin_security(cfg, _BrokenStore())
+
+    # Real EnvSecretStore (secrets.backend == "env") resolves envref:admin_token cleanly.
+    env_cfg = RuntimeConfig.model_validate({"secrets": {"backend": "env"}})
+    empty_env = EnvSecretStore(prefix="SD_TEST_", environ={})
+    assert resolve_admin_security(env_cfg, empty_env).admin_token is None
+    set_env = EnvSecretStore(prefix="SD_TEST_", environ={"SD_TEST_ADMIN_TOKEN": "tok-from-env"})
+    assert resolve_admin_security(env_cfg, set_env).admin_token == "tok-from-env"
+
+    # Empty configured admin_ids fails closed (403), never opens to arbitrary actors.
+    empty_sec = AdminSecurityConfig(allowed_admin_actors=())
+    with pytest.raises(PolicyDeniedError):
+        validate_admin_actor(None, empty_sec)
+    with pytest.raises(PolicyDeniedError):
+        validate_admin_actor("board:owner", empty_sec)
+
+
+def test_wave2_oauth_state_ttl_expires_after_600s() -> None:
+    """REQ-REF-08: OAuth state past 600s TTL is rejected with ValidationFailedError (422)."""
+
+    class _Clk:
+        def __init__(self, t: int) -> None:
+            self.t = t
+
+        def now_ns(self) -> int:
+            return self.t
+
+    class _OAuthConnectors:
+        def get_connector(self, name: str) -> Any:
+            return type("Rec", (), {"adapter_type": "demo"})()
+
+        def list_catalog(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "adapter_type": "demo",
+                    "oauth_config": {
+                        "authorize_url": "https://id.test/auth",
+                        "token_url": "https://id.test/tok",
+                        "scopes": ["read"],
+                        "pkce_required": True,
+                    },
+                }
+            ]
+
+    clk = _Clk(1_000_000_000_000)
+    states: dict[str, tuple[str, str, int]] = {}
+    fake_conn: Any = _OAuthConnectors()
+    started = start_oauth_flow(fake_conn, states, "crm", clock=clk)
+
+    async def _noop_emit(**kwargs: Any) -> None:
+        return None
+
+    ctx = RecoveryCtx(
+        state=None,  # type: ignore[arg-type]
+        connectors=fake_conn,
+        clock=clk,
+        record_audit=lambda **kwargs: None,
+        emit=_noop_emit,
+    )
+    # Wrong connector name MUST NOT consume the valid connector's pending state token.
+    with pytest.raises(ValidationFailedError):
+        finish_oauth_callback(ctx, states, "other", code="abc", state_param=started["state"])
+    assert started["state"] in states
+
+    clk.t += 601 * 1_000_000_000
+    with pytest.raises(ValidationFailedError, match="expired"):
+        finish_oauth_callback(ctx, states, "crm", code="abc", state_param=started["state"])
+
+
+def test_wave2_live_admin_ids_reload_strict_ingress_booleans_and_cli_flag(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-REF-06/08: Live admin_ids reload, actor guard, strict JSON bool/args, and CLI flag."""
+    monkeypatch.setenv("SOURDOUGH_ADMIN_TOKEN", "flag-tok")
+    rt = build_control_plane(tmp_path / "live", sandbox_override=FakeSandboxRuntime(tmp_path))
+    try:
+        auth = {"Authorization": "Bearer flag-tok"}
+        with (
+            TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as admin_c,
+            TestClient(rt.server.sandbox_app, base_url="http://127.0.0.1:8000") as sbx_c,
+        ):
+            # GET /v1/admin/status also enforces X-Sourdough-Actor via middleware.
+            assert (
+                admin_c.get(
+                    "/v1/admin/status", headers={**auth, "X-Sourdough-Actor": "board:spoof"}
+                ).status_code
+                == 403
+            )
+            assert (
+                admin_c.get(
+                    "/v1/admin/status", headers={**auth, "X-Sourdough-Actor": "bad!"}
+                ).status_code
+                == 422
+            )
+
+            # Live config patch adds board:cfo, then revokes board:cfo immediately on :8080.
+            snap = admin_c.get("/v1/admin/config", headers=auth).json()
+            upd = admin_c.patch(
+                "/v1/admin/config",
+                headers=auth,
+                json={
+                    "base_hash": snap["base_hash"],
+                    "patch": {"company": {"admin_ids": ["board:owner", "board:cfo"]}},
+                },
+            )
+            assert upd.status_code == 200
+            assert (
+                admin_c.get(
+                    "/v1/admin/status", headers={**auth, "X-Sourdough-Actor": "board:cfo"}
+                ).status_code
+                == 200
+            )
+            rev = admin_c.patch(
+                "/v1/admin/config",
+                headers=auth,
+                json={
+                    "base_hash": upd.json()["base_hash"],
+                    "patch": {"company": {"admin_ids": ["board:owner"]}},
+                    "replace_paths": ["company.admin_ids"],
+                },
+            )
+            assert rev.status_code == 200
+            assert (
+                admin_c.get(
+                    "/v1/admin/status", headers={**auth, "X-Sourdough-Actor": "board:cfo"}
+                ).status_code
+                == 403
+            )
+
+            # Strict boolean & args object validation on :8080 and :8000.
+            assert (
+                admin_c.post(
+                    "/v1/admin/bootstrap", headers=auth, json={"start": "false"}
+                ).status_code
+                == 422
+            )
+            assert (
+                admin_c.post(
+                    "/v1/admin/actions/call",
+                    headers=auth,
+                    json={"action": "company.status", "dry_run": "false"},
+                ).status_code
+                == 422
+            )
+            assert (
+                admin_c.post(
+                    "/v1/admin/actions/call",
+                    headers=auth,
+                    json={"action": "company.status", "args": []},
+                ).status_code
+                == 422
+            )
+
+            tok = rt.tokens.mint(
+                ShiftPrincipal(
+                    instance_id="sourdough-main",
+                    agent_id="ceo",
+                    shift_id="sh-1",
+                    fencing_token=1,
+                    expires_at_ns=9_999_999_999_999_999_999,
+                )
+            )
+            sbx_hdr = {"Authorization": f"Bearer {tok}"}
+            assert (
+                sbx_c.post(
+                    "/v1/actions/call",
+                    headers=sbx_hdr,
+                    json={"action": "company.status", "dry_run": "false"},
+                ).status_code
+                == 422
+            )
+            assert (
+                sbx_c.post(
+                    "/v1/actions/call",
+                    headers=sbx_hdr,
+                    json={"action": "company.status", "args": []},
+                ).status_code
+                == 422
+            )
+
+            # CLI --admin-token flag forwards Bearer auth even when env var is unset (incl. POST).
+            monkeypatch.delenv("SOURDOUGH_ADMIN_TOKEN", raising=False)
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = cli_main(
+                    [
+                        "--admin-url",
+                        "http://127.0.0.1:8080",
+                        "--admin-token",
+                        "flag-tok",
+                        "pause",
+                        "company:all",
+                        "--reason",
+                        "drill",
+                    ],
+                    client=admin_c,
+                )
+            assert rc == 0 and json.loads(out_buf.getvalue())["scope"] == "company:all"
+    finally:
+        rt.state.close()

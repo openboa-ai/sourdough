@@ -28,9 +28,18 @@ from sourdough.foundation.contracts.connector import (
     ReconcileConfirmedSucceeded,
     ReconcileNotFound,
     ReconcileOutcome,
+    ReconcileStillPending,
     ReconcileUnsupported,
 )
-from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    ExternalTransportError,
+    SchemaDriftError,
+    ValidationFailedError,
+)
+
+_MCP_RECONCILE_SUCCEEDED = frozenset({"succeeded", "success", "completed", "settled", "confirmed"})
+_MCP_RECONCILE_FAILED = frozenset({"failed", "error", "rejected", "cancelled", "voided"})
+_MCP_RECONCILE_NOT_FOUND = frozenset({"not_found", "unknown", "missing"})
 
 
 class McpConnectorConfig(BaseModel):
@@ -100,9 +109,12 @@ class McpConnectorAdapter:
             raise TimeoutError(f"MCP upstream HTTP {resp.status_code}")
         if resp.status_code >= 400:
             raise ValidationFailedError(f"MCP HTTP {resp.status_code}")
-        body: Any = json.loads(resp.body.decode("utf-8"))
+        try:
+            body: Any = json.loads(resp.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ExternalTransportError(f"Malformed MCP JSON-RPC response: {exc}") from exc
         if not isinstance(body, dict):
-            raise ValidationFailedError("Invalid MCP JSON-RPC response.")
+            raise ExternalTransportError("Invalid non-object MCP JSON-RPC response.")
         if "error" in body and body["error"] is not None:
             err = body["error"]
             msg = err.get("message", "MCP error") if isinstance(err, dict) else str(err)
@@ -125,7 +137,7 @@ class McpConnectorAdapter:
         digest = compute_tool_schema_hash(name, desc, schema_map)
         expected = cfg.pinned_tool_hashes.get(name)
         if expected is None or expected != digest:
-            raise PreconditionFailedError(
+            raise SchemaDriftError(
                 f"schema_drift: MCP tool '{name}' digest mismatch "
                 f"(expected={expected or 'unpinned'}, actual={digest}).",
                 hint="Run Board review & connector sync --approve to re-pin verified tool schema.",
@@ -177,7 +189,10 @@ class McpConnectorAdapter:
         auth: AuthContext | None,
     ) -> InvokeOutcome:
         assert isinstance(config, McpConnectorConfig)
-        tools = await self._fetch_raw_tools(config, http=http, auth=auth)
+        try:
+            tools = await self._fetch_raw_tools(config, http=http, auth=auth)
+        except (TimeoutError, ExternalTransportError) as exc:
+            return InvokeUnknown(message=str(exc))
         target = next((t for t in tools if t.get("name") == request.action_name), None)
         if target is None:
             return InvokeFailed(
@@ -196,7 +211,7 @@ class McpConnectorAdapter:
                 auth=auth,
                 timeout_seconds=request.timeout_seconds,
             )
-        except TimeoutError as exc:
+        except (TimeoutError, ExternalTransportError) as exc:
             return InvokeUnknown(message=str(exc))
         except ValidationFailedError as exc:
             return InvokeFailed(error_code="mcp_error", message=exc.message)
@@ -223,14 +238,18 @@ class McpConnectorAdapter:
             auth=auth,
         )
         if isinstance(outcome, InvokeSucceeded):
-            status = str(outcome.data.get("status", "succeeded"))
-            if status == "not_found":
+            status = str(outcome.data.get("status", "")).strip().lower()
+            if status in _MCP_RECONCILE_NOT_FOUND:
                 return ReconcileNotFound()
-            if status == "failed":
+            if status in _MCP_RECONCILE_FAILED:
                 return ReconcileConfirmedFailed(message=str(outcome.data.get("error", "")))
-            return ReconcileConfirmedSucceeded(
-                data=outcome.data, external_ref_id=outcome.external_ref_id
-            )
+            if status in _MCP_RECONCILE_SUCCEEDED:
+                return ReconcileConfirmedSucceeded(
+                    data=outcome.data, external_ref_id=outcome.external_ref_id
+                )
+            return ReconcileStillPending()
+        if isinstance(outcome, InvokeUnknown):
+            return ReconcileStillPending()
         return ReconcileUnsupported(reason="Reconcile call did not return a terminal state.")
 
     async def parse_webhook(

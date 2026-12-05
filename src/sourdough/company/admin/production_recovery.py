@@ -11,23 +11,18 @@ from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlencode
 
-from sourdough.company.connectors import ConnectorService, RegisterConnectorInput
+from sourdough.company.connectors import ConnectorService
 from sourdough.company.handlers.common import paginate_items
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import (
-    ConnectorAuthKind,
-    ConnectorEnv,
-    ConnectorInboundMode,
-    ConnectorRecord,
-    InboxState,
-    WorkItemRecord,
-)
-from sourdough.foundation.contracts.types import Clock
+from sourdough.foundation.contracts.state_models import InboxState, WorkItemRecord
+from sourdough.foundation.contracts.types import Clock, is_board_principal, normalize_agent_id
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
     ValidationFailedError,
 )
+
+OAUTH_STATE_TTL_NS = 600 * 1_000_000_000
 
 AuditFn = Callable[..., None]
 EmitFn = Callable[..., Awaitable[None]]
@@ -139,7 +134,7 @@ def list_inbox_items(
         if raw not in {"queued", "running", "batched", "done", "cancelled", "dead_letter"}:
             raise ValidationFailedError(f"Invalid inbox state '{raw}'.")
         st_val = raw  # type: ignore[assignment]
-    clean_aid = agent_id.removeprefix("agent:") if agent_id else None
+    clean_aid = normalize_agent_id(agent_id) if agent_id else None
     with state.begin_read() as ro:
         rows = ro.scheduler.list_inbox_items(
             agent_id=clean_aid, state=st_val, limit=max(1, min(limit, 500))
@@ -272,91 +267,23 @@ def patch_connector_record(
     *,
     actor_id: str,
 ) -> Mapping[str, Any]:
-    """Non-destructively update connector config/auth_kind/inbound_mode/call_policy/status."""
-    existing = ctx.connectors.get_connector(name)
-    env_raw = str(payload.get("environment") or existing.environment).strip()
-    if env_raw not in {"sandbox", "test", "live"}:
-        raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
-    auth_raw = str(payload.get("auth_kind") or existing.auth_kind).strip()
-    if auth_raw not in {"none", "bearer", "oauth2"}:
-        raise ValidationFailedError(f"Invalid connector auth_kind '{auth_raw}'.")
-    in_raw = str(payload.get("inbound_mode") or existing.inbound_mode).strip()
-    if in_raw not in {"none", "webhook", "transport"}:
-        raise ValidationFailedError(f"Invalid connector inbound_mode '{in_raw}'.")
-    status_raw = str(payload.get("status") or existing.status).strip()
-    if status_raw not in {"active", "disabled"}:
-        raise ValidationFailedError(f"Invalid connector status '{status_raw}'.")
-    merged_cfg = (
-        dict(payload["config"])
-        if isinstance(payload.get("config"), Mapping)
-        else json.loads(existing.config_json or "{}")
-    )
-    merged_policy = (
-        dict(payload["call_policy"])
-        if isinstance(payload.get("call_policy"), Mapping)
-        else json.loads(existing.call_policy_json or "{}")
-    )
-    secret_ref = (
-        (str(payload["secret_ref"]) if payload["secret_ref"] else None)
-        if "secret_ref" in payload
-        else existing.secret_ref
-    )
-    webhook_secret_ref = (
-        (str(payload["webhook_secret_ref"]) if payload["webhook_secret_ref"] else None)
-        if "webhook_secret_ref" in payload
-        else existing.webhook_secret_ref
-    )
-    env: ConnectorEnv = env_raw  # type: ignore[assignment]
-    auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
-    inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
-    rec = ctx.connectors.register_connector(
-        RegisterConnectorInput(
-            name=existing.name,
-            adapter_type=existing.adapter_type,
-            environment=env,
-            config=merged_cfg,
-            auth_kind=auth_kind,
-            inbound_mode=inbound_mode,
-            secret_ref=secret_ref,
-            webhook_secret_ref=webhook_secret_ref,
-            call_policy=merged_policy,
-        )
-    )
-    if status_raw != rec.status:
-        with ctx.state.begin_write() as uow:
-            uow.connectors.upsert_connector(
-                ConnectorRecord(
-                    connector_id=rec.connector_id,
-                    name=rec.name,
-                    adapter_type=rec.adapter_type,
-                    environment=rec.environment,
-                    config_json=rec.config_json,
-                    auth_kind=rec.auth_kind,
-                    inbound_mode=rec.inbound_mode,
-                    call_policy_json=rec.call_policy_json,
-                    status="disabled" if status_raw == "disabled" else "active",
-                    created_at_ns=rec.created_at_ns,
-                    updated_at_ns=ctx.clock.now_ns(),
-                    secret_ref=rec.secret_ref,
-                    webhook_secret_ref=rec.webhook_secret_ref,
-                )
-            )
-            uow.commit()
+    """Atomically update connector config/auth_kind/inbound_mode/call_policy/status."""
+    rec = ctx.connectors.patch_connector(name, payload)
     ctx.record_audit(
         actor_id=actor_id,
         action="connector.patch",
         resource=f"connector:{name}",
         reason_code="board_updated",
-        metadata={"environment": env_raw, "status": status_raw},
+        metadata={"environment": rec.environment, "status": rec.status},
     )
     return {
         "connector_id": rec.connector_id,
         "name": rec.name,
         "adapter_type": rec.adapter_type,
-        "environment": env_raw,
-        "auth_kind": auth_raw,
-        "inbound_mode": in_raw,
-        "status": status_raw,
+        "environment": rec.environment,
+        "auth_kind": rec.auth_kind,
+        "inbound_mode": rec.inbound_mode,
+        "status": rec.status,
     }
 
 
@@ -411,35 +338,41 @@ def start_oauth_flow(
 
 
 def finish_oauth_callback(
-    connectors: ConnectorService,
+    ctx: RecoveryCtx,
     oauth_states: dict[str, tuple[str, str, int]],
     name: str,
     *,
     code: str,
     state_param: str,
-    record_audit: AuditFn,
+    actor_id: str = "board:owner",
 ) -> Mapping[str, Any]:
-    """Validate and consume one-time OAuth 2.1 state parameter and audit completion."""
+    """Validate PKCE state + 600s TTL and fail closed when token exchange is unavailable."""
     if not code.strip() or not state_param.strip():
         raise ValidationFailedError("OAuth callback requires non-empty 'code' and 'state'.")
-    entry = oauth_states.pop(state_param.strip(), None)
+    state_key = state_param.strip()
+    entry = oauth_states.get(state_key)
     if entry is None or entry[0] != name:
         raise ValidationFailedError("Invalid or expired OAuth state parameter.")
-    rec = connectors.get_connector(name)
-    oauth = _find_oauth_config(connectors, rec.adapter_type)
-    record_audit(
-        actor_id="board:owner",
+    oauth_states.pop(state_key, None)
+    _conn_name, _verifier, created_at_ns = entry
+    if (ctx.clock.now_ns() - created_at_ns) > OAUTH_STATE_TTL_NS:
+        raise ValidationFailedError("Invalid or expired OAuth state parameter.")
+    rec = ctx.connectors.get_connector(name)
+    ctx.record_audit(
+        actor_id=actor_id,
         action="connector.oauth_callback",
         resource=f"connector:{name}",
         reason_code="oauth_state_verified",
-        metadata={"adapter_type": rec.adapter_type},
+        metadata={"adapter_type": rec.adapter_type, "token_exchange_configured": False},
     )
-    return {
-        "name": name,
-        "connected": True,
-        "state_verified": True,
-        "token_url": str(oauth["token_url"]) if oauth else None,
-    }
+    raise PreconditionFailedError(
+        f"OAuth PKCE state verified for connector '{name}', "
+        "but server-side token exchange is not configured.",
+        hint=(
+            "Store the provider OAuth token in SecretStore and patch the connector's "
+            "'secret_ref' instead of relying on unconfigured token exchange."
+        ),
+    )
 
 
 def is_board_escalated_work(item: WorkItemRecord, known_agent_ids: set[str]) -> bool:
@@ -447,7 +380,7 @@ def is_board_escalated_work(item: WorkItemRecord, known_agent_ids: set[str]) -> 
     if item.status != "in_review":
         return False
     rev = (item.reviewer_id or "").strip()
-    if not rev or rev == "board" or rev.startswith("board:"):
+    if not rev or is_board_principal(rev):
         return True
     return not (rev.startswith("agent:") or rev in known_agent_ids)
 

@@ -25,7 +25,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
     WorkItemRecord,
 )
-from sourdough.foundation.contracts.types import IdGenerator
+from sourdough.foundation.contracts.types import IdGenerator, is_board_principal
 from sourdough.foundation.scrubbing import scrub_text
 
 
@@ -425,8 +425,7 @@ def collect_work_transition_events(
     )
     if entered_review or reviewer_swapped:
         rev_raw = saved.reviewer_id or ""
-        is_board_rev = rev_raw.startswith("board:") or rev_raw == "board"
-        rev_target = None if is_board_rev else clean_agent_id(rev_raw)
+        rev_target = None if is_board_principal(rev_raw) else clean_agent_id(rev_raw)
         events.append(
             EventEnvelope(
                 event_id=ids.new_id("ev"),

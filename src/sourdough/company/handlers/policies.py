@@ -8,50 +8,87 @@ import json
 from collections.abc import Mapping
 from typing import Any, Literal
 
+from pydantic import Field, StrictBool, StrictInt, model_validator
+
 from sourdough.company.access import BindPolicyInput, PolicyService
 from sourdough.company.handlers.common import (
+    ActionArgsModel,
     ActionSpec,
-    optional_int,
-    optional_str,
+    NonEmptyStr,
     paginate_items,
-    require_str,
+    typed_action,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import BindingKind, PolicyStatementRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator
-from sourdough.foundation.errors import NotFoundError, ValidationFailedError
+from sourdough.foundation.errors import NotFoundError
 
 
-def _parse_statements(raw_list: Any) -> list[PolicyStatementRecord]:
-    if not isinstance(raw_list, list) or not raw_list:
-        raise ValidationFailedError("policy.upsert requires non-empty list 'statements'.")
-    out: list[PolicyStatementRecord] = []
-    for item in raw_list:
-        if not isinstance(item, Mapping):
-            raise ValidationFailedError("Each statement must be a JSON object.")
-        eff = item.get("effect")
-        if eff not in {"allow", "deny"}:
-            raise ValidationFailedError(f"Invalid statement effect '{eff}'.")
-        effect: Literal["allow", "deny"] = eff
-        act = item.get("action_pattern")
-        if not isinstance(act, str) or not act.strip():
-            raise ValidationFailedError("Statement requires non-empty 'action_pattern'.")
-        res = item.get("resource_pattern", "*")
-        cond = item.get("condition", {})
-        cond_json = json.dumps(cond, sort_keys=True) if isinstance(cond, Mapping) else str(cond)
-        out.append(
-            PolicyStatementRecord(
-                statement_id="",
-                policy_id="",
-                effect=effect,
-                action_pattern=act.strip(),
-                resource_pattern=str(res) if res else "*",
-                condition_json=cond_json,
-            )
+class PolicyListArgs(ActionArgsModel):
+    mode: Literal["list", "get", "bindings"] = "list"
+    policy_id: str | None = None
+    name: str | None = None
+    subject_id: str | None = None
+    binding_kind: BindingKind | None = None
+    include_statements: StrictBool = False
+    cursor: str | None = None
+    limit: StrictInt | None = None
+
+
+class PolicyStatementArg(ActionArgsModel):
+    effect: Literal["allow", "deny"]
+    action_pattern: NonEmptyStr
+    resource_pattern: str = "*"
+    condition: dict[str, Any] = Field(default_factory=dict)
+
+
+class PolicyUpsertArgs(ActionArgsModel):
+    name: NonEmptyStr
+    description: str = ""
+    expected_version: StrictInt | None = None
+    statements: tuple[PolicyStatementArg, ...] = Field(min_length=1)
+
+
+class PolicyBindingArgs(ActionArgsModel):
+    mode: Literal["bind", "revoke"]
+    subject_id: str | None = None
+    policy_id: str | None = None
+    binding_kind: BindingKind = "grant"
+    resource_scope: str = "*"
+    expires_at_ns: StrictInt | None = None
+    reason: str = ""
+    binding_id: str | None = Field(default=None, description="Required when mode='revoke'.")
+
+    @model_validator(mode="after")
+    def _validate_mode_requirements(self) -> PolicyBindingArgs:
+        if self.mode == "revoke":
+            if not self.binding_id or not self.binding_id.strip():
+                raise ValueError("binding_id is required when mode='revoke'")
+            self.binding_id = self.binding_id.strip()
+        else:
+            if not self.subject_id or not self.subject_id.strip():
+                raise ValueError("subject_id is required when mode='bind'")
+            if not self.policy_id or not self.policy_id.strip():
+                raise ValueError("policy_id is required when mode='bind'")
+            self.subject_id = self.subject_id.strip()
+            self.policy_id = self.policy_id.strip()
+        return self
+
+
+def _to_statement_records(items: tuple[PolicyStatementArg, ...]) -> list[PolicyStatementRecord]:
+    return [
+        PolicyStatementRecord(
+            statement_id="",
+            policy_id="",
+            effect=item.effect,
+            action_pattern=item.action_pattern,
+            resource_pattern=item.resource_pattern or "*",
+            condition_json=json.dumps(item.condition, sort_keys=True),
         )
-    return out
+        for item in items
+    ]
 
 
 def _serialize_statement(st: PolicyStatementRecord) -> dict[str, Any]:
@@ -92,20 +129,18 @@ async def _emit_policy(
 
 
 async def _policy_list(
-    req: ActionCallRequest, *, state: StateStore, clk: Clock
+    req: ActionCallRequest, args: PolicyListArgs, *, state: StateStore, clk: Clock
 ) -> Mapping[str, Any]:
-    mode = optional_str(req.args, "mode") or "list"
-    if mode == "get":
-        pid = optional_str(req.args, "policy_id")
-        name = optional_str(req.args, "name")
+    del req
+    if args.mode == "get":
         with state.begin_read() as ro:
             pol = (
-                ro.policies.get_policy(pid)
-                if pid
-                else (ro.policies.get_policy_by_name(name) if name else None)
+                ro.policies.get_policy(args.policy_id)
+                if args.policy_id
+                else (ro.policies.get_policy_by_name(args.name) if args.name else None)
             )
             if pol is None:
-                raise NotFoundError(f"Policy '{pid or name or ''}' not found.")
+                raise NotFoundError(f"Policy '{args.policy_id or args.name or ''}' not found.")
             stmts = ro.policies.list_statements(pol.policy_id)
         return {
             "policy": {
@@ -116,12 +151,7 @@ async def _policy_list(
                 "statements": [_serialize_statement(s) for s in stmts],
             }
         }
-    if mode == "bindings":
-        subj = optional_str(req.args, "subject_id")
-        raw_kind = optional_str(req.args, "binding_kind")
-        if raw_kind is not None and raw_kind not in {"grant", "boundary"}:
-            raise ValidationFailedError("binding_kind must be 'grant' or 'boundary'.")
-        kind: BindingKind | None = raw_kind  # type: ignore[assignment]
+    if args.mode == "bindings":
         now_ns = clk.now_ns()
         with state.begin_read() as ro:
             pol_map = {p.policy_id: p for p in ro.policies.list_policies()}
@@ -129,11 +159,17 @@ async def _policy_list(
                 pid: [_serialize_statement(s) for s in ro.policies.list_statements(pid)]
                 for pid in pol_map
             }
-            subjects = [subj] if subj else [f"agent:{a.agent_id}" for a in ro.agents.list()]
+            subjects = (
+                [args.subject_id]
+                if args.subject_id
+                else [f"agent:{a.agent_id}" for a in ro.agents.list()]
+            )
             rows = [
                 b
                 for s in subjects
-                for b in ro.policies.list_active_bindings(s, now_ns=now_ns, binding_kind=kind)
+                for b in ro.policies.list_active_bindings(
+                    s, now_ns=now_ns, binding_kind=args.binding_kind
+                )
             ]
         return {
             "bindings": [
@@ -152,7 +188,6 @@ async def _policy_list(
                 for b in rows
             ]
         }
-    include_stmts = bool(req.args.get("include_statements", False))
     with state.begin_read() as ro:
         pols = ro.policies.list_policies()
         stmt_by_id = (
@@ -162,12 +197,10 @@ async def _policy_list(
                 ]
                 for p in pols
             }
-            if include_stmts
+            if args.include_statements
             else {}
         )
-    page, nxt = paginate_items(
-        pols, cursor=optional_str(req.args, "cursor"), limit=optional_int(req.args, "limit")
-    )
+    page, nxt = paginate_items(pols, cursor=args.cursor, limit=args.limit)
     return {
         "policies": [
             {
@@ -175,7 +208,11 @@ async def _policy_list(
                 "name": p.name,
                 "description": p.description,
                 "version": p.version,
-                **({"statements": stmt_by_id.get(p.policy_id, [])} if include_stmts else {}),
+                **(
+                    {"statements": stmt_by_id.get(p.policy_id, [])}
+                    if args.include_statements
+                    else {}
+                ),
             }
             for p in page
         ],
@@ -185,22 +222,22 @@ async def _policy_list(
 
 async def _policy_upsert(
     req: ActionCallRequest,
+    args: PolicyUpsertArgs,
     *,
     policies: PolicyService,
     transport: EventTransport | None,
     clk: Clock,
     idg: IdGenerator,
 ) -> Mapping[str, Any]:
-    name = require_str(req.args, "name")
-    stmts = _parse_statements(req.args.get("statements"))
+    stmts = _to_statement_records(args.statements)
     if req.dry_run:
-        return {"dry_run": True, "name": name, "statement_count": len(stmts)}
+        return {"dry_run": True, "name": args.name, "statement_count": len(stmts)}
     saved = policies.upsert_policy(
-        name=name,
-        description=optional_str(req.args, "description") or "",
+        name=args.name,
+        description=args.description,
         statements=stmts,
         actor_id=req.actor_id,
-        expected_version=optional_int(req.args, "expected_version"),
+        expected_version=args.expected_version,
     )
     await _emit_policy(
         transport,
@@ -215,47 +252,44 @@ async def _policy_upsert(
 
 async def _policy_binding(
     req: ActionCallRequest,
+    args: PolicyBindingArgs,
     *,
     policies: PolicyService,
     transport: EventTransport | None,
     clk: Clock,
     idg: IdGenerator,
 ) -> Mapping[str, Any]:
-    mode = require_str(req.args, "mode")
-    if mode == "revoke":
-        bid = require_str(req.args, "binding_id")
+    if args.mode == "revoke":
+        assert args.binding_id is not None
         if req.dry_run:
-            return {"dry_run": True, "mode": "revoke", "binding_id": bid}
-        revoked = policies.revoke_binding(bid, actor_id=req.actor_id)
+            return {"dry_run": True, "mode": "revoke", "binding_id": args.binding_id}
+        revoked = policies.revoke_binding(args.binding_id, actor_id=req.actor_id)
         await _emit_policy(
             transport,
             actor_id=req.actor_id,
-            resource_ref=f"binding:{bid}",
-            payload={"mode": "revoke", "binding_id": bid, "revoked": revoked},
+            resource_ref=f"binding:{args.binding_id}",
+            payload={"mode": "revoke", "binding_id": args.binding_id, "revoked": revoked},
             clk=clk,
             idg=idg,
         )
-        return {"revoked": revoked, "binding_id": bid}
-    if mode != "bind":
-        raise ValidationFailedError("policy.binding mode must be 'bind' or 'revoke'.")
-    subj = require_str(req.args, "subject_id")
-    pid = require_str(req.args, "policy_id")
-    raw_kind = optional_str(req.args, "binding_kind") or "grant"
-    if raw_kind not in {"grant", "boundary"}:
-        raise ValidationFailedError("binding_kind must be 'grant' or 'boundary'.")
-    kind: BindingKind = raw_kind  # type: ignore[assignment]
-    scope = optional_str(req.args, "resource_scope") or "*"
+        return {"revoked": revoked, "binding_id": args.binding_id}
+    assert args.subject_id is not None and args.policy_id is not None
     if req.dry_run:
-        return {"dry_run": True, "mode": "bind", "subject_id": subj, "policy_id": pid}
+        return {
+            "dry_run": True,
+            "mode": "bind",
+            "subject_id": args.subject_id,
+            "policy_id": args.policy_id,
+        }
     rec = policies.bind_policy(
         BindPolicyInput(
-            subject_id=subj,
-            policy_id=pid,
-            binding_kind=kind,
+            subject_id=args.subject_id,
+            policy_id=args.policy_id,
+            binding_kind=args.binding_kind,
             actor_id=req.actor_id,
-            resource_scope=scope,
-            reason=optional_str(req.args, "reason") or "",
-            expires_at_ns=optional_int(req.args, "expires_at_ns"),
+            resource_scope=args.resource_scope or "*",
+            reason=args.reason,
+            expires_at_ns=args.expires_at_ns,
         )
     )
     await _emit_policy(
@@ -291,39 +325,42 @@ def build_policy_actions(
 ) -> list[ActionSpec]:
     """Build policy.list, policy.upsert, and policy.binding action specs."""
     return [
-        ActionSpec(
+        typed_action(
+            PolicyListArgs,
+            functools.partial(_policy_list, state=state, clk=clk),
             descriptor=ActionDescriptor(
                 name="policy.list",
                 namespace="policy",
                 summary="List policies, inspect statements (mode='get'), or active bindings.",
-                input_schema={"type": "object"},
+                input_schema={},
             ),
-            handler=functools.partial(_policy_list, state=state, clk=clk),
         ),
-        ActionSpec(
+        typed_action(
+            PolicyUpsertArgs,
+            functools.partial(
+                _policy_upsert, policies=policies, transport=transport, clk=clk, idg=idg
+            ),
             descriptor=ActionDescriptor(
                 name="policy.upsert",
                 namespace="policy",
                 summary="Create or CAS-update a policy with non-escalating delegation check.",
-                input_schema={"type": "object", "required": ["name", "statements"]},
+                input_schema={},
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(
-                _policy_upsert, policies=policies, transport=transport, clk=clk, idg=idg
-            ),
         ),
-        ActionSpec(
+        typed_action(
+            PolicyBindingArgs,
+            functools.partial(
+                _policy_binding, policies=policies, transport=transport, clk=clk, idg=idg
+            ),
             descriptor=ActionDescriptor(
                 name="policy.binding",
                 namespace="policy",
-                summary="Bind (grant/boundary) or revoke a 3-tuple policy binding.",
-                input_schema={"type": "object", "required": ["mode"]},
+                summary="Bind or revoke a grant/boundary policy on a principal.",
+                input_schema={},
                 mutating=True,
                 supports_dry_run=True,
-            ),
-            handler=functools.partial(
-                _policy_binding, policies=policies, transport=transport, clk=clk, idg=idg
             ),
         ),
     ]

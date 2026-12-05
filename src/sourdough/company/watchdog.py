@@ -19,7 +19,14 @@ from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
     WorkItemRecord,
 )
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    is_board_principal,
+    normalize_agent_id,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,10 +157,6 @@ def _detect_unmerged_done_work(
     return alerts
 
 
-def _is_board_actor_id(raw: str | None) -> bool:
-    return bool(raw and (raw == "board" or raw.startswith("board:")))
-
-
 def _work_ids_awaiting_board_elicitation(open_elicitations: Sequence[WorkEntryRecord]) -> set[str]:
     found: set[str] = set()
     for el in open_elicitations:
@@ -162,7 +165,7 @@ def _work_ids_awaiting_board_elicitation(open_elicitations: Sequence[WorkEntryRe
         except json.JSONDecodeError:
             meta = {}
         raw_target = str(meta.get("target_id") or "") if isinstance(meta, dict) else ""
-        if _is_board_actor_id(raw_target):
+        if is_board_principal(raw_target):
             found.add(el.work_id)
     return found
 
@@ -178,7 +181,7 @@ def _is_waiting_on_board_children(
     if not incomplete:
         return False
     for child in incomplete:
-        awaiting_review = child.status == "in_review" and _is_board_actor_id(child.reviewer_id)
+        awaiting_review = child.status == "in_review" and is_board_principal(child.reviewer_id)
         awaiting_input = child.status == "needs_input" and child.work_id in board_elicit_work_ids
         if not (awaiting_review or awaiting_input):
             return False
@@ -264,9 +267,9 @@ def _detect_elicitation_anomalies(
         except json.JSONDecodeError:
             meta = {}
         raw_target = str(meta.get("target_id") or "") if isinstance(meta, dict) else ""
-        if not raw_target or raw_target == "board" or raw_target.startswith("board:"):
+        if not raw_target or is_board_principal(raw_target):
             continue
-        clean_target = raw_target.removeprefix("agent:")
+        clean_target = normalize_agent_id(raw_target)
         if clean_target not in active_ids:
             alerts.append(
                 HealthAlert(

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import pathlib
+from collections.abc import Callable, Sequence
 
 from sourdough.agent.runner import GitPullResult, GitPushResult
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
@@ -12,6 +12,7 @@ from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxHandle, SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
+from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry
 from sourdough.runtime.events import create_event_transport
@@ -133,17 +134,29 @@ def init_ports(
     return config_mgr, state, secrets, repo, sandbox, events
 
 
-def resolve_admin_security(cfg: RuntimeConfig, secrets: SecretStore) -> AdminSecurityConfig:
-    """Resolve optional admin bearer token, CORS allowlist, and bundled SPA dist dir."""
+def resolve_admin_security(
+    cfg: RuntimeConfig,
+    secrets: SecretStore,
+    *,
+    admin_ids_provider: Callable[[], Sequence[str]] | None = None,
+) -> AdminSecurityConfig:
+    """Resolve optional admin bearer token (fail-closed on backend error), CORS, and actors."""
     token = (os.environ.get("SOURDOUGH_ADMIN_TOKEN") or "").strip() or None
     if token is None:
-        with contextlib.suppress(Exception):
-            resolved = secrets.resolve_secret(f"{cfg.secrets.backend}:admin_token").reveal().strip()
+        prefix = "envref" if cfg.secrets.backend == "env" else cfg.secrets.backend
+        try:
+            resolved = secrets.resolve_secret(f"{prefix}:admin_token").reveal().strip()
             token = resolved or None
+        except NotFoundError:
+            token = None
     dist_raw = (os.environ.get("SOURDOUGH_CLIENT_DIST") or "").strip()
     dist_dir = pathlib.Path(dist_raw) if dist_raw else None
+    admin_ids = tuple(cfg.company.admin_ids)
     return AdminSecurityConfig(
         admin_token=token,
         cors_origins=parse_cors_origins(os.environ.get("SOURDOUGH_CORS_ORIGINS")),
         client_dist_dir=dist_dir,
+        allowed_admin_actors=admin_ids,
+        default_actor_id=admin_ids[0] if admin_ids else "board:owner",
+        admin_ids_provider=admin_ids_provider,
     )

@@ -24,7 +24,13 @@ from sourdough.foundation.contracts.state_models import (
     PolicyRecord,
     PolicyStatementRecord,
 )
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    is_board_principal,
+)
 from sourdough.foundation.errors import NotFoundError, PolicyDeniedError
 
 
@@ -52,7 +58,7 @@ class PolicyServiceHooks:
 
 def is_board_actor(actor_id: str, config: RuntimeConfig) -> bool:
     """Return True iff actor_id is listed in RuntimeConfig company.admin_ids."""
-    return actor_id in config.company.admin_ids
+    return is_board_principal(actor_id, config.company.admin_ids)
 
 
 def load_resolved_bindings(
@@ -83,6 +89,10 @@ class PolicyService:
         self._audit = h.audit
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
+
+    def is_board_actor(self, actor_id: str) -> bool:
+        """Return True iff actor_id is listed in live RuntimeConfig company.admin_ids."""
+        return is_board_actor(actor_id, self._config_provider())
 
     def authorize(
         self,

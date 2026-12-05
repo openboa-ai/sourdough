@@ -267,3 +267,101 @@ async def test_http_webhook_adapter_reconcile_query_and_unsupported() -> None:
         assert isinstance(
             await adapter.reconcile(cfg, key, http=http, auth=None), ReconcileStillPending
         )
+
+
+async def test_mcp_reconcile_allowlist_treats_non_terminal_as_pending() -> None:
+    """REQ-REF-07: McpConnectorAdapter.reconcile() uses strict allowlist, never blind success."""
+    adapter = McpConnectorAdapter()
+    tool_schema = {"type": "object", "properties": {"idempotency_key": {"type": "string"}}}
+    pin = compute_tool_schema_hash("check_order", "Check order status", tool_schema)
+    responses: dict[str, dict[str, Any]] = {
+        "k-ok": {"status": "completed", "external_ref_id": "ord_1"},
+        "k-fail": {"status": "rejected", "error": "insufficient_funds"},
+        "k-miss": {"status": "not_found"},
+        "k-pending": {"status": "pending"},
+        "k-queued": {"status": "queued"},
+        "k-empty": {},
+    }
+
+    def _server(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if body["method"] == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "check_order",
+                                "description": "Check order status",
+                                "inputSchema": tool_schema,
+                            }
+                        ]
+                    },
+                },
+            )
+        key = body["params"]["arguments"]["idempotency_key"]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": responses[key]})
+
+    cfg = McpConnectorConfig(
+        server_url="https://api.vendor.test/mcp",
+        pinned_tool_hashes={"check_order": pin},
+        reconcile_action="check_order",
+    )
+    http = _make_mock_http(_server)
+    ok = await adapter.reconcile(cfg, "k-ok", http=http, auth=None)
+    assert isinstance(ok, ReconcileConfirmedSucceeded) and ok.external_ref_id == "ord_1"
+    assert isinstance(
+        await adapter.reconcile(cfg, "k-fail", http=http, auth=None), ReconcileConfirmedFailed
+    )
+    assert isinstance(
+        await adapter.reconcile(cfg, "k-miss", http=http, auth=None), ReconcileNotFound
+    )
+    for key in ("k-pending", "k-queued", "k-empty"):
+        assert isinstance(
+            await adapter.reconcile(cfg, key, http=http, auth=None), ReconcileStillPending
+        )
+
+
+async def test_mcp_invoke_and_reconcile_handle_transport_timeout_and_bad_json() -> None:
+    """REQ-REF-07: MCP transport/timeout/bad/non-dict 2xx JSON -> InvokeUnknown / StillPending."""
+    adapter = McpConnectorAdapter()
+    tool_schema = {"type": "object"}
+    pin = compute_tool_schema_hash("run_op", "Run op", tool_schema)
+    cfg = McpConnectorConfig(
+        server_url="https://api.vendor.test/mcp",
+        pinned_tool_hashes={"run_op": pin},
+        reconcile_action="run_op",
+    )
+    list_ok = httpx.Response(
+        200,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [{"name": "run_op", "description": "Run op", "inputSchema": tool_schema}]
+            },
+        },
+    )
+    cases: list[Any] = [
+        lambda _r: (_ for _ in ()).throw(httpx.ConnectError("reset during tools/list")),
+        lambda _r: (_ for _ in ()).throw(httpx.ReadTimeout("timeout during tools/list")),
+        lambda r: (
+            list_ok
+            if json.loads(r.content)["method"] == "tools/list"
+            else httpx.Response(200, content=b"{not-json")
+        ),
+        lambda r: (
+            list_ok
+            if json.loads(r.content)["method"] == "tools/list"
+            else httpx.Response(200, json=["non-dict-response"])
+        ),
+    ]
+    for handler in cases:
+        http = _make_mock_http(handler)
+        out = await adapter.invoke(cfg, ActionInvokeRequest("run_op", {}), http=http, auth=None)
+        assert isinstance(out, InvokeUnknown)
+        rec = await adapter.reconcile(cfg, "ik-1", http=http, auth=None)
+        assert isinstance(rec, ReconcileStillPending)

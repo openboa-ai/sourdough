@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hmac
 import pathlib
+import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from starlette.middleware import Middleware
@@ -13,8 +15,15 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from sourdough.foundation.errors import UnauthorizedError
+from sourdough.foundation.errors import (
+    PolicyDeniedError,
+    SourdoughError,
+    UnauthorizedError,
+    ValidationFailedError,
+)
 from sourdough.foundation.telemetry import current_trace_id
+
+_ACTOR_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}:[a-zA-Z0-9_.:@-]{1,96}$")
 
 DEFAULT_CORS_ORIGIN_REGEX = r"^http://(127\.0\.0\.1|localhost)(:\d+)?$"
 DEFAULT_CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS")
@@ -34,6 +43,40 @@ class AdminSecurityConfig:
     admin_token: str | None = None
     cors_origins: tuple[str, ...] = ()
     client_dist_dir: pathlib.Path | None = None
+    allowed_admin_actors: tuple[str, ...] | None = None
+    default_actor_id: str = "board:owner"
+    admin_ids_provider: Callable[[], Sequence[str]] | None = None
+
+
+def _resolve_allowed_actors(security: AdminSecurityConfig | None) -> tuple[str, ...] | None:
+    if security is None:
+        return None
+    if security.admin_ids_provider is not None:
+        return tuple(security.admin_ids_provider())
+    return security.allowed_admin_actors
+
+
+def validate_admin_actor(raw_header: str | None, security: AdminSecurityConfig | None) -> str:
+    """Validate optional X-Sourdough-Actor header against syntax and live Board admin_ids."""
+    allowed = _resolve_allowed_actors(security)
+    if raw_header is None or not raw_header.strip():
+        if allowed is not None:
+            if not allowed:
+                raise PolicyDeniedError(
+                    "No Board administrators are configured in company.admin_ids.",
+                    hint="Configure at least one principal in company.admin_ids.",
+                )
+            return allowed[0]
+        return security.default_actor_id if security is not None else "board:owner"
+    actor = raw_header.strip()
+    if not _ACTOR_ID_RE.match(actor):
+        raise ValidationFailedError(f"Malformed X-Sourdough-Actor header '{actor[:48]}'.")
+    if allowed is not None and actor not in allowed:
+        raise PolicyDeniedError(
+            f"Actor '{actor}' is not an authorized Board administrator.",
+            hint="Configure company.admin_ids or omit X-Sourdough-Actor to use default admin.",
+        )
+    return actor
 
 
 def parse_cors_origins(raw: str | None) -> tuple[str, ...]:
@@ -95,8 +138,45 @@ class AdminBearerAuthMiddleware:
         await self.app(scope, receive, send)
 
 
+def _extract_header(headers: list[tuple[bytes, bytes]], name: bytes) -> str | None:
+    for raw_key, raw_val in headers:
+        if raw_key.lower() == name:
+            return raw_val.decode("latin-1")
+    return None
+
+
+class AdminActorGuardMiddleware:
+    """Pure ASGI guard validating X-Sourdough-Actor across all /v1/admin/* endpoints."""
+
+    def __init__(self, app: ASGIApp, *, security: AdminSecurityConfig | None = None) -> None:
+        self.app = app
+        self._security = security
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", "/"))
+        if method == "OPTIONS" or _is_auth_exempt(path):
+            await self.app(scope, receive, send)
+            return
+        raw_actor = _extract_header(list(scope.get("headers", ())), b"x-sourdough-actor")
+        try:
+            validate_admin_actor(raw_actor, self._security)
+        except SourdoughError as exc:
+            resp = JSONResponse(
+                exc.to_problem_details(instance=path, trace_id=current_trace_id()),
+                status_code=exc.status_code,
+                media_type="application/problem+json",
+            )
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def build_admin_middleware(security: AdminSecurityConfig | None) -> list[Middleware]:
-    """Compose outermost CORS middleware and optional inner constant-time Bearer auth."""
+    """Compose outermost CORS middleware, optional Bearer auth, and actor guard."""
     cfg = security or AdminSecurityConfig()
     origins = ["zero://app", *cfg.cors_origins]
     middleware: list[Middleware] = [
@@ -111,6 +191,7 @@ def build_admin_middleware(security: AdminSecurityConfig | None) -> list[Middlew
     ]
     if cfg.admin_token:
         middleware.append(Middleware(AdminBearerAuthMiddleware, admin_token=cfg.admin_token))
+    middleware.append(Middleware(AdminActorGuardMiddleware, security=security))
     return middleware
 
 

@@ -178,9 +178,17 @@ class PreconditionFailedError(SourdoughError):
         super().__init__(ErrorCode.PRECONDITION_FAILED, message, hint=hint)
 
 
+class SchemaDriftError(PreconditionFailedError):
+    """Raised when an external connector tool schema deviates from its pinned digest."""
+
+
 class OutcomeUnknownError(SourdoughError):
     def __init__(self, message: str, *, hint: str = "") -> None:
         super().__init__(ErrorCode.OUTCOME_UNKNOWN, message, hint=hint, retryable=False)
+
+
+class ExternalTransportError(OutcomeUnknownError):
+    """Normalized outbound HTTP/transport failure whose remote side effect is ambiguous."""
 
 
 class RateLimitedError(SourdoughError):

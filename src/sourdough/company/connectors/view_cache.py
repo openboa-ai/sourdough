@@ -118,3 +118,10 @@ class BoundedViewCache:
             "cached_at_ns": entry.cached_at_ns,
             "stale": False,
         }
+
+    def invalidate(self, connector_name: str) -> None:
+        """Evict all cached views belonging to a connector after config/status mutation."""
+        prefix = f"{connector_name}:"
+        with self._lock:
+            for key in [k for k in self._items if k.startswith(prefix)]:
+                self._items.pop(key, None)
