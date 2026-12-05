@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Badge,
   Button,
@@ -21,21 +21,19 @@ import {
   type IconName,
 } from "@openboa/yogurt";
 import { IconButton } from "@openboa/yogurt/icon-button";
-import type { WorkspaceId } from "../api/types";
+import type { Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
   agentDisplayName,
+  countActiveWork,
   countBoardDecisions,
-  formatMinorAmount,
+  formatNsTime,
   formatRelativeMs,
   isDesktopWebView,
 } from "../state/format";
-import { ConnectAppSheet } from "./ConnectAppSheet";
+import { isFullscreenRoute } from "../state/uiStateStore";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
-import { DirectCeoSheet } from "./DirectCeoSheet";
-import { EmployeeDeskSheet } from "./EmployeeDeskSheet";
-import { FullscreenInspectors } from "./FullscreenInspectors";
 
 const VIEW_LABELS: Record<WorkspaceId, string> = {
   company: "Company",
@@ -47,13 +45,73 @@ const VIEW_LABELS: Record<WorkspaceId, string> = {
   system: "System",
 };
 
+function labelForRoute(
+  route: Route,
+  ctx: {
+    agents: ReturnType<typeof useCompany>["data"]["agents"];
+    workItems: ReturnType<typeof useCompany>["data"]["workItems"];
+    appTitle: (connectorName: string, viewId: string) => string;
+  },
+): string {
+  switch (route.kind) {
+    case "company":
+      return "Company";
+    case "briefings":
+      return "Briefings";
+    case "work":
+      return "Work";
+    case "work_detail": {
+      const w = ctx.workItems.find((item) => item.work_id === route.workId);
+      return w?.title ?? "Work Detail";
+    }
+    case "work_new":
+      return "New Initiative";
+    case "employee": {
+      const a = ctx.agents.find((ag) => ag.agent_id === route.agentId);
+      return a ? agentDisplayName(a) : route.agentId;
+    }
+    case "direct_ceo": {
+      const ceo = ctx.agents.find((ag) => ag.agent_id === "ceo");
+      return ceo ? `Direct ${agentDisplayName(ceo)}` : "Direct Executive Lead";
+    }
+    case "diff_review": {
+      const w = ctx.workItems.find((item) => item.work_id === route.workId);
+      return w ? `Diff · ${w.title}` : "Proposal Diff Review";
+    }
+    case "shift_trace": {
+      const a = route.agentId ? ctx.agents.find((ag) => ag.agent_id === route.agentId) : null;
+      return a ? `Cycle Trace · ${agentDisplayName(a)}` : "Cycle Execution Trace";
+    }
+    case "charter":
+      return "Charter & Authority";
+    case "app_view":
+      return ctx.appTitle(route.connectorName, route.viewId);
+    case "app_connect":
+      return "Connect App";
+    case "app_settings":
+      return `Configure ${route.connectorName}`;
+    case "finance":
+      return "Finance";
+    case "repository":
+      return "Repository";
+    case "system":
+      return "System";
+  }
+}
+
 interface AppShellProps {
   children: ReactNode;
   topbarAction?: ReactNode;
+  topbarMeta?: ReactNode;
   fillHeight?: boolean;
 }
 
-export function AppShell({ children, topbarAction, fillHeight = false }: AppShellProps) {
+export function AppShell({
+  children,
+  topbarAction,
+  topbarMeta,
+  fillHeight = false,
+}: AppShellProps) {
   const {
     baseUrl,
     savedCompanies,
@@ -62,19 +120,24 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     lastSyncedAt,
     syncError,
     appearance,
+    routeStack,
+    activeRoute,
+    canGoBack,
     workspace,
     activeAppView,
-    fullscreenInspector,
     client,
     data,
     toasts,
+    goBack,
+    goForward,
     setWorkspace,
     openAppView,
     openDirectCeo,
     openConnectApp,
     openEmployeeDesk,
+    openWorkDetail,
+    openWorkNew,
     openCharterAuthority,
-    openDiffReview,
     openRepoFile,
     toggleAppearance,
     switchCompany,
@@ -89,6 +152,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
   const [companySwitcherOpen, setCompanySwitcherOpen] = useState(false);
   const [pauseDialogOpen, setPauseDialogOpen] = useState(false);
+  const gChordTimerRef = useRef<number | null>(null);
+  const awaitingGChordRef = useRef(false);
 
   const isDesktop = useMemo(() => isDesktopWebView(), []);
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
@@ -100,6 +165,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [baseUrl],
   );
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
+
   const decisionCount = useMemo(
     () =>
       countBoardDecisions({
@@ -110,31 +176,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       }),
     [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
-  const exceptionCount =
-    data.overview?.exception_count ??
-    data.workItems.filter((w) => w.status === "blocked").length +
-      data.inboxItems.filter((i) => i.state === "dead_letter").length;
-  const attentionTotal = decisionCount + exceptionCount;
 
-  const activeWorkCount = data.workItems.filter(
-    (w) =>
-      w.status === "open" ||
-      w.status === "in_progress" ||
-      w.status === "blocked" ||
-      w.status === "in_review",
-  ).length;
-
-  const operatingCash = useMemo(() => {
-    const cashAcct = data.accounts.find((a) => a.code.startsWith("asset:cash"));
-    if (!cashAcct) return null;
-    const netMinor = cashAcct.posted_debit_minor - cashAcct.posted_credit_minor;
-    return formatMinorAmount(netMinor, cashAcct.currency, cashAcct.minor_exponent);
-  }, [data.accounts]);
-
-  const apiSpendLabel = useMemo(() => {
-    const minor = data.usageSummary?.total_api_cost_minor ?? 0;
-    return formatMinorAmount(minor, "USD", 6);
-  }, [data.usageSummary]);
+  const activeWorkCount = useMemo(() => countActiveWork(data.workItems), [data.workItems]);
 
   const companyDisplayName =
     data.overview?.company_name || data.status?.instance_id || "Sourdough";
@@ -152,15 +195,14 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         (o) => o.connector_id === conn.connector_id && o.state === "outcome_unknown",
       );
       if (conn.views.length > 0) {
-        for (const v of conn.views) {
-          entries.push({
-            connectorName: conn.name,
-            viewId: v.view_id,
-            title: conn.views.length === 1 ? conn.name : `${conn.name} · ${v.title}`,
-            environment: conn.environment,
-            hasUnknown,
-          });
-        }
+        const firstView = conn.views[0];
+        entries.push({
+          connectorName: conn.name,
+          viewId: firstView.view_id,
+          title: conn.name,
+          environment: conn.environment,
+          hasUnknown,
+        });
       } else {
         entries.push({
           connectorName: conn.name,
@@ -174,14 +216,43 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     return entries;
   }, [data.connectors, data.outbox]);
 
-  // Global keyboard shortcuts (Cmd+K, ?)
+  const resolveAppTitle = (connectorName: string, viewId: string) =>
+    appViewEntries.find((e) => e.connectorName === connectorName && e.viewId === viewId)?.title ??
+    connectorName;
+
+  // Global macOS-grade keyboard shortcuts: Cmd+K, Cmd+[, Cmd+], Cmd+,, Esc, ?, G-chords
   useEffect(() => {
+    const clearChord = () => {
+      awaitingGChordRef.current = false;
+      if (gChordTimerRef.current !== null) {
+        window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = null;
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
         return;
       }
+      if (mod && e.key === "[") {
+        e.preventDefault();
+        goBack();
+        return;
+      }
+      if (mod && e.key === "]") {
+        e.preventDefault();
+        goForward();
+        return;
+      }
+      if (mod && e.key === ",") {
+        e.preventDefault();
+        setWorkspace("system");
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isEditing =
         target &&
@@ -189,14 +260,58 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
           target.isContentEditable);
-      if (!isEditing && e.key === "?" && !e.metaKey && !e.ctrlKey) {
+      if (isEditing) return;
+
+      if (e.key === "Escape" && !paletteOpen && !shortcutsOpen && !pauseDialogOpen && canGoBack) {
+        e.preventDefault();
+        goBack();
+        return;
+      }
+
+      if (!mod && e.key === "?") {
         e.preventDefault();
         setShortcutsOpen((prev) => !prev);
+        return;
+      }
+
+      if (!mod && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (awaitingGChordRef.current) {
+          clearChord();
+          if (lower === "c") {
+            e.preventDefault();
+            setWorkspace("company");
+          } else if (lower === "b") {
+            e.preventDefault();
+            setWorkspace("briefings");
+          } else if (lower === "w") {
+            e.preventDefault();
+            setWorkspace("work");
+          } else if (lower === "f") {
+            e.preventDefault();
+            setWorkspace("finance");
+          } else if (lower === "r") {
+            e.preventDefault();
+            setWorkspace("repository");
+          } else if (lower === "s") {
+            e.preventDefault();
+            setWorkspace("system");
+          }
+          return;
+        }
+        if (lower === "g" && !paletteOpen && !shortcutsOpen && !pauseDialogOpen) {
+          awaitingGChordRef.current = true;
+          gChordTimerRef.current = window.setTimeout(clearChord, 900);
+        }
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      clearChord();
+    };
+  }, [canGoBack, goBack, goForward, paletteOpen, pauseDialogOpen, setWorkspace, shortcutsOpen]);
 
   const handleTogglePauseConfirmed = async () => {
     if (!client) return;
@@ -214,39 +329,37 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     }
   };
 
-  // Rich ⌘K Command Palette indexing Work, Briefings, Files, Apps, Employees & Charter
+  // Command Palette indexing Employees, Work (routes to Work Detail!), Files, Apps & Governance
   const commandItems = useMemo(() => {
     const base = [
-      { id: "direct-ceo", label: "Direct CEO", hint: "Delegate a goal or priority shift", icon: "send" as IconName },
-      { id: "charter", label: "Charter & Authority Boundaries", hint: "Governing charter & permissions", icon: "sliders" as IconName },
-      { id: "connect-app", label: "Connect external app", hint: "Attach a service with live views", icon: "plus" as IconName },
+      { id: "direct-ceo", label: "Direct CEO", hint: "Send an executive directive", icon: "send" as IconName },
+      { id: "new-initiative", label: "New Initiative", hint: "Delegate a tracked company goal", icon: "plus" as IconName },
+      { id: "charter", label: "Charter & Authority Matrix", hint: "Governing charter & employee boundaries", icon: "sliders" as IconName },
+      { id: "connect-app", label: "Connect external app", hint: "Attach an external connector", icon: "puzzle" as IconName },
       { id: "pause-toggle", label: isPaused ? "Resume company operations" : "Pause company operations", hint: "Global safety control", icon: "sliders" as IconName },
-      { id: "nav:company", label: "Company", hint: "Living organization & executive feed", icon: "home" as IconName },
-      { id: "nav:briefings", label: "Briefings", hint: "Executive updates, decisions & outcomes", icon: "chat" as IconName },
-      { id: "nav:work", label: "Work", hint: "Initiatives, approvals & routines", icon: "workflow" as IconName },
-      { id: "nav:finance", label: "Finance", hint: "Cash, ledger & AI spend", icon: "chart" as IconName },
-      { id: "nav:repository", label: "Repository", hint: "Company files, branches & restore", icon: "folder" as IconName },
+      { id: "nav:company", label: "Company", hint: "Organization & executive command", icon: "home" as IconName },
+      { id: "nav:briefings", label: "Briefings", hint: "Executive inbox, decisions & outcomes", icon: "chat" as IconName },
+      { id: "nav:work", label: "Work", hint: "Initiatives, board, tree & routines", icon: "workflow" as IconName },
+      { id: "nav:finance", label: "Finance", hint: "Cash, ledger & observed AI spend", icon: "chart" as IconName },
+      { id: "nav:repository", label: "Repository", hint: "Company files, branches & commits", icon: "folder" as IconName },
       { id: "nav:system", label: "System", hint: "Settings, apps, policies & audit log", icon: "sliders" as IconName },
       { id: "theme", label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`, hint: "Appearance", icon: (appearance === "light" ? "moon" : "sun") as IconName },
     ];
     const empItems = data.agents.map((ag) => ({
       id: `agent:${ag.agent_id}`,
       label: agentDisplayName(ag),
-      hint:
-        ag.status === "retired"
-          ? "Retired employee"
-          : ag.role?.trim() || "Employee desk",
+      hint: ag.status === "retired" ? "Retired employee" : ag.role?.trim() || "Employee desk",
       icon: "person" as IconName,
     }));
-    const workCmds = data.workItems.slice(0, 12).map((w) => ({
+    const workCmds = data.workItems.slice(0, 14).map((w) => ({
       id: `work:${w.work_id}`,
       label: w.title,
       hint: `Work · ${w.status.replace(/_/g, " ")}`,
       icon: "workflow" as IconName,
     }));
     const fileCmds = data.repoFiles
-      .filter((f) => f.kind === "file")
-      .slice(0, 12)
+      .filter((f) => f.kind === "file" && !f.path.endsWith("/.gitkeep") && f.path !== ".gitkeep")
+      .slice(0, 14)
       .map((f) => ({
         id: `file:${f.path}`,
         label: f.path,
@@ -266,6 +379,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     setPaletteOpen(false);
     if (id === "direct-ceo") {
       openDirectCeo();
+    } else if (id === "new-initiative") {
+      openWorkNew();
     } else if (id === "charter") {
       openCharterAuthority();
     } else if (id === "connect-app") {
@@ -279,7 +394,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     } else if (id.startsWith("agent:")) {
       openEmployeeDesk(id.slice(6));
     } else if (id.startsWith("work:")) {
-      openDiffReview(id.slice(5));
+      // Fixed: always route work items to Full-Screen Work Detail (never empty Diff)
+      openWorkDetail(id.slice(5));
     } else if (id.startsWith("file:")) {
       openRepoFile(id.slice(5));
     } else if (id.startsWith("app:")) {
@@ -303,21 +419,72 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         ? "Reconnecting"
         : "Offline";
 
-  const activeTitle = fullscreenInspector
-    ? fullscreenInspector.kind === "diff"
-      ? "Proposal Review"
-      : fullscreenInspector.kind === "trace"
-        ? "Execution Trace"
-        : "Charter & Authority"
-    : workspace === "app" && activeAppView
-      ? appViewEntries.find(
-          (e) =>
-            e.connectorName === activeAppView.connectorName && e.viewId === activeAppView.viewId,
-        )?.title ?? activeAppView.connectorName
-      : VIEW_LABELS[workspace];
+  const isFullscreen = isFullscreenRoute(activeRoute);
+
+  const defaultRouteMeta = useMemo(() => {
+    if (topbarMeta !== undefined) return topbarMeta;
+    if (isFullscreen) return null;
+    switch (activeRoute.kind) {
+      case "company": {
+        const wake = data.overview?.next_scheduled_wake_ns
+          ? ` · Next wake ${formatNsTime(data.overview.next_scheduled_wake_ns)}`
+          : "";
+        return `${activeAgents.length} employee${activeAgents.length === 1 ? "" : "s"}${wake}`;
+      }
+      case "briefings":
+        return decisionCount > 0 ? `${decisionCount} awaiting decision` : "All clear";
+      case "work": {
+        const initCount = data.workItems.filter((w) => w.kind === "initiative").length;
+        return `${initCount} initiative${initCount === 1 ? "" : "s"} · ${activeWorkCount} open`;
+      }
+      case "finance": {
+        const balanced = data.trialBalance ? (data.trialBalance.balanced ? "Balanced" : "Unbalanced") : "Ledger";
+        return `${balanced} · ${data.accounts.length} account${data.accounts.length === 1 ? "" : "s"}`;
+      }
+      case "repository": {
+        const visibleFiles = data.repoFiles.filter(
+          (f) => f.kind === "file" && !f.path.endsWith("/.gitkeep") && f.path !== ".gitkeep",
+        ).length;
+        return `main · ${visibleFiles} file${visibleFiles === 1 ? "" : "s"}`;
+      }
+      case "system":
+        return data.status?.instance_id ?? "Configuration";
+      default:
+        return null;
+    }
+  }, [
+    activeAgents.length,
+    activeRoute.kind,
+    activeWorkCount,
+    data.accounts.length,
+    data.overview?.next_scheduled_wake_ns,
+    data.repoFiles,
+    data.status?.instance_id,
+    data.trialBalance,
+    data.workItems,
+    decisionCount,
+    isFullscreen,
+    topbarMeta,
+  ]);
+
+  const activeTitle = labelForRoute(activeRoute, {
+    agents: data.agents,
+    workItems: data.workItems,
+    appTitle: resolveAppTitle,
+  });
+
+  const parentBreadcrumbLabel = useMemo(() => {
+    if (routeStack.length < 2) return VIEW_LABELS[workspace];
+    const parent = routeStack[routeStack.length - 2];
+    return labelForRoute(parent, {
+      agents: data.agents,
+      workItems: data.workItems,
+      appTitle: resolveAppTitle,
+    });
+  }, [data.agents, data.workItems, routeStack, workspace]);
 
   const primaryNav: Array<{ id: WorkspaceId; label: string; icon: IconName; count?: number }> = [
-    { id: "company", label: "Company", icon: "home", count: attentionTotal || undefined },
+    { id: "company", label: "Company", icon: "home" },
     { id: "briefings", label: "Briefings", icon: "chat", count: decisionCount || undefined },
     { id: "work", label: "Work", icon: "workflow", count: activeWorkCount || undefined },
   ];
@@ -325,6 +492,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   const recordNav: Array<{ id: WorkspaceId; label: string; icon: IconName }> = [
     { id: "finance", label: "Finance", icon: "chart" },
     { id: "repository", label: "Repository", icon: "folder" },
+    { id: "system", label: "System", icon: "sliders" },
   ];
 
   const companySwitcherPopover = (
@@ -412,10 +580,10 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 key={item.id}
                 label={item.label}
                 icon={<Icon name={item.icon} />}
-                active={!fullscreenInspector && workspace === item.id}
+                active={workspace === item.id}
                 badge={
                   item.count ? (
-                    <span className="sd-nav-count" aria-label={`${item.count} pending`}>
+                    <span className="sd-nav-count sd-tabular" aria-label={`${item.count} pending`}>
                       {item.count}
                     </span>
                   ) : undefined
@@ -428,10 +596,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <SidebarGroup label="Apps">
             {appViewEntries.map((entry) => {
               const isCurrent =
-                !fullscreenInspector &&
-                workspace === "app" &&
-                activeAppView?.connectorName === entry.connectorName &&
-                activeAppView?.viewId === entry.viewId;
+                activeRoute.kind === "app_view" &&
+                activeAppView?.connectorName === entry.connectorName;
               return (
                 <SidebarItem
                   key={`${entry.connectorName}:${entry.viewId}`}
@@ -462,7 +628,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             <SidebarItem
               label="Connect app"
               icon={<Icon name="plus" />}
-              active={false}
+              active={activeRoute.kind === "app_connect"}
               onSelect={openConnectApp}
             />
           </SidebarGroup>
@@ -473,7 +639,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 key={item.id}
                 label={item.label}
                 icon={<Icon name={item.icon} />}
-                active={!fullscreenInspector && workspace === item.id}
+                active={workspace === item.id}
                 onSelect={() => setWorkspace(item.id)}
               />
             ))}
@@ -493,11 +659,6 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               <span className="sd-live-trigger">
                 <span className="sd-live-dot" data-state={liveDotState} aria-hidden="true" />
                 <span>{liveLabel}</span>
-                {attentionTotal > 0 && (
-                  <span className="sd-amber-pill" aria-label={`${attentionTotal} needing attention`}>
-                    {attentionTotal}
-                  </span>
-                )}
                 <span className="sd-chevron-hint" aria-hidden="true">
                   ▾
                 </span>
@@ -514,7 +675,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 </Text>
               </Stack>
               <Divider />
-              <Stack gap={6}>
+              <Stack gap={4}>
                 <Button
                   size="compact"
                   emphasis="quiet"
@@ -533,7 +694,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                     setWorkspace("system");
                   }}
                 >
-                  System settings &amp; audit
+                  System settings &amp; audit (⌘,)
                 </Button>
                 <Button
                   size="compact"
@@ -609,62 +770,47 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               <span className="sd-sidebar-trigger-slot">
                 <SidebarTrigger label="Toggle sidebar" />
               </span>
-              <Text className="sd-topbar-title">{activeTitle}</Text>
-              <span className="sd-verdict-strip" aria-label="Company verdict summary">
-                <span className="sd-verdict-sep" aria-hidden="true">
-                  ·
-                </span>
-                <Text variant="help">
-                  {activeAgents.length} employee{activeAgents.length === 1 ? "" : "s"}
-                </Text>
-                {decisionCount > 0 && (
-                  <>
-                    <span className="sd-verdict-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <Button
-                      size="compact"
-                      emphasis="quiet"
-                      onClick={() => setWorkspace("briefings")}
-                    >
-                      {decisionCount} awaiting decision
-                    </Button>
-                  </>
-                )}
-                {operatingCash && (
-                  <>
-                    <span className="sd-verdict-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <Button
-                      size="compact"
-                      emphasis="quiet"
-                      onClick={() => setWorkspace("finance")}
-                    >
-                      {operatingCash}
-                    </Button>
-                  </>
-                )}
-                <span className="sd-verdict-sep" aria-hidden="true">
-                  ·
-                </span>
-                <Text variant="help">AI {apiSpendLabel}</Text>
-              </span>
-            </div>
 
-            <div className="sd-topbar-right">
-              {topbarAction ?? (
-                <Button
-                  size="compact"
-                  emphasis="filled"
-                  tone="brand"
-                  disabled={isOffline}
-                  onClick={() => openDirectCeo()}
-                >
-                  Direct CEO
-                </Button>
+              {isFullscreen ? (
+                <nav className="sd-breadcrumb-nav" aria-label="Breadcrumb">
+                  <button
+                    type="button"
+                    className="sd-back-btn"
+                    onClick={goBack}
+                    aria-label="Go back"
+                  >
+                    <Icon name="back" />
+                    <span>Back</span>
+                  </button>
+                  <ol className="sd-breadcrumb-list">
+                    <li>
+                      <button
+                        type="button"
+                        className="sd-breadcrumb-parent"
+                        onClick={goBack}
+                      >
+                        {parentBreadcrumbLabel}
+                      </button>
+                    </li>
+                    <li aria-hidden="true" className="sd-breadcrumb-sep">
+                      /
+                    </li>
+                    <li aria-current="page" className="sd-breadcrumb-current">
+                      {activeTitle}
+                    </li>
+                  </ol>
+                </nav>
+              ) : (
+                <div className="sd-topbar-heading-group">
+                  <span className="sd-topbar-title">{activeTitle}</span>
+                  {defaultRouteMeta && (
+                    <span className="sd-topbar-meta sd-tabular">{defaultRouteMeta}</span>
+                  )}
+                </div>
               )}
             </div>
+
+            <div className="sd-topbar-right">{topbarAction}</div>
           </header>
 
           {(isPaused ||
@@ -690,7 +836,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                       </Button>
                     }
                   >
-                    All autonomous employees and scheduled routines are safely halted until you resume. Board read-only visibility stays active.
+                    All autonomous employees and scheduled routines are safely halted until you
+                    resume. Board read-only visibility stays active.
                   </Notice>
                 )}
                 {!isPaused && (isReconnecting || isOffline) && (
@@ -745,8 +892,8 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             </div>
           )}
 
-          <main className="sd-stage" data-fill={!fullscreenInspector && fillHeight ? "true" : "false"}>
-            {fullscreenInspector ? <FullscreenInspectors /> : children}
+          <main className="sd-stage" data-fill={fillHeight ? "true" : "false"}>
+            {children}
           </main>
         </div>
       </SidebarLayout>
@@ -755,7 +902,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         open={paletteOpen}
         onOpenChange={setPaletteOpen}
         title="Command palette"
-        description="Jump to any employee, work proposal, repository file, app view, or governance action."
+        description="Jump to any employee, work item, repository file, app view, or governance action."
       >
         <Command
           presentation="inline"
@@ -774,14 +921,18 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         <dl className="sd-impact-dl">
           <dt>⌘K / Ctrl+K</dt>
           <dd>Open Command Palette</dd>
-          <dt>j / k</dt>
-          <dd>Move across briefings and decisions</dd>
-          <dt>Enter / a / r</dt>
-          <dd>Inspect diff, approve, or request changes on selected decision</dd>
+          <dt>⌘[ / ⌘]</dt>
+          <dd>Navigate back or forward in page history</dd>
           <dt>Esc</dt>
-          <dd>Return from fullscreen view or close active sheet</dd>
+          <dd>Return to parent view from any full-screen page</dd>
+          <dt>⌘,</dt>
+          <dd>Open System Settings</dd>
+          <dt>g then c / b / w / f / r / s</dt>
+          <dd>Jump directly to Company, Briefings, Work, Finance, Repository, or System</dd>
+          <dt>j / k / a / r</dt>
+          <dd>Navigate Briefings inbox, open approval confirmation, or request changes</dd>
           <dt>?</dt>
-          <dd>Show this keyboard guide</dd>
+          <dd>Toggle this shortcut reference</dd>
         </dl>
       </Dialog>
 
@@ -799,10 +950,6 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         tone={isPaused ? "brand" : "danger"}
         onConfirm={handleTogglePauseConfirmed}
       />
-
-      <DirectCeoSheet />
-      <ConnectAppSheet />
-      <EmployeeDeskSheet />
 
       {toasts.length > 0 && (
         <div className="sd-toast-host">

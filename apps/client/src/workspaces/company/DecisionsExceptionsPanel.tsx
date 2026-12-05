@@ -1,25 +1,18 @@
 import { useMemo, useState, type FormEvent } from "react";
-import {
-  Badge,
-  Button,
-  ButtonGroup,
-  Heading,
-  Icon,
-  Inline,
-  Notice,
-  Stack,
-  Text,
-  TextField,
-} from "@openboa/yogurt";
+import { Icon, Notice } from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
 import type { InboxItem, WorkEntryItem, WorkItem } from "../../api/types";
+import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
 import {
   cleanBriefingCopy,
-  extractRepoPaths,
+  extractWorkBranch,
+  extractWorkFiles,
   getBoardOpenElicitations,
   humanActorName,
 } from "../../state/format";
+import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
+import { StatusDot } from "../../ui/StatusDot";
 
 interface DecisionsExceptionsPanelProps {
   pendingApprovals: WorkItem[];
@@ -36,8 +29,17 @@ export function DecisionsExceptionsPanel({
   totalDecisions,
   totalExceptions,
 }: DecisionsExceptionsPanelProps) {
-  const { client, data, openDiffReview, openRepoFile, setWorkspace, refreshAll, pushToast } =
-    useCompany();
+  const {
+    client,
+    data,
+    openDiffReview,
+    openWorkDetail,
+    openRepoFile,
+    setWorkspace,
+    openSystemSection,
+    refreshAll,
+    pushToast,
+  } = useCompany();
 
   const [elicitDrafts, setElicitDrafts] = useState<Record<string, string>>({});
   const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
@@ -45,8 +47,7 @@ export function DecisionsExceptionsPanel({
   const [conflictByWorkId, setConflictByWorkId] = useState<Record<string, string>>({});
   const [sendingCardId, setSendingCardId] = useState<string | null>(null);
   const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
-  const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
-  const [busyInboxId, setBusyInboxId] = useState<string | null>(null);
+  const [confirmApproveItem, setConfirmApproveItem] = useState<WorkItem | null>(null);
 
   const boardElicitations = useMemo(
     () =>
@@ -68,7 +69,7 @@ export function DecisionsExceptionsPanel({
     return null;
   }
 
-  const handleApprove = async (item: WorkItem) => {
+  const handleApproveConfirmed = async (item: WorkItem) => {
     if (!client) return;
     setBusyDecisionId(item.work_id);
     setConflictByWorkId((prev) => {
@@ -131,55 +132,6 @@ export function DecisionsExceptionsPanel({
     }
   };
 
-  const handleReconcileOutbox = async (connectorId: string, idempotencyKey: string) => {
-    if (!client) return;
-    const conn = data.connectors.find((c) => c.connector_id === connectorId);
-    if (!conn) return;
-    setReconcilingKey(idempotencyKey);
-    try {
-      const res = await client.reconcileConnector(conn.name, idempotencyKey);
-      pushToast(`Reconciled ${conn.name}: ${res.outcome.replace(/_/g, " ")}.`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Reconciliation failed.");
-    } finally {
-      setReconcilingKey(null);
-    }
-  };
-
-  const handleResolveOutbox = async (outboxId: string, outcome: "succeeded" | "failed") => {
-    if (!client) return;
-    setReconcilingKey(outboxId);
-    try {
-      await client.resolveOutbox(outboxId, outcome, "Resolved from Board Home triage");
-      pushToast(`Marked external action ${outcome}.`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not resolve outbox item.");
-    } finally {
-      setReconcilingKey(null);
-    }
-  };
-
-  const handleInboxAction = async (itemId: string, op: "retry" | "cancel") => {
-    if (!client) return;
-    setBusyInboxId(itemId);
-    try {
-      if (op === "retry") {
-        await client.retryInbox(itemId);
-        pushToast("Re-queued failed wake item.");
-      } else {
-        await client.cancelInbox(itemId);
-        pushToast("Cancelled dead-letter item.");
-      }
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not update inbox item.");
-    } finally {
-      setBusyInboxId(null);
-    }
-  };
-
   const handleAnswerElicitation = async (
     e: FormEvent,
     work: WorkItem,
@@ -206,315 +158,280 @@ export function DecisionsExceptionsPanel({
     }
   };
 
+  const totalAttention = totalDecisions + totalExceptions;
+  const shownElicitations = boardElicitations.slice(0, 1);
+  const shownApprovals = pendingApprovals.slice(0, shownElicitations.length > 0 ? 1 : 2);
+  const remainingDecisions =
+    totalDecisions - shownElicitations.length - shownApprovals.length;
+
   return (
-    <Stack gap={12}>
+    <section aria-label="Exceptions and decisions requiring your attention">
       <div className="sd-section-head">
-        <span className="sd-kicker">
-          Exceptions &amp; Needs Your Decision ({totalDecisions + totalExceptions})
+        <span className="sd-section-title">
+          Needs your attention
+          <span className="sd-utab-count sd-tabular">{totalAttention}</span>
         </span>
-        <Button size="compact" emphasis="quiet" onClick={() => setWorkspace("work")}>
-          Open work queue
-        </Button>
+        <div className="sd-section-actions">
+          {remainingDecisions > 0 && (
+            <span className="sd-muted-small sd-tabular">+{remainingDecisions} more</span>
+          )}
+          <button
+            type="button"
+            className="sd-link-btn"
+            onClick={() => setWorkspace("briefings")}
+          >
+            <span>Open inbox</span>
+            <Icon name="next" />
+          </button>
+        </div>
       </div>
 
-      {boardElicitations.map(({ work, entry }) => {
-        const requester = humanActorName(entry.author_id, data.agents);
-        const draftKey = String(entry.entry_id);
-        return (
-          <article
-            key={`elicit-${entry.entry_id}`}
-            className="sd-decision-panel yg-decision-card"
-          >
-            <Inline justify="between" align="center" gap={8}>
-              <Badge tone="warning" dot={false}>
-                Question awaiting input
-              </Badge>
-              <Text variant="help">Asked by {requester}</Text>
-            </Inline>
-            <Heading level={4}>{work.title}</Heading>
-            <Text variant="help">{cleanBriefingCopy(entry.body)}</Text>
-            <form
-              className="sd-inline-comment-form"
-              onSubmit={(e) => void handleAnswerElicitation(e, work, entry)}
-            >
-              <TextField
-                label="Answer question"
-                hiddenLabel
-                size="compact"
-                placeholder={`Answer ${requester} to resume work...`}
-                value={elicitDrafts[draftKey] ?? ""}
-                onChange={(e) =>
-                  setElicitDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+      {/* Operational Exception Banner (when blocked work, dead-letters, outbox holds or conflicts exist) */}
+      {(blockedWork.length > 0 ||
+        deadLetterItems.length > 0 ||
+        unknownOutbox.length > 0 ||
+        escalationBranches.length > 0) && (
+        <div style={{ marginBlockEnd: 12 }}>
+          <Notice
+            tone="danger"
+            title="Operational exceptions require intervention"
+            action={
+              <button
+                type="button"
+                className="sd-mini-btn"
+                onClick={() =>
+                  deadLetterItems.length > 0
+                    ? openSystemSection("policies")
+                    : unknownOutbox.length > 0
+                      ? openSystemSection("apps")
+                      : setWorkspace("briefings")
                 }
-              />
-              <Button
-                size="compact"
-                emphasis="filled"
-                tone="brand"
-                type="submit"
-                pending={sendingCardId === `elicit-${draftKey}`}
-                disabled={!(elicitDrafts[draftKey] ?? "").trim()}
               >
-                Answer
-              </Button>
-            </form>
-          </article>
-        );
-      })}
+                Inspect exceptions
+              </button>
+            }
+          >
+            {[
+              blockedWork.length > 0 ? `${blockedWork.length} blocked work` : null,
+              deadLetterItems.length > 0 ? `${deadLetterItems.length} failed wake` : null,
+              unknownOutbox.length > 0 ? `${unknownOutbox.length} unresolved external action` : null,
+              escalationBranches.length > 0
+                ? `${escalationBranches.length} conflict branch`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </Notice>
+        </div>
+      )}
 
-      {pendingApprovals.map((item) => {
-        const paths = extractRepoPaths(`${item.title} ${item.description ?? ""}`);
-        const branch = (item.links ?? [])
-          .map((l) => l.replace(/^branch:/, ""))
-          .find((l) => l.startsWith("work/"));
-        const proposer = humanActorName(item.assignee_id, data.agents);
-        const conflict = conflictByWorkId[item.work_id];
-        const depCount = item.dependents?.length ?? 0;
+      {/* Compact 2-Column Decision Strip */}
+      {(shownElicitations.length > 0 || shownApprovals.length > 0) && (
+        <div className="sd-attention-grid">
+          {shownElicitations.map(({ work, entry }) => {
+            const key = String(entry.entry_id);
+            const author = humanActorName(entry.author_id, data.agents);
+            const draft = elicitDrafts[key] ?? "";
+            return (
+              <article
+                key={`elicit-${entry.entry_id}`}
+                className="sd-attention-card"
+                data-urgent="true"
+              >
+                <div className="sd-attention-top">
+                  <StatusDot tone="warning" label={`Question · ${author}`} />
+                  <button
+                    type="button"
+                    className="sd-link-btn"
+                    onClick={() => openWorkDetail(work.work_id)}
+                  >
+                    Open work
+                  </button>
+                </div>
+                <h3 className="sd-attention-title">{work.title}</h3>
+                <div className="sd-attention-body">
+                  <MarkdownRenderer content={cleanBriefingCopy(entry.body)} compact />
+                </div>
+                <form
+                  className="sd-attention-reply-row"
+                  onSubmit={(e) => void handleAnswerElicitation(e, work, entry)}
+                >
+                  <input
+                    type="text"
+                    className="sd-native-input"
+                    aria-label={`Answer ${author} on ${work.title}`}
+                    placeholder={`Answer ${author} to resume work…`}
+                    value={draft}
+                    onChange={(e) =>
+                      setElicitDrafts((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                  />
+                  <button
+                    type="submit"
+                    className="sd-mini-btn"
+                    data-tone="inverse"
+                    disabled={!draft.trim() || sendingCardId === `elicit-${key}`}
+                  >
+                    Answer
+                  </button>
+                </form>
+              </article>
+            );
+          })}
 
-        return (
-          <article key={item.work_id} className="sd-decision-panel yg-decision-card">
-            <Inline justify="between" align="center" gap={8}>
-              <Inline gap={6} align="center">
-                <Badge tone="warning" dot={false}>
-                  Needs approval
-                </Badge>
-                {branch && (
-                  <Badge tone="neutral" dot={false}>
-                    {branch}
-                  </Badge>
+          {shownApprovals.map((item) => {
+            const proposer = humanActorName(item.assignee_id, data.agents);
+            const branch = extractWorkBranch(item);
+            const files = extractWorkFiles(item);
+            const conflictHint = conflictByWorkId[item.work_id];
+            const isFeedbackOpen = feedbackOpenId === item.work_id;
+            const feedbackDraft = feedbackDrafts[item.work_id] ?? "";
+
+            return (
+              <article
+                key={item.work_id}
+                className="sd-attention-card"
+                data-urgent="true"
+                data-severity={conflictHint ? "danger" : undefined}
+              >
+                <div className="sd-attention-top">
+                  <StatusDot tone="warning" label={`Approval · ${proposer}`} />
+                  <button
+                    type="button"
+                    className="sd-link-btn"
+                    onClick={() => openWorkDetail(item.work_id)}
+                  >
+                    Open work
+                  </button>
+                </div>
+
+                <h3 className="sd-attention-title">{item.title}</h3>
+
+                {item.description && (
+                  <div className="sd-attention-body">
+                    <MarkdownRenderer content={item.description} compact />
+                  </div>
                 )}
-              </Inline>
-              <Text variant="help">Proposed by {proposer}</Text>
-            </Inline>
-            <Heading level={4}>{item.title}</Heading>
-            {item.description && <Text variant="help">{item.description}</Text>}
 
-            {conflict && (
-              <Notice
-                tone="danger"
-                title="Merge conflict with main"
-                action={
-                  <Button
-                    size="compact"
-                    emphasis="filled"
+                {conflictHint && (
+                  <Notice
                     tone="danger"
-                    pending={busyDecisionId === item.work_id}
-                    onClick={() =>
-                      void handleRequestChanges(
-                        item,
-                        `Rebase ${branch ?? "your branch"} onto main to resolve conflicts and resubmit.`,
-                      )
+                    title="Merge conflict on main"
+                    action={
+                      <button
+                        type="button"
+                        className="sd-mini-btn"
+                        disabled={busyDecisionId === item.work_id}
+                        onClick={() =>
+                          void handleRequestChanges(
+                            item,
+                            `Rebase ${branch ?? "branch"} onto latest main and resolve conflicts before resubmitting.`,
+                          )
+                        }
+                      >
+                        Send back to {proposer} to rebase
+                      </button>
                     }
                   >
-                    Send back to {proposer} to rebase
-                  </Button>
-                }
-              >
-                {conflict}
-              </Notice>
-            )}
+                    {conflictHint}
+                  </Notice>
+                )}
 
-            <dl className="sd-impact-dl">
-              <dt>Impact</dt>
-              <dd>
-                {branch
-                  ? `Atomically merges ${branch} into main before marking complete.`
-                  : "Marks this deliverable approved."}
-                {depCount > 0 ? ` Unblocks ${depCount} dependent task(s).` : ""}
-              </dd>
-              <dt>Untouched</dt>
-              <dd>Charter, policies, and unrelated employee work continue as-is.</dd>
-            </dl>
+                {isFeedbackOpen && (
+                  <div className="sd-attention-reply-row">
+                    <input
+                      type="text"
+                      className="sd-native-input"
+                      aria-label={`Revision feedback for ${item.title}`}
+                      placeholder={`Explain what ${proposer} should revise…`}
+                      value={feedbackDraft}
+                      onChange={(e) =>
+                        setFeedbackDrafts((prev) => ({
+                          ...prev,
+                          [item.work_id]: e.target.value,
+                        }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      disabled={!feedbackDraft.trim() || busyDecisionId === item.work_id}
+                      onClick={() => void handleRequestChanges(item)}
+                    >
+                      Send
+                    </button>
+                  </div>
+                )}
 
-            {paths.length > 0 && (
-              <div className="sd-artifact-chips">
-                {paths.map((p) => (
-                  <Button
-                    key={p}
-                    size="compact"
-                    emphasis="soft"
-                    onClick={() => openRepoFile(p)}
-                  >
-                    <Icon name="folder" /> {p}
-                  </Button>
-                ))}
-              </div>
-            )}
+                <div className="sd-attention-foot">
+                  <div className="sd-file-chip-row">
+                    {files.slice(0, 2).map((path) => (
+                      <button
+                        key={path}
+                        type="button"
+                        className="sd-file-chip"
+                        onClick={() => openRepoFile(path)}
+                      >
+                        <Icon name="folder" />
+                        <span>{path}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="sd-section-actions">
+                    <button
+                      type="button"
+                      className="sd-link-btn"
+                      onClick={() => openDiffReview(item.work_id)}
+                    >
+                      Review diff
+                    </button>
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      disabled={busyDecisionId === item.work_id}
+                      onClick={() => setFeedbackOpenId(isFeedbackOpen ? null : item.work_id)}
+                    >
+                      Changes
+                    </button>
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      data-tone="inverse"
+                      disabled={busyDecisionId === item.work_id}
+                      onClick={() => setConfirmApproveItem(item)}
+                    >
+                      {branch ? "Merge & Approve" : "Approve"}
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
 
-            {feedbackOpenId === item.work_id && (
-              <div className="sd-inline-comment-form">
-                <TextField
-                  label="Revision feedback"
-                  hiddenLabel
-                  size="compact"
-                  placeholder={`What should ${proposer} revise?`}
-                  value={feedbackDrafts[item.work_id] ?? ""}
-                  onChange={(e) =>
-                    setFeedbackDrafts((prev) => ({
-                      ...prev,
-                      [item.work_id]: e.target.value,
-                    }))
-                  }
-                />
-                <Button
-                  size="compact"
-                  emphasis="filled"
-                  tone="brand"
-                  pending={busyDecisionId === item.work_id}
-                  disabled={!(feedbackDrafts[item.work_id] ?? "").trim()}
-                  onClick={() => void handleRequestChanges(item)}
-                >
-                  Send
-                </Button>
-              </div>
-            )}
-
-            <ButtonGroup label="Decision actions" justify="end">
-              <Button
-                size="compact"
-                emphasis="quiet"
-                onClick={() => openDiffReview(item.work_id)}
-              >
-                Review diff
-              </Button>
-              <Button
-                size="compact"
-                emphasis="soft"
-                disabled={busyDecisionId === item.work_id}
-                onClick={() =>
-                  setFeedbackOpenId((cur) => (cur === item.work_id ? null : item.work_id))
-                }
-              >
-                Request changes
-              </Button>
-              <Button
-                size="compact"
-                emphasis="filled"
-                tone="brand"
-                pending={busyDecisionId === item.work_id}
-                onClick={() => void handleApprove(item)}
-              >
-                {branch ? "Merge & Approve" : "Approve"}
-              </Button>
-            </ButtonGroup>
-          </article>
-        );
-      })}
-
-      {unknownOutbox.map((ob) => {
-        const conn = data.connectors.find((c) => c.connector_id === ob.connector_id);
-        return (
-          <article key={ob.outbox_id} className="sd-decision-panel yg-decision-card">
-            <Inline justify="between" align="center" gap={8}>
-              <Badge tone="danger" dot={false}>
-                Reconciliation needed
-              </Badge>
-              <Text variant="help">{conn?.name ?? ob.connector_id}</Text>
-            </Inline>
-            <Heading level={4}>{ob.action_name}</Heading>
-            <Text variant="help">
-              External confirmation timed out. Query status safely first, or record terminal outcome if the vendor has no lookup API.
-            </Text>
-            <ButtonGroup label="Outbox actions" justify="end">
-              <Button
-                size="compact"
-                emphasis="quiet"
-                disabled={reconcilingKey === ob.outbox_id}
-                onClick={() => void handleResolveOutbox(ob.outbox_id, "failed")}
-              >
-                Mark failed
-              </Button>
-              <Button
-                size="compact"
-                emphasis="soft"
-                disabled={reconcilingKey === ob.outbox_id}
-                onClick={() => void handleResolveOutbox(ob.outbox_id, "succeeded")}
-              >
-                Mark succeeded
-              </Button>
-              <Button
-                size="compact"
-                emphasis="filled"
-                tone="brand"
-                pending={reconcilingKey === ob.idempotency_key}
-                onClick={() => void handleReconcileOutbox(ob.connector_id, ob.idempotency_key)}
-              >
-                Reconcile
-              </Button>
-            </ButtonGroup>
-          </article>
-        );
-      })}
-
-      {escalationBranches.map((br) => (
-        <article key={br.name} className="sd-decision-panel">
-          <Inline justify="between" align="center" gap={8}>
-            <Badge tone="danger" dot={false}>
-              {br.kind === "conflict" ? "Sync conflict branch" : "Consolidation review"}
-            </Badge>
-            <Text variant="help" className="sd-tabular">
-              {br.sha.slice(0, 7)}
-            </Text>
-          </Inline>
-          <Heading level={4}>{br.name}</Heading>
-          <Text variant="help">{br.subject}</Text>
-          <Inline justify="end">
-            <Button size="compact" emphasis="soft" onClick={() => setWorkspace("repository")}>
-              Inspect in Repository
-            </Button>
-          </Inline>
-        </article>
-      ))}
-
-      {deadLetterItems.slice(0, 2).map((it) => (
-        <article key={it.item_id} className="sd-decision-panel">
-          <Inline justify="between" align="center" gap={8}>
-            <Badge tone="danger" dot={false}>
-              Failed wake (dead letter)
-            </Badge>
-            <Text variant="help">{humanActorName(it.agent_id, data.agents)}</Text>
-          </Inline>
-          <Text className="sd-label">
-            {it.topic} · {it.attempt_count} attempts
-          </Text>
-          {it.last_error && <Text variant="help">Error: {it.last_error}</Text>}
-          <ButtonGroup label="Dead letter actions" justify="end">
-            <Button
-              size="compact"
-              emphasis="quiet"
-              tone="danger"
-              pending={busyInboxId === it.item_id}
-              onClick={() => void handleInboxAction(it.item_id, "cancel")}
-            >
-              Dismiss
-            </Button>
-            <Button
-              size="compact"
-              emphasis="filled"
-              tone="brand"
-              pending={busyInboxId === it.item_id}
-              onClick={() => void handleInboxAction(it.item_id, "retry")}
-            >
-              Retry now
-            </Button>
-          </ButtonGroup>
-        </article>
-      ))}
-
-      {blockedWork.slice(0, 2).map((bw) => (
-        <article key={bw.work_id} className="sd-decision-panel">
-          <Inline justify="between" align="center" gap={8}>
-            <Badge tone="danger" dot={false}>
-              Blocked work
-            </Badge>
-            <Text variant="help">{humanActorName(bw.assignee_id, data.agents)}</Text>
-          </Inline>
-          <Text className="sd-label">{bw.title}</Text>
-          <Text variant="help">
-            Waiting on {bw.blocked_by_count ?? bw.blocked_by?.length ?? 1} prerequisite deliverable(s).
-          </Text>
-        </article>
-      ))}
-    </Stack>
+      {confirmApproveItem && (
+        <ConsequenceConfirmDialog
+          open={Boolean(confirmApproveItem)}
+          onOpenChange={(open) => {
+            if (!open) setConfirmApproveItem(null);
+          }}
+          title={
+            extractWorkBranch(confirmApproveItem)
+              ? `Merge & approve "${confirmApproveItem.title}"?`
+              : `Approve "${confirmApproveItem.title}"?`
+          }
+          whatChanges={
+            extractWorkBranch(confirmApproveItem)
+              ? `Atomically merges ${extractWorkBranch(confirmApproveItem)} into main, marks work complete, and unblocks downstream items.`
+              : `Marks "${confirmApproveItem.title}" complete and unblocks dependent company work.`
+          }
+          whatStaysUntouched="Unrelated company branches, financial ledger books, and other active employee runs continue uninterrupted."
+          confirmLabel={extractWorkBranch(confirmApproveItem) ? "Merge & Approve" : "Approve"}
+          tone="brand"
+          onConfirm={() => handleApproveConfirmed(confirmApproveItem)}
+        />
+      )}
+    </section>
   );
 }

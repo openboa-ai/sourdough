@@ -1,0 +1,242 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { AgentItem, LedgerAccountItem, WorkItem } from "../api/types";
+import {
+  deriveEmployeeSummary,
+  findOperatingCashAccount,
+  humanConfigHeading,
+  humanCron,
+} from "../state/format";
+import { parseUnifiedDiff, summarizeDiff } from "../ui/DiffViewer";
+import { extractMarkdownToc, MarkdownRenderer } from "../ui/MarkdownRenderer";
+import { StringListInput } from "../ui/StringListInput";
+
+const SAMPLE_AGENTS: AgentItem[] = [
+  {
+    agent_id: "ceo",
+    name: "Nilo",
+    role: "Executive Lead",
+    agent_dir: "agents/ceo",
+    mission: "Steer priorities",
+    adapter: "codex",
+    provider: "openai",
+    execution_profile_ref: "default",
+    status: "active",
+  },
+  {
+    agent_id: "finance",
+    name: "Elin",
+    role: "Finance & Treasury",
+    agent_dir: "agents/finance",
+    mission: "Ledger",
+    adapter: "codex",
+    provider: "openai",
+    execution_profile_ref: "default",
+    status: "active",
+  },
+  {
+    agent_id: "research",
+    name: "Gari",
+    role: "Research & Strategy",
+    agent_dir: "agents/research",
+    mission: "Research",
+    adapter: "codex",
+    provider: "openai",
+    execution_profile_ref: "default",
+    status: "active",
+  },
+];
+
+describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
+  it("parses non-zero minute interval crons and weekday schedules cleanly", () => {
+    expect(humanCron("22 */4 * * *")).toBe("Every 4h at :22");
+    expect(humanCron("0 */4 * * *")).toBe("Every 4h");
+    expect(humanCron("*/15 * * * *")).toBe("Every 15m");
+    expect(humanCron("0 9 * * 1-5")).toBe("Weekdays at 09:00");
+    expect(humanCron("30 * * * *")).toBe("Hourly at :30");
+  });
+
+  it("derives single-truth employee status including needs_input and bare-ID peer review counterpart", () => {
+    const workItems: WorkItem[] = [
+      {
+        work_id: "w-board",
+        title: "Publish Q1 Operating Plan",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "ceo",
+        reviewer_id: "board:owner",
+        version: 3,
+        links: ["branch:work/ceo/q1-operating-plan", "CHARTER.md", "docs/q1-operating-plan.md"],
+      },
+      {
+        work_id: "w-peer",
+        title: "Reconcile Monthly Compute",
+        status: "in_review",
+        priority: 2,
+        assignee_id: "finance",
+        reviewer_id: "ceo", // bare agent ID without "agent:" prefix
+        version: 1,
+      },
+      {
+        work_id: "w-elicit",
+        title: "Prioritize Q1 Market Sectors",
+        status: "needs_input",
+        priority: 1,
+        assignee_id: "research",
+        reviewer_id: "board:owner",
+        version: 1,
+        open_elicitations: [
+          {
+            entry_id: 10,
+            work_id: "w-elicit",
+            author_id: "agent:research",
+            kind: "elicitation",
+            reply_to_entry_id: null,
+            body: "Which sector first?",
+            mentions: [],
+            links: [],
+            meta: { target_id: "board:owner" },
+            created_at_ns: 1,
+          },
+        ],
+      },
+    ];
+
+    const nilo = deriveEmployeeSummary({
+      agent: SAMPLE_AGENTS[0],
+      allAgents: SAMPLE_AGENTS,
+      workItems,
+      shifts: [],
+      timers: [],
+      activePauses: [],
+    });
+    expect(nilo.statusLabel).toBe("Awaiting approval");
+    expect(nilo.statusTone).toBe("warning");
+    expect(nilo.artifactSummary).toBe("CHARTER.md, +1");
+
+    const elin = deriveEmployeeSummary({
+      agent: SAMPLE_AGENTS[1],
+      allAgents: SAMPLE_AGENTS,
+      workItems,
+      shifts: [],
+      timers: [],
+      activePauses: [],
+    });
+    expect(elin.statusLabel).toBe("In peer review");
+    expect(elin.counterpartId).toBe("ceo");
+
+    const gari = deriveEmployeeSummary({
+      agent: SAMPLE_AGENTS[2],
+      allAgents: SAMPLE_AGENTS,
+      workItems,
+      shifts: [],
+      timers: [
+        {
+          timer_id: "t-1",
+          agent_id: "research",
+          kind: "cron",
+          label: "Digest",
+          due_at_ns: Date.now() * 1_000_000 + 3_600_000_000_000,
+          cron_expr: "22 */4 * * *",
+          status: "active",
+        },
+      ],
+      activePauses: [],
+    });
+    expect(gari.statusLabel).toBe("Needs your input");
+    expect(gari.statusTone).toBe("warning");
+    expect(gari.focusTitle).toBe("Prioritize Q1 Market Sectors");
+  });
+
+  it("parses unified Git diffs into per-file sections with real Old/New line numbers", () => {
+    const raw = [
+      "diff --git a/CHARTER.md b/CHARTER.md",
+      "index 1111..2222 100644",
+      "--- a/CHARTER.md",
+      "+++ b/CHARTER.md",
+      "@@ -3,2 +3,4 @@",
+      " ## Mission",
+      "+1. Weekly close",
+      "+2. Research cadence",
+      " Operate cleanly.",
+      "diff --git a/docs/plan.md b/docs/plan.md",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/docs/plan.md",
+      "@@ -0,0 +1,2 @@",
+      "+# Plan",
+      "+Ship it",
+    ].join("\n");
+
+    const files = parseUnifiedDiff(raw);
+    expect(files).toHaveLength(2);
+    expect(files[0].displayPath).toBe("CHARTER.md");
+    expect(files[0].status).toBe("modified");
+    expect(files[0].lines[1]).toMatchObject({ kind: "ctx", oldNum: 3, newNum: 3 });
+    expect(files[0].lines[2]).toMatchObject({ kind: "add", oldNum: null, newNum: 4 });
+    expect(files[1].displayPath).toBe("docs/plan.md");
+    expect(files[1].status).toBe("added");
+    expect(summarizeDiff(raw)).toEqual({ files: 2, added: 4, removed: 0 });
+  });
+
+  it("renders GFM ordered lists, tables, task lists, and extracts TOC headings", () => {
+    const md = [
+      "# Company Charter",
+      "## Priorities",
+      "1. Automate weekly close",
+      "2. Ship customer memos",
+      "",
+      "| Metric | Target |",
+      "| --- | --- |",
+      "| Balance | `USD 267,080` |",
+    ].join("\n");
+
+    const toc = extractMarkdownToc(md);
+    expect(toc.map((h) => h.text)).toEqual(["Company Charter", "Priorities"]);
+
+    const { container } = render(<MarkdownRenderer content={md} />);
+    expect(container.querySelectorAll("ol li")).toHaveLength(2);
+    expect(container.querySelector("table")).not.toBeNull();
+    expect(screen.getByText("USD 267,080")).toBeInTheDocument();
+  });
+
+  it("humanizes Pydantic config section headings and matches both canonical and named cash accounts", () => {
+    expect(humanConfigHeading("CompanyConfig")).toBe("Company");
+    expect(humanConfigHeading("RepoConfig")).toBe("Repository");
+
+    const numericCash: LedgerAccountItem[] = [
+      {
+        account_id: "a1",
+        code: "1000",
+        name: "Operating Cash",
+        account_type: "asset",
+        currency: "USD",
+        minor_exponent: 6,
+        posted_debit_minor: 1000,
+        posted_credit_minor: 0,
+        pending_debit_minor: 0,
+        pending_credit_minor: 0,
+      },
+    ];
+    expect(findOperatingCashAccount(numericCash)?.account_id).toBe("a1");
+  });
+
+  it("adds and removes chips interactively in StringListInput", () => {
+    const onChange = vi.fn();
+    render(
+      <StringListInput
+        label="Admin Ids"
+        values={["board:owner"]}
+        onChange={onChange}
+      />,
+    );
+
+    const input = screen.getByLabelText("Admin Ids");
+    fireEvent.change(input, { target: { value: "board:audit" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith(["board:owner", "board:audit"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove board:owner" }));
+    expect(onChange).toHaveBeenCalledWith([]);
+  });
+});

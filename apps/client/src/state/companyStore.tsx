@@ -4,8 +4,13 @@ import type { SseConnectionState } from "../api/sse";
 import type {
   ActiveAppView,
   AppearanceMode,
+  DirectCeoPrefill,
+  EmployeeDeskTab,
   FullscreenInspector,
+  RepoTabMode,
+  Route,
   SavedCompanyEntry,
+  SystemSectionId,
   WorkspaceId,
 } from "../api/types";
 import { ConnectionProvider, useConnection } from "./connectionStore";
@@ -15,12 +20,7 @@ import {
   useCompanySnapshot,
   type CompanyDataState,
 } from "./snapshotStore";
-import {
-  UiStateProvider,
-  useUiState,
-  type DirectCeoPrefill,
-  type ToastNotice,
-} from "./uiStateStore";
+import { UiStateProvider, useUiState, type ToastNotice } from "./uiStateStore";
 
 export { approveWorkProposal };
 
@@ -37,6 +37,10 @@ interface CompanyContextValue {
   digestAcknowledged: boolean;
   syncError: string | null;
   appearance: AppearanceMode;
+  routeStack: Route[];
+  activeRoute: Route;
+  canGoBack: boolean;
+  canGoForward: boolean;
   workspace: WorkspaceId;
   activeAppView: ActiveAppView | null;
   fullscreenInspector: FullscreenInspector | null;
@@ -44,24 +48,27 @@ interface CompanyContextValue {
   data: CompanyDataState;
   loadingData: boolean;
   toasts: ToastNotice[];
-  directCeoOpen: boolean;
   directCeoPrefill: DirectCeoPrefill | null;
-  connectAppOpen: boolean;
   inspectedAgentId: string | null;
   inspectedRepoPath: string | null;
+  pushRoute: (route: Route) => void;
+  replaceRoute: (route: Route) => void;
+  goBack: () => void;
+  goForward: () => void;
   setWorkspace: (ws: WorkspaceId) => void;
   openAppView: (connectorName: string, viewId: string) => void;
   openDirectCeo: (prefill?: DirectCeoPrefill) => void;
-  closeDirectCeo: () => void;
   openConnectApp: () => void;
-  closeConnectApp: () => void;
-  openEmployeeDesk: (agentId: string) => void;
-  closeEmployeeDesk: () => void;
+  openAppSettings: (connectorName: string) => void;
+  openEmployeeDesk: (agentId: string, tab?: EmployeeDeskTab) => void;
+  openWorkDetail: (workId: string) => void;
+  openWorkNew: (parentId?: string) => void;
   openDiffReview: (workId: string) => void;
   openShiftTrace: (shiftId: string, agentId?: string) => void;
   openCharterAuthority: (agentId?: string) => void;
   closeFullscreenInspector: () => void;
-  openRepoFile: (path: string) => void;
+  openRepoFile: (path: string, mode?: RepoTabMode) => void;
+  openSystemSection: (section: SystemSectionId) => void;
   clearInspectedRepoPath: () => void;
   loadMoreWork: () => Promise<void>;
   loadMoreShifts: () => Promise<void>;
@@ -118,6 +125,10 @@ export function useCompany(): CompanyContextValue {
       digestAcknowledged: snap.digestAcknowledged,
       syncError: snap.syncError,
       appearance: ui.appearance,
+      routeStack: ui.routeStack,
+      activeRoute: ui.activeRoute,
+      canGoBack: ui.canGoBack,
+      canGoForward: ui.canGoForward,
       workspace: ui.workspace,
       activeAppView: ui.activeAppView,
       fullscreenInspector: ui.fullscreenInspector,
@@ -125,24 +136,27 @@ export function useCompany(): CompanyContextValue {
       data: snap.data,
       loadingData: snap.loadingData,
       toasts: ui.toasts,
-      directCeoOpen: ui.directCeoOpen,
       directCeoPrefill: ui.directCeoPrefill,
-      connectAppOpen: ui.connectAppOpen,
       inspectedAgentId: ui.inspectedAgentId,
       inspectedRepoPath: ui.inspectedRepoPath,
+      pushRoute: ui.pushRoute,
+      replaceRoute: ui.replaceRoute,
+      goBack: ui.goBack,
+      goForward: ui.goForward,
       setWorkspace: ui.setWorkspace,
       openAppView: ui.openAppView,
       openDirectCeo: ui.openDirectCeo,
-      closeDirectCeo: ui.closeDirectCeo,
       openConnectApp: ui.openConnectApp,
-      closeConnectApp: ui.closeConnectApp,
+      openAppSettings: ui.openAppSettings,
       openEmployeeDesk: ui.openEmployeeDesk,
-      closeEmployeeDesk: ui.closeEmployeeDesk,
+      openWorkDetail: ui.openWorkDetail,
+      openWorkNew: ui.openWorkNew,
       openDiffReview: ui.openDiffReview,
       openShiftTrace: ui.openShiftTrace,
       openCharterAuthority: ui.openCharterAuthority,
       closeFullscreenInspector: ui.closeFullscreenInspector,
       openRepoFile: ui.openRepoFile,
+      openSystemSection: ui.openSystemSection,
       clearInspectedRepoPath: ui.clearInspectedRepoPath,
       loadMoreWork,
       loadMoreShifts,

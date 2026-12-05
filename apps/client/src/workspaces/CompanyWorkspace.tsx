@@ -9,10 +9,6 @@ import { LivingOrgCanvas } from "./company/LivingOrgCanvas";
 export function CompanyWorkspace() {
   const { data } = useCompany();
 
-  const runningAgentIds = useMemo(
-    () => new Set(data.shifts.filter((s) => s.status === "running").map((s) => s.agent_id)),
-    [data.shifts],
-  );
   const pendingApprovals = useMemo(
     () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
     [data.workItems, data.agents],
@@ -25,51 +21,31 @@ export function CompanyWorkspace() {
     () => data.inboxItems.filter((i) => i.state === "dead_letter"),
     [data.inboxItems],
   );
-  const failedShifts = useMemo(
+  const totalDecisions = useMemo(
     () =>
-      data.shifts
-        .filter((s) => s.status === "failed" || s.status === "timed_out")
-        .slice(0, 3),
-    [data.shifts],
+      countBoardDecisions({
+        workItems: data.workItems,
+        agents: data.agents,
+        outbox: data.outbox,
+        repoBranches: data.repoBranches,
+      }),
+    [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
-
-  const totalDecisions = countBoardDecisions({
-    workItems: data.workItems,
-    agents: data.agents,
-    outbox: data.outbox,
-    repoBranches: data.repoBranches,
-  });
-  const totalExceptions = blockedWork.length + deadLetterItems.length + failedShifts.length;
+  const totalExceptions =
+    data.overview?.exception_count ?? blockedWork.length + deadLetterItems.length;
 
   return (
     <div className="sd-stage-inner">
-      <ContinuityStrip totalDecisions={totalDecisions} totalExceptions={totalExceptions} />
-
-      <div className="sd-company-split">
-        <LivingOrgCanvas
-          runningAgentIds={runningAgentIds}
-          pendingApprovalsCount={pendingApprovals.length}
-          totalExceptions={totalExceptions}
-        />
-
-        <section
-          className="sd-feed-stack sd-feed-column"
-          aria-label="Exceptions, decisions, and executive briefings"
-        >
-          <DecisionsExceptionsPanel
-            pendingApprovals={pendingApprovals}
-            blockedWork={blockedWork}
-            deadLetterItems={deadLetterItems}
-            totalDecisions={totalDecisions}
-            totalExceptions={totalExceptions}
-          />
-
-          <BriefingsMilestonesPanel
-            runningAgentIds={runningAgentIds}
-            pendingApprovals={pendingApprovals}
-          />
-        </section>
-      </div>
+      <ContinuityStrip totalExceptions={totalExceptions} />
+      <DecisionsExceptionsPanel
+        pendingApprovals={pendingApprovals}
+        blockedWork={blockedWork}
+        deadLetterItems={deadLetterItems}
+        totalDecisions={totalDecisions}
+        totalExceptions={totalExceptions}
+      />
+      <LivingOrgCanvas />
+      <BriefingsMilestonesPanel />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Badge, Button, Inline } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import { formatNsTime, formatRelativeNs } from "../../state/format";
+import { StatusDot } from "../../ui/StatusDot";
 
 interface PinnedAppMetric {
   connectorName: string;
@@ -11,11 +11,10 @@ interface PinnedAppMetric {
 }
 
 interface ContinuityStripProps {
-  totalDecisions: number;
   totalExceptions: number;
 }
 
-export function ContinuityStrip({ totalDecisions, totalExceptions }: ContinuityStripProps) {
+export function ContinuityStrip({ totalExceptions }: ContinuityStripProps) {
   const {
     client,
     data,
@@ -27,7 +26,6 @@ export function ContinuityStrip({ totalDecisions, totalExceptions }: ContinuityS
 
   const [pinnedMetrics, setPinnedMetrics] = useState<PinnedAppMetric[]>([]);
 
-  // Fetch up to 2 optional pinned metrics from connected metrics-layout Apps (Q1)
   useEffect(() => {
     if (!client) return;
     const metricSources = data.connectors
@@ -64,19 +62,8 @@ export function ContinuityStrip({ totalDecisions, totalExceptions }: ContinuityS
               value: `${String(list[0].value ?? "—")}${unit}`,
             };
           }
-          const flatEntry = Object.entries(res.data).find(
-            ([, v]) => typeof v === "string" || typeof v === "number",
-          );
-          if (flatEntry) {
-            return {
-              connectorName: src.connectorName,
-              viewId: src.viewId,
-              label: flatEntry[0],
-              value: String(flatEntry[1]),
-            };
-          }
         } catch {
-          // Optional enhancement — never block Home render.
+          // Optional enhancement
         }
         return null;
       }),
@@ -92,51 +79,55 @@ export function ContinuityStrip({ totalDecisions, totalExceptions }: ContinuityS
 
   const digest = data.digest;
   const overview = data.overview;
+  const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
+  const cyclesOk =
+    digest?.shifts_completed ?? data.shifts.filter((s) => s.status === "succeeded").length;
+
+  // Healthy is green even when routine Board decisions await review (fixes false amber warning)
+  const healthTone = isPaused ? "neutral" : totalExceptions > 0 ? "danger" : "success";
+  const healthLabel = isPaused
+    ? "Paused"
+    : totalExceptions > 0
+      ? `${totalExceptions} exception${totalExceptions === 1 ? "" : "s"}`
+      : digest?.ack_at_ns
+        ? `Healthy · since ${formatRelativeNs(digest.ack_at_ns)}`
+        : "Autonomy healthy";
 
   return (
-    <section className="sd-continuity-strip" aria-label="Since last visit and autonomy health">
-      <div className="sd-continuity-metrics">
-        <Badge
-          tone={totalExceptions > 0 ? "danger" : totalDecisions > 0 ? "warning" : "success"}
-          dot={false}
-        >
-          {digest?.ack_at_ns
-            ? `Since ${formatRelativeNs(digest.ack_at_ns)}`
-            : "Autonomy Health"}
-        </Badge>
-        <span className="sd-metric-pill">
-          <strong>{digest?.work_completed ?? 0}</strong> shipped
-        </span>
-        <span className="sd-verdict-sep" aria-hidden="true">
+    <section className="sd-continuity-bar" aria-label="Since last visit and autonomy health">
+      <div className="sd-continuity-left sd-tabular">
+        <StatusDot tone={healthTone} label={healthLabel} />
+        <span className="sd-continuity-sep" aria-hidden="true">
           ·
         </span>
-        <span className="sd-metric-pill">
-          <strong>
-            {digest?.shifts_completed ?? data.shifts.filter((s) => s.status === "succeeded").length}
-          </strong>{" "}
-          cycles ok
+        <span>
+          <span className="sd-continuity-strong">{digest?.work_completed ?? 0}</span> shipped
         </span>
-        <span className="sd-verdict-sep" aria-hidden="true">
+        <span className="sd-continuity-sep" aria-hidden="true">
           ·
         </span>
-        <span className="sd-metric-pill">
+        <span>
+          <span className="sd-continuity-strong">{cyclesOk}</span> cycles ok
+        </span>
+        <span className="sd-continuity-sep" aria-hidden="true">
+          ·
+        </span>
+        <span>
           Last run {formatRelativeNs(digest?.last_run_at_ns ?? data.shifts[0]?.started_at_ns)}
         </span>
         {overview?.next_scheduled_wake_ns && (
           <>
-            <span className="sd-verdict-sep" aria-hidden="true">
+            <span className="sd-continuity-sep" aria-hidden="true">
               ·
             </span>
-            <span className="sd-metric-pill">
-              Next wake {formatNsTime(overview.next_scheduled_wake_ns)}
-            </span>
+            <span>Next wake {formatNsTime(overview.next_scheduled_wake_ns)}</span>
           </>
         )}
         {pinnedMetrics.map((m) => (
           <button
             key={`${m.connectorName}:${m.viewId}`}
             type="button"
-            className="sd-outcome-pill"
+            className="sd-file-chip"
             onClick={() => openAppView(m.connectorName, m.viewId)}
           >
             <span>{m.label}</span>
@@ -145,16 +136,24 @@ export function ContinuityStrip({ totalDecisions, totalExceptions }: ContinuityS
         ))}
       </div>
 
-      <Inline gap={8} align="center" wrap={false}>
-        <Button size="compact" emphasis="quiet" onClick={() => openCharterAuthority()}>
+      <div className="sd-continuity-right">
+        <button
+          type="button"
+          className="sd-link-btn"
+          onClick={() => openCharterAuthority()}
+        >
           Charter &amp; Boundaries
-        </Button>
+        </button>
         {!digestAcknowledged && (
-          <Button size="compact" emphasis="soft" onClick={() => void acknowledgeDigest()}>
+          <button
+            type="button"
+            className="sd-mini-btn"
+            onClick={() => void acknowledgeDigest()}
+          >
             Acknowledge
-          </Button>
+          </button>
         )}
-      </Inline>
+      </div>
     </section>
   );
 }

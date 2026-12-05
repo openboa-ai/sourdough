@@ -439,7 +439,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Found company" }));
 
     await waitFor(() => {
-      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
     expect(screen.queryByText("0ms Pause")).not.toBeInTheDocument();
     expect(screen.queryByText("agent:ceo")).not.toBeInTheDocument();
@@ -452,13 +452,13 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
     expect(
       screen.getByRole("heading", { name: "Publish Q1 operating cadence" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Needs approval")).toBeInTheDocument();
+    expect(screen.getByText(/Approval · Executive Lead/)).toBeInTheDocument();
     expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
 
     // Pinned external App metric renders in top continuity strip
@@ -488,33 +488,33 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /^Live/i, hidden: true }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /System settings/i })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: /System settings/i }));
+    fireEvent.click(screen.getByRole("button", { name: "System", hidden: true }));
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Save settings" })).toBeInTheDocument();
+      expect(screen.getByLabelText("Company Name")).toBeInTheDocument();
     });
     // Edit a nested field rendered via recursive $defs/$ref resolution
     const companyNameInput = screen.getByLabelText("Company Name");
     fireEvent.change(companyNameInput, { target: { value: "Acme Renamed" } });
 
+    // Sticky save bar appears once dirty
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Save settings" })).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
 
     await waitFor(() => {
       expect(screen.getByText(/Settings changed while editing/i)).toBeInTheDocument();
     });
-    expect(screen.getByText("Your Unsaved Draft")).toBeInTheDocument();
-    expect(screen.getByText(/Server Latest/i)).toBeInTheDocument();
+    expect(screen.getByText(/Your unsaved draft/i)).toBeInTheDocument();
+    expect(screen.getByText(/Server latest/i)).toBeInTheDocument();
     vi.unstubAllGlobals();
   });
 
-  it("approves proposal atomically via POST /v1/admin/work/{id}/approve", async () => {
+  it("approves proposal atomically via POST /v1/admin/work/{id}/approve behind ConsequenceConfirmDialog", async () => {
     const fetchMock = makeSeededFetch({ bootstrapped: true });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -525,6 +525,13 @@ describe("Sourdough Board Client v3 production workflows", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Merge & Approve" }));
+
+    // Symmetric consequence confirmation dialog gates merge
+    await waitFor(() => {
+      expect(screen.getByText(/Merge & approve "Publish Q1 operating cadence"/i)).toBeInTheDocument();
+    });
+    const confirmBtns = screen.getAllByRole("button", { name: "Merge & Approve" });
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
 
     await waitFor(() => {
       const approveCalls = fetchMock.mock.calls.filter(
@@ -552,9 +559,14 @@ describe("Sourdough Board Client v3 production workflows", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Merge & Approve" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Merge & approve "Publish Q1 operating cadence"/i)).toBeInTheDocument();
+    });
+    const confirmBtns = screen.getAllByRole("button", { name: "Merge & Approve" });
+    fireEvent.click(confirmBtns[confirmBtns.length - 1]);
 
     await waitFor(() => {
-      expect(screen.getByText("Merge conflict with main")).toBeInTheDocument();
+      expect(screen.getByText("Merge conflict on main")).toBeInTheDocument();
     });
 
     const rebaseBtn = screen.getByRole("button", {
@@ -610,7 +622,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens full-width Proposal Diff Review and Charter & Authority views with Breadcrumb return", async () => {
+  it("opens full-width Proposal Diff Review and Charter & Authority views with integrated 48px Breadcrumb return", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
 
     render(<App />);
@@ -622,19 +634,19 @@ describe("Sourdough Board Client v3 production workflows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Review diff" }));
 
     await waitFor(() => {
-      expect(screen.getByRole("region", { name: "Unified Git diff" })).toBeInTheDocument();
+      expect(screen.getByRole("region", { name: "Git diff" })).toBeInTheDocument();
     });
     expect(screen.getByText(/Weekly executive cadence/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     await waitFor(() => {
-      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Charter & Boundaries" }));
     await waitFor(() => {
       expect(
-        screen.getByRole("button", { name: /Propose Charter Amendment/i }),
+        screen.getByRole("button", { name: /Propose Charter amendment/i }),
       ).toBeInTheDocument();
     });
     vi.unstubAllGlobals();
@@ -647,10 +659,17 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
+      expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
+    });
+
+    // Open briefing detail where CHARTER.md artifact chip is linked
+    fireEvent.click(screen.getByText(/Charter reviewed and initial operating plan ready/));
+
+    await waitFor(() => {
       expect(screen.getByRole("button", { name: "CHARTER.md" })).toBeInTheDocument();
     });
 
-    // Click artifact chip on briefing card to deep-link into Repository
+    // Click artifact chip on briefing stage to deep-link into Repository
     fireEvent.click(screen.getByRole("button", { name: "CHARTER.md" }));
 
     await waitFor(() => {
@@ -682,22 +701,18 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Exceptions & Needs Your Decision (1)")).toBeInTheDocument();
+      expect(screen.getByLabelText("Exceptions and decisions requiring your attention")).toBeInTheDocument();
     });
     expect(screen.queryByRole("heading", { name: "Internal Finance peer check" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Internal prefixed peer check" })).not.toBeInTheDocument();
 
-    // Open System -> Connected Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
-    fireEvent.click(await screen.findByRole("button", { name: /^Live/i, hidden: true }));
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /System settings/i })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: /System settings/i }));
+    // Open System -> Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
+    fireEvent.click(screen.getByRole("button", { name: "System", hidden: true }));
 
     await waitFor(() => {
-      expect(screen.getByRole("tab", { name: "Apps & Outbox" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Apps & Outbox/i })).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Apps & Outbox" }));
+    fireEvent.click(screen.getByRole("button", { name: /Apps & Outbox/i }));
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
@@ -705,7 +720,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove" }));
 
     await waitFor(() => {
-      expect(screen.getByText('Disconnect "deploy"?')).toBeInTheDocument();
+      expect(screen.getByText('Remove "deploy" connector?')).toBeInTheDocument();
     });
     const deleteCalls = fetchMock.mock.calls.filter(
       ([url, init]) => String(url).includes("/v1/admin/connectors/deploy") && init?.method === "DELETE",
@@ -714,7 +729,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("gates non-CEO specialist steering behind Emergency Board override", async () => {
+  it("gates non-CEO specialist steering behind Emergency Board override in Full-Screen Employee Desk", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
 
     render(<App />);
@@ -757,7 +772,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Living Organization")).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
     const countAction = (name: string) =>
@@ -798,7 +813,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("posts closed-loop work.comment replies from Briefings and makes zero collab.* calls", async () => {
+  it("posts closed-loop work.comment replies from 2-column Briefings Inbox and makes zero collab.* calls", async () => {
     const fetchMock = makeSeededFetch({ bootstrapped: true });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -808,8 +823,14 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
     });
 
-    // Reply directly on Executive Briefing card -> calls work.comment(work_id, reply_to_entry_id)
-    const replyInput = screen.getByPlaceholderText("Reply on this update...");
+    // Click briefing row on Company Home -> opens 2-column Briefings Inbox focused on that briefing
+    fireEvent.click(screen.getByText(/Charter reviewed and initial operating plan ready/));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Reply on briefing")).toBeInTheDocument();
+    });
+
+    const replyInput = screen.getByLabelText("Reply on briefing");
     fireEvent.change(replyInput, { target: { value: "Looks solid — proceed with Q1 rollout." } });
     fireEvent.click(screen.getByRole("button", { name: "Reply" }));
 
@@ -829,7 +850,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("answers Board elicitations inline, accepts Triage items, and records outcomes in Work inspector", async () => {
+  it("answers Board elicitations inline, accepts Triage items, and records outcomes in Full-Screen Work Detail", async () => {
     const baseFetch = makeSeededFetch({ bootstrapped: true });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
@@ -935,7 +956,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
 
     // 1. Board elicitation surfaces on Company Home and answering calls work.comment(reply_to_entry_id=99)
     await waitFor(() => {
-      expect(screen.getByText("Question awaiting input")).toBeInTheDocument();
+      expect(screen.getByText(/Question · Executive Lead/i)).toBeInTheDocument();
     });
     const ansInput = screen.getByPlaceholderText(/Answer Executive Lead to resume work/i);
     fireEvent.change(ansInput, { target: { value: "Approved up to USD 5,000." } });
@@ -953,12 +974,8 @@ describe("Sourdough Board Client v3 production workflows", () => {
       });
     });
 
-    // 2. Navigate to Work -> Triage -> Accept calls work.update(status="open")
-    fireEvent.click(screen.getByRole("button", { name: "Open work queue" }));
-    await waitFor(() => {
-      expect(screen.getByRole("radio", { name: /Triage \(1\)/i })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("radio", { name: /Triage \(1\)/i }));
+    // 2. Navigate to Work -> full-bleed List shows Triage Accept immediately
+    fireEvent.click(screen.getByRole("button", { name: /^Work/i, hidden: true }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Accept" })).toBeInTheDocument();
     });
@@ -971,14 +988,10 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(acceptCall?.args).toMatchObject({ status: "open", expected_version: 1 });
     });
 
-    // 3. Outcomes & Done -> Inspect -> Record outcome calls work.record_outcome
-    fireEvent.click(screen.getByRole("radio", { name: /Outcomes & Done \(1\)/i }));
+    // 3. Click completed work -> opens Full-Screen WorkDetailPage (Zero-Drawer!) -> Record outcome
+    fireEvent.click(screen.getAllByText("Q1 outbound campaign")[0]);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Outcome" })).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Outcome" }));
-    await waitFor(() => {
-      expect(screen.getByText(/4,500 tokens/i)).toBeInTheDocument();
+      expect(screen.getByText("4.5k")).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole("button", { name: "Record outcome" }));
     fireEvent.change(screen.getByLabelText("Observed business outcome"), {

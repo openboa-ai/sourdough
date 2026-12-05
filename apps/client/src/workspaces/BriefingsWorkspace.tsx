@@ -1,42 +1,51 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import {
-  AgentAvatar,
-  Badge,
-  Button,
-  ButtonGroup,
-  EmptyResult,
-  Heading,
-  Icon,
-  Inline,
-  List,
-  ListRow,
-  SegmentedControl,
-  Stack,
-  Text,
-  TextField,
-} from "@openboa/yogurt";
-import type { BriefingItem, WorkEntryItem, WorkItem } from "../api/types";
+import { AgentAvatar, EmptyResult, Icon, Notice } from "@openboa/yogurt";
+import { AdminApiError } from "../api/client";
+import type {
+  BriefingItem,
+  OutboxItem,
+  RepoBranchItem,
+  WorkEntryItem,
+  WorkItem,
+} from "../api/types";
+import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   avatarPropsForAgent,
   cleanBriefingCopy,
+  countBoardDecisions,
   extractRepoPaths,
-  formatNsTime,
+  extractWorkBranch,
+  extractWorkFiles,
+  formatRelativeNs,
   getBoardOpenElicitations,
   humanActorName,
   humanOutcomeStatus,
   humanWorkHealth,
   isBoardEscalatedWork,
+  normalizeAgentId,
 } from "../state/format";
+import { MarkdownRenderer } from "../ui/MarkdownRenderer";
+import { SegmentedTabs } from "../ui/SegmentedTabs";
+import { StatusDot } from "../ui/StatusDot";
 
-type BriefingsFilter = "all" | "decisions" | "outcomes" | "resolved";
+type BriefingsFilter = "all" | "decisions" | "updates" | "outcomes";
+
+type InboxEntry =
+  | { kind: "approval"; id: string; work: WorkItem; atNs: number }
+  | { kind: "elicitation"; id: string; work: WorkItem; entry: WorkEntryItem; atNs: number }
+  | { kind: "outbox"; id: string; outbox: OutboxItem; atNs: number }
+  | { kind: "branch"; id: string; branch: RepoBranchItem; atNs: number }
+  | { kind: "briefing"; id: string; briefing: BriefingItem; atNs: number };
 
 export function BriefingsWorkspace() {
   const {
     client,
     data,
+    activeRoute,
     openDirectCeo,
     openDiffReview,
+    openWorkDetail,
     openRepoFile,
     loadMoreBriefings,
     refreshAll,
@@ -44,525 +53,817 @@ export function BriefingsWorkspace() {
   } = useCompany();
 
   const [filter, setFilter] = useState<BriefingsFilter>("all");
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
-  const [elicitDrafts, setElicitDrafts] = useState<Record<string, string>>({});
-  const [feedbackDrafts, setFeedbackDrafts] = useState<Record<string, string>>({});
-  const [feedbackOpenId, setFeedbackOpenId] = useState<string | null>(null);
-  const [sendingId, setSendingId] = useState<string | null>(null);
-  const [busyDecisionId, setBusyDecisionId] = useState<string | null>(null);
+  const initialSelected =
+    activeRoute.kind === "briefings" ? activeRoute.selectedId ?? null : null;
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackDraft, setFeedbackDraft] = useState("");
+  const [conflictHint, setConflictHint] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirmApproveWork, setConfirmApproveWork] = useState<WorkItem | null>(null);
 
-  const pendingApprovals = useMemo(
-    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)),
-    [data.workItems, data.agents],
-  );
-  const boardElicitations = useMemo(
+  const totalDecisionsCount = useMemo(
     () =>
-      data.workItems.flatMap((w) =>
-        getBoardOpenElicitations(w).map((entry) => ({ work: w, entry })),
-      ),
-    [data.workItems],
+      countBoardDecisions({
+        workItems: data.workItems,
+        agents: data.agents,
+        outbox: data.outbox,
+        repoBranches: data.repoBranches,
+      }),
+    [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
-  const totalDecisionsCount = pendingApprovals.length + boardElicitations.length;
 
-  const outcomeBriefings = useMemo(
-    () => data.briefings.filter((b) => b.entry_kind === "outcome"),
-    [data.briefings],
-  );
-  const resolvedItems = useMemo(
-    () => data.workItems.filter((w) => w.status === "done"),
-    [data.workItems],
-  );
-  const executiveBriefings = data.briefings;
+  // Unified list including ALL 4 decision sources + briefings (100% parity with sidebar count!)
+  const allEntries = useMemo<InboxEntry[]>(() => {
+    const decisions: InboxEntry[] = [];
 
-  const handleApprove = async (item: WorkItem) => {
-    if (!client) return;
-    setBusyDecisionId(item.work_id);
-    try {
-      const { publishedBranch } = await approveWorkProposal(client, item);
-      pushToast(
-        publishedBranch
-          ? `Merged ${publishedBranch} and approved "${item.title}".`
-          : `Approved "${item.title}".`,
-      );
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not approve item.");
-    } finally {
-      setBusyDecisionId(null);
+    for (const w of data.workItems) {
+      if (isBoardEscalatedWork(w, data.agents)) {
+        decisions.push({
+          kind: "approval",
+          id: `approval:${w.work_id}`,
+          work: w,
+          atNs: w.updated_at_ns ?? w.created_at_ns ?? 0,
+        });
+      }
+      for (const el of getBoardOpenElicitations(w)) {
+        decisions.push({
+          kind: "elicitation",
+          id: `elicit:${el.entry_id}`,
+          work: w,
+          entry: el,
+          atNs: el.created_at_ns,
+        });
+      }
     }
-  };
-
-  const handleRequestChanges = async (item: WorkItem) => {
-    if (!client) return;
-    const reason = (feedbackDrafts[item.work_id] ?? "").trim();
-    if (!reason) {
-      setFeedbackOpenId(item.work_id);
-      return;
+    for (const o of data.outbox) {
+      if (o.state === "outcome_unknown") {
+        decisions.push({
+          kind: "outbox",
+          id: `outbox:${o.outbox_id}`,
+          outbox: o,
+          atNs: 0,
+        });
+      }
     }
-    setBusyDecisionId(item.work_id);
-    try {
-      await client.callAction("work.update", {
-        work_id: item.work_id,
-        expected_version: item.version,
-        status: "open",
-        review_feedback: reason,
-      });
-      setFeedbackDrafts((prev) => ({ ...prev, [item.work_id]: "" }));
-      setFeedbackOpenId(null);
-      pushToast(`Sent revision feedback on "${item.title}".`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not request changes.");
-    } finally {
-      setBusyDecisionId(null);
+    for (const b of data.repoBranches) {
+      if (b.kind === "consolidation" || b.kind === "conflict") {
+        decisions.push({
+          kind: "branch",
+          id: `branch:${b.name}`,
+          branch: b,
+          atNs: b.timestamp_ns,
+        });
+      }
     }
-  };
 
-  const handleAnswerElicitation = async (
-    e: FormEvent,
-    work: WorkItem,
-    entry: WorkEntryItem,
-  ) => {
-    e.preventDefault();
-    const key = String(entry.entry_id);
-    const body = (elicitDrafts[key] ?? "").trim();
-    if (!client || !body) return;
-    setSendingId(`elicit-${key}`);
-    try {
-      await client.callAction("work.comment", {
-        work_id: work.work_id,
-        reply_to_entry_id: entry.entry_id,
-        body,
-      });
-      setElicitDrafts((prev) => ({ ...prev, [key]: "" }));
-      pushToast(`Answered question on "${work.title}" and resumed work.`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not submit answer.");
-    } finally {
-      setSendingId(null);
+    const briefings: InboxEntry[] = data.briefings.map((b) => ({
+      kind: "briefing",
+      id: `briefing:${b.entry_id}`,
+      briefing: b,
+      atNs: b.created_at_ns,
+    }));
+
+    return [...decisions, ...briefings];
+  }, [data.agents, data.briefings, data.outbox, data.repoBranches, data.workItems]);
+
+  const visibleEntries = useMemo(() => {
+    return allEntries.filter((entry) => {
+      if (filter === "decisions") {
+        return entry.kind !== "briefing";
+      }
+      if (filter === "outcomes") {
+        return entry.kind === "briefing" && entry.briefing.entry_kind === "outcome";
+      }
+      if (filter === "updates") {
+        return entry.kind === "briefing";
+      }
+      return true;
+    });
+  }, [allEntries, filter]);
+
+  const activeEntry = useMemo(() => {
+    if (visibleEntries.length === 0) return null;
+    if (selectedId) {
+      const found = visibleEntries.find((e) => e.id === selectedId);
+      if (found) return found;
     }
-  };
+    return visibleEntries[0];
+  }, [selectedId, visibleEntries]);
 
-  // Closed-loop briefing reply persisted directly as a work_entry in the same work thread (ADR-44)
-  const handleBriefingReply = async (e: FormEvent, card: BriefingItem) => {
-    e.preventDefault();
-    const key = String(card.entry_id);
-    const body = (inlineDrafts[key] ?? "").trim();
-    if (!client || !body) return;
-    setSendingId(key);
-    try {
-      await client.callAction("work.comment", {
-        work_id: card.work_id,
-        reply_to_entry_id: card.entry_id,
-        body,
-      });
-      setInlineDrafts((prev) => ({ ...prev, [key]: "" }));
-      pushToast(`Replied on "${card.work_title}".`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not post reply.");
-    } finally {
-      setSendingId(null);
-    }
-  };
-
-  // Keyboard triage (j / k + Enter / a / r)
   useEffect(() => {
-    if (filter === "resolved" || filter === "outcomes") return;
-    const visibleDecisions = filter === "all" || filter === "decisions" ? pendingApprovals : [];
-    const visibleBriefings = filter === "all" ? executiveBriefings : [];
-    const total = visibleDecisions.length + visibleBriefings.length;
-    if (total === 0) return;
+    setFeedbackOpen(false);
+    setFeedbackDraft("");
+    setConflictHint(null);
+    setReplyDraft("");
+  }, [activeEntry?.id]);
 
+  // Keyboard triage across ALL visible items including elicitations; 'a' opens ConsequenceConfirmDialog!
+  useEffect(() => {
+    if (visibleEntries.length === 0) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
           target.isContentEditable)
       ) {
         return;
       }
+      const curIdx = activeEntry
+        ? visibleEntries.findIndex((item) => item.id === activeEntry.id)
+        : 0;
+
       if (e.key === "j") {
-        setSelectedIndex((prev) => Math.min(total - 1, prev + 1));
+        const next = visibleEntries[Math.min(visibleEntries.length - 1, curIdx + 1)];
+        if (next) setSelectedId(next.id);
       } else if (e.key === "k") {
-        setSelectedIndex((prev) => Math.max(0, prev - 1));
-      } else if (selectedIndex < visibleDecisions.length) {
-        const selected = visibleDecisions[selectedIndex];
-        if (!selected) return;
+        const prev = visibleEntries[Math.max(0, curIdx - 1)];
+        if (prev) setSelectedId(prev.id);
+      } else if (activeEntry?.kind === "approval") {
         if (e.key === "Enter") {
           e.preventDefault();
-          openDiffReview(selected.work_id);
+          openDiffReview(activeEntry.work.work_id);
         } else if (e.key === "a") {
           e.preventDefault();
-          void handleApprove(selected);
+          setConfirmApproveWork(activeEntry.work);
         } else if (e.key === "r") {
           e.preventDefault();
-          setFeedbackOpenId(selected.work_id);
+          setFeedbackOpen(true);
         }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter, pendingApprovals, executiveBriefings, selectedIndex]);
+  }, [activeEntry, openDiffReview, visibleEntries]);
 
-  const renderBriefingCard = (card: BriefingItem, focused: boolean) => {
-    const authorName = humanActorName(card.author_id, data.agents);
-    const authorId = card.author_id.startsWith("agent:") ? card.author_id.slice(6) : "ceo";
-    const cleanText = cleanBriefingCopy(card.body);
-    const artifacts = extractRepoPaths(`${card.body} ${(card.links ?? []).join(" ")}`);
-    const healthBadge = humanWorkHealth(card.health);
-    const outcomeBadge =
-      card.entry_kind === "outcome" ? humanOutcomeStatus(card.outcome_status) : null;
-    const signalBadge =
-      card.entry_kind === "escalation"
-        ? { label: "Escalation", tone: "danger" as const }
-        : outcomeBadge ?? healthBadge;
+  const handleApproveConfirmed = async (work: WorkItem) => {
+    if (!client) return;
+    setBusy(true);
+    setConflictHint(null);
+    try {
+      const { publishedBranch } = await approveWorkProposal(client, work);
+      pushToast(
+        publishedBranch
+          ? `Merged ${publishedBranch} and approved "${work.title}".`
+          : `Approved "${work.title}".`,
+      );
+      await refreshAll();
+    } catch (err) {
+      if (err instanceof AdminApiError && err.status === 409) {
+        const owner = humanActorName(work.assignee_id, data.agents);
+        setConflictHint(
+          err.hint ?? `Merge conflict detected. Send back to ${owner} to rebase onto main.`,
+        );
+      } else {
+        pushToast(err instanceof Error ? err.message : "Could not approve item.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
-    return (
-      <article
-        key={card.entry_id}
-        className="sd-briefing-card"
-        data-selected={focused ? "true" : "false"}
-      >
-        <div className="sd-briefing-head">
-          <Inline gap={8} align="center">
-            <AgentAvatar
-              {...avatarPropsForAgent(authorId, data.agents)}
-              size={26}
-              state="ready"
-            />
-            <Stack gap={2}>
-              <Text className="sd-label">{card.work_title}</Text>
-              <Text variant="help">
-                {authorName} · {card.entry_kind.replace(/_/g, " ")}
-              </Text>
-            </Stack>
-          </Inline>
-          <Inline gap={8} align="center">
-            {signalBadge && (
-              <Badge tone={signalBadge.tone} dot={false}>
-                {signalBadge.label}
-              </Badge>
-            )}
-            <Text variant="help" className="sd-tabular">
-              {formatNsTime(card.created_at_ns)}
-            </Text>
-          </Inline>
-        </div>
+  const handleRequestChanges = async (work: WorkItem, explicit?: string) => {
+    if (!client) return;
+    const reason = (explicit ?? feedbackDraft).trim();
+    if (!reason) {
+      setFeedbackOpen(true);
+      return;
+    }
+    setBusy(true);
+    try {
+      await client.callAction("work.update", {
+        work_id: work.work_id,
+        expected_version: work.version,
+        status: "open",
+        review_feedback: reason,
+      });
+      setFeedbackDraft("");
+      setFeedbackOpen(false);
+      setConflictHint(null);
+      pushToast(`Sent revision feedback on "${work.title}".`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not request changes.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
-        <Text className="sd-briefing-body">{cleanText}</Text>
+  const handleSubmitReply = async (
+    e: FormEvent,
+    workId: string,
+    replyToEntryId: number,
+    successMsg: string,
+  ) => {
+    e.preventDefault();
+    const body = replyDraft.trim();
+    if (!client || !body) return;
+    setBusy(true);
+    try {
+      await client.callAction("work.comment", {
+        work_id: workId,
+        reply_to_entry_id: replyToEntryId,
+        body,
+      });
+      setReplyDraft("");
+      pushToast(successMsg);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not send reply.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
-        {artifacts.length > 0 && (
-          <div className="sd-artifact-chips">
-            {artifacts.map((p) => (
-              <Button key={p} size="compact" emphasis="soft" onClick={() => openRepoFile(p)}>
-                <Icon name="folder" /> {p}
-              </Button>
-            ))}
-          </div>
-        )}
+  const handleReconcileOutbox = async (o: OutboxItem) => {
+    if (!client) return;
+    const conn = data.connectors.find((c) => c.connector_id === o.connector_id);
+    if (!conn) return;
+    setBusy(true);
+    try {
+      const res = await client.reconcileConnector(conn.name, o.idempotency_key);
+      pushToast(`Reconciled ${conn.name}: ${res.outcome.replace(/_/g, " ")}.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Reconciliation failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
-        {card.replies.map((reply) => (
-          <div key={reply.entry_id} className="sd-inline-directive-reply">
-            <Stack gap={4}>
-              <Inline justify="between" align="center">
-                <Text variant="cap">{humanActorName(reply.author_id, data.agents)}</Text>
-                <Text variant="help" className="sd-tabular">
-                  {formatNsTime(reply.created_at_ns)}
-                </Text>
-              </Inline>
-              <Text variant="help">{cleanBriefingCopy(reply.body)}</Text>
-            </Stack>
-          </div>
-        ))}
-
-        <form
-          className="sd-inline-comment-form"
-          onSubmit={(e) => void handleBriefingReply(e, card)}
-        >
-          <TextField
-            label="Reply in work thread"
-            hiddenLabel
-            size="compact"
-            placeholder="Reply on this update..."
-            value={inlineDrafts[String(card.entry_id)] ?? ""}
-            onChange={(e) =>
-              setInlineDrafts((prev) => ({
-                ...prev,
-                [String(card.entry_id)]: e.target.value,
-              }))
-            }
-          />
-          <Button
-            size="compact"
-            emphasis="soft"
-            type="submit"
-            pending={sendingId === String(card.entry_id)}
-            disabled={!(inlineDrafts[String(card.entry_id)] ?? "").trim()}
-          >
-            Reply
-          </Button>
-        </form>
-      </article>
-    );
+  const handleResolveOutbox = async (o: OutboxItem, outcome: "succeeded" | "failed") => {
+    if (!client) return;
+    setBusy(true);
+    try {
+      await client.resolveOutbox(o.outbox_id, outcome, "Resolved from Briefings inbox");
+      pushToast(`Marked external action ${outcome}.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not resolve action.");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
-    <div className="sd-reading-column">
-      <Stack gap={16}>
-        <Inline justify="between" align="center" gap={12} wrap>
-          <SegmentedControl
-            label="Briefings view"
+    <div className="sd-split-pane">
+      {/* Left 340px Unified Inbox Rail */}
+      <aside className="sd-split-list-col" aria-label="Briefings and decisions list">
+        <div className="sd-split-list-head">
+          <SegmentedTabs
+            label="Briefings filter"
+            size="compact"
             value={filter}
-            onValueChange={(v) => setFilter(v as BriefingsFilter)}
+            onChange={setFilter}
             options={[
-              { id: "all", label: "All Updates" },
-              { id: "decisions", label: `Needs Decision (${totalDecisionsCount})` },
-              { id: "outcomes", label: `Outcomes (${outcomeBriefings.length})` },
-              { id: "resolved", label: "Resolved" },
+              { value: "all", label: "All", count: allEntries.length },
+              { value: "decisions", label: "Decisions", count: totalDecisionsCount },
+              { value: "updates", label: "Updates" },
+              { value: "outcomes", label: "Outcomes" },
             ]}
           />
-          <Text variant="help">j / k move · Enter diff · a approve · r feedback</Text>
-        </Inline>
+        </div>
 
-        {(filter === "all" || filter === "decisions") && totalDecisionsCount > 0 && (
-          <Stack gap={12}>
-            <span className="sd-kicker">Needs Your Decision ({totalDecisionsCount})</span>
-
-            {boardElicitations.map(({ work, entry }) => {
-              const requester = humanActorName(entry.author_id, data.agents);
-              const draftKey = String(entry.entry_id);
-              return (
-                <article
-                  key={`elicit-${entry.entry_id}`}
-                  className="sd-decision-panel yg-decision-card"
-                >
-                  <Inline justify="between" align="center" gap={8}>
-                    <Badge tone="warning" dot={false}>
-                      Question awaiting input
-                    </Badge>
-                    <Text variant="help">Asked by {requester}</Text>
-                  </Inline>
-                  <Heading level={3}>{work.title}</Heading>
-                  <Text>{cleanBriefingCopy(entry.body)}</Text>
-                  <form
-                    className="sd-inline-comment-form"
-                    onSubmit={(e) => void handleAnswerElicitation(e, work, entry)}
+        <div className="sd-split-list-scroll">
+          {visibleEntries.length === 0 ? (
+            <div style={{ padding: 24 }}>
+              <EmptyResult empty="Inbox clear — no items in this view." />
+            </div>
+          ) : (
+            visibleEntries.map((entry) => {
+              const selected = activeEntry?.id === entry.id;
+              if (entry.kind === "approval") {
+                const owner = humanActorName(entry.work.assignee_id, data.agents);
+                const branch = extractWorkBranch(entry.work);
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="sd-inbox-item"
+                    data-selected={selected ? "true" : "false"}
+                    onClick={() => setSelectedId(entry.id)}
                   >
-                    <TextField
-                      label="Board answer"
-                      hiddenLabel
-                      size="compact"
-                      placeholder={`Answer ${requester} to resume this work...`}
-                      value={elicitDrafts[draftKey] ?? ""}
-                      onChange={(e) =>
-                        setElicitDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
-                      }
-                    />
-                    <Button
-                      size="compact"
-                      emphasis="filled"
-                      tone="brand"
-                      type="submit"
-                      pending={sendingId === `elicit-${draftKey}`}
-                      disabled={!(elicitDrafts[draftKey] ?? "").trim()}
-                    >
-                      Answer &amp; resume
-                    </Button>
-                  </form>
-                </article>
-              );
-            })}
-
-            {pendingApprovals.map((item, idx) => {
-              const paths = extractRepoPaths(`${item.title} ${item.description ?? ""}`);
-              const proposer = humanActorName(item.assignee_id, data.agents);
+                    <div className="sd-inbox-item-top">
+                      <StatusDot tone="warning" label="Approval" />
+                      <span>{owner}</span>
+                    </div>
+                    <span className="sd-inbox-item-title">{entry.work.title}</span>
+                    <span className="sd-inbox-item-sub">
+                      {branch ? branch : `v${entry.work.version} · Ready for review`}
+                    </span>
+                  </button>
+                );
+              }
+              if (entry.kind === "elicitation") {
+                const author = humanActorName(entry.entry.author_id, data.agents);
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="sd-inbox-item"
+                    data-selected={selected ? "true" : "false"}
+                    onClick={() => setSelectedId(entry.id)}
+                  >
+                    <div className="sd-inbox-item-top">
+                      <StatusDot tone="warning" label="Question" />
+                      <span>{author}</span>
+                    </div>
+                    <span className="sd-inbox-item-title">{entry.work.title}</span>
+                    <span className="sd-inbox-item-sub">
+                      {cleanBriefingCopy(entry.entry.body)}
+                    </span>
+                  </button>
+                );
+              }
+              if (entry.kind === "outbox") {
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="sd-inbox-item"
+                    data-selected={selected ? "true" : "false"}
+                    onClick={() => setSelectedId(entry.id)}
+                  >
+                    <div className="sd-inbox-item-top">
+                      <StatusDot tone="danger" label="External hold" />
+                      <span className="sd-tabular">{formatRelativeNs(entry.atNs)}</span>
+                    </div>
+                    <span className="sd-inbox-item-title">{entry.outbox.action_name}</span>
+                    <span className="sd-inbox-item-sub">Outcome unknown — reconcile required</span>
+                  </button>
+                );
+              }
+              if (entry.kind === "branch") {
+                return (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="sd-inbox-item"
+                    data-selected={selected ? "true" : "false"}
+                    onClick={() => setSelectedId(entry.id)}
+                  >
+                    <div className="sd-inbox-item-top">
+                      <StatusDot tone="danger" label="Branch conflict" />
+                      <span className="sd-tabular">{formatRelativeNs(entry.atNs)}</span>
+                    </div>
+                    <span className="sd-inbox-item-title sd-mono">{entry.branch.name}</span>
+                    <span className="sd-inbox-item-sub">{entry.branch.subject}</span>
+                  </button>
+                );
+              }
+              const b = entry.briefing;
+              const author = humanActorName(b.author_id, data.agents);
+              const health = humanWorkHealth(b.health);
+              const outcome = b.entry_kind === "outcome" ? humanOutcomeStatus(b.outcome_status) : null;
               return (
-                <article
-                  key={item.work_id}
-                  className="sd-decision-panel yg-decision-card"
-                  data-selected={selectedIndex === idx ? "true" : "false"}
+                <button
+                  key={entry.id}
+                  type="button"
+                  className="sd-inbox-item"
+                  data-selected={selected ? "true" : "false"}
+                  onClick={() => setSelectedId(entry.id)}
                 >
-                  <Inline justify="between" align="center" gap={8}>
-                    <Badge tone="warning" dot={false}>
-                      Needs approval
-                    </Badge>
-                    <Text variant="help">Proposed by {proposer}</Text>
-                  </Inline>
-                  <Heading level={3}>{item.title}</Heading>
-                  {item.description && <Text>{item.description}</Text>}
-                  {paths.length > 0 && (
-                    <div className="sd-artifact-chips">
-                      {paths.map((p) => (
-                        <Button
-                          key={p}
-                          size="compact"
-                          emphasis="soft"
-                          onClick={() => openRepoFile(p)}
-                        >
-                          <Icon name="folder" /> {p}
-                        </Button>
-                      ))}
-                    </div>
-                  )}
-                  {feedbackOpenId === item.work_id && (
-                    <div className="sd-inline-comment-form">
-                      <TextField
-                        label="Revision feedback"
-                        hiddenLabel
-                        size="compact"
-                        placeholder={`What should ${proposer} revise?`}
-                        value={feedbackDrafts[item.work_id] ?? ""}
-                        onChange={(e) =>
-                          setFeedbackDrafts((prev) => ({
-                            ...prev,
-                            [item.work_id]: e.target.value,
-                          }))
-                        }
-                      />
-                      <Button
-                        size="compact"
-                        emphasis="filled"
-                        tone="brand"
-                        pending={busyDecisionId === item.work_id}
-                        disabled={!(feedbackDrafts[item.work_id] ?? "").trim()}
-                        onClick={() => void handleRequestChanges(item)}
-                      >
-                        Send feedback
-                      </Button>
-                    </div>
-                  )}
-                  <ButtonGroup label="Decision actions" justify="end">
-                    <Button
-                      size="compact"
-                      emphasis="quiet"
-                      onClick={() => openDiffReview(item.work_id)}
-                    >
-                      Review diff
-                    </Button>
-                    <Button
-                      size="compact"
-                      emphasis="quiet"
-                      onClick={() =>
-                        openDirectCeo({
-                          contextLabel: `Approval: ${item.title}`,
-                          initialText: "Clarify risks and assumptions before I approve.",
-                        })
-                      }
-                    >
-                      Discuss with CEO
-                    </Button>
-                    <Button
-                      size="compact"
-                      emphasis="soft"
-                      disabled={busyDecisionId === item.work_id}
-                      onClick={() =>
-                        setFeedbackOpenId((cur) => (cur === item.work_id ? null : item.work_id))
-                      }
-                    >
-                      Request changes
-                    </Button>
-                    <Button
-                      size="compact"
-                      emphasis="filled"
-                      tone="brand"
-                      pending={busyDecisionId === item.work_id}
-                      onClick={() => void handleApprove(item)}
-                    >
-                      Approve
-                    </Button>
-                  </ButtonGroup>
-                </article>
-              );
-            })}
-          </Stack>
-        )}
-
-        {filter === "decisions" && totalDecisionsCount === 0 && (
-          <div className="sd-briefing-card">
-            <EmptyResult empty="All clear — no approvals or questions waiting for your decision." />
-          </div>
-        )}
-
-        {filter === "outcomes" && (
-          <Stack gap={12}>
-            <span className="sd-kicker">Observed Business Outcomes</span>
-            {outcomeBriefings.length === 0 ? (
-              <div className="sd-briefing-card">
-                <EmptyResult empty="No post-completion business outcomes recorded yet." />
-              </div>
-            ) : (
-              outcomeBriefings.map((card) => renderBriefingCard(card, false))
-            )}
-          </Stack>
-        )}
-
-        {filter === "all" && (
-          <Stack gap={12}>
-            <span className="sd-kicker">Executive Updates</span>
-            {executiveBriefings.length === 0 ? (
-              <div className="sd-briefing-card">
-                <EmptyResult empty="No executive briefings yet." />
-              </div>
-            ) : (
-              <>
-                {executiveBriefings.map((card, idx) =>
-                  renderBriefingCard(card, selectedIndex === pendingApprovals.length + idx),
-                )}
-                {data.briefingsNextCursor && (
-                  <Inline justify="center">
-                    <Button
-                      size="compact"
-                      emphasis="soft"
-                      onClick={() => void loadMoreBriefings()}
-                    >
-                      Load older briefings
-                    </Button>
-                  </Inline>
-                )}
-              </>
-            )}
-          </Stack>
-        )}
-
-        {filter === "resolved" && (
-          <Stack gap={12}>
-            <span className="sd-kicker">Resolved Decisions &amp; Completed Work</span>
-            {resolvedItems.length === 0 ? (
-              <div className="sd-briefing-card">
-                <EmptyResult empty="No resolved items recorded yet." />
-              </div>
-            ) : (
-              <List label="Resolved items" divided>
-                {resolvedItems.map((item) => {
-                  const outcomeBadge = humanOutcomeStatus(item.outcome_status);
-                  return (
-                    <ListRow
-                      key={item.work_id}
-                      title={item.title}
-                      description={
-                        item.outcome_summary
-                          ? item.outcome_summary
-                          : `Completed by ${humanActorName(item.assignee_id, data.agents)}`
-                      }
-                      trailing={
-                        <Badge tone={outcomeBadge?.tone ?? "success"} dot={false}>
-                          {outcomeBadge?.label ?? "Completed"}
-                        </Badge>
-                      }
+                  <div className="sd-inbox-item-top">
+                    <StatusDot
+                      tone={outcome?.tone ?? health?.tone ?? "neutral"}
+                      label={outcome?.label ?? health?.label ?? "Briefing"}
                     />
-                  );
-                })}
-              </List>
-            )}
-          </Stack>
+                    <span className="sd-tabular">{formatRelativeNs(b.created_at_ns)}</span>
+                  </div>
+                  <span className="sd-inbox-item-title">{b.work_title}</span>
+                  <span className="sd-inbox-item-sub">
+                    {author} · {cleanBriefingCopy(b.body)}
+                  </span>
+                </button>
+              );
+            })
+          )}
+          {data.briefingsNextCursor && (
+            <div style={{ padding: 12 }}>
+              <button
+                type="button"
+                className="sd-mini-btn"
+                onClick={() => void loadMoreBriefings()}
+              >
+                Load older briefings
+              </button>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Right Full-Context Reading & Decision Stage */}
+      <section className="sd-split-detail-col" aria-label="Selected briefing or decision">
+        {!activeEntry ? (
+          <div className="sd-split-detail-scroll">
+            <EmptyResult empty="Select an item on the left to inspect and act." />
+          </div>
+        ) : activeEntry.kind === "approval" ? (
+          <div className="sd-split-detail-scroll">
+            <div className="sd-stage-narrow">
+              <div className="sd-section-head">
+                <StatusDot
+                  tone="warning"
+                  label={`Needs Approval · Proposed by ${humanActorName(activeEntry.work.assignee_id, data.agents)} · v${activeEntry.work.version}`}
+                />
+                <button
+                  type="button"
+                  className="sd-link-btn"
+                  onClick={() => openWorkDetail(activeEntry.work.work_id)}
+                >
+                  Open full work
+                </button>
+              </div>
+
+              <h1 className="sd-md-h1">{activeEntry.work.title}</h1>
+
+              {activeEntry.work.description && (
+                <MarkdownRenderer content={activeEntry.work.description} />
+              )}
+
+              <dl className="sd-impact-dl">
+                <dt>What changes</dt>
+                <dd>
+                  {extractWorkBranch(activeEntry.work)
+                    ? `Atomically merges ${extractWorkBranch(activeEntry.work)} into main before marking complete.`
+                    : "Marks deliverable approved and unblocks dependent company work."}
+                </dd>
+                <dt>Stays untouched</dt>
+                <dd>
+                  Charter guardrails, unrelated branches, and financial ledger entries continue
+                  as-is.
+                </dd>
+              </dl>
+
+              {extractWorkFiles(activeEntry.work).length > 0 && (
+                <div className="sd-file-chip-row">
+                  {extractWorkFiles(activeEntry.work).map((path) => (
+                    <button
+                      key={path}
+                      type="button"
+                      className="sd-file-chip"
+                      onClick={() => openRepoFile(path)}
+                    >
+                      <Icon name="folder" />
+                      <span>{path}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {conflictHint && (
+                <Notice
+                  tone="danger"
+                  title="Merge conflict detected"
+                  action={
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      disabled={busy}
+                      onClick={() =>
+                        void handleRequestChanges(
+                          activeEntry.work,
+                          `Rebase ${extractWorkBranch(activeEntry.work) ?? "branch"} onto latest main before resubmitting.`,
+                        )
+                      }
+                    >
+                      Send back to rebase
+                    </button>
+                  }
+                >
+                  {conflictHint}
+                </Notice>
+              )}
+
+              {feedbackOpen && (
+                <div className="sd-card-block">
+                  <label className="sd-label" htmlFor="briefing-feedback-input">
+                    Revision feedback
+                  </label>
+                  <textarea
+                    id="briefing-feedback-input"
+                    className="sd-native-textarea"
+                    rows={3}
+                    placeholder="Describe what needs to change before approval…"
+                    value={feedbackDraft}
+                    onChange={(e) => setFeedbackDraft(e.target.value)}
+                  />
+                  <div className="sd-section-actions">
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      onClick={() => setFeedbackOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      data-tone="brand"
+                      disabled={busy || !feedbackDraft.trim()}
+                      onClick={() => void handleRequestChanges(activeEntry.work)}
+                    >
+                      Send feedback
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="sd-attention-foot">
+                <div className="sd-section-actions">
+                  {extractWorkBranch(activeEntry.work) && (
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      onClick={() => openDiffReview(activeEntry.work.work_id)}
+                    >
+                      Review full diff
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="sd-link-btn"
+                    onClick={() =>
+                      openDirectCeo({
+                        contextLabel: activeEntry.work.title,
+                        initialText: `Regarding "${activeEntry.work.title}": `,
+                      })
+                    }
+                  >
+                    Discuss with CEO
+                  </button>
+                </div>
+                <div className="sd-section-actions">
+                  <button
+                    type="button"
+                    className="sd-mini-btn"
+                    disabled={busy}
+                    onClick={() => setFeedbackOpen((prev) => !prev)}
+                  >
+                    Request changes (r)
+                  </button>
+                  <button
+                    type="button"
+                    className="sd-mini-btn"
+                    data-tone="brand"
+                    disabled={busy}
+                    onClick={() => setConfirmApproveWork(activeEntry.work)}
+                  >
+                    {extractWorkBranch(activeEntry.work) ? "Merge & Approve (a)" : "Approve (a)"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : activeEntry.kind === "elicitation" ? (
+          <>
+            <div className="sd-split-detail-scroll">
+              <div className="sd-stage-narrow">
+                <div className="sd-section-head">
+                  <StatusDot
+                    tone="warning"
+                    label={`Question awaiting input · Asked by ${humanActorName(activeEntry.entry.author_id, data.agents)}`}
+                  />
+                  <button
+                    type="button"
+                    className="sd-link-btn"
+                    onClick={() => openWorkDetail(activeEntry.work.work_id)}
+                  >
+                    Open full work
+                  </button>
+                </div>
+                <h1 className="sd-md-h1">{activeEntry.work.title}</h1>
+                <MarkdownRenderer content={cleanBriefingCopy(activeEntry.entry.body)} />
+              </div>
+            </div>
+            <form
+              className="sd-detail-composer"
+              onSubmit={(e) =>
+                void handleSubmitReply(
+                  e,
+                  activeEntry.work.work_id,
+                  activeEntry.entry.entry_id,
+                  `Answered question on "${activeEntry.work.title}" and resumed work.`,
+                )
+              }
+            >
+              <div className="sd-attention-reply-row">
+                <input
+                  type="text"
+                  className="sd-native-input"
+                  aria-label="Answer question to resume work"
+                  placeholder={`Answer ${humanActorName(activeEntry.entry.author_id, data.agents)} to resume work…`}
+                  value={replyDraft}
+                  onChange={(e) => setReplyDraft(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="sd-mini-btn"
+                  data-tone="brand"
+                  disabled={busy || !replyDraft.trim()}
+                >
+                  Answer &amp; resume
+                </button>
+              </div>
+            </form>
+          </>
+        ) : activeEntry.kind === "outbox" ? (
+          <div className="sd-split-detail-scroll">
+            <div className="sd-stage-narrow">
+              <StatusDot tone="danger" label="External action hold · outcome unknown" />
+              <h1 className="sd-md-h1">{activeEntry.outbox.action_name}</h1>
+              <p className="sd-muted-small">
+                Idempotency key: <span className="sd-mono">{activeEntry.outbox.idempotency_key}</span>
+              </p>
+              <div className="sd-section-actions">
+                <button
+                  type="button"
+                  className="sd-mini-btn"
+                  data-tone="brand"
+                  disabled={busy}
+                  onClick={() => void handleReconcileOutbox(activeEntry.outbox)}
+                >
+                  Reconcile with connector
+                </button>
+                <button
+                  type="button"
+                  className="sd-mini-btn"
+                  disabled={busy}
+                  onClick={() => void handleResolveOutbox(activeEntry.outbox, "succeeded")}
+                >
+                  Mark succeeded
+                </button>
+                <button
+                  type="button"
+                  className="sd-mini-btn"
+                  data-tone="danger"
+                  disabled={busy}
+                  onClick={() => void handleResolveOutbox(activeEntry.outbox, "failed")}
+                >
+                  Mark failed
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : activeEntry.kind === "branch" ? (
+          <div className="sd-split-detail-scroll">
+            <div className="sd-stage-narrow">
+              <StatusDot tone="danger" label={`Escalation branch · ${activeEntry.branch.kind}`} />
+              <h1 className="sd-md-h1 sd-mono">{activeEntry.branch.name}</h1>
+              <p className="sd-md-para">{activeEntry.branch.subject}</p>
+              <div className="sd-section-actions">
+                <button
+                  type="button"
+                  className="sd-mini-btn"
+                  data-tone="brand"
+                  onClick={() => openRepoFile("CHARTER.md", "branches")}
+                >
+                  Inspect branch in Repository
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="sd-split-detail-scroll">
+              <div className="sd-stage-narrow">
+                <div className="sd-section-head">
+                  <div className="sd-agent-identity">
+                    <AgentAvatar
+                      {...avatarPropsForAgent(
+                        normalizeAgentId(activeEntry.briefing.author_id) ?? "ceo",
+                        data.agents,
+                      )}
+                      size={28}
+                      label=""
+                    />
+                    <div className="sd-agent-title-block">
+                      <span className="sd-label">
+                        {humanActorName(activeEntry.briefing.author_id, data.agents)}
+                      </span>
+                      <span className="sd-muted-small">
+                        {activeEntry.briefing.entry_kind.replace(/_/g, " ")} ·{" "}
+                        {formatRelativeNs(activeEntry.briefing.created_at_ns)}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="sd-link-btn"
+                    onClick={() => openWorkDetail(activeEntry.briefing.work_id)}
+                  >
+                    Open work
+                  </button>
+                </div>
+
+                <h1 className="sd-md-h1">{activeEntry.briefing.work_title}</h1>
+                <MarkdownRenderer content={cleanBriefingCopy(activeEntry.briefing.body)} />
+
+                {extractRepoPaths(
+                  `${activeEntry.briefing.body} ${(activeEntry.briefing.links ?? []).join(" ")}`,
+                ).length > 0 && (
+                  <div className="sd-file-chip-row">
+                    {extractRepoPaths(
+                      `${activeEntry.briefing.body} ${(activeEntry.briefing.links ?? []).join(" ")}`,
+                    ).map((path) => (
+                      <button
+                        key={path}
+                        type="button"
+                        className="sd-file-chip"
+                        onClick={() => openRepoFile(path)}
+                      >
+                        <Icon name="folder" />
+                        <span>{path}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {activeEntry.briefing.replies.length > 0 && (
+                  <div className="sd-card-block">
+                    <span className="sd-section-title">
+                      Thread ({activeEntry.briefing.replies.length})
+                    </span>
+                    {activeEntry.briefing.replies.map((rep) => (
+                      <div key={rep.entry_id} className="sd-policy-rule-row">
+                        <div style={{ flex: 1 }}>
+                          <div className="sd-attention-top">
+                            <span className="sd-label">
+                              {humanActorName(rep.author_id, data.agents)}
+                            </span>
+                            <span className="sd-muted-small sd-tabular">
+                              {formatRelativeNs(rep.created_at_ns)}
+                            </span>
+                          </div>
+                          <MarkdownRenderer content={rep.body} compact />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <form
+              className="sd-detail-composer"
+              onSubmit={(e) =>
+                void handleSubmitReply(
+                  e,
+                  activeEntry.briefing.work_id,
+                  activeEntry.briefing.entry_id,
+                  `Replied on "${activeEntry.briefing.work_title}".`,
+                )
+              }
+            >
+              <div className="sd-attention-reply-row">
+                <input
+                  type="text"
+                  className="sd-native-input"
+                  aria-label="Reply on briefing"
+                  placeholder="Reply in thread (queues cleanly for next cycle)…"
+                  value={replyDraft}
+                  onChange={(e) => setReplyDraft(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="sd-mini-btn"
+                  data-tone="brand"
+                  disabled={busy || !replyDraft.trim()}
+                >
+                  Reply
+                </button>
+              </div>
+            </form>
+          </>
         )}
-      </Stack>
+      </section>
+
+      {confirmApproveWork && (
+        <ConsequenceConfirmDialog
+          open={Boolean(confirmApproveWork)}
+          onOpenChange={(open) => {
+            if (!open) setConfirmApproveWork(null);
+          }}
+          title={
+            extractWorkBranch(confirmApproveWork)
+              ? `Merge & approve "${confirmApproveWork.title}"?`
+              : `Approve "${confirmApproveWork.title}"?`
+          }
+          whatChanges={
+            extractWorkBranch(confirmApproveWork)
+              ? `Atomically merges ${extractWorkBranch(confirmApproveWork)} into main, marks work complete, and unblocks dependents.`
+              : `Marks "${confirmApproveWork.title}" complete and unblocks dependent items.`
+          }
+          whatStaysUntouched="Unrelated branches, financial books, and active employee cycles remain untouched."
+          confirmLabel={extractWorkBranch(confirmApproveWork) ? "Merge & Approve" : "Approve"}
+          tone="brand"
+          onConfirm={() => handleApproveConfirmed(confirmApproveWork)}
+        />
+      )}
     </div>
   );
 }

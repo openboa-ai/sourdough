@@ -12,46 +12,152 @@ import { loadAppearance, saveAppearance } from "../api/connection";
 import type {
   ActiveAppView,
   AppearanceMode,
+  DirectCeoPrefill,
+  EmployeeDeskTab,
   FullscreenInspector,
+  RepoTabMode,
+  Route,
+  SystemSectionId,
+  WorkViewMode,
   WorkspaceId,
 } from "../api/types";
+
+export type { DirectCeoPrefill };
 
 export interface ToastNotice {
   id: string;
   message: string;
 }
 
-export interface DirectCeoPrefill {
-  contextLabel?: string;
-  initialText?: string;
-  urgent?: boolean;
-  createGoal?: boolean;
+function routeToParentWorkspace(route: Route, stack: readonly Route[]): WorkspaceId {
+  switch (route.kind) {
+    case "company":
+    case "employee":
+    case "direct_ceo":
+    case "charter":
+      return "company";
+    case "briefings":
+      return "briefings";
+    case "work":
+    case "work_detail":
+    case "work_new":
+      return "work";
+    case "app_view":
+    case "app_connect":
+      return "app";
+    case "app_settings":
+      return "system";
+    case "finance":
+      return "finance";
+    case "repository":
+      return "repository";
+    case "system":
+      return "system";
+    case "diff_review":
+    case "shift_trace": {
+      // Preserve parent workspace from stack origin
+      for (let i = stack.length - 2; i >= 0; i -= 1) {
+        const ancestor = stack[i];
+        if (ancestor.kind !== "diff_review" && ancestor.kind !== "shift_trace") {
+          return routeToParentWorkspace(ancestor, stack.slice(0, i + 1));
+        }
+      }
+      return "company";
+    }
+  }
+}
+
+export function isFullscreenRoute(route: Route): boolean {
+  return (
+    route.kind === "work_detail" ||
+    route.kind === "work_new" ||
+    route.kind === "employee" ||
+    route.kind === "direct_ceo" ||
+    route.kind === "diff_review" ||
+    route.kind === "shift_trace" ||
+    route.kind === "charter" ||
+    route.kind === "app_connect" ||
+    route.kind === "app_settings"
+  );
+}
+
+function initialRouteStack(): Route[] {
+  if (typeof window === "undefined") return [{ kind: "company" }];
+  const params = new URLSearchParams(window.location.search);
+  const ws = params.get("ws") as WorkspaceId | null;
+  const root: Route =
+    ws === "work"
+      ? { kind: "work", view: (params.get("view") as WorkViewMode | null) ?? undefined }
+      : ws === "system"
+        ? {
+            kind: "system",
+            section: (params.get("section") as SystemSectionId | null) ?? undefined,
+          }
+        : ws === "briefings" || ws === "finance" || ws === "repository"
+          ? { kind: ws }
+          : { kind: "company" };
+
+  const diffWorkId = params.get("diff");
+  if (diffWorkId) return [root, { kind: "diff_review", workId: diffWorkId }];
+  const workId = params.get("work");
+  if (workId) return [{ kind: "work" }, { kind: "work_detail", workId }];
+  const empId = params.get("employee");
+  if (empId) {
+    return [
+      { kind: "company" },
+      {
+        kind: "employee",
+        agentId: empId,
+        tab: (params.get("tab") as EmployeeDeskTab | null) ?? undefined,
+      },
+    ];
+  }
+  if (params.get("route") === "direct_ceo") return [root, { kind: "direct_ceo" }];
+  if (params.get("route") === "work_new") return [{ kind: "work" }, { kind: "work_new" }];
+  if (params.get("route") === "app_connect") return [root, { kind: "app_connect" }];
+  if (params.get("route") === "charter") return [root, { kind: "charter" }];
+  return [root];
+}
+
+function initialAppearance(): AppearanceMode {
+  if (typeof window !== "undefined") {
+    const param = new URLSearchParams(window.location.search).get("theme");
+    if (param === "light" || param === "dark") return param;
+  }
+  return loadAppearance();
 }
 
 interface UiStateContextValue {
   appearance: AppearanceMode;
+  routeStack: Route[];
+  activeRoute: Route;
+  canGoBack: boolean;
+  canGoForward: boolean;
   workspace: WorkspaceId;
   activeAppView: ActiveAppView | null;
   fullscreenInspector: FullscreenInspector | null;
   toasts: ToastNotice[];
-  directCeoOpen: boolean;
   directCeoPrefill: DirectCeoPrefill | null;
-  connectAppOpen: boolean;
   inspectedAgentId: string | null;
   inspectedRepoPath: string | null;
+  pushRoute: (route: Route) => void;
+  replaceRoute: (route: Route) => void;
+  goBack: () => void;
+  goForward: () => void;
   setWorkspace: (ws: WorkspaceId) => void;
   openAppView: (connectorName: string, viewId: string) => void;
   openDirectCeo: (prefill?: DirectCeoPrefill) => void;
-  closeDirectCeo: () => void;
   openConnectApp: () => void;
-  closeConnectApp: () => void;
-  openEmployeeDesk: (agentId: string) => void;
-  closeEmployeeDesk: () => void;
+  openAppSettings: (connectorName: string) => void;
+  openEmployeeDesk: (agentId: string, tab?: EmployeeDeskTab) => void;
+  openWorkDetail: (workId: string) => void;
+  openWorkNew: (parentId?: string) => void;
   openDiffReview: (workId: string) => void;
   openShiftTrace: (shiftId: string, agentId?: string) => void;
   openCharterAuthority: (agentId?: string) => void;
   closeFullscreenInspector: () => void;
-  openRepoFile: (path: string) => void;
+  openRepoFile: (path: string, mode?: RepoTabMode) => void;
+  openSystemSection: (section: SystemSectionId) => void;
   clearInspectedRepoPath: () => void;
   toggleAppearance: () => void;
   pushToast: (message: string) => void;
@@ -62,18 +168,14 @@ interface UiStateContextValue {
 const UiStateContext = createContext<UiStateContextValue | null>(null);
 
 export function UiStateProvider({ children }: { children: ReactNode }) {
-  const [appearance, setAppearance] = useState<AppearanceMode>(() => loadAppearance());
-  const [workspace, setWorkspaceState] = useState<WorkspaceId>("company");
-  const [activeAppView, setActiveAppView] = useState<ActiveAppView | null>(null);
-  const [fullscreenInspector, setFullscreenInspector] = useState<FullscreenInspector | null>(null);
+  const [appearance, setAppearance] = useState<AppearanceMode>(() => initialAppearance());
+  const [routeStack, setRouteStack] = useState<Route[]>(() => initialRouteStack());
+  const [forwardStack, setForwardStack] = useState<Route[]>([]);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
-  const [directCeoOpen, setDirectCeoOpen] = useState(false);
-  const [directCeoPrefill, setDirectCeoPrefill] = useState<DirectCeoPrefill | null>(null);
-  const [connectAppOpen, setConnectAppOpen] = useState(false);
-  const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const triggerStackRef = useRef<Array<HTMLElement | null>>([]);
 
   useEffect(() => {
     const timers = toastTimersRef.current;
@@ -85,66 +187,184 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const activeRoute = routeStack[routeStack.length - 1] ?? { kind: "company" };
+  const workspace = useMemo(
+    () => routeToParentWorkspace(activeRoute, routeStack),
+    [activeRoute, routeStack],
+  );
+
+  const activeAppView = useMemo<ActiveAppView | null>(
+    () =>
+      activeRoute.kind === "app_view"
+        ? { connectorName: activeRoute.connectorName, viewId: activeRoute.viewId }
+        : null,
+    [activeRoute],
+  );
+
+  const fullscreenInspector = useMemo<FullscreenInspector | null>(() => {
+    if (activeRoute.kind === "diff_review") {
+      return { kind: "diff", workId: activeRoute.workId };
+    }
+    if (activeRoute.kind === "shift_trace") {
+      return { kind: "trace", shiftId: activeRoute.shiftId, agentId: activeRoute.agentId };
+    }
+    if (activeRoute.kind === "charter") {
+      return { kind: "authority", agentId: activeRoute.agentId };
+    }
+    return null;
+  }, [activeRoute]);
+
+  const directCeoPrefill = activeRoute.kind === "direct_ceo" ? activeRoute.prefill ?? null : null;
+  const inspectedAgentId = activeRoute.kind === "employee" ? activeRoute.agentId : null;
+
+  const pushRoute = useCallback((route: Route) => {
+    const activeEl =
+      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    triggerStackRef.current.push(activeEl);
+    setForwardStack([]);
+    setRouteStack((prev) => {
+      const top = prev[prev.length - 1];
+      if (top && JSON.stringify(top) === JSON.stringify(route)) return prev;
+      return [...prev, route];
+    });
+  }, []);
+
+  const replaceRoute = useCallback((route: Route) => {
+    setForwardStack([]);
+    setRouteStack((prev) => {
+      if (prev.length <= 1) return [route];
+      return [...prev.slice(0, -1), route];
+    });
+  }, []);
+
+  const goBack = useCallback(() => {
+    setRouteStack((prev) => {
+      if (prev.length <= 1) return prev;
+      const popped = prev[prev.length - 1];
+      setForwardStack((fwd) => [popped, ...fwd]);
+      const trigger = triggerStackRef.current.pop();
+      if (trigger && trigger.isConnected) {
+        window.requestAnimationFrame(() => {
+          trigger.focus();
+        });
+      }
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const goForward = useCallback(() => {
+    setForwardStack((fwd) => {
+      if (fwd.length === 0) return fwd;
+      const [next, ...rest] = fwd;
+      setRouteStack((prev) => [...prev, next]);
+      return rest;
+    });
+  }, []);
+
   const resetTransientUi = useCallback((resetWorkspace = false) => {
-    setActiveAppView(null);
-    setFullscreenInspector(null);
-    setInspectedAgentId(null);
+    triggerStackRef.current = [];
+    setForwardStack([]);
     setInspectedRepoPath(null);
     if (resetWorkspace) {
-      setWorkspaceState("company");
+      setRouteStack([{ kind: "company" }]);
+    } else {
+      setRouteStack((prev) => [prev[0] ?? { kind: "company" }]);
     }
   }, []);
 
   const setWorkspace = useCallback((ws: WorkspaceId) => {
-    setFullscreenInspector(null);
-    setWorkspaceState(ws);
-    if (ws !== "app") {
-      setActiveAppView(null);
+    triggerStackRef.current = [];
+    setForwardStack([]);
+    if (ws === "app") {
+      setRouteStack([{ kind: "company" }]);
+      return;
     }
+    setRouteStack([{ kind: ws }]);
   }, []);
 
   const openAppView = useCallback((connectorName: string, viewId: string) => {
-    setFullscreenInspector(null);
-    setActiveAppView({ connectorName, viewId });
-    setWorkspaceState("app");
+    triggerStackRef.current = [];
+    setForwardStack([]);
+    setRouteStack([{ kind: "app_view", connectorName, viewId }]);
   }, []);
 
-  const openDirectCeo = useCallback((prefill?: DirectCeoPrefill) => {
-    setDirectCeoPrefill(prefill ?? null);
-    setDirectCeoOpen(true);
-  }, []);
+  const openDirectCeo = useCallback(
+    (prefill?: DirectCeoPrefill) => {
+      pushRoute({ kind: "direct_ceo", prefill });
+    },
+    [pushRoute],
+  );
 
-  const closeDirectCeo = useCallback(() => {
-    setDirectCeoOpen(false);
-    setDirectCeoPrefill(null);
-  }, []);
+  const openConnectApp = useCallback(() => {
+    pushRoute({ kind: "app_connect" });
+  }, [pushRoute]);
 
-  const openConnectApp = useCallback(() => setConnectAppOpen(true), []);
-  const closeConnectApp = useCallback(() => setConnectAppOpen(false), []);
-  const openEmployeeDesk = useCallback((agentId: string) => setInspectedAgentId(agentId), []);
-  const closeEmployeeDesk = useCallback(() => setInspectedAgentId(null), []);
+  const openAppSettings = useCallback(
+    (connectorName: string) => {
+      pushRoute({ kind: "app_settings", connectorName });
+    },
+    [pushRoute],
+  );
 
-  const openDiffReview = useCallback((workId: string) => {
-    setInspectedAgentId(null);
-    setFullscreenInspector({ kind: "diff", workId });
-  }, []);
+  const openEmployeeDesk = useCallback(
+    (agentId: string, tab?: EmployeeDeskTab) => {
+      pushRoute({ kind: "employee", agentId, tab });
+    },
+    [pushRoute],
+  );
 
-  const openShiftTrace = useCallback((shiftId: string, agentId?: string) => {
-    setInspectedAgentId(null);
-    setFullscreenInspector({ kind: "trace", shiftId, agentId });
-  }, []);
+  const openWorkDetail = useCallback(
+    (workId: string) => {
+      pushRoute({ kind: "work_detail", workId });
+    },
+    [pushRoute],
+  );
 
-  const openCharterAuthority = useCallback((agentId?: string) => {
-    setInspectedAgentId(null);
-    setFullscreenInspector({ kind: "authority", agentId });
-  }, []);
+  const openWorkNew = useCallback(
+    (parentId?: string) => {
+      pushRoute({ kind: "work_new", parentId });
+    },
+    [pushRoute],
+  );
 
-  const closeFullscreenInspector = useCallback(() => setFullscreenInspector(null), []);
+  const openDiffReview = useCallback(
+    (workId: string) => {
+      pushRoute({ kind: "diff_review", workId });
+    },
+    [pushRoute],
+  );
 
-  const openRepoFile = useCallback((path: string) => {
-    setFullscreenInspector(null);
+  const openShiftTrace = useCallback(
+    (shiftId: string, agentId?: string) => {
+      pushRoute({ kind: "shift_trace", shiftId, agentId });
+    },
+    [pushRoute],
+  );
+
+  const openCharterAuthority = useCallback(
+    (agentId?: string) => {
+      pushRoute({ kind: "charter", agentId });
+    },
+    [pushRoute],
+  );
+
+  const closeFullscreenInspector = useCallback(() => {
+    goBack();
+  }, [goBack]);
+
+  const openRepoFile = useCallback((path: string, mode?: RepoTabMode) => {
+    triggerStackRef.current = [];
+    setForwardStack([]);
     setInspectedRepoPath(path);
-    setWorkspaceState("repository");
+    setRouteStack([{ kind: "repository", path, mode: mode ?? "files" }]);
+  }, []);
+
+  const openSystemSection = useCallback((section: SystemSectionId) => {
+    triggerStackRef.current = [];
+    setForwardStack([]);
+    setRouteStack([{ kind: "system", section }]);
   }, []);
 
   const clearInspectedRepoPath = useCallback(() => {
@@ -181,28 +401,35 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   const value = useMemo<UiStateContextValue>(
     () => ({
       appearance,
+      routeStack,
+      activeRoute,
+      canGoBack: routeStack.length > 1,
+      canGoForward: forwardStack.length > 0,
       workspace,
       activeAppView,
       fullscreenInspector,
       toasts,
-      directCeoOpen,
       directCeoPrefill,
-      connectAppOpen,
       inspectedAgentId,
       inspectedRepoPath,
+      pushRoute,
+      replaceRoute,
+      goBack,
+      goForward,
       setWorkspace,
       openAppView,
       openDirectCeo,
-      closeDirectCeo,
       openConnectApp,
-      closeConnectApp,
+      openAppSettings,
       openEmployeeDesk,
-      closeEmployeeDesk,
+      openWorkDetail,
+      openWorkNew,
       openDiffReview,
       openShiftTrace,
       openCharterAuthority,
       closeFullscreenInspector,
       openRepoFile,
+      openSystemSection,
       clearInspectedRepoPath,
       toggleAppearance,
       pushToast,
@@ -211,28 +438,34 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     }),
     [
       appearance,
+      routeStack,
+      activeRoute,
+      forwardStack.length,
       workspace,
       activeAppView,
       fullscreenInspector,
       toasts,
-      directCeoOpen,
       directCeoPrefill,
-      connectAppOpen,
       inspectedAgentId,
       inspectedRepoPath,
+      pushRoute,
+      replaceRoute,
+      goBack,
+      goForward,
       setWorkspace,
       openAppView,
       openDirectCeo,
-      closeDirectCeo,
       openConnectApp,
-      closeConnectApp,
+      openAppSettings,
       openEmployeeDesk,
-      closeEmployeeDesk,
+      openWorkDetail,
+      openWorkNew,
       openDiffReview,
       openShiftTrace,
       openCharterAuthority,
       closeFullscreenInspector,
       openRepoFile,
+      openSystemSection,
       clearInspectedRepoPath,
       toggleAppearance,
       pushToast,

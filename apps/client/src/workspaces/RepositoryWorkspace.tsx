@@ -1,467 +1,599 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Badge,
-  Button,
-  CodeBlock,
-  EmptyResult,
-  Heading,
-  Inline,
-  List,
-  ListRow,
-  SegmentedControl,
-  Select,
-  Stack,
-  Surface,
-  Text,
-  TextField,
-} from "@openboa/yogurt";
-import type { RepoBranchItem, RepoCommitItem, RepoFileContent } from "../api/types";
+import { useEffect, useMemo, useState } from "react";
+import { EmptyResult, Icon } from "@openboa/yogurt";
+import type { RepoBranchItem, RepoCommitItem, RepoFileContent, RepoTabMode } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
-import { MarkdownView } from "../components/MarkdownView";
 import { useCompany } from "../state/companyStore";
-import { agentDisplayName, formatNsDateTime, humanActorName } from "../state/format";
+import { agentDisplayName, formatNsDateTime, formatRelativeNs } from "../state/format";
+import { DiffViewer, type DiffDisplayMode } from "../ui/DiffViewer";
+import { extractMarkdownToc, MarkdownRenderer } from "../ui/MarkdownRenderer";
+import { SegmentedTabs } from "../ui/SegmentedTabs";
+import { StatusDot } from "../ui/StatusDot";
 
-type RepoTab = "files" | "branches" | "commits";
+interface TreeNode {
+  name: string;
+  path: string;
+  isDir: boolean;
+  children: TreeNode[];
+}
+
+function buildTree(paths: string[], stripPrefix = ""): TreeNode[] {
+  const root: TreeNode[] = [];
+  for (const fullPath of paths) {
+    const rel = stripPrefix ? fullPath.slice(stripPrefix.length) : fullPath;
+    const parts = rel.split("/").filter(Boolean);
+    let level = root;
+    let running = stripPrefix;
+    parts.forEach((part, idx) => {
+      const isLast = idx === parts.length - 1;
+      running = running ? `${running}${part}${isLast ? "" : "/"}` : `${part}${isLast ? "" : "/"}`;
+      let existing = level.find((n) => n.name === part && n.isDir === !isLast);
+      if (!existing) {
+        existing = { name: part, path: isLast ? fullPath : running, isDir: !isLast, children: [] };
+        level.push(existing);
+      }
+      level = existing.children;
+    });
+  }
+  const sortNodes = (nodes: TreeNode[]): TreeNode[] =>
+    nodes
+      .sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : a.name.localeCompare(b.name)))
+      .map((n) => ({ ...n, children: sortNodes(n.children) }));
+  return sortNodes(root);
+}
 
 export function RepositoryWorkspace() {
   const {
     client,
     data,
+    activeRoute,
     inspectedRepoPath,
     clearInspectedRepoPath,
-    openShiftTrace,
     refreshAll,
     pushToast,
   } = useCompany();
 
-  const [mode, setMode] = useState<RepoTab>("files");
-  const [selectedFile, setSelectedFile] = useState<RepoFileContent | null>(null);
-  const [rawMarkdown, setRawMarkdown] = useState(false);
+  const initialMode: RepoTabMode =
+    activeRoute.kind === "repository" && activeRoute.mode ? activeRoute.mode : "files";
+  const [tab, setTab] = useState<RepoTabMode>(initialMode);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [showHidden, setShowHidden] = useState(false);
+  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const [selectedPath, setSelectedPath] = useState<string | null>(
+    inspectedRepoPath ?? (activeRoute.kind === "repository" ? activeRoute.path ?? null : null),
+  );
+  const [fileContent, setFileContent] = useState<RepoFileContent | null>(null);
+  const [rawMode, setRawMode] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
-  const initializedDefaultRef = useRef(false);
-  const fileReqSeqRef = useRef(0);
 
   const [selectedBranch, setSelectedBranch] = useState<RepoBranchItem | null>(null);
   const [branchDiff, setBranchDiff] = useState<string | null>(null);
-  const [loadingBranchDiff, setLoadingBranchDiff] = useState(false);
-
   const [selectedCommit, setSelectedCommit] = useState<RepoCommitItem | null>(null);
-  const [selectedDiff, setSelectedDiff] = useState<string | null>(null);
-  const [loadingDiff, setLoadingDiff] = useState(false);
+  const [commitDiff, setCommitDiff] = useState<string | null>(null);
+  const [diffMode, setDiffMode] = useState<DiffDisplayMode>("unified");
+  const [rollbackTarget, setRollbackTarget] = useState<{ agentId: string; sha: string } | null>(
+    null,
+  );
 
-  // Scoped restore state (ONLY enabled on employee-scoped paths or commits)
-  const [restoreOpen, setRestoreOpen] = useState(false);
-  const [restoreAgentId, setRestoreAgentId] = useState("ceo");
-  const [restoreSha, setRestoreSha] = useState("");
-  const [restoreReason, setRestoreReason] = useState("");
-  const [confirmOpen, setConfirmOpen] = useState(false);
-
-  const files = useMemo(
+  const allFiles = useMemo(
     () => data.repoFiles.filter((f) => f.kind === "file"),
     [data.repoFiles],
   );
-  const companyFiles = useMemo(
-    () => files.filter((f) => !f.path.startsWith("agents/")),
-    [files],
+  const hiddenCount = useMemo(
+    () => allFiles.filter((f) => f.path.endsWith("/.gitkeep") || f.path === ".gitkeep").length,
+    [allFiles],
   );
-  const employeeFilesByAgent = useMemo(() => {
-    const groups = new Map<string, typeof files>();
-    for (const f of files) {
+
+  const visibleFiles = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    return allFiles.filter((f) => {
+      if (!showHidden && (f.path.endsWith("/.gitkeep") || f.path === ".gitkeep")) return false;
+      if (q && !f.path.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allFiles, filterQuery, showHidden]);
+
+  const companyTree = useMemo(
+    () => buildTree(visibleFiles.filter((f) => !f.path.startsWith("agents/")).map((f) => f.path)),
+    [visibleFiles],
+  );
+
+  const employeeTrees = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const f of visibleFiles) {
       if (!f.path.startsWith("agents/")) continue;
-      const aid = f.path.split("/")[1] || "unknown";
+      const parts = f.path.split("/");
+      const aid = parts[1];
+      if (!aid) continue;
       const list = groups.get(aid) ?? [];
-      list.push(f);
+      list.push(f.path);
       groups.set(aid, list);
     }
-    return Array.from(groups.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  }, [files]);
+    return Array.from(groups.entries()).map(([agentId, paths]) => {
+      const ag = data.agents.find((a) => a.agent_id === agentId);
+      return {
+        agentId,
+        label: ag ? agentDisplayName(ag) : agentId,
+        count: paths.length,
+        tree: buildTree(paths, `agents/${agentId}/`),
+      };
+    });
+  }, [data.agents, visibleFiles]);
 
-  const scopedFileAgentId = useMemo(() => {
-    if (!selectedFile?.path.startsWith("agents/")) return null;
-    return selectedFile.path.split("/")[1] ?? null;
-  }, [selectedFile]);
-
-  const handleOpenFile = useCallback(
-    async (path: string) => {
-      if (!client) return;
-      const seq = ++fileReqSeqRef.current;
-      setMode("files");
-      setSelectedCommit(null);
-      setSelectedBranch(null);
-      setSelectedDiff(null);
-      setRestoreOpen(false);
-      setLoadingFile(true);
-      try {
-        const res = await client.readRepoFile(path, "main");
-        if (fileReqSeqRef.current !== seq) return;
-        setSelectedFile(res);
-        setRawMarkdown(!res.path.endsWith(".md"));
-      } catch (err) {
-        if (fileReqSeqRef.current !== seq) return;
-        pushToast(err instanceof Error ? err.message : "Could not read file.");
-      } finally {
-        if (fileReqSeqRef.current === seq) {
-          setLoadingFile(false);
-        }
-      }
-    },
-    [client, pushToast],
-  );
-
+  // Auto-select CHARTER.md or first visible file
   useEffect(() => {
-    if (!inspectedRepoPath) return;
-    const targetPath = inspectedRepoPath;
-    initializedDefaultRef.current = true;
-    clearInspectedRepoPath();
-    void handleOpenFile(targetPath);
-  }, [inspectedRepoPath, clearInspectedRepoPath, handleOpenFile]);
-
-  useEffect(() => {
-    if (initializedDefaultRef.current || inspectedRepoPath || files.length === 0) return;
-    const charter = files.find((f) => f.path === "CHARTER.md") ?? files[0];
-    if (charter) {
-      initializedDefaultRef.current = true;
-      void handleOpenFile(charter.path);
-    }
-  }, [files, inspectedRepoPath, handleOpenFile]);
-
-  const handleInspectBranch = async (branch: RepoBranchItem) => {
-    if (!client) return;
-    setSelectedBranch(branch);
-    setLoadingBranchDiff(true);
-    try {
-      const res = await client.diffRepo("main", branch.name);
-      setBranchDiff(res.diff || "(no changes relative to main)");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not load branch diff.");
-      setBranchDiff(null);
-    } finally {
-      setLoadingBranchDiff(false);
-    }
-  };
-
-  const handleViewDiff = async (commit: RepoCommitItem, idx: number) => {
-    if (!client) return;
-    setSelectedCommit(commit);
-    const prev = data.repoCommits[idx + 1];
-    if (!prev) {
-      setSelectedDiff(`Initial company commit (${commit.sha.slice(0, 8)}): ${commit.subject}`);
+    if (inspectedRepoPath) {
+      setSelectedPath(inspectedRepoPath);
+      setTab("files");
+      clearInspectedRepoPath();
       return;
     }
-    setLoadingDiff(true);
-    try {
-      const res = await client.diffRepo(prev.sha, commit.sha);
-      setSelectedDiff(res.diff || "(empty diff)");
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not load commit diff.");
-    } finally {
-      setLoadingDiff(false);
+    if (!selectedPath && visibleFiles.length > 0) {
+      const preferred =
+        visibleFiles.find((f) => f.path === "CHARTER.md") ?? visibleFiles[0];
+      if (preferred) setSelectedPath(preferred.path);
     }
-  };
+  }, [clearInspectedRepoPath, inspectedRepoPath, selectedPath, visibleFiles]);
 
-  const handleConfirmRestore = async () => {
-    if (!client || !restoreAgentId || !restoreSha.trim()) return;
-    try {
-      const res = await client.rollbackAgentRepo(
-        restoreAgentId,
-        restoreSha.trim(),
-        restoreReason.trim() || "Board scoped workspace restore",
-      );
-      pushToast(
-        `Restored ${humanActorName(restoreAgentId, data.agents)} workspace (${res.commit_sha.slice(0, 8)}).`,
-      );
-      setRestoreOpen(false);
-      setRestoreReason("");
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not restore employee workspace.");
+  // Fetch file content
+  useEffect(() => {
+    if (!client || !selectedPath || tab !== "files") return;
+    let cancelled = false;
+    setLoadingFile(true);
+    void client
+      .readRepoFile(selectedPath, "main")
+      .then((res) => {
+        if (!cancelled) setFileContent(res);
+      })
+      .catch(() => {
+        if (!cancelled) setFileContent(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFile(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, selectedPath, tab]);
+
+  // Auto-select first branch when switching to Branches tab
+  useEffect(() => {
+    if (tab === "branches" && !selectedBranch && data.repoBranches.length > 0) {
+      setSelectedBranch(data.repoBranches[0]);
     }
-  };
+  }, [data.repoBranches, selectedBranch, tab]);
 
-  const canShowScopedRestore = Boolean(
-    (mode === "commits" && selectedCommit) || (mode === "files" && scopedFileAgentId),
+  useEffect(() => {
+    if (!client || tab !== "branches" || !selectedBranch) return;
+    let cancelled = false;
+    setBranchDiff(null);
+    void client
+      .diffRepo("main", selectedBranch.name)
+      .then((res) => {
+        if (!cancelled) setBranchDiff(res.diff);
+      })
+      .catch(() => {
+        if (!cancelled) setBranchDiff("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, selectedBranch, tab]);
+
+  // Auto-select first commit when switching to History tab
+  useEffect(() => {
+    if (tab === "history" && !selectedCommit && data.repoCommits.length > 0) {
+      setSelectedCommit(data.repoCommits[0]);
+    }
+  }, [data.repoCommits, selectedCommit, tab]);
+
+  useEffect(() => {
+    if (!client || tab !== "history" || !selectedCommit) return;
+    let cancelled = false;
+    setCommitDiff(null);
+    const idx = data.repoCommits.findIndex((c) => c.sha === selectedCommit.sha);
+    const parentSha = data.repoCommits[idx + 1]?.sha ?? `${selectedCommit.sha}~1`;
+    void client
+      .diffRepo(parentSha, selectedCommit.sha)
+      .then((res) => {
+        if (!cancelled) setCommitDiff(res.diff);
+      })
+      .catch(() => {
+        if (!cancelled) setCommitDiff("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, data.repoCommits, selectedCommit, tab]);
+
+  const isMarkdown = Boolean(selectedPath && /\.(?:md|markdown)$/i.test(selectedPath));
+  const toc = useMemo(
+    () => (fileContent && isMarkdown && !rawMode ? extractMarkdownToc(fileContent.content) : []),
+    [fileContent, isMarkdown, rawMode],
   );
 
+  const selectedPathAgentId = useMemo(() => {
+    if (!selectedPath || !selectedPath.startsWith("agents/")) return null;
+    return selectedPath.split("/")[1] ?? null;
+  }, [selectedPath]);
+
+  const handleCopyPath = () => {
+    if (!selectedPath || typeof navigator === "undefined" || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(selectedPath);
+    setCopiedPath(true);
+    window.setTimeout(() => setCopiedPath(false), 1500);
+  };
+
+  const handleConfirmRollback = async () => {
+    if (!client || !rollbackTarget) return;
+    await client.rollbackAgentRepo(
+      rollbackTarget.agentId,
+      rollbackTarget.sha,
+      "Board Chairman scoped workspace restore from Repository",
+    );
+    pushToast(`Restored /repo/agents/${rollbackTarget.agentId}/ to ${rollbackTarget.sha.slice(0, 8)}.`);
+    await refreshAll();
+  };
+
+  const renderTreeNodes = (nodes: TreeNode[], depth = 0) =>
+    nodes.map((node) => {
+      if (node.isDir) {
+        const isClosed = collapsedDirs[node.path] ?? false;
+        return (
+          <div key={node.path}>
+            <button
+              type="button"
+              className="sd-tree-row"
+              style={{ paddingInlineStart: 8 + depth * 14 }}
+              onClick={() =>
+                setCollapsedDirs((prev) => ({ ...prev, [node.path]: !isClosed }))
+              }
+            >
+              <Icon name={isClosed ? "next" : "down"} />
+              <Icon name="folder" />
+              <span className="sd-tree-name">{node.name}</span>
+            </button>
+            {!isClosed && renderTreeNodes(node.children, depth + 1)}
+          </div>
+        );
+      }
+      return (
+        <button
+          key={node.path}
+          type="button"
+          className="sd-tree-row"
+          data-active={selectedPath === node.path ? "true" : "false"}
+          style={{ paddingInlineStart: 22 + depth * 14 }}
+          onClick={() => setSelectedPath(node.path)}
+        >
+          <span className="sd-tree-name">{node.name}</span>
+        </button>
+      );
+    });
+
   return (
-    <div className="sd-full-split">
-      <aside className="sd-full-split-list" aria-label="Repository browser">
-        <Stack gap={12}>
-          <SegmentedControl
-            label="Repository view"
-            value={mode}
-            onValueChange={(v) => setMode(v as RepoTab)}
+    <div className="sd-repo-layout">
+      {/* Left 296px Explorer Rail */}
+      <aside className="sd-repo-rail" aria-label="Repository explorer">
+        <div className="sd-repo-rail-head">
+          <SegmentedTabs
+            label="Repository views"
+            size="compact"
+            value={tab}
+            onChange={setTab}
             options={[
-              { id: "files", label: `Files (${files.length})` },
-              { id: "branches", label: `Branches (${data.repoBranches.length})` },
-              { id: "commits", label: `History (${data.repoCommits.length})` },
+              { value: "files", label: "Files", count: visibleFiles.length },
+              { value: "branches", label: "Branches", count: data.repoBranches.length },
+              { value: "history", label: "History", count: data.repoCommits.length },
             ]}
           />
+        </div>
 
-          {mode === "files" && (
-            files.length === 0 ? (
-              <EmptyResult empty="No files in /repo yet." />
+        {tab === "files" && (
+          <>
+            <div className="sd-repo-filter-box">
+              <label className="sd-search-inline" style={{ inlineSize: "100%", minInlineSize: 0 }}>
+                <Icon name="search" />
+                <input
+                  type="search"
+                  aria-label="Filter repository files"
+                  placeholder="Filter files…"
+                  value={filterQuery}
+                  onChange={(e) => setFilterQuery(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="sd-repo-tree-scroll">
+              {companyTree.length > 0 && (
+                <>
+                  <div className="sd-tree-section-label">Company</div>
+                  {renderTreeNodes(companyTree)}
+                </>
+              )}
+              {employeeTrees.map((emp) => (
+                <div key={emp.agentId}>
+                  <div className="sd-tree-section-label">
+                    {emp.label} ({emp.count})
+                  </div>
+                  {renderTreeNodes(emp.tree)}
+                </div>
+              ))}
+              {visibleFiles.length === 0 && (
+                <span className="sd-muted-small" style={{ display: "block", padding: 12 }}>
+                  No matching files.
+                </span>
+              )}
+            </div>
+
+            {hiddenCount > 0 && (
+              <div className="sd-repo-rail-foot">
+                <span>{hiddenCount} placeholder file(s)</span>
+                <button
+                  type="button"
+                  className="sd-link-btn"
+                  onClick={() => setShowHidden((v) => !v)}
+                >
+                  {showHidden ? "Hide .gitkeep" : "Show hidden"}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === "branches" && (
+          <div className="sd-split-list-scroll">
+            {data.repoBranches.length === 0 ? (
+              <div style={{ padding: 20 }}>
+                <EmptyResult empty="No pending work or escalation branches." />
+              </div>
             ) : (
-              <Stack gap={16}>
-                {companyFiles.length > 0 && (
-                  <Stack gap={6}>
-                    <span className="sd-kicker">Company ({companyFiles.length})</span>
-                    <List label="Company repository files" divided>
-                      {companyFiles.map((f) => (
-                        <ListRow
-                          key={f.path}
-                          title={f.path}
-                          description={`${f.size_bytes.toLocaleString()} bytes`}
-                          current={selectedFile?.path === f.path}
-                          onActivate={() => void handleOpenFile(f.path)}
-                        />
-                      ))}
-                    </List>
-                  </Stack>
-                )}
+              data.repoBranches.map((br) => (
+                <button
+                  key={br.name}
+                  type="button"
+                  className="sd-inbox-item"
+                  data-selected={selectedBranch?.name === br.name ? "true" : "false"}
+                  onClick={() => setSelectedBranch(br)}
+                >
+                  <div className="sd-inbox-item-top">
+                    <StatusDot
+                      tone={br.kind === "conflict" ? "danger" : br.kind === "consolidation" ? "warning" : "brand"}
+                      label={br.kind}
+                    />
+                    <span className="sd-mono">{br.sha.slice(0, 7)}</span>
+                  </div>
+                  <span className="sd-inbox-item-title sd-mono">{br.name}</span>
+                  <span className="sd-inbox-item-sub">{br.subject}</span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
 
-                {employeeFilesByAgent.map(([aid, list]) => (
-                  <Stack key={aid} gap={6}>
-                    <span className="sd-kicker">
-                      {humanActorName(aid, data.agents)} ({list.length})
-                    </span>
-                    <List label={`${aid} workspace files`} divided>
-                      {list.map((f) => (
-                        <ListRow
-                          key={f.path}
-                          title={f.path.replace(`agents/${aid}/`, "")}
-                          description={`${f.size_bytes.toLocaleString()} bytes`}
-                          current={selectedFile?.path === f.path}
-                          onActivate={() => void handleOpenFile(f.path)}
-                        />
-                      ))}
-                    </List>
-                  </Stack>
-                ))}
-              </Stack>
-            )
-          )}
-
-          {mode === "branches" && (
-            data.repoBranches.length === 0 ? (
-              <EmptyResult empty="No pending work, consolidation, or conflict branches." />
+        {tab === "history" && (
+          <div className="sd-split-list-scroll">
+            {data.repoCommits.length === 0 ? (
+              <div style={{ padding: 20 }}>
+                <EmptyResult empty="No commits recorded yet." />
+              </div>
             ) : (
-              <List label="Pending branches" divided>
-                {data.repoBranches.map((br) => (
-                  <ListRow
-                    key={br.name}
-                    title={br.name}
-                    description={`${br.sha.slice(0, 7)} · ${br.subject}`}
-                    current={selectedBranch?.name === br.name}
-                    trailing={
-                      <Badge
-                        tone={
-                          br.kind === "conflict"
-                            ? "danger"
-                            : br.kind === "consolidation"
-                              ? "warning"
-                              : "brand"
-                        }
-                        dot={false}
-                      >
-                        {br.kind}
-                      </Badge>
-                    }
-                    onActivate={() => void handleInspectBranch(br)}
-                  />
-                ))}
-              </List>
-            )
-          )}
-
-          {mode === "commits" && (
-            data.repoCommits.length === 0 ? (
-              <EmptyResult empty="No commits recorded yet." />
-            ) : (
-              <List label="Commit history" divided>
-                {data.repoCommits.map((c, idx) => (
-                  <ListRow
-                    key={c.sha}
-                    title={c.subject}
-                    description={`${c.sha.slice(0, 8)} · ${formatNsDateTime(c.timestamp_ns)}`}
-                    current={selectedCommit?.sha === c.sha}
-                    onActivate={() => void handleViewDiff(c, idx)}
-                  />
-                ))}
-              </List>
-            )
-          )}
-        </Stack>
+              data.repoCommits.map((c) => (
+                <button
+                  key={c.sha}
+                  type="button"
+                  className="sd-inbox-item"
+                  data-selected={selectedCommit?.sha === c.sha ? "true" : "false"}
+                  onClick={() => setSelectedCommit(c)}
+                >
+                  <div className="sd-inbox-item-top">
+                    <span className="sd-mono">{c.sha.slice(0, 7)}</span>
+                    <span className="sd-tabular">{formatRelativeNs(c.timestamp_ns)}</span>
+                  </div>
+                  <span className="sd-inbox-item-title">{c.subject}</span>
+                  <span className="sd-inbox-item-sub">{c.author_name}</span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
       </aside>
 
-      <section className="sd-full-split-detail" aria-label="Repository viewer">
-        <Stack gap={16}>
-          <Inline justify="between" align="center" gap={12} wrap>
-            <Stack gap={2}>
-              <Heading level={3}>
-                {mode === "commits"
-                  ? selectedCommit?.subject ?? "Commit History"
-                  : mode === "branches"
-                    ? selectedBranch?.name ?? "Pending Branches"
-                    : selectedFile?.path ?? "Company Repository"}
-              </Heading>
-              <Text variant="help">
-                {mode === "commits"
-                  ? selectedCommit
-                    ? `${selectedCommit.sha.slice(0, 8)} · ${selectedCommit.author_name} · ${formatNsDateTime(selectedCommit.timestamp_ns)}`
-                    : "Select a commit on the left to inspect its diff and execution cycle."
-                  : mode === "branches"
-                    ? selectedBranch
-                      ? `${selectedBranch.sha.slice(0, 8)} · ${selectedBranch.subject}`
-                      : "Select a work, consolidation, or conflict branch to compare changes against main."
-                    : selectedFile
-                      ? `${selectedFile.size_bytes.toLocaleString()} bytes on ${selectedFile.ref}${selectedFile.truncated ? " · truncated at 256 KiB" : ""}`
-                      : "Published company charter, documents, pending branches, and employee workspaces."}
-              </Text>
-            </Stack>
+      {/* Right Open-Canvas Reader / Diff Stage */}
+      <section className="sd-repo-reader" aria-label="Repository content viewer">
+        {tab === "files" ? (
+          loadingFile ? (
+            <span className="sd-muted-small">Loading file…</span>
+          ) : fileContent ? (
+            <>
+              <header className="sd-repo-doc-head">
+                <div>
+                  <span className="sd-label sd-mono">{fileContent.path}</span>
+                  <span className="sd-muted-small sd-tabular" style={{ display: "block" }}>
+                    {fileContent.size_bytes.toLocaleString()} bytes on {fileContent.ref}
+                  </span>
+                </div>
+                <div className="sd-section-actions">
+                  {isMarkdown && (
+                    <div className="sd-pill-switch">
+                      <button
+                        type="button"
+                        className="sd-pill-switch-btn"
+                        data-active={!rawMode ? "true" : "false"}
+                        onClick={() => setRawMode(false)}
+                      >
+                        Rendered
+                      </button>
+                      <button
+                        type="button"
+                        className="sd-pill-switch-btn"
+                        data-active={rawMode ? "true" : "false"}
+                        onClick={() => setRawMode(true)}
+                      >
+                        Raw
+                      </button>
+                    </div>
+                  )}
+                  <button type="button" className="sd-mini-btn" onClick={handleCopyPath}>
+                    <Icon name={copiedPath ? "check" : "copy"} />
+                    <span>{copiedPath ? "Copied" : "Copy path"}</span>
+                  </button>
+                  {selectedPathAgentId && data.repoCommits.length > 0 && (
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      data-tone="danger"
+                      onClick={() =>
+                        setRollbackTarget({
+                          agentId: selectedPathAgentId,
+                          sha: data.repoCommits[0].sha,
+                        })
+                      }
+                    >
+                      Restore workspace
+                    </button>
+                  )}
+                </div>
+              </header>
 
-            <Inline gap={8} align="center">
-              {mode === "files" && selectedFile?.path.endsWith(".md") && (
-                <SegmentedControl
-                  label="Markdown view mode"
-                  value={rawMarkdown ? "raw" : "rendered"}
-                  onValueChange={(v) => setRawMarkdown(v === "raw")}
-                  options={[
-                    { id: "rendered", label: "Rendered" },
-                    { id: "raw", label: "Raw" },
-                  ]}
-                />
+              {isMarkdown && !rawMode ? (
+                <div className="sd-repo-doc-grid" data-toc={toc.length > 1 ? "true" : "false"}>
+                  <MarkdownRenderer content={fileContent.content} />
+                  {toc.length > 1 && (
+                    <nav className="sd-doc-toc" aria-label="Document outline">
+                      <span className="sd-doc-toc-title">Outline</span>
+                      {toc.map((h) => (
+                        <a
+                          key={h.id}
+                          href={`#${h.id}`}
+                          className="sd-doc-toc-link"
+                          data-level={h.level}
+                        >
+                          {h.text}
+                        </a>
+                      ))}
+                    </nav>
+                  )}
+                </div>
+              ) : (
+                <pre className="sd-code-pre" style={{ borderRadius: 10, background: "var(--yg-surface)" }}>
+                  {fileContent.content}
+                </pre>
               )}
-              {mode === "commits" && selectedCommit?.shift_id && (
-                <Button
-                  size="compact"
-                  emphasis="soft"
-                  onClick={() =>
-                    openShiftTrace(selectedCommit.shift_id!, selectedCommit.agent_id ?? undefined)
-                  }
-                >
-                  Inspect cycle trace
-                </Button>
-              )}
-              {canShowScopedRestore && (
-                <Button
-                  size="compact"
-                  emphasis="soft"
-                  onClick={() => {
-                    if (selectedCommit) {
-                      setRestoreSha(selectedCommit.sha);
-                      if (selectedCommit.agent_id) setRestoreAgentId(selectedCommit.agent_id);
-                    } else if (scopedFileAgentId) {
-                      setRestoreAgentId(scopedFileAgentId);
-                    }
-                    setRestoreOpen((prev) => !prev);
-                  }}
-                >
-                  {restoreOpen ? "Hide restore" : "Restore employee workspace"}
-                </Button>
-              )}
-            </Inline>
-          </Inline>
-
-          {restoreOpen && (
-            <div className="sd-decision-panel">
-              <Inline justify="between" align="center">
-                <Text className="sd-label">Scoped Employee Workspace Restore</Text>
-                <Badge tone="warning" dot={false}>
-                  Audited · agents/{restoreAgentId}/ only
-                </Badge>
-              </Inline>
-              <Text variant="help">
-                Restores only the selected employee&apos;s published files to a prior commit without touching company charter or ledger records.
-              </Text>
-              <div className="sd-grid-two">
-                <Select
-                  label="Employee workspace"
-                  value={restoreAgentId}
-                  onValueChange={setRestoreAgentId}
-                  options={data.agents.map((ag) => ({
-                    id: ag.agent_id,
-                    label: agentDisplayName(ag),
-                  }))}
-                />
-                <TextField
-                  label="Target commit SHA"
-                  placeholder="Select from History or paste SHA"
-                  value={restoreSha}
-                  onChange={(e) => setRestoreSha(e.target.value)}
-                />
-              </div>
-              <TextField
-                label="Audit reason"
-                placeholder="Why are we restoring this employee workspace?"
-                value={restoreReason}
-                onChange={(e) => setRestoreReason(e.target.value)}
-              />
-              <Inline justify="end" gap={8}>
-                <Button size="compact" emphasis="quiet" onClick={() => setRestoreOpen(false)}>
-                  Cancel
-                </Button>
-                <Button
-                  size="compact"
-                  emphasis="filled"
-                  tone="danger"
-                  disabled={!restoreSha.trim()}
-                  onClick={() => setConfirmOpen(true)}
-                >
-                  Review restore
-                </Button>
-              </Inline>
-            </div>
-          )}
-
-          {mode === "commits" ? (
-            loadingDiff ? (
-              <Text variant="help">Computing commit diff...</Text>
-            ) : selectedDiff ? (
-              <CodeBlock code={selectedDiff} language="diff" />
-            ) : (
-              <EmptyResult empty="Choose a commit on the left to inspect its diff." />
-            )
-          ) : mode === "branches" ? (
-            loadingBranchDiff ? (
-              <Text variant="help">Computing diff against main...</Text>
-            ) : branchDiff ? (
-              <CodeBlock code={branchDiff} language="diff" />
-            ) : (
-              <EmptyResult empty="Choose a pending branch on the left to inspect its changes relative to main." />
-            )
-          ) : loadingFile ? (
-            <Text variant="help">Loading file...</Text>
-          ) : selectedFile ? (
-            selectedFile.path.endsWith(".md") && !rawMarkdown ? (
-              <Surface variant="surface" density="compact">
-                <MarkdownView content={selectedFile.content} />
-              </Surface>
-            ) : (
-              <CodeBlock
-                code={selectedFile.content}
-                language={selectedFile.path.endsWith(".json") ? "json" : "markdown"}
-              />
-            )
+            </>
           ) : (
-            <EmptyResult empty="Choose a file on the left to read." />
-          )}
-        </Stack>
+            <EmptyResult empty="Select a file from the tree to inspect." />
+          )
+        ) : tab === "branches" ? (
+          selectedBranch ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <header className="sd-repo-doc-head">
+                <div>
+                  <span className="sd-label sd-mono">{selectedBranch.name}</span>
+                  <span className="sd-muted-small" style={{ display: "block" }}>
+                    {selectedBranch.subject} · {selectedBranch.sha.slice(0, 8)}
+                  </span>
+                </div>
+                <div className="sd-pill-switch">
+                  <button
+                    type="button"
+                    className="sd-pill-switch-btn"
+                    data-active={diffMode === "unified" ? "true" : "false"}
+                    onClick={() => setDiffMode("unified")}
+                  >
+                    Unified
+                  </button>
+                  <button
+                    type="button"
+                    className="sd-pill-switch-btn"
+                    data-active={diffMode === "split" ? "true" : "false"}
+                    onClick={() => setDiffMode("split")}
+                  >
+                    Split
+                  </button>
+                </div>
+              </header>
+              {branchDiff === null ? (
+                <span className="sd-muted-small">Loading branch diff…</span>
+              ) : (
+                <DiffViewer diff={branchDiff} mode={diffMode} />
+              )}
+            </div>
+          ) : (
+            <EmptyResult empty="Select a pending branch to inspect its diff." />
+          )
+        ) : selectedCommit ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <header className="sd-repo-doc-head">
+              <div>
+                <span className="sd-label">{selectedCommit.subject}</span>
+                <span className="sd-muted-small sd-tabular" style={{ display: "block" }}>
+                  {selectedCommit.author_name} ·{" "}
+                  <span className="sd-mono">{selectedCommit.sha.slice(0, 8)}</span> ·{" "}
+                  {formatNsDateTime(selectedCommit.timestamp_ns)}
+                </span>
+              </div>
+              <div className="sd-section-actions">
+                <div className="sd-pill-switch">
+                  <button
+                    type="button"
+                    className="sd-pill-switch-btn"
+                    data-active={diffMode === "unified" ? "true" : "false"}
+                    onClick={() => setDiffMode("unified")}
+                  >
+                    Unified
+                  </button>
+                  <button
+                    type="button"
+                    className="sd-pill-switch-btn"
+                    data-active={diffMode === "split" ? "true" : "false"}
+                    onClick={() => setDiffMode("split")}
+                  >
+                    Split
+                  </button>
+                </div>
+                {selectedCommit.agent_id && (
+                  <button
+                    type="button"
+                    className="sd-mini-btn"
+                    data-tone="danger"
+                    onClick={() =>
+                      setRollbackTarget({
+                        agentId: selectedCommit.agent_id!,
+                        sha: selectedCommit.sha,
+                      })
+                    }
+                  >
+                    Restore employee workspace
+                  </button>
+                )}
+              </div>
+            </header>
+            {commitDiff === null ? (
+              <span className="sd-muted-small">Loading commit diff…</span>
+            ) : (
+              <DiffViewer diff={commitDiff} mode={diffMode} />
+            )}
+          </div>
+        ) : (
+          <EmptyResult empty="Select a commit to inspect changes." />
+        )}
       </section>
 
-      <ConsequenceConfirmDialog
-        open={confirmOpen}
-        onOpenChange={setConfirmOpen}
-        title={`Restore ${humanActorName(restoreAgentId, data.agents)} workspace?`}
-        whatChanges={`Reverts files under /repo/agents/${restoreAgentId}/ to commit ${restoreSha.slice(0, 8)} and records an audit entry.`}
-        whatStaysUntouched="CHARTER.md, shared company files, Finance ledger books, and all other employees remain completely untouched."
-        technicalDetails={[
-          { label: "Target path", value: `agents/${restoreAgentId}/` },
-          { label: "Commit SHA", value: restoreSha.trim() },
-        ]}
-        confirmLabel="Restore workspace"
-        tone="danger"
-        onConfirm={handleConfirmRestore}
-      />
+      {rollbackTarget && (
+        <ConsequenceConfirmDialog
+          open={Boolean(rollbackTarget)}
+          onOpenChange={(open) => {
+            if (!open) setRollbackTarget(null);
+          }}
+          title={`Restore /repo/agents/${rollbackTarget.agentId}/?`}
+          whatChanges={`Creates a new commit restoring ONLY /repo/agents/${rollbackTarget.agentId}/ to revision ${rollbackTarget.sha.slice(0, 8)}.`}
+          whatStaysUntouched="CHARTER.md, other employees' desks, git history, and ledger books remain completely untouched."
+          confirmLabel="Restore employee workspace"
+          tone="danger"
+          onConfirm={handleConfirmRollback}
+        />
+      )}
     </div>
   );
 }

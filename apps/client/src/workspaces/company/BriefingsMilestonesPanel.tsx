@@ -1,321 +1,160 @@
-import { useMemo, useState, type FormEvent } from "react";
-import {
-  AgentAvatar,
-  Badge,
-  Button,
-  EmptyResult,
-  Icon,
-  Inline,
-  SegmentedControl,
-  Stack,
-  Text,
-  TextField,
-} from "@openboa/yogurt";
-import type { BriefingItem, WorkItem } from "../../api/types";
+import { useMemo, useState } from "react";
+import { AgentAvatar, EmptyResult, Icon } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import {
   avatarPropsForAgent,
   cleanBriefingCopy,
-  extractRepoPaths,
-  formatNsTime,
+  formatCompactTokens,
   formatRelativeNs,
-  formatTokenCount,
   humanActorName,
   humanWorkHealth,
+  normalizeAgentId,
 } from "../../state/format";
+import { StatusDot } from "../../ui/StatusDot";
 
-type ActivityFilter = "all" | "milestones" | "handoffs" | "finance";
+type ActivityFilter = "all" | "briefings" | "milestones";
 
-interface MilestoneRow {
+interface FeedRow {
   id: string;
-  category: "milestones" | "handoffs" | "finance";
-  actorId: string | null;
-  shiftId?: string;
-  text: string;
-  timeLabel: string;
-  sortKey: number;
+  kind: "briefing" | "shift" | "ledger" | "commit";
+  agentId: string;
+  author: string;
+  title: string;
+  meta: string;
+  tone?: "success" | "warning" | "danger" | "neutral";
+  atNs: number;
+  onClick: () => void;
 }
 
-interface BriefingsMilestonesPanelProps {
-  runningAgentIds: Set<string>;
-  pendingApprovals: WorkItem[];
-}
-
-export function BriefingsMilestonesPanel({
-  runningAgentIds,
-  pendingApprovals,
-}: BriefingsMilestonesPanelProps) {
+export function BriefingsMilestonesPanel() {
   const {
-    client,
     data,
-    openEmployeeDesk,
+    pushRoute,
     openShiftTrace,
-    openRepoFile,
     setWorkspace,
-    refreshAll,
-    pushToast,
   } = useCompany();
+  const [filter, setFilter] = useState<ActivityFilter>("all");
 
-  const [activityFilter, setActivityFilter] = useState<ActivityFilter>("all");
-  const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
-  const [sendingCardId, setSendingCardId] = useState<string | null>(null);
+  const rows = useMemo<FeedRow[]>(() => {
+    const list: FeedRow[] = [];
 
-  // Server-backed executive briefings capped to 2 on Home so 2-3 Milestones sit above the fold (Q1)
-  const briefingCards = useMemo(() => data.briefings.slice(0, 2), [data.briefings]);
+    for (const b of data.briefings) {
+      const aid = normalizeAgentId(b.author_id) ?? "ceo";
+      const health = humanWorkHealth(b.health);
+      list.push({
+        id: `briefing-${b.entry_id}`,
+        kind: "briefing",
+        agentId: aid,
+        author: humanActorName(b.author_id, data.agents),
+        title: `${b.work_title} — ${cleanBriefingCopy(b.body)}`,
+        meta: health ? health.label : b.entry_kind.replace(/_/g, " "),
+        tone: health?.tone ?? "neutral",
+        atNs: b.created_at_ns,
+        onClick: () => pushRoute({ kind: "briefings", selectedId: `briefing:${b.entry_id}` }),
+      });
+    }
 
-  // Plain-language Company Milestones (zero raw "Shift" jargon in executive copy)
-  const milestones = useMemo<MilestoneRow[]>(() => {
-    const rows: MilestoneRow[] = [];
+    for (const s of data.shifts.slice(0, 6)) {
+      const aid = normalizeAgentId(s.agent_id) ?? "ceo";
+      const tokens = (s.receipt?.input_tokens ?? 0) + (s.receipt?.output_tokens ?? 0);
+      list.push({
+        id: `shift-${s.shift_id}`,
+        kind: "shift",
+        agentId: aid,
+        author: humanActorName(s.agent_id, data.agents),
+        title:
+          s.receipt?.outcome_summary ||
+          `Completed autonomous cycle (${s.session_scope ?? "standard"})`,
+        meta: tokens > 0 ? `${formatCompactTokens(tokens)} tok` : s.status,
+        tone: s.status === "failed" ? "danger" : s.status === "succeeded" ? "success" : "neutral",
+        atNs: s.finished_at_ns ?? s.started_at_ns,
+        onClick: () => openShiftTrace(s.shift_id, aid),
+      });
+    }
 
-    for (const tx of data.transactions.slice(0, 5)) {
-      rows.push({
+    for (const tx of data.transactions.slice(0, 4)) {
+      const aid = normalizeAgentId(tx.actor_id) ?? "finance";
+      list.push({
         id: `tx-${tx.tx_id}`,
-        category: "finance",
-        actorId: tx.actor_id.startsWith("agent:") ? tx.actor_id.slice(6) : null,
-        text: `${humanActorName(tx.actor_id, data.agents)} recorded "${tx.description}"`,
-        timeLabel: formatRelativeNs(tx.posted_at_ns ?? tx.created_at_ns),
-        sortKey: tx.posted_at_ns ?? tx.created_at_ns ?? 0,
+        kind: "ledger",
+        agentId: aid,
+        author: humanActorName(tx.actor_id, data.agents),
+        title: tx.description,
+        meta: "Ledger posted",
+        tone: "neutral",
+        atNs: tx.posted_at_ns ?? tx.created_at_ns ?? 0,
+        onClick: () => setWorkspace("finance"),
       });
     }
 
-    for (const sh of data.shifts.slice(0, 6)) {
-      const usage = data.usageRecords.filter((u) => u.shift_id === sh.shift_id);
-      const totalTok = usage.reduce((acc, u) => acc + u.input_tokens + u.output_tokens, 0);
-      const tokenSuffix = totalTok > 0 ? ` · ${formatTokenCount(totalTok)} tok` : "";
-      rows.push({
-        id: `sh-${sh.shift_id}`,
-        category: "milestones",
-        actorId: sh.agent_id,
-        shiftId: sh.shift_id,
-        text:
-          sh.status === "running"
-            ? `${humanActorName(sh.agent_id, data.agents)} is executing an autonomous cycle`
-            : sh.status === "failed" || sh.status === "timed_out"
-              ? `${humanActorName(sh.agent_id, data.agents)} work cycle ended with ${sh.error_code ?? sh.status}`
-              : sh.repo_after_sha
-                ? `${humanActorName(sh.agent_id, data.agents)} published update (${sh.repo_after_sha.slice(0, 7)})${tokenSuffix}`
-                : `${humanActorName(sh.agent_id, data.agents)} completed work cycle${tokenSuffix}`,
-        timeLabel: formatRelativeNs(sh.finished_at_ns ?? sh.started_at_ns),
-        sortKey: sh.finished_at_ns ?? sh.started_at_ns,
-      });
-    }
-
-    for (const item of pendingApprovals) {
-      rows.push({
-        id: `ho-${item.work_id}`,
-        category: "handoffs",
-        actorId: item.assignee_id,
-        text: `${humanActorName(item.assignee_id, data.agents)} escalated "${item.title}" for Board approval`,
-        timeLabel: "Awaiting decision",
-        sortKey: item.updated_at_ns ?? Date.now() * 1_000_000,
-      });
-    }
-
-    for (const ev of data.pulseEvents.slice(0, 5)) {
-      rows.push({
-        id: `ev-${ev.event_id}`,
-        category: ev.event_type.includes("ledger") ? "finance" : "milestones",
-        actorId: ev.actor_id?.startsWith("agent:") ? ev.actor_id.slice(6) : null,
-        text: `${humanActorName(ev.actor_id, data.agents)} · ${ev.event_type.replace(/[._]/g, " ")}`,
-        timeLabel: ev.occurred_at_ns ? formatNsTime(ev.occurred_at_ns) : "Just now",
-        sortKey: ev.occurred_at_ns ?? Date.now() * 1_000_000,
-      });
-    }
-
-    return rows.sort((a, b) => b.sortKey - a.sortKey);
-  }, [
-    data.transactions,
-    data.shifts,
-    data.usageRecords,
-    pendingApprovals,
-    data.pulseEvents,
-    data.agents,
-  ]);
-
-  const filteredMilestones = useMemo(
-    () =>
-      activityFilter === "all"
-        ? milestones.slice(0, 6)
-        : milestones.filter((m) => m.category === activityFilter).slice(0, 6),
-    [milestones, activityFilter],
-  );
-
-  const handleBriefingReply = async (e: FormEvent, card: BriefingItem) => {
-    e.preventDefault();
-    const cardId = String(card.entry_id);
-    const text = (inlineDrafts[cardId] ?? "").trim();
-    if (!client || !text) return;
-    setSendingCardId(cardId);
-    try {
-      await client.callAction("work.comment", {
-        work_id: card.work_id,
-        reply_to_entry_id: card.entry_id,
-        body: text,
-      });
-      setInlineDrafts((prev) => ({ ...prev, [cardId]: "" }));
-      pushToast(`Replied on "${card.work_title}".`);
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not post reply.");
-    } finally {
-      setSendingCardId(null);
-    }
-  };
+    return list
+      .filter((r) => {
+        if (filter === "briefings") return r.kind === "briefing";
+        if (filter === "milestones") return r.kind !== "briefing";
+        return true;
+      })
+      .sort((a, b) => b.atNs - a.atNs)
+      .slice(0, 6);
+  }, [data.agents, data.briefings, data.shifts, data.transactions, filter, openShiftTrace, pushRoute, setWorkspace]);
 
   return (
-    <>
-      {/* 2. Executive Briefings (Capped to 2 on Home for 860px Milestone visibility) */}
-      <Stack gap={12}>
-        <div className="sd-section-head">
-          <span className="sd-kicker">Executive Briefings</span>
-          <Button size="compact" emphasis="quiet" onClick={() => setWorkspace("briefings")}>
-            All briefings
-          </Button>
-        </div>
-
-        {briefingCards.length === 0 ? (
-          <div className="sd-briefing-card">
-            <EmptyResult empty="No executive briefings posted yet. Direct your Executive Lead to kick off work." />
-          </div>
-        ) : (
-          briefingCards.map((card) => {
-            const authorName = humanActorName(card.author_id, data.agents);
-            const authorId = card.author_id.startsWith("agent:")
-              ? card.author_id.slice(6)
-              : "ceo";
-            const cleanText = cleanBriefingCopy(card.body);
-            const artifacts = extractRepoPaths(`${card.body} ${(card.links ?? []).join(" ")}`);
-            const healthBadge = humanWorkHealth(card.health);
-            return (
-              <article key={card.entry_id} className="sd-briefing-card">
-                <div className="sd-briefing-head">
-                  <Inline gap={8} align="center">
-                    <AgentAvatar
-                      {...avatarPropsForAgent(authorId, data.agents)}
-                      size={24}
-                      state={runningAgentIds.has(authorId) ? "working" : "ready"}
-                    />
-                    <Text className="sd-label">{card.work_title}</Text>
-                    <Text variant="help">{authorName}</Text>
-                  </Inline>
-                  <Inline gap={6} align="center">
-                    {healthBadge && (
-                      <Badge tone={healthBadge.tone} dot={false}>
-                        {healthBadge.label}
-                      </Badge>
-                    )}
-                    <Text variant="help" className="sd-tabular">
-                      {formatNsTime(card.created_at_ns)}
-                    </Text>
-                  </Inline>
-                </div>
-
-                <Text className="sd-briefing-body">{cleanText}</Text>
-
-                {artifacts.length > 0 && (
-                  <div className="sd-artifact-chips">
-                    {artifacts.map((path) => (
-                      <Button
-                        key={path}
-                        size="compact"
-                        emphasis="soft"
-                        onClick={() => openRepoFile(path)}
-                      >
-                        <Icon name="folder" /> {path}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-
-                {card.replies.slice(-1).map((reply) => (
-                  <div key={reply.entry_id} className="sd-inline-directive-reply">
-                    <Stack gap={2}>
-                      <Inline justify="between" align="center" gap={6}>
-                        <Text variant="cap">
-                          {humanActorName(reply.author_id, data.agents)}
-                        </Text>
-                        <Text variant="help" className="sd-tabular">
-                          {formatNsTime(reply.created_at_ns)}
-                        </Text>
-                      </Inline>
-                      <Text variant="help">{cleanBriefingCopy(reply.body)}</Text>
-                    </Stack>
-                  </div>
-                ))}
-
-                <form
-                  className="sd-inline-comment-form"
-                  onSubmit={(e) => void handleBriefingReply(e, card)}
-                >
-                  <TextField
-                    label="Reply in work thread"
-                    hiddenLabel
-                    size="compact"
-                    placeholder="Reply on this update..."
-                    value={inlineDrafts[String(card.entry_id)] ?? ""}
-                    onChange={(e) =>
-                      setInlineDrafts((prev) => ({
-                        ...prev,
-                        [String(card.entry_id)]: e.target.value,
-                      }))
-                    }
-                  />
-                  <Button
-                    size="compact"
-                    emphasis="soft"
-                    type="submit"
-                    pending={sendingCardId === String(card.entry_id)}
-                    disabled={!(inlineDrafts[String(card.entry_id)] ?? "").trim()}
-                  >
-                    Reply
-                  </Button>
-                </form>
-              </article>
-            );
-          })
-        )}
-      </Stack>
-
-      {/* 3. Company Milestones (2-3 rows visible above 860px fold; zero Shift jargon) */}
-      <Stack gap={8}>
-        <div className="sd-section-head">
-          <span className="sd-kicker">Company Milestones</span>
-          <SegmentedControl
-            label="Filter milestones"
-            value={activityFilter}
-            onValueChange={(v) => setActivityFilter(v as ActivityFilter)}
-            options={[
-              { id: "all", label: "All" },
-              { id: "milestones", label: "Outcomes" },
-              { id: "handoffs", label: "Handoffs" },
-              { id: "finance", label: "Finance" },
-            ]}
-          />
-        </div>
-
-        {filteredMilestones.length === 0 ? (
-          <div className="sd-briefing-card">
-            <EmptyResult empty="No company milestones recorded in this category yet." />
-          </div>
-        ) : (
-          <div className="sd-milestone-list">
-            {filteredMilestones.map((m) => (
+    <section aria-label="Recent activity and executive briefings">
+      <div className="sd-section-head">
+        <span className="sd-section-title">Recent activity &amp; briefings</span>
+        <div className="sd-section-actions">
+          <div className="sd-pill-switch" role="group" aria-label="Activity filter">
+            {(["all", "briefings", "milestones"] as const).map((key) => (
               <button
-                key={m.id}
+                key={key}
                 type="button"
-                className="sd-milestone-row"
-                onClick={() => {
-                  if (m.shiftId) openShiftTrace(m.shiftId, m.actorId ?? undefined);
-                  else if (m.actorId) openEmployeeDesk(m.actorId);
-                }}
+                className="sd-pill-switch-btn"
+                data-active={filter === key ? "true" : "false"}
+                onClick={() => setFilter(key)}
               >
-                <Text>{m.text}</Text>
-                <span className="sd-milestone-time">{m.timeLabel}</span>
+                {key === "all" ? "All" : key === "briefings" ? "Briefings" : "Milestones"}
               </button>
             ))}
           </div>
-        )}
-      </Stack>
-    </>
+          <button
+            type="button"
+            className="sd-link-btn"
+            onClick={() => setWorkspace("briefings")}
+          >
+            <span>All briefings</span>
+            <Icon name="next" />
+          </button>
+        </div>
+      </div>
+
+      {rows.length === 0 ? (
+        <EmptyResult empty="No recent briefings or completed milestones yet." />
+      ) : (
+        <div className="sd-feed-list">
+          {rows.map((row) => {
+            const avatar = avatarPropsForAgent(row.agentId, data.agents);
+            return (
+              <button
+                key={row.id}
+                type="button"
+                className="sd-feed-row"
+                onClick={row.onClick}
+              >
+                <div className="sd-feed-row-main">
+                  <AgentAvatar agent={avatar.agent} color={avatar.color} size={22} label="" />
+                  <div className="sd-feed-text">
+                    <span className="sd-feed-author">{row.author}</span>
+                    <span className="sd-feed-summary">{row.title}</span>
+                  </div>
+                </div>
+                <div className="sd-section-actions">
+                  <StatusDot tone={row.tone ?? "neutral"} label={row.meta} />
+                  <span className="sd-feed-time sd-tabular">{formatRelativeNs(row.atNs)}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }

@@ -1,37 +1,39 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  AgentAvatar,
-  Badge,
-  Button,
-  DisclosureRow,
-  EmptyResult,
-  Heading,
-  Inline,
-  Notice,
-  RecordFacts,
-  Stack,
-  Text,
-  Trace,
-  type TraceEvent,
-} from "@openboa/yogurt";
+import { AgentAvatar, EmptyResult, Notice } from "@openboa/yogurt";
 import type { ShiftTranscript } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
   avatarPropsForAgent,
+  formatCompactTokens,
   formatMinorAmount,
   formatNsDateTime,
   formatNsTime,
-  formatTokenCount,
   humanActorName,
   humanShiftStatus,
+  normalizeAgentId,
 } from "../../state/format";
-import { UnifiedDiffViewer } from "./UnifiedDiffViewer";
+import { DiffViewer } from "../../ui/DiffViewer";
+import { SegmentedTabs } from "../../ui/SegmentedTabs";
+import { StatusDot } from "../../ui/StatusDot";
+
+interface SpanRow {
+  id: string;
+  time: string;
+  title: string;
+  resource: string;
+  outcome: string;
+  mutating: boolean;
+  flagged: boolean;
+  payload: unknown;
+}
 
 export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
   const { client, data, openEmployeeDesk, pushToast } = useCompany();
   const [transcript, setTranscript] = useState<ShiftTranscript | null>(null);
   const [diffText, setDiffText] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [spanFilter, setSpanFilter] = useState<"all" | "mutating" | "flagged">("all");
+  const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!client) return;
@@ -65,16 +67,14 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
     };
   }, [client, shiftId, pushToast]);
 
-  // Aggregate ALL usage records across the Shift (REQ-UI-07, ADR-36)
   const receipt = transcript?.receipt ?? transcript?.shift.receipt ?? null;
+
   const usageTotals = useMemo(() => {
     const rows = transcript?.usage ?? [];
     const input = receipt?.input_tokens ?? rows.reduce((sum, u) => sum + u.input_tokens, 0);
     const output = receipt?.output_tokens ?? rows.reduce((sum, u) => sum + u.output_tokens, 0);
     const cached =
       receipt?.cached_tokens ?? rows.reduce((sum, u) => sum + (u.cached_tokens ?? 0), 0);
-    const reasoning =
-      receipt?.reasoning_tokens ?? rows.reduce((sum, u) => sum + (u.reasoning_tokens ?? 0), 0);
     const peakContext =
       receipt?.peak_context_tokens ??
       rows.reduce((mx, u) => Math.max(mx, u.peak_context_tokens ?? 0), 0);
@@ -84,107 +84,131 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
       (sum, u) => sum + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
       0,
     );
-    const models = Array.from(new Set(rows.map((u) => `${u.provider}/${u.model}`)));
-    return {
-      count: rows.length,
-      requests,
-      input,
-      output,
-      cached,
-      reasoning,
-      peakContext,
-      apiCost,
-      models,
-    };
+    return { requests, input, output, cached, peakContext, apiCost };
   }, [transcript, receipt]);
 
-  const traceEvents: TraceEvent[] = useMemo(() => {
+  const spans = useMemo<SpanRow[]>(() => {
     if (!transcript) return [];
-    const evs: TraceEvent[] = [];
+    const list: SpanRow[] = [];
     if (receipt && receipt.actions.length > 0) {
       receipt.actions.forEach((act, idx) => {
-        evs.push({
-          id: `rcp-act-${idx}`,
-          index: `#${idx + 1}`,
-          title: `${act.action}${act.mutating ? " (mutating)" : ""} · ${act.outcome}`,
-          state: act.outcome === "allowed" ? "complete" : "flagged",
-          detail: [act.resource || "*", act.error_code ? `error: ${act.error_code}` : ""]
-            .filter(Boolean)
-            .join(" · "),
+        list.push({
+          id: `rcp-${idx}`,
+          time: `#${idx + 1}`,
+          title: act.action,
+          resource: act.resource || "*",
+          outcome: act.outcome,
+          mutating: act.mutating,
+          flagged: act.outcome !== "allowed",
+          payload: act,
         });
       });
     } else {
       transcript.session_entries.forEach((s, idx) => {
-        evs.push({
+        const flagged = s.kind.includes("fail") || s.kind.includes("error");
+        list.push({
           id: `sess-${idx}`,
-          index: formatNsTime(s.occurred_at_ns),
+          time: formatNsTime(s.occurred_at_ns),
           title: s.kind.replace(/_/g, " "),
-          state: s.kind.includes("fail") || s.kind.includes("error") ? "flagged" : "complete",
-          detail: JSON.stringify(s.data, null, 2),
+          resource: s.agent_id,
+          outcome: flagged ? "error" : "ok",
+          mutating: false,
+          flagged,
+          payload: s.data,
         });
       });
     }
     transcript.audit_entries.forEach((a) => {
-      evs.push({
+      list.push({
         id: a.audit_id,
-        index: formatNsTime(a.occurred_at_ns),
-        title: `${a.action} · ${a.outcome}`,
-        state: a.outcome === "allowed" ? "complete" : "flagged",
-        detail: `${a.resource} (${a.reason_code})`,
+        time: formatNsTime(a.occurred_at_ns),
+        title: a.action,
+        resource: a.resource,
+        outcome: a.outcome,
+        mutating: true,
+        flagged: a.outcome !== "allowed",
+        payload: { reason_code: a.reason_code, actor: a.actor_id, resource: a.resource },
       });
     });
-    return evs;
-  }, [transcript, receipt]);
+    return list;
+  }, [receipt, transcript]);
 
-  if (loading) return <Text variant="help">Loading work cycle trace...</Text>;
-  if (!transcript) return <EmptyResult empty="Execution trace unavailable." />;
+  const filteredSpans = useMemo(
+    () =>
+      spans.filter((sp) => {
+        if (spanFilter === "mutating") return sp.mutating;
+        if (spanFilter === "flagged") return sp.flagged;
+        return true;
+      }),
+    [spanFilter, spans],
+  );
+
+  const activeSpan =
+    filteredSpans.find((s) => s.id === selectedSpanId) ?? filteredSpans[0] ?? null;
+
+  if (loading) {
+    return (
+      <div className="sd-stage-inner">
+        <span className="sd-muted-small">Loading work cycle trace…</span>
+      </div>
+    );
+  }
+  if (!transcript) {
+    return (
+      <div className="sd-stage-inner">
+        <EmptyResult empty="Execution trace unavailable." />
+      </div>
+    );
+  }
 
   const st = humanShiftStatus(transcript.shift.status);
+  const agentId = normalizeAgentId(transcript.shift.agent_id) ?? transcript.shift.agent_id;
   const actorName = humanActorName(transcript.shift.agent_id, data.agents);
+  const cachePct =
+    usageTotals.input > 0 ? Math.round((usageTotals.cached / usageTotals.input) * 100) : 0;
 
   return (
-    <Stack gap={16}>
-      <Inline justify="between" align="center" gap={12} wrap>
-        <Inline gap={12} align="center">
+    <div className="sd-stage-inner">
+      <div className="sd-identity-hero">
+        <div className="sd-agent-identity" style={{ gap: 12 }}>
           <AgentAvatar
-            {...avatarPropsForAgent(transcript.shift.agent_id, data.agents)}
-            size={34}
+            {...avatarPropsForAgent(agentId, data.agents)}
+            size={36}
             state={transcript.shift.status === "running" ? "working" : "ready"}
+            label=""
           />
-          <Stack gap={2}>
-            <Heading level={2}>{actorName} · Execution Trace</Heading>
-            <Text variant="help" className="sd-tabular">
+          <div>
+            <div className="sd-section-actions">
+              <h1 className="sd-md-h1" style={{ margin: 0 }}>
+                {actorName} · Execution Trace
+              </h1>
+              <StatusDot tone={st.tone} label={st.label} />
+              {receipt?.no_op && <span className="sd-type-tag">NO_OP</span>}
+            </div>
+            <span className="sd-muted-small sd-tabular">
               Started {formatNsDateTime(transcript.shift.started_at_ns)}
               {transcript.shift.finished_at_ns
                 ? ` · Finished ${formatNsDateTime(transcript.shift.finished_at_ns)}`
                 : " · In progress"}
-              {receipt ? ` · scope ${receipt.session_scope} (${receipt.shift_kind})` : ""}
-            </Text>
-          </Stack>
-        </Inline>
-        <Inline gap={8} align="center">
-          {receipt?.no_op && (
-            <Badge tone="neutral" dot={false}>
-              NO_OP
-            </Badge>
-          )}
-          <Badge tone={st.tone} dot={false}>
-            {st.label}
-          </Badge>
-          <Button
-            size="compact"
-            emphasis="soft"
-            onClick={() => openEmployeeDesk(transcript.shift.agent_id)}
-          >
-            Employee desk
-          </Button>
-        </Inline>
-      </Inline>
+              {receipt ? ` · ${receipt.session_scope}` : ""}
+            </span>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          className="sd-mini-btn"
+          onClick={() => openEmployeeDesk(agentId)}
+        >
+          Open {actorName}&apos;s desk
+        </button>
+      </div>
 
       {receipt?.outcome_summary && (
-        <Notice tone="neutral" title="Shift Receipt Summary">
-          {receipt.outcome_summary}
-        </Notice>
+        <div className="sd-card-block" style={{ padding: "12px 16px" }}>
+          <span className="sd-section-title">Cycle outcome summary</span>
+          <p className="sd-md-para">{receipt.outcome_summary}</p>
+        </div>
       )}
 
       {transcript.shift.error_code && (
@@ -193,64 +217,129 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
         </Notice>
       )}
 
-      <RecordFacts
-        source={usageTotals.models.join(", ") || "No metered LLM calls"}
-        asOf={`${usageTotals.requests} LLM turn(s) · ${usageTotals.count} record(s)`}
-        facts={[
-          {
-            id: "tokens",
-            label: "Total Tokens (In / Out)",
-            value: `${formatTokenCount(usageTotals.input)} / ${formatTokenCount(usageTotals.output)}`,
-          },
-          {
-            id: "cached",
-            label: "Cached / Peak Context",
-            value: `${formatTokenCount(usageTotals.cached)} / ${formatTokenCount(usageTotals.peakContext)}`,
-          },
-          {
-            id: "cost",
-            label: "Observed AI Spend",
-            value: formatMinorAmount(usageTotals.apiCost, "USD", 6),
-          },
-          {
-            id: "commit",
-            label: "Repository Commit / Branches",
-            value:
-              receipt && receipt.branches_pushed.length > 0
-                ? receipt.branches_pushed.join(", ")
-                : transcript.shift.repo_after_sha?.slice(0, 8) ?? "No commit",
-          },
-        ]}
-      />
+      <div className="sd-kpi-strip">
+        <div className="sd-kpi-cell">
+          <span className="sd-kpi-label">LLM turns</span>
+          <span className="sd-kpi-val sd-tabular">{usageTotals.requests}</span>
+        </div>
+        <div className="sd-kpi-cell">
+          <span className="sd-kpi-label">Tokens (In / Out)</span>
+          <span className="sd-kpi-val sd-tabular">
+            {formatCompactTokens(usageTotals.input)} / {formatCompactTokens(usageTotals.output)}
+          </span>
+        </div>
+        <div className="sd-kpi-cell">
+          <span className="sd-kpi-label">Cache hit · Peak context</span>
+          <span className="sd-kpi-val sd-tabular">
+            {cachePct}% · {formatCompactTokens(usageTotals.peakContext)}
+          </span>
+        </div>
+        <div className="sd-kpi-cell">
+          <span className="sd-kpi-label">Observed spend</span>
+          <span className="sd-kpi-val sd-tabular">
+            {formatMinorAmount(usageTotals.apiCost, "USD", 6)}
+          </span>
+        </div>
+      </div>
+
+      {/* 2-Column Trace Explorer */}
+      <section className="sd-card-block" style={{ padding: 0, overflow: "hidden" }}>
+        <div
+          style={{
+            padding: "8px 14px 0",
+            borderBlockEnd: "1px solid var(--yg-border-subtle)",
+            background: "var(--yg-surface)",
+          }}
+        >
+          <SegmentedTabs
+            label="Span filter"
+            size="compact"
+            value={spanFilter}
+            onChange={setSpanFilter}
+            options={[
+              { value: "all", label: "All steps", count: spans.length },
+              {
+                value: "mutating",
+                label: "Mutating",
+                count: spans.filter((s) => s.mutating).length,
+              },
+              {
+                value: "flagged",
+                label: "Flagged",
+                count: spans.filter((s) => s.flagged).length,
+              },
+            ]}
+          />
+        </div>
+
+        {filteredSpans.length === 0 ? (
+          <div style={{ padding: 24 }}>
+            <EmptyResult empty="No execution spans recorded in this filter." />
+          </div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "320px minmax(0, 1fr)" }}>
+            <div
+              style={{
+                borderInlineEnd: "1px solid var(--yg-border-subtle)",
+                maxBlockSize: 380,
+                overflowY: "auto",
+              }}
+            >
+              {filteredSpans.map((sp) => (
+                <button
+                  key={sp.id}
+                  type="button"
+                  className="sd-inbox-item"
+                  data-selected={activeSpan?.id === sp.id ? "true" : "false"}
+                  onClick={() => setSelectedSpanId(sp.id)}
+                >
+                  <div className="sd-inbox-item-top">
+                    <StatusDot
+                      tone={sp.flagged ? "danger" : sp.mutating ? "brand" : "success"}
+                      label={sp.outcome}
+                    />
+                    <span className="sd-mono">{sp.time}</span>
+                  </div>
+                  <span className="sd-inbox-item-title sd-mono">{sp.title}</span>
+                  <span className="sd-inbox-item-sub sd-mono">{sp.resource}</span>
+                </button>
+              ))}
+            </div>
+
+            <div style={{ padding: 18, minWidth: 0 }}>
+              {activeSpan ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div className="sd-attention-top">
+                    <span className="sd-label sd-mono">{activeSpan.title}</span>
+                    <StatusDot
+                      tone={activeSpan.flagged ? "danger" : "success"}
+                      label={activeSpan.outcome}
+                    />
+                  </div>
+                  <dl className="sd-impact-dl">
+                    <dt>Resource</dt>
+                    <dd className="sd-mono">{activeSpan.resource}</dd>
+                    <dt>Mutating</dt>
+                    <dd>{activeSpan.mutating ? "Yes" : "Read-only"}</dd>
+                  </dl>
+                  <pre className="sd-code-pre" style={{ borderRadius: 8, background: "var(--yg-surface)" }}>
+                    {JSON.stringify(activeSpan.payload, null, 2)}
+                  </pre>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        )}
+      </section>
 
       {diffText && (
-        <Stack gap={8}>
-          <Text variant="cap">Repository Changes Produced</Text>
-          <UnifiedDiffViewer diff={diffText} />
-        </Stack>
+        <section>
+          <div className="sd-section-head">
+            <span className="sd-section-title">Repository changes produced</span>
+          </div>
+          <DiffViewer diff={diffText} />
+        </section>
       )}
-
-      <Stack gap={8}>
-        <Text variant="cap">Recorded Execution Steps &amp; Actions ({traceEvents.length})</Text>
-        {traceEvents.length === 0 ? (
-          <EmptyResult empty="No detailed session steps recorded for this cycle." />
-        ) : (
-          <Trace label="Execution trace" events={traceEvents} />
-        )}
-      </Stack>
-
-      <DisclosureRow label="Technical provenance">
-        <dl className="sd-impact-dl">
-          <dt>Shift ID</dt>
-          <dd className="sd-tabular">{transcript.shift.shift_id}</dd>
-          <dt>Fencing token</dt>
-          <dd className="sd-tabular">{transcript.shift.fencing_token}</dd>
-          <dt>Before SHA</dt>
-          <dd className="sd-tabular">{transcript.shift.repo_before_sha ?? "—"}</dd>
-          <dt>After SHA</dt>
-          <dd className="sd-tabular">{transcript.shift.repo_after_sha ?? "—"}</dd>
-        </dl>
-      </DisclosureRow>
-    </Stack>
+    </div>
   );
 }

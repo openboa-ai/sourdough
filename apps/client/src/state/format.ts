@@ -2,8 +2,11 @@ import type { AgentColor, AgentVariant } from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
 import type {
   AgentItem,
+  LedgerAccountItem,
   OutboxItem,
   RepoBranchItem,
+  ShiftItem,
+  TimerItem,
   WorkEntryItem,
   WorkHealth,
   WorkItem,
@@ -24,11 +27,18 @@ function avatarForAgent(agentId: string): "Kai" | "Sol" | AgentVariant {
   return FAMILY_VARIANTS[hash % FAMILY_VARIANTS.length] ?? "Kai";
 }
 
+export function normalizeAgentId(actorId?: string | null): string | null {
+  if (!actorId) return null;
+  const trimmed = actorId.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith("agent:") ? trimmed.slice("agent:".length) : trimmed;
+}
+
 export function avatarPropsForAgent(
   agentId: string,
   agents?: readonly AgentItem[],
 ): { agent: "Kai" | "Sol" | AgentVariant; color?: AgentColor } {
-  const normalized = agentId.startsWith("agent:") ? agentId.slice("agent:".length) : agentId;
+  const normalized = normalizeAgentId(agentId) ?? agentId;
   const matched = agents?.find((a) => a.agent_id === normalized);
   const pinnedType = matched?.avatar?.type?.trim();
   const pinnedColor = matched?.avatar?.color?.trim();
@@ -66,7 +76,7 @@ export function humanActorName(actorId: string | null | undefined, agents: reado
   if (actorId === "board:owner" || actorId === "board" || actorId.startsWith("board:")) {
     return "Board Chairman";
   }
-  const normalized = actorId.startsWith("agent:") ? actorId.slice("agent:".length) : actorId;
+  const normalized = normalizeAgentId(actorId) ?? actorId;
   const matched = agents.find((a) => a.agent_id === normalized);
   if (matched) return agentDisplayName(matched);
   return normalized
@@ -74,7 +84,7 @@ export function humanActorName(actorId: string | null | undefined, agents: reado
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-function isBoardActor(actorId?: string | null): boolean {
+export function isBoardActor(actorId?: string | null): boolean {
   return Boolean(actorId && (actorId === "board" || actorId.startsWith("board:")));
 }
 
@@ -121,6 +131,37 @@ export function countBoardDecisions(input: {
   return approvals + elicitations + unknownOutbox + escalations;
 }
 
+export function countActiveWork(items: readonly WorkItem[]): number {
+  return items.filter(
+    (w) =>
+      w.status === "triage" ||
+      w.status === "open" ||
+      w.status === "in_progress" ||
+      w.status === "blocked" ||
+      w.status === "needs_input" ||
+      w.status === "in_review",
+  ).length;
+}
+
+export function findOperatingCashAccount(
+  accounts: readonly LedgerAccountItem[],
+  preferredCurrency?: string,
+): LedgerAccountItem | null {
+  const byPreferred = (pred: (a: LedgerAccountItem) => boolean) =>
+    (preferredCurrency
+      ? accounts.find((a) => pred(a) && a.currency === preferredCurrency)
+      : undefined) ?? accounts.find(pred);
+
+  return (
+    byPreferred((a) => a.code.startsWith("asset:cash")) ??
+    byPreferred(
+      (a) =>
+        a.account_type === "asset" && /\bcash\b|\btreasury\b|\bchecking\b/i.test(a.name),
+    ) ??
+    null
+  );
+}
+
 export function formatDeliverableChip(rawLink: string): string {
   const clean = rawLink.replace(/^(?:branch|path|file|commit):/i, "").trim();
   if (clean.length <= 28 || !clean.includes("/")) return clean;
@@ -132,6 +173,23 @@ export function formatDeliverableChip(rawLink: string): string {
   return base.length <= 28 ? `…/${base}` : `…/${base.slice(0, 25)}…`;
 }
 
+export function extractWorkBranch(item: WorkItem): string | null {
+  const branchLink = (item.links ?? []).find(
+    (l) => l.startsWith("branch:") || l.startsWith("work/"),
+  );
+  if (!branchLink) return null;
+  return branchLink.replace(/^branch:/, "");
+}
+
+export function extractWorkFiles(item: WorkItem): string[] {
+  const explicit = (item.links ?? [])
+    .filter((l) => !l.startsWith("branch:") && !l.startsWith("work/") && !l.startsWith("http"))
+    .map((l) => l.replace(/^(?:path|file):/i, "").trim())
+    .filter(Boolean);
+  if (explicit.length > 0) return explicit;
+  return extractRepoPaths(item.description ?? "");
+}
+
 export function activeAgentsOnly(agents: readonly AgentItem[]): AgentItem[] {
   return agents.filter((a) => a.status !== "retired");
 }
@@ -141,6 +199,17 @@ export function cleanBriefingCopy(raw: string): string {
     .replace(/^(?:@[a-z0-9_-]+\s+)+/i, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function humanConfigHeading(raw: string): string {
+  const cleaned = raw
+    .replace(/(?:Config|Settings|Schema)$/i, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .trim();
+  if (!cleaned) return raw;
+  if (/^repo$/i.test(cleaned)) return "Repository";
+  return cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
 export function humanWorkStatus(status: WorkItem["status"]): {
@@ -229,18 +298,241 @@ export function humanCron(cronExpr?: string | null): string {
   if (parts.length !== 5) return cronExpr;
   const [min, hour, dom, mon, dow] = parts;
   const pad = (v: string) => v.padStart(2, "0");
-  if (dom === "*" && mon === "*" && dow === "*" && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
-    return `Every day at ${pad(hour)}:${pad(min)}`;
+
+  // Every N minutes
+  if (min.startsWith("*/") && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+    const n = Number(min.slice(2));
+    if (Number.isFinite(n) && n > 0) return n === 1 ? "Every minute" : `Every ${n}m`;
   }
+  // Every N hours (optionally at specific minute, e.g. "22 */4 * * *")
+  if (hour.startsWith("*/") && dom === "*" && mon === "*" && dow === "*") {
+    const h = Number(hour.slice(2));
+    if (Number.isFinite(h) && h > 0) {
+      if (min === "0" || min === "00" || min === "*") return h === 1 ? "Hourly" : `Every ${h}h`;
+      if (/^\d+$/.test(min)) return `Every ${h}h at :${pad(min)}`;
+    }
+  }
+  // Hourly at fixed minute
+  if (hour === "*" && dom === "*" && mon === "*" && dow === "*" && /^\d+$/.test(min)) {
+    return min === "0" || min === "00" ? "Hourly" : `Hourly at :${pad(min)}`;
+  }
+  // Daily at HH:MM
+  if (dom === "*" && mon === "*" && dow === "*" && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
+    return `Daily at ${pad(hour)}:${pad(min)}`;
+  }
+  // Weekdays at HH:MM
+  if (
+    dom === "*" &&
+    mon === "*" &&
+    (dow === "1-5" || dow.toLowerCase() === "mon-fri") &&
+    /^\d+$/.test(hour) &&
+    /^\d+$/.test(min)
+  ) {
+    return `Weekdays at ${pad(hour)}:${pad(min)}`;
+  }
+  // Weekly on specific day
   const days = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"];
   if (dom === "*" && mon === "*" && /^\d+$/.test(dow) && /^\d+$/.test(hour) && /^\d+$/.test(min)) {
     const dayLabel = days[Number(dow) % 7] ?? `Day ${dow}`;
     return `${dayLabel} at ${pad(hour)}:${pad(min)}`;
   }
-  if (min.startsWith("*/") && hour === "*") {
-    return `Every ${min.slice(2)} minutes`;
-  }
   return cronExpr;
+}
+
+export function formatFutureRelativeNs(ns?: number | null): string | null {
+  if (!ns || !Number.isFinite(ns)) return null;
+  const diffSec = Math.floor((ns / 1_000_000 - Date.now()) / 1000);
+  if (diffSec <= 0) return "due now";
+  if (diffSec < 60) return `in ${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `in ${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hrs < 24) return remMins > 0 ? `in ${hrs}h ${remMins}m` : `in ${hrs}h`;
+  return `in ${Math.floor(hrs / 24)}d`;
+}
+
+export type EmployeeStatusTone = "success" | "warning" | "danger" | "brand" | "neutral";
+
+export interface DerivedEmployeeSummary {
+  statusLabel: string;
+  statusTone: EmployeeStatusTone;
+  avatarState: "ready" | "thinking" | "working" | "waiting" | "blocked" | "done";
+  priorityRank: number;
+  focusWork: WorkItem | null;
+  focusTitle: string;
+  directionLabel: string | null;
+  artifactSummary: string | null;
+  counterpartId: string | null;
+}
+
+export function deriveEmployeeSummary(input: {
+  agent: AgentItem;
+  allAgents: readonly AgentItem[];
+  workItems: readonly WorkItem[];
+  shifts: readonly ShiftItem[];
+  timers: readonly TimerItem[];
+  activePauses: readonly string[];
+}): DerivedEmployeeSummary {
+  const { agent, allAgents, workItems, shifts, timers, activePauses } = input;
+  const isPaused =
+    activePauses.includes("company:all") || activePauses.includes(`agent:${agent.agent_id}`);
+
+  const ownedWork = workItems.filter(
+    (w) => normalizeAgentId(w.assignee_id) === agent.agent_id && w.status !== "done" && w.status !== "cancelled",
+  );
+  const boardElicitWork = ownedWork.find(
+    (w) => hasBoardOpenElicitation(w) || w.status === "needs_input",
+  );
+  const boardApprovalWork = ownedWork.find((w) => isBoardEscalatedWork(w, allAgents));
+  const peerReviewWork = ownedWork.find((w) => isInternalPeerReview(w, allAgents));
+  const blockedWork = ownedWork.find((w) => w.status === "blocked");
+  const activeWork =
+    ownedWork.find((w) => w.status === "in_progress") ??
+    ownedWork.find((w) => w.status === "open") ??
+    ownedWork[0] ??
+    null;
+
+  const agentShifts = shifts.filter((s) => normalizeAgentId(s.agent_id) === agent.agent_id);
+  const runningShift = agentShifts.find((s) => s.status === "running") ?? null;
+  const latestShift = agentShifts[0] ?? null;
+  const latestFailed = latestShift && (latestShift.status === "failed" || latestShift.status === "timed_out");
+
+  const nextTimer =
+    timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id && t.status === "active") ??
+    timers.find((t) => normalizeAgentId(t.agent_id) === agent.agent_id) ??
+    null;
+
+  const summarizeArtifacts = (w: WorkItem | null): string | null => {
+    if (!w) return null;
+    const files = extractWorkFiles(w);
+    if (files.length === 1) return formatDeliverableChip(files[0]);
+    if (files.length > 1) return `${formatDeliverableChip(files[0])}, +${files.length - 1}`;
+    return null;
+  };
+
+  // Counterpart normalization (handles both "agent:ceo" and bare "ceo")
+  const resolveCounterpart = (reviewerId?: string | null): string | null => {
+    const norm = normalizeAgentId(reviewerId);
+    if (!norm || norm === agent.agent_id || isBoardActor(reviewerId)) return null;
+    return allAgents.some((a) => a.agent_id === norm) ? norm : null;
+  };
+
+  // 1. Paused
+  if (isPaused) {
+    return {
+      statusLabel: "Paused",
+      statusTone: "neutral",
+      avatarState: "ready",
+      priorityRank: 2,
+      focusWork: activeWork,
+      focusTitle: activeWork?.title ?? "Autonomous execution paused",
+      directionLabel: null,
+      artifactSummary: summarizeArtifacts(activeWork),
+      counterpartId: null,
+    };
+  }
+
+  // 2. Blocked / Failed
+  if (blockedWork || latestFailed) {
+    return {
+      statusLabel: blockedWork ? "Blocked" : "Cycle failed",
+      statusTone: "danger",
+      avatarState: "blocked",
+      priorityRank: 0,
+      focusWork: blockedWork ?? activeWork,
+      focusTitle:
+        blockedWork?.title ??
+        latestShift?.receipt?.outcome_summary ??
+        `Last cycle failed (${latestShift?.error_code ?? "error"})`,
+      directionLabel: blockedWork ? "Requires unblock" : "Inspect failed cycle",
+      artifactSummary: summarizeArtifacts(blockedWork ?? activeWork),
+      counterpartId: null,
+    };
+  }
+
+  // 3. Needs Board Input / Elicitation (Fixes Gari missing needs_input!)
+  if (boardElicitWork) {
+    return {
+      statusLabel: "Needs your input",
+      statusTone: "warning",
+      avatarState: "waiting",
+      priorityRank: 1,
+      focusWork: boardElicitWork,
+      focusTitle: boardElicitWork.title,
+      directionLabel: "Asked Board Chairman",
+      artifactSummary: summarizeArtifacts(boardElicitWork),
+      counterpartId: null,
+    };
+  }
+
+  // 4. Awaiting Board Approval (Single-truth status — no conflicting Ready badge!)
+  if (boardApprovalWork) {
+    return {
+      statusLabel: "Awaiting approval",
+      statusTone: "warning",
+      avatarState: "waiting",
+      priorityRank: 1,
+      focusWork: boardApprovalWork,
+      focusTitle: boardApprovalWork.title,
+      directionLabel: "Handed off → Board",
+      artifactSummary: summarizeArtifacts(boardApprovalWork),
+      counterpartId: null,
+    };
+  }
+
+  // 5. Actively Working
+  if (runningShift) {
+    const runningWork =
+      (runningShift.work_id
+        ? workItems.find((w) => w.work_id === runningShift.work_id)
+        : null) ?? activeWork;
+    return {
+      statusLabel: "Working",
+      statusTone: "brand",
+      avatarState: "working",
+      priorityRank: 3,
+      focusWork: runningWork,
+      focusTitle: runningWork?.title ?? runningShift.session_scope ?? "Running autonomous cycle",
+      directionLabel: "Active cycle",
+      artifactSummary: summarizeArtifacts(runningWork),
+      counterpartId: null,
+    };
+  }
+
+  // 6. Internal Peer Review
+  if (peerReviewWork) {
+    const counterpartId = resolveCounterpart(peerReviewWork.reviewer_id);
+    const reviewerName = humanActorName(peerReviewWork.reviewer_id, allAgents);
+    return {
+      statusLabel: "In peer review",
+      statusTone: "neutral",
+      avatarState: "thinking",
+      priorityRank: 4,
+      focusWork: peerReviewWork,
+      focusTitle: peerReviewWork.title,
+      directionLabel: `Review → ${reviewerName}`,
+      artifactSummary: summarizeArtifacts(peerReviewWork),
+      counterpartId,
+    };
+  }
+
+  // 7. Scheduled / Ready
+  const cadence = nextTimer ? humanCron(nextTimer.cron_expr) : null;
+  const dueRel = nextTimer?.due_at_ns ? formatFutureRelativeNs(nextTimer.due_at_ns) : null;
+  return {
+    statusLabel: cadence ? `Scheduled · ${cadence}` : "Ready",
+    statusTone: "success",
+    avatarState: "ready",
+    priorityRank: 5,
+    focusWork: activeWork,
+    focusTitle:
+      activeWork?.title ??
+      (cadence ? `Standing routine (${cadence})` : agent.mission || "Standing by for next directive"),
+    directionLabel: dueRel ? `Next wake ${dueRel}` : nextTimer ? cadence : null,
+    artifactSummary: summarizeArtifacts(activeWork),
+    counterpartId: null,
+  };
 }
 
 export function formatNsTime(ns?: number | null): string {
@@ -321,10 +613,17 @@ export function formatTokenCount(count: number): string {
   return count.toLocaleString();
 }
 
+export function formatCompactTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 10_000) return `${(count / 1_000).toFixed(1)}k`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
+}
+
 export function extractRepoPaths(text: string): string[] {
   const matches = text.match(/(?:\/repo\/)?[A-Za-z0-9._/-]+\.(?:md|yaml|yml|json|py|ts|tsx|csv)/g) ?? [];
   const cleaned = matches.map((m) => (m.startsWith("/repo/") ? m.slice("/repo/".length) : m));
-  return Array.from(new Set(cleaned)).slice(0, 3);
+  return Array.from(new Set(cleaned)).slice(0, 4);
 }
 
 export function encodeUtf8Base64(text: string): string {

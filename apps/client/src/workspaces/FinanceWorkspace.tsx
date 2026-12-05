@@ -1,27 +1,20 @@
 import { useMemo, useState } from "react";
-import {
-  Badge,
-  Button,
-  DataTable,
-  EmptyResult,
-  Heading,
-  Inline,
-  Notice,
-  SegmentedControl,
-  Stack,
-  Status,
-  Text,
-  type DataColumn,
-  type DataRow,
-} from "@openboa/yogurt";
+import { AgentAvatar, EmptyResult } from "@openboa/yogurt";
 import { useCompany } from "../state/companyStore";
 import {
+  agentDisplayName,
+  agentRoleLabel,
+  avatarPropsForAgent,
+  findOperatingCashAccount,
+  formatCompactTokens,
   formatMinorAmount,
   formatNsDateTime,
-  formatTokenCount,
   humanActorName,
+  normalizeAgentId,
   splitMinorAmount,
 } from "../state/format";
+import { ComparisonBar, ShareBar } from "../ui/MiniBar";
+import { StatusDot } from "../ui/StatusDot";
 
 function HeroAmount({
   minor,
@@ -54,19 +47,18 @@ export function FinanceWorkspace() {
 
   const [selectedCurrency, setSelectedCurrency] = useState<string>("ALL");
   const activeCurrency =
-    currencies.length > 1 && selectedCurrency !== "ALL" ? selectedCurrency : currencies[0] ?? "USD";
+    currencies.length > 1 && selectedCurrency !== "ALL"
+      ? selectedCurrency
+      : currencies[0] ?? "USD";
 
   const operatingCash = useMemo(() => {
-    const cashAcct =
-      data.accounts.find(
-        (a) => a.code.startsWith("asset:cash") && a.currency === activeCurrency,
-      ) ?? data.accounts.find((a) => a.code.startsWith("asset:cash"));
+    const cashAcct = findOperatingCashAccount(data.accounts, activeCurrency);
     if (!cashAcct) return null;
     return {
       minor: cashAcct.posted_debit_minor - cashAcct.posted_credit_minor,
       currency: cashAcct.currency,
       exponent: cashAcct.minor_exponent,
-      name: cashAcct.name,
+      code: cashAcct.code,
     };
   }, [data.accounts, activeCurrency]);
 
@@ -85,8 +77,13 @@ export function FinanceWorkspace() {
   const totalApiCostMinor =
     data.usageSummary?.total_api_cost_minor ??
     apiUsageRecords.reduce((acc, r) => acc + (r.cost_minor ?? 0), 0);
-  const totalTokens =
-    (data.usageSummary?.total_input_tokens ?? 0) + (data.usageSummary?.total_output_tokens ?? 0);
+  const totalInput =
+    data.usageSummary?.total_input_tokens ??
+    data.usageRecords.reduce((acc, r) => acc + r.input_tokens, 0);
+  const totalOutput =
+    data.usageSummary?.total_output_tokens ??
+    data.usageRecords.reduce((acc, r) => acc + r.output_tokens, 0);
+  const totalTokens = totalInput + totalOutput;
   const totalRequests =
     data.usageSummary?.total_request_count ??
     data.usageRecords.reduce((acc, r) => acc + (r.request_count ?? 1), 0);
@@ -95,9 +92,7 @@ export function FinanceWorkspace() {
     data.usageRecords.reduce((acc, r) => acc + (r.cached_tokens ?? 0), 0);
   const cacheHitPct = Math.round(
     (data.usageSummary?.cache_hit_ratio ??
-      ((data.usageSummary?.total_input_tokens ?? 0) > 0
-        ? totalCachedTokens / (data.usageSummary?.total_input_tokens ?? 1)
-        : 0)) * 100,
+      (totalInput > 0 ? totalCachedTokens / totalInput : 0)) * 100,
   );
   const maxPeakContext =
     data.usageSummary?.max_peak_context_tokens ??
@@ -107,7 +102,6 @@ export function FinanceWorkspace() {
     0,
   );
 
-  // Observed 24h burn-rate & per-employee AI spend telemetry (REQ-FIN-04 compliant: post-hoc only)
   const burn24hMinor = useMemo(() => {
     const cutoffNs = (Date.now() - 24 * 60 * 60 * 1000) * 1_000_000;
     return apiUsageRecords
@@ -115,325 +109,382 @@ export function FinanceWorkspace() {
       .reduce((sum, r) => sum + (r.cost_minor ?? 0), 0);
   }, [apiUsageRecords]);
 
+  const modelBreakdown = useMemo(() => {
+    const map = new Map<string, { label: string; tokens: number; turns: number }>();
+    for (const r of data.usageRecords) {
+      const key = `${r.provider}/${r.model}`;
+      const cur = map.get(key) ?? { label: key, tokens: 0, turns: 0 };
+      cur.tokens += r.input_tokens + r.output_tokens;
+      cur.turns += r.request_count ?? 1;
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.tokens - a.tokens);
+  }, [data.usageRecords]);
+
   const spendByEmployee = useMemo(() => {
     const serverRows = data.usageSummary?.by_agent;
     if (serverRows && serverRows.length > 0) {
       return [...serverRows]
         .map((r) => ({
-          agentId: r.agent_id,
+          agentId: normalizeAgentId(r.agent_id) ?? r.agent_id,
           requests: r.request_count,
-          input: r.input_tokens,
-          output: r.output_tokens,
-          cached: r.cached_tokens,
+          tokens: r.input_tokens + r.output_tokens,
           peakContext: r.max_peak_context_tokens,
           cacheHitPct: Math.round(r.cache_hit_ratio * 100),
           apiMinor: r.api_cost_minor,
         }))
-        .sort((a, b) => b.apiMinor - a.apiMinor || b.input + b.output - (a.input + a.output));
+        .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
     }
     const byAgent = new Map<
       string,
-      {
-        agentId: string;
-        requests: number;
-        input: number;
-        output: number;
-        cached: number;
-        peakContext: number;
-        cacheHitPct: number;
-        apiMinor: number;
-      }
+      { requests: number; input: number; output: number; cached: number; peakContext: number; apiMinor: number }
     >();
-    for (const rec of data.usageRecords) {
-      const aid = rec.agent_id || "unknown";
+    for (const r of data.usageRecords) {
+      const aid = normalizeAgentId(r.agent_id) ?? "unassigned";
       const cur = byAgent.get(aid) ?? {
-        agentId: aid,
         requests: 0,
         input: 0,
         output: 0,
         cached: 0,
         peakContext: 0,
-        cacheHitPct: 0,
         apiMinor: 0,
       };
-      cur.requests += rec.request_count ?? 1;
-      cur.input += rec.input_tokens;
-      cur.output += rec.output_tokens;
-      cur.cached += rec.cached_tokens ?? 0;
-      cur.peakContext = Math.max(cur.peakContext, rec.peak_context_tokens ?? 0);
-      cur.cacheHitPct = cur.input > 0 ? Math.round((cur.cached / cur.input) * 100) : 0;
-      if (rec.billing_mode === "api_usage") {
-        cur.apiMinor += rec.cost_minor ?? 0;
-      }
+      cur.requests += r.request_count ?? 1;
+      cur.input += r.input_tokens;
+      cur.output += r.output_tokens;
+      cur.cached += r.cached_tokens ?? 0;
+      cur.peakContext = Math.max(cur.peakContext, r.peak_context_tokens ?? 0);
+      if (r.billing_mode === "api_usage") cur.apiMinor += r.cost_minor ?? 0;
       byAgent.set(aid, cur);
     }
-    return Array.from(byAgent.values()).sort(
-      (a, b) => b.apiMinor - a.apiMinor || b.input + b.output - (a.input + a.output),
+    return Array.from(byAgent.entries())
+      .map(([agentId, v]) => ({
+        agentId,
+        requests: v.requests,
+        tokens: v.input + v.output,
+        peakContext: v.peakContext,
+        cacheHitPct: v.input > 0 ? Math.round((v.cached / v.input) * 100) : 0,
+        apiMinor: v.apiMinor,
+      }))
+      .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
+  }, [data.usageRecords, data.usageSummary]);
+
+  const totalEmpTokens = spendByEmployee.reduce((s, r) => s + r.tokens, 0);
+
+  const visibleTrialRows = useMemo(() => {
+    const rows = data.trialBalance?.rows ?? [];
+    if (selectedCurrency === "ALL" || currencies.length <= 1) return rows;
+    return rows.filter((r) => r.currency === selectedCurrency);
+  }, [currencies.length, data.trialBalance, selectedCurrency]);
+
+  const totalsEntries = useMemo(() => {
+    const raw = data.trialBalance?.totals_by_currency ?? {};
+    return Object.entries(raw).filter(
+      ([cur]) => selectedCurrency === "ALL" || currencies.length <= 1 || cur === selectedCurrency,
     );
-  }, [data.usageSummary, data.usageRecords]);
-
-  const visibleTbRows = useMemo(() => {
-    const all = data.trialBalance?.rows ?? [];
-    if (currencies.length <= 1 || selectedCurrency === "ALL") return all;
-    return all.filter((r) => r.currency === selectedCurrency);
-  }, [data.trialBalance, currencies.length, selectedCurrency]);
-
-  const tbColumns: DataColumn[] = [
-    { id: "name", label: "Account" },
-    { id: "code", label: "Code" },
-    { id: "type", label: "Type" },
-    { id: "debit", label: "Debit", numeric: true },
-    { id: "credit", label: "Credit", numeric: true },
-  ];
-
-  const tbRows: DataRow[] = visibleTbRows.map((r) => {
-    const dParts = splitMinorAmount(r.posted_debit_minor, r.currency, 6);
-    const cParts = splitMinorAmount(r.posted_credit_minor, r.currency, 6);
-    return {
-      id: `${r.code}:${r.currency}`,
-      cells: {
-        name: r.name,
-        code: <Text variant="help">{r.code}</Text>,
-        type: (
-          <Badge tone="neutral" dot={false}>
-            {r.account_type}
-          </Badge>
-        ),
-        debit: (
-          <span className="sd-num-cell">
-            {dParts.currency} {dParts.whole}
-            <span className="sd-amount-dec">{dParts.decimals}</span>
-          </span>
-        ),
-        credit: (
-          <span className="sd-num-cell">
-            {cParts.currency} {cParts.whole}
-            <span className="sd-amount-dec">{cParts.decimals}</span>
-          </span>
-        ),
-      },
-    };
-  });
-
-  const spendColumns: DataColumn[] = [
-    { id: "employee", label: "Employee" },
-    { id: "requests", label: "LLM Turns", numeric: true },
-    { id: "tokens", label: "Tokens", numeric: true },
-    { id: "cache", label: "Cache Hit", numeric: true },
-    { id: "peak", label: "Peak Context", numeric: true },
-    { id: "spend", label: "Observed API Spend", numeric: true },
-    { id: "share", label: "Token Share", numeric: true },
-  ];
-
-  const spendRows: DataRow[] = spendByEmployee.map((row) => {
-    const parts = splitMinorAmount(row.apiMinor, "USD", 6);
-    const rowTokens = row.input + row.output;
-    const pct = totalTokens > 0 ? Math.round((rowTokens / totalTokens) * 100) : 0;
-    return {
-      id: row.agentId,
-      cells: {
-        employee: (
-          <Button
-            size="compact"
-            emphasis="quiet"
-            onClick={() => openEmployeeDesk(row.agentId)}
-          >
-            {humanActorName(row.agentId, data.agents)}
-          </Button>
-        ),
-        requests: <span className="sd-num-cell">{row.requests}</span>,
-        tokens: <span className="sd-num-cell">{formatTokenCount(rowTokens)}</span>,
-        cache: <span className="sd-num-cell">{row.cacheHitPct}%</span>,
-        peak: <span className="sd-num-cell">{formatTokenCount(row.peakContext)}</span>,
-        spend: (
-          <span className="sd-num-cell">
-            {parts.currency} {parts.whole}
-            <span className="sd-amount-dec">{parts.decimals}</span>
-          </span>
-        ),
-        share: <span className="sd-num-cell">{pct}%</span>,
-      },
-    };
-  });
-
-  const txColumns: DataColumn[] = [
-    { id: "time", label: "Posted" },
-    { id: "description", label: "Description" },
-    { id: "amount", label: "Amount", numeric: true },
-    { id: "actor", label: "Recorded By" },
-    { id: "provenance", label: "Source" },
-    { id: "status", label: "Status" },
-  ];
-
-  const txRows: DataRow[] = data.transactions.map((t) => {
-    const amtParts = splitMinorAmount(t.amount_minor ?? 0, t.currency ?? "USD", 6);
-    return {
-      id: t.tx_id,
-      cells: {
-        time: (
-          <span className="sd-tabular">{formatNsDateTime(t.posted_at_ns ?? t.created_at_ns)}</span>
-        ),
-        description: t.description,
-        amount: (
-          <span className="sd-num-cell">
-            {amtParts.currency} {amtParts.whole}
-            <span className="sd-amount-dec">{amtParts.decimals}</span>
-          </span>
-        ),
-        actor: humanActorName(t.actor_id, data.agents),
-        provenance: t.shift_id ? (
-          <Button size="compact" emphasis="quiet" onClick={() => openShiftTrace(t.shift_id!)}>
-            Trace
-          </Button>
-        ) : (
-          <Text variant="help">{t.source_ref}</Text>
-        ),
-        status: (
-          <Badge tone={t.status === "posted" ? "success" : "neutral"} dot={false}>
-            {t.status}
-          </Badge>
-        ),
-      },
-    };
-  });
+  }, [currencies.length, data.trialBalance, selectedCurrency]);
 
   return (
     <div className="sd-stage-inner">
-      <Stack gap={24}>
-        {currencies.length > 1 && (
-          <Inline justify="end">
-            <SegmentedControl
-              label="Currency filter"
-              value={selectedCurrency}
-              onValueChange={setSelectedCurrency}
-              options={[
-                { id: "ALL", label: "All currencies" },
-                ...currencies.map((c) => ({ id: c, label: c })),
-              ]}
-            />
-          </Inline>
-        )}
+      {currencies.length > 1 && (
+        <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
+          <span className="sd-section-title">Treasury currency</span>
+          <div className="sd-pill-switch">
+            {["ALL", ...currencies].map((cur) => (
+              <button
+                key={cur}
+                type="button"
+                className="sd-pill-switch-btn"
+                data-active={selectedCurrency === cur ? "true" : "false"}
+                onClick={() => setSelectedCurrency(cur)}
+              >
+                {cur === "ALL" ? "All currencies" : cur}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
-        {/* Editorial Hero Verdict Row */}
-        <section className="sd-verdict-grid" aria-label="Financial summary">
-          <div className="sd-verdict-cell">
-            <Text variant="help">Operating Cash</Text>
-            {operatingCash ? (
+      {/* Dynamic 4-Cell Editorial Hero Verdict Row */}
+      <section className="sd-finance-hero" aria-label="Financial summary">
+        <div className="sd-finance-hero-cell">
+          <span className="sd-kpi-label">Operating Cash</span>
+          {operatingCash ? (
+            <>
               <HeroAmount
                 minor={operatingCash.minor}
                 currency={operatingCash.currency}
                 exponent={operatingCash.exponent}
               />
-            ) : (
-              <div className="sd-hero-amount">No account</div>
-            )}
-            <Text variant="help">
-              {operatingCash ? operatingCash.name : "No cash account recorded"}
-            </Text>
-          </div>
+              <span className="sd-muted-small sd-mono">{operatingCash.code}</span>
+            </>
+          ) : (
+            <>
+              <span className="sd-kpi-val">No cash account</span>
+              <span className="sd-muted-small">Create an asset:cash ledger account</span>
+            </>
+          )}
+        </div>
 
-          <div className="sd-verdict-cell">
-            <Text variant="help">Net Income (Posted)</Text>
-            {primaryPnl ? (
+        <div className="sd-finance-hero-cell">
+          <span className="sd-kpi-label">Net Income (Posted)</span>
+          {primaryPnl ? (
+            <>
               <HeroAmount minor={primaryPnl.net_income_minor} currency={primaryPnl.currency} />
-            ) : (
-              <div className="sd-hero-amount">No entries yet</div>
-            )}
-            <Text variant="help">
-              {primaryPnl
-                ? `Revenue ${formatMinorAmount(primaryPnl.revenue_minor, primaryPnl.currency, 6)} · Expense ${formatMinorAmount(primaryPnl.expense_minor, primaryPnl.currency, 6)}`
-                : "Awaiting revenue or expense postings"}
-            </Text>
-          </div>
+              <ComparisonBar
+                positiveMinor={primaryPnl.revenue_minor}
+                negativeMinor={primaryPnl.expense_minor}
+                positiveLabel={`Rev ${formatMinorAmount(primaryPnl.revenue_minor, primaryPnl.currency, 6)}`}
+                negativeLabel={`Exp ${formatMinorAmount(primaryPnl.expense_minor, primaryPnl.currency, 6)}`}
+              />
+            </>
+          ) : (
+            <>
+              <span className="sd-kpi-val">No entries yet</span>
+              <span className="sd-muted-small">Awaiting revenue or expense postings</span>
+            </>
+          )}
+        </div>
 
-          <div className="sd-verdict-cell">
-            <Text variant="help">Variable AI Spend (Metered)</Text>
-            <HeroAmount minor={totalApiCostMinor} currency="USD" exponent={6} />
-            <Text variant="help" className="sd-tabular">
-              {formatTokenCount(totalTokens)} tok · {totalRequests} turns · {cacheHitPct}% cache
-              hit · 24h {formatMinorAmount(burn24hMinor, "USD", 6)}
-            </Text>
-          </div>
+        <div className="sd-finance-hero-cell">
+          <span className="sd-kpi-label">Observed AI Spend</span>
+          <HeroAmount minor={totalApiCostMinor} currency="USD" />
+          <span className="sd-muted-small sd-tabular">
+            {formatCompactTokens(totalTokens)} tok · {totalRequests} turns · 24h{" "}
+            {formatMinorAmount(burn24hMinor, "USD", 6)}
+          </span>
+        </div>
 
-          <div className="sd-verdict-cell">
-            <Text variant="help">Subscription Usage &amp; Peak Context</Text>
-            <div className="sd-hero-amount sd-tabular">{formatTokenCount(subTotalTokens)} tok</div>
-            <Text variant="help" className="sd-tabular">
-              {subUsageRecords.length} subscription cycle(s) · peak context{" "}
-              {formatTokenCount(maxPeakContext)} tok
-            </Text>
-          </div>
-        </section>
+        <div className="sd-finance-hero-cell">
+          {subUsageRecords.length > 0 ? (
+            <>
+              <span className="sd-kpi-label">Subscription Usage</span>
+              <span className="sd-hero-amount sd-tabular">
+                {formatCompactTokens(subTotalTokens)} tok
+              </span>
+              <span className="sd-muted-small sd-tabular">
+                {subUsageRecords.length} cycle(s) · peak {formatCompactTokens(maxPeakContext)}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="sd-kpi-label">Cache Efficiency &amp; Peak Context</span>
+              <span className="sd-hero-amount sd-tabular">{cacheHitPct}%</span>
+              <span className="sd-muted-small sd-tabular">
+                {formatCompactTokens(totalCachedTokens)} cached · peak{" "}
+                {formatCompactTokens(maxPeakContext)} tok
+              </span>
+            </>
+          )}
+        </div>
+      </section>
 
-        {totalApiCostMinor > 0 && (
-          <Notice tone="neutral" title="Metered AI spend vs. double-entry ledger">
-            Variable AI spend ({formatMinorAmount(totalApiCostMinor, "USD", 6)}) is observed
-            post-hoc from LLM proxy usage telemetry. Post an accrual or invoice entry in the
-            General Ledger to reflect it in Trial Balance expenses.
-          </Notice>
+      {/* Observed AI Spend by Employee (Single Header + AgentAvatar + Inline Share Bars) */}
+      <section>
+        <div className="sd-section-head">
+          <span className="sd-section-title">Observed AI spend by employee</span>
+          <div className="sd-file-chip-row">
+            {modelBreakdown.map((m) => (
+              <span key={m.label} className="sd-file-chip" style={{ cursor: "default" }}>
+                {m.label} · {formatCompactTokens(m.tokens)}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {spendByEmployee.length === 0 ? (
+          <EmptyResult empty="No observed LLM usage telemetry recorded yet." />
+        ) : (
+          <div className="sd-table-scroll">
+            <table className="sd-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Employee</th>
+                  <th scope="col" data-align="right">Turns</th>
+                  <th scope="col" data-align="right">Tokens</th>
+                  <th scope="col">Cache Hit</th>
+                  <th scope="col" data-align="right">Peak Context</th>
+                  <th scope="col" data-align="right">Observed API Spend</th>
+                  <th scope="col">Token Share</th>
+                </tr>
+              </thead>
+              <tbody>
+                {spendByEmployee.map((row) => {
+                  const agent = data.agents.find((a) => a.agent_id === row.agentId);
+                  const sharePct =
+                    totalEmpTokens > 0 ? Math.round((row.tokens / totalEmpTokens) * 100) : 0;
+                  return (
+                    <tr
+                      key={row.agentId}
+                      data-clickable={agent ? "true" : undefined}
+                      onClick={() => agent && openEmployeeDesk(agent.agent_id, "authority")}
+                    >
+                      <td>
+                        <div className="sd-agent-identity">
+                          {agent && (
+                            <AgentAvatar
+                              {...avatarPropsForAgent(agent.agent_id, data.agents)}
+                              size={26}
+                              label=""
+                            />
+                          )}
+                          <div className="sd-agent-title-block">
+                            <span className="sd-label">
+                              {agent ? agentDisplayName(agent) : row.agentId}
+                            </span>
+                            {agent && (
+                              <span className="sd-muted-small">{agentRoleLabel(agent)}</span>
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {row.requests}
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {row.tokens.toLocaleString()}
+                      </td>
+                      <td>
+                        <ShareBar
+                          pct={row.cacheHitPct}
+                          tone="success"
+                          label={`${row.cacheHitPct}%`}
+                        />
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {row.peakContext.toLocaleString()}
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {formatMinorAmount(row.apiMinor, "USD", 6)}
+                      </td>
+                      <td>
+                        <ShareBar pct={sharePct} tone="brand" label={`${sharePct}%`} />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
+      </section>
 
-        {/* Un-nested Editorial Section: AI Spend by Employee (Zero card-inside-card) */}
-        <section className="sd-editorial-section" aria-label="AI spend by employee">
-          <Inline justify="between" align="center" gap={12}>
-            <Stack gap={2}>
-              <Heading level={3}>Observed AI Spend by Employee</Heading>
-              <Text variant="help">
-                Post-hoc token and API spend attribution per autonomous employee.
-              </Text>
-            </Stack>
-            <Badge tone="neutral" dot={false}>
-              Observed telemetry
-            </Badge>
-          </Inline>
-          {spendRows.length === 0 ? (
-            <EmptyResult empty="No metered LLM usage recorded yet." />
-          ) : (
-            <div className="sd-table-scroll">
-              <DataTable caption="AI Spend by Employee" columns={spendColumns} rows={spendRows} />
-            </div>
+      {/* Corporate Trial Balance (Code stacked under name + Totals footer row!) */}
+      <section>
+        <div className="sd-section-head">
+          <span className="sd-section-title">Trial balance</span>
+          {data.trialBalance && (
+            <StatusDot
+              tone={data.trialBalance.balanced ? "success" : "danger"}
+              label={data.trialBalance.balanced ? "Balanced" : "Out of balance"}
+            />
           )}
-        </section>
+        </div>
 
-        {/* Un-nested Editorial Section: Trial Balance */}
-        <section className="sd-editorial-section" aria-label="Trial balance">
-          <Inline justify="between" align="center" gap={12}>
-            <Stack gap={2}>
-              <Heading level={3}>Trial Balance</Heading>
-              <Text variant="help">
-                Double-entry account balances across all posted ledger transactions.
-              </Text>
-            </Stack>
-            <Status tone={data.trialBalance?.balanced !== false ? "success" : "danger"}>
-              {data.trialBalance?.balanced !== false ? "Balanced" : "Out of balance"}
-            </Status>
-          </Inline>
-          {tbRows.length === 0 ? (
-            <EmptyResult empty="No posted ledger accounts yet." />
-          ) : (
-            <div className="sd-table-scroll">
-              <DataTable caption="Corporate Trial Balance" columns={tbColumns} rows={tbRows} />
-            </div>
-          )}
-        </section>
+        {visibleTrialRows.length === 0 ? (
+          <EmptyResult empty="No posted ledger accounts yet." />
+        ) : (
+          <div className="sd-table-scroll">
+            <table className="sd-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Account</th>
+                  <th scope="col">Type</th>
+                  <th scope="col" data-align="right">Debit</th>
+                  <th scope="col" data-align="right">Credit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleTrialRows.map((row) => (
+                  <tr key={`${row.code}-${row.currency}`}>
+                    <td>
+                      <span className="sd-label">{row.name}</span>
+                      <span className="sd-acct-subcode">{row.code}</span>
+                    </td>
+                    <td>
+                      <span className="sd-type-tag" data-type={row.account_type}>
+                        {row.account_type}
+                      </span>
+                    </td>
+                    <td className="sd-tabular" data-align="right">
+                      {formatMinorAmount(row.posted_debit_minor, row.currency, 6)}
+                    </td>
+                    <td className="sd-tabular" data-align="right">
+                      {formatMinorAmount(row.posted_credit_minor, row.currency, 6)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              {totalsEntries.length > 0 && (
+                <tfoot>
+                  {totalsEntries.map(([cur, tot]) => (
+                    <tr key={cur}>
+                      <td colSpan={2}>Total ({cur})</td>
+                      <td className="sd-tabular" data-align="right">
+                        {formatMinorAmount(tot.debit, cur, 6)}
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {formatMinorAmount(tot.credit, cur, 6)}
+                      </td>
+                    </tr>
+                  ))}
+                </tfoot>
+              )}
+            </table>
+          </div>
+        )}
+      </section>
 
-        {/* Un-nested Editorial Section: Journal History */}
-        <section className="sd-editorial-section" aria-label="Journal history">
-          <Stack gap={2}>
-            <Heading level={3}>Journal History</Heading>
-            <Text variant="help">
-              Immutable double-entry ledger records with provenance links to executing cycles.
-            </Text>
-          </Stack>
-          {txRows.length === 0 ? (
-            <EmptyResult empty="No journal entries posted yet." />
-          ) : (
-            <div className="sd-table-scroll">
-              <DataTable caption="General Ledger Journal" columns={txColumns} rows={txRows} />
-            </div>
-          )}
-        </section>
-      </Stack>
+      {/* General Ledger Journal History */}
+      <section>
+        <div className="sd-section-head">
+          <span className="sd-section-title">Journal history ({data.transactions.length})</span>
+        </div>
+
+        {data.transactions.length === 0 ? (
+          <EmptyResult empty="No posted journal entries yet." />
+        ) : (
+          <div className="sd-table-scroll">
+            <table className="sd-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Posted</th>
+                  <th scope="col">Description</th>
+                  <th scope="col">Actor</th>
+                  <th scope="col" data-align="right">Provenance</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.transactions.slice(0, 25).map((tx) => (
+                  <tr key={tx.tx_id}>
+                    <td className="sd-tabular">
+                      {formatNsDateTime(tx.posted_at_ns ?? tx.created_at_ns)}
+                    </td>
+                    <td>
+                      <span className="sd-label">{tx.description}</span>
+                      <span className="sd-acct-subcode">{tx.source_ref}</span>
+                    </td>
+                    <td>{humanActorName(tx.actor_id, data.agents)}</td>
+                    <td data-align="right">
+                      {tx.shift_id ? (
+                        <button
+                          type="button"
+                          className="sd-mini-btn"
+                          onClick={() => openShiftTrace(tx.shift_id!)}
+                        >
+                          Trace
+                        </button>
+                      ) : (
+                        <span className="sd-muted-small">{tx.status}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
