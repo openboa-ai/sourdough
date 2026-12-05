@@ -280,3 +280,6 @@ class HttpDockerClient:
             resp = client.get("/_ping")
             resp.raise_for_status()
         return True
+
+
+__all__ = ["DEFAULT_MAX_EXEC_OUTPUT_BYTES", "HttpDockerClient", "demux_docker_stream"]
