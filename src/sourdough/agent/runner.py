@@ -77,6 +77,12 @@ class ShiftRunnerHooks:
     clock: Clock | None = None
 
 
+_FATAL_EXIT_CODES = frozenset({134, 137, 139})
+_FATAL_ERROR_CODES = frozenset(
+    {"shift_timeout", "exit_134", "exit_137", "exit_139", "prepare_failed", "git_sync_error"}
+)
+
+
 def _compute_policy_sha(shift: ShiftExecutionInput) -> str:
     payload = json.dumps(
         {
@@ -89,10 +95,20 @@ def _compute_policy_sha(shift: ShiftExecutionInput) -> str:
             "memory_mb": shift.sandbox_policy.limits.memory_mb,
             "cpu_cores": shift.sandbox_policy.limits.cpu_cores,
             "pids_limit": shift.sandbox_policy.limits.pids_limit,
+            "disk_mb": shift.sandbox_policy.limits.disk_mb,
         },
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _FinalizeContext:
+    repo_before: str
+    exec_res: ExecResult
+    interrupted: bool
+    sync_conflict: str | None = None
+    destroy_sandbox: bool = False
 
 
 class AgentShiftRunner:
@@ -207,10 +223,13 @@ class AgentShiftRunner:
                         return self._finalize(
                             shift,
                             handle,
-                            repo_before,
-                            prep_res,
-                            interrupted=False,
-                            sync_conflict=sync_conflict,
+                            _FinalizeContext(
+                                repo_before=repo_before,
+                                exec_res=prep_res,
+                                interrupted=False,
+                                sync_conflict=sync_conflict,
+                                destroy_sandbox=True,
+                            ),
                         )
 
             exec_req = self._adapter.build_exec_request(
@@ -233,18 +252,37 @@ class AgentShiftRunner:
                     self._cleanup_prompt(handle, digest_path)
                 if shift.consolidation_outcomes_digest:
                     self._cleanup_prompt(handle, outcomes_path)
-        except Exception:
+        except Exception as exc:
             with contextlib.suppress(Exception):
-                self._sandbox.release(handle, destroy=False)
+                self._sessions.append(
+                    shift.agent_id,
+                    SessionRecord(
+                        shift_id=shift.shift_id,
+                        agent_id=shift.agent_id,
+                        occurred_at_ns=self._clock.now_ns(),
+                        kind="shift_end",
+                        data={
+                            "status": "failed",
+                            "no_op": False,
+                            "session_scope": shift.session_scope,
+                            "session_tainted": True,
+                            "error": str(exc)[:400],
+                        },
+                    ),
+                )
+            with contextlib.suppress(Exception):
+                self._sandbox.release(handle, destroy=True)
             raise
 
         return self._finalize(
             shift,
             handle,
-            repo_before,
-            exec_res,
-            interrupted=cancel_ev.is_set(),
-            sync_conflict=sync_conflict,
+            _FinalizeContext(
+                repo_before=repo_before,
+                exec_res=exec_res,
+                interrupted=cancel_ev.is_set(),
+                sync_conflict=sync_conflict,
+            ),
         )
 
     def _cleanup_prompt(self, handle: SandboxHandle, prompt_path: str) -> None:
@@ -298,12 +336,13 @@ class AgentShiftRunner:
         self,
         shift: ShiftExecutionInput,
         handle: SandboxHandle,
-        repo_before: str,
-        exec_res: ExecResult,
-        *,
-        interrupted: bool,
-        sync_conflict: str | None = None,
+        ctx: _FinalizeContext,
     ) -> ShiftExecutionResult:
+        repo_before = ctx.repo_before
+        exec_res = ctx.exec_res
+        interrupted = ctx.interrupted
+        sync_conflict = ctx.sync_conflict
+        destroy_sandbox = ctx.destroy_sandbox
         parsed = self._parse_adapter_output(exec_res)
         status, error_code, repo_after, git_status, push = self._classify_outcome(
             shift,
@@ -381,5 +420,20 @@ class AgentShiftRunner:
                 },
             ),
         )
-        self._sandbox.release(handle, destroy=False)
+        should_destroy = (
+            destroy_sandbox
+            or status == "timed_out"
+            or (error_code in _FATAL_ERROR_CODES)
+            or (exec_res.exit_code in _FATAL_EXIT_CODES)
+        )
+        if not should_destroy:
+            drain_fn = getattr(self._adapter, "build_drain_request", None)
+            if callable(drain_fn):
+                with contextlib.suppress(Exception):
+                    drain_req = drain_fn(shift)
+                    if drain_req is not None:
+                        self._sandbox.start_exec(handle, drain_req).wait(
+                            timeout_seconds=drain_req.timeout_seconds
+                        )
+        self._sandbox.release(handle, destroy=should_destroy)
         return result

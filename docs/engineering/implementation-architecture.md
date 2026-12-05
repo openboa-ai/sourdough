@@ -53,7 +53,7 @@ sourdough/
 │   │   ├── sessions.py                   # Canonical JSONL SessionStore under <data_dir>/state/agents/<id>/sessions/
 │   │   ├── consolidation.py              # Guardrailed Memory Consolidation (idle skip, 200-line/16KiB cap, >50% anti-wipeout guard)
 │   │   ├── runner.py                     # ShiftRunner impl orchestrating SandboxRuntime, RepoStore, git_sync, & AgentAdapter (3-mode Steer)
-│   │   └── adapters/                     # Unified AcpAdapter (acp.py via acpx --ttl 0, zero --mcp-config, for codex/claude/gemini) + extensible AgentAdapter Protocol
+│   │   └── adapters/                     # Unified AcpAdapter (acp.py via acpx --ttl 2 + drain, zero --mcp-config, for codex/claude/gemini) + extensible AgentAdapter Protocol
 │   ├── company/                          # Tier 1C: Core Company OS (1 Instance = 1 Company; imports foundation/ + croniter ONLY)
 │   │   ├── agents.py                     # AI employee registry (agents table incl. agent_dir, mission, immutable adapter/provider, fencing_token)
 │   │   ├── access/                       # Dynamic Policy Engine (policies, policy_statements, policy_bindings, Permissions Boundary, pure evaluator)

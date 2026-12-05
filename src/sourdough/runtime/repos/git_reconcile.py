@@ -54,6 +54,29 @@ def parse_porcelain_paths(porcelain: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(paths))
 
 
+def clear_stale_index_lock(
+    runtime: SandboxRuntime,
+    handle: SandboxHandle,
+    mount: RepoMountSpec,
+    *,
+    env: dict[str, str],
+) -> None:
+    """Best-effort removal of stale .git/index.lock left behind by a killed shift process."""
+    runtime.start_exec(
+        handle,
+        ExecRequest(
+            argv=(
+                "python3",
+                "-c",
+                "import pathlib; pathlib.Path('.git/index.lock').unlink(missing_ok=True)",
+            ),
+            cwd=mount.mount_path,
+            env=env,
+            timeout_seconds=10.0,
+        ),
+    ).wait()
+
+
 def preserve_own_edits_if_dirty(
     runtime: SandboxRuntime,
     handle: SandboxHandle,
@@ -104,6 +127,8 @@ def preserve_own_edits_if_dirty(
                 "commit",
                 "-m",
                 f"chore({aid}): preserve dirty workspace before shift {sid} sync",
+                "--",
+                agent_dir,
             ),
             cwd=mount.mount_path,
             env=env,
@@ -134,6 +159,7 @@ def reconcile_clone_to_origin(
     ctx: GitSyncContext | None = None,
 ) -> None:
     """Non-destructively preserve unsaved own edits, then realign disposable clone to origin."""
+    clear_stale_index_lock(runtime, handle, mount, env=env)
     sync_ctx = ctx or GitSyncContext()
     conflict_branch = preserve_own_edits_if_dirty(
         runtime,

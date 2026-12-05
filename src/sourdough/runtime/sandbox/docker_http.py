@@ -72,6 +72,11 @@ class _HttpDockerApi:
     def __init__(self, base_url: str, *, timeout: float = 300.0) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout
+        self._exec_timeouts: dict[str, float] = {}
+
+    def set_exec_timeout(self, exec_id: str, timeout_seconds: float) -> None:
+        """Bind a dynamic per-exec HTTP read timeout derived from ExecRequest.timeout_seconds."""
+        self._exec_timeouts[exec_id] = max(30.0, timeout_seconds)
 
     def exec_create(
         self,
@@ -107,7 +112,8 @@ class _HttpDockerApi:
         stream: bool = False,
     ) -> tuple[bytes, bytes] | bytes:
         del stream
-        with httpx.Client(base_url=self._base_url, timeout=self._timeout) as client:
+        effective_timeout = self._exec_timeouts.pop(exec_id, self._timeout)
+        with httpx.Client(base_url=self._base_url, timeout=effective_timeout) as client:
             resp = client.post(
                 f"/exec/{exec_id}/start",
                 json={"Detach": False, "Tty": False},
@@ -221,6 +227,7 @@ class _HttpContainers:
         host_cfg: dict[str, Any] = {
             "NetworkMode": kwargs.get("network") or "bridge",
             "ReadonlyRootfs": bool(kwargs.get("read_only", True)),
+            "Init": bool(kwargs.get("init", False)),
             "CapDrop": list(kwargs.get("cap_drop") or []),
             "SecurityOpt": list(kwargs.get("security_opt") or []),
             "PidsLimit": kwargs.get("pids_limit"),

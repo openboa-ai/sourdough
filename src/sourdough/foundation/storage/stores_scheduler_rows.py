@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 
 import sqlalchemy as sa
@@ -15,7 +16,7 @@ from sourdough.foundation.contracts.state_models import (
     ShiftStatus,
     TimerRecord,
 )
-from sourdough.foundation.storage.schema import inbox_table, shifts_table
+from sourdough.foundation.storage.schema import agents_table, inbox_table, shifts_table
 
 
 def row_to_sub(row: RowMapping) -> EventSubscriptionRecord:
@@ -182,3 +183,102 @@ def mark_inbox_cancelled(conn: Connection, item_id: str, *, now_ns: int) -> Inbo
         .first()
     )
     return row_to_inbox(row) if row is not None else None
+
+
+def inbox_batch_bucket(topic: str, event_payload_json: str) -> tuple[str, str | None]:
+    """Classify an inbox item into an isolated session bucket (ADR-46.2).
+
+    Prevents consolidation idle-skip from dropping unrelated events and prevents
+    distinct work items from collapsing into the shared `"ops"` scope.
+    """
+    if topic == "memory.consolidation_due":
+        return ("consolidation", None)
+    try:
+        raw = json.loads(event_payload_json)
+    except json.JSONDecodeError:
+        return ("ops", None)
+    if not isinstance(raw, dict):
+        return ("ops", None)
+    inner = raw.get("payload")
+    payload = inner if isinstance(inner, dict) else raw
+    wid = payload.get("work_id") or raw.get("work_id")
+    if not isinstance(wid, str) or not wid.strip():
+        data = payload.get("data")
+        if isinstance(data, dict):
+            wid = data.get("work_id")
+    if isinstance(wid, str) and wid.strip():
+        return ("work", wid.strip())
+    return ("ops", None)
+
+
+def select_partitioned_batch(
+    candidates: Sequence[RowMapping], max_batch_size: int
+) -> list[RowMapping]:
+    """Select up to `max_batch_size` due rows matching the anchor row's scope bucket."""
+    if not candidates:
+        return []
+    limit = max(1, max_batch_size)
+    anchor = inbox_batch_bucket(
+        str(candidates[0]["topic"]), str(candidates[0]["event_payload_json"])
+    )
+    selected: list[RowMapping] = []
+    for row in candidates:
+        bucket = inbox_batch_bucket(str(row["topic"]), str(row["event_payload_json"]))
+        if bucket == anchor:
+            selected.append(row)
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def reclaim_expired_shift_leases(conn: Connection, *, now_ns: int) -> list[str]:
+    """Reclaim expired running shift leases, advance fencing tokens, and requeue inbox items."""
+    expired = list(
+        conn.execute(
+            sa.select(inbox_table.c.shift_id, inbox_table.c.agent_id)
+            .where(
+                inbox_table.c.state == "running",
+                inbox_table.c.lease_expires_at_ns.is_not(None),
+                inbox_table.c.lease_expires_at_ns <= now_ns,
+            )
+            .distinct()
+        ).all()
+    )
+    reclaimed_shifts: list[str] = []
+    for row in expired:
+        shift_id = row.shift_id
+        agent_id = row.agent_id
+        if not shift_id:
+            continue
+        conn.execute(
+            sa.update(agents_table)
+            .where(agents_table.c.agent_id == agent_id)
+            .values(fencing_token=agents_table.c.fencing_token + 1)
+        )
+        conn.execute(
+            sa.update(inbox_table)
+            .where(
+                inbox_table.c.shift_id == shift_id,
+                inbox_table.c.state.in_(["running", "batched"]),
+            )
+            .values(
+                state="queued",
+                shift_id=None,
+                fencing_token=None,
+                lease_expires_at_ns=None,
+                next_attempt_at_ns=now_ns,
+                last_error="shift_lease_expired",
+                updated_at_ns=now_ns,
+            )
+        )
+        conn.execute(
+            sa.update(shifts_table)
+            .where(shifts_table.c.shift_id == shift_id)
+            .values(
+                status="timed_out",
+                finished_at_ns=now_ns,
+                error_code="shift_lease_expired",
+            )
+        )
+        reclaimed_shifts.append(str(shift_id))
+    return reclaimed_shifts

@@ -99,7 +99,7 @@ All four Track B architectural decisions (`ADR-22`..`ADR-25`) are locked prior t
 ```mermaid
 flowchart LR
   subgraph P2["Plane 2: Isolated Sandbox (/repo, cwd=/repo/agents/<id>)"]
-    HARNESS["ACP Harness (acpx --ttl 0 -> codex | claude | gemini)\n• 0 Fixed MCP Schemas in Context\n• Native Layer 1 SKILL.md Progressive Disclosure (~320 tokens index)"]
+    HARNESS["ACP Harness (acpx --ttl 2 -> codex | claude | gemini)\n• 0 Fixed MCP Schemas in Context\n• Native Layer 1 SKILL.md Progressive Disclosure (~320 tokens index)"]
     CLI["sd CLI (Agent-First Binary · Stdlib-Only)\n• sd actions [--q] [--namespace]\n• sd describe <action>\n• sd call <action> --json|--file|--stdin [--dry-run] [--fields]\n• sd verify [--branch] [--base] [--work-id] [--post-thread] (.sourdough/checks.json)"]
     PY["sourdough_client (Stdlib Python — Native Code Mode)\n• Loops, joins, exact integer reconciliation in sandbox Python\n• Prints only concise summary -> 0 raw 50KB context pollution"]
     HARNESS --> CLI

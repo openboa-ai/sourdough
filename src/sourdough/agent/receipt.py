@@ -44,29 +44,48 @@ class ReceiptBuildInput:
     repo_changed: bool = False
 
 
-def _extract_acp_text(obj: dict[str, Any]) -> str:
+def _extract_content_text(content: Any) -> str:
+    if isinstance(content, dict) and content.get("type") == "text":
+        txt = content.get("text")
+        return txt if isinstance(txt, str) else ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                txt = item.get("text")
+                if isinstance(txt, str):
+                    parts.append(txt)
+        return "".join(parts)
+    return ""
+
+
+def _extract_acp_text(obj: dict[str, Any]) -> tuple[str, bool]:
+    """Return `(assistant_text_chunk, is_turn_boundary)` excluding thoughts, tools & errors."""
+    if obj.get("type") == "systemError" or obj.get("error") is not None:
+        return "", False
     params = obj.get("params")
     if isinstance(params, dict):
         update = params.get("update")
         if isinstance(update, dict):
-            content = update.get("content")
-            if isinstance(content, dict) and content.get("type") == "text":
-                txt = content.get("text")
-                if isinstance(txt, str):
-                    return txt
+            update_kind = update.get("sessionUpdate")
+            if isinstance(update_kind, str) and update_kind != "agent_message_chunk":
+                return "", update_kind in {"tool_call", "tool_call_update"}
+            return _extract_content_text(update.get("content")), False
     text_val = obj.get("text") or obj.get("message")
-    return text_val if isinstance(text_val, str) else ""
+    return (text_val if isinstance(text_val, str) else ""), False
 
 
 def _extract_acp_error(obj: dict[str, Any]) -> tuple[bool, str | None]:
     is_sys_err = obj.get("type") == "systemError"
-    if not is_sys_err and "error" not in obj:
-        return False, None
     err_obj = obj.get("error")
-    if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
-        return is_sys_err, err_obj["message"]
+    if err_obj is not None:
+        if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+            return True, err_obj["message"]
+        return True, str(err_obj)
+    if not is_sys_err:
+        return False, None
     msg = obj.get("message")
-    return is_sys_err, msg if isinstance(msg, str) else None
+    return True, msg if isinstance(msg, str) else "systemError"
 
 
 def _iter_json_dicts(raw_out: str) -> tuple[bool, list[dict[str, Any]]]:
@@ -91,14 +110,20 @@ def parse_acp_ndjson(stdout: bytes, stderr: bytes = b"") -> ParsedAgentOutput:
     chunks: list[str] = []
     error_msg: str | None = None
     saw_sys_err = False
+    need_sep = False
 
     for obj in objects:
         is_sys, maybe_err = _extract_acp_error(obj)
         saw_sys_err = saw_sys_err or is_sys
         if maybe_err is not None:
             error_msg = maybe_err
-        txt = _extract_acp_text(obj)
+        txt, is_boundary = _extract_acp_text(obj)
+        if is_boundary and chunks:
+            need_sep = True
         if txt:
+            if need_sep and chunks and not chunks[-1].endswith("\n") and not txt.startswith("\n"):
+                chunks.append("\n")
+            need_sep = False
             chunks.append(txt)
 
     if not parsed_any and raw_out.strip():

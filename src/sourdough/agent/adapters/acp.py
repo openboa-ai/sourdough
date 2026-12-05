@@ -1,4 +1,4 @@
-"""Unified AcpAdapter driving codex, claude, and gemini via `acpx --ttl 0` (ADR-17, ADR-18)."""
+"""Unified AcpAdapter driving codex, claude, and gemini via `acpx --ttl 2` (ADR-17, 18, 45)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,34 @@ _ACP_TARGETS: dict[str, str] = {
 }
 
 _AGENT_HOME = "/home/agent"
+_ACP_IDLE_TTL_SECONDS = "2"
+
+_DRAIN_QUEUES_PY = (
+    "import pathlib,time;"
+    "q=pathlib.Path('/home/agent/.acpx/queues');"
+    "end=time.monotonic()+3.0;"
+    "\nwhile q.is_dir() and any(q.iterdir()) and time.monotonic()<end:\n"
+    "    time.sleep(0.1)\n"
+)
+
+_CLAUDE_SYMLINK_PY = (
+    "import os,pathlib,sys;"
+    "repo=pathlib.Path(sys.argv[1]);"
+    "agent_dir=repo/sys.argv[2];"
+    "excl=repo/'.git'/'info'/'exclude';"
+    "excl.parent.mkdir(parents=True,exist_ok=True);"
+    "existing=excl.read_text(encoding='utf-8') if excl.exists() else '';"
+    "sep='\\n' if existing and not existing.endswith('\\n') else '';"
+    "excl.write_text(existing+sep+'.claude/\\n',encoding='utf-8') "
+    "if '.claude/' not in existing.splitlines() else None;"
+    "pairs=[(repo/'.claude'/'skills',repo/'.agents'/'skills'),"
+    "(agent_dir/'.claude'/'skills',pathlib.Path('.agents/skills'))];"
+    "[("
+    "dst.parent.mkdir(parents=True,exist_ok=True),"
+    "(dst.unlink() if dst.is_symlink() else None),"
+    "(os.symlink(str(src),str(dst)) if not dst.exists() else None)"
+    ") for dst,src in pairs]"
+)
 
 
 def _render_codex_config_toml(shift: ShiftExecutionInput) -> bytes:
@@ -41,7 +69,7 @@ def _render_codex_config_toml(shift: ShiftExecutionInput) -> bytes:
 
 
 class AcpAdapter:
-    """Single Phase 1 ACP harness adapter (`acpx --ttl 0 --format json`, zero Plane 2 MCP)."""
+    """Single Phase 1 ACP harness adapter (`acpx --ttl 2 --format json`, zero Plane 2 MCP)."""
 
     adapter_name = "acp"
 
@@ -65,12 +93,11 @@ class AcpAdapter:
             files[f"{_AGENT_HOME}/.codex/config.toml"] = _render_codex_config_toml(shift)
             skill_root = f"{_AGENT_HOME}/.codex/skills"
         elif shift.provider == "anthropic_claude":
-            files["/tmp/sourdough/system.md"] = system_md
             skill_root = f"{_AGENT_HOME}/.claude/skills"
         elif shift.provider == "google_gemini":
             files[f"{_AGENT_HOME}/.gemini/GEMINI.md"] = system_md
             files[f"{_AGENT_HOME}/.gemini/settings.json"] = json.dumps(
-                {"context": {"fileName": ["AGENTS.md"]}, "memory": {"enabled": False}},
+                {"context": {"fileName": ["GEMINI.md", "AGENTS.md"]}, "memory": {"enabled": False}},
                 sort_keys=True,
             ).encode("utf-8")
             skill_root = f"{_AGENT_HOME}/.gemini/skills"
@@ -123,7 +150,8 @@ class AcpAdapter:
     ) -> tuple[ExecRequest, ...]:
         """Create (`sessions new`) or resume (`sessions ensure`) scoped ACP session."""
         target = self._acp_target(shift.provider)
-        cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
+        agent_dir = shift.repo_mount.agent_dir.strip("/")
+        cwd = posixpath.join(shift.repo_mount.mount_path, agent_dir)
         env = self._provider_env(shift)
         scope = shift.session_scope or "main"
         action = "new" if (shift.reset_session or not warm_sandbox) else "ensure"
@@ -132,7 +160,7 @@ class AcpAdapter:
                 argv=(
                     "acpx",
                     "--ttl",
-                    "0",
+                    _ACP_IDLE_TTL_SECONDS,
                     "--approve-all",
                     "--model",
                     shift.model,
@@ -155,7 +183,7 @@ class AcpAdapter:
                     argv=(
                         "acpx",
                         "--ttl",
-                        "0",
+                        _ACP_IDLE_TTL_SECONDS,
                         "--approve-all",
                         target,
                         "set-mode",
@@ -168,6 +196,21 @@ class AcpAdapter:
                     timeout_seconds=15.0,
                 )
             )
+        elif shift.provider == "anthropic_claude":
+            reqs.append(
+                ExecRequest(
+                    argv=(
+                        "python3",
+                        "-c",
+                        _CLAUDE_SYMLINK_PY,
+                        shift.repo_mount.mount_path,
+                        agent_dir,
+                    ),
+                    cwd=shift.repo_mount.mount_path,
+                    env=env,
+                    timeout_seconds=10.0,
+                )
+            )
         return tuple(reqs)
 
     def build_exec_request(
@@ -177,7 +220,7 @@ class AcpAdapter:
         prompt_path: str,
         warm_sandbox: bool,
     ) -> ExecRequest:
-        """Build explicit-argv no-stdin `acpx --ttl 0` invocation (zero --mcp-config)."""
+        """Build explicit-argv no-stdin `acpx --ttl 2` invocation (zero --mcp-config)."""
         del warm_sandbox
         target = self._acp_target(shift.provider)
         cwd = posixpath.join(shift.repo_mount.mount_path, shift.repo_mount.agent_dir.strip("/"))
@@ -185,7 +228,7 @@ class AcpAdapter:
         argv: list[str] = [
             "acpx",
             "--ttl",
-            "0",
+            _ACP_IDLE_TTL_SECONDS,
             "--approve-all",
             "--format",
             "json",
@@ -200,6 +243,15 @@ class AcpAdapter:
             cwd=cwd,
             env=self._provider_env(shift),
             timeout_seconds=shift.shift_timeout_seconds,
+        )
+
+    def build_drain_request(self, shift: ShiftExecutionInput) -> ExecRequest:
+        """Wait briefly for `--ttl 2` queue owner to flush session snapshot & exit before reuse."""
+        return ExecRequest(
+            argv=("python3", "-c", _DRAIN_QUEUES_PY),
+            cwd=shift.repo_mount.mount_path,
+            env={},
+            timeout_seconds=5.0,
         )
 
     def build_cancel_request(self, shift: ShiftExecutionInput) -> ExecRequest:

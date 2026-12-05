@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import importlib
 import threading
 import time
@@ -10,13 +11,13 @@ from typing import Any
 
 from sourdough.foundation.contracts.sandbox import (
     ExecRequest,
-    ExecResult,
     ReconcileReport,
     SandboxCapabilities,
     SandboxHandle,
     SandboxSpec,
 )
 from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.runtime.sandbox.docker_exec import DockerExecHandle
 from sourdough.runtime.sandbox.docker_http import HttpDockerClient
 
 _AGENT_UID = 1000
@@ -33,82 +34,6 @@ _WRITE_CHUNK_PY = (
     "os.chmod(tmp,0o600);"
     "(os.replace(tmp,p) if sys.argv[4]=='1' else None)"
 )
-
-
-class _DockerExecHandle:
-    """Handle wrapping a Docker API exec instance with real process-group kill semantics."""
-
-    def __init__(self, client: Any, container: Any, exec_id: str, timeout_seconds: float) -> None:
-        self._client = client
-        self._container = container
-        self.exec_id = exec_id
-        self._timeout = timeout_seconds
-        self._cancelled = threading.Event()
-        self._done = threading.Event()
-        self._stdout = b""
-        self._stderr = b""
-        self._exit_code = -1
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def _run(self) -> None:
-        try:
-            output = self._client.api.exec_start(self.exec_id, demux=True, stream=False)
-            if isinstance(output, tuple) and len(output) == 2:
-                self._stdout = output[0] or b""
-                self._stderr = output[1] or b""
-            elif isinstance(output, bytes):
-                self._stdout = output
-            inspect = self._client.api.exec_inspect(self.exec_id)
-            self._exit_code = int(inspect.get("ExitCode", 0))
-        except Exception as exc:
-            self._stderr = f"docker exec error: {exc}".encode()
-            self._exit_code = 137 if self._cancelled.is_set() else 1
-        finally:
-            self._done.set()
-
-    def kill(self) -> None:
-        """Terminate the running process group inside the container (REQ-SBX-05)."""
-        self._cancelled.set()
-        try:
-            inspect = self._client.api.exec_inspect(self.exec_id)
-            pid = inspect.get("Pid")
-            if isinstance(pid, int) and pid > 1:
-                kill_cmd = (
-                    f"kill -TERM -{pid} 2>/dev/null; "
-                    f"kill -KILL -{pid} 2>/dev/null || kill -KILL {pid} 2>/dev/null || true"
-                )
-                self._container.exec_run(["/bin/sh", "-c", kill_cmd])
-        except Exception:
-            return
-
-    def wait(
-        self,
-        *,
-        cancel_event: threading.Event | None = None,
-        timeout_seconds: float | None = None,
-    ) -> ExecResult:
-        started = time.monotonic()
-        deadline = started + (self._timeout if timeout_seconds is None else timeout_seconds)
-        timed_out = False
-        while not self._done.wait(timeout=0.05):
-            if cancel_event is not None and cancel_event.is_set():
-                self.kill()
-                break
-            if time.monotonic() >= deadline:
-                timed_out = True
-                self.kill()
-                break
-        self._done.wait(timeout=2.0)
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        return ExecResult(
-            exit_code=self._exit_code,
-            stdout=self._stdout,
-            stderr=self._stderr,
-            timed_out=timed_out,
-            cancelled=self._cancelled.is_set() and not timed_out,
-            duration_ms=elapsed_ms,
-        )
 
 
 class DockerSandboxRuntime:
@@ -128,6 +53,9 @@ class DockerSandboxRuntime:
         self._socket_proxy_url = socket_proxy_url
         self._network_name = network_name
         self._injected_client = client
+        self._idle_lock = threading.Lock()
+        self._idle_since: dict[str, tuple[float, int]] = {}
+        self._idle_timeouts: dict[str, int] = {}
 
     def _client(self) -> Any:
         if self._injected_client is not None:
@@ -177,6 +105,7 @@ class DockerSandboxRuntime:
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
         cli = self._client()
         name = f"sd-{spec.instance_id}-{spec.agent_id}"
+        limits = spec.policy.limits
         if not spec.ephemeral:
             existing = cli.containers.list(
                 all=True,
@@ -193,17 +122,23 @@ class DockerSandboxRuntime:
                     container.status == "running"
                     and labels.get("sourdough.policy_sha") == spec.policy_sha
                 ):
+                    cid = str(container.id)
+                    with self._idle_lock:
+                        self._idle_since.pop(cid, None)
+                        self._idle_timeouts[cid] = limits.idle_timeout_seconds
                     return SandboxHandle(
-                        sandbox_id=str(container.id),
+                        sandbox_id=cid,
                         runtime_name=self.runtime_name,
                         instance_id=spec.instance_id,
                         agent_id=spec.agent_id,
                         policy_sha=spec.policy_sha,
                         reused=True,
                     )
+                with self._idle_lock:
+                    self._idle_since.pop(str(container.id), None)
+                    self._idle_timeouts.pop(str(container.id), None)
                 container.remove(force=True)
 
-        limits = spec.policy.limits
         labels = {
             **dict(spec.labels),
             "sourdough.instance_id": spec.instance_id,
@@ -211,11 +146,13 @@ class DockerSandboxRuntime:
             "sourdough.policy_sha": spec.policy_sha,
             "sourdough.ephemeral": "true" if spec.ephemeral else "false",
         }
+        home_mb = min(512, limits.disk_mb)
         container = cli.containers.run(
             spec.image,
             command=["sleep", "infinity"],
             name=None if spec.ephemeral else name,
             detach=True,
+            init=True,
             network=self._network_name,
             read_only=spec.policy.read_only_root,
             cap_drop=["ALL"],
@@ -228,12 +165,18 @@ class DockerSandboxRuntime:
                 "/repo": (
                     f"rw,nosuid,nodev,uid={_AGENT_UID},gid={_AGENT_GID},size={limits.disk_mb}m"
                 ),
-                "/home/agent": f"rw,nosuid,nodev,uid={_AGENT_UID},gid={_AGENT_GID},size=256m",
+                "/home/agent": (
+                    f"rw,nosuid,nodev,uid={_AGENT_UID},gid={_AGENT_GID},size={home_mb}m"
+                ),
             },
             labels=labels,
         )
+        cid = str(container.id)
+        with self._idle_lock:
+            self._idle_since.pop(cid, None)
+            self._idle_timeouts[cid] = limits.idle_timeout_seconds
         return SandboxHandle(
-            sandbox_id=str(container.id),
+            sandbox_id=cid,
             runtime_name=self.runtime_name,
             instance_id=spec.instance_id,
             agent_id=spec.agent_id,
@@ -269,7 +212,7 @@ class DockerSandboxRuntime:
                     f"Sandbox write_file failed for '{sandbox_path}' (rc={rc}): {detail}"
                 )
 
-    def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> _DockerExecHandle:
+    def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> DockerExecHandle:
         cli = self._client()
         container = cli.containers.get(handle.sandbox_id)
         created = cli.api.exec_create(
@@ -280,11 +223,60 @@ class DockerSandboxRuntime:
             stdin=False,
             tty=False,
         )
-        return _DockerExecHandle(cli, container, str(created["Id"]), request.timeout_seconds)
+        return DockerExecHandle(cli, container, str(created["Id"]), request.timeout_seconds)
 
     def release(self, handle: SandboxHandle, *, destroy: bool = False) -> None:
         if not destroy:
+            with self._idle_lock:
+                timeout_s = self._idle_timeouts.get(handle.sandbox_id, 600)
+                self._idle_since[handle.sandbox_id] = (time.monotonic(), timeout_s)
             return
+        with self._idle_lock:
+            self._idle_since.pop(handle.sandbox_id, None)
+            self._idle_timeouts.pop(handle.sandbox_id, None)
         cli = self._client()
         container = cli.containers.get(handle.sandbox_id)
         container.remove(force=True)
+
+    def sweep_idle(self, *, now_monotonic: float | None = None) -> int:
+        """Destroy warm sandboxes that have exceeded their configured idle_timeout_seconds."""
+        now = time.monotonic() if now_monotonic is None else now_monotonic
+        expired: list[str] = []
+        with self._idle_lock:
+            for cid, (released_at, timeout_s) in list(self._idle_since.items()):
+                if timeout_s > 0 and (now - released_at) >= timeout_s:
+                    expired.append(cid)
+                    self._idle_since.pop(cid, None)
+                    self._idle_timeouts.pop(cid, None)
+        if not expired:
+            return 0
+        cli = self._client()
+        destroyed = 0
+        for cid in expired:
+            with contextlib.suppress(Exception):
+                cli.containers.get(cid).remove(force=True)
+                destroyed += 1
+        return destroyed
+
+    def destroy_agent_sandbox(self, instance_id: str, agent_id: str) -> int:
+        """Force-remove all warm/stopped sandboxes owned by one agent (e.g. on retire)."""
+        cli = self._client()
+        existing = cli.containers.list(
+            all=True,
+            filters={
+                "label": [
+                    f"sourdough.instance_id={instance_id}",
+                    f"sourdough.agent_id={agent_id}",
+                ]
+            },
+        )
+        destroyed = 0
+        for container in existing:
+            cid = str(container.id)
+            with self._idle_lock:
+                self._idle_since.pop(cid, None)
+                self._idle_timeouts.pop(cid, None)
+            with contextlib.suppress(Exception):
+                container.remove(force=True)
+                destroyed += 1
+        return destroyed

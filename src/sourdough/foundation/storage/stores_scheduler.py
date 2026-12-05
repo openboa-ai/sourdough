@@ -29,7 +29,9 @@ from sourdough.foundation.storage.stores_scheduler_rows import (
     mark_inbox_cancelled,
     query_inbox_items,
     query_shifts,
+    reclaim_expired_shift_leases,
     reset_inbox_for_retry,
+    select_partitioned_batch,
 )
 from sourdough.foundation.storage.stores_scheduler_rows import (
     row_to_inbox as _row_to_inbox,
@@ -240,6 +242,7 @@ class SqlSchedulerStore:
         if active is not None:
             return 0, ()
 
+        candidate_limit = max(max(1, max_batch_size) * 4, 64)
         due_stmt = (
             sa.select(inbox_table)
             .where(
@@ -248,9 +251,11 @@ class SqlSchedulerStore:
                 inbox_table.c.next_attempt_at_ns <= now_ns,
             )
             .order_by(inbox_table.c.priority.asc(), inbox_table.c.created_at_ns.asc())
-            .limit(max(1, max_batch_size))
+            .limit(candidate_limit)
         )
-        rows = list(self._conn.execute(due_stmt).mappings())
+        rows = select_partitioned_batch(
+            list(self._conn.execute(due_stmt).mappings()), max_batch_size
+        )
         if not rows:
             return 0, ()
 
@@ -460,40 +465,4 @@ class SqlSchedulerStore:
         return mark_inbox_cancelled(self._conn, item_id, now_ns=now_ns)
 
     def reclaim_expired_shifts(self, *, now_ns: int) -> Sequence[str]:
-        expired = list(
-            self._conn.execute(
-                sa.select(inbox_table.c.shift_id, inbox_table.c.agent_id)
-                .where(
-                    inbox_table.c.state == "running",
-                    inbox_table.c.lease_expires_at_ns.is_not(None),
-                    inbox_table.c.lease_expires_at_ns <= now_ns,
-                )
-                .distinct()
-            ).all()
-        )
-        reclaimed_shifts: list[str] = []
-        for row in expired:
-            shift_id = row.shift_id
-            agent_id = row.agent_id
-            if not shift_id:
-                continue
-            self._conn.execute(
-                sa.update(agents_table)
-                .where(agents_table.c.agent_id == agent_id)
-                .values(fencing_token=agents_table.c.fencing_token + 1)
-            )
-            self.settle_inbox_shift(
-                shift_id,
-                final_state="queued",
-                updated_at_ns=now_ns,
-                next_attempt_at_ns=now_ns,
-                last_error="shift_lease_expired",
-            )
-            self.finish_shift(
-                shift_id,
-                status="timed_out",
-                finished_at_ns=now_ns,
-                error_code="shift_lease_expired",
-            )
-            reclaimed_shifts.append(str(shift_id))
-        return reclaimed_shifts
+        return reclaim_expired_shift_leases(self._conn, now_ns=now_ns)
