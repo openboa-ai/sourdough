@@ -39,6 +39,7 @@ class CompanyConfig(_StrictModel):
     dispatch_coalesce_seconds: float = Field(
         default=2.0, ge=0.0, le=30.0, json_schema_extra={"reload": "live"}
     )
+    dreaming_profile_ref: str | None = Field(default=None, json_schema_extra={"reload": "live"})
 
 
 class RateCardConfig(_StrictModel):
@@ -109,6 +110,14 @@ class SandboxPolicyConfig(_StrictModel):
     idle_timeout_seconds: int = Field(default=600, ge=30)
     shift_timeout_seconds: int = Field(default=300, ge=10)
     max_llm_requests_per_shift: int = Field(default=24, ge=0, le=500)
+    event_turn_limits: dict[str, int] = Field(
+        default_factory=lambda: {
+            "work.input_requested": 8,
+            "work.triaged_in": 8,
+            "memory.consolidation_due": 14,
+            "default": 20,
+        }
+    )
     frozen: bool = True
 
 

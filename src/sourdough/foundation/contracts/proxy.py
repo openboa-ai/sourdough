@@ -24,6 +24,7 @@ class ShiftPrincipal:
     trigger_loop_depth: int = 0
     correlation_id: str = ""
     causation_id: str | None = None
+    max_llm_requests: int = 0
 
 
 @dataclass(frozen=True, slots=True)

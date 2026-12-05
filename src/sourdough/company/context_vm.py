@@ -103,6 +103,7 @@ class SessionDecision:
     reset_session: bool
     rollover_handoff_md: str = ""
     reset_reason: str = ""
+    is_fresh_scope: bool = False
 
 
 class SessionLifecycleTracker:
@@ -115,6 +116,7 @@ class SessionLifecycleTracker:
         self._rollover_pending: dict[tuple[str, str], str] = {}
         self._closed_work_scopes: set[str] = set()
         self._hydrated: set[tuple[str, str]] = set()
+        self._seen_scopes: set[tuple[str, str]] = set()
 
     def _hydrate_from_store_if_needed(
         self,
@@ -141,6 +143,7 @@ class SessionLifecycleTracker:
             )
             if rec_scope != scope:
                 continue
+            self._seen_scopes.add(key)
             status = str(rec.data.get("status") or "")
             if status in _ABNORMAL_STATUSES or rec.data.get("session_tainted") is True:
                 self._tainted.add(key)
@@ -184,13 +187,19 @@ class SessionLifecycleTracker:
                 self._tainted.discard(key)
                 self._rollover_pending.pop(key, None)
                 return SessionDecision(
-                    session_scope=scope, reset_session=True, reset_reason="tainted"
+                    session_scope=scope,
+                    reset_session=True,
+                    reset_reason="tainted",
+                    is_fresh_scope=True,
                 )
             if scope in self._closed_work_scopes:
                 self._closed_work_scopes.discard(scope)
                 self._rollover_pending.pop(key, None)
                 return SessionDecision(
-                    session_scope=scope, reset_session=True, reset_reason="work_closed"
+                    session_scope=scope,
+                    reset_session=True,
+                    reset_reason="work_closed",
+                    is_fresh_scope=True,
                 )
             handoff = self._rollover_pending.pop(key, "")
             if handoff:
@@ -199,8 +208,10 @@ class SessionLifecycleTracker:
                     reset_session=True,
                     rollover_handoff_md=handoff,
                     reset_reason="context_rollover",
+                    is_fresh_scope=True,
                 )
-        return SessionDecision(session_scope=scope, reset_session=False)
+            fresh = key not in self._seen_scopes
+        return SessionDecision(session_scope=scope, reset_session=False, is_fresh_scope=fresh)
 
     def record_outcome(
         self,
@@ -215,6 +226,7 @@ class SessionLifecycleTracker:
         key = (agent_id, session_scope)
         with self._lock:
             self._hydrated.add(key)
+            self._seen_scopes.add(key)
             if result.status in _ABNORMAL_STATUSES:
                 self._tainted.add(key)
                 self._rollover_pending.pop(key, None)

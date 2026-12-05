@@ -487,6 +487,8 @@
     flex-direction: column;
     gap: var(--boa-space-12);
     inline-size: 100%;
+    min-inline-size: 0;
+    overflow: hidden;
     padding: var(--boa-space-16);
     border-radius: 16px;
     border: 1px solid var(--yg-border-subtle);
@@ -495,6 +497,19 @@
     cursor: pointer;
     transition: border-color var(--yg-snap) var(--yg-settle),
       background-color var(--yg-snap) var(--yg-settle);
+  }
+
+  .sd-deliverable-chip {
+    display: inline-flex;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+
+  .sd-deliverable-chip > * {
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .sd-org-node[data-tier="executive"] {

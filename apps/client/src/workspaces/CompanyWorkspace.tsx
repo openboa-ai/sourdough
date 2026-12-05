@@ -24,7 +24,9 @@ import {
   agentRoleLabel,
   avatarPropsForAgent,
   cleanBriefingCopy,
+  countBoardDecisions,
   extractRepoPaths,
+  formatDeliverableChip,
   formatNsTime,
   formatRelativeNs,
   formatTokenCount,
@@ -533,7 +535,14 @@ export function CompanyWorkspace() {
 
   const renderOrgNode = (ag: AgentItem, tier: "executive" | "specialist", compact = false) => {
     const meta = agentHealthMeta(ag);
+    const runningShift = meta.running
+      ? data.shifts.find((s) => s.agent_id === ag.agent_id && s.status === "running")
+      : undefined;
+    const runningWork = runningShift?.work_id
+      ? data.workItems.find((w) => w.work_id === runningShift.work_id)
+      : undefined;
     const activeWork =
+      runningWork ??
       data.workItems.find(
         (w) => w.assignee_id === ag.agent_id && isBoardEscalatedWork(w, data.agents),
       ) ??
@@ -551,11 +560,21 @@ export function CompanyWorkspace() {
       (handoff?.counterpartId === hoveredAgentId ||
         handoffPairs.get(hoveredAgentId)?.counterpartId === ag.agent_id);
 
-    const intentLine = activeWork
-      ? activeWork.title
-      : nextTimer
-        ? `Scheduled · ${humanCron(nextTimer.cron_expr)}`
-        : ag.mission;
+    const runningLabel = meta.running
+      ? runningWork
+        ? `Running · ${runningWork.title}`
+        : runningShift?.session_scope
+          ? `Running · ${runningShift.session_scope}`
+          : "Running active shift"
+      : null;
+
+    const intentLine =
+      runningLabel ??
+      (activeWork
+        ? activeWork.title
+        : nextTimer
+          ? `Scheduled · ${humanCron(nextTimer.cron_expr)}`
+          : ag.mission);
 
     return (
       <button
@@ -619,9 +638,11 @@ export function CompanyWorkspace() {
               </span>
             )}
             {deliverables.map((link) => (
-              <Badge key={link} tone="neutral" dot={false}>
-                {link.replace(/^branch:/, "")}
-              </Badge>
+              <span key={link} className="sd-deliverable-chip" title={link}>
+                <Badge tone="neutral" dot={false}>
+                  {formatDeliverableChip(link)}
+                </Badge>
+              </span>
             ))}
           </Inline>
         )}
@@ -650,11 +671,12 @@ export function CompanyWorkspace() {
   // 2-column specialist grid aligns geometrically with the 55% Living Org split pane and row-1 stems
   const gridCols = gridSlotCount <= 1 ? 1 : 2;
 
-  const totalDecisions =
-    pendingApprovals.length +
-    boardElicitations.length +
-    unknownOutbox.length +
-    escalationBranches.length;
+  const totalDecisions = countBoardDecisions({
+    workItems: data.workItems,
+    agents: data.agents,
+    outbox: data.outbox,
+    repoBranches: data.repoBranches,
+  });
   const totalExceptions = blockedWork.length + deadLetterItems.length + failedShifts.length;
 
   const digest = data.digest;

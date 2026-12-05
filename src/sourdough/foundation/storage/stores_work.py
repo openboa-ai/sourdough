@@ -284,6 +284,24 @@ def query_work_entries(
     return [row_to_work_entry(r) for r in conn.execute(stmt).mappings()]
 
 
+def query_recent_work_entries(
+    conn: Connection,
+    work_id: str,
+    *,
+    limit: int = 8,
+) -> Sequence[WorkEntryRecord]:
+    """Return latest `limit` entries (ORDER BY entry_id DESC), reversed chronologically (ADR-49)."""
+    stmt = (
+        sa.select(work_entries_table)
+        .where(work_entries_table.c.work_id == work_id)
+        .order_by(work_entries_table.c.entry_id.desc())
+        .limit(max(1, min(limit, 200)))
+    )
+    rows = [row_to_work_entry(r) for r in conn.execute(stmt).mappings()]
+    rows.reverse()
+    return rows
+
+
 def update_entry_meta(conn: Connection, entry_id: int, *, meta_json: str) -> None:
     conn.execute(
         sa.update(work_entries_table)

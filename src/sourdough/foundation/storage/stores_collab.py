@@ -30,6 +30,7 @@ from sourdough.foundation.storage.stores_work import (
     query_feedback_for_agent,
     query_open_elicitations,
     query_outcomes_for_agent,
+    query_recent_work_entries,
     query_work_entries,
     query_work_entry,
     query_work_execution_stats,
@@ -252,6 +253,11 @@ class SqlCollabStore:
         return query_work_entries(
             self._conn, work_id, kind=kind, limit=limit, after_entry_id=after_entry_id
         )
+
+    def list_recent_work_entries(
+        self, work_id: str, *, limit: int = 8
+    ) -> Sequence[WorkEntryRecord]:
+        return query_recent_work_entries(self._conn, work_id, limit=limit)
 
     def update_work_entry_meta(self, entry_id: int, *, meta_json: str) -> None:
         update_entry_meta(self._conn, entry_id, meta_json=meta_json)

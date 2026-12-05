@@ -2,6 +2,8 @@ import type { AgentColor, AgentVariant } from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
 import type {
   AgentItem,
+  OutboxItem,
+  RepoBranchItem,
   WorkEntryItem,
   WorkHealth,
   WorkItem,
@@ -104,6 +106,35 @@ export function getBoardOpenElicitations(item: WorkItem): WorkEntryItem[] {
 
 export function hasBoardOpenElicitation(item: WorkItem): boolean {
   return getBoardOpenElicitations(item).length > 0;
+}
+
+export function countBoardDecisions(input: {
+  workItems: readonly WorkItem[];
+  agents: readonly AgentItem[];
+  outbox: readonly OutboxItem[];
+  repoBranches: readonly RepoBranchItem[];
+}): number {
+  const approvals = input.workItems.filter((w) => isBoardEscalatedWork(w, input.agents)).length;
+  const elicitations = input.workItems.reduce(
+    (sum, w) => sum + getBoardOpenElicitations(w).length,
+    0,
+  );
+  const unknownOutbox = input.outbox.filter((o) => o.state === "outcome_unknown").length;
+  const escalations = input.repoBranches.filter(
+    (b) => b.kind === "consolidation" || b.kind === "conflict",
+  ).length;
+  return approvals + elicitations + unknownOutbox + escalations;
+}
+
+export function formatDeliverableChip(rawLink: string): string {
+  const clean = rawLink.replace(/^(?:branch|path|file|commit):/i, "").trim();
+  if (clean.length <= 28 || !clean.includes("/")) return clean;
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length <= 1) return clean;
+  const base = parts[parts.length - 1] ?? clean;
+  const tailTwo = `${parts[parts.length - 2]}/${base}`;
+  if (tailTwo.length <= 28) return `…/${tailTwo}`;
+  return base.length <= 28 ? `…/${base}` : `…/${base.slice(0, 25)}…`;
 }
 
 export function activeAgentsOnly(agents: readonly AgentItem[]): AgentItem[] {

@@ -1,6 +1,6 @@
 # Runtime Self-Healing, Company Event Normalization, Prebuilt Skills & Dreaming Evolution Specification
 
-Document Class: **Normative Change Specification** · Status: **In Progress (PR A #271 & PR B complete; PR C pending)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](../../intent.md) · [System Specification (`SPEC.md`)](../../SPEC.md) · [Core OS Zero-Base Design](../core-os-design.md) · [Agent Internal Architecture](../agent-design.md) · [Shift Execution Protocol](../shift-protocol.md) · [Agent Interface & Admin API](../interface-design.md) · [Board Client UI](../client-design.md) · [Work-Centric Collaboration](../work-centric-collaboration/spec.md) · [Implementation Architecture](../implementation-architecture.md) · [Code Standards](../code-standards.md) · [Delivery Lifecycle](../lifecycle.md)
+Document Class: **Normative Change Specification** · Status: **Verified (PR A #271, PR B #272 & PR C complete; live Docker + `gpt-6-luna` verified)** · Conventions: RFC 2119 (`MUST`, `MUST NOT`, `SHALL`, `SHOULD`, `MAY`) · [Product Intent](../../intent.md) · [System Specification (`SPEC.md`)](../../SPEC.md) · [Core OS Zero-Base Design](../core-os-design.md) · [Agent Internal Architecture](../agent-design.md) · [Shift Execution Protocol](../shift-protocol.md) · [Agent Interface & Admin API](../interface-design.md) · [Board Client UI](../client-design.md) · [Work-Centric Collaboration](../work-centric-collaboration/spec.md) · [Implementation Architecture](../implementation-architecture.md) · [Code Standards](../code-standards.md) · [Delivery Lifecycle](../lifecycle.md)
 
 ---
 
@@ -33,7 +33,7 @@ This specification MUST NOT violate any locked architectural boundary in [SPEC.m
 - **Decision:**
   1. **Bounded ACP Owner Lifecycle (`--ttl 2` + Graceful Drain):** `AcpAdapter` MUST invoke `acpx` with `--ttl 2` (2-second idle shutdown) instead of `--ttl 0` (`keep alive forever`). Before releasing a healthy warm container for reuse, `AgentShiftRunner` executes an optional adapter drain check waiting briefly (`<= 3.0s`) for `~/.acpx/queues/` lock/socket files to clear so `__queue-owner` flushes its session lifecycle snapshot cleanly and never carries a revoked `ShiftToken` into the next shift.
   2. **Three-Harness Parity (Vendor-Neutral `/repo`):**
-     - `openai_codex`: `/home/agent/.codex/AGENTS.md` + `config.toml` (`[memories] enabled = false`), native `.agents/skills/` discovery.
+     - `openai_codex`: `/home/agent/.codex/AGENTS.md` + `config.toml` (`[memories] enabled = false`), `INITIAL_AGENT_MODE=agent-full-access` (so both fresh and warm-resumed sessions avoid nested bubblewrap/Guardian calls inside the already-isolated container), native `.agents/skills/` discovery.
      - `anthropic_claude`: `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, Layer 1 passed via `--append-system-prompt` (removing unused `/tmp/sourdough/system.md`), and prepare-phase untracked symlinks `/repo/.claude/skills -> /repo/.agents/skills` + `/repo/<agent_dir>/.claude/skills -> .agents/skills` excluded via `/repo/.git/info/exclude` (zero Git dirtiness).
      - `google_gemini`: `/home/agent/.gemini/settings.json` configures `"context": {"fileName": ["GEMINI.md", "AGENTS.md"]}` so both Layer 1 `GEMINI.md` and `/repo` `AGENTS.md` load cleanly.
   3. **Zombie-Free & Self-Healing Sandbox Runtime:**

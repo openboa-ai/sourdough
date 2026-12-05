@@ -25,9 +25,9 @@ import type { WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
+  countBoardDecisions,
   formatMinorAmount,
   formatRelativeMs,
-  isBoardEscalatedWork,
   isDesktopWebView,
 } from "../state/format";
 import { ConnectAppSheet } from "./ConnectAppSheet";
@@ -96,15 +96,16 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     [baseUrl],
   );
   const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
-  const pendingReviewCount = useMemo(
-    () => data.workItems.filter((w) => isBoardEscalatedWork(w, data.agents)).length,
-    [data.workItems, data.agents],
+  const decisionCount = useMemo(
+    () =>
+      countBoardDecisions({
+        workItems: data.workItems,
+        agents: data.agents,
+        outbox: data.outbox,
+        repoBranches: data.repoBranches,
+      }),
+    [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
-  const unknownOutboxCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
-  const escalationBranchesCount = data.repoBranches.filter(
-    (b) => b.kind === "consolidation" || b.kind === "conflict",
-  ).length;
-  const decisionCount = pendingReviewCount + unknownOutboxCount + escalationBranchesCount;
   const exceptionCount =
     data.overview?.exception_count ??
     data.workItems.filter((w) => w.status === "blocked").length +
@@ -313,7 +314,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
 
   const primaryNav: Array<{ id: WorkspaceId; label: string; icon: IconName; count?: number }> = [
     { id: "company", label: "Company", icon: "home", count: attentionTotal || undefined },
-    { id: "briefings", label: "Briefings", icon: "chat", count: pendingReviewCount || undefined },
+    { id: "briefings", label: "Briefings", icon: "chat", count: decisionCount || undefined },
     { id: "work", label: "Work", icon: "workflow", count: activeWorkCount || undefined },
   ];
 

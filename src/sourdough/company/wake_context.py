@@ -1,19 +1,37 @@
-"""Bounded State-Carrying Wake Context snapshot builder (<= 12 KiB, ADR-38, ADR-41..43)."""
+"""Bounded State-Carrying Wake Context, Actionable Radar & Memory Hydration (ADR-38, 49)."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sourdough.company.collab.work_events import extract_work_branches
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
-from sourdough.foundation.contracts.state_models import InboxItemRecord, WorkEntryRecord
+from sourdough.foundation.contracts.state_models import (
+    InboxItemRecord,
+    WorkEntryRecord,
+    WorkItemRecord,
+)
 from sourdough.foundation.scrubbing import scrub_text
 
 MAX_WAKE_CONTEXT_BYTES = 12 * 1024
-_MAX_DESC_CHARS = 500
+_MAX_DESC_CHARS = 1500
 _MAX_ENTRY_CHARS = 350
+_MAX_RADAR_BYTES = 1024
+_MAX_MEMORY_HYDRATE_BYTES = 2048
+
+
+@dataclass(frozen=True, slots=True)
+class WakeContextOptions:
+    """Optional employee-scoped enrichment controls for Wake Context assembly (ADR-49)."""
+
+    agent_id: str = ""
+    agent_dir: str = ""
+    hydrate_memory: bool = False
+    include_org_radar: bool = False
 
 
 def _unwrap_event_payload(raw_json: str) -> dict[str, object]:
@@ -25,6 +43,12 @@ def _unwrap_event_payload(raw_json: str) -> dict[str, object]:
         return {}
     inner = parsed.get("payload")
     return inner if isinstance(inner, dict) else parsed
+
+
+def _fmt_ns_utc(ts_ns: int | None) -> str:
+    if ts_ns is None or ts_ns <= 0:
+        return ""
+    return datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC).strftime("%Y-%m-%d %H:%MZ")
 
 
 def _summarize_diffstat(diff_text: str) -> str:
@@ -97,6 +121,19 @@ def _render_relations(ro: UnitOfWork, work_id: str) -> list[str]:
     return lines
 
 
+def _render_children_summary(ro: UnitOfWork, work_id: str) -> list[str]:
+    children = ro.collab.list_children(work_id)
+    if not children:
+        return []
+    done = sum(1 for c in children if c.status == "done")
+    lines = [f"- children: `{done}/{len(children)}` done"]
+    pending = [c for c in children if c.status not in ("done", "cancelled")]
+    for c in pending[:6]:
+        owner = c.assignee_id or "unassigned"
+        lines.append(f"  - `[{c.status} v{c.version}]` `{c.work_id}` ({owner}): {c.title[:80]}")
+    return lines
+
+
 def _render_open_elicitations(ro: UnitOfWork, work_id: str) -> list[str]:
     open_els = ro.collab.list_open_elicitations(work_id=work_id)
     if not open_els:
@@ -135,22 +172,121 @@ def _render_work_section(
         parent = ro.collab.get_work_item(item.parent_id)
         if parent is not None:
             lines.append(f"- parent `{parent.work_id}` ({parent.kind}): {parent.title}")
+    due_str = _fmt_ns_utc(item.due_at_ns)
+    review_str = _fmt_ns_utc(item.outcome_review_at_ns)
+    if due_str or review_str:
+        dates = [
+            p
+            for p in (
+                f"due={due_str}" if due_str else "",
+                f"outcome_review={review_str}" if review_str else "",
+            )
+            if p
+        ]
+        lines.append(f"- schedule: {' | '.join(dates)}")
     if item.expected_outcome.strip():
         lines.append(f"- expected_outcome: {item.expected_outcome.strip()[:300]}")
     if item.outcome_summary.strip():
         lines.append(f"- outcome_summary: {item.outcome_summary.strip()[:300]}")
     if links:
         lines.append(f"- links: `{', '.join(str(x) for x in links[:8])}`")
+    lines.extend(_render_children_summary(ro, work_id))
     lines.extend(_render_relations(ro, work_id))
     if item.description.strip():
         lines.append(f"- description: {item.description.strip()[:_MAX_DESC_CHARS]}")
     lines.extend(_render_open_elicitations(ro, work_id))
-    entries = ro.collab.list_work_entries(work_id, limit=25)
+    entries = ro.collab.list_recent_work_entries(work_id, limit=8)
     if entries:
-        lines.append("- recent work entries:")
-        lines.extend(_format_entries(entries, limit=5))
+        lines.append("- recent work entries (latest 8):")
+        lines.extend(_format_entries(entries, limit=8))
     lines.extend(_render_branch_diffs(repo, item.links_json, default_branch=default_branch))
     return "\n".join(lines)
+
+
+def _fmt_radar_items(items: Sequence[WorkItemRecord], *, limit: int) -> str:
+    return "; ".join(
+        f"`{w.work_id}` [v{w.version} {w.status} p{w.priority}] {w.title[:48]}"
+        for w in items[:limit]
+    )
+
+
+def _render_actionable_radar(
+    ro: UnitOfWork,
+    *,
+    agent_id: str,
+    exclude_ids: set[str],
+    include_org_radar: bool,
+) -> str:
+    """Build compact <= 1 KiB Company Actionable Radar injected on every wake (ADR-49)."""
+    if not agent_id:
+        return ""
+    lines: list[str] = []
+    mine = [
+        w
+        for w in (
+            *ro.collab.list_work_items(assignee_id=agent_id, status="in_progress", limit=10),
+            *ro.collab.list_work_items(assignee_id=agent_id, status="open", limit=10),
+        )
+        if w.work_id not in exclude_ids
+    ]
+    if mine:
+        lines.append(f"- my_actionable ({len(mine)}): {_fmt_radar_items(mine, limit=3)}")
+
+    reviewer_ids = {agent_id, f"agent:{agent_id}"}
+    reviews = [
+        w
+        for w in ro.collab.list_work_items(status="in_review", limit=25)
+        if w.reviewer_id in reviewer_ids and w.work_id not in exclude_ids
+    ]
+    if reviews:
+        lines.append(f"- awaiting_my_review ({len(reviews)}): {_fmt_radar_items(reviews, limit=3)}")
+
+    if include_org_radar:
+        triage = [
+            w
+            for w in ro.collab.list_work_items(status="triage", limit=15)
+            if w.work_id not in exclude_ids
+        ]
+        if triage:
+            lines.append(f"- triage ({len(triage)}): {_fmt_radar_items(triage, limit=3)}")
+        unassigned = [
+            w
+            for w in ro.collab.list_work_items(status="open", limit=25)
+            if w.assignee_id is None and w.work_id not in exclude_ids
+        ]
+        if unassigned:
+            lines.append(
+                f"- unassigned_open ({len(unassigned)}): {_fmt_radar_items(unassigned, limit=3)}"
+            )
+        pending_out = [
+            w
+            for w in ro.collab.list_work_items(outcome_status="pending", limit=10)
+            if w.status == "done" and w.work_id not in exclude_ids
+        ]
+        if pending_out:
+            lines.append(
+                f"- pending_outcomes ({len(pending_out)}): {_fmt_radar_items(pending_out, limit=2)}"
+            )
+
+    body = "\n".join(lines) if lines else "- No additional open, review, or triage items pending."
+    return _truncate_utf8(f"## Company Actionable Radar\n{body}", _MAX_RADAR_BYTES)
+
+
+def _render_memory_snapshot(repo: RepoStore | None, *, agent_dir: str, default_branch: str) -> str:
+    """Hydrate up to <= 2 KiB of /repo/agents/<id>/MEMORY.md on fresh sessions (ADR-49)."""
+    if repo is None or not agent_dir.strip():
+        return ""
+    mem_path = f"{agent_dir.strip('/')}/MEMORY.md"
+    try:
+        raw = repo.read_file(mem_path, ref=default_branch)
+    except Exception:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    return _truncate_utf8(
+        f"## Personal Memory Snapshot (`{mem_path}`)\n{text}", _MAX_MEMORY_HYDRATE_BYTES
+    )
 
 
 def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> list[str]:
@@ -183,22 +319,37 @@ def build_wake_context_md(
     repo: RepoStore | None = None,
     default_branch: str = "main",
     rollover_handoff_md: str = "",
+    options: WakeContextOptions | None = None,
 ) -> str:
     """Assemble bounded (<= 12 KiB), scrubbed State-Carrying Wake Context for claimed triggers."""
+    opts = options or WakeContextOptions()
     sections: list[str] = []
     if rollover_handoff_md.strip():
         sections.append(rollover_handoff_md.strip())
 
     work_ids = _extract_batch_work_ids(batch)
-    if work_ids:
-        snapshot_parts: list[str] = ["## Wake Context Snapshot"]
-        with state.begin_read() as ro:
+    with state.begin_read() as ro:
+        if work_ids:
+            snapshot_parts: list[str] = ["## Wake Context Snapshot"]
             for wid in work_ids[:5]:
                 sec = _render_work_section(ro, wid, repo=repo, default_branch=default_branch)
                 if sec:
                     snapshot_parts.append(sec)
-        if len(snapshot_parts) > 1:
-            sections.append("\n\n".join(snapshot_parts))
+            if len(snapshot_parts) > 1:
+                sections.append("\n\n".join(snapshot_parts))
+        radar = _render_actionable_radar(
+            ro,
+            agent_id=opts.agent_id,
+            exclude_ids=set(work_ids[:5]),
+            include_org_radar=opts.include_org_radar,
+        )
+        if radar:
+            sections.append(radar)
+
+    if opts.hydrate_memory and opts.agent_dir:
+        mem = _render_memory_snapshot(repo, agent_dir=opts.agent_dir, default_branch=default_branch)
+        if mem:
+            sections.append(mem)
 
     if not sections:
         return ""
