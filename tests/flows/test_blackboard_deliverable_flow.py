@@ -42,6 +42,7 @@ from sourdough.company import (
 from sourdough.company.collab import (
     AddWorkEntryInput,
     CreateWorkInput,
+    PublishCoordinator,
     UpdateWorkInput,
 )
 from sourdough.company.handlers.company import build_company_actions
@@ -252,6 +253,13 @@ def _build_harness(
     )
     policies = PolicyService(state=state, config_provider=lambda: cfg_mgr.get().config)
     pause = OperationalPauseService()
+    publish_coordinator = PublishCoordinator(
+        state=state,
+        config_provider=lambda: cfg_mgr.get().config,
+        repo=repo,
+        work_board=work_board,
+        transport=transport,
+    )
     specs = [
         *build_work_actions(work_board),
         *build_company_actions(
@@ -259,8 +267,7 @@ def _build_harness(
             config_provider=lambda: cfg_mgr.get().config,
             repo=repo,
             pause=pause,
-            work_board=work_board,
-            transport=transport,
+            publish_coordinator=publish_coordinator,
         ),
     ]
     catalog = {spec.descriptor.name: spec for spec in specs}

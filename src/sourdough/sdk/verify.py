@@ -223,7 +223,7 @@ def _post_receipt_to_thread(
                 "checks": compact_checks,
             },
         },
-    )
+    ).to_dict()
 
 
 def run_verify(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -24,7 +23,13 @@ from sourdough.foundation.contracts.state_models import (
     PolicyBindingRecord,
     TimerRecord,
 )
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    AGENT_ID_RE,
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+)
 from sourdough.foundation.errors import (
     DomainRefused,
     NotFoundError,
@@ -32,7 +37,16 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
 )
 
-_AGENT_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
+_AGENT_ID_RE = AGENT_ID_RE
+
+
+@dataclass(frozen=True, slots=True)
+class RetireAgentResult:
+    """Atomic result of retiring an employee including orphaned active work & CEO status."""
+
+    agent: AgentRecord
+    orphaned_work_ids: tuple[str, ...]
+    ceo_active: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,8 +440,8 @@ class AgentService:
             uow.commit()
             return updated
 
-    def retire(self, agent_id: str, *, actor_id: str, reason: str = "") -> AgentRecord:
-        """Retire an employee, cancel timers/inbox, destroy warm sandbox & audit (ADR-46)."""
+    def retire(self, agent_id: str, *, actor_id: str, reason: str = "") -> RetireAgentResult:
+        """Retire an employee, cancel timers/inbox, collect orphaned work & audit (ADR-46)."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
             retired = uow.agents.retire(agent_id, retired_at_ns=now_ns)
@@ -446,6 +460,13 @@ class AgentService:
                 if item.state in {"queued", "batched"}:
                     uow.scheduler.cancel_inbox_item(item.item_id, now_ns=now_ns)
                     cancelled_inbox += 1
+            orphaned_ids = tuple(
+                w.work_id
+                for w in uow.collab.list_work_items(assignee_id=retired.agent_id, limit=200)
+                if w.status in {"open", "in_progress", "needs_input", "blocked", "in_review"}
+            )
+            ceo = uow.agents.get("ceo")
+            ceo_active = ceo is not None and ceo.status == "active"
             if self._audit is not None:
                 self._audit.record_in_uow(
                     uow,
@@ -460,6 +481,7 @@ class AgentService:
                             "fencing_token": retired.fencing_token,
                             "cancelled_timers": cancelled_timers,
                             "cancelled_inbox": cancelled_inbox,
+                            "orphaned_work_count": len(orphaned_ids),
                         },
                     ),
                     now_ns=now_ns,
@@ -469,4 +491,8 @@ class AgentService:
             self._revoke_agent(agent_id)
         if self._destroy_sandbox is not None:
             self._destroy_sandbox(agent_id)
-        return retired
+        return RetireAgentResult(
+            agent=retired,
+            orphaned_work_ids=orphaned_ids,
+            ceo_active=ceo_active,
+        )

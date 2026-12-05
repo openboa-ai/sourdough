@@ -7,11 +7,10 @@ from typing import Any, Literal
 
 from pydantic import Field, StrictBool, StrictInt
 
-from sourdough.company.collab import PublishCoordinator, PublishFlowInput, WorkBoardService
+from sourdough.company.collab import PublishCoordinator, PublishFlowInput
 from sourdough.company.handlers.common import ActionArgsModel, ActionSpec, NonEmptyStr, typed_action
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import RuntimeConfig
-from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
@@ -45,17 +44,10 @@ def build_company_actions(
     config_provider: Callable[[], RuntimeConfig],
     repo: RepoStore,
     pause: OperationalPauseService,
-    work_board: WorkBoardService,
-    transport: EventTransport | None = None,
+    publish_coordinator: PublishCoordinator,
 ) -> list[ActionSpec]:
     """Build company.status and atomic SoD-enforced company.publish (2 actions)."""
-    coordinator = PublishCoordinator(
-        state=state,
-        config_provider=config_provider,
-        repo=repo,
-        work_board=work_board,
-        transport=transport,
-    )
+    coordinator = publish_coordinator
 
     async def _status(req: ActionCallRequest, args: CompanyStatusArgs) -> Mapping[str, Any]:
         del req, args
@@ -86,7 +78,7 @@ def build_company_actions(
         }
 
     async def _publish(req: ActionCallRequest, args: CompanyPublishArgs) -> Mapping[str, Any]:
-        return await coordinator.publish(
+        res = await coordinator.publish(
             PublishFlowInput(
                 mode=args.mode,
                 branch=args.branch,
@@ -102,6 +94,7 @@ def build_company_actions(
                 causation_id=req.causation_id,
             )
         )
+        return res.to_action_data()
 
     return [
         typed_action(

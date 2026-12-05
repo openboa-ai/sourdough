@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -71,6 +73,21 @@ async def read_json_object(
     if not isinstance(parsed, dict):
         raise ValidationFailedError(f"{label} must be a JSON object.")
     return parsed
+
+
+def _to_json_value(value: Any) -> Any:
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _to_json_value(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if isinstance(value, Mapping):
+        return {str(k): _to_json_value(v) for k, v in value.items()}
+    if isinstance(value, tuple | list):
+        return [_to_json_value(item) for item in value]
+    return value
+
+
+def dataclass_to_json_response(payload: Any, *, status_code: int = 200) -> JSONResponse:
+    """Serialize a frozen admin DTO (or mapping) cleanly into a JSONResponse (REQ-REF-13)."""
+    return JSONResponse(_to_json_value(payload), status_code=status_code)
 
 
 def problem_json(exc: SourdoughError, request: Request) -> JSONResponse:

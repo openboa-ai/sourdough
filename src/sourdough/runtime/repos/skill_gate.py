@@ -6,8 +6,9 @@ import re
 from collections.abc import Mapping
 
 from sourdough.foundation.contracts.repos import PreReceiveDecision
+from sourdough.foundation.contracts.types import AGENT_ID_PATTERN
 
-_PRIVATE_DESK_RE = re.compile(r"(?:/repo/)?agents/[a-z][a-z0-9_-]{1,47}/")
+_PRIVATE_DESK_RE = re.compile(rf"(?:/repo/)?agents/{AGENT_ID_PATTERN}/")
 _SECRET_TOKEN_RE = re.compile(
     r"(?:sk-[a-zA-Z0-9_-]{16,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}"
     r"|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{24,}|BEGIN\s+[A-Z ]*PRIVATE\s+KEY)"

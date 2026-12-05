@@ -12,7 +12,11 @@ from sourdough.company.collab.work_entries_ops import (
     replace_work,
     resolve_active_agents,
 )
-from sourdough.company.collab.work_events import clean_agent_id, normalize_feedback_hash
+from sourdough.company.collab.work_events import (
+    clean_agent_id,
+    normalize_feedback_hash,
+    resolve_active_agent_target,
+)
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
@@ -92,11 +96,9 @@ def schedule_outcome_review_timer(
     owner: str | None = None
     parent = uow.collab.get_work_item(work.parent_id) if work.parent_id else None
     for cand in (work.assignee_id, parent.assignee_id if parent else None, "ceo"):
-        if not cand:
-            continue
-        ag = uow.agents.get(cand)
-        if ag is not None and ag.status == "active":
-            owner = ag.agent_id
+        resolved = resolve_active_agent_target(uow, cand)
+        if resolved is not None:
+            owner = resolved
             break
     if owner is None:
         return

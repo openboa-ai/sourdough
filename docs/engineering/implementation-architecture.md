@@ -23,17 +23,20 @@ sourdough/
 │   │   ├── contracts/                    # ALL cross-layer Protocols & immutable DTOs (zero Tier 1 imports)
 │   │   │   ├── sandbox.py                # Port 1: SandboxRuntime (7 compute-only methods), SandboxSpec, explicit-argv no-stdin ExecRequest
 │   │   │   ├── repos.py                  # Port 2: RepoStore (single-repo LocalGit default | GitHub swappable; zero host-path fields in RepoMountSpec)
-│   │   │   ├── state.py                  # Port 3: UnitOfWork composing bounded-context Stores (AgentStore, PolicyStore, SchedulerStore, CollabStore, ConnectorStore, AuditStore, LedgerStore)
+│   │   │   ├── state.py                  # Port 3: UnitOfWork composing bounded-context Stores (AgentStore, PolicyStore, SchedulerStore, CollabStore, ConnectorStore, AuditStore, LedgerStore, BoardStateStore)
 │   │   │   ├── secrets.py                # Port 4: SecretStore (pure secret CRUD/resolve) & MaskedSecret
 │   │   │   ├── events.py                 # Port 5: EventTransport & EventEnvelope (dot-delimited topics, dedupe_key)
 │   │   │   ├── execution.py              # ShiftRunner, AgentAdapter, SessionStore (closes company/ ⊥ agent/ DIP)
+│   │   │   ├── admin.py                  # Frozen :8080 Admin response DTOs (REQ-REF-13)
 │   │   │   ├── proxy.py                  # ActionDispatcher, PauseGuard, UsageSink, WebhookIngress, AdminHandler (closes runtime/proxy/ ⊥ company/ DIP)
 │   │   │   └── connector.py              # ConnectorAdapter, HttpClient (SSRF-enforced), AuthContext, OAuthConfig, NormalizedInboundEvent, ConnectorViewSpec
 │   │   ├── config.py                     # RuntimeConfig (Pydantic v2 extra="forbid", single repo block, base_hash CAS, RFC 7396 Merge Patch, llm.rate_cards, sandbox_proxy, admin_ingress)
 │   │   ├── errors.py                     # Typed SourdoughError domain exception hierarchy & 11 canonical action error codes
+│   │   ├── inbox_payload.py              # Canonical Tier 0 inbox payload envelope codec & bucket classifier (REQ-REF-13)
+│   │   ├── work_branches.py              # Canonical Tier 0 work/* branch-link & directional alias normalizer (REQ-REF-13)
 │   │   ├── scrubbing.py                  # Shared secret redaction processor (scrub_text / scrub_value — decoupled from SecretStore backends)
 │   │   ├── telemetry.py                  # OpenTelemetry API/SDK (OTLP + gen_ai.* SemConv) & structlog JSON bootstrap wired to scrubbing.py
-│   │   └── storage/                      # Port 3 Impl: SQLAlchemy 2.0 Core + Alembic migrations (18 Core tables; SQLite WAL | PostgreSQL; WriterLease flock)
+│   │   └── storage/                      # Port 3 Impl: SQLAlchemy 2.0 Core + Alembic migrations (19 Core tables; SQLite WAL | PostgreSQL; WriterLease flock)
 │   ├── sdk/                              # Plane 2 Agent-Native Toolkit (stdlib-only; zero Plane 1/DB imports; installed inside sourdough-agent OCI image)
 │   │   ├── cli.py                        # `sd` binary (`sd actions`, `sd describe`, `sd call --json|--file|--stdin --dry-run --fields`; pure JSON stdout)
 │   │   └── client.py                     # `sourdough_client` (~50-line stdlib HTTP client for Native Python Code Mode)
@@ -69,7 +72,7 @@ sourdough/
 │   │   ├── ledger/                       # Corporate General Ledger & AI Usage (ledger_accounts, ledger_transactions, ledger_entries, usage_records, settlement schema)
 │   │   └── admin/                        # AdminHandler impl (RFC 9457, SSE stream, bootstrap/export, config.get/patch, Board action reuse, projections)
 │   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations (mcp.py [extra mcp, SHA-256 pinning], http_webhook.py [lean <=150 LOC], custom adapters)
-│   └── server.py / cli.py                # Tier 2: Single Composition Root (server.py) & thin operator CLI (cli.py talking strictly to :8080 / control.sock)
+│   └── server.py / server_wiring.py / cli.py # Tier 2: Single Composition Root (server.py + server_wiring.py) & thin operator CLI (cli.py talking strictly to :8080 / control.sock)
 ├── templates/founding/                   # External Role-Free Day-0 Starter Bundle (team.yaml + starter CHARTER/AGENTS/agents/{ceo,finance}; never duplicated in live /repo)
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; external widgets under src/external/)
 ├── tests/

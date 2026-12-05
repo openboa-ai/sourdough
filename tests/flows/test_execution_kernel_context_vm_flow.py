@@ -538,9 +538,16 @@ async def test_boundary_shift_receipt_exact_noop_and_admin_transcript(
 
     audit_ops = CompanyAdminAuditOps(AdminAuditDeps(state=state, repo=repo, sessions=sessions))
     transcript = await audit_ops.get_shift_transcript("sh-act")
-    assert transcript["receipt"]["peak_context_tokens"] == 9_500
-    assert fake_secret not in json.dumps(transcript)
-    assert (await audit_ops.list_shifts(agent_id="ceo"))["shifts"][0]["receipt"][
+    assert transcript.receipt is not None
+    assert transcript.receipt["peak_context_tokens"] == 9_500
+    assert fake_secret not in json.dumps(
+        {
+            "shift": dict(transcript.shift),
+            "receipt": dict(transcript.receipt),
+            "entries": list(transcript.session_entries),
+        }
+    )
+    assert (await audit_ops.list_shifts(agent_id="ceo")).shifts[0]["receipt"][
         "shift_id"
     ] == "sh-act"
 

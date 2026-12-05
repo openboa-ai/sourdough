@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.collab.work_events import (
@@ -13,6 +13,7 @@ from sourdough.company.collab.work_events import (
     clean_agent_id,
     is_repeated_feedback,
     normalize_feedback_hash,
+    resolve_active_agent_target,
     resolve_completed_target,
     resolve_escalation_target,
 )
@@ -94,15 +95,9 @@ def record_review_feedback(uow: UnitOfWork, params: FeedbackRecordInput) -> Feed
         if escalate
         else None
     )
-    wake_target = clean_agent_id(params.next_assignee)
-    if wake_target:
-        rec = uow.agents.get(wake_target)
-        if rec is None or rec.status != "active":
-            wake_target = None
-    if wake_target is None:
-        ceo = uow.agents.get("ceo")
-        if ceo is not None and ceo.status == "active":
-            wake_target = "ceo"
+    wake_target = resolve_active_agent_target(uow, params.next_assignee) or (
+        resolve_active_agent_target(uow, "ceo")
+    )
 
     body_hash = normalize_feedback_hash(clean_fb)
     mentions = [] if escalate else ([wake_target] if wake_target else [])
@@ -153,13 +148,7 @@ def _unblock_dependents(
         if dep is None or dep.status != "blocked" or unresolved_blockers(uow, dep_id):
             continue
         uow.collab.update_work_item_cas(
-            WorkItemRecord(
-                **{
-                    **{f: getattr(dep, f) for f in WorkItemRecord.__dataclass_fields__},
-                    "status": "open",
-                    "updated_at_ns": now_ns,
-                }
-            ),
+            replace(dep, status="open", updated_at_ns=now_ns),
             expected_version=dep.version,
         )
         unblocked.append(dep_id)
@@ -288,15 +277,13 @@ def _append_cancelled_events(
         if dep is None or dep.status in {"done", "cancelled"}:
             continue
         blocked_deps.append(dep_id)
-        owner = clean_agent_id(dep.assignee_id)
-        if owner:
-            ag = uow.agents.get(owner)
-            if ag is not None and ag.status == "active" and owner not in targets:
-                targets.append(owner)
+        owner = resolve_active_agent_target(uow, dep.assignee_id)
+        if owner is not None and owner not in targets:
+            targets.append(owner)
     if blocked_deps and not targets:
-        ceo = uow.agents.get("ceo")
-        if ceo is not None and ceo.status == "active":
-            targets.append("ceo")
+        ceo = resolve_active_agent_target(uow, "ceo")
+        if ceo is not None:
+            targets.append(ceo)
     events: list[EventEnvelope] = [
         EventEnvelope(
             event_id=ids.new_id("ev"),
@@ -391,30 +378,34 @@ def collect_work_transition_events(
                 },
             )
         )
-    elif cur.status == "triage" and saved.status == "open" and saved.assignee_id is None:
-        ceo = uow.agents.get("ceo")
-        if ceo is not None and ceo.status == "active" and clean_agent_id(ctx.actor_id) != "ceo":
-            events.append(
-                EventEnvelope(
-                    event_id=ids.new_id("ev"),
-                    topic="work.ready_unassigned",
-                    source="core.collab",
-                    actor_id=ctx.actor_id,
-                    resource_ref=f"work:{saved.work_id}",
-                    target_ids=("ceo",),
-                    dedupe_key=f"work-ready-unassigned:{saved.work_id}:v{saved.version}",
-                    correlation_id=corr,
-                    causation_id=caus,
-                    loop_depth=depth,
-                    occurred_at_ns=ctx.now_ns,
-                    payload={
-                        "work_id": saved.work_id,
-                        "title": saved.title,
-                        "priority": saved.priority,
-                        "status": saved.status,
-                    },
-                )
+    elif (
+        cur.status == "triage"
+        and saved.status == "open"
+        and saved.assignee_id is None
+        and resolve_active_agent_target(uow, "ceo") is not None
+        and clean_agent_id(ctx.actor_id) != "ceo"
+    ):
+        events.append(
+            EventEnvelope(
+                event_id=ids.new_id("ev"),
+                topic="work.ready_unassigned",
+                source="core.collab",
+                actor_id=ctx.actor_id,
+                resource_ref=f"work:{saved.work_id}",
+                target_ids=("ceo",),
+                dedupe_key=f"work-ready-unassigned:{saved.work_id}:v{saved.version}",
+                correlation_id=corr,
+                causation_id=caus,
+                loop_depth=depth,
+                occurred_at_ns=ctx.now_ns,
+                payload={
+                    "work_id": saved.work_id,
+                    "title": saved.title,
+                    "priority": saved.priority,
+                    "status": saved.status,
+                },
             )
+        )
 
     fb = ctx.feedback_outcome
     entered_review = cur.status != "in_review" and saved.status == "in_review"

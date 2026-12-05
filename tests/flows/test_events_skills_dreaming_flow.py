@@ -34,7 +34,7 @@ from sourdough.company import (
     run_bootstrap,
 )
 from sourdough.company.collab import AddWorkEntryInput, RecordOutcomeInput
-from sourdough.company.dispatch_inputs import (
+from sourdough.company.dispatch_consolidation import (
     load_agent_consolidation_feedback,
     load_agent_consolidation_outcomes,
 )

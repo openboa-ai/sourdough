@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 
 from sourdough.foundation.contracts.state_models import InboxItemRecord
 from sourdough.foundation.contracts.types import is_board_principal
+from sourdough.foundation.inbox_payload import decode_inbox_payload
 
 _EXOGENOUS_TOPICS = frozenset({"board.steer", "timer.due", "memory.consolidation_due"})
 _EXOGENOUS_SOURCES = frozenset({"board", "admin", "core.scheduler"})
@@ -45,13 +45,9 @@ def extract_batch_causal_context(
     corr_id = ""
     causation_id: str | None = batch[-1].event_id
     for item in batch:
-        try:
-            raw = json.loads(item.event_payload_json)
-        except json.JSONDecodeError:
-            raw = {}
-        data = raw if isinstance(raw, dict) else {}
-        source = str(data.get("source") or "")
-        actor = str(data.get("actor_id") or "")
+        env = decode_inbox_payload(item.event_payload_json)
+        source = env.source
+        actor = env.actor_id or ""
         is_exogenous = (
             item.topic in _EXOGENOUS_TOPICS
             or item.topic.startswith("connector.")
@@ -59,12 +55,10 @@ def extract_batch_causal_context(
             or source.startswith("connector.")
             or is_exogenous_actor(actor)
         )
-        depth = 0 if is_exogenous else int(data.get("loop_depth") or 0)
+        depth = 0 if is_exogenous else env.loop_depth
         max_depth = max(max_depth, max(0, depth))
-        if not corr_id:
-            cand = data.get("correlation_id")
-            if isinstance(cand, str) and cand.strip():
-                corr_id = cand.strip()
+        if not corr_id and env.correlation_id and env.correlation_id.strip():
+            corr_id = env.correlation_id.strip()
     if not corr_id:
         corr_id = batch[0].event_id
     return max_depth, corr_id, causation_id

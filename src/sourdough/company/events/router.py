@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fnmatch
-import json
 from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -21,6 +20,7 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
     normalize_agent_id,
 )
+from sourdough.foundation.inbox_payload import InboxPayloadEnvelope, encode_inbox_payload
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import topic_matches
 
@@ -295,18 +295,16 @@ class EventRouter:
                 )
                 if not recipients:
                     continue
-                payload_json = json.dumps(
-                    {
-                        "source": env.source,
-                        "actor_id": env.actor_id,
-                        "resource_ref": env.resource_ref,
-                        "correlation_id": env.correlation_id,
-                        "causation_id": env.causation_id,
-                        "loop_depth": env.loop_depth,
-                        "payload": dict(env.payload),
-                    },
-                    sort_keys=True,
-                    ensure_ascii=False,
+                payload_json = encode_inbox_payload(
+                    InboxPayloadEnvelope(
+                        source=env.source,
+                        actor_id=env.actor_id,
+                        resource_ref=env.resource_ref,
+                        correlation_id=env.correlation_id,
+                        causation_id=env.causation_id,
+                        loop_depth=env.loop_depth,
+                        payload=env.payload,
+                    )
                 )
                 admin_ids = (
                     self._config_provider().company.admin_ids

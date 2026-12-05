@@ -5,10 +5,14 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from sourdough.company.collab.work_events import clean_agent_id, normalize_feedback_hash
+from sourdough.company.collab.work_events import (
+    clean_agent_id,
+    normalize_feedback_hash,
+    resolve_active_agent_target,
+)
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.state import UnitOfWork
@@ -20,6 +24,7 @@ from sourdough.foundation.contracts.state_models import (
     WorkKind,
 )
 from sourdough.foundation.contracts.types import (
+    AGENT_ID_PATTERN,
     IdGenerator,
     is_board_principal,
     normalize_agent_id,
@@ -32,7 +37,7 @@ from sourdough.foundation.errors import (
 from sourdough.foundation.scrubbing import scrub_text
 
 MAX_WORK_DEPTH = 3
-_MENTION_RE = re.compile(r"@([a-z][a-z0-9_-]{1,47})")
+_MENTION_RE = re.compile(rf"@({AGENT_ID_PATTERN})")
 _VALID_HEALTH = frozenset({"on_track", "at_risk", "off_track"})
 _VALID_AUDIENCE = frozenset({"board", "internal"})
 _COMMENT_KINDS = frozenset({"comment", "elicitation", "status_update", "verification"})
@@ -100,9 +105,7 @@ def _is_board_actor(actor_id: str) -> bool:
 
 
 def replace_work(cur: WorkItemRecord, **changes: Any) -> WorkItemRecord:
-    base = {f: getattr(cur, f) for f in WorkItemRecord.__dataclass_fields__}
-    base.update(changes)
-    return WorkItemRecord(**base)
+    return replace(cur, **changes)
 
 
 def resolve_active_agents(
@@ -111,14 +114,10 @@ def resolve_active_agents(
     actor_clean = clean_agent_id(exclude_actor)
     targets: list[str] = []
     for raw in candidates:
-        if not raw or _is_board_actor(raw):
+        cid = resolve_active_agent_target(uow, raw)
+        if cid is None or cid == actor_clean or cid in targets:
             continue
-        cid = clean_agent_id(raw)
-        if not cid or cid == actor_clean or cid in targets:
-            continue
-        ag = uow.agents.get(cid)
-        if ag is not None and ag.status == "active":
-            targets.append(cid)
+        targets.append(cid)
     return tuple(targets)
 
 
@@ -222,13 +221,12 @@ def _build_elicitation_meta(req: AddWorkEntryInput, uow: UnitOfWork) -> dict[str
     if _is_board_actor(raw_target):
         norm_target = raw_target
     else:
-        clean_t = clean_agent_id(raw_target)
-        ag = uow.agents.get(clean_t) if clean_t else None
-        if ag is None or ag.status != "active":
+        resolved = resolve_active_agent_target(uow, raw_target)
+        if resolved is None:
             raise NotFoundError(f"Active elicitation target '{raw_target}' not found.")
         if req.await_input:
-            check_elicitation_mutual_wait(uow, requester_id=req.author_id, target_id=ag.agent_id)
-        norm_target = ag.agent_id
+            check_elicitation_mutual_wait(uow, requester_id=req.author_id, target_id=resolved)
+        norm_target = resolved
     return {
         "target_id": norm_target,
         "await_input": bool(req.await_input),

@@ -1,4 +1,4 @@
-"""Backend-agnostic Port 3 StateStore Contract Test Suite covering all 18 Core OS tables."""
+"""Backend-agnostic Port 3 StateStore Contract Test Suite covering all 19 Core OS tables."""
 
 from __future__ import annotations
 
@@ -63,10 +63,10 @@ def _seed_agent(store: SqlStateStore, agent_id: str = "ceo") -> None:
         uow.commit()
 
 
-def test_schema_has_exact_18_core_tables_and_enforces_writer_lease(
+def test_schema_has_exact_19_core_tables_and_enforces_writer_lease(
     tmp_path: pathlib.Path,
 ) -> None:
-    assert len(CORE_METADATA.tables) == 18
+    assert len(CORE_METADATA.tables) == 19
     data_a = tmp_path / "inst-a"
     data_b = tmp_path / "inst-b"
     store_a = SqlStateStore.from_data_dir(data_a)

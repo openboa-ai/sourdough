@@ -1,4 +1,4 @@
-"""Authoritative 18-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
+"""Authoritative 19-table Core Company OS schema (SQLAlchemy 2.0 Core, SQLite STRICT & PG)."""
 
 from __future__ import annotations
 
@@ -377,3 +377,14 @@ sa.Index("idx_audit_trace", audit_log_table.c.trace_id)
     ledger_entries_table,
     usage_records_table,
 ) = build_ledger_tables(CORE_METADATA, int64_type=INT64)
+
+# 8. Durable Board Oversight State (1 table -> 19 Core tables total, REQ-REF-15)
+board_state_table = sa.Table(
+    "board_state",
+    CORE_METADATA,
+    sa.Column("scope", sa.Text, primary_key=True),
+    sa.Column("ack_at_ns", INT64, nullable=False),
+    sa.Column("ack_by", sa.Text, nullable=False),
+    sa.Column("updated_at_ns", INT64, nullable=False),
+    sqlite_strict=True,
+)

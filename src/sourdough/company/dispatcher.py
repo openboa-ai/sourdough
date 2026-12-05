@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 from collections.abc import Callable, Sequence
-from typing import Literal
 
 from sourdough.company.context_vm import (
     SessionLifecycleTracker,
     extract_primary_work_id,
     resolve_session_scope,
+)
+from sourdough.company.dispatch_consolidation import (
+    finalize_consolidation_outcome,
+    plan_agent_consolidation,
 )
 from sourdough.company.dispatch_inputs import (
     ClaimedShift,
@@ -20,17 +22,15 @@ from sourdough.company.dispatch_inputs import (
     LifecycleEventSpec,
     ShiftBuildParams,
     ShiftTokenMinter,
-    build_consolidation_flagged_spec,
     build_shift_finished_spec,
     build_shift_input,
     build_shift_started_spec,
     build_sync_conflict_spec,
     build_wake_context_options,
     classify_shift_exception,
-    plan_agent_consolidation,
+    compute_settlement_disposition,
     resolve_execution_profile,
     resolve_shift_max_turns,
-    retry_backoff_seconds,
 )
 from sourdough.company.events.causal import extract_batch_causal_context
 from sourdough.company.scheduler.inbox import InboxCoordinator, ShiftSettlementRequest
@@ -83,7 +83,7 @@ class CompanyDispatcher:
         self._destroy_agent_sandbox = h.destroy_agent_sandbox
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
-        self._inbox = InboxCoordinator(state, clock=self._clock)
+        self._inbox = h.inbox or InboxCoordinator(state, clock=self._clock)
         self._context_vm = SessionLifecycleTracker(sessions=h.sessions)
         self._active_shifts: dict[str, str] = {}
         self._logger = get_logger("sourdough.dispatcher")
@@ -304,6 +304,18 @@ class CompanyDispatcher:
             )
         )
 
+    def _run_settled_callback(self, shift_id: str) -> None:
+        if self._on_shift_settled is None:
+            return
+        try:
+            self._on_shift_settled(shift_id)
+        except Exception as exc:
+            self._logger.warning(
+                "on_shift_settled_callback_failed",
+                shift_id=shift_id,
+                error=str(exc),
+            )
+
     async def dispatch_agent(
         self,
         agent_id: str,
@@ -366,9 +378,7 @@ class CompanyDispatcher:
         finally:
             self._active_shifts.pop(claimed.shift_id, None)
             self._tokens.revoke_shift(claimed.shift_id)
-            if self._on_shift_settled is not None:
-                with contextlib.suppress(Exception):
-                    self._on_shift_settled(claimed.shift_id)
+            self._run_settled_callback(claimed.shift_id)
             if settled_result is not None:
                 await self._settle_shift(
                     claimed=claimed, result=settled_result, cons_plan=cons_plan
@@ -377,48 +387,6 @@ class CompanyDispatcher:
         return DispatchOutcome(
             dispatched=True, shift_id=claimed.shift_id, result=settled_result, reason=failure_reason
         )
-
-    async def _finalize_consolidation_outcome(
-        self,
-        *,
-        agent_id: str,
-        shift_id: str,
-        result: ShiftExecutionResult,
-        cons_plan: ConsolidationPlan | None,
-        finished_ns: int,
-    ) -> None:
-        if result.consolidation_diverted_branch:
-            if self._consolidation is not None:
-                self._consolidation.record_diversion(
-                    agent_id,
-                    result.consolidation_diverted_branch,
-                    shift_id=cons_plan.newest_shift_id if cons_plan else None,
-                    updated_at_ns=finished_ns,
-                )
-            await self._publish_lifecycle(
-                build_consolidation_flagged_spec(
-                    agent_id=agent_id, shift_id=shift_id, finished_ns=finished_ns, result=result
-                )
-            )
-            return
-        if (
-            cons_plan is not None
-            and cons_plan.should_run
-            and (
-                cons_plan.newest_shift_id
-                or cons_plan.newest_outcome_entry_id is not None
-                or cons_plan.newest_feedback_entry_id is not None
-            )
-            and result.status == "succeeded"
-            and self._consolidation is not None
-        ):
-            self._consolidation.advance_cursor(
-                agent_id,
-                cons_plan.newest_shift_id,
-                updated_at_ns=finished_ns,
-                outcome_entry_id=cons_plan.newest_outcome_entry_id,
-                feedback_entry_id=cons_plan.newest_feedback_entry_id,
-            )
 
     async def _settle_shift(
         self,
@@ -434,31 +402,26 @@ class CompanyDispatcher:
             claimed.batch,
         )
         finished_ns = self._clock.now_ns()
-        max_attempt = max((it.attempt_count for it in batch), default=1)
-        all_exhausted = bool(batch) and all(it.attempt_count >= MAX_INBOX_ATTEMPTS for it in batch)
-        final_inbox: Literal["done", "queued", "dead_letter"]
-        next_attempt_ns = finished_ns
-        if result.status == "succeeded":
-            final_inbox = "done"
-        elif all_exhausted:
-            final_inbox = "dead_letter"
-        else:
-            final_inbox = "queued"
-            next_attempt_ns = finished_ns + retry_backoff_seconds(max_attempt) * 1_000_000_000
+        disp = compute_settlement_disposition(
+            batch,
+            shift_status=result.status,
+            finished_ns=finished_ns,
+            max_inbox_attempts=MAX_INBOX_ATTEMPTS,
+        )
         settled_ok, _ = self._inbox.try_settle(
             ShiftSettlementRequest(
                 agent_id=agent_id,
                 shift_id=shift_id,
                 fencing_token=fencing_token,
                 shift_status=result.status,
-                final_inbox_state=final_inbox,
+                final_inbox_state=disp.final_inbox_state,
                 finished_at_ns=finished_ns,
-                next_attempt_at_ns=next_attempt_ns,
+                next_attempt_at_ns=disp.next_attempt_at_ns,
                 sandbox_id=result.sandbox_id,
                 repo_before_sha=result.repo_before_sha,
                 repo_after_sha=result.repo_after_sha,
                 error_code=result.error_code,
-                max_attempts=MAX_INBOX_ATTEMPTS if final_inbox == "queued" else None,
+                max_attempts=disp.max_attempts,
             )
         )
         if not settled_ok:
@@ -481,17 +444,20 @@ class CompanyDispatcher:
                 claimed,
                 result,
                 finished_ns=finished_ns,
-                final_inbox=final_inbox,
-                next_attempt_ns=next_attempt_ns,
+                final_inbox=disp.final_inbox_state,
+                next_attempt_ns=disp.next_attempt_at_ns,
             )
         )
-        await self._finalize_consolidation_outcome(
+        flagged_spec = finalize_consolidation_outcome(
+            consolidation=self._consolidation,
             agent_id=agent_id,
             shift_id=shift_id,
             result=result,
             cons_plan=cons_plan,
             finished_ns=finished_ns,
         )
+        if flagged_spec is not None:
+            await self._publish_lifecycle(flagged_spec)
         conflict_spec = build_sync_conflict_spec(
             agent_id=agent_id, shift_id=shift_id, finished_ns=finished_ns, result=result
         )

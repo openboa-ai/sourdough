@@ -9,22 +9,42 @@ from dataclasses import dataclass
 from typing import Any
 
 from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.foundation.contracts.admin import (
+    AgentSteerDto,
+    RepoCommitEntryDto,
+    RepoDiffDto,
+    RepoFileContentDto,
+    RepoFileEntryDto,
+    RepoFilesDto,
+    RepoLogDto,
+    RepoRollbackDto,
+    ShiftListDto,
+    ShiftTranscriptDto,
+)
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.execution import SessionStore
 from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import InboxItemRecord, ShiftRecord, ShiftStatus
-from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
+from sourdough.foundation.contracts.types import (
+    AGENT_ID_RE,
+    Clock,
+    IdGenerator,
+    SystemClock,
+    UuidIdGenerator,
+    normalize_agent_id,
+)
 from sourdough.foundation.errors import (
     NotFoundError,
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.inbox_payload import InboxPayloadEnvelope, encode_inbox_payload
 from sourdough.foundation.scrubbing import scrub_value
 
 MAX_REPO_TEXT_BYTES = 256 * 1024
-_AGENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_AGENT_ID_RE = AGENT_ID_RE
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 
 
@@ -100,56 +120,56 @@ class CompanyAdminAuditOps:
         self._clock: Clock = deps.clock or SystemClock()
         self._ids: IdGenerator = deps.ids or UuidIdGenerator()
 
-    async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> Mapping[str, Any]:
+    async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> RepoFilesDto:
         entries = self._deps.repo.list_files(ref=ref, prefix=prefix)
-        return {
-            "ref": ref,
-            "prefix": prefix,
-            "files": [
-                {"path": e.path, "kind": e.kind, "size_bytes": e.size_bytes} for e in entries
-            ],
-        }
+        return RepoFilesDto(
+            ref=ref,
+            prefix=prefix,
+            files=tuple(
+                RepoFileEntryDto(path=e.path, kind=e.kind, size_bytes=e.size_bytes) for e in entries
+            ),
+        )
 
-    async def read_repo_file(self, path: str, *, ref: str = "main") -> Mapping[str, Any]:
+    async def read_repo_file(self, path: str, *, ref: str = "main") -> RepoFileContentDto:
         clean = path.strip().lstrip("/")
         if not clean or ".." in clean.split("/"):
             raise ValidationFailedError("Invalid repository file path.")
         raw = self._deps.repo.read_file(clean, ref=ref)
         content, truncated = _safe_utf8_slice(raw, MAX_REPO_TEXT_BYTES)
-        return {
-            "path": clean,
-            "ref": ref,
-            "content": content,
-            "size_bytes": len(raw),
-            "truncated": truncated,
-        }
+        return RepoFileContentDto(
+            path=clean,
+            ref=ref,
+            content=content,
+            size_bytes=len(raw),
+            truncated=truncated,
+        )
 
     async def list_repo_log(
         self, *, ref: str = "main", path: str = "", limit: int = 20
-    ) -> Mapping[str, Any]:
+    ) -> RepoLogDto:
         bounded = max(1, min(limit, 100))
         commits = self._deps.repo.log(ref=ref, path=path, limit=bounded)
         with self._deps.state.begin_read() as ro:
             recent_shifts = ro.scheduler.list_shifts(limit=500)
         shift_by_sha = {s.repo_after_sha: s for s in recent_shifts if s.repo_after_sha}
-        return {
-            "ref": ref,
-            "path": path,
-            "commits": [
-                {
-                    "sha": c.sha,
-                    "author_name": c.author_name,
-                    "author_email": c.author_email,
-                    "timestamp_ns": c.timestamp_ns,
-                    "subject": c.subject,
-                    "shift_id": shift_by_sha[c.sha].shift_id if c.sha in shift_by_sha else None,
-                    "agent_id": shift_by_sha[c.sha].agent_id if c.sha in shift_by_sha else None,
-                }
+        return RepoLogDto(
+            ref=ref,
+            path=path,
+            commits=tuple(
+                RepoCommitEntryDto(
+                    sha=c.sha,
+                    author_name=c.author_name,
+                    author_email=c.author_email,
+                    timestamp_ns=c.timestamp_ns,
+                    subject=c.subject,
+                    shift_id=shift_by_sha[c.sha].shift_id if c.sha in shift_by_sha else None,
+                    agent_id=shift_by_sha[c.sha].agent_id if c.sha in shift_by_sha else None,
+                )
                 for c in commits
-            ],
-        }
+            ),
+        )
 
-    async def diff_repo(self, base: str, head: str, *, path: str = "") -> Mapping[str, Any]:
+    async def diff_repo(self, base: str, head: str, *, path: str = "") -> RepoDiffDto:
         if not base.strip() or not head.strip():
             raise ValidationFailedError("Repo diff requires non-empty 'base' and 'head' refs.")
         raw_diff = self._deps.repo.diff(base.strip(), head.strip(), path=path)
@@ -160,13 +180,13 @@ class CompanyAdminAuditOps:
             if truncated
             else raw_diff
         )
-        return {
-            "base": base.strip(),
-            "head": head.strip(),
-            "path": path,
-            "diff": diff_text,
-            "truncated": truncated,
-        }
+        return RepoDiffDto(
+            base=base.strip(),
+            head=head.strip(),
+            path=path,
+            diff=diff_text,
+            truncated=truncated,
+        )
 
     async def rollback_agent_repo(
         self,
@@ -175,7 +195,7 @@ class CompanyAdminAuditOps:
         target_sha: str,
         reason: str = "",
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
+    ) -> RepoRollbackDto:
         if not _AGENT_ID_RE.match(agent_id):
             raise ValidationFailedError(f"Invalid agent_id '{agent_id}'.")
         sha = target_sha.strip()
@@ -213,12 +233,12 @@ class CompanyAdminAuditOps:
                     },
                 )
             )
-        return {
-            "agent_id": agent_id,
-            "path_prefix": expected_prefix,
-            "commit_sha": commit_sha,
-            "target_sha": sha,
-        }
+        return RepoRollbackDto(
+            agent_id=agent_id,
+            path_prefix=expected_prefix,
+            commit_sha=commit_sha,
+            target_sha=sha,
+        )
 
     async def list_shifts(
         self,
@@ -227,7 +247,7 @@ class CompanyAdminAuditOps:
         status: str | None = None,
         cursor: str | None = None,
         limit: int = 30,
-    ) -> Mapping[str, Any]:
+    ) -> ShiftListDto:
         bounded = max(1, min(limit, 200))
         valid_status: ShiftStatus | None = None
         if status is not None and status.strip():
@@ -249,7 +269,7 @@ class CompanyAdminAuditOps:
                 offset = max(0, int(cursor.strip()))
             except ValueError as exc:
                 raise ValidationFailedError("Invalid shifts cursor.") from exc
-        clean_aid = agent_id.removeprefix("agent:") if agent_id else None
+        clean_aid = normalize_agent_id(agent_id) if agent_id else None
         with self._deps.state.begin_read() as ro:
             rows = list(
                 ro.scheduler.list_shifts(
@@ -270,9 +290,9 @@ class CompanyAdminAuditOps:
                 else ()
             )
             shifts_out.append(_serialize_shift(s, receipt=_extract_receipt(rec_rows)))
-        return {"shifts": shifts_out, "next_cursor": next_cursor}
+        return ShiftListDto(shifts=tuple(shifts_out), next_cursor=next_cursor)
 
-    async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]:
+    async def get_shift_transcript(self, shift_id: str) -> ShiftTranscriptDto:
         with self._deps.state.begin_read() as ro:
             shift = ro.scheduler.get_shift(shift_id)
             if shift is None:
@@ -286,10 +306,10 @@ class CompanyAdminAuditOps:
             else ()
         )
         receipt = _extract_receipt(session_rows)
-        return {
-            "shift": _serialize_shift(shift, receipt=receipt),
-            "receipt": receipt,
-            "session_entries": [
+        return ShiftTranscriptDto(
+            shift=_serialize_shift(shift, receipt=receipt),
+            receipt=receipt,
+            session_entries=tuple(
                 {
                     "shift_id": rec.shift_id,
                     "agent_id": rec.agent_id,
@@ -298,8 +318,8 @@ class CompanyAdminAuditOps:
                     "data": scrub_value(dict(rec.data)),
                 }
                 for rec in session_rows
-            ],
-            "audit_entries": [
+            ),
+            audit_entries=tuple(
                 {
                     "audit_id": a.audit_id,
                     "occurred_at_ns": a.occurred_at_ns,
@@ -312,8 +332,8 @@ class CompanyAdminAuditOps:
                     "metadata": json.loads(a.metadata_redacted_json or "{}"),
                 }
                 for a in audit_rows
-            ],
-            "usage": [
+            ),
+            usage=tuple(
                 {
                     "usage_id": u.usage_id,
                     "provider": u.provider,
@@ -330,8 +350,8 @@ class CompanyAdminAuditOps:
                     "minor_exponent": u.minor_exponent,
                 }
                 for u in usage_rows
-            ],
-        }
+            ),
+        )
 
     async def steer_agent(
         self,
@@ -340,8 +360,8 @@ class CompanyAdminAuditOps:
         mode: str,
         message: str,
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
-        agent_id = agent_id.removeprefix("agent:").strip()
+    ) -> AgentSteerDto:
+        agent_id = normalize_agent_id(agent_id)
         if mode not in {"follow_up", "interrupt_redirect"}:
             raise ValidationFailedError("Steer mode must be 'follow_up' or 'interrupt_redirect'.")
         clean_msg = message.strip()
@@ -364,6 +384,16 @@ class CompanyAdminAuditOps:
                 "source": "board",
             }
         )
+        encoded_payload = encode_inbox_payload(
+            InboxPayloadEnvelope(
+                source="board",
+                actor_id=actor_id,
+                resource_ref=f"agent:{agent_id}",
+                correlation_id=event_id,
+                loop_depth=0,
+                payload=payload_dict,
+            )
+        )
 
         with self._deps.state.begin_write() as uow:
             agent = uow.agents.get(agent_id)
@@ -377,7 +407,7 @@ class CompanyAdminAuditOps:
                     agent_id=agent_id,
                     event_id=event_id,
                     topic="board.steer",
-                    event_payload_json=json.dumps(payload_dict, sort_keys=True, ensure_ascii=False),
+                    event_payload_json=encoded_payload,
                     priority=0,
                     state="queued",
                     attempt_count=0,
@@ -387,6 +417,22 @@ class CompanyAdminAuditOps:
                 )
             )
             running = uow.scheduler.get_running_shift(agent_id)
+            if self._deps.audit is not None:
+                self._deps.audit.record_in_uow(
+                    uow,
+                    AuditEventInput(
+                        actor_id=actor_id,
+                        action="agent.steer",
+                        resource=f"agent:{agent_id}",
+                        outcome="allowed",
+                        reason_code=mode,
+                        metadata={
+                            "inbox_item_id": item_id,
+                            "running_shift_id": running.shift_id if running is not None else None,
+                        },
+                    ),
+                    now_ns=now_ns,
+                )
             uow.commit()
 
         interrupted_shift_id: str | None = None
@@ -419,31 +465,15 @@ class CompanyAdminAuditOps:
                 )
             )
 
-        if self._deps.audit is not None:
-            self._deps.audit.record(
-                AuditEventInput(
-                    actor_id=actor_id,
-                    action="agent.steer",
-                    resource=f"agent:{agent_id}",
-                    outcome="allowed",
-                    reason_code=mode,
-                    metadata={
-                        "inbox_item_id": item_id,
-                        "interrupted_shift_id": interrupted_shift_id,
-                        "interrupted": interrupted,
-                    },
-                )
-            )
-
-        return {
-            "agent_id": agent_id,
-            "mode": mode,
-            "inbox_item_id": item_id,
-            "interrupted_shift_id": interrupted_shift_id,
-            "interrupted": interrupted,
-            "paused": paused_state is not None,
-            "pause_scope": paused_state.scope if paused_state is not None else None,
-        }
+        return AgentSteerDto(
+            agent_id=agent_id,
+            mode=mode,
+            inbox_item_id=item_id,
+            interrupted_shift_id=interrupted_shift_id,
+            interrupted=interrupted,
+            paused=paused_state is not None,
+            pause_scope=paused_state.scope if paused_state is not None else None,
+        )
 
 
 __all__ = ["MAX_REPO_TEXT_BYTES", "AdminAuditDeps", "CompanyAdminAuditOps"]

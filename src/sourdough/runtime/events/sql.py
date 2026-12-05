@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, PublishReceipt
 from sourdough.foundation.storage.event_stream import SqlEventStreamStore
 from sourdough.foundation.telemetry import get_logger
-from sourdough.runtime.events.topic import topic_matches, validate_topic, validate_topic_filter
+from sourdough.foundation.topics import topic_matches, validate_topic, validate_topic_filter
 
 _log = get_logger("sourdough.events.sql")
 

@@ -18,15 +18,17 @@ from tests.fakes.events import FakeEventTransport
 from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.cli import main as cli_main
+from sourdough.company.admin.connector_oauth import ConnectorOAuthService
 from sourdough.company.admin.events import AdminEventHub
-from sourdough.company.admin.production_recovery import (
-    RecoveryCtx,
-    finish_oauth_callback,
-    start_oauth_flow,
-)
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.external.webhook_verify import verify_webhook_signature
 from sourdough.foundation.config import RuntimeConfig
+from sourdough.foundation.contracts.admin import (
+    ConfigPatchResponseDto,
+    ConfigResponseDto,
+    HealthStatusDto,
+    SystemStatusDto,
+)
 from sourdough.foundation.contracts.connector import RawWebhookRequest
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.proxy import (
@@ -94,14 +96,23 @@ class _FakeAdmin:
     def __init__(self, hub: AdminEventHub | None = None) -> None:
         self._hub = hub
 
-    async def health(self) -> Mapping[str, Any]:
-        return {"ok": True, "service": "sourdough-server"}
+    async def health(self) -> HealthStatusDto:
+        return HealthStatusDto(ok=True, service="sourdough-server")
 
-    async def status(self) -> Mapping[str, Any]:
-        return {"instance_id": "test", "agent_count": 0}
+    async def status(self) -> SystemStatusDto:
+        return SystemStatusDto(
+            instance_id="test",
+            agent_count=0,
+            active_pauses=(),
+            repo_backend="local_git",
+            repo_available=True,
+            repo_error=None,
+        )
 
-    async def get_config(self) -> Mapping[str, Any]:
-        return {"config": {}, "base_hash": "h1", "json_schema": {}, "env_overrides": {}}
+    async def get_config(self) -> ConfigResponseDto:
+        return ConfigResponseDto(
+            config={}, base_hash="h1", json_schema={}, env_overrides={}, backend_health={}
+        )
 
     async def patch_config(
         self,
@@ -110,9 +121,9 @@ class _FakeAdmin:
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
+    ) -> ConfigPatchResponseDto:
         del patch, base_hash, replace_paths, actor_id
-        return {}
+        return ConfigPatchResponseDto(config={}, base_hash="h2", env_overrides={})
 
     async def fetch_connector_view(
         self,
@@ -540,28 +551,17 @@ def test_wave2_oauth_state_ttl_expires_after_600s() -> None:
             ]
 
     clk = _Clk(1_000_000_000_000)
-    states: dict[str, tuple[str, str, int]] = {}
     fake_conn: Any = _OAuthConnectors()
-    started = start_oauth_flow(fake_conn, states, "crm", clock=clk)
-
-    async def _noop_emit(**kwargs: Any) -> None:
-        return None
-
-    ctx = RecoveryCtx(
-        state=None,  # type: ignore[arg-type]
-        connectors=fake_conn,
-        clock=clk,
-        record_audit=lambda **kwargs: None,
-        emit=_noop_emit,
-    )
+    oauth = ConnectorOAuthService(connectors=fake_conn, clock=clk)
+    started = oauth.start_oauth("crm")
     # Wrong connector name MUST NOT consume the valid connector's pending state token.
     with pytest.raises(ValidationFailedError):
-        finish_oauth_callback(ctx, states, "other", code="abc", state_param=started["state"])
-    assert started["state"] in states
+        oauth.finish_callback("other", code="abc", state_param=started.state)
+    assert started.state in oauth._oauth_states
 
     clk.t += 601 * 1_000_000_000
     with pytest.raises(ValidationFailedError, match="expired"):
-        finish_oauth_callback(ctx, states, "crm", code="abc", state_param=started["state"])
+        oauth.finish_callback("crm", code="abc", state_param=started.state)
 
 
 def test_wave2_live_admin_ids_reload_strict_ingress_booleans_and_cli_flag(

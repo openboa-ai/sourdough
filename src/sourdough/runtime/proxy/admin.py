@@ -30,6 +30,7 @@ from sourdough.runtime.proxy.admin_security import AdminSecurityConfig, validate
 from sourdough.runtime.proxy.body import (
     MAX_BOOTSTRAP_BODY_BYTES,
     MAX_WEBHOOK_BODY_BYTES,
+    dataclass_to_json_response,
     read_bounded_body,
     read_json_object,
 )
@@ -67,19 +68,19 @@ def extract_admin_actor(request: Request, deps: AdminIngressDeps) -> str:
 
 async def handle_healthz(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     del request
-    return JSONResponse(dict(await deps.admin.health()))
+    return dataclass_to_json_response(await deps.admin.health())
 
 
 async def handle_status(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
-        return JSONResponse(dict(await deps.admin.status()))
+        return dataclass_to_json_response(await deps.admin.status())
     except SourdoughError as exc:
         return problem_response(exc, request)
 
 
 async def handle_get_config(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
-        return JSONResponse(dict(await deps.admin.get_config()))
+        return dataclass_to_json_response(await deps.admin.get_config())
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -106,7 +107,7 @@ async def handle_patch_config(request: Request, deps: AdminIngressDeps) -> JSONR
             replace_paths=replace_paths,
             actor_id=actor,
         )
-        return JSONResponse(dict(snap))
+        return dataclass_to_json_response(snap)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -204,7 +205,7 @@ async def handle_connector_view(request: Request, deps: AdminIngressDeps) -> JSO
         refresh = request.query_params.get("refresh", "").lower() in {"1", "true"}
         params = {k: v for k, v in request.query_params.items() if k != "refresh"}
         data = await deps.admin.fetch_connector_view(name, view_id, params=params, refresh=refresh)
-        return JSONResponse(dict(data))
+        return dataclass_to_json_response(data)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -239,7 +240,7 @@ async def handle_bootstrap(request: Request, deps: AdminIngressDeps) -> JSONResp
             request, max_bytes=MAX_BOOTSTRAP_BODY_BYTES, label="Bootstrap body"
         )
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(dict(await deps.admin_ops.bootstrap(body, actor_id=actor)))
+        return dataclass_to_json_response(await deps.admin_ops.bootstrap(body, actor_id=actor))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -248,7 +249,7 @@ async def handle_export(request: Request, deps: AdminIngressDeps) -> JSONRespons
     if deps.admin_ops is None:
         return problem_response(NotFoundError("Export endpoint not enabled."), request)
     try:
-        return JSONResponse(dict(await deps.admin_ops.export_bundle()))
+        return dataclass_to_json_response(await deps.admin_ops.export_bundle())
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -264,7 +265,7 @@ async def handle_pause_engage(request: Request, deps: AdminIngressDeps) -> JSONR
         res = await deps.admin_ops.engage_pause(
             body["scope"], reason=str(body.get("reason", "")), actor_id=actor
         )
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -276,6 +277,6 @@ async def handle_pause_resume(request: Request, deps: AdminIngressDeps) -> JSONR
         scope = str(request.path_params["scope"])
         actor = extract_admin_actor(request, deps)
         res = await deps.admin_ops.resume_pause(scope, actor_id=actor)
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)

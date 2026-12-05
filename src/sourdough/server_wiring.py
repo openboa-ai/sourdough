@@ -4,11 +4,31 @@ from __future__ import annotations
 
 import os
 import pathlib
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 
 from sourdough.agent.runner import GitPullResult, GitPushResult
+from sourdough.company import (
+    AdminAuditDeps,
+    AdminEventHub,
+    AdminHandlerDeps,
+    AdminProductionDeps,
+    AgentService,
+    AuditService,
+    BootstrapDeps,
+    CompanyAdminAuditOps,
+    CompanyAdminHandler,
+    CompanyAdminProductionOps,
+    ConnectorService,
+    OperationalPauseService,
+    PolicyService,
+    PublishCoordinator,
+    TimerScheduler,
+    WorkBoardService,
+)
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
+from sourdough.foundation.contracts.execution import SessionStore
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxHandle, SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
@@ -16,7 +36,12 @@ from sourdough.foundation.errors import NotFoundError
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry
 from sourdough.runtime.events import create_event_transport
-from sourdough.runtime.proxy import AdminSecurityConfig, ProviderEndpoint, parse_cors_origins
+from sourdough.runtime.proxy import (
+    AdminSecurityConfig,
+    ProviderEndpoint,
+    ShiftTokenRegistry,
+    parse_cors_origins,
+)
 from sourdough.runtime.repos import (
     GitSyncContext,
     commit_and_push_safety_net,
@@ -160,3 +185,83 @@ def resolve_admin_security(
         default_actor_id=admin_ids[0] if admin_ids else "board:owner",
         admin_ids_provider=admin_ids_provider,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class AdminStackInput:
+    """Bounded Composition-Root inputs for assembling :8080 admin handlers (REQ-REF-16)."""
+
+    cfg: RuntimeConfig
+    config_mgr: ConfigManager
+    state: SqlStateStore
+    repo: RepoStore
+    sandbox: SandboxRuntime
+    events: EventTransport
+    tokens: ShiftTokenRegistry
+    audit: AuditService
+    pause: OperationalPauseService
+    policies: PolicyService
+    agents: AgentService
+    work_board: WorkBoardService
+    publish_coordinator: PublishCoordinator
+    timers: TimerScheduler
+    connectors: ConnectorService
+    sessions: SessionStore
+    interrupt_shift: Callable[[str, str], Awaitable[bool]]
+
+
+def build_admin_stack(
+    inp: AdminStackInput,
+) -> tuple[AdminEventHub, CompanyAdminHandler, CompanyAdminAuditOps, CompanyAdminProductionOps]:
+    """Assemble the :8080 AdminEventHub and all 3 cohesive Admin handler stacks."""
+    event_hub = AdminEventHub(inp.events)
+    admin_handler = CompanyAdminHandler(
+        AdminHandlerDeps(
+            config_mgr=inp.config_mgr,
+            state=inp.state,
+            repo=inp.repo,
+            pause=inp.pause,
+            connectors=inp.connectors,
+            bootstrap_deps=BootstrapDeps(
+                state=inp.state,
+                repo=inp.repo,
+                policies=inp.policies,
+                agents=inp.agents,
+                work_board=inp.work_board,
+                timers=inp.timers,
+                audit=inp.audit,
+            ),
+            event_hub=event_hub,
+            transport=inp.events,
+            sandbox_health_fn=inp.sandbox.is_available,
+            events_backend_name=inp.cfg.events.transport,
+            sandbox_backend_name=inp.cfg.sandbox.runtime,
+            audit=inp.audit,
+        )
+    )
+    admin_audit = CompanyAdminAuditOps(
+        AdminAuditDeps(
+            state=inp.state,
+            repo=inp.repo,
+            transport=inp.events,
+            sessions=inp.sessions,
+            audit=inp.audit,
+            pause_guard=inp.pause,
+            revoke_shift_token=inp.tokens.revoke_shift,
+            interrupt_shift=inp.interrupt_shift,
+        )
+    )
+    admin_prod = CompanyAdminProductionOps(
+        AdminProductionDeps(
+            state=inp.state,
+            repo=inp.repo,
+            config_mgr=inp.config_mgr,
+            pause=inp.pause,
+            work_board=inp.work_board,
+            connectors=inp.connectors,
+            publish_coordinator=inp.publish_coordinator,
+            transport=inp.events,
+            audit=inp.audit,
+        )
+    )
+    return event_hub, admin_handler, admin_audit, admin_prod

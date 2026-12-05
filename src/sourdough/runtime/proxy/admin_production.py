@@ -12,7 +12,7 @@ from sourdough.runtime.proxy.admin import (
     problem_response,
 )
 from sourdough.runtime.proxy.admin_audit import _parse_int_query
-from sourdough.runtime.proxy.body import read_json_object
+from sourdough.runtime.proxy.body import dataclass_to_json_response, read_json_object
 
 
 def _parse_optional_int_query(request: Request, name: str) -> int | None:
@@ -29,7 +29,7 @@ async def handle_overview(request: Request, deps: AdminIngressDeps) -> JSONRespo
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Overview endpoint not enabled."), request)
     try:
-        return JSONResponse(dict(await deps.admin_prod.get_overview()))
+        return dataclass_to_json_response(await deps.admin_prod.get_overview())
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -39,7 +39,7 @@ async def handle_digest(request: Request, deps: AdminIngressDeps) -> JSONRespons
         return problem_response(NotFoundError("Digest endpoint not enabled."), request)
     try:
         since_ns = _parse_optional_int_query(request, "since_ns")
-        return JSONResponse(dict(await deps.admin_prod.get_digest(since_ns=since_ns)))
+        return dataclass_to_json_response(await deps.admin_prod.get_digest(since_ns=since_ns))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -55,8 +55,8 @@ async def handle_board_ack(request: Request, deps: AdminIngressDeps) -> JSONResp
         ):
             raise ValidationFailedError("'ack_at_ns' must be an integer.")
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(
-            dict(await deps.admin_prod.ack_board_visit(ack_at_ns=ack_at_ns, actor_id=actor))
+        return dataclass_to_json_response(
+            await deps.admin_prod.ack_board_visit(ack_at_ns=ack_at_ns, actor_id=actor)
         )
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -78,7 +78,7 @@ async def handle_approve_work(request: Request, deps: AdminIngressDeps) -> JSONR
             title=str(body.get("title", "")),
             actor_id=actor,
         )
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -88,7 +88,7 @@ async def handle_repo_branches(request: Request, deps: AdminIngressDeps) -> JSON
         return problem_response(NotFoundError("Repo branches endpoint not enabled."), request)
     try:
         prefix = request.query_params.get("prefix", "")
-        return JSONResponse(dict(await deps.admin_prod.list_repo_branches(prefix=prefix)))
+        return dataclass_to_json_response(await deps.admin_prod.list_repo_branches(prefix=prefix))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -100,10 +100,8 @@ async def handle_list_briefings(request: Request, deps: AdminIngressDeps) -> JSO
         cursor = request.query_params.get("cursor") or None
         limit = _parse_int_query(request, "limit", 20)
         since_ns = _parse_optional_int_query(request, "since_ns")
-        return JSONResponse(
-            dict(
-                await deps.admin_prod.list_briefings(cursor=cursor, limit=limit, since_ns=since_ns)
-            )
+        return dataclass_to_json_response(
+            await deps.admin_prod.list_briefings(cursor=cursor, limit=limit, since_ns=since_ns)
         )
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -116,8 +114,8 @@ async def handle_list_inbox(request: Request, deps: AdminIngressDeps) -> JSONRes
         agent_id = request.query_params.get("agent_id") or None
         state = request.query_params.get("state") or None
         limit = _parse_int_query(request, "limit", 100)
-        return JSONResponse(
-            dict(await deps.admin_prod.list_inbox(agent_id=agent_id, state=state, limit=limit))
+        return dataclass_to_json_response(
+            await deps.admin_prod.list_inbox(agent_id=agent_id, state=state, limit=limit)
         )
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -129,7 +127,9 @@ async def handle_retry_inbox(request: Request, deps: AdminIngressDeps) -> JSONRe
     try:
         item_id = str(request.path_params["item_id"])
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(dict(await deps.admin_prod.retry_inbox(item_id, actor_id=actor)))
+        return dataclass_to_json_response(
+            await deps.admin_prod.retry_inbox(item_id, actor_id=actor)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -140,7 +140,9 @@ async def handle_cancel_inbox(request: Request, deps: AdminIngressDeps) -> JSONR
     try:
         item_id = str(request.path_params["item_id"])
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(dict(await deps.admin_prod.cancel_inbox(item_id, actor_id=actor)))
+        return dataclass_to_json_response(
+            await deps.admin_prod.cancel_inbox(item_id, actor_id=actor)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -160,7 +162,7 @@ async def handle_resolve_outbox(request: Request, deps: AdminIngressDeps) -> JSO
             reason=str(body.get("reason", "")),
             actor_id=actor,
         )
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -172,7 +174,9 @@ async def handle_patch_connector(request: Request, deps: AdminIngressDeps) -> JS
         body = await read_json_object(request, label="Connector patch body")
         name = str(request.path_params["name"])
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(dict(await deps.admin_prod.patch_connector(name, body, actor_id=actor)))
+        return dataclass_to_json_response(
+            await deps.admin_prod.patch_connector(name, body, actor_id=actor)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -182,7 +186,7 @@ async def handle_start_connector_oauth(request: Request, deps: AdminIngressDeps)
         return problem_response(NotFoundError("Connector OAuth endpoint not enabled."), request)
     try:
         name = str(request.path_params["name"])
-        return JSONResponse(dict(await deps.admin_prod.start_connector_oauth(name)))
+        return dataclass_to_json_response(await deps.admin_prod.start_connector_oauth(name))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -199,11 +203,9 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
             code = str(body.get("code", ""))
             state = str(body.get("state", ""))
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(
-            dict(
-                await deps.admin_prod.callback_connector_oauth(
-                    name, code=code, state=state, actor_id=actor
-                )
+        return dataclass_to_json_response(
+            await deps.admin_prod.callback_connector_oauth(
+                name, code=code, state=state, actor_id=actor
             )
         )
     except SourdoughError as exc:

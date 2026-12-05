@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 
 import sqlalchemy as sa
@@ -17,6 +16,7 @@ from sourdough.foundation.contracts.state_models import (
     ShiftStatus,
     TimerRecord,
 )
+from sourdough.foundation.inbox_payload import extract_inbox_work_id
 from sourdough.foundation.storage.schema import agents_table, inbox_table, shifts_table
 
 
@@ -187,28 +187,12 @@ def mark_inbox_cancelled(conn: Connection, item_id: str, *, now_ns: int) -> Inbo
 
 
 def inbox_batch_bucket(topic: str, event_payload_json: str) -> tuple[str, str | None]:
-    """Classify an inbox item into an isolated session bucket (ADR-46.2).
-
-    Prevents consolidation idle-skip from dropping unrelated events and prevents
-    distinct work items from collapsing into the shared `"ops"` scope.
-    """
+    """Classify an inbox item into an isolated session bucket via Tier 0 codec (REQ-REF-13)."""
     if topic == "memory.consolidation_due":
         return ("consolidation", None)
-    try:
-        raw = json.loads(event_payload_json)
-    except json.JSONDecodeError:
-        return ("ops", None)
-    if not isinstance(raw, dict):
-        return ("ops", None)
-    inner = raw.get("payload")
-    payload = inner if isinstance(inner, dict) else raw
-    wid = payload.get("work_id") or raw.get("work_id")
-    if not isinstance(wid, str) or not wid.strip():
-        data = payload.get("data")
-        if isinstance(data, dict):
-            wid = data.get("work_id")
-    if isinstance(wid, str) and wid.strip():
-        return ("work", wid.strip())
+    wid = extract_inbox_work_id(event_payload_json)
+    if wid:
+        return ("work", wid)
     return ("ops", None)
 
 

@@ -96,9 +96,9 @@ def _load_call_args(ns: argparse.Namespace) -> dict[str, Any]:
 
 def _dispatch(ns: argparse.Namespace, client: SourdoughClient) -> dict[str, Any]:
     if ns.command == "actions":
-        return client.list_actions(query=ns.query, namespace=ns.namespace)
+        return client.list_actions(query=ns.query, namespace=ns.namespace).to_dict()
     if ns.command == "describe":
-        return client.describe(ns.action)
+        return client.describe(ns.action).to_dict()
     if ns.command == "call":
         args = _load_call_args(ns)
         fields = [f.strip() for f in str(ns.fields).split(",") if f.strip()]
@@ -108,7 +108,7 @@ def _dispatch(ns: argparse.Namespace, client: SourdoughClient) -> dict[str, Any]
             idempotency_key=ns.idempotency_key,
             dry_run=bool(ns.dry_run),
             fields=fields,
-        )
+        ).to_dict()
     raise ActionClientError(
         code="validation_error",
         message=f"Unknown subcommand '{ns.command}'.",

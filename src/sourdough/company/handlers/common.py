@@ -18,6 +18,7 @@ MAX_PAGE_LIMIT = 100
 ActionHandlerFn = Callable[[ActionCallRequest], Awaitable[Mapping[str, Any]]]
 ResourceFn = Callable[[ActionCallRequest], str]
 ContextFn = Callable[[ActionCallRequest], Mapping[str, Any]]
+IsReadOnlyFn = Callable[[Mapping[str, Any]], bool]
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -36,6 +37,7 @@ class ActionSpec:
     handler: ActionHandlerFn
     resource_fn: ResourceFn | None = None
     context_fn: ContextFn | None = None
+    is_read_only_fn: IsReadOnlyFn | None = None
 
 
 def format_validation_error(action: str, exc: ValidationError) -> ValidationFailedError:
@@ -59,6 +61,7 @@ def typed_action[M: ActionArgsModel](
     descriptor: ActionDescriptor,
     resource_fn: ResourceFn | None = None,
     context_fn: ContextFn | None = None,
+    is_read_only_fn: IsReadOnlyFn | None = None,
 ) -> ActionSpec:
     """Bind a Pydantic v2 input model as the single source for schema & runtime validation."""
     bound_desc = replace(descriptor, input_schema=model_cls.model_json_schema())
@@ -75,6 +78,7 @@ def typed_action[M: ActionArgsModel](
         handler=_wrapped,
         resource_fn=resource_fn,
         context_fn=context_fn,
+        is_read_only_fn=is_read_only_fn,
     )
 
 

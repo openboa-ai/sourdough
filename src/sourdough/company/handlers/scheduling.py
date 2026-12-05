@@ -18,12 +18,10 @@ from sourdough.company.handlers.common import (
 from sourdough.company.scheduler import ScheduleTimerInput, TimerScheduler
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import EventSubscriptionRecord, TimerStatus
+from sourdough.foundation.contracts.state_models import TimerStatus
 from sourdough.foundation.contracts.types import (
     Clock,
     IdGenerator,
-    SystemClock,
-    UuidIdGenerator,
     normalize_agent_id,
 )
 from sourdough.foundation.errors import ValidationFailedError
@@ -135,28 +133,13 @@ async def _timer_set(
     req: ActionCallRequest,
     args: TimerSetArgs,
     *,
-    state: StateStore,
     timers: TimerScheduler,
-    clk: Clock,
 ) -> Mapping[str, Any]:
     if args.mode == "cancel":
         assert args.timer_id is not None
         if req.dry_run:
             return {"dry_run": True, "mode": "cancel", "timer_id": args.timer_id}
-        now_ns = clk.now_ns()
-        with state.begin_write() as uow:
-            existing = next(
-                (t for t in uow.scheduler.list_timers(limit=5000) if t.timer_id == args.timer_id),
-                None,
-            )
-            uow.scheduler.update_timer_schedule(
-                args.timer_id,
-                due_at_ns=existing.due_at_ns if existing is not None else now_ns,
-                status="cancelled",
-                fire_count=existing.fire_count if existing is not None else 0,
-                updated_at_ns=now_ns,
-            )
-            uow.commit()
+        timers.cancel_timer(args.timer_id)
         return {"timer_id": args.timer_id, "status": "cancelled"}
     assert args.label is not None
     kind: Literal["once", "recurring"] = args.mode
@@ -208,37 +191,26 @@ async def _sub_set(
     req: ActionCallRequest,
     args: SubscriptionSetArgs,
     *,
-    state: StateStore,
-    clk: Clock,
-    idg: IdGenerator,
+    timers: TimerScheduler,
 ) -> Mapping[str, Any]:
     agent_id = _target_agent(req, args.agent_id)
     if args.mode == "delete":
         if req.dry_run:
             return {"dry_run": True, "mode": "delete", "agent_id": agent_id, "label": args.label}
-        with state.begin_write() as uow:
-            deleted = uow.scheduler.delete_subscription(agent_id, args.label)
-            uow.commit()
+        deleted = timers.delete_subscription(agent_id, args.label)
         return {"deleted": deleted, "agent_id": agent_id, "label": args.label}
     assert args.topic_pattern is not None
     pattern = validate_topic_filter(args.topic_pattern, allow_catch_all=False)
     if req.dry_run:
         return {"dry_run": True, "mode": "upsert", "agent_id": agent_id, "topic_pattern": pattern}
-    now_ns = clk.now_ns()
-    sub = EventSubscriptionRecord(
-        subscription_id=idg.new_id("sub"),
+    sub = timers.upsert_subscription(
         agent_id=agent_id,
         label=args.label,
         topic_pattern=pattern,
-        enabled=args.enabled,
         assigned_by=req.actor_id,
-        created_at_ns=now_ns,
-        updated_at_ns=now_ns,
+        enabled=args.enabled,
         resource_filter=args.resource_filter,
     )
-    with state.begin_write() as uow:
-        uow.scheduler.upsert_subscription(sub)
-        uow.commit()
     return {"subscription_id": sub.subscription_id, "agent_id": agent_id, "topic_pattern": pattern}
 
 
@@ -250,8 +222,7 @@ def build_scheduling_actions(
     ids: IdGenerator | None = None,
 ) -> list[ActionSpec]:
     """Build timer.list, timer.set, subscription.list, subscription.set (4 actions)."""
-    clk: Clock = clock or SystemClock()
-    idg: IdGenerator = ids or UuidIdGenerator()
+    del clock, ids
     return [
         typed_action(
             TimerListArgs,
@@ -265,7 +236,7 @@ def build_scheduling_actions(
         ),
         typed_action(
             TimerSetArgs,
-            functools.partial(_timer_set, state=state, timers=timers, clk=clk),
+            functools.partial(_timer_set, timers=timers),
             descriptor=ActionDescriptor(
                 name="timer.set",
                 namespace="timer",
@@ -287,7 +258,7 @@ def build_scheduling_actions(
         ),
         typed_action(
             SubscriptionSetArgs,
-            functools.partial(_sub_set, state=state, clk=clk, idg=idg),
+            functools.partial(_sub_set, timers=timers),
             descriptor=ActionDescriptor(
                 name="subscription.set",
                 namespace="subscription",

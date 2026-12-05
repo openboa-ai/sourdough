@@ -11,7 +11,7 @@ from sourdough.runtime.proxy.admin import (
     extract_admin_actor,
     problem_response,
 )
-from sourdough.runtime.proxy.body import read_json_object
+from sourdough.runtime.proxy.body import dataclass_to_json_response, read_json_object
 
 
 def _parse_int_query(request: Request, name: str, default: int) -> int:
@@ -30,7 +30,9 @@ async def handle_repo_files(request: Request, deps: AdminIngressDeps) -> JSONRes
     try:
         ref = request.query_params.get("ref", "main")
         prefix = request.query_params.get("prefix", "")
-        return JSONResponse(dict(await deps.admin_audit.list_repo_files(ref=ref, prefix=prefix)))
+        return dataclass_to_json_response(
+            await deps.admin_audit.list_repo_files(ref=ref, prefix=prefix)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -41,7 +43,7 @@ async def handle_repo_file(request: Request, deps: AdminIngressDeps) -> JSONResp
     try:
         path = request.query_params.get("path", "")
         ref = request.query_params.get("ref", "main")
-        return JSONResponse(dict(await deps.admin_audit.read_repo_file(path, ref=ref)))
+        return dataclass_to_json_response(await deps.admin_audit.read_repo_file(path, ref=ref))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -53,8 +55,8 @@ async def handle_repo_log(request: Request, deps: AdminIngressDeps) -> JSONRespo
         ref = request.query_params.get("ref", "main")
         path = request.query_params.get("path", "")
         limit = _parse_int_query(request, "limit", 20)
-        return JSONResponse(
-            dict(await deps.admin_audit.list_repo_log(ref=ref, path=path, limit=limit))
+        return dataclass_to_json_response(
+            await deps.admin_audit.list_repo_log(ref=ref, path=path, limit=limit)
         )
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -67,7 +69,7 @@ async def handle_repo_diff(request: Request, deps: AdminIngressDeps) -> JSONResp
         base = request.query_params.get("base", "")
         head = request.query_params.get("head", "")
         path = request.query_params.get("path", "")
-        return JSONResponse(dict(await deps.admin_audit.diff_repo(base, head, path=path)))
+        return dataclass_to_json_response(await deps.admin_audit.diff_repo(base, head, path=path))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -87,7 +89,7 @@ async def handle_repo_agent_rollback(request: Request, deps: AdminIngressDeps) -
             reason=str(body.get("reason", "")),
             actor_id=actor,
         )
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -100,11 +102,9 @@ async def handle_list_shifts(request: Request, deps: AdminIngressDeps) -> JSONRe
         status = request.query_params.get("status") or None
         cursor = request.query_params.get("cursor") or None
         limit = _parse_int_query(request, "limit", 30)
-        return JSONResponse(
-            dict(
-                await deps.admin_audit.list_shifts(
-                    agent_id=agent_id, status=status, cursor=cursor, limit=limit
-                )
+        return dataclass_to_json_response(
+            await deps.admin_audit.list_shifts(
+                agent_id=agent_id, status=status, cursor=cursor, limit=limit
             )
         )
     except SourdoughError as exc:
@@ -116,7 +116,7 @@ async def handle_shift_transcript(request: Request, deps: AdminIngressDeps) -> J
         return problem_response(NotFoundError("Shift transcript endpoint not enabled."), request)
     try:
         shift_id = str(request.path_params["shift_id"])
-        return JSONResponse(dict(await deps.admin_audit.get_shift_transcript(shift_id)))
+        return dataclass_to_json_response(await deps.admin_audit.get_shift_transcript(shift_id))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -138,6 +138,6 @@ async def handle_agent_steer(request: Request, deps: AdminIngressDeps) -> JSONRe
             message=body["message"],
             actor_id=actor,
         )
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)

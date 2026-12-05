@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Sequence
 from typing import NewType, Protocol
+
+AGENT_ID_PATTERN = r"[a-z][a-z0-9_-]{1,47}"
+AGENT_ID_RE = re.compile(rf"^{AGENT_ID_PATTERN}$")
 
 InstanceId = NewType("InstanceId", str)
 AgentId = NewType("AgentId", str)

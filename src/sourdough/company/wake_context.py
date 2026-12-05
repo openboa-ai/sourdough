@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sourdough.company.collab.work_events import extract_work_branches
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
@@ -15,7 +14,9 @@ from sourdough.foundation.contracts.state_models import (
     WorkEntryRecord,
     WorkItemRecord,
 )
+from sourdough.foundation.inbox_payload import extract_inbox_work_id
 from sourdough.foundation.scrubbing import scrub_text
+from sourdough.foundation.work_branches import extract_work_branches
 
 MAX_WAKE_CONTEXT_BYTES = 12 * 1024
 _MAX_DESC_CHARS = 1500
@@ -32,17 +33,6 @@ class WakeContextOptions:
     agent_dir: str = ""
     hydrate_memory: bool = False
     include_org_radar: bool = False
-
-
-def _unwrap_event_payload(raw_json: str) -> dict[str, object]:
-    try:
-        parsed = json.loads(raw_json)
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-    inner = parsed.get("payload")
-    return inner if isinstance(inner, dict) else parsed
 
 
 def _fmt_ns_utc(ts_ns: int | None) -> str:
@@ -285,14 +275,9 @@ def _render_memory_snapshot(repo: RepoStore | None, *, agent_dir: str, default_b
 def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> list[str]:
     work_ids: list[str] = []
     for item in batch:
-        payload = _unwrap_event_payload(item.event_payload_json)
-        wid = payload.get("work_id")
-        if not isinstance(wid, str) or not wid.strip():
-            data = payload.get("data")
-            if isinstance(data, dict):
-                wid = data.get("work_id")
-        if isinstance(wid, str) and wid.strip() and wid.strip() not in work_ids:
-            work_ids.append(wid.strip())
+        wid = extract_inbox_work_id(item.event_payload_json)
+        if wid and wid not in work_ids:
+            work_ids.append(wid)
     return work_ids
 
 

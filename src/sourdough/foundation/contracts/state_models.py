@@ -1,4 +1,4 @@
-"""Immutable Port 3 StateStore record DTOs covering all 18 normalized Core OS tables."""
+"""Immutable Port 3 StateStore record DTOs covering all 19 normalized Core OS tables."""
 
 from __future__ import annotations
 
@@ -356,3 +356,13 @@ class UsageRecord:
     cost_minor: int | None = None
     currency: str | None = None
     minor_exponent: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BoardAckRecord:
+    """Durable Board visit acknowledgement persisted in board_state (REQ-REF-15)."""
+
+    scope: str
+    ack_at_ns: int
+    ack_by: str
+    updated_at_ns: int

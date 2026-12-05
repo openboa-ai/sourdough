@@ -182,8 +182,8 @@ def test_agent_service_hire_immutable_provider_boundary_and_retire(tmp_path: pat
         # Retire bumps fencing token and revokes active tokens.
         tok = tokens.mint(ShiftPrincipal("inst-a", "analyst", "sh-a", 1, expires_at_ns=10**19))
         retired = agents.retire("analyst", actor_id="board:owner", reason="Done")
-        assert retired.status == "retired"
-        assert retired.fencing_token == 2
+        assert retired.agent.status == "retired"
+        assert retired.agent.fencing_token == 2
         with pytest.raises(UnauthorizedError):
             tokens.verify(tok)
     finally:
