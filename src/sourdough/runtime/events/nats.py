@@ -18,7 +18,7 @@ from sourdough.foundation.storage.event_stream import (
     serialize_envelope,
 )
 from sourdough.foundation.telemetry import get_logger
-from sourdough.runtime.events.topic import validate_topic, validate_topic_filter
+from sourdough.foundation.topics import validate_topic, validate_topic_filter
 
 _log = get_logger("sourdough.events.nats")
 

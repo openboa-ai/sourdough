@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from sourdough.company.access.service import is_board_actor
 from sourdough.company.collab.work_board import UpdateWorkInput, WorkBoardService
-from sourdough.company.collab.work_events import clean_agent_id, work_branch_aliases
+from sourdough.company.collab.work_events import clean_agent_id
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -31,8 +31,44 @@ from sourdough.foundation.errors import (
     VersionConflictError,
 )
 from sourdough.foundation.telemetry import get_logger
+from sourdough.foundation.work_branches import normalize_work_branch, work_branch_aliases
 
 _log = get_logger("sourdough.publish")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishResult:
+    """Typed result returned by PublishCoordinator.publish() (REQ-REF-13)."""
+
+    status: str
+    branch: str
+    base_branch: str
+    commit_sha: str | None = None
+    pr_url: str | None = None
+    changed_files: tuple[str, ...] = ()
+    work_id: str | None = None
+    work_status: WorkStatus | None = None
+    work_version: int | None = None
+    unblocked_work_ids: tuple[str, ...] = ()
+
+    def to_action_data(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "status": self.status,
+            "branch": self.branch,
+            "base_branch": self.base_branch,
+            "commit_sha": self.commit_sha,
+            "pr_url": self.pr_url,
+            "changed_files": list(self.changed_files),
+        }
+        if self.work_id is not None:
+            out["work_id"] = self.work_id
+        if self.work_status is not None:
+            out["work_status"] = self.work_status
+        if self.work_version is not None:
+            out["work_version"] = self.work_version
+        if self.unblocked_work_ids or (self.status == "merged" and self.work_status == "done"):
+            out["unblocked_work_ids"] = list(self.unblocked_work_ids)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +157,9 @@ class PublishCoordinator:
         if item is None:
             raise NotFoundError(f"Work item '{req.work_id}' not found.")
         links: list[str] = json.loads(item.links_json or "[]")
-        normalized = {str(x).strip().removeprefix("branch:") for x in links}
+        normalized = {
+            normalize_work_branch(str(x)) or str(x).strip().removeprefix("branch:") for x in links
+        }
         if req.branch not in normalized:
             links.append(req.branch)
         next_status: WorkStatus | None = (
@@ -188,7 +226,7 @@ class PublishCoordinator:
         )
         return target, associated
 
-    async def publish(self, req: PublishFlowInput) -> Mapping[str, Any]:
+    async def publish(self, req: PublishFlowInput) -> PublishResult:
         """Validate SoD & work links, run RepoStore.publish_change, and transition linked work."""
         target_work: WorkItemRecord | None = None
         if req.mode == "merge":
@@ -207,22 +245,16 @@ class PublishCoordinator:
                 expected_work_version=req.expected_work_version,
             )
         )
-        proposed_work: WorkItemRecord | None = None
+        work_id: str | None = None
+        work_status: WorkStatus | None = None
+        work_version: int | None = None
+        unblocked: tuple[str, ...] = ()
         if req.mode == "propose" and req.work_id and not req.dry_run:
             proposed_work = await self._submit_branch_for_review(req)
+            work_id = proposed_work.work_id
+            work_status = proposed_work.status
+            work_version = proposed_work.version
 
-        out: dict[str, Any] = {
-            "status": res.status,
-            "branch": res.branch,
-            "base_branch": res.base_branch,
-            "commit_sha": res.commit_sha,
-            "pr_url": res.pr_url,
-            "changed_files": list(res.changed_files),
-        }
-        if proposed_work is not None:
-            out["work_id"] = proposed_work.work_id
-            out["work_status"] = proposed_work.status
-            out["work_version"] = proposed_work.version
         if res.status == "merged":
             await self._emit_published(
                 req, res.branch, res.base_branch, res.commit_sha, res.changed_files
@@ -231,11 +263,21 @@ class PublishCoordinator:
                 saved, unblocked = await self._complete_merged_work(
                     req, target_work, commit_sha=res.commit_sha
                 )
-                out["work_id"] = saved.work_id
-                out["work_status"] = saved.status
-                out["work_version"] = saved.version
-                out["unblocked_work_ids"] = list(unblocked)
-        return out
+                work_id = saved.work_id
+                work_status = saved.status
+                work_version = saved.version
+        return PublishResult(
+            status=res.status,
+            branch=res.branch,
+            base_branch=res.base_branch,
+            commit_sha=res.commit_sha,
+            pr_url=res.pr_url,
+            changed_files=tuple(res.changed_files),
+            work_id=work_id,
+            work_status=work_status,
+            work_version=work_version,
+            unblocked_work_ids=unblocked,
+        )
 
     async def _complete_merged_work(
         self,

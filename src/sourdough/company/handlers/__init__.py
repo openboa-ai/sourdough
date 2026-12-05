@@ -7,13 +7,14 @@ from dataclasses import dataclass
 
 from sourdough.company.access import PolicyService
 from sourdough.company.agents import AgentService
-from sourdough.company.collab import WorkBoardService
+from sourdough.company.collab import PublishCoordinator, WorkBoardService
 from sourdough.company.handlers.common import ActionSpec, paginate_items
 from sourdough.company.handlers.company import build_company_actions
 from sourdough.company.handlers.finance import build_finance_and_oversight_actions
 from sourdough.company.handlers.governance import build_governance_actions
 from sourdough.company.handlers.scheduling import build_scheduling_actions
 from sourdough.company.handlers.work import build_work_actions
+from sourdough.company.ledger import LedgerService
 from sourdough.company.pause import OperationalPauseService
 from sourdough.company.scheduler import TimerScheduler
 from sourdough.foundation.config import RuntimeConfig
@@ -35,6 +36,8 @@ class CoreCatalogDeps:
     agents: AgentService
     work_board: WorkBoardService
     timers: TimerScheduler
+    ledger: LedgerService | None = None
+    publish_coordinator: PublishCoordinator | None = None
     transport: EventTransport | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
@@ -57,6 +60,7 @@ def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
         ),
         *build_finance_and_oversight_actions(
             state=deps.state,
+            ledger=deps.ledger,
             transport=deps.transport,
             clock=deps.clock,
             ids=deps.ids,
@@ -66,8 +70,15 @@ def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
             config_provider=deps.config_provider,
             repo=deps.repo,
             pause=deps.pause,
-            work_board=deps.work_board,
-            transport=deps.transport,
+            publish_coordinator=deps.publish_coordinator
+            or PublishCoordinator(
+                state=deps.state,
+                config_provider=deps.config_provider,
+                repo=deps.repo,
+                work_board=deps.work_board,
+                transport=deps.transport,
+                clock=deps.clock,
+            ),
         ),
     ]
     return {spec.descriptor.name: spec for spec in specs}

@@ -24,6 +24,7 @@ from sourdough.company.collab.work_entries_ops import (
 )
 from sourdough.company.collab.work_events import (
     clean_agent_id,
+    resolve_active_agent_target,
     verify_linked_branches_merged,
     verify_linked_branches_pushed,
 )
@@ -238,9 +239,7 @@ class WorkBoardService:
             if not deduped and (
                 saved.status == "triage" or (saved.status == "open" and saved.assignee_id is None)
             ):
-                ceo = uow.agents.get("ceo")
-                if ceo is not None and ceo.status == "active":
-                    triage_target = "ceo"
+                triage_target = resolve_active_agent_target(uow, "ceo")
             uow.commit()
 
         if not deduped:

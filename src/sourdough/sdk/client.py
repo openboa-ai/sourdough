@@ -7,12 +7,22 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_TIMEOUT_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+_HTTP_STATUS_CODE_MAP: dict[int, tuple[str, bool]] = {
+    401: ("unauthorized", False),
+    403: ("policy_denied", False),
+    404: ("not_found", False),
+    409: ("precondition_failed", False),
+    422: ("validation_error", False),
+    429: ("rate_limited", True),
+    503: ("paused", True),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +47,66 @@ class ActionClientError(Exception):
             },
             "meta": {"trace_id": self.trace_id},
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ActionResponse(Mapping[str, Any]):
+    """Frozen typed envelope returned by SourdoughClient with dict-compatible access."""
+
+    ok: bool
+    data: Any
+    meta: Mapping[str, Any]
+    action: str | None = None
+    dry_run: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"ok": self.ok, "data": self.data, "meta": dict(self.meta)}
+        if self.action is not None:
+            out["action"] = self.action
+        if self.dry_run is not None:
+            out["dry_run"] = self.dry_run
+        return out
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.to_dict())
+
+    def __len__(self) -> int:
+        return len(self.to_dict())
+
+
+@dataclass(frozen=True, slots=True)
+class ActionListResponse(ActionResponse):
+    """Frozen typed response returned by SourdoughClient.list_actions()."""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionDescribeResponse(ActionResponse):
+    """Frozen typed response returned by SourdoughClient.describe()."""
+
+
+@dataclass(frozen=True, slots=True)
+class ActionCallResponse(ActionResponse):
+    """Frozen typed response returned by SourdoughClient.call()."""
+
+
+def _parse_action_response[RespT: ActionResponse](
+    raw: dict[str, Any],
+    cls: type[RespT],
+) -> RespT:
+    raw_meta = raw.get("meta")
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    action = str(raw["action"]) if "action" in raw and raw["action"] is not None else None
+    dry_run = bool(raw["dry_run"]) if "dry_run" in raw and raw["dry_run"] is not None else None
+    return cls(
+        ok=bool(raw.get("ok", True)),
+        data=raw.get("data"),
+        meta=meta,
+        action=action,
+        dry_run=dry_run,
+    )
 
 
 def project_fields(payload: Any, fields: Sequence[str]) -> Any:
@@ -144,18 +214,22 @@ class SourdoughClient:
         *,
         query: str | None = None,
         namespace: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> ActionListResponse:
         params: dict[str, str] = {}
         if query:
             params["q"] = query
         if namespace:
             params["namespace"] = namespace
         suffix = f"?{urllib.parse.urlencode(params)}" if params else ""
-        return self._request_json("GET", f"/v1/actions{suffix}")
+        return _parse_action_response(
+            self._request_json("GET", f"/v1/actions{suffix}"), ActionListResponse
+        )
 
-    def describe(self, action: str) -> dict[str, Any]:
+    def describe(self, action: str) -> ActionDescribeResponse:
         encoded = urllib.parse.quote(action, safe="")
-        return self._request_json("GET", f"/v1/actions/{encoded}")
+        return _parse_action_response(
+            self._request_json("GET", f"/v1/actions/{encoded}"), ActionDescribeResponse
+        )
 
     def call(
         self,
@@ -165,7 +239,7 @@ class SourdoughClient:
         idempotency_key: str | None = None,
         dry_run: bool = False,
         fields: Sequence[str] = (),
-    ) -> dict[str, Any]:
+    ) -> ActionCallResponse:
         payload: dict[str, Any] = {
             "action": action,
             "args": dict(args) if args else {},
@@ -176,11 +250,20 @@ class SourdoughClient:
         result = self._request_json("POST", "/v1/actions/call", body=payload)
         if fields and "data" in result:
             result = {**result, "data": project_fields(result["data"], fields)}
-        return result
+        return _parse_action_response(result, ActionCallResponse)
+
+
+def _default_error_for_status(status: int) -> tuple[str, bool]:
+    if status in _HTTP_STATUS_CODE_MAP:
+        return _HTTP_STATUS_CODE_MAP[status]
+    if status >= 500:
+        return ("outcome_unknown", True)
+    return ("precondition_failed", False)
 
 
 def _parse_http_error(exc: urllib.error.HTTPError) -> ActionClientError:
     raw = exc.read(MAX_RESPONSE_BYTES)
+    default_code, default_retryable = _default_error_for_status(exc.code)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except UnicodeDecodeError, json.JSONDecodeError:
@@ -190,26 +273,36 @@ def _parse_http_error(exc: urllib.error.HTTPError) -> ActionClientError:
         raw_meta = parsed.get("meta")
         meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
         return ActionClientError(
-            code=str(err.get("code", "precondition_failed")),
-            message=str(err.get("message", f"HTTP {exc.code}")),
+            code=str(err.get("code") or default_code),
+            message=str(err.get("message") or f"HTTP {exc.code}"),
             hint=str(err.get("hint", "")),
-            retryable=bool(err.get("retryable", False)),
+            retryable=bool(err.get("retryable", default_retryable)),
             trace_id=str(meta.get("trace_id", "")),
             status_code=exc.code,
         )
+    if isinstance(parsed, dict) and ("detail" in parsed or "title" in parsed):
+        return ActionClientError(
+            code=str(parsed.get("code") or default_code),
+            message=str(parsed.get("detail") or parsed.get("title") or f"HTTP {exc.code}"),
+            hint=str(parsed.get("hint", "")),
+            retryable=bool(parsed.get("retryable", default_retryable)),
+            trace_id=str(parsed.get("trace_id", "")),
+            status_code=exc.code,
+        )
     return ActionClientError(
-        code="precondition_failed",
+        code=default_code,
         message=f"Gateway returned HTTP {exc.code}.",
+        retryable=default_retryable,
         status_code=exc.code,
     )
 
 
-def list_actions(*, query: str | None = None, namespace: str | None = None) -> dict[str, Any]:
+def list_actions(*, query: str | None = None, namespace: str | None = None) -> ActionListResponse:
     """Module-level convenience wrapper reading SOURDOUGH_GATEWAY_URL & SOURDOUGH_SHIFT_TOKEN."""
     return SourdoughClient().list_actions(query=query, namespace=namespace)
 
 
-def describe(action: str) -> dict[str, Any]:
+def describe(action: str) -> ActionDescribeResponse:
     """Module-level convenience wrapper returning the authorized schema for one action."""
     return SourdoughClient().describe(action)
 
@@ -221,7 +314,7 @@ def call(
     idempotency_key: str | None = None,
     dry_run: bool = False,
     fields: Sequence[str] = (),
-) -> dict[str, Any]:
+) -> ActionCallResponse:
     """Module-level convenience wrapper invoking an authorized action via :8000."""
     return SourdoughClient().call(
         action,

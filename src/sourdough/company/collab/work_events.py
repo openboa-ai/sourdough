@@ -18,6 +18,7 @@ from sourdough.foundation.contracts.types import (
     normalize_agent_id,
 )
 from sourdough.foundation.errors import PreconditionFailedError
+from sourdough.foundation.work_branches import extract_work_branches, work_branch_aliases
 
 
 def clean_agent_id(actor_or_agent: str | None) -> str | None:
@@ -37,38 +38,6 @@ def normalize_feedback_hash(feedback: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def extract_work_branches(links_json: str) -> tuple[str, ...]:
-    """Extract all normalized `work/*` branch references stored in WorkItem.links_json."""
-    try:
-        raw = json.loads(links_json or "[]")
-    except json.JSONDecodeError:
-        return ()
-    if not isinstance(raw, list):
-        return ()
-    found: list[str] = []
-    for entry in raw:
-        if not isinstance(entry, str):
-            continue
-        clean = entry.strip().removeprefix("branch:")
-        if clean.startswith("work/") and clean not in found:
-            found.append(clean)
-    return tuple(found)
-
-
-def work_branch_aliases(links_json: str, assignee_id: str | None = None) -> tuple[str, ...]:
-    """Return all work/* branch names matching a WorkItem (including agent-scoped expansion)."""
-    base = list(extract_work_branches(links_json))
-    clean_aid = clean_agent_id(assignee_id)
-    if clean_aid:
-        for branch in list(base):
-            rest = branch.removeprefix("work/")
-            if "/" not in rest:
-                scoped = f"work/{clean_aid}/{rest}"
-                if scoped not in base:
-                    base.append(scoped)
-    return tuple(base)
-
-
 def is_repeated_feedback(existing_entries: Sequence[WorkEntryRecord], feedback: str) -> bool:
     """Return True if feedback matches the immediately preceding review_feedback entry hash."""
     prev = [e for e in existing_entries if e.kind == "review_feedback"]
@@ -76,6 +45,17 @@ def is_repeated_feedback(existing_entries: Sequence[WorkEntryRecord], feedback: 
         return False
     prev_hash = prev[-1].body_hash or normalize_feedback_hash(prev[-1].body)
     return prev_hash == normalize_feedback_hash(feedback)
+
+
+def resolve_active_agent_target(uow: UnitOfWork, candidate: str | None) -> str | None:
+    """Return canonical agent_id iff candidate refers to an active non-board AI employee."""
+    if not candidate or is_board_principal(candidate):
+        return None
+    clean = clean_agent_id(candidate)
+    if not clean:
+        return None
+    rec = uow.agents.get(clean)
+    return rec.agent_id if rec is not None and rec.status == "active" else None
 
 
 def resolve_escalation_target(
@@ -88,9 +68,9 @@ def resolve_escalation_target(
     a_norm = clean_agent_id(assignee_id)
     r_norm = clean_agent_id(reviewer_id)
     if a_norm != "ceo" and r_norm != "ceo":
-        ceo = uow.agents.get("ceo")
-        if ceo is not None and ceo.status == "active":
-            return "ceo"
+        ceo = resolve_active_agent_target(uow, "ceo")
+        if ceo is not None:
+            return ceo
     return "board:owner"
 
 
@@ -169,12 +149,9 @@ def resolve_completed_target(
     actor_id: str,
 ) -> tuple[str, ...]:
     """Target work.completed to active creator agent when distinct from completing actor."""
-    creator = clean_agent_id(created_by)
+    creator = resolve_active_agent_target(uow, created_by)
     actor = clean_agent_id(actor_id)
-    if not creator or creator == actor or is_board_principal(created_by):
-        return ()
-    rec = uow.agents.get(creator)
-    return (creator,) if rec is not None and rec.status == "active" else ()
+    return (creator,) if creator is not None and creator != actor else ()
 
 
 def build_parent_rollup_event(
@@ -197,12 +174,10 @@ def build_parent_rollup_event(
     if parent is None or parent.status in {"done", "cancelled"}:
         return None
     target: str | None = None
-    for candidate in (parent.assignee_id, clean_agent_id(parent.created_by), "ceo"):
-        if not candidate or is_board_principal(candidate):
-            continue
-        ag = uow.agents.get(candidate)
-        if ag is not None and ag.status == "active":
-            target = candidate
+    for candidate in (parent.assignee_id, parent.created_by, "ceo"):
+        resolved = resolve_active_agent_target(uow, candidate)
+        if resolved is not None:
+            target = resolved
             break
     ev_id = ids.new_id("ev")
     loop_depth, corr_id, causation_id = causal

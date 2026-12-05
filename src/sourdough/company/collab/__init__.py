@@ -1,6 +1,6 @@
 """Unified Work-Centric Company Collaboration Layer (ADR-41..ADR-43)."""
 
-from sourdough.company.collab.publish import PublishCoordinator, PublishFlowInput
+from sourdough.company.collab.publish import PublishCoordinator, PublishFlowInput, PublishResult
 from sourdough.company.collab.work_board import WorkBoardService
 from sourdough.company.collab.work_entries_ops import AddWorkEntryInput, WorkEntryResult
 from sourdough.company.collab.work_outcomes_ops import (
@@ -26,6 +26,7 @@ __all__ = [
     "OutcomeVerdict",
     "PublishCoordinator",
     "PublishFlowInput",
+    "PublishResult",
     "RecordOutcomeInput",
     "UpdateWorkInput",
     "WorkBoardHooks",

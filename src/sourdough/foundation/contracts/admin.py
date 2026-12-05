@@ -1,0 +1,358 @@
+"""Frozen response DTOs for all :8080 Admin API contracts (REQ-REF-13)."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class HealthStatusDto:
+    ok: bool
+    service: str
+
+
+@dataclass(frozen=True, slots=True)
+class SystemStatusDto:
+    instance_id: str
+    agent_count: int
+    active_pauses: tuple[str, ...]
+    repo_backend: str
+    repo_available: bool
+    repo_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BackendPortHealthDto:
+    backend: str
+    ok: bool
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigResponseDto:
+    config: Mapping[str, Any]
+    base_hash: str
+    json_schema: Mapping[str, Any]
+    env_overrides: Mapping[str, str]
+    backend_health: Mapping[str, BackendPortHealthDto]
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigPatchResponseDto:
+    config: Mapping[str, Any]
+    base_hash: str
+    env_overrides: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class PauseEngageDto:
+    scope: str
+    reason: str
+    revoked_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class PauseResumeDto:
+    scope: str
+    resumed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorCatalogDto:
+    adapters: tuple[Mapping[str, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorSummaryDto:
+    connector_id: str
+    name: str
+    adapter_type: str
+    environment: str
+    auth_kind: str
+    inbound_mode: str
+    status: str
+    config: Mapping[str, Any]
+    call_policy: Mapping[str, Any]
+    secret_ref: str | None
+    webhook_secret_ref: str | None
+    views: tuple[Mapping[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorListDto:
+    connectors: tuple[ConnectorSummaryDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorRegistrationDto:
+    connector_id: str
+    name: str
+    adapter_type: str
+    environment: str
+    status: str
+    actions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorSyncDto:
+    name: str
+    actions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorTestDto:
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorDeleteDto:
+    name: str
+    deleted: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorReconcileDto:
+    outbox_id: str
+    connector: str
+    idempotency_key: str
+    outcome: str
+    state: str
+    external_ref_id: str | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFileEntryDto:
+    path: str
+    kind: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFilesDto:
+    ref: str
+    prefix: str
+    files: tuple[RepoFileEntryDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RepoFileContentDto:
+    path: str
+    ref: str
+    content: str
+    size_bytes: int
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RepoCommitEntryDto:
+    sha: str
+    author_name: str
+    author_email: str
+    timestamp_ns: int
+    subject: str
+    shift_id: str | None
+    agent_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RepoLogDto:
+    ref: str
+    path: str
+    commits: tuple[RepoCommitEntryDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RepoDiffDto:
+    base: str
+    head: str
+    path: str
+    diff: str
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RepoRollbackDto:
+    agent_id: str
+    path_prefix: str
+    commit_sha: str
+    target_sha: str
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftListDto:
+    shifts: tuple[Mapping[str, Any], ...]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftTranscriptDto:
+    shift: Mapping[str, Any]
+    receipt: Mapping[str, Any] | None
+    session_entries: tuple[Mapping[str, Any], ...]
+    audit_entries: tuple[Mapping[str, Any], ...]
+    usage: tuple[Mapping[str, Any], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSteerDto:
+    agent_id: str
+    mode: str
+    inbox_item_id: str
+    interrupted_shift_id: str | None
+    interrupted: bool
+    paused: bool
+    pause_scope: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BoardOverviewDto:
+    instance_id: str
+    company_name: str
+    agent_count: int
+    retired_agent_count: int
+    active_pauses: tuple[str, ...]
+    active_shifts: int
+    board_decision_count: int
+    board_elicitation_count: int
+    triage_count: int
+    pending_outcomes_count: int
+    exception_count: int
+    outcome_unknown_count: int
+    dead_letter_count: int
+    pending_branch_count: int
+    next_scheduled_wake_ns: int | None
+    board_ack_at_ns: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class DigestHighlightDto:
+    kind: str
+    title: str
+    ref: str
+    at_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class BoardDigestDto:
+    since_ns: int
+    ack_at_ns: int | None
+    ack_actor_id: str | None
+    now_ns: int
+    shifts_completed: int
+    shifts_failed: int
+    work_completed: int
+    decisions_pending: int
+    exceptions_count: int
+    commits_count: int
+    api_cost_delta_minor: int
+    tokens_delta: int
+    last_run_at_ns: int | None
+    next_wake_at_ns: int | None
+    highlights: tuple[DigestHighlightDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BoardAckDto:
+    ack_at_ns: int
+    actor_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkApprovalDto:
+    work_id: str
+    status: str
+    version: int
+    merged_branch: str | None
+    commit_sha: str | None
+    changed_files: tuple[str, ...]
+    unblocked_work_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RepoBranchDto:
+    name: str
+    sha: str
+    timestamp_ns: int
+    subject: str
+    kind: str
+    merged: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RepoBranchesDto:
+    prefix: str
+    branches: tuple[RepoBranchDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BriefingListDto:
+    briefings: tuple[Mapping[str, Any], ...]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class InboxItemDto:
+    item_id: str
+    agent_id: str
+    event_id: str
+    topic: str
+    priority: int
+    state: str
+    attempt_count: int
+    next_attempt_at_ns: int
+    shift_id: str | None
+    last_error: str | None
+    created_at_ns: int
+    updated_at_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class InboxListDto:
+    items: tuple[InboxItemDto, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class InboxActionDto:
+    item_id: str
+    agent_id: str
+    state: str
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxResolveDto:
+    outbox_id: str
+    state: str
+    resolved_by: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorPatchDto:
+    connector_id: str
+    name: str
+    adapter_type: str
+    environment: str
+    auth_kind: str
+    inbound_mode: str
+    status: str
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthStartDto:
+    name: str
+    state: str
+    authorize_url: str
+    token_url: str
+    scopes: tuple[str, ...]
+    pkce_required: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthCallbackDto:
+    name: str
+    connected: bool
+    adapter_type: str

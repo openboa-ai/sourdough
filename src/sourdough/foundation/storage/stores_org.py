@@ -14,6 +14,7 @@ from sourdough.foundation.contracts.state_models import (
     AuditLogRecord,
     AuditOutcome,
     BindingKind,
+    BoardAckRecord,
     PolicyBindingRecord,
     PolicyRecord,
     PolicyStatementRecord,
@@ -23,6 +24,7 @@ from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
 from sourdough.foundation.storage.schema import (
     agents_table,
     audit_log_table,
+    board_state_table,
     policies_table,
     policy_bindings_table,
     policy_statements_table,
@@ -400,3 +402,58 @@ class SqlAuditStore:
             stmt = stmt.where(audit_log_table.c.shift_id == shift_id)
         stmt = stmt.limit(max(1, min(limit, 5000)))
         return [_row_to_audit(r) for r in self._conn.execute(stmt).mappings()]
+
+
+class SqlBoardStateStore:
+    """SQLAlchemy Core persistence for durable Board visit acknowledgements (REQ-REF-15)."""
+
+    def __init__(self, conn: Connection) -> None:
+        self._conn = conn
+
+    def get_board_ack(self, scope: str = "board") -> BoardAckRecord | None:
+        row = (
+            self._conn.execute(
+                sa.select(board_state_table).where(board_state_table.c.scope == scope)
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            return None
+        return BoardAckRecord(
+            scope=str(row["scope"]),
+            ack_at_ns=int(row["ack_at_ns"]),
+            ack_by=str(row["ack_by"]),
+            updated_at_ns=int(row["updated_at_ns"]),
+        )
+
+    def upsert_board_ack(self, record: BoardAckRecord) -> BoardAckRecord:
+        from sourdough.foundation.storage.dialect import upsert_on_conflict
+
+        upsert_on_conflict(
+            self._conn,
+            board_state_table,
+            {
+                "scope": record.scope,
+                "ack_at_ns": record.ack_at_ns,
+                "ack_by": record.ack_by,
+                "updated_at_ns": record.updated_at_ns,
+            },
+            conflict_columns=("scope",),
+            update_columns=("ack_at_ns", "ack_by", "updated_at_ns"),
+        )
+        return record
+
+    def insert_board_ack_if_absent(self, record: BoardAckRecord) -> bool:
+        from sourdough.foundation.storage.dialect import insert_or_ignore
+
+        return insert_or_ignore(
+            self._conn,
+            board_state_table,
+            {
+                "scope": record.scope,
+                "ack_at_ns": record.ack_at_ns,
+                "ack_by": record.ack_by,
+                "updated_at_ns": record.updated_at_ns,
+            },
+        )

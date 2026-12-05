@@ -1,27 +1,78 @@
-"""LedgerService implementing UsageSink, billing_mode separation & settlement posting."""
+"""LedgerService implementing UsageSink, double-entry accounting & settlement posting."""
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from sourdough.company.ledger.settlement import (
-    FinancialSettledEvent,
-    deterministic_external_idempotency_key,
-)
+from sourdough.company.handlers.common import paginate_items
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
+    AccountType,
+    EntryDirection,
+    LedgerAccountRecord,
     LedgerEntryRecord,
     LedgerTransactionRecord,
+    LedgerTxStatus,
     UsageRecord,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    NotFoundError,
+    PreconditionFailedError,
+    ValidationFailedError,
+)
+
+
+class FinancialSettledEvent(BaseModel):
+    """Domain-neutral settled external financial event validated before ledger posting."""
+
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: str = Field(min_length=1)
+    external_ref: str = Field(min_length=1)
+    kind: Literal["revenue", "fee", "transfer", "refund"]
+    currency: str = Field(default="USD", min_length=3, max_length=8)
+    minor_exponent: int = Field(default=6, ge=0, le=9)
+    amount_minor: int = Field(gt=0)
+    settled_at_ns: int = Field(ge=0)
+    summary: str = Field(default="")
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerLegInput:
+    """Single debit or credit leg passed into LedgerService.post_manual_transaction."""
+
+    account_id: str
+    direction: EntryDirection
+    amount_minor: int
+    currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class ManualTransactionInput:
+    """Validated input for posting a manual posted/pending double-entry transaction."""
+
+    status: Literal["posted", "pending"]
+    idempotency_key: str
+    description: str
+    actor_id: str
+    source_ref: str
+    entries: Sequence[LedgerLegInput]
+    metadata: Mapping[str, Any] | None = None
+    shift_id: str | None = None
+    outbox_id: str | None = None
+
+
+def deterministic_external_idempotency_key(connector_name: str, external_ref: str) -> str:
+    """Deterministic double-booking-proof ledger idempotency key (ADR-27)."""
+    return f"ext:{connector_name}:{external_ref}"
 
 
 def compute_api_cost_minor(
@@ -58,6 +109,205 @@ class LedgerService:
         self._config_provider = config_provider
         self._clock: Clock = clock or SystemClock()
         self._ids: IdGenerator = ids or UuidIdGenerator()
+
+    def create_account(
+        self,
+        *,
+        code: str,
+        name: str,
+        account_type: AccountType,
+        currency: str = "USD",
+        minor_exponent: int = 6,
+        owner_id: str | None = None,
+    ) -> LedgerAccountRecord:
+        rec = LedgerAccountRecord(
+            account_id=self._ids.new_id("acct"),
+            code=code,
+            name=name,
+            account_type=account_type,
+            currency=currency or "USD",
+            minor_exponent=minor_exponent,
+            status="active",
+            created_at_ns=self._clock.now_ns(),
+            owner_id=owner_id,
+        )
+        with self._state.begin_write() as uow:
+            uow.ledger.create_account(rec)
+            uow.commit()
+        return rec
+
+    def list_account_balances(self) -> list[dict[str, Any]]:
+        with self._state.begin_read() as ro:
+            accts = {a.account_id: a for a in ro.ledger.list_accounts()}
+            balances = ro.ledger.compute_balances()
+        return [
+            {
+                "account_id": b.account_id,
+                "code": b.code,
+                "name": accts[b.account_id].name,
+                "account_type": accts[b.account_id].account_type,
+                "currency": b.currency,
+                "minor_exponent": b.minor_exponent,
+                "posted_debit_minor": b.posted_debit_minor,
+                "posted_credit_minor": b.posted_credit_minor,
+                "pending_debit_minor": b.pending_debit_minor,
+                "pending_credit_minor": b.pending_credit_minor,
+            }
+            for b in balances
+        ]
+
+    def post_manual_transaction(self, req: ManualTransactionInput) -> LedgerTransactionRecord:
+        tx_id = self._ids.new_id("tx")
+        now_ns = self._clock.now_ns()
+        legs = [
+            LedgerEntryRecord(
+                entry_id=self._ids.new_id("ent"),
+                tx_id=tx_id,
+                account_id=leg.account_id,
+                direction=leg.direction,
+                amount_minor=leg.amount_minor,
+                currency=leg.currency,
+            )
+            for leg in req.entries
+        ]
+        with self._state.begin_write() as uow:
+            saved = uow.ledger.post_transaction(
+                LedgerTransactionRecord(
+                    tx_id=tx_id,
+                    idempotency_key=req.idempotency_key,
+                    status=req.status,
+                    description=req.description,
+                    actor_id=req.actor_id,
+                    source_ref=req.source_ref or "manual",
+                    metadata_json=json.dumps(dict(req.metadata or {}), sort_keys=True),
+                    created_at_ns=now_ns,
+                    shift_id=req.shift_id,
+                    outbox_id=req.outbox_id,
+                    posted_at_ns=now_ns if req.status == "posted" else None,
+                ),
+                legs,
+            )
+            uow.commit()
+        return saved
+
+    def transition_pending_transaction(
+        self, tx_id: str, *, new_status: Literal["posted", "voided"]
+    ) -> LedgerTransactionRecord:
+        with self._state.begin_write() as uow:
+            tx = uow.ledger.transition_pending_transaction(
+                tx_id, new_status=new_status, at_ns=self._clock.now_ns()
+            )
+            uow.commit()
+        return tx
+
+    def reverse_transaction(
+        self,
+        orig_tx_id: str,
+        *,
+        idempotency_key: str,
+        description: str,
+        actor_id: str,
+        shift_id: str | None = None,
+    ) -> LedgerTransactionRecord:
+        now_ns = self._clock.now_ns()
+        new_tx_id = self._ids.new_id("tx")
+        with self._state.begin_write() as uow:
+            orig_entries = uow.ledger.list_entries(orig_tx_id)
+            if not orig_entries:
+                raise NotFoundError(f"Original transaction '{orig_tx_id}' not found.")
+            flipped = [
+                LedgerEntryRecord(
+                    entry_id=self._ids.new_id("ent"),
+                    tx_id=new_tx_id,
+                    account_id=e.account_id,
+                    direction="credit" if e.direction == "debit" else "debit",
+                    amount_minor=e.amount_minor,
+                    currency=e.currency,
+                )
+                for e in orig_entries
+            ]
+            saved = uow.ledger.post_transaction(
+                LedgerTransactionRecord(
+                    tx_id=new_tx_id,
+                    idempotency_key=idempotency_key,
+                    status="posted",
+                    description=description or f"Reversal of {orig_tx_id}",
+                    actor_id=actor_id,
+                    source_ref=f"reversal:{orig_tx_id}",
+                    metadata_json="{}",
+                    created_at_ns=now_ns,
+                    shift_id=shift_id,
+                    reversal_of_tx_id=orig_tx_id,
+                    posted_at_ns=now_ns,
+                ),
+                flipped,
+            )
+            uow.commit()
+        return saved
+
+    def list_transactions(
+        self,
+        *,
+        status: LedgerTxStatus | None = None,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> tuple[
+        Sequence[LedgerTransactionRecord],
+        str | None,
+        dict[str, Sequence[LedgerEntryRecord]],
+    ]:
+        with self._state.begin_read() as ro:
+            txs = ro.ledger.list_transactions(status=status, limit=5000)
+            page, nxt = paginate_items(txs, cursor=cursor, limit=limit)
+            entries = {t.tx_id: ro.ledger.list_entries(t.tx_id) for t in page}
+        return page, nxt, entries
+
+    def generate_report(self, kind: Literal["trial_balance", "income_statement"]) -> dict[str, Any]:
+        with self._state.begin_read() as ro:
+            accts = {a.account_id: a for a in ro.ledger.list_accounts()}
+            balances = ro.ledger.compute_balances()
+        if kind == "trial_balance":
+            totals: dict[str, dict[str, int]] = defaultdict(lambda: {"debit": 0, "credit": 0})
+            rows = []
+            for b in balances:
+                totals[b.currency]["debit"] += b.posted_debit_minor
+                totals[b.currency]["credit"] += b.posted_credit_minor
+                rows.append(
+                    {
+                        "code": b.code,
+                        "name": accts[b.account_id].name,
+                        "account_type": accts[b.account_id].account_type,
+                        "currency": b.currency,
+                        "posted_debit_minor": b.posted_debit_minor,
+                        "posted_credit_minor": b.posted_credit_minor,
+                    }
+                )
+            return {
+                "kind": "trial_balance",
+                "rows": rows,
+                "totals_by_currency": dict(totals),
+                "balanced": all(v["debit"] == v["credit"] for v in totals.values()),
+            }
+        rev: dict[str, int] = defaultdict(int)
+        exp: dict[str, int] = defaultdict(int)
+        for b in balances:
+            at = accts[b.account_id].account_type
+            if at == "revenue":
+                rev[b.currency] += b.posted_credit_minor - b.posted_debit_minor
+            elif at == "expense":
+                exp[b.currency] += b.posted_debit_minor - b.posted_credit_minor
+        currencies = sorted(set(rev) | set(exp))
+        return {
+            "kind": "income_statement",
+            "by_currency": {
+                c: {
+                    "revenue_minor": rev[c],
+                    "expense_minor": exp[c],
+                    "net_income_minor": rev[c] - exp[c],
+                }
+                for c in currencies
+            },
+        }
 
     def record_shift_usage(self, usage: UsageRecordInput) -> None:
         """Record usage_records idempotently; auto-post ONLY billing_mode='api_usage' costs."""
@@ -139,7 +389,6 @@ class LedgerService:
             raise ValidationFailedError(f"Invalid external settlement payload: {exc}") from exc
         idem_key = deterministic_external_idempotency_key(connector_name, event.external_ref)
         now_ns = self._clock.now_ns()
-
         acct_map = {
             "revenue": ("asset:cash:operating", "revenue:operations"),
             "fee": ("expense:external:fees", "asset:cash:operating"),
@@ -147,7 +396,6 @@ class LedgerService:
             "transfer": ("asset:cash:operating", "equity:capital"),
         }
         debit_code, credit_code = acct_map[event.kind]
-
         with self._state.begin_write() as uow:
             d_acct = uow.ledger.get_account_by_code(debit_code)
             c_acct = uow.ledger.get_account_by_code(credit_code)

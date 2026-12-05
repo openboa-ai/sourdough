@@ -16,17 +16,10 @@ from sourdough.agent.runner import AgentShiftRunner, ShiftRunnerHooks
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     ActionGateway,
-    AdminAuditDeps,
     AdminEventHub,
-    AdminHandlerDeps,
-    AdminProductionDeps,
     AgentService,
     AgentServiceHooks,
     AuditService,
-    BootstrapDeps,
-    CompanyAdminAuditOps,
-    CompanyAdminHandler,
-    CompanyAdminProductionOps,
     CompanyDispatcher,
     ConnectorService,
     ConnectorServiceHooks,
@@ -43,11 +36,13 @@ from sourdough.company import (
     PauseHooks,
     PolicyService,
     PolicyServiceHooks,
+    PublishCoordinator,
     TimerScheduler,
     WorkBoardHooks,
     WorkBoardService,
     build_core_action_catalog,
 )
+from sourdough.company.admin.board_overview import import_legacy_board_ack
 from sourdough.external import discover_connector_adapters
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
@@ -67,6 +62,8 @@ from sourdough.runtime.proxy import (
     create_sandbox_proxy_app,
 )
 from sourdough.server_wiring import (
+    AdminStackInput,
+    build_admin_stack,
     git_pull_adapter,
     git_push_adapter,
     init_ports,
@@ -114,6 +111,7 @@ def build_control_plane(
         sandbox_override=sandbox_override,
         require_sandbox_available=require_sandbox_available,
     )
+    import_legacy_board_ack(state, data_dir)
     cfg = config_mgr.get().config
     tokens = ShiftTokenRegistry()
     audit = AuditService(state)
@@ -157,6 +155,13 @@ def build_control_plane(
         transport=events,
         hooks=WorkBoardHooks(config_provider=_cfg_provider, repo=repo, audit=audit),
     )
+    publish_coordinator = PublishCoordinator(
+        state=state,
+        config_provider=_cfg_provider,
+        repo=repo,
+        work_board=work_board,
+        transport=events,
+    )
     ledger = LedgerService(state=state, config_provider=_cfg_provider)
     connectors = ConnectorService(
         state=state,
@@ -175,15 +180,18 @@ def build_control_plane(
             agents=agents,
             work_board=work_board,
             timers=timer_scheduler,
+            ledger=ledger,
+            publish_coordinator=publish_coordinator,
             transport=events,
         )
     )
+    inbox_coordinator = InboxCoordinator(state)
     gateway = ActionGateway(
         catalog=catalog,
         policies=policies,
         pause=pause,
         connector_bridge=connectors,
-        fencing_validator=InboxCoordinator(state).assert_current_fencing,
+        fencing_validator=inbox_coordinator.assert_current_fencing,
     )
     sessions = JsonlSessionStore(data_dir)
     git_push_tracker = GitPushTracker()
@@ -227,6 +235,7 @@ def build_control_plane(
             sessions=sessions,
             repo=repo,
             consolidation=consolidation_planner,
+            inbox=inbox_coordinator,
             on_shift_settled=_on_shift_settled,
             reconcile_sandboxes=sandbox.reconcile_instance if sandbox_ok else None,
             destroy_agent_sandbox=(destroy_fn if sandbox_ok and callable(destroy_fn) else None),
@@ -248,53 +257,25 @@ def build_control_plane(
         )
     )
     write_lock = getattr(repo, "repo_write_lock", None) or threading.Lock()
-    event_hub = AdminEventHub(events)
-    admin_handler = CompanyAdminHandler(
-        AdminHandlerDeps(
+    event_hub, admin_handler, admin_audit, admin_prod = build_admin_stack(
+        AdminStackInput(
+            cfg=cfg,
             config_mgr=config_mgr,
             state=state,
             repo=repo,
-            pause=pause,
-            connectors=connectors,
-            bootstrap_deps=BootstrapDeps(
-                state=state,
-                repo=repo,
-                policies=policies,
-                agents=agents,
-                work_board=work_board,
-                timers=timer_scheduler,
-                audit=audit,
-            ),
-            event_hub=event_hub,
-            transport=events,
-            sandbox_health_fn=sandbox.is_available,
-            events_backend_name=cfg.events.transport,
-            sandbox_backend_name=cfg.sandbox.runtime,
-        )
-    )
-    admin_audit = CompanyAdminAuditOps(
-        AdminAuditDeps(
-            state=state,
-            repo=repo,
-            transport=events,
-            sessions=sessions,
+            sandbox=sandbox,
+            events=events,
+            tokens=tokens,
             audit=audit,
-            pause_guard=pause,
-            revoke_shift_token=tokens.revoke_shift,
-            interrupt_shift=runner.interrupt_shift,
-        )
-    )
-    admin_prod = CompanyAdminProductionOps(
-        AdminProductionDeps(
-            state=state,
-            repo=repo,
-            config_mgr=config_mgr,
             pause=pause,
+            policies=policies,
+            agents=agents,
             work_board=work_board,
+            publish_coordinator=publish_coordinator,
+            timers=timer_scheduler,
             connectors=connectors,
-            data_dir=data_dir,
-            transport=events,
-            audit=audit,
+            sessions=sessions,
+            interrupt_shift=runner.interrupt_shift,
         )
     )
     sandbox_app = create_sandbox_proxy_app(

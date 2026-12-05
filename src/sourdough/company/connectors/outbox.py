@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -267,9 +267,25 @@ async def _finalize_outbox(
     raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
 
 
-def _apply_reconcile_outcome(
-    *,
-    state: StateStore,
+@dataclass(frozen=True, slots=True)
+class _ReconcileDisposition:
+    new_state: Literal["succeeded", "failed", "outcome_unknown"]
+    external_ref_id: str | None
+    error_code: str | None
+    receipt_json: str | None
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ReconcileContext:
+    ob: ConnectorOutboxRecord
+    connector_name: str
+    idempotency_key: str
+    actor_id: str
+    now_ns: int
+
+
+def _compute_reconcile_disposition(
     ob: ConnectorOutboxRecord,
     outcome: (
         ReconcileConfirmedSucceeded
@@ -277,56 +293,67 @@ def _apply_reconcile_outcome(
         | ReconcileNotFound
         | ReconcileStillPending
     ),
-    now_ns: int,
-) -> tuple[str, str | None, str]:
-    new_state = ob.state
-    ext_ref = ob.external_ref_id
-    detail = ""
+) -> _ReconcileDisposition:
+    """Pure mapping from adapter ReconcileOutcome to durable outbox update parameters."""
     if isinstance(outcome, ReconcileConfirmedSucceeded):
-        new_state = "succeeded"
         ext_ref = outcome.external_ref_id or ob.external_ref_id
-        safe_receipt = scrub_value(dict(outcome.data))
-        with state.begin_write() as uow:
-            updated = uow.connectors.update_outbox_state(
-                ob.outbox_id,
-                state="succeeded",
-                updated_at_ns=now_ns,
-                external_ref_id=ext_ref,
-                receipt_redacted_json=json.dumps(safe_receipt, sort_keys=True),
+        receipt_json = json.dumps(scrub_value(dict(outcome.data)), sort_keys=True)
+        return _ReconcileDisposition("succeeded", ext_ref, None, receipt_json, "")
+    if isinstance(outcome, ReconcileConfirmedFailed):
+        return _ReconcileDisposition(
+            "failed", ob.external_ref_id, outcome.error_code, None, outcome.message
+        )
+    if isinstance(outcome, ReconcileNotFound):
+        return _ReconcileDisposition("failed", ob.external_ref_id, "not_found_external", None, "")
+    return _ReconcileDisposition("outcome_unknown", ob.external_ref_id, "still_pending", None, "")
+
+
+def _apply_reconcile_outcome(
+    *,
+    state: StateStore,
+    ctx: _ReconcileContext,
+    outcome: (
+        ReconcileConfirmedSucceeded
+        | ReconcileConfirmedFailed
+        | ReconcileNotFound
+        | ReconcileStillPending
+    ),
+    audit: AuditService | None,
+) -> tuple[str, str | None, str]:
+    disp = _compute_reconcile_disposition(ctx.ob, outcome)
+    with state.begin_write() as uow:
+        updated = uow.connectors.update_outbox_state(
+            ctx.ob.outbox_id,
+            state=disp.new_state,
+            updated_at_ns=ctx.now_ns,
+            external_ref_id=disp.external_ref_id,
+            error_code=disp.error_code,
+            receipt_redacted_json=disp.receipt_json,
+        )
+        current = None if updated else uow.connectors.get_outbox(ctx.ob.outbox_id)
+        final_state = current.state if current is not None else disp.new_state
+        final_ext_ref = current.external_ref_id if current is not None else disp.external_ref_id
+        if audit is not None:
+            audit.record_in_uow(
+                uow,
+                AuditEventInput(
+                    actor_id=ctx.actor_id,
+                    action=f"connector.{ctx.connector_name}.reconcile",
+                    resource=f"outbox:{ctx.ob.outbox_id}",
+                    outcome="allowed",
+                    reason_code=outcome.kind,
+                    metadata={
+                        "idempotency_key": ctx.idempotency_key,
+                        "new_state": final_state,
+                        "external_ref_id": final_ext_ref,
+                    },
+                ),
+                now_ns=ctx.now_ns,
             )
-            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
-            uow.commit()
-    elif isinstance(outcome, ReconcileConfirmedFailed):
-        new_state = "failed"
-        detail = outcome.message
-        with state.begin_write() as uow:
-            updated = uow.connectors.update_outbox_state(
-                ob.outbox_id, state="failed", updated_at_ns=now_ns, error_code=outcome.error_code
-            )
-            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
-            uow.commit()
-    elif isinstance(outcome, ReconcileNotFound):
-        new_state = "failed"
-        with state.begin_write() as uow:
-            updated = uow.connectors.update_outbox_state(
-                ob.outbox_id, state="failed", updated_at_ns=now_ns, error_code="not_found_external"
-            )
-            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
-            uow.commit()
-    else:
-        new_state = "outcome_unknown"
-        with state.begin_write() as uow:
-            updated = uow.connectors.update_outbox_state(
-                ob.outbox_id,
-                state="outcome_unknown",
-                updated_at_ns=now_ns,
-                error_code="still_pending",
-            )
-            current = None if updated else uow.connectors.get_outbox(ob.outbox_id)
-            uow.commit()
+        uow.commit()
     if current is not None:
         return current.state, current.external_ref_id, "already_terminal"
-    return new_state, ext_ref, detail
+    return disp.new_state, disp.external_ref_id, disp.detail
 
 
 async def reconcile_outbox_record(
@@ -384,23 +411,17 @@ async def reconcile_outbox_record(
         )
 
     new_state, ext_ref, detail = _apply_reconcile_outcome(
-        state=state, ob=ob, outcome=outcome, now_ns=clock.now_ns()
+        state=state,
+        ctx=_ReconcileContext(
+            ob=ob,
+            connector_name=rec.name,
+            idempotency_key=idempotency_key,
+            actor_id=actor_id,
+            now_ns=clock.now_ns(),
+        ),
+        outcome=outcome,
+        audit=audit,
     )
-    if audit is not None:
-        audit.record(
-            AuditEventInput(
-                actor_id=actor_id,
-                action=f"connector.{rec.name}.reconcile",
-                resource=f"outbox:{ob.outbox_id}",
-                outcome="allowed",
-                reason_code=outcome.kind,
-                metadata={
-                    "idempotency_key": idempotency_key,
-                    "new_state": new_state,
-                    "external_ref_id": ext_ref,
-                },
-            )
-        )
     return {
         "outbox_id": ob.outbox_id,
         "connector": rec.name,

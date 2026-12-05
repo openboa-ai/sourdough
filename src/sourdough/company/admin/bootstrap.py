@@ -17,7 +17,6 @@ from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import (
     AccountType,
-    EventSubscriptionRecord,
     LedgerAccountRecord,
     PolicyStatementRecord,
 )
@@ -146,8 +145,6 @@ def _seed_agents_and_schedules(
     spec: Mapping[str, Any],
     policy_ids: Mapping[str, str],
     actor_id: str,
-    now_ns: int,
-    idg: IdGenerator,
 ) -> tuple[int, list[str]]:
     created = 0
     agent_ids: list[str] = []
@@ -178,23 +175,16 @@ def _seed_agents_and_schedules(
                 )
             )
             created += 1
-        # Idempotent subscriptions (UNIQUE(agent_id, label) -> upsert).
-        with deps.state.begin_write() as uow:
-            for sub in raw.get("subscriptions", ()):
-                uow.scheduler.upsert_subscription(
-                    EventSubscriptionRecord(
-                        subscription_id=idg.new_id("sub"),
-                        agent_id=aid,
-                        label=str(sub["label"]),
-                        topic_pattern=str(sub["topic_pattern"]),
-                        enabled=True,
-                        assigned_by=actor_id,
-                        created_at_ns=now_ns,
-                        updated_at_ns=now_ns,
-                        resource_filter=sub.get("resource_filter"),
-                    )
-                )
-            uow.commit()
+        # Idempotent validated subscriptions routed through TimerScheduler (REQ-REF-14).
+        for sub in raw.get("subscriptions", ()):
+            deps.timers.upsert_subscription(
+                agent_id=aid,
+                label=str(sub["label"]),
+                topic_pattern=str(sub["topic_pattern"]),
+                assigned_by=actor_id,
+                enabled=True,
+                resource_filter=sub.get("resource_filter"),
+            )
         # Idempotent timer seeding (skip timers already provisioned by AgentService.hire()).
         with deps.state.begin_read() as ro:
             existing_agent_timers = ro.scheduler.list_timers(agent_id=aid, status="active")
@@ -242,7 +232,7 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
     accts_created = _seed_accounts(deps, req.template_spec, now_ns, idg)
     policy_ids = _seed_policies(deps, req.template_spec, req.actor_id)
     agents_created, agent_ids = _seed_agents_and_schedules(
-        deps, req.template_spec, policy_ids, req.actor_id, now_ns, idg
+        deps, req.template_spec, policy_ids, req.actor_id
     )
     # Refresh head SHA after agent desk scaffolding fills any missing per-agent Desk files.
     repo_sha = deps.repo.ensure_repo(initial_files=None)

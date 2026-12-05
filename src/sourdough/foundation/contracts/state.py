@@ -1,4 +1,4 @@
-"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (18 Core OS tables)."""
+"""Port 3: Bounded-context StateStore & UnitOfWork Protocols (19 Core OS tables)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from sourdough.foundation.contracts.state_models import (
     AuditLogRecord,
     AuditOutcome,
     BindingKind,
+    BoardAckRecord,
     ConnectorOutboxRecord,
     ConnectorRecord,
     EventSubscriptionRecord,
@@ -341,8 +342,16 @@ class LedgerStore(Protocol):
     ) -> Sequence[UsageRecord]: ...
 
 
+class BoardStateStore(Protocol):
+    """Durable Board oversight state store (REQ-REF-15)."""
+
+    def get_board_ack(self, scope: str = "board") -> BoardAckRecord | None: ...
+    def upsert_board_ack(self, record: BoardAckRecord) -> BoardAckRecord: ...
+    def insert_board_ack_if_absent(self, record: BoardAckRecord) -> bool: ...
+
+
 class UnitOfWork(Protocol):
-    """Transactional unit of work composing all 7 bounded-context Stores."""
+    """Transactional unit of work composing all bounded-context Stores."""
 
     @property
     def agents(self) -> AgentStore: ...
@@ -358,6 +367,8 @@ class UnitOfWork(Protocol):
     def audit(self) -> AuditStore: ...
     @property
     def ledger(self) -> LedgerStore: ...
+    @property
+    def board(self) -> BoardStateStore: ...
 
     def __enter__(self) -> UnitOfWork: ...
     def __exit__(
@@ -385,6 +396,8 @@ __all__ = [
     "AgentStore",
     "AuditLogRecord",
     "AuditStore",
+    "BoardAckRecord",
+    "BoardStateStore",
     "CollabStore",
     "ConnectorOutboxRecord",
     "ConnectorRecord",

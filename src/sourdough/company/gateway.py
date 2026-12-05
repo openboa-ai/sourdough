@@ -107,9 +107,8 @@ def _is_board_read_only_call(
         return False
     if not spec.descriptor.mutating:
         return True
-    if request.action == "ledger.accounts":
-        mode = str(request.args.get("mode") or "list").strip().lower()
-        return mode == "list"
+    if spec.is_read_only_fn is not None:
+        return bool(spec.is_read_only_fn(request.args))
     return False
 
 

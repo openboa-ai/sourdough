@@ -8,7 +8,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sourdough.company.collab.work_events import work_branch_aliases
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.state import StateStore
@@ -28,6 +27,7 @@ from sourdough.foundation.contracts.types import (
     normalize_agent_id,
 )
 from sourdough.foundation.telemetry import get_logger
+from sourdough.foundation.work_branches import work_branch_aliases
 
 _log = get_logger("sourdough.watchdog")
 _MAX_EMITTED_KEYS = 2048

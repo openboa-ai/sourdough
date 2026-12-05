@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sourdough.company.collab.work_events import clean_agent_id
 from sourdough.company.collab.work_types import CreateWorkInput, UpdateWorkInput
@@ -114,28 +114,21 @@ def build_updated_record(
         next_completed_at = res.now_ns
         if next_outcome_status == "none" and (next_expected or next_review_at is not None):
             next_outcome_status = "pending"
-    return WorkItemRecord(
-        work_id=cur.work_id,
-        kind=cur.kind,
+    return replace(
+        cur,
         parent_id=res.parent_id,
-        idempotency_key=cur.idempotency_key,
         title=req.title.strip() if req.title is not None else cur.title,
         description=req.description if req.description is not None else cur.description,
         priority=req.priority if req.priority is not None else cur.priority,
         status=res.status,
-        health=cur.health,
         assignee_id=res.assignee_id,
         reviewer_id=res.reviewer_id,
-        created_by=cur.created_by,
         links_json=res.links_json,
         expected_outcome=next_expected,
         outcome_status=next_outcome_status,
-        outcome_summary=cur.outcome_summary,
         outcome_review_at_ns=next_review_at,
-        version=cur.version,
         due_at_ns=req.due_at_ns if req.due_at_ns is not None else cur.due_at_ns,
         completed_at_ns=next_completed_at,
-        created_at_ns=cur.created_at_ns,
         updated_at_ns=res.now_ns,
     )
 

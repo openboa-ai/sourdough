@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import contextlib
 import json
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,6 +15,23 @@ from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.connectors import ConnectorService, RegisterConnectorInput
 from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import ConfigManager
+from sourdough.foundation.contracts.admin import (
+    BackendPortHealthDto,
+    ConfigPatchResponseDto,
+    ConfigResponseDto,
+    ConnectorCatalogDto,
+    ConnectorDeleteDto,
+    ConnectorListDto,
+    ConnectorReconcileDto,
+    ConnectorRegistrationDto,
+    ConnectorSummaryDto,
+    ConnectorSyncDto,
+    ConnectorTestDto,
+    HealthStatusDto,
+    PauseEngageDto,
+    PauseResumeDto,
+    SystemStatusDto,
+)
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
 from sourdough.foundation.contracts.repos import RepoStore
@@ -27,6 +43,9 @@ from sourdough.foundation.contracts.state_models import (
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.telemetry import get_logger
+
+_log = get_logger("sourdough.admin.handler")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,7 +82,7 @@ class CompanyAdminHandler:
         if self._deps.transport is None:
             return
         ev_id = self._ids.new_id("ev")
-        with contextlib.suppress(Exception):
+        try:
             await self._deps.transport.publish(
                 EventEnvelope(
                     event_id=ev_id,
@@ -76,25 +95,27 @@ class CompanyAdminHandler:
                     payload=dict(payload),
                 )
             )
+        except Exception as exc:
+            _log.warning("admin_event_publish_failed", topic=topic, error=str(exc))
 
-    async def health(self) -> Mapping[str, Any]:
-        return {"ok": True, "service": "sourdough-server"}
+    async def health(self) -> HealthStatusDto:
+        return HealthStatusDto(ok=True, service="sourdough-server")
 
-    async def status(self) -> Mapping[str, Any]:
+    async def status(self) -> SystemStatusDto:
         snap = self._deps.config_mgr.get()
         with self._deps.state.begin_read() as ro:
             agents = ro.agents.list()
         repo_ok, repo_err = self._deps.repo.is_available()
-        return {
-            "instance_id": snap.config.instance_id,
-            "agent_count": len(agents),
-            "active_pauses": sorted(self._deps.pause.list_active().keys()),
-            "repo_backend": self._deps.repo.backend_name,
-            "repo_available": repo_ok,
-            "repo_error": repo_err,
-        }
+        return SystemStatusDto(
+            instance_id=snap.config.instance_id,
+            agent_count=len(agents),
+            active_pauses=tuple(sorted(self._deps.pause.list_active().keys())),
+            repo_backend=self._deps.repo.backend_name,
+            repo_available=repo_ok,
+            repo_error=repo_err,
+        )
 
-    async def get_config(self) -> Mapping[str, Any]:
+    async def get_config(self) -> ConfigResponseDto:
         snap = self._deps.config_mgr.get()
         repo_ok, repo_err = self._deps.repo.is_available()
         if self._deps.sandbox_health_fn is not None:
@@ -102,34 +123,28 @@ class CompanyAdminHandler:
         else:
             sbx_ok, sbx_err = True, None
         backend_health = {
-            "state_store": {
-                "backend": self._deps.state.backend_name,
-                "ok": True,
-                "detail": None,
-            },
-            "repo_store": {
-                "backend": self._deps.repo.backend_name,
-                "ok": repo_ok,
-                "detail": repo_err,
-            },
-            "event_transport": {
-                "backend": self._deps.events_backend_name,
-                "ok": self._deps.transport is not None or self._deps.event_hub is not None,
-                "detail": None,
-            },
-            "sandbox_runtime": {
-                "backend": self._deps.sandbox_backend_name,
-                "ok": sbx_ok,
-                "detail": sbx_err,
-            },
+            "state_store": BackendPortHealthDto(
+                backend=self._deps.state.backend_name, ok=True, detail=None
+            ),
+            "repo_store": BackendPortHealthDto(
+                backend=self._deps.repo.backend_name, ok=repo_ok, detail=repo_err
+            ),
+            "event_transport": BackendPortHealthDto(
+                backend=self._deps.events_backend_name,
+                ok=self._deps.transport is not None or self._deps.event_hub is not None,
+                detail=None,
+            ),
+            "sandbox_runtime": BackendPortHealthDto(
+                backend=self._deps.sandbox_backend_name, ok=sbx_ok, detail=sbx_err
+            ),
         }
-        return {
-            "config": snap.config.model_dump(mode="json"),
-            "base_hash": snap.base_hash,
-            "json_schema": snap.json_schema,
-            "env_overrides": snap.env_overrides,
-            "backend_health": backend_health,
-        }
+        return ConfigResponseDto(
+            config=snap.config.model_dump(mode="json"),
+            base_hash=snap.base_hash,
+            json_schema=snap.json_schema,
+            env_overrides=snap.env_overrides,
+            backend_health=backend_health,
+        )
 
     async def patch_config(
         self,
@@ -138,7 +153,7 @@ class CompanyAdminHandler:
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
+    ) -> ConfigPatchResponseDto:
         snap = self._deps.config_mgr.patch(patch, base_hash=base_hash, replace_paths=replace_paths)
         audit = self._deps.audit or self._deps.bootstrap_deps.audit
         if audit is not None:
@@ -156,11 +171,11 @@ class CompanyAdminHandler:
                     },
                 )
             )
-        return {
-            "config": snap.config.model_dump(mode="json"),
-            "base_hash": snap.base_hash,
-            "env_overrides": snap.env_overrides,
-        }
+        return ConfigPatchResponseDto(
+            config=snap.config.model_dump(mode="json"),
+            base_hash=snap.base_hash,
+            env_overrides=snap.env_overrides,
+        )
 
     async def bootstrap(
         self,
@@ -199,7 +214,7 @@ class CompanyAdminHandler:
 
     async def engage_pause(
         self, scope: str, *, reason: str, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]:
+    ) -> PauseEngageDto:
         st, revoked = self._deps.pause.engage(scope, reason=reason, actor_id=actor_id)
         await self._publish_admin_event(
             topic="company.paused",
@@ -207,11 +222,11 @@ class CompanyAdminHandler:
             resource_ref=f"pause:{st.scope}",
             payload={"scope": st.scope, "reason": st.reason, "revoked_tokens": revoked},
         )
-        return {"scope": st.scope, "reason": st.reason, "revoked_tokens": revoked}
+        return PauseEngageDto(scope=st.scope, reason=st.reason, revoked_tokens=revoked)
 
     async def resume_pause(
         self, scope: str, *, reason: str = "", actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]:
+    ) -> PauseResumeDto:
         resumed = self._deps.pause.resume(scope, reason=reason, actor_id=actor_id)
         await self._publish_admin_event(
             topic="company.resumed",
@@ -219,7 +234,7 @@ class CompanyAdminHandler:
             resource_ref=f"pause:{scope}",
             payload={"scope": scope, "reason": reason, "resumed": resumed},
         )
-        return {"scope": scope, "resumed": resumed}
+        return PauseResumeDto(scope=scope, resumed=resumed)
 
     async def fetch_connector_view(
         self,
@@ -233,33 +248,33 @@ class CompanyAdminHandler:
             connector_name, view_id, params=params, refresh=refresh
         )
 
-    async def list_connector_catalog(self) -> Mapping[str, Any]:
-        return {"adapters": self._deps.connectors.list_catalog()}
+    async def list_connector_catalog(self) -> ConnectorCatalogDto:
+        return ConnectorCatalogDto(adapters=tuple(self._deps.connectors.list_catalog()))
 
-    async def list_connectors(self) -> Mapping[str, Any]:
-        return {
-            "connectors": [
-                {
-                    "connector_id": c.connector_id,
-                    "name": c.name,
-                    "adapter_type": c.adapter_type,
-                    "environment": c.environment,
-                    "auth_kind": c.auth_kind,
-                    "inbound_mode": c.inbound_mode,
-                    "status": c.status,
-                    "config": json.loads(c.config_json or "{}"),
-                    "call_policy": json.loads(c.call_policy_json or "{}"),
-                    "secret_ref": c.secret_ref,
-                    "webhook_secret_ref": c.webhook_secret_ref,
-                    "views": self._deps.connectors.list_connector_views(c.adapter_type),
-                }
+    async def list_connectors(self) -> ConnectorListDto:
+        return ConnectorListDto(
+            connectors=tuple(
+                ConnectorSummaryDto(
+                    connector_id=c.connector_id,
+                    name=c.name,
+                    adapter_type=c.adapter_type,
+                    environment=c.environment,
+                    auth_kind=c.auth_kind,
+                    inbound_mode=c.inbound_mode,
+                    status=c.status,
+                    config=json.loads(c.config_json or "{}"),
+                    call_policy=json.loads(c.call_policy_json or "{}"),
+                    secret_ref=c.secret_ref,
+                    webhook_secret_ref=c.webhook_secret_ref,
+                    views=tuple(self._deps.connectors.list_connector_views(c.adapter_type)),
+                )
                 for c in self._deps.connectors.list_connectors()
-            ]
-        }
+            )
+        )
 
     async def register_connector(
         self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]:
+    ) -> ConnectorRegistrationDto:
         name = str(payload.get("name") or "").strip()
         adapter_type = str(payload.get("adapter_type") or "").strip()
         env_raw = str(payload.get("environment") or "sandbox").strip()
@@ -317,30 +332,27 @@ class CompanyAdminHandler:
         if auto_sync:
             specs = await self._deps.connectors.sync_actions(rec.name, actor_id=actor_id)
             synced = [f"connector.{rec.name}.{s.name}" for s in specs]
-        return {
-            "connector_id": rec.connector_id,
-            "name": rec.name,
-            "adapter_type": rec.adapter_type,
-            "environment": rec.environment,
-            "status": rec.status,
-            "actions": synced,
-        }
+        return ConnectorRegistrationDto(
+            connector_id=rec.connector_id,
+            name=rec.name,
+            adapter_type=rec.adapter_type,
+            environment=rec.environment,
+            status=rec.status,
+            actions=tuple(synced),
+        )
 
-    async def sync_connector(
-        self, name: str, *, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]:
+    async def sync_connector(self, name: str, *, actor_id: str = "board:owner") -> ConnectorSyncDto:
         specs = await self._deps.connectors.sync_actions(name, actor_id=actor_id)
-        return {
-            "name": name,
-            "actions": [f"connector.{name}.{s.name}" for s in specs],
-        }
+        return ConnectorSyncDto(
+            name=name, actions=tuple(f"connector.{name}.{s.name}" for s in specs)
+        )
 
-    async def test_connector(self, name: str) -> Mapping[str, Any]:
+    async def test_connector(self, name: str) -> ConnectorTestDto:
         status = await self._deps.connectors.test_connector(name)
-        return {"name": name, "ok": status.ok, "detail": status.detail}
+        return ConnectorTestDto(name=name, ok=status.ok, detail=status.detail)
 
-    async def delete_connector(self, name: str) -> Mapping[str, Any]:
-        return {"name": name, "deleted": self._deps.connectors.delete_connector(name)}
+    async def delete_connector(self, name: str) -> ConnectorDeleteDto:
+        return ConnectorDeleteDto(name=name, deleted=self._deps.connectors.delete_connector(name))
 
     async def reconcile_connector(
         self,
@@ -348,9 +360,18 @@ class CompanyAdminHandler:
         *,
         idempotency_key: str,
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
-        return await self._deps.connectors.reconcile_outbox(
+    ) -> ConnectorReconcileDto:
+        res = await self._deps.connectors.reconcile_outbox(
             name, idempotency_key=idempotency_key, actor_id=actor_id
+        )
+        return ConnectorReconcileDto(
+            outbox_id=str(res["outbox_id"]),
+            connector=str(res["connector"]),
+            idempotency_key=str(res["idempotency_key"]),
+            outcome=str(res["outcome"]),
+            state=str(res["state"]),
+            external_ref_id=res.get("external_ref_id"),
+            detail=str(res.get("detail", "")),
         )
 
     def stream_events(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:

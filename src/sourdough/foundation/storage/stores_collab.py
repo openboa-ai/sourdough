@@ -40,6 +40,7 @@ from sourdough.foundation.storage.stores_work import (
     update_entry_meta,
 )
 from sourdough.foundation.storage.stores_work import row_to_work as _row_to_work
+from sourdough.foundation.work_branches import branch_matches_work_item, normalize_work_branch
 
 
 class SqlCollabStore:
@@ -129,12 +130,12 @@ class SqlCollabStore:
         return [_row_to_work(r) for r in self._conn.execute(stmt).mappings()]
 
     def find_work_items_by_branch(self, branch: str) -> Sequence[WorkItemRecord]:
-        clean = branch.strip().removeprefix("branch:")
+        norm_work = normalize_work_branch(branch)
+        clean = norm_work or branch.strip().removeprefix("branch:").strip()
         if not clean:
             return ()
         parts = clean.split("/", 2)
         short_alias = f"work/{parts[2]}" if len(parts) == 3 and parts[0] == "work" else None
-        agent_seg = parts[1] if short_alias is not None else None
         link_filter = (
             sa.or_(
                 work_items_table.c.links_json.contains(clean),
@@ -152,24 +153,21 @@ class SqlCollabStore:
         matched: list[WorkItemRecord] = []
         for row in self._conn.execute(stmt).mappings():
             rec = _row_to_work(row)
-            try:
-                links = json.loads(rec.links_json or "[]")
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(links, list):
-                continue
-            normalized = {
-                str(entry).strip().removeprefix("branch:")
-                for entry in links
-                if isinstance(entry, str)
-            }
-            assignee_clean = (rec.assignee_id or "").removeprefix("agent:")
-            if clean in normalized or (
-                short_alias is not None
-                and assignee_clean == agent_seg
-                and short_alias in normalized
-            ):
-                matched.append(rec)
+            if norm_work is not None:
+                if branch_matches_work_item(
+                    norm_work, links_json=rec.links_json, assignee_id=rec.assignee_id
+                ):
+                    matched.append(rec)
+            else:
+                try:
+                    raw_links = json.loads(rec.links_json or "[]")
+                except json.JSONDecodeError:
+                    raw_links = []
+                if isinstance(raw_links, list) and any(
+                    isinstance(e, str) and e.strip().removeprefix("branch:").strip() == clean
+                    for e in raw_links
+                ):
+                    matched.append(rec)
         return matched
 
     def update_work_item_cas(

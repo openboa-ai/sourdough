@@ -11,14 +11,14 @@ from sourdough.runtime.proxy.admin import (
     extract_admin_actor,
     problem_response,
 )
-from sourdough.runtime.proxy.body import read_json_object
+from sourdough.runtime.proxy.body import dataclass_to_json_response, read_json_object
 
 
 async def handle_list_connector_catalog(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     if deps.connector_admin is None:
         return problem_response(NotFoundError("Connector admin not enabled."), request)
     try:
-        return JSONResponse(dict(await deps.connector_admin.list_connector_catalog()))
+        return dataclass_to_json_response(await deps.connector_admin.list_connector_catalog())
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -27,7 +27,7 @@ async def handle_list_connectors(request: Request, deps: AdminIngressDeps) -> JS
     if deps.connector_admin is None:
         return problem_response(NotFoundError("Connector admin not enabled."), request)
     try:
-        return JSONResponse(dict(await deps.connector_admin.list_connectors()))
+        return dataclass_to_json_response(await deps.connector_admin.list_connectors())
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -39,7 +39,7 @@ async def handle_register_connector(request: Request, deps: AdminIngressDeps) ->
         body = await read_json_object(request, label="Connector registration body")
         actor = extract_admin_actor(request, deps)
         res = await deps.connector_admin.register_connector(body, actor_id=actor)
-        return JSONResponse(dict(res), status_code=201)
+        return dataclass_to_json_response(res, status_code=201)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -50,7 +50,9 @@ async def handle_sync_connector(request: Request, deps: AdminIngressDeps) -> JSO
     try:
         name = str(request.path_params["name"])
         actor = extract_admin_actor(request, deps)
-        return JSONResponse(dict(await deps.connector_admin.sync_connector(name, actor_id=actor)))
+        return dataclass_to_json_response(
+            await deps.connector_admin.sync_connector(name, actor_id=actor)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -60,7 +62,7 @@ async def handle_test_connector(request: Request, deps: AdminIngressDeps) -> JSO
         return problem_response(NotFoundError("Connector admin not enabled."), request)
     try:
         name = str(request.path_params["name"])
-        return JSONResponse(dict(await deps.connector_admin.test_connector(name)))
+        return dataclass_to_json_response(await deps.connector_admin.test_connector(name))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -70,7 +72,7 @@ async def handle_delete_connector(request: Request, deps: AdminIngressDeps) -> J
         return problem_response(NotFoundError("Connector admin not enabled."), request)
     try:
         name = str(request.path_params["name"])
-        return JSONResponse(dict(await deps.connector_admin.delete_connector(name)))
+        return dataclass_to_json_response(await deps.connector_admin.delete_connector(name))
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -89,6 +91,6 @@ async def handle_reconcile_connector(request: Request, deps: AdminIngressDeps) -
         res = await deps.connector_admin.reconcile_connector(
             name, idempotency_key=body["idempotency_key"], actor_id=actor
         )
-        return JSONResponse(dict(res))
+        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)

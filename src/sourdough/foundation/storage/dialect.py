@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import sqlalchemy as sa
@@ -29,3 +29,36 @@ def insert_or_ignore(
         stmt = sa.insert(table).values(**values)
     res = conn.execute(stmt)
     return bool(res.rowcount)
+
+
+def upsert_on_conflict(
+    conn: Connection,
+    table: sa.Table,
+    values: Mapping[str, Any],
+    *,
+    conflict_columns: Sequence[str],
+    update_columns: Sequence[str],
+) -> None:
+    """Execute race-free INSERT ... ON CONFLICT DO UPDATE for SQLite and PostgreSQL."""
+    dialect = conn.dialect.name
+    set_map = {col: values[col] for col in update_columns}
+    if dialect == "sqlite":
+        stmt: sa.Executable = (
+            sqlite_insert(table)
+            .values(**values)
+            .on_conflict_do_update(index_elements=list(conflict_columns), set_=set_map)
+        )
+        conn.execute(stmt)
+        return
+    if dialect == "postgresql":
+        stmt = (
+            pg_insert(table)
+            .values(**values)
+            .on_conflict_do_update(index_elements=list(conflict_columns), set_=set_map)
+        )
+        conn.execute(stmt)
+        return
+    where_clause = sa.and_(*(table.c[col] == values[col] for col in conflict_columns))
+    res = conn.execute(sa.update(table).where(where_clause).values(**set_map))
+    if not res.rowcount:
+        conn.execute(sa.insert(table).values(**values))

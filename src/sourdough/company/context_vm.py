@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 from collections import OrderedDict
@@ -16,6 +15,7 @@ from sourdough.foundation.contracts.execution import (
     ShiftExecutionResult,
 )
 from sourdough.foundation.contracts.state_models import InboxItemRecord
+from sourdough.foundation.inbox_payload import extract_inbox_work_id
 
 _SCOPE_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _ABNORMAL_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
@@ -32,23 +32,9 @@ def work_scope_name(work_id: str) -> str:
 def _extract_batch_work_ids(batch: Sequence[InboxItemRecord]) -> tuple[str, ...]:
     found: list[str] = []
     for item in batch:
-        try:
-            raw = json.loads(item.event_payload_json)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        inner = raw.get("payload")
-        payload = inner if isinstance(inner, dict) else raw
-        wid = payload.get("work_id") or raw.get("work_id")
-        if not isinstance(wid, str) or not wid.strip():
-            data = payload.get("data")
-            if isinstance(data, dict):
-                wid = data.get("work_id")
-        if isinstance(wid, str) and wid.strip():
-            clean = wid.strip()
-            if clean not in found:
-                found.append(clean)
+        wid = extract_inbox_work_id(item.event_payload_json)
+        if wid and wid not in found:
+            found.append(wid)
     return tuple(found)
 
 

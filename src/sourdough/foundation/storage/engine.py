@@ -14,7 +14,12 @@ from sourdough.foundation.storage.migrations import upgrade_to_head
 from sourdough.foundation.storage.stores_collab import SqlCollabStore
 from sourdough.foundation.storage.stores_connectors import SqlConnectorStore
 from sourdough.foundation.storage.stores_ledger import SqlLedgerStore
-from sourdough.foundation.storage.stores_org import SqlAgentStore, SqlAuditStore, SqlPolicyStore
+from sourdough.foundation.storage.stores_org import (
+    SqlAgentStore,
+    SqlAuditStore,
+    SqlBoardStateStore,
+    SqlPolicyStore,
+)
 from sourdough.foundation.storage.stores_scheduler import SqlSchedulerStore
 from sourdough.foundation.storage.writer_lease import WriterLease
 
@@ -50,6 +55,7 @@ class SqlUnitOfWork:
         self.connectors: SqlConnectorStore
         self.audit: SqlAuditStore
         self.ledger: SqlLedgerStore
+        self.board: SqlBoardStateStore
 
     def __enter__(self) -> SqlUnitOfWork:
         conn = self._engine.connect()
@@ -75,6 +81,7 @@ class SqlUnitOfWork:
         self.connectors = SqlConnectorStore(conn)
         self.audit = SqlAuditStore(conn)
         self.ledger = SqlLedgerStore(conn)
+        self.board = SqlBoardStateStore(conn)
         return self
 
     def commit(self) -> None:

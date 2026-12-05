@@ -11,6 +11,12 @@ import httpx
 import pytest
 from starlette.testclient import TestClient
 
+from sourdough.foundation.contracts.admin import (
+    ConfigPatchResponseDto,
+    ConfigResponseDto,
+    HealthStatusDto,
+    SystemStatusDto,
+)
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionCallResult,
@@ -88,14 +94,23 @@ class _StubPause:
 
 
 class _StubAdmin:
-    async def health(self) -> Mapping[str, Any]:
-        return {"ok": True}
+    async def health(self) -> HealthStatusDto:
+        return HealthStatusDto(ok=True, service="sourdough-server")
 
-    async def status(self) -> Mapping[str, Any]:
-        return {"instance_id": "inst-a"}
+    async def status(self) -> SystemStatusDto:
+        return SystemStatusDto(
+            instance_id="inst-a",
+            agent_count=0,
+            active_pauses=(),
+            repo_backend="local_git",
+            repo_available=True,
+            repo_error=None,
+        )
 
-    async def get_config(self) -> Mapping[str, Any]:
-        return {"base_hash": "h1", "config": {}}
+    async def get_config(self) -> ConfigResponseDto:
+        return ConfigResponseDto(
+            base_hash="h1", config={}, json_schema={}, env_overrides={}, backend_health={}
+        )
 
     async def patch_config(
         self,
@@ -104,19 +119,22 @@ class _StubAdmin:
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]:
+    ) -> ConfigPatchResponseDto:
+        del replace_paths, actor_id
         if base_hash != "h1":
             raise VersionConflictError("Stale base_hash.")
-        return {"base_hash": "h2", "config": dict(patch)}
+        return ConfigPatchResponseDto(base_hash="h2", config=dict(patch), env_overrides={})
 
     async def fetch_connector_view(
         self, connector_name: str, view_id: str, *, params: Mapping[str, Any], refresh: bool = False
     ) -> Mapping[str, Any]:
+        del connector_name, params, refresh
         return {"view_id": view_id, "layout": "metrics", "data": {"items": []}}
 
     async def stream_events(
         self, *, last_event_id: str | None = None
     ) -> AsyncIterator[AdminSseEvent]:
+        del last_event_id
         yield AdminSseEvent(event_id="ev-1", event_type="work.updated", data={"work_id": "W-1"})
 
 

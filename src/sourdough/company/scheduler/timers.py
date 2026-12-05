@@ -14,10 +14,16 @@ from croniter import croniter
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import TimerKind, TimerRecord, TimerStatus
+from sourdough.foundation.contracts.state_models import (
+    EventSubscriptionRecord,
+    TimerKind,
+    TimerRecord,
+    TimerStatus,
+)
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
+from sourdough.foundation.topics import validate_topic_filter
 
 _log = get_logger("sourdough.timers")
 _ALLOWED_LIFECYCLE_TOPICS = frozenset({"memory.consolidation_due", "work.outcome_due"})
@@ -233,3 +239,56 @@ class TimerScheduler:
                     error=str(exc),
                 )
         return published
+
+    def cancel_timer(self, timer_id: str) -> None:
+        """Cancel an active timer cleanly inside a write transaction (REQ-REF-14)."""
+        now_ns = self._clock.now_ns()
+        with self._state.begin_write() as uow:
+            existing = next(
+                (t for t in uow.scheduler.list_timers(limit=5000) if t.timer_id == timer_id),
+                None,
+            )
+            uow.scheduler.update_timer_schedule(
+                timer_id,
+                due_at_ns=existing.due_at_ns if existing is not None else now_ns,
+                status="cancelled",
+                fire_count=existing.fire_count if existing is not None else 0,
+                updated_at_ns=now_ns,
+            )
+            uow.commit()
+
+    def upsert_subscription(
+        self,
+        *,
+        agent_id: str,
+        label: str,
+        topic_pattern: str,
+        assigned_by: str,
+        enabled: bool = True,
+        resource_filter: str | None = None,
+    ) -> EventSubscriptionRecord:
+        """Validate topic_pattern and persist an agent event subscription (REQ-REF-14)."""
+        pattern = validate_topic_filter(topic_pattern, allow_catch_all=False)
+        now_ns = self._clock.now_ns()
+        sub = EventSubscriptionRecord(
+            subscription_id=self._ids.new_id("sub"),
+            agent_id=agent_id,
+            label=label,
+            topic_pattern=pattern,
+            enabled=enabled,
+            assigned_by=assigned_by,
+            created_at_ns=now_ns,
+            updated_at_ns=now_ns,
+            resource_filter=resource_filter,
+        )
+        with self._state.begin_write() as uow:
+            uow.scheduler.upsert_subscription(sub)
+            uow.commit()
+        return sub
+
+    def delete_subscription(self, agent_id: str, label: str) -> bool:
+        """Delete an agent's event subscription by label (REQ-REF-14)."""
+        with self._state.begin_write() as uow:
+            deleted = uow.scheduler.delete_subscription(agent_id, label)
+            uow.commit()
+        return deleted

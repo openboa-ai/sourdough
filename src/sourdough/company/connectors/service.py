@@ -27,22 +27,27 @@ from sourdough.company.connectors.http_client import (
     SsrfPolicy,
     parse_call_policy,
 )
+from sourdough.company.connectors.ingress import (
+    ConnectorHttpTarget,
+    ConnectorWebhookTarget,
+    WebhookIngressDeps,
+    dispatch_webhook_ingress,
+    fetch_connector_view,
+    invoke_read_only_action,
+    is_read_only_action,
+)
 from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
     OutboxDispatchDeps,
     compute_request_hash,
-    frame_untrusted_result,
     invoke_via_outbox,
     reconcile_outbox_record,
 )
 from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
-    ActionInvokeRequest,
     ConnectorActionSpec,
     ConnectorAdapter,
     HealthStatus,
-    InvokeSucceeded,
-    InvokeUnknown,
     RawWebhookRequest,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -62,11 +67,8 @@ from sourdough.foundation.contracts.state_models import (
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
 from sourdough.foundation.errors import (
     NotFoundError,
-    OutcomeUnknownError,
-    PreconditionFailedError,
     SchemaDriftError,
 )
-from sourdough.foundation.scrubbing import scrub_value
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,8 +180,14 @@ class ConnectorService:
         self._view_cache.invalidate(req.name)
         return rec
 
-    def patch_connector(self, name: str, payload: Mapping[str, Any]) -> ConnectorRecord:
-        """Atomically validate and update a connector record inside a single UnitOfWork."""
+    def patch_connector(
+        self,
+        name: str,
+        payload: Mapping[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> ConnectorRecord:
+        """Atomically validate, update & audit a connector record inside a single UnitOfWork."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
             existing = uow.connectors.get_connector(name)
@@ -190,6 +198,19 @@ class ConnectorService:
                 existing, payload, adapter=adapter, now_ns=now_ns
             )
             uow.connectors.upsert_connector(updated)
+            if self._audit is not None and actor_id is not None:
+                self._audit.record_in_uow(
+                    uow,
+                    AuditEventInput(
+                        actor_id=actor_id,
+                        action="connector.patch",
+                        resource=f"connector:{name}",
+                        outcome="allowed",
+                        reason_code="connector_updated",
+                        metadata={"fields": sorted(str(k) for k in payload)},
+                    ),
+                    now_ns=now_ns,
+                )
             uow.commit()
         self._cached_actions.pop(name, None)
         self._view_cache.invalidate(name)
@@ -340,7 +361,7 @@ class ConnectorService:
         adapter = self._adapter_for(rec.adapter_type)
         cfg = self._parse_config(rec, adapter)
         spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
-        is_read_only = bool(spec.read_only_hint) if spec is not None else False
+        read_only = is_read_only_action(spec, connector_name=conn_name, action_name=act_name)
         if request.dry_run:
             return {
                 "dry_run": True,
@@ -348,22 +369,19 @@ class ConnectorService:
                 "action": act_name,
                 "environment": rec.environment,
             }
-        if is_read_only:
-            try:
-                outcome = await adapter.invoke(
-                    cfg,
-                    ActionInvokeRequest(action_name=act_name, args=request.args),
+        if read_only:
+            return await invoke_read_only_action(
+                ConnectorHttpTarget(
+                    rec=rec,
+                    adapter=adapter,
+                    cfg=cfg,
                     http=self._build_http(rec),
                     auth=self._build_auth(rec),
-                )
-            except SchemaDriftError as exc:
-                await self._record_schema_drift(rec, request.actor_id, exc.message)
-                raise
-            if isinstance(outcome, InvokeSucceeded):
-                return frame_untrusted_result(rec.name, outcome.data)
-            if isinstance(outcome, InvokeUnknown):
-                raise OutcomeUnknownError(outcome.message or "External read outcome unknown.")
-            raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
+                ),
+                act_name=act_name,
+                request=request,
+                on_schema_drift=self._record_schema_drift,
+            )
 
         return await invoke_via_outbox(
             deps=OutboxDispatchDeps(
@@ -419,46 +437,17 @@ class ConnectorService:
     ) -> WebhookDispatchResult:
         """Verify inbound webhook raw bytes & publish normalized events -> fast 202 Accepted."""
         rec = self.get_connector(connector_name)
-        if rec.status != "active":
-            raise PreconditionFailedError(f"Connector '{connector_name}' is disabled.")
         adapter = self._adapter_for(rec.adapter_type)
         cfg = self._parse_config(rec, adapter)
-        wh_auth = (
-            SecretStoreAuthContext(
-                auth_kind="hmac", secret_store=self._secrets, secret_ref=rec.webhook_secret_ref
-            )
-            if rec.webhook_secret_ref
-            else None
+        return await dispatch_webhook_ingress(
+            ConnectorWebhookTarget(rec=rec, adapter=adapter, cfg=cfg),
+            deps=WebhookIngressDeps(
+                secrets=self._secrets, transport=self._transport, ids=self._ids
+            ),
+            raw=RawWebhookRequest(
+                headers=headers, raw_body=raw_body, received_at_ns=received_at_ns
+            ),
         )
-        events = await adapter.parse_webhook(
-            cfg,
-            RawWebhookRequest(headers=headers, raw_body=raw_body, received_at_ns=received_at_ns),
-            webhook_auth=wh_auth,
-        )
-        accepted = 0
-        deduped = 0
-        for ev in events:
-            receipt = await self._transport.publish(
-                EventEnvelope(
-                    event_id=self._ids.new_id("ev"),
-                    topic=f"connector.{rec.name}.{ev.event_type}",
-                    source=f"connector.{rec.name}",
-                    actor_id="system",
-                    resource_ref=ev.resource_ref or f"connector:{rec.name}",
-                    dedupe_key=f"wh:{rec.name}:{ev.dedupe_key}",
-                    occurred_at_ns=ev.occurred_at_ns or received_at_ns,
-                    payload={
-                        "trust": "untrusted_external",
-                        "source": f"connector:{rec.name}",
-                        "data": scrub_value(dict(ev.payload)),
-                    },
-                )
-            )
-            if receipt.duplicate:
-                deduped += 1
-            else:
-                accepted += 1
-        return WebhookDispatchResult(accepted_events=accepted, deduplicated_events=deduped)
 
     async def fetch_view(
         self,
@@ -470,23 +459,19 @@ class ConnectorService:
     ) -> Mapping[str, Any]:
         rec = self.get_connector(connector_name)
         adapter = self._adapter_for(rec.adapter_type)
-        spec = next((v for v in adapter.list_views() if v.view_id == view_id), None)
-        if spec is None:
-            raise NotFoundError(f"View '{view_id}' not found on connector '{connector_name}'.")
         cfg = self._parse_config(rec, adapter)
-        http = self._build_http(rec)
-        auth = self._build_auth(rec)
-
-        async def _fetch() -> Mapping[str, Any]:
-            return await adapter.fetch_view(cfg, view_id, params, http=http, auth=auth)
-
-        return await self._view_cache.get_or_fetch(
-            connector_name=connector_name,
+        return await fetch_connector_view(
+            ConnectorHttpTarget(
+                rec=rec,
+                adapter=adapter,
+                cfg=cfg,
+                http=self._build_http(rec),
+                auth=self._build_auth(rec),
+            ),
             view_id=view_id,
-            layout=spec.layout,
             params=params,
-            fetcher=_fetch,
             refresh=refresh,
+            view_cache=self._view_cache,
         )
 
 

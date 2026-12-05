@@ -6,6 +6,41 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from sourdough.foundation.contracts.admin import (
+    AgentSteerDto,
+    BoardAckDto,
+    BoardDigestDto,
+    BoardOverviewDto,
+    BriefingListDto,
+    ConfigPatchResponseDto,
+    ConfigResponseDto,
+    ConnectorCatalogDto,
+    ConnectorDeleteDto,
+    ConnectorListDto,
+    ConnectorPatchDto,
+    ConnectorReconcileDto,
+    ConnectorRegistrationDto,
+    ConnectorSyncDto,
+    ConnectorTestDto,
+    HealthStatusDto,
+    InboxActionDto,
+    InboxListDto,
+    OAuthCallbackDto,
+    OAuthStartDto,
+    OutboxResolveDto,
+    PauseEngageDto,
+    PauseResumeDto,
+    RepoBranchesDto,
+    RepoDiffDto,
+    RepoFileContentDto,
+    RepoFilesDto,
+    RepoLogDto,
+    RepoRollbackDto,
+    ShiftListDto,
+    ShiftTranscriptDto,
+    SystemStatusDto,
+    WorkApprovalDto,
+)
 from sourdough.foundation.contracts.state_models import BillingMode
 
 
@@ -159,11 +194,11 @@ class AdminSseEvent:
 class AdminHandler(Protocol):
     """DIP boundary implemented by company/admin/ and exposed by :8080 admin_ingress."""
 
-    async def health(self) -> Mapping[str, Any]: ...
+    async def health(self) -> HealthStatusDto: ...
 
-    async def status(self) -> Mapping[str, Any]: ...
+    async def status(self) -> SystemStatusDto: ...
 
-    async def get_config(self) -> Mapping[str, Any]: ...
+    async def get_config(self) -> ConfigResponseDto: ...
 
     async def patch_config(
         self,
@@ -172,7 +207,7 @@ class AdminHandler(Protocol):
         base_hash: str,
         replace_paths: Sequence[str] = (),
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]: ...
+    ) -> ConfigPatchResponseDto: ...
 
     async def fetch_connector_view(
         self,
@@ -199,51 +234,49 @@ class AdminOpsHandler(Protocol):
 
     async def engage_pause(
         self, scope: str, *, reason: str, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> PauseEngageDto: ...
 
     async def resume_pause(
         self, scope: str, *, reason: str = "", actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> PauseResumeDto: ...
 
 
 class ConnectorAdminHandler(Protocol):
     """Board connector lifecycle routes (:8080 /v1/admin/connectors*)."""
 
-    async def list_connector_catalog(self) -> Mapping[str, Any]: ...
+    async def list_connector_catalog(self) -> ConnectorCatalogDto: ...
 
-    async def list_connectors(self) -> Mapping[str, Any]: ...
+    async def list_connectors(self) -> ConnectorListDto: ...
 
     async def register_connector(
         self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> ConnectorRegistrationDto: ...
 
     async def sync_connector(
         self, name: str, *, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> ConnectorSyncDto: ...
 
-    async def test_connector(self, name: str) -> Mapping[str, Any]: ...
+    async def test_connector(self, name: str) -> ConnectorTestDto: ...
 
-    async def delete_connector(self, name: str) -> Mapping[str, Any]: ...
+    async def delete_connector(self, name: str) -> ConnectorDeleteDto: ...
 
     async def reconcile_connector(
         self, name: str, *, idempotency_key: str, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> ConnectorReconcileDto: ...
 
 
 class AdminAuditHandler(Protocol):
     """Board repo audit/rollback, shift transcript & operator steer routes (:8080)."""
 
-    async def list_repo_files(
-        self, *, ref: str = "main", prefix: str = ""
-    ) -> Mapping[str, Any]: ...
+    async def list_repo_files(self, *, ref: str = "main", prefix: str = "") -> RepoFilesDto: ...
 
-    async def read_repo_file(self, path: str, *, ref: str = "main") -> Mapping[str, Any]: ...
+    async def read_repo_file(self, path: str, *, ref: str = "main") -> RepoFileContentDto: ...
 
     async def list_repo_log(
         self, *, ref: str = "main", path: str = "", limit: int = 20
-    ) -> Mapping[str, Any]: ...
+    ) -> RepoLogDto: ...
 
-    async def diff_repo(self, base: str, head: str, *, path: str = "") -> Mapping[str, Any]: ...
+    async def diff_repo(self, base: str, head: str, *, path: str = "") -> RepoDiffDto: ...
 
     async def rollback_agent_repo(
         self,
@@ -252,7 +285,7 @@ class AdminAuditHandler(Protocol):
         target_sha: str,
         reason: str = "",
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]: ...
+    ) -> RepoRollbackDto: ...
 
     async def list_shifts(
         self,
@@ -261,9 +294,9 @@ class AdminAuditHandler(Protocol):
         status: str | None = None,
         cursor: str | None = None,
         limit: int = 30,
-    ) -> Mapping[str, Any]: ...
+    ) -> ShiftListDto: ...
 
-    async def get_shift_transcript(self, shift_id: str) -> Mapping[str, Any]: ...
+    async def get_shift_transcript(self, shift_id: str) -> ShiftTranscriptDto: ...
 
     async def steer_agent(
         self,
@@ -272,19 +305,19 @@ class AdminAuditHandler(Protocol):
         mode: str,
         message: str,
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]: ...
+    ) -> AgentSteerDto: ...
 
 
 class AdminProductionHandler(Protocol):
     """Additive :8080 production oversight routes (overview, digest, ack, approve, recovery)."""
 
-    async def get_overview(self) -> Mapping[str, Any]: ...
+    async def get_overview(self) -> BoardOverviewDto: ...
 
-    async def get_digest(self, *, since_ns: int | None = None) -> Mapping[str, Any]: ...
+    async def get_digest(self, *, since_ns: int | None = None) -> BoardDigestDto: ...
 
     async def ack_board_visit(
         self, *, ack_at_ns: int | None = None, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> BoardAckDto: ...
 
     async def approve_work(
         self,
@@ -293,9 +326,9 @@ class AdminProductionHandler(Protocol):
         expected_version: int,
         title: str = "",
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]: ...
+    ) -> WorkApprovalDto: ...
 
-    async def list_repo_branches(self, *, prefix: str = "") -> Mapping[str, Any]: ...
+    async def list_repo_branches(self, *, prefix: str = "") -> RepoBranchesDto: ...
 
     async def list_briefings(
         self,
@@ -303,7 +336,7 @@ class AdminProductionHandler(Protocol):
         cursor: str | None = None,
         limit: int = 20,
         since_ns: int | None = None,
-    ) -> Mapping[str, Any]: ...
+    ) -> BriefingListDto: ...
 
     async def list_inbox(
         self,
@@ -311,15 +344,15 @@ class AdminProductionHandler(Protocol):
         agent_id: str | None = None,
         state: str | None = None,
         limit: int = 100,
-    ) -> Mapping[str, Any]: ...
+    ) -> InboxListDto: ...
 
     async def retry_inbox(
         self, item_id: str, *, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> InboxActionDto: ...
 
     async def cancel_inbox(
         self, item_id: str, *, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> InboxActionDto: ...
 
     async def resolve_outbox(
         self,
@@ -328,7 +361,7 @@ class AdminProductionHandler(Protocol):
         outcome: str,
         reason: str = "",
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]: ...
+    ) -> OutboxResolveDto: ...
 
     async def patch_connector(
         self,
@@ -336,10 +369,10 @@ class AdminProductionHandler(Protocol):
         payload: Mapping[str, Any],
         *,
         actor_id: str = "board:owner",
-    ) -> Mapping[str, Any]: ...
+    ) -> ConnectorPatchDto: ...
 
-    async def start_connector_oauth(self, name: str) -> Mapping[str, Any]: ...
+    async def start_connector_oauth(self, name: str) -> OAuthStartDto: ...
 
     async def callback_connector_oauth(
         self, name: str, *, code: str, state: str, actor_id: str = "board:owner"
-    ) -> Mapping[str, Any]: ...
+    ) -> OAuthCallbackDto: ...
