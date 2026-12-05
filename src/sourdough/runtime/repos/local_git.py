@@ -53,6 +53,7 @@ class LocalGitRepoStore:
             env=env,
             capture_output=True,
             check=check,
+            timeout=60.0,
         )
 
     def _commit_and_push(

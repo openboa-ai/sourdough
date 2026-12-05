@@ -22,6 +22,7 @@ from sourdough.foundation.errors import (
     PreconditionFailedError,
     ValidationFailedError,
 )
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
 from sourdough.foundation.storage.schema import (
     connector_outbox_table,
     ledger_accounts_table,
@@ -127,13 +128,26 @@ class SqlLedgerStore:
         return _row_to_account(row) if row is not None else None
 
     def list_accounts(self) -> Sequence[LedgerAccountRecord]:
-        stmt = sa.select(ledger_accounts_table).order_by(ledger_accounts_table.c.code.asc())
+        stmt = (
+            sa.select(ledger_accounts_table)
+            .order_by(ledger_accounts_table.c.code.asc())
+            .limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_account(r) for r in self._conn.execute(stmt).mappings()]
 
     def _validate_entries(self, entries: Sequence[LedgerEntryRecord]) -> None:
         if len(entries) < 2:
             raise ValidationFailedError("Double-entry transaction requires at least 2 legs.")
-        accounts = {a.account_id: a for a in self.list_accounts()}
+        needed_ids = sorted({entry.account_id for entry in entries})
+        acct_stmt = (
+            sa.select(ledger_accounts_table)
+            .where(ledger_accounts_table.c.account_id.in_(needed_ids))
+            .limit(len(needed_ids))
+        )
+        accounts = {
+            a.account_id: a
+            for a in (_row_to_account(r) for r in self._conn.execute(acct_stmt).mappings())
+        }
         totals: dict[str, list[int]] = defaultdict(lambda: [0, 0])
         exponents: dict[str, int] = {}
         for entry in entries:
@@ -236,11 +250,18 @@ class SqlLedgerStore:
             updates["posted_at_ns"] = at_ns
         else:
             updates["voided_at_ns"] = at_ns
-        self._conn.execute(
+        res = self._conn.execute(
             sa.update(ledger_transactions_table)
-            .where(ledger_transactions_table.c.tx_id == tx_id)
+            .where(
+                ledger_transactions_table.c.tx_id == tx_id,
+                ledger_transactions_table.c.status == "pending",
+            )
             .values(**updates)
         )
+        if res.rowcount == 0:
+            raise PreconditionFailedError(
+                f"Cannot transition non-pending transaction '{tx_id}' concurrently."
+            )
         refreshed = (
             self._conn.execute(
                 sa.select(ledger_transactions_table).where(
@@ -276,37 +297,95 @@ class SqlLedgerStore:
         return [_row_to_tx(r) for r in self._conn.execute(stmt).mappings()]
 
     def list_entries(self, tx_id: str) -> Sequence[LedgerEntryRecord]:
-        stmt = sa.select(ledger_entries_table).where(ledger_entries_table.c.tx_id == tx_id)
+        stmt = (
+            sa.select(ledger_entries_table)
+            .where(ledger_entries_table.c.tx_id == tx_id)
+            .limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_entry(r) for r in self._conn.execute(stmt).mappings()]
 
     def compute_balances(self) -> Sequence[DerivedAccountBalance]:
         accounts = self.list_accounts()
+        if not accounts:
+            return ()
         e = ledger_entries_table
         t = ledger_transactions_table
+        acct_ids = [a.account_id for a in accounts]
         stmt = (
             sa.select(
                 e.c.account_id,
-                t.c.status,
-                e.c.direction,
-                sa.func.sum(e.c.amount_minor).label("total"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "posted", e.c.direction == "debit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("posted_debit"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "posted", e.c.direction == "credit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("posted_credit"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "pending", e.c.direction == "debit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("pending_debit"),
+                sa.func.coalesce(
+                    sa.func.sum(
+                        sa.case(
+                            (
+                                sa.and_(t.c.status == "pending", e.c.direction == "credit"),
+                                e.c.amount_minor,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("pending_credit"),
             )
             .join(t, e.c.tx_id == t.c.tx_id)
-            .where(t.c.status.in_(["posted", "pending"]))
-            .group_by(e.c.account_id, t.c.status, e.c.direction)
+            .where(t.c.status.in_(["posted", "pending"]), e.c.account_id.in_(acct_ids))
+            .group_by(e.c.account_id)
+            .limit(MAX_STORAGE_ROWS)
         )
-        agg: dict[tuple[str, str, str], int] = {}
+        agg: dict[str, tuple[int, int, int, int]] = {}
         for r in self._conn.execute(stmt).mappings():
-            agg[(r["account_id"], r["status"], r["direction"])] = int(r["total"] or 0)
+            agg[str(r["account_id"])] = (
+                int(r["posted_debit"] or 0),
+                int(r["posted_credit"] or 0),
+                int(r["pending_debit"] or 0),
+                int(r["pending_credit"] or 0),
+            )
         return [
             DerivedAccountBalance(
                 account_id=a.account_id,
                 code=a.code,
                 currency=a.currency,
                 minor_exponent=a.minor_exponent,
-                posted_debit_minor=agg.get((a.account_id, "posted", "debit"), 0),
-                posted_credit_minor=agg.get((a.account_id, "posted", "credit"), 0),
-                pending_debit_minor=agg.get((a.account_id, "pending", "debit"), 0),
-                pending_credit_minor=agg.get((a.account_id, "pending", "credit"), 0),
+                posted_debit_minor=agg.get(a.account_id, (0, 0, 0, 0))[0],
+                posted_credit_minor=agg.get(a.account_id, (0, 0, 0, 0))[1],
+                pending_debit_minor=agg.get(a.account_id, (0, 0, 0, 0))[2],
+                pending_credit_minor=agg.get(a.account_id, (0, 0, 0, 0))[3],
             )
             for a in accounts
         ]

@@ -149,16 +149,10 @@ def _render_open_elicitations(ro: UnitOfWork, work_id: str) -> list[str]:
     return lines
 
 
-def _render_work_section(
-    ro: UnitOfWork,
-    work_id: str,
-    *,
-    repo: RepoStore | None,
-    default_branch: str,
-) -> str:
+def _render_work_section_db(ro: UnitOfWork, work_id: str) -> tuple[list[str], str] | None:
     item = ro.collab.get_work_item(work_id)
     if item is None:
-        return ""
+        return None
     links = json.loads(item.links_json or "[]")
     lines = [
         f"### {item.kind.title()} `{item.work_id}` — {item.title}",
@@ -199,8 +193,7 @@ def _render_work_section(
     if entries:
         lines.append("- recent work entries (latest 8):")
         lines.extend(_format_entries(entries, limit=8))
-    lines.extend(_render_branch_diffs(repo, item.links_json, default_branch=default_branch))
-    return "\n".join(lines)
+    return lines, item.links_json
 
 
 def _fmt_radar_items(items: Sequence[WorkItemRecord], *, limit: int) -> str:
@@ -328,23 +321,29 @@ def build_wake_context_md(
         sections.append(rollover_handoff_md.strip())
 
     work_ids = _extract_batch_work_ids(batch)
+    work_snapshots: list[tuple[list[str], str]] = []
+    radar = ""
     with state.begin_read() as ro:
-        if work_ids:
-            snapshot_parts: list[str] = ["## Wake Context Snapshot"]
-            for wid in work_ids[:5]:
-                sec = _render_work_section(ro, wid, repo=repo, default_branch=default_branch)
-                if sec:
-                    snapshot_parts.append(sec)
-            if len(snapshot_parts) > 1:
-                sections.append("\n\n".join(snapshot_parts))
+        for wid in work_ids[:5]:
+            snap = _render_work_section_db(ro, wid)
+            if snap is not None:
+                work_snapshots.append(snap)
         radar = _render_actionable_radar(
             ro,
             agent_id=opts.agent_id,
             exclude_ids=set(work_ids[:5]),
             include_org_radar=opts.include_org_radar,
         )
-        if radar:
-            sections.append(radar)
+
+    # Render Git branch diffs strictly outside SQLite begin_read() (REQ-REF-10).
+    if work_snapshots:
+        snapshot_parts: list[str] = ["## Wake Context Snapshot"]
+        for lines, links_json in work_snapshots:
+            lines.extend(_render_branch_diffs(repo, links_json, default_branch=default_branch))
+            snapshot_parts.append("\n".join(lines))
+        sections.append("\n\n".join(snapshot_parts))
+    if radar:
+        sections.append(radar)
 
     if opts.hydrate_memory and opts.agent_dir:
         mem = _render_memory_snapshot(repo, agent_dir=opts.agent_dir, default_branch=default_branch)

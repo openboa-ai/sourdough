@@ -189,32 +189,37 @@ def _inspect_git_update(
     import subprocess
 
     zero = "0" * 40
-    is_ff = True
-    if old_sha != zero:
-        is_ff = (
-            subprocess.run(["git", "merge-base", "--is-ancestor", old_sha, new_sha]).returncode == 0
-        )
+    is_ff = (
+        True
+        if old_sha == zero
+        else subprocess.run(
+            ["git", "merge-base", "--is-ancestor", old_sha, new_sha], timeout=15.0
+        ).returncode
+        == 0
+    )
     diff_cmd = (
         ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", new_sha]
         if old_sha == zero
         else ["git", "diff", "--name-only", f"{old_sha}..{new_sha}"]
     )
-    files = tuple(f for f in subprocess.check_output(diff_cmd, text=True).splitlines() if f)
+    out = subprocess.check_output(diff_cmd, text=True, timeout=15.0)
+    files = tuple(f for f in out.splitlines() if f)
     contents: dict[str, bytes] = {}
+    targets = {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"}
     for path in files:
-        if path in {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"} or path.startswith(
-            ".agents/skills/"
-        ):
-            proc = subprocess.run(["git", "show", f"{new_sha}:{path}"], capture_output=True)
-            if proc.returncode == 0:
-                contents[path] = proc.stdout
+        if path in targets or path.startswith(".agents/skills/"):
+            p = subprocess.run(
+                ["git", "show", f"{new_sha}:{path}"], capture_output=True, timeout=15.0
+            )
+            if p.returncode == 0:
+                contents[path] = p.stdout
     old_mem: int | None = None
     if is_consolidation and old_sha != zero:
-        proc = subprocess.run(
-            ["git", "show", f"{old_sha}:{agent_dir}/MEMORY.md"], capture_output=True
+        p = subprocess.run(
+            ["git", "show", f"{old_sha}:{agent_dir}/MEMORY.md"], capture_output=True, timeout=15.0
         )
-        if proc.returncode == 0:
-            old_mem = len(proc.stdout.splitlines())
+        if p.returncode == 0:
+            old_mem = len(p.stdout.splitlines())
     return is_ff, files, contents, old_mem
 
 

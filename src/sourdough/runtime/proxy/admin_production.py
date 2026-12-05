@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from typing import Any
-
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -15,6 +12,7 @@ from sourdough.runtime.proxy.admin import (
     problem_response,
 )
 from sourdough.runtime.proxy.admin_audit import _parse_int_query
+from sourdough.runtime.proxy.body import read_json_object
 
 
 def _parse_optional_int_query(request: Request, name: str) -> int | None:
@@ -50,10 +48,7 @@ async def handle_board_ack(request: Request, deps: AdminIngressDeps) -> JSONResp
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Board ack endpoint not enabled."), request)
     try:
-        raw = await request.body()
-        body: Any = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-        if not isinstance(body, dict):
-            raise ValidationFailedError("POST /v1/admin/board/ack body must be a JSON object.")
+        body = await read_json_object(request, allow_empty=True, label="Board ack body")
         ack_at_ns = body.get("ack_at_ns")
         if ack_at_ns is not None and (
             isinstance(ack_at_ns, bool) or not isinstance(ack_at_ns, int)
@@ -63,8 +58,6 @@ async def handle_board_ack(request: Request, deps: AdminIngressDeps) -> JSONResp
         return JSONResponse(
             dict(await deps.admin_prod.ack_board_visit(ack_at_ns=ack_at_ns, actor_id=actor))
         )
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -73,9 +66,7 @@ async def handle_approve_work(request: Request, deps: AdminIngressDeps) -> JSONR
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Work approve endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict):
-            raise ValidationFailedError("Approve requires a JSON object body.")
+        body = await read_json_object(request, label="Work approve body")
         exp_ver = body.get("expected_version")
         if isinstance(exp_ver, bool) or not isinstance(exp_ver, int):
             raise ValidationFailedError("Approve requires integer 'expected_version'.")
@@ -88,8 +79,6 @@ async def handle_approve_work(request: Request, deps: AdminIngressDeps) -> JSONR
             actor_id=actor,
         )
         return JSONResponse(dict(res))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -160,8 +149,8 @@ async def handle_resolve_outbox(request: Request, deps: AdminIngressDeps) -> JSO
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Outbox resolve endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict) or not isinstance(body.get("outcome"), str):
+        body = await read_json_object(request, label="Outbox resolve body")
+        if not isinstance(body.get("outcome"), str):
             raise ValidationFailedError("Outbox resolve requires JSON object with 'outcome'.")
         outbox_id = str(request.path_params["outbox_id"])
         actor = extract_admin_actor(request, deps)
@@ -172,8 +161,6 @@ async def handle_resolve_outbox(request: Request, deps: AdminIngressDeps) -> JSO
             actor_id=actor,
         )
         return JSONResponse(dict(res))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -182,14 +169,10 @@ async def handle_patch_connector(request: Request, deps: AdminIngressDeps) -> JS
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Connector patch endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict):
-            raise ValidationFailedError("PATCH connector requires a JSON object body.")
+        body = await read_json_object(request, label="Connector patch body")
         name = str(request.path_params["name"])
         actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.admin_prod.patch_connector(name, body, actor_id=actor)))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -212,10 +195,9 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
         code = request.query_params.get("code", "")
         state = request.query_params.get("state", "")
         if not code and request.method == "POST":
-            body: Any = json.loads((await request.body()).decode("utf-8"))
-            if isinstance(body, dict):
-                code = str(body.get("code", ""))
-                state = str(body.get("state", ""))
+            body = await read_json_object(request, allow_empty=True, label="OAuth callback body")
+            code = str(body.get("code", ""))
+            state = str(body.get("state", ""))
         actor = extract_admin_actor(request, deps)
         return JSONResponse(
             dict(
@@ -224,7 +206,5 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
                 )
             )
         )
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)

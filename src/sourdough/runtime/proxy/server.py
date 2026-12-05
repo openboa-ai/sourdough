@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from sourdough.foundation.contracts.proxy import ActionDispatcher, PauseGuard
+from sourdough.foundation.errors import NotFoundError
 from sourdough.runtime.proxy.actions import (
     handle_call_action,
     handle_describe_action,
@@ -77,6 +78,7 @@ from sourdough.runtime.proxy.admin_security import (
     build_admin_middleware,
     build_spa_route,
 )
+from sourdough.runtime.proxy.body import build_problem_exception_handlers, problem_json
 from sourdough.runtime.proxy.git import GitProxyDeps, GitPushTracker, handle_git_proxy
 from sourdough.runtime.proxy.llm import LlmProxyService
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
@@ -120,7 +122,7 @@ def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
 
     async def _llm(request: Request) -> Response:
         if deps.llm_proxy is None:
-            return JSONResponse({"ok": False, "error": {"code": "not_found"}}, status_code=404)
+            return problem_json(NotFoundError("LLM proxy is not enabled."), request)
         return await deps.llm_proxy.handle_proxy_request(
             request, tokens=deps.tokens, pause_guard=deps.pause_guard
         )
@@ -144,7 +146,7 @@ def create_sandbox_proxy_app(deps: SandboxProxyDeps) -> Starlette:
         Route("/v1/llm/{provider:str}/{path:path}", _llm, methods=["GET", "POST", "PUT", "DELETE"]),
         Route("/v1/git/repo.git/{path:path}", _git, methods=["GET", "POST"]),
     ]
-    return Starlette(routes=routes)
+    return Starlette(routes=routes, exception_handlers=build_problem_exception_handlers())
 
 
 _ADMIN_ROUTE_SPECS: tuple[tuple[str, _AdminHandlerFn, str], ...] = (
@@ -201,7 +203,11 @@ def create_admin_ingress_app(deps: AdminIngressDeps) -> Starlette:
     sec = deps.security or AdminSecurityConfig()
     if sec.client_dist_dir is not None:
         routes.append(build_spa_route(sec.client_dist_dir))
-    return Starlette(routes=routes, middleware=build_admin_middleware(sec))
+    return Starlette(
+        routes=routes,
+        middleware=build_admin_middleware(sec),
+        exception_handlers=build_problem_exception_handlers(),
+    )
 
 
 def _resolve_bind_host(host: str) -> str:

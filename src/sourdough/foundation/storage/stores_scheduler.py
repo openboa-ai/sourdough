@@ -19,6 +19,7 @@ from sourdough.foundation.contracts.state_models import (
     TimerStatus,
 )
 from sourdough.foundation.errors import NotFoundError
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS, insert_or_ignore
 from sourdough.foundation.storage.schema import (
     agents_table,
     event_subscriptions_table,
@@ -32,20 +33,12 @@ from sourdough.foundation.storage.stores_scheduler_rows import (
     query_shifts,
     reclaim_expired_shift_leases,
     reset_inbox_for_retry,
+    row_to_inbox,
+    row_to_shift,
+    row_to_sub,
+    row_to_timer,
     select_partitioned_batch,
     settle_shift_inbox_rows,
-)
-from sourdough.foundation.storage.stores_scheduler_rows import (
-    row_to_inbox as _row_to_inbox,
-)
-from sourdough.foundation.storage.stores_scheduler_rows import (
-    row_to_shift as _row_to_shift,
-)
-from sourdough.foundation.storage.stores_scheduler_rows import (
-    row_to_sub as _row_to_sub,
-)
-from sourdough.foundation.storage.stores_scheduler_rows import (
-    row_to_timer as _row_to_timer,
 )
 
 
@@ -61,7 +54,7 @@ class SqlSchedulerStore:
             )
         ).scalar_one_or_none()
         enabled_val: int | bool = (
-            1 if sub.enabled else 0 if self._conn.dialect.name == "sqlite" else sub.enabled
+            (1 if sub.enabled else 0) if self._conn.dialect.name == "sqlite" else bool(sub.enabled)
         )
         if existing is None:
             self._conn.execute(
@@ -111,7 +104,8 @@ class SqlSchedulerStore:
         if enabled_only:
             true_val: int | bool = 1 if self._conn.dialect.name == "sqlite" else True
             stmt = stmt.where(event_subscriptions_table.c.enabled == true_val)
-        return [_row_to_sub(r) for r in self._conn.execute(stmt).mappings()]
+        stmt = stmt.limit(MAX_STORAGE_ROWS)
+        return [row_to_sub(r) for r in self._conn.execute(stmt).mappings()]
 
     def upsert_timer(self, timer: TimerRecord) -> None:
         existing = self._conn.execute(
@@ -165,16 +159,29 @@ class SqlSchedulerStore:
         if status is not None:
             stmt = stmt.where(timers_table.c.status == status)
         stmt = stmt.limit(max(1, min(limit, 5000)))
-        return [_row_to_timer(r) for r in self._conn.execute(stmt).mappings()]
+        return [row_to_timer(r) for r in self._conn.execute(stmt).mappings()]
 
-    def list_due_timers(self, *, now_ns: int, limit: int = 50) -> Sequence[TimerRecord]:
+    def list_due_timers(
+        self,
+        *,
+        now_ns: int,
+        limit: int = 50,
+        exclude_agent_ids: Sequence[str] = (),
+    ) -> Sequence[TimerRecord]:
         stmt = (
             sa.select(timers_table)
-            .where(timers_table.c.status == "active", timers_table.c.due_at_ns <= now_ns)
+            .join(agents_table, timers_table.c.agent_id == agents_table.c.agent_id)
+            .where(
+                timers_table.c.status == "active",
+                timers_table.c.due_at_ns <= now_ns,
+                agents_table.c.status == "active",
+            )
             .order_by(timers_table.c.due_at_ns.asc())
             .limit(max(1, min(limit, 5000)))
         )
-        return [_row_to_timer(r) for r in self._conn.execute(stmt).mappings()]
+        if exclude_agent_ids:
+            stmt = stmt.where(timers_table.c.agent_id.notin_(list(exclude_agent_ids)))
+        return [row_to_timer(r) for r in self._conn.execute(stmt).mappings()]
 
     def update_timer_schedule(
         self,
@@ -197,34 +204,27 @@ class SqlSchedulerStore:
         )
 
     def enqueue_inbox_idempotent(self, item: InboxItemRecord) -> bool:
-        exists = self._conn.execute(
-            sa.select(inbox_table.c.item_id).where(
-                inbox_table.c.agent_id == item.agent_id,
-                inbox_table.c.event_id == item.event_id,
-            )
-        ).scalar_one_or_none()
-        if exists is not None:
-            return False
-        self._conn.execute(
-            sa.insert(inbox_table).values(
-                item_id=item.item_id,
-                agent_id=item.agent_id,
-                event_id=item.event_id,
-                topic=item.topic,
-                event_payload_json=item.event_payload_json,
-                priority=item.priority,
-                state=item.state,
-                attempt_count=item.attempt_count,
-                next_attempt_at_ns=item.next_attempt_at_ns,
-                shift_id=item.shift_id,
-                fencing_token=item.fencing_token,
-                lease_expires_at_ns=item.lease_expires_at_ns,
-                last_error=item.last_error,
-                created_at_ns=item.created_at_ns,
-                updated_at_ns=item.updated_at_ns,
-            )
+        return insert_or_ignore(
+            self._conn,
+            inbox_table,
+            {
+                "item_id": item.item_id,
+                "agent_id": item.agent_id,
+                "event_id": item.event_id,
+                "topic": item.topic,
+                "event_payload_json": item.event_payload_json,
+                "priority": item.priority,
+                "state": item.state,
+                "attempt_count": item.attempt_count,
+                "next_attempt_at_ns": item.next_attempt_at_ns,
+                "shift_id": item.shift_id,
+                "fencing_token": item.fencing_token,
+                "lease_expires_at_ns": item.lease_expires_at_ns,
+                "last_error": item.last_error,
+                "created_at_ns": item.created_at_ns,
+                "updated_at_ns": item.updated_at_ns,
+            },
         )
-        return True
 
     def claim_next_batch(
         self,
@@ -275,11 +275,12 @@ class SqlSchedulerStore:
         )
 
         claimed_ids = [r["item_id"] for r in rows]
-        for idx, item_id in enumerate(claimed_ids):
-            state = "running" if idx == 0 else "batched"
-            self._conn.execute(
+        actually_claimed: list[str] = []
+        for item_id in claimed_ids:
+            state = "running" if not actually_claimed else "batched"
+            upd = self._conn.execute(
                 sa.update(inbox_table)
-                .where(inbox_table.c.item_id == item_id)
+                .where(inbox_table.c.item_id == item_id, inbox_table.c.state == "queued")
                 .values(
                     state=state,
                     shift_id=shift_id,
@@ -289,16 +290,23 @@ class SqlSchedulerStore:
                     updated_at_ns=now_ns,
                 )
             )
+            if upd.rowcount > 0:
+                actually_claimed.append(item_id)
+        if not actually_claimed:
+            return 0, ()
         updated_rows = (
             self._conn.execute(
                 sa.select(inbox_table)
-                .where(inbox_table.c.item_id.in_(claimed_ids))
+                .where(
+                    inbox_table.c.item_id.in_(actually_claimed),
+                    inbox_table.c.shift_id == shift_id,
+                )
                 .order_by(inbox_table.c.priority.asc(), inbox_table.c.created_at_ns.asc())
             )
             .mappings()
             .all()
         )
-        return fencing_token, [_row_to_inbox(r) for r in updated_rows]
+        return fencing_token, [row_to_inbox(r) for r in updated_rows]
 
     def settle_inbox_shift(
         self,
@@ -424,7 +432,7 @@ class SqlSchedulerStore:
     def get_shift(self, shift_id: str) -> ShiftRecord | None:
         stmt = sa.select(shifts_table).where(shifts_table.c.shift_id == shift_id)
         row = self._conn.execute(stmt).mappings().first()
-        return _row_to_shift(row) if row is not None else None
+        return row_to_shift(row) if row is not None else None
 
     def list_shifts(
         self,
@@ -452,7 +460,7 @@ class SqlSchedulerStore:
             .limit(1)
         )
         row = self._conn.execute(stmt).mappings().first()
-        return _row_to_shift(row) if row is not None else None
+        return row_to_shift(row) if row is not None else None
 
     def list_inbox_items(
         self,

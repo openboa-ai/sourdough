@@ -16,12 +16,14 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from sourdough.foundation.errors import (
+    NotFoundError,
     PolicyDeniedError,
     SourdoughError,
     UnauthorizedError,
     ValidationFailedError,
 )
 from sourdough.foundation.telemetry import current_trace_id
+from sourdough.runtime.proxy.body import problem_json
 
 _ACTOR_ID_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}:[a-zA-Z0-9_.:@-]{1,96}$")
 
@@ -202,14 +204,14 @@ def build_spa_route(dist_dir: pathlib.Path) -> Route:
     async def _serve_spa(request: Request) -> Response:
         rel = str(request.path_params.get("spa_path", "")).lstrip("/")
         if rel == "healthz" or rel == "v1" or rel.startswith("v1/"):
-            return JSONResponse({"detail": "Not found."}, status_code=404)
+            return problem_json(NotFoundError("Not found."), request)
         candidate = (root / rel).resolve() if rel else (root / "index.html")
         if candidate.is_relative_to(root) and candidate.is_file():
             return FileResponse(candidate)
         index_file = root / "index.html"
         if index_file.is_file():
             return FileResponse(index_file)
-        return JSONResponse({"detail": "Client bundle not found."}, status_code=404)
+        return problem_json(NotFoundError("Client bundle not found."), request)
 
     return Route("/{spa_path:path}", _serve_spa, methods=["GET"])
 

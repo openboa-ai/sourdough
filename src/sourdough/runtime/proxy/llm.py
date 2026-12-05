@@ -15,6 +15,10 @@ from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.errors import NotFoundError, SourdoughError
 from sourdough.foundation.telemetry import inject_traceparent
 from sourdough.runtime.proxy.actions import authenticate_shift, error_response
+from sourdough.runtime.proxy.body import MAX_LLM_BODY_BYTES, read_bounded_body
+from sourdough.runtime.proxy.llm_codec import (
+    HOP_BY_HOP_HEADERS as _HOP_BY_HOP,
+)
 from sourdough.runtime.proxy.llm_codec import (
     ProviderEndpoint,
     extract_tokens,
@@ -28,26 +32,39 @@ _extract_tokens = extract_tokens
 _normalize_upstream_body = normalize_upstream_body
 _parse_credential_headers = parse_credential_headers
 
-_HOP_BY_HOP = frozenset(
-    {
-        "host",
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-        "content-length",
-        "content-encoding",
-        "accept-encoding",
-        "authorization",
-        "x-api-key",
-        "x-goog-api-key",
-        "chatgpt-account-id",
-    }
-)
+
+_MAX_USAGE_HEAD_BYTES = 64 * 1024
+_MAX_USAGE_TAIL_BYTES = 512 * 1024
+MAX_LLM_USAGE_CAPTURE_BYTES = _MAX_USAGE_HEAD_BYTES + _MAX_USAGE_TAIL_BYTES
+
+
+class _BoundedUsageCapture:
+    """Bounded head+tail byte collector so multi-MiB SSE streams cannot OOM Plane 1."""
+
+    __slots__ = ("_head", "_tail", "_truncated")
+
+    def __init__(self) -> None:
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._truncated = False
+
+    def feed(self, chunk: bytes) -> None:
+        if len(self._head) < _MAX_USAGE_HEAD_BYTES:
+            take = min(len(chunk), _MAX_USAGE_HEAD_BYTES - len(self._head))
+            self._head.extend(chunk[:take])
+            chunk = chunk[take:]
+        if not chunk:
+            return
+        self._tail.extend(chunk)
+        if len(self._tail) > _MAX_USAGE_TAIL_BYTES:
+            del self._tail[: len(self._tail) - _MAX_USAGE_TAIL_BYTES]
+            self._truncated = True
+
+    def snapshot(self) -> bytes:
+        if not self._tail:
+            return bytes(self._head)
+        sep = b"\n" if self._truncated else b""
+        return bytes(self._head) + sep + bytes(self._tail)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,33 +148,41 @@ class LlmProxyService:
 
     async def _stream_live_response(self, req_spec: _StreamRequest) -> Response:
         client = httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=30.0))
-        req = client.build_request(
-            req_spec.method, req_spec.url, headers=req_spec.headers, content=req_spec.content
-        )
-        resp = await client.send(req, stream=True)
+        try:
+            req = client.build_request(
+                req_spec.method, req_spec.url, headers=req_spec.headers, content=req_spec.content
+            )
+            resp = await client.send(req, stream=True)
+        except BaseException:
+            await client.aclose()
+            raise
         out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in _HOP_BY_HOP}
         media_type = resp.headers.get("content-type") or (
             "text/event-stream"
             if "text/event-stream" in req_spec.headers.get("accept", "")
             else None
         )
-        chunks: list[bytes] = []
+        capture = _BoundedUsageCapture()
 
         async def _iter() -> AsyncIterator[bytes]:
             try:
                 async for chunk in resp.aiter_bytes():
-                    chunks.append(chunk)
+                    capture.feed(chunk)
                     yield chunk
             finally:
-                if resp.status_code < 400:
-                    self._tracker.record_turn(
-                        agent_id=req_spec.agent_id,
-                        shift_id=req_spec.shift_id,
-                        endpoint=req_spec.endpoint,
-                        body=b"".join(chunks),
-                    )
-                await resp.aclose()
-                await client.aclose()
+                try:
+                    if resp.status_code < 400:
+                        self._tracker.record_turn(
+                            agent_id=req_spec.agent_id,
+                            shift_id=req_spec.shift_id,
+                            endpoint=req_spec.endpoint,
+                            body=capture.snapshot(),
+                        )
+                finally:
+                    try:
+                        await resp.aclose()
+                    finally:
+                        await client.aclose()
 
         return StreamingResponse(
             _iter(),
@@ -191,7 +216,10 @@ class LlmProxyService:
             subpath = str(request.path_params.get("path", "")).lstrip("/")
             query = f"?{request.url.query}" if request.url.query else ""
             upstream_url = f"{endpoint.upstream_base_url.rstrip('/')}/{subpath}{query}"
-            raw_body = normalize_upstream_body(endpoint, await request.body())
+            raw_in = await read_bounded_body(
+                request, max_bytes=MAX_LLM_BODY_BYTES, label="LLM request body"
+            )
+            raw_body = normalize_upstream_body(endpoint, raw_in)
             headers = await self._build_upstream_headers(request, endpoint, force_refresh=False)
 
             wants_stream = (
@@ -232,10 +260,24 @@ class LlmProxyService:
     async def _send(
         self, method: str, url: str, headers: dict[str, str], content: bytes
     ) -> httpx.Response:
+        async def _bounded_fetch(cli: httpx.AsyncClient) -> httpx.Response:
+            async with cli.stream(method, url, headers=headers, content=content) as r:
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    if (rem := MAX_LLM_BODY_BYTES - len(buf)) <= 0:
+                        break
+                    buf.extend(chunk[:rem])
+                hdrs = {
+                    k: v
+                    for k, v in r.headers.items()
+                    if k.lower() not in {"content-encoding", "content-length"}
+                }
+                return httpx.Response(r.status_code, headers=hdrs, content=bytes(buf))
+
         if self._http is not None:
-            return await self._http.request(method, url, headers=headers, content=content)
+            return await _bounded_fetch(self._http)
         async with httpx.AsyncClient(timeout=180.0) as client:
-            return await client.request(method, url, headers=headers, content=content)
+            return await _bounded_fetch(client)
 
 
 __all__ = ["LlmProxyService", "ProviderEndpoint"]

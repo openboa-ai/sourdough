@@ -43,6 +43,7 @@ def list_git_branches(
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         capture_output=True,
         check=False,
+        timeout=30.0,
     )
     if res.returncode != 0:
         return ()
@@ -59,6 +60,7 @@ def list_git_branches(
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         capture_output=True,
         check=False,
+        timeout=30.0,
     )
     merged_names = (
         {

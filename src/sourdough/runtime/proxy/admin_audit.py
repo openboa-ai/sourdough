@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from typing import Any
-
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -14,6 +11,7 @@ from sourdough.runtime.proxy.admin import (
     extract_admin_actor,
     problem_response,
 )
+from sourdough.runtime.proxy.body import read_json_object
 
 
 def _parse_int_query(request: Request, name: str, default: int) -> int:
@@ -78,8 +76,8 @@ async def handle_repo_agent_rollback(request: Request, deps: AdminIngressDeps) -
     if deps.admin_audit is None:
         return problem_response(NotFoundError("Repo rollback endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict) or not isinstance(body.get("target_sha"), str):
+        body = await read_json_object(request, label="Rollback body")
+        if not isinstance(body.get("target_sha"), str):
             raise ValidationFailedError("Rollback requires JSON object with string 'target_sha'.")
         agent_id = str(request.path_params["agent_id"])
         actor = extract_admin_actor(request, deps)
@@ -90,8 +88,6 @@ async def handle_repo_agent_rollback(request: Request, deps: AdminIngressDeps) -
             actor_id=actor,
         )
         return JSONResponse(dict(res))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -129,12 +125,8 @@ async def handle_agent_steer(request: Request, deps: AdminIngressDeps) -> JSONRe
     if deps.admin_audit is None:
         return problem_response(NotFoundError("Agent steer endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if (
-            not isinstance(body, dict)
-            or not isinstance(body.get("mode"), str)
-            or not isinstance(body.get("message"), str)
-        ):
+        body = await read_json_object(request, label="Steer body")
+        if not isinstance(body.get("mode"), str) or not isinstance(body.get("message"), str):
             raise ValidationFailedError(
                 "Steer requires JSON object with string 'mode' and 'message'."
             )
@@ -147,7 +139,5 @@ async def handle_agent_steer(request: Request, deps: AdminIngressDeps) -> JSONRe
             actor_id=actor,
         )
         return JSONResponse(dict(res))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)

@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
+from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.foundation.scrubbing import scrub_value
 
 DEFAULT_RING_SIZE = 500
 DEFAULT_SUBSCRIBER_QUEUE_SIZE = 128
+DEFAULT_MAX_SUBSCRIBERS = 64
 
 
 def _envelope_to_sse(env: EventEnvelope) -> AdminSseEvent:
@@ -42,11 +44,13 @@ class AdminEventHub:
         consumer_name: str = "admin_sse_hub",
         ring_size: int = DEFAULT_RING_SIZE,
         subscriber_queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE,
+        max_subscribers: int = DEFAULT_MAX_SUBSCRIBERS,
     ) -> None:
         self._transport = transport
         self._consumer_name = consumer_name
         self._ring: deque[AdminSseEvent] = deque(maxlen=max(1, ring_size))
         self._queue_size = max(1, subscriber_queue_size)
+        self._max_subscribers = max(1, max_subscribers)
         self._subscribers: set[asyncio.Queue[AdminSseEvent | None]] = set()
         self._handle: ConsumerHandle | None = None
         self._start_lock = asyncio.Lock()
@@ -104,13 +108,19 @@ class AdminEventHub:
                 return snapshot[idx + 1 :], False
         return [], True
 
-    async def subscribe(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:
-        """Subscribe to replayed + live scrubbed AdminSseEvents without blocking Plane 1."""
-        await self.start()
+    def subscribe(self, *, last_event_id: str | None = None) -> _ReservedEventStream:
+        """Reserve a subscriber slot eagerly and stream replayed + live AdminSseEvents."""
+        if len(self._subscribers) >= self._max_subscribers:
+            raise PreconditionFailedError(
+                f"Maximum concurrent SSE subscribers ({self._max_subscribers}) reached.",
+                hint="Close idle event stream connections before opening a new one.",
+            )
         queue: asyncio.Queue[AdminSseEvent | None] = asyncio.Queue(maxsize=self._queue_size)
         self._subscribers.add(queue)
-        replayed_ids: set[str] = set()
-        try:
+
+        async def _iter() -> AsyncIterator[AdminSseEvent]:
+            replayed_ids: set[str] = set()
+            await self.start()
             replayed, has_gap = self.replay_with_gap(last_event_id)
             if has_gap:
                 yield AdminSseEvent(
@@ -132,8 +142,43 @@ class AdminEventHub:
                 if nxt.event_id in replayed_ids:
                     continue
                 yield nxt
+
+        return _ReservedEventStream(_iter(), release=lambda: self._subscribers.discard(queue))
+
+
+class _ReservedEventStream(AsyncIterator[AdminSseEvent]):
+    """Async iterator wrapper guaranteeing subscriber slot release even if never started."""
+
+    def __init__(self, inner: AsyncIterator[AdminSseEvent], *, release: Callable[[], None]) -> None:
+        self._inner = inner
+        self._release = release
+        self._released = False
+
+    def _finish(self) -> None:
+        if not self._released:
+            self._released = True
+            self._release()
+
+    def __aiter__(self) -> AsyncIterator[AdminSseEvent]:
+        return self
+
+    async def __anext__(self) -> AdminSseEvent:
+        try:
+            return await self._inner.__anext__()
+        except StopAsyncIteration:
+            self._finish()
+            raise
+        except BaseException:
+            self._finish()
+            raise
+
+    async def aclose(self) -> None:
+        try:
+            aclose = getattr(self._inner, "aclose", None)
+            if callable(aclose):
+                await aclose()
         finally:
-            self._subscribers.discard(queue)
+            self._finish()
 
 
 __all__ = ["DEFAULT_RING_SIZE", "DEFAULT_SUBSCRIBER_QUEUE_SIZE", "AdminEventHub"]

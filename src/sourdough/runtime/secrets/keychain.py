@@ -54,6 +54,7 @@ class KeychainSecretStore:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            timeout=10.0,
         )
         return res.returncode == 0
 
@@ -73,6 +74,7 @@ class KeychainSecretStore:
             capture_output=True,
             text=True,
             check=False,
+            timeout=10.0,
         )
         if res.returncode != 0 or not res.stdout.strip():
             raise NotFoundError(
@@ -100,6 +102,7 @@ class KeychainSecretStore:
             capture_output=True,
             text=True,
             check=False,
+            timeout=10.0,
         )
         if res.returncode != 0:
             raise DomainRefused(f"Failed to store Keychain secret '{account}'.")
@@ -113,5 +116,6 @@ class KeychainSecretStore:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
+            timeout=10.0,
         )
         return res.returncode == 0

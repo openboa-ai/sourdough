@@ -17,7 +17,10 @@ from sourdough.foundation.storage.event_stream import (
     deserialize_envelope,
     serialize_envelope,
 )
+from sourdough.foundation.telemetry import get_logger
 from sourdough.runtime.events.topic import validate_topic, validate_topic_filter
+
+_log = get_logger("sourdough.events.nats")
 
 
 class _NatsConsumerHandle:
@@ -78,11 +81,17 @@ class NatsJetStreamTransport:
 
             self._nc = await nats.connect(self._cfg.url)
         self._js = self._nc.jetstream()
-        with contextlib.suppress(Exception):
+        try:
             await self._js.add_stream(
                 name=self._cfg.stream_name,
                 subjects=[">"],
                 duplicate_window=self._cfg.duplicate_window_seconds,
+            )
+        except Exception as exc:
+            _log.warning(
+                "nats_stream_ensure_warning",
+                stream=self._cfg.stream_name,
+                error=str(exc),
             )
         return self._js
 
@@ -132,17 +141,37 @@ class NatsJetStreamTransport:
         stop_ev = asyncio.Event()
 
         async def _loop() -> None:
+            consecutive_errors = 0
             while not stop_ev.is_set():
                 try:
                     msgs = await sub.fetch(batch=max(1, batch_size), timeout=0.5)
+                    if not msgs:
+                        consecutive_errors = 0
+                        continue
+                    envelopes = [deserialize_envelope(m.data.decode("utf-8")) for m in msgs]
+                    await handler(envelopes)
+                    for msg in msgs:
+                        await msg.ack()
+                    consecutive_errors = 0
                 except TimeoutError:
                     continue
-                if not msgs:
-                    continue
-                envelopes = [deserialize_envelope(m.data.decode("utf-8")) for m in msgs]
-                await handler(envelopes)
-                for msg in msgs:
-                    await msg.ack()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if type(exc).__name__ == "TimeoutError" and type(exc).__module__.startswith(
+                        "nats"
+                    ):
+                        continue
+                    consecutive_errors += 1
+                    _log.warning(
+                        "nats_event_consumer_error",
+                        consumer=consumer_name,
+                        consecutive_errors=consecutive_errors,
+                        error=str(exc),
+                    )
+                    wait_s = min(10.0, 0.1 * (2 ** min(consecutive_errors - 1, 7)))
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop_ev.wait(), timeout=wait_s)
 
         task = asyncio.create_task(_loop(), name=f"nats-event-consumer:{consumer_name}")
         return _NatsConsumerHandle(consumer_name, task, stop_ev)

@@ -21,7 +21,8 @@ from sourdough.foundation.contracts.state_models import (
     WorkStatus,
 )
 from sourdough.foundation.errors import NotFoundError, VersionConflictError
-from sourdough.foundation.storage.schema import work_items_table
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
+from sourdough.foundation.storage.schema import shifts_table, usage_records_table, work_items_table
 from sourdough.foundation.storage.stores_work import (
     add_work_relation,
     insert_work_entry,
@@ -33,7 +34,6 @@ from sourdough.foundation.storage.stores_work import (
     query_recent_work_entries,
     query_work_entries,
     query_work_entry,
-    query_work_execution_stats,
     query_work_items,
     query_work_relations,
     remove_work_relation,
@@ -124,6 +124,7 @@ class SqlCollabStore:
             sa.select(work_items_table)
             .where(work_items_table.c.parent_id == parent_id)
             .order_by(work_items_table.c.created_at_ns.asc())
+            .limit(MAX_STORAGE_ROWS)
         )
         return [_row_to_work(r) for r in self._conn.execute(stmt).mappings()]
 
@@ -146,6 +147,7 @@ class SqlCollabStore:
             sa.select(work_items_table)
             .where(work_items_table.c.status != "cancelled", link_filter)
             .order_by(work_items_table.c.created_at_ns.asc())
+            .limit(MAX_STORAGE_ROWS)
         )
         matched: list[WorkItemRecord] = []
         for row in self._conn.execute(stmt).mappings():
@@ -297,4 +299,49 @@ class SqlCollabStore:
         )
 
     def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats:
-        return query_work_execution_stats(self._conn, work_id)
+        shift_count = int(
+            self._conn.execute(
+                sa.select(sa.func.count(shifts_table.c.shift_id)).where(
+                    shifts_table.c.work_id == work_id
+                )
+            ).scalar_one()
+        )
+        if shift_count == 0:
+            return WorkExecutionStats()
+        latest = (
+            self._conn.execute(
+                sa.select(
+                    shifts_table.c.shift_id,
+                    shifts_table.c.started_at_ns,
+                    shifts_table.c.finished_at_ns,
+                )
+                .where(shifts_table.c.work_id == work_id)
+                .order_by(shifts_table.c.started_at_ns.desc())
+                .limit(1)
+            )
+            .mappings()
+            .one()
+        )
+        agg = self._conn.execute(
+            sa.select(
+                sa.func.coalesce(sa.func.sum(usage_records_table.c.input_tokens), 0),
+                sa.func.coalesce(sa.func.sum(usage_records_table.c.cached_tokens), 0),
+                sa.func.coalesce(sa.func.sum(usage_records_table.c.output_tokens), 0),
+                sa.func.coalesce(sa.func.sum(usage_records_table.c.cost_minor), 0),
+            )
+            .select_from(
+                usage_records_table.join(
+                    shifts_table, usage_records_table.c.shift_id == shifts_table.c.shift_id
+                )
+            )
+            .where(shifts_table.c.work_id == work_id)
+        ).one()
+        return WorkExecutionStats(
+            shift_count=shift_count,
+            total_input_tokens=int(agg[0]),
+            total_cached_tokens=int(agg[1]),
+            total_output_tokens=int(agg[2]),
+            total_api_cost_minor=int(agg[3]),
+            last_shift_id=str(latest["shift_id"]),
+            last_shift_at_ns=int(latest["finished_at_ns"] or latest["started_at_ns"]),
+        )

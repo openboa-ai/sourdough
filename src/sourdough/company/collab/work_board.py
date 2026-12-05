@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Sequence
 
@@ -47,6 +48,7 @@ from sourdough.company.collab.work_types import (
     WorkItemDetails,
 )
 from sourdough.foundation.contracts.events import EventTransport
+from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import StateStore, UnitOfWork
 from sourdough.foundation.contracts.state_models import (
     WorkExecutionStats,
@@ -279,35 +281,37 @@ class WorkBoardService:
         self,
         uow: UnitOfWork,
         cur: WorkItemRecord,
+        resolved: ResolvedWorkUpdate,
         *,
-        next_status: WorkStatus,
-        next_assignee: str | None,
-        next_links_json: str,
         actor_id: str,
+        branch_snapshot: Sequence[RepoBranch] | None = None,
     ) -> None:
         if (
             cur.status == "needs_input"
-            and next_status in {"in_review", "done"}
+            and resolved.status in {"in_review", "done"}
             and has_open_blocking_elicitations(uow, cur.work_id)
         ):
             raise PreconditionFailedError(
                 f"Work '{cur.work_id}' has unresolved elicitation(s) awaiting input.",
                 hint="Reply to the open elicitation via work.comment first.",
             )
-        if cur.status != "in_review" and next_status == "in_review":
+        source: RepoStore | Sequence[RepoBranch] | None = (
+            branch_snapshot if branch_snapshot is not None else self._repo
+        )
+        if cur.status != "in_review" and resolved.status == "in_review":
             verify_linked_branches_pushed(
-                self._repo,
+                source,
                 work_id=cur.work_id,
-                links_json=next_links_json,
-                assignee_id=next_assignee,
+                links_json=resolved.links_json,
+                assignee_id=resolved.assignee_id,
                 actor_id=actor_id,
             )
-        if cur.status != "done" and next_status == "done":
+        if cur.status != "done" and resolved.status == "done":
             verify_linked_branches_merged(
-                self._repo,
+                source,
                 work_id=cur.work_id,
-                links_json=next_links_json,
-                assignee_id=next_assignee,
+                links_json=resolved.links_json,
+                assignee_id=resolved.assignee_id,
                 default_branch=self._default_branch(),
             )
 
@@ -315,6 +319,12 @@ class WorkBoardService:
         """Apply CAS update, guards, review feedback, parent rollup & outcome timer scheduling."""
         now_ns = self._clock.now_ns()
         clean_fb = req.review_feedback.strip() if req.review_feedback else ""
+        # Pre-fetch Git branch state strictly outside SQLite begin_write() (REQ-REF-10).
+        branch_snapshot: list[RepoBranch] | None = (
+            list(await asyncio.to_thread(self._repo.list_branches, prefix="work/"))
+            if self._repo is not None and req.status in {"in_review", "done"}
+            else None
+        )
 
         with self._state.begin_write() as uow:
             cur = uow.collab.get_work_item(req.work_id)
@@ -339,15 +349,21 @@ class WorkBoardService:
             next_links_json = (
                 json.dumps(list(req.links)) if req.links is not None else cur.links_json
             )
+            next_reviewer = req.reviewer_id if req.reviewer_id is not None else cur.reviewer_id
             self._check_transition_guards(
                 uow,
                 cur,
-                next_status=next_status,
-                next_assignee=next_assignee,
-                next_links_json=next_links_json,
+                ResolvedWorkUpdate(
+                    parent_id=next_parent,
+                    status=next_status,
+                    assignee_id=next_assignee,
+                    reviewer_id=next_reviewer,
+                    links_json=next_links_json,
+                    now_ns=now_ns,
+                ),
                 actor_id=req.actor_id,
+                branch_snapshot=branch_snapshot,
             )
-            next_reviewer = req.reviewer_id if req.reviewer_id is not None else cur.reviewer_id
             fb: FeedbackOutcome | None = None
             if clean_fb:
                 fb = record_review_feedback(

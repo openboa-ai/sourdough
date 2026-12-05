@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from sourdough.company.events.causal import next_causal_fields
 from sourdough.foundation.contracts.events import EventEnvelope
-from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.foundation.contracts.repos import RepoBranch, RepoStore
 from sourdough.foundation.contracts.state import UnitOfWork
 from sourdough.foundation.contracts.state_models import WorkEntryRecord, WorkItemRecord
 from sourdough.foundation.contracts.types import (
@@ -95,7 +95,7 @@ def resolve_escalation_target(
 
 
 def verify_linked_branches_pushed(
-    repo: RepoStore | None,
+    repo: RepoStore | Sequence[RepoBranch] | None,
     *,
     work_id: str,
     links_json: str,
@@ -108,7 +108,8 @@ def verify_linked_branches_pushed(
     raw_branches = extract_work_branches(links_json)
     if not raw_branches:
         return
-    existing = {b.name for b in repo.list_branches(prefix="work/")}
+    branches = repo if isinstance(repo, Sequence) else repo.list_branches(prefix="work/")
+    existing = {b.name for b in branches}
     actor_agent = clean_agent_id(actor_id)
     for branch in raw_branches:
         aliases = work_branch_aliases(json.dumps([branch]), assignee_id)
@@ -133,7 +134,7 @@ def verify_linked_branches_pushed(
 
 
 def verify_linked_branches_merged(
-    repo: RepoStore | None,
+    repo: RepoStore | Sequence[RepoBranch] | None,
     *,
     work_id: str,
     links_json: str,
@@ -146,7 +147,8 @@ def verify_linked_branches_merged(
     linked_branches = work_branch_aliases(links_json, assignee_id)
     if not linked_branches:
         return
-    by_name = {b.name: b for b in repo.list_branches(prefix="work/")}
+    branches = repo if isinstance(repo, Sequence) else repo.list_branches(prefix="work/")
+    by_name = {b.name: b for b in branches}
     for branch in linked_branches:
         info = by_name.get(branch)
         if info is not None and not info.merged:

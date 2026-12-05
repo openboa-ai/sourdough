@@ -19,6 +19,7 @@ from sourdough.foundation.contracts.state_models import (
     PolicyStatementRecord,
 )
 from sourdough.foundation.errors import NotFoundError, ValidationFailedError, VersionConflictError
+from sourdough.foundation.storage.dialect import MAX_STORAGE_ROWS
 from sourdough.foundation.storage.schema import (
     agents_table,
     audit_log_table,
@@ -110,31 +111,36 @@ class SqlAgentStore:
         return _row_to_agent(row) if row is not None else None
 
     def list(self, *, status: AgentStatus | None = None) -> Sequence[AgentRecord]:
-        stmt = sa.select(agents_table).order_by(agents_table.c.created_at_ns.asc())
+        stmt = (
+            sa.select(agents_table)
+            .order_by(agents_table.c.created_at_ns.asc())
+            .limit(MAX_STORAGE_ROWS)
+        )
         if status is not None:
             stmt = stmt.where(agents_table.c.status == status)
         return [_row_to_agent(r) for r in self._conn.execute(stmt).mappings()]
 
     def insert(self, record: AgentRecord) -> None:
         try:
-            self._conn.execute(
-                sa.insert(agents_table).values(
-                    agent_id=record.agent_id,
-                    name=record.name,
-                    role=record.role,
-                    avatar_type=record.avatar_type,
-                    avatar_color=record.avatar_color,
-                    agent_dir=record.agent_dir,
-                    mission=record.mission,
-                    adapter=record.adapter,
-                    provider=record.provider,
-                    execution_profile_ref=record.execution_profile_ref,
-                    fencing_token=record.fencing_token,
-                    status=record.status,
-                    created_at_ns=record.created_at_ns,
-                    retired_at_ns=record.retired_at_ns,
+            with self._conn.begin_nested():
+                self._conn.execute(
+                    sa.insert(agents_table).values(
+                        agent_id=record.agent_id,
+                        name=record.name,
+                        role=record.role,
+                        avatar_type=record.avatar_type,
+                        avatar_color=record.avatar_color,
+                        agent_dir=record.agent_dir,
+                        mission=record.mission,
+                        adapter=record.adapter,
+                        provider=record.provider,
+                        execution_profile_ref=record.execution_profile_ref,
+                        fencing_token=record.fencing_token,
+                        status=record.status,
+                        created_at_ns=record.created_at_ns,
+                        retired_at_ns=record.retired_at_ns,
+                    )
                 )
-            )
         except IntegrityError as exc:
             raise ValidationFailedError(
                 f"Agent '{record.agent_id}' or active name '{record.name}' violates uniqueness."
@@ -218,12 +224,16 @@ class SqlPolicyStore:
         return _row_to_policy(row) if row is not None else None
 
     def list_policies(self) -> Sequence[PolicyRecord]:
-        stmt = sa.select(policies_table).order_by(policies_table.c.name.asc())
+        stmt = (
+            sa.select(policies_table).order_by(policies_table.c.name.asc()).limit(MAX_STORAGE_ROWS)
+        )
         return [_row_to_policy(r) for r in self._conn.execute(stmt).mappings()]
 
     def list_statements(self, policy_id: str) -> Sequence[PolicyStatementRecord]:
-        stmt = sa.select(policy_statements_table).where(
-            policy_statements_table.c.policy_id == policy_id
+        stmt = (
+            sa.select(policy_statements_table)
+            .where(policy_statements_table.c.policy_id == policy_id)
+            .limit(MAX_STORAGE_ROWS)
         )
         return [_row_to_statement(r) for r in self._conn.execute(stmt).mappings()]
 
@@ -256,9 +266,12 @@ class SqlPolicyStore:
                     hint="Read the latest policy version via policy.list before retrying.",
                 )
             new_version = existing.version + 1
-            self._conn.execute(
+            res = self._conn.execute(
                 sa.update(policies_table)
-                .where(policies_table.c.policy_id == policy.policy_id)
+                .where(
+                    policies_table.c.policy_id == policy.policy_id,
+                    policies_table.c.version == existing.version,
+                )
                 .values(
                     name=policy.name,
                     description=policy.description,
@@ -266,6 +279,11 @@ class SqlPolicyStore:
                     updated_at_ns=policy.updated_at_ns,
                 )
             )
+            if res.rowcount == 0:
+                raise VersionConflictError(
+                    f"Policy '{policy.policy_id}' was modified concurrently.",
+                    hint="Read the latest policy version via policy.list before retrying.",
+                )
             self._conn.execute(
                 sa.delete(policy_statements_table).where(
                     policy_statements_table.c.policy_id == policy.policy_id
@@ -309,6 +327,7 @@ class SqlPolicyStore:
         )
         if binding_kind is not None:
             stmt = stmt.where(policy_bindings_table.c.binding_kind == binding_kind)
+        stmt = stmt.limit(MAX_STORAGE_ROWS)
         return [_row_to_binding(r) for r in self._conn.execute(stmt).mappings()]
 
     def bind_policy(self, binding: PolicyBindingRecord) -> None:

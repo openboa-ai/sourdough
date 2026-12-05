@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import ipaddress
 import socket
@@ -139,6 +140,35 @@ def validate_and_pin_target(
     return scheme, host, port, resolved_ips[0]
 
 
+async def _read_capped_stream(resp: httpx.Response, max_bytes: int) -> bytes:
+    if max_bytes <= 0:
+        return b""
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        remaining = max_bytes - len(buf)
+        if remaining <= 0:
+            break
+        buf.extend(chunk[:remaining])
+        if len(buf) >= max_bytes:
+            break
+    return bytes(buf)
+
+
+def _pinned_request_target(
+    url: str, *, scheme: str, host: str, port: int, pinned_ip: str, req_headers: dict[str, str]
+) -> tuple[str, dict[str, Any]]:
+    parsed = urlparse(url)
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    path_q = parsed.path or "/"
+    if parsed.query:
+        path_q = f"{path_q}?{parsed.query}"
+    req_headers.setdefault("Host", parsed.netloc)
+    extensions: dict[str, Any] = {"sni_hostname": host} if scheme == "https" else {}
+    return f"{scheme}://{ip_host}:{port}{path_q}", extensions
+
+
 class PinnedSsrfHttpClient:
     """HttpClient enforcing single-resolve IP pinning, disabled redirects & byte caps."""
 
@@ -163,8 +193,8 @@ class PinnedSsrfHttpClient:
         content: bytes | None = None,
         timeout_seconds: float = 30.0,
     ) -> HttpResponse:
-        scheme, host, port, pinned_ip = validate_and_pin_target(
-            url, self._policy, resolver=self._resolver
+        scheme, host, port, pinned_ip = await asyncio.to_thread(
+            validate_and_pin_target, url, self._policy, resolver=self._resolver
         )
         req_headers = dict(headers or {})
         trace_id = current_trace_id()
@@ -175,37 +205,40 @@ class PinnedSsrfHttpClient:
         target_url = url
         extensions: dict[str, Any] = {}
         if self._transport is None:
-            parsed = urlparse(url)
-            ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-            path_q = parsed.path or "/"
-            if parsed.query:
-                path_q = f"{path_q}?{parsed.query}"
-            target_url = f"{scheme}://{ip_host}:{port}{path_q}"
-            req_headers.setdefault("Host", parsed.netloc)
-            if scheme == "https":
-                extensions["sni_hostname"] = host
+            target_url, extensions = _pinned_request_target(
+                url,
+                scheme=scheme,
+                host=host,
+                port=port,
+                pinned_ip=pinned_ip,
+                req_headers=req_headers,
+            )
 
         try:
-            async with httpx.AsyncClient(
-                transport=self._transport,
-                follow_redirects=False,
-                timeout=timeout_seconds,
-            ) as client:
-                resp = await client.request(
+            async with (
+                httpx.AsyncClient(
+                    transport=self._transport,
+                    follow_redirects=False,
+                    timeout=timeout_seconds,
+                ) as client,
+                client.stream(
                     method,
                     target_url,
                     headers=req_headers,
                     json=json_body,
                     content=content,
                     extensions=extensions or None,
-                )
+                ) as resp,
+            ):
+                status_code = resp.status_code
+                resp_headers = dict(resp.headers)
+                if 300 <= status_code < 400 and not self._policy.allow_redirects:
+                    raise PolicyDeniedError(
+                        f"HTTP redirect ({status_code}) blocked by SSRF policy (REQ-CEXT-03)."
+                    )
+                body = await _read_capped_stream(resp, self._policy.max_response_bytes)
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"Connector HTTP request timed out: {exc}") from exc
         except httpx.TransportError as exc:
             raise ExternalTransportError(f"Connector HTTP transport error: {exc}") from exc
-        if 300 <= resp.status_code < 400 and not self._policy.allow_redirects:
-            raise PolicyDeniedError(
-                f"HTTP redirect ({resp.status_code}) blocked by SSRF policy (REQ-CEXT-03)."
-            )
-        body = resp.content[: self._policy.max_response_bytes]
-        return HttpResponse(status_code=resp.status_code, headers=dict(resp.headers), body=body)
+        return HttpResponse(status_code=status_code, headers=resp_headers, body=body)

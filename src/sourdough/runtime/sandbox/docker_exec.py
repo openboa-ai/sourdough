@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import struct
 import threading
 import time
 from typing import Any
@@ -10,6 +11,39 @@ from typing import Any
 from sourdough.foundation.contracts.sandbox import ExecResult
 from sourdough.foundation.errors import DomainRefused, ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
+
+_DEMUX_HEADER_LEN = 8
+
+
+def demux_docker_stream(raw: bytes) -> tuple[bytes, bytes]:
+    """Demultiplex Docker Engine 8-byte framed stdout/stderr streams cleanly."""
+    if not raw:
+        return b"", b""
+    stdout_parts: list[bytes] = []
+    stderr_parts: list[bytes] = []
+    pos = 0
+    total = len(raw)
+    while pos + _DEMUX_HEADER_LEN <= total:
+        stream_type = raw[pos]
+        if stream_type not in (1, 2) or raw[pos + 1 : pos + 4] != b"\x00\x00\x00":
+            stdout_parts.append(raw[pos:])
+            return b"".join(stdout_parts), b"".join(stderr_parts)
+        frame_len = int(struct.unpack(">I", raw[pos + 4 : pos + 8])[0])
+        end = pos + _DEMUX_HEADER_LEN + frame_len
+        if end > total:
+            chunk = raw[pos + _DEMUX_HEADER_LEN :]
+            (stdout_parts if stream_type == 1 else stderr_parts).append(chunk)
+            return b"".join(stdout_parts), b"".join(stderr_parts)
+        chunk = raw[pos + _DEMUX_HEADER_LEN : end]
+        if stream_type == 1:
+            stdout_parts.append(chunk)
+        else:
+            stderr_parts.append(chunk)
+        pos = end
+    if pos < total:
+        stdout_parts.append(raw[pos:])
+    return b"".join(stdout_parts), b"".join(stderr_parts)
+
 
 _WRITE_CHUNK_BYTES = 48 * 1024
 _WRITE_CHUNK_PY = (

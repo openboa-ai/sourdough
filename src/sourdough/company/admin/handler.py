@@ -353,10 +353,13 @@ class CompanyAdminHandler:
             name, idempotency_key=idempotency_key, actor_id=actor_id
         )
 
-    async def stream_events(
-        self, *, last_event_id: str | None = None
-    ) -> AsyncIterator[AdminSseEvent]:
+    def stream_events(self, *, last_event_id: str | None = None) -> AsyncIterator[AdminSseEvent]:
         if self._deps.event_hub is None:
-            return
-        async for ev in self._deps.event_hub.subscribe(last_event_id=last_event_id):
-            yield ev
+
+            async def _empty() -> AsyncIterator[AdminSseEvent]:
+                empty: tuple[AdminSseEvent, ...] = ()
+                for item in empty:
+                    yield item
+
+            return _empty()
+        return self._deps.event_hub.subscribe(last_event_id=last_event_id)

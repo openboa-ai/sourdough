@@ -27,6 +27,12 @@ from sourdough.foundation.contracts.types import Clock, SystemClock
 from sourdough.foundation.errors import NotFoundError, SourdoughError, ValidationFailedError
 from sourdough.foundation.telemetry import current_trace_id
 from sourdough.runtime.proxy.admin_security import AdminSecurityConfig, validate_admin_actor
+from sourdough.runtime.proxy.body import (
+    MAX_BOOTSTRAP_BODY_BYTES,
+    MAX_WEBHOOK_BODY_BYTES,
+    read_bounded_body,
+    read_json_object,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +86,8 @@ async def handle_get_config(request: Request, deps: AdminIngressDeps) -> JSONRes
 
 async def handle_patch_config(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict) or not isinstance(body.get("base_hash"), str):
+        body = await read_json_object(request, label="Config patch body")
+        if not isinstance(body.get("base_hash"), str):
             raise ValidationFailedError("PATCH /v1/admin/config requires patch and base_hash.")
         patch = body.get("patch")
         if not isinstance(patch, dict):
@@ -101,16 +107,14 @@ async def handle_patch_config(request: Request, deps: AdminIngressDeps) -> JSONR
             actor_id=actor,
         )
         return JSONResponse(dict(snap))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
 
 async def handle_admin_action_call(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict) or not isinstance(body.get("action"), str):
+        body = await read_json_object(request, label="Admin action body")
+        if not isinstance(body.get("action"), str):
             raise ValidationFailedError("Requires JSON object with 'action'.")
         actor = extract_admin_actor(request, deps)
         raw_args = body.get("args")
@@ -138,54 +142,56 @@ async def handle_admin_action_call(request: Request, deps: AdminIngressDeps) -> 
                 "meta": {"trace_id": res.trace_id or current_trace_id()},
             }
         )
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
 
-async def handle_sse_stream(request: Request, deps: AdminIngressDeps) -> StreamingResponse:
+async def _stream_sse_events(
+    request: Request, it: AsyncIterator[AdminSseEvent], heartbeat: float
+) -> AsyncIterator[str]:
+    yield ": heartbeat\n\n"
+
+    async def _pull() -> AdminSseEvent:
+        return await it.__anext__()
+
+    pending: asyncio.Task[AdminSseEvent] | None = None
+    try:
+        while not await request.is_disconnected():
+            if pending is None:
+                pending = asyncio.create_task(_pull())
+            done, _ = await asyncio.wait({pending}, timeout=heartbeat)
+            if not done:
+                yield ": heartbeat\n\n"
+                continue
+            task, pending = pending, None
+            try:
+                ev = task.result()
+            except StopAsyncIteration:
+                break
+            payload = json.dumps(dict(ev.data), ensure_ascii=False)
+            yield f"id: {ev.event_id}\nevent: {ev.event_type}\ndata: {payload}\n\n"
+    finally:
+        if pending is not None:
+            pending.cancel()
+            with contextlib.suppress(BaseException):
+                await pending
+        aclose = getattr(it, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(BaseException):
+                await aclose()
+
+
+async def handle_sse_stream(
+    request: Request, deps: AdminIngressDeps
+) -> StreamingResponse | JSONResponse:
     last_id = request.headers.get("last-event-id")
     heartbeat = max(0.02, float(deps.sse_heartbeat_seconds))
-
-    async def _gen() -> AsyncIterator[str]:
-        yield ": heartbeat\n\n"
+    try:
         it = deps.admin.stream_events(last_event_id=last_id).__aiter__()
-
-        async def _pull() -> AdminSseEvent:
-            return await it.__anext__()
-
-        pending: asyncio.Task[AdminSseEvent] | None = None
-        try:
-            while True:
-                if await request.is_disconnected():
-                    break
-                if pending is None:
-                    pending = asyncio.create_task(_pull())
-                done, _ = await asyncio.wait({pending}, timeout=heartbeat)
-                if not done:
-                    yield ": heartbeat\n\n"
-                    continue
-                task = pending
-                pending = None
-                try:
-                    ev = task.result()
-                except StopAsyncIteration:
-                    break
-                payload = json.dumps(dict(ev.data), ensure_ascii=False)
-                yield f"id: {ev.event_id}\nevent: {ev.event_type}\ndata: {payload}\n\n"
-        finally:
-            if pending is not None:
-                pending.cancel()
-                with contextlib.suppress(BaseException):
-                    await pending
-            aclose = getattr(it, "aclose", None)
-            if callable(aclose):
-                with contextlib.suppress(BaseException):
-                    await aclose()
-
+    except SourdoughError as exc:
+        return problem_response(exc, request)
     return StreamingResponse(
-        _gen(),
+        _stream_sse_events(request, it, heartbeat),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -205,13 +211,16 @@ async def handle_connector_view(request: Request, deps: AdminIngressDeps) -> JSO
 
 async def handle_webhook(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     if deps.webhook_ingress is None:
-        return JSONResponse({"detail": "Webhooks not enabled."}, status_code=404)
+        return problem_response(NotFoundError("Webhooks not enabled."), request)
     try:
         name = str(request.path_params["name"])
+        raw_body = await read_bounded_body(
+            request, max_bytes=MAX_WEBHOOK_BODY_BYTES, label="Webhook payload"
+        )
         res = await deps.webhook_ingress.handle_webhook(
             name,
             headers=dict(request.headers),
-            raw_body=await request.body(),
+            raw_body=raw_body,
             received_at_ns=deps.clock.now_ns(),
         )
         return JSONResponse(
@@ -226,13 +235,11 @@ async def handle_bootstrap(request: Request, deps: AdminIngressDeps) -> JSONResp
     if deps.admin_ops is None:
         return problem_response(NotFoundError("Bootstrap endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict):
-            raise ValidationFailedError("Bootstrap body must be a JSON object.")
+        body = await read_json_object(
+            request, max_bytes=MAX_BOOTSTRAP_BODY_BYTES, label="Bootstrap body"
+        )
         actor = extract_admin_actor(request, deps)
         return JSONResponse(dict(await deps.admin_ops.bootstrap(body, actor_id=actor)))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -250,16 +257,14 @@ async def handle_pause_engage(request: Request, deps: AdminIngressDeps) -> JSONR
     if deps.admin_ops is None:
         return problem_response(NotFoundError("Pause endpoint not enabled."), request)
     try:
-        body: Any = json.loads((await request.body()).decode("utf-8"))
-        if not isinstance(body, dict) or not isinstance(body.get("scope"), str):
+        body = await read_json_object(request, label="Pause request body")
+        if not isinstance(body.get("scope"), str):
             raise ValidationFailedError("POST /v1/admin/pause requires string 'scope'.")
         actor = extract_admin_actor(request, deps)
         res = await deps.admin_ops.engage_pause(
             body["scope"], reason=str(body.get("reason", "")), actor_id=actor
         )
         return JSONResponse(dict(res))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return problem_response(ValidationFailedError("Invalid JSON body."), request)
     except SourdoughError as exc:
         return problem_response(exc, request)
 

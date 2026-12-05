@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import contextlib
 import fnmatch
 import json
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -22,9 +21,12 @@ from sourdough.foundation.contracts.types import (
     is_board_principal,
     normalize_agent_id,
 )
+from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.topics import topic_matches
 
+_log = get_logger("sourdough.router")
 MAX_LOOP_DEPTH = 12
+_MAX_TRACKED_SOURCES = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,17 +109,31 @@ def resolve_recipients(
 
 
 class _SlidingSourceLimiter:
-    """In-memory per-source sliding-window rate limiter for external burst protection."""
+    """Bounded in-memory per-source sliding-window rate limiter for external burst protection."""
 
-    def __init__(self, limit: SourceRateLimit) -> None:
+    def __init__(self, limit: SourceRateLimit, *, max_sources: int = _MAX_TRACKED_SOURCES) -> None:
         self._limit = limit
-        self._windows: dict[str, deque[int]] = {}
+        self._max_sources = max(1, max_sources)
+        self._windows: OrderedDict[str, deque[int]] = OrderedDict()
 
     def allow(self, source: str, now_ns: int) -> bool:
         if not source.startswith("connector."):
             return True
-        bucket = self._windows.setdefault(source, deque())
         cutoff = now_ns - self._limit.window_ns
+        bucket = self._windows.get(source)
+        if bucket is None:
+            while self._windows:
+                oldest_key, oldest_bucket = next(iter(self._windows.items()))
+                if not oldest_bucket or oldest_bucket[-1] <= cutoff:
+                    self._windows.pop(oldest_key)
+                else:
+                    break
+            while len(self._windows) >= self._max_sources:
+                self._windows.popitem(last=False)
+            bucket = deque()
+            self._windows[source] = bucket
+        else:
+            self._windows.move_to_end(source)
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
         if len(bucket) >= self._limit.max_events_per_window:
@@ -185,8 +201,14 @@ class EventRouter:
         stats = self.route_batch(envelopes)
         if self._transport is not None and stats.escalations:
             for esc in stats.escalations:
-                with contextlib.suppress(Exception):
+                try:
                     await self._transport.publish(esc)
+                except Exception as exc:
+                    _log.warning(
+                        "router_escalation_publish_failed",
+                        dedupe_key=esc.dedupe_key,
+                        error=str(exc),
+                    )
 
     def _build_loop_escalation(
         self,

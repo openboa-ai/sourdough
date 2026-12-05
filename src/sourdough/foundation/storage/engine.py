@@ -53,16 +53,19 @@ class SqlUnitOfWork:
 
     def __enter__(self) -> SqlUnitOfWork:
         conn = self._engine.connect()
-        if self._engine.dialect.name == "sqlite":
-            if not self._read_only:
-                conn.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            if self._engine.dialect.name == "sqlite":
+                conn.exec_driver_sql("BEGIN DEFERRED" if self._read_only else "BEGIN IMMEDIATE")
                 self._tx_active = True
-        elif self._read_only:
-            conn.exec_driver_sql("BEGIN TRANSACTION READ ONLY")
-            self._tx_active = True
-        else:
-            conn.begin()
-            self._tx_active = True
+            elif self._read_only:
+                conn.exec_driver_sql("BEGIN TRANSACTION READ ONLY")
+                self._tx_active = True
+            else:
+                conn.begin()
+                self._tx_active = True
+        except BaseException:
+            conn.close()
+            raise
         self._conn = conn
         self._committed = False
         self.agents = SqlAgentStore(conn)

@@ -46,6 +46,7 @@ def _resolve_repo_root(explicit: str | None) -> pathlib.Path:
         capture_output=True,
         text=True,
         check=False,
+        timeout=15.0,
     )
     if proc.returncode == 0 and proc.stdout.strip():
         return pathlib.Path(proc.stdout.strip()).resolve()
@@ -59,6 +60,7 @@ def _git_output(repo_root: pathlib.Path, args: Sequence[str]) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30.0,
     )
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
