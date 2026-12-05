@@ -192,8 +192,14 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
   const activeInstanceIdRef = useRef<string | null>(null);
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const topicAbortRef = useRef<AbortController | null>(null);
-  const inFlightTopicsRef = useRef<Set<string>>(new Set());
+  const queuedTopicsRef = useRef<Set<string>>(new Set());
+  const queuedTargetRef = useRef<{
+    api: SourdoughAdminClient;
+    callbacks: SnapshotSyncCallbacks;
+  } | null>(null);
+  const topicDrainPromiseRef = useRef<Promise<void> | null>(null);
   const failedSlicesRef = useRef<Set<string>>(new Set());
+  const sliceRevRef = useRef({ work: 0, shifts: 0, briefings: 0, audit: 0 });
 
   const invalidatePendingFetches = useCallback(() => {
     snapshotSeqRef.current += 1;
@@ -202,7 +208,9 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     snapshotAbortRef.current = null;
     topicAbortRef.current?.abort();
     topicAbortRef.current = null;
-    inFlightTopicsRef.current.clear();
+    queuedTopicsRef.current.clear();
+    queuedTargetRef.current = null;
+    topicDrainPromiseRef.current = null;
   }, []);
 
   useEffect(() => invalidatePendingFetches, [invalidatePendingFetches]);
@@ -211,7 +219,9 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     setData(EMPTY_COMPANY_DATA);
     setDigestAcknowledged(false);
     failedSlicesRef.current.clear();
-    inFlightTopicsRef.current.clear();
+    queuedTopicsRef.current.clear();
+    queuedTargetRef.current = null;
+    sliceRevRef.current = { work: 0, shifts: 0, briefings: 0, audit: 0 };
     setSyncError(null);
   }, []);
 
@@ -254,7 +264,9 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
       topicSeqRef.current += 1;
       topicAbortRef.current?.abort();
       topicAbortRef.current = null;
-      inFlightTopicsRef.current.clear();
+      queuedTopicsRef.current.clear();
+      queuedTargetRef.current = null;
+      topicDrainPromiseRef.current = null;
 
       const reqOpts = { signal: abortCtrl.signal };
       setLoadingData(true);
@@ -483,6 +495,7 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
       } catch (err) {
         if (isAbortError(err)) return;
         if (!(err instanceof AdminApiError && err.status === 401)) {
+          failedSlicesRef.current.add("company snapshot");
           setSyncError(
             err instanceof Error
               ? `Sync error: ${err.message}. Showing last verified data.`
@@ -499,26 +512,19 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     [resetSnapshot],
   );
 
-  // Topic-scoped SSE invalidation with monotonic sequence fence, AbortController & error-preserving merge
-  const refreshTopics = useCallback(
+  const runTopicBatch = useCallback(
     async (
       api: SourdoughAdminClient,
-      topics: Set<string>,
+      batchTopics: Set<string>,
       callbacks: SnapshotSyncCallbacks,
     ) => {
-      // Union any still-in-flight topics before aborting so disjoint SSE events are never dropped.
-      const mergedTopics = new Set<string>(inFlightTopicsRef.current);
-      for (const topic of topics) mergedTopics.add(topic);
-      if (mergedTopics.has("sse.replay_gap")) {
-        inFlightTopicsRef.current.clear();
+      if (batchTopics.has("sse.replay_gap")) {
         await fetchSnapshot(api, callbacks);
         return;
       }
 
-      topicAbortRef.current?.abort();
       const abortCtrl = new AbortController();
       topicAbortRef.current = abortCtrl;
-      inFlightTopicsRef.current = mergedTopics;
       const snapSeqAtStart = snapshotSeqRef.current;
       const topicSeq = ++topicSeqRef.current;
       const reqOpts = { signal: abortCtrl.signal };
@@ -538,7 +544,7 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
       );
 
       const hasPrefix = (prefixes: string[]) =>
-        Array.from(mergedTopics).some((t) => prefixes.some((p) => t.startsWith(p)));
+        Array.from(batchTopics).some((t) => prefixes.some((p) => t.startsWith(p)));
 
       if (hasPrefix(["company.paused", "company.resumed"])) {
         tasks.push(
@@ -736,7 +742,7 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
         throw err;
       }
 
-      // Guard against disconnect, company switch, or superseding refresh.
+      // Guard against disconnect, company switch, or superseding full snapshot.
       if (
         abortCtrl.signal.aborted ||
         snapshotSeqRef.current !== snapSeqAtStart ||
@@ -745,8 +751,10 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
         return;
       }
 
-      inFlightTopicsRef.current.clear();
       if (Object.keys(patch).length > 0) {
+        if ("workItems" in patch) sliceRevRef.current.work += 1;
+        if ("shifts" in patch) sliceRevRef.current.shifts += 1;
+        if ("briefings" in patch) sliceRevRef.current.briefings += 1;
         setData((prev) => ({ ...prev, ...patch }));
       }
       // Update only attempted slice statuses so a narrow topic refresh never clears unrelated failures.
@@ -765,16 +773,66 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     [fetchSnapshot],
   );
 
+  // Single-flight coalescing queue: preserves forward progress under bursty SSE streams
+  // while still aborting cleanly on disconnect, instance switch, or full snapshot resync.
+  const refreshTopics = useCallback(
+    async (
+      api: SourdoughAdminClient,
+      topics: Set<string>,
+      callbacks: SnapshotSyncCallbacks,
+    ) => {
+      if (topics.has("sse.replay_gap")) {
+        queuedTopicsRef.current.clear();
+        queuedTargetRef.current = null;
+        await fetchSnapshot(api, callbacks);
+        return;
+      }
+
+      for (const topic of topics) {
+        queuedTopicsRef.current.add(topic);
+      }
+      queuedTargetRef.current = { api, callbacks };
+
+      if (topicDrainPromiseRef.current !== null) {
+        await topicDrainPromiseRef.current;
+        return;
+      }
+
+      const startSnapSeq = snapshotSeqRef.current;
+      let drainPromise: Promise<void> | null = null;
+      drainPromise = (async () => {
+        try {
+          while (
+            queuedTopicsRef.current.size > 0 &&
+            snapshotSeqRef.current === startSnapSeq
+          ) {
+            const batch = new Set(queuedTopicsRef.current);
+            queuedTopicsRef.current.clear();
+            const target = queuedTargetRef.current ?? { api, callbacks };
+            await runTopicBatch(target.api, batch, target.callbacks);
+          }
+        } finally {
+          if (topicDrainPromiseRef.current === drainPromise) {
+            topicDrainPromiseRef.current = null;
+          }
+        }
+      })();
+      topicDrainPromiseRef.current = drainPromise;
+      await drainPromise;
+    },
+    [fetchSnapshot, runTopicBatch],
+  );
+
   const loadMoreWork = useCallback(
     async (client: SourdoughAdminClient | null) => {
       if (!client || !data.workNextCursor) return;
       const snapSeq = snapshotSeqRef.current;
-      const topSeq = topicSeqRef.current;
+      const sliceRev = sliceRevRef.current.work;
       const res = await client.callAction<{ items: WorkItem[]; next_cursor?: string | null }>(
         "work.list",
         { concise: false, limit: 60, cursor: data.workNextCursor },
       );
-      if (snapshotSeqRef.current !== snapSeq || topicSeqRef.current !== topSeq) return;
+      if (snapshotSeqRef.current !== snapSeq || sliceRevRef.current.work !== sliceRev) return;
       setData((prev) => ({
         ...prev,
         workItems: [...prev.workItems, ...(res.items ?? [])],
@@ -788,9 +846,9 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     async (client: SourdoughAdminClient | null) => {
       if (!client || !data.shiftsNextCursor) return;
       const snapSeq = snapshotSeqRef.current;
-      const topSeq = topicSeqRef.current;
+      const sliceRev = sliceRevRef.current.shifts;
       const res = await client.listShifts(undefined, 40, { cursor: data.shiftsNextCursor });
-      if (snapshotSeqRef.current !== snapSeq || topicSeqRef.current !== topSeq) return;
+      if (snapshotSeqRef.current !== snapSeq || sliceRevRef.current.shifts !== sliceRev) return;
       setData((prev) => ({
         ...prev,
         shifts: [...prev.shifts, ...(res.shifts ?? [])],
@@ -804,9 +862,9 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     async (client: SourdoughAdminClient | null) => {
       if (!client || !data.briefingsNextCursor) return;
       const snapSeq = snapshotSeqRef.current;
-      const topSeq = topicSeqRef.current;
+      const sliceRev = sliceRevRef.current.briefings;
       const res = await client.listBriefings({ limit: 25, cursor: data.briefingsNextCursor });
-      if (snapshotSeqRef.current !== snapSeq || topicSeqRef.current !== topSeq) return;
+      if (snapshotSeqRef.current !== snapSeq || sliceRevRef.current.briefings !== sliceRev) return;
       setData((prev) => ({
         ...prev,
         briefings: [...prev.briefings, ...(res.briefings ?? [])],
@@ -820,12 +878,12 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
     async (client: SourdoughAdminClient | null) => {
       if (!client || !data.auditNextCursor) return;
       const snapSeq = snapshotSeqRef.current;
-      const topSeq = topicSeqRef.current;
+      const sliceRev = sliceRevRef.current.audit;
       const res = await client.callAction<{ entries: AuditEntryItem[]; next_cursor?: string | null }>(
         "audit.list",
         { limit: 60, cursor: data.auditNextCursor },
       );
-      if (snapshotSeqRef.current !== snapSeq || topicSeqRef.current !== topSeq) return;
+      if (snapshotSeqRef.current !== snapSeq || sliceRevRef.current.audit !== sliceRev) return;
       setData((prev) => ({
         ...prev,
         auditEntries: [...prev.auditEntries, ...(res.entries ?? [])],

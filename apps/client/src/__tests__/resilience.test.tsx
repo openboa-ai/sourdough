@@ -599,14 +599,14 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
     expect(screen.getByTestId("work-title").textContent).toBe("Fresh Title v2");
   });
 
-  it("merges in-flight topics when a disjoint SSE topic refresh supersedes the previous one", async () => {
+  it("queues disjoint SSE topics behind the active refresh without abort-starving forward progress", async () => {
     let firstWorkResolve: ((res: Response) => void) | null = null;
-    let workCall = 0;
+    let firstWorkAborted = false;
     let accountsFetched = false;
     const baseFetch = makeResilientSeedFetch({
       failWorkAndBriefings: false,
       failTopicWork: false,
-      workTitle: "Merged Disjoint Work",
+      workTitle: "Queued Disjoint Work",
     });
 
     vi.stubGlobal(
@@ -615,16 +615,14 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
         const url = String(input);
         if (url.endsWith("/v1/admin/actions/call")) {
           const parsed = JSON.parse(String(init?.body ?? "{}")) as { action: string };
-          if (parsed.action === "work.list") {
-            workCall += 1;
-            if (workCall === 1) {
-              return new Promise<Response>((resolve, reject) => {
-                firstWorkResolve = resolve;
-                init?.signal?.addEventListener("abort", () => {
-                  reject(new DOMException("Aborted", "AbortError"));
-                });
+          if (parsed.action === "work.list" && firstWorkResolve === null) {
+            return new Promise<Response>((resolve, reject) => {
+              firstWorkResolve = resolve;
+              init?.signal?.addEventListener("abort", () => {
+                firstWorkAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
               });
-            }
+            });
           }
           if (parsed.action === "ledger.accounts") {
             accountsFetched = true;
@@ -674,8 +672,9 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       </SnapshotProvider>,
     );
 
-    // Kick off work.updated (slow), then supersede with disjoint ledger.posted before it completes.
+    // Kick off slow work.updated, then enqueue ledger.posted while it is active.
     let p1!: Promise<void>;
+    let p2!: Promise<void>;
     act(() => {
       p1 = triggerTopics(new Set(["work.updated"]));
     });
@@ -683,15 +682,220 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       expect(firstWorkResolve).not.toBeNull();
     });
 
+    act(() => {
+      p2 = triggerTopics(new Set(["ledger.posted"]));
+    });
+    expect(firstWorkAborted).toBe(false);
+
+    // Complete first batch; queued ledger.posted MUST automatically drain next.
     await act(async () => {
-      await triggerTopics(new Set(["ledger.posted"]));
-      await p1;
+      firstWorkResolve?.(
+        jsonResponse({
+          ok: true,
+          action: "work.list",
+          data: {
+            items: [
+              {
+                work_id: "w-1",
+                kind: "initiative",
+                title: "Queued Disjoint Work",
+                status: "in_review",
+                priority: 1,
+                assignee_id: "ceo",
+                version: 1,
+              },
+            ],
+            next_cursor: null,
+          },
+        }),
+      );
+      await Promise.all([p1, p2]);
     });
 
+    expect(firstWorkAborted).toBe(false);
     expect(accountsFetched).toBe(true);
+    expect(screen.getByTestId("work-title").textContent).toBe("Queued Disjoint Work");
     expect(screen.getByTestId("acct-count").textContent).toBe("1");
-    // Merged topic set MUST have re-fetched work.list too rather than dropping work.updated.
-    expect(screen.getByTestId("work-title").textContent).toBe("Merged Disjoint Work");
+  });
+
+  it("preserves audit pagination across unrelated topic refreshes while fencing replaced slices", async () => {
+    let auditPage2Resolve: ((res: Response) => void) | null = null;
+    const baseFetch = makeResilientSeedFetch({
+      failWorkAndBriefings: false,
+      failTopicWork: false,
+      workTitle: "Work Page 1",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/v1/admin/actions/call")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as {
+            action: string;
+            args?: Record<string, unknown>;
+          };
+          if (parsed.action === "audit.list") {
+            if (parsed.args?.cursor === "cur-2") {
+              return new Promise<Response>((resolve) => {
+                auditPage2Resolve = resolve;
+              });
+            }
+            return jsonResponse({
+              ok: true,
+              action: "audit.list",
+              data: {
+                entries: [
+                  {
+                    audit_id: "aud-1",
+                    occurred_at_ns: 1,
+                    actor_id: "agent:ceo",
+                    action: "work.list",
+                    resource: "work/*",
+                    outcome: "allowed",
+                    reason_code: "ok",
+                  },
+                ],
+                next_cursor: "cur-2",
+              },
+            });
+          }
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const api = new SourdoughAdminClient("http://127.0.0.1:8080", "tok");
+    const callbacks = {
+      onInstanceChanged: () => undefined,
+      onCompanyMetadata: () => undefined,
+    };
+
+    let runFull!: () => Promise<void>;
+    let runTopic!: (topics: Set<string>) => Promise<void>;
+    let runLoadMoreAudit!: () => Promise<void>;
+    function Harness() {
+      const { data, fetchSnapshot, refreshTopics, loadMoreAudit } = useCompanySnapshot();
+      runFull = () => fetchSnapshot(api, callbacks);
+      runTopic = (t) => refreshTopics(api, t, callbacks);
+      runLoadMoreAudit = () => loadMoreAudit(api);
+      return <div data-testid="audit-count">{data.auditEntries.length}</div>;
+    }
+
+    render(
+      <SnapshotProvider>
+        <Harness />
+      </SnapshotProvider>,
+    );
+
+    await act(async () => {
+      await runFull();
+    });
+    expect(screen.getByTestId("audit-count").textContent).toBe("1");
+
+    // Start audit pagination, then run an unrelated work.updated SSE refresh while page 2 is in flight.
+    let pAudit!: Promise<void>;
+    act(() => {
+      pAudit = runLoadMoreAudit();
+    });
+    await waitFor(() => {
+      expect(auditPage2Resolve).not.toBeNull();
+    });
+    await act(async () => {
+      await runTopic(new Set(["work.updated"]));
+    });
+
+    // Resolving audit page 2 MUST NOT be discarded by unrelated work.updated refresh.
+    await act(async () => {
+      auditPage2Resolve?.(
+        jsonResponse({
+          ok: true,
+          action: "audit.list",
+          data: {
+            entries: [
+              {
+                audit_id: "aud-2",
+                occurred_at_ns: 2,
+                actor_id: "agent:ceo",
+                action: "work.get",
+                resource: "work/w-1",
+                outcome: "allowed",
+                reason_code: "ok",
+              },
+            ],
+            next_cursor: null,
+          },
+        }),
+      );
+      await pAudit;
+    });
+    expect(screen.getByTestId("audit-count").textContent).toBe("2");
+  });
+
+  it("retains top-level status sync errors across narrow topic refreshes until full sync recovers", async () => {
+    let failStatus = true;
+    const baseFetch = makeResilientSeedFetch({
+      failWorkAndBriefings: false,
+      failTopicWork: false,
+      workTitle: "Publish Q1 operating cadence",
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input).endsWith("/v1/admin/status") && failStatus) {
+          return jsonResponse({ detail: "Control Plane overloaded" }, 503);
+        }
+        return baseFetch(input, init);
+      }),
+    );
+
+    const api = new SourdoughAdminClient("http://127.0.0.1:8080", "tok");
+    const callbacks = {
+      onInstanceChanged: () => undefined,
+      onCompanyMetadata: () => undefined,
+    };
+
+    let runFull!: () => Promise<void>;
+    let runTopic!: (topics: Set<string>) => Promise<void>;
+    function Harness() {
+      const { syncError, lastSyncedAt, fetchSnapshot, refreshTopics } = useCompanySnapshot();
+      runFull = () => fetchSnapshot(api, callbacks);
+      runTopic = (t) => refreshTopics(api, t, callbacks);
+      return (
+        <div>
+          <span data-testid="sync-err">{syncError ?? "clean"}</span>
+          <span data-testid="last-synced">{lastSyncedAt === null ? "never" : "synced"}</span>
+        </div>
+      );
+    }
+
+    render(
+      <SnapshotProvider>
+        <Harness />
+      </SnapshotProvider>,
+    );
+
+    await act(async () => {
+      await runFull().catch(() => undefined);
+    });
+    expect(screen.getByTestId("sync-err").textContent).toContain("Control Plane overloaded");
+    expect(screen.getByTestId("last-synced").textContent).toBe("never");
+
+    // Ordinary narrow work.updated refresh MUST NOT clear the top-level snapshot failure.
+    await act(async () => {
+      await runTopic(new Set(["work.updated"]));
+    });
+    expect(screen.getByTestId("sync-err").textContent).toContain("company snapshot");
+    expect(screen.getByTestId("last-synced").textContent).toBe("never");
+
+    // Recovering full sync clears syncError and marks lastSyncedAt.
+    failStatus = false;
+    await act(async () => {
+      await runFull();
+    });
+    expect(screen.getByTestId("sync-err").textContent).toBe("clean");
+    expect(screen.getByTestId("last-synced").textContent).toBe("synced");
   });
 
   it("renders permanent SSE 403 notice without misleading offline banner and keeps controls active", async () => {
