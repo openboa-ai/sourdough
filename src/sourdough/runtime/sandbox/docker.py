@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import importlib
 import threading
@@ -16,24 +15,14 @@ from sourdough.foundation.contracts.sandbox import (
     SandboxHandle,
     SandboxSpec,
 )
-from sourdough.foundation.errors import DomainRefused, ValidationFailedError
-from sourdough.runtime.sandbox.docker_exec import DockerExecHandle
+from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.telemetry import get_logger
+from sourdough.runtime.sandbox.docker_exec import DockerExecHandle, write_container_file
 from sourdough.runtime.sandbox.docker_http import HttpDockerClient
 
 _AGENT_UID = 1000
 _AGENT_GID = 1000
-_WRITE_CHUNK_BYTES = 48 * 1024
-
-_WRITE_CHUNK_PY = (
-    "import base64,os,pathlib,sys;"
-    "p=pathlib.Path(sys.argv[1]);"
-    "p.parent.mkdir(parents=True,exist_ok=True);"
-    "mode='wb' if sys.argv[2]=='0' else 'ab';"
-    "tmp=p.with_name(p.name+'.sd_tmp');"
-    "open(tmp,mode).write(base64.b64decode(sys.argv[3]));"
-    "os.chmod(tmp,0o600);"
-    "(os.replace(tmp,p) if sys.argv[4]=='1' else None)"
-)
+_DEFAULT_IDLE_TIMEOUT_SECONDS = 600
 
 
 class DockerSandboxRuntime:
@@ -56,6 +45,41 @@ class DockerSandboxRuntime:
         self._idle_lock = threading.Lock()
         self._idle_since: dict[str, tuple[float, int]] = {}
         self._idle_timeouts: dict[str, int] = {}
+        self._in_use: set[str] = set()
+        self._sweeping: set[str] = set()
+        self._logger = get_logger("sourdough.sandbox.docker")
+
+    def _try_mark_acquired(self, cid: str, timeout_s: int) -> bool:
+        with self._idle_lock:
+            if cid in self._sweeping:
+                return False
+            self._idle_since.pop(cid, None)
+            self._idle_timeouts[cid] = timeout_s
+            self._in_use.add(cid)
+            return True
+
+    def _clear_tracking(self, cid: str) -> None:
+        with self._idle_lock:
+            self._in_use.discard(cid)
+            self._sweeping.discard(cid)
+            self._idle_since.pop(cid, None)
+            self._idle_timeouts.pop(cid, None)
+
+    def _remove_tracked(
+        self, cli: Any, cid: str, *, fallback_at: float, timeout_s: int, log_event: str
+    ) -> bool:
+        try:
+            cli.containers.get(cid).remove(force=True)
+        except Exception as exc:
+            self._logger.warning(log_event, sandbox_id=cid, error=str(exc))
+            with self._idle_lock:
+                self._sweeping.discard(cid)
+                if cid not in self._in_use:
+                    self._idle_since[cid] = (fallback_at, timeout_s)
+                    self._idle_timeouts[cid] = timeout_s
+            return False
+        self._clear_tracking(cid)
+        return True
 
     def _client(self) -> Any:
         if self._injected_client is not None:
@@ -95,6 +119,15 @@ class DockerSandboxRuntime:
                 container.remove(force=True)
                 destroyed += 1
             else:
+                cid = str(container.id)
+                with contextlib.suppress(Exception):
+                    container.exec_run(
+                        ["/bin/sh", "-c", "pkill -9 -f 'acpx|codex|claude|gemini' || true"]
+                    )
+                with self._idle_lock:
+                    if cid not in self._in_use:
+                        timeout_s = self._idle_timeouts.get(cid, _DEFAULT_IDLE_TIMEOUT_SECONDS)
+                        self._idle_since[cid] = (time.monotonic(), timeout_s)
                 preserved += 1
         return ReconcileReport(
             instance_id=instance_id,
@@ -102,30 +135,26 @@ class DockerSandboxRuntime:
             preserved_sandboxes=preserved,
         )
 
+    def _agent_filters(self, instance_id: str, agent_id: str) -> dict[str, list[str]]:
+        return {"label": [f"sourdough.instance_id={instance_id}", f"sourdough.agent_id={agent_id}"]}
+
     def acquire(self, spec: SandboxSpec) -> SandboxHandle:
         cli = self._client()
         name = f"sd-{spec.instance_id}-{spec.agent_id}"
         limits = spec.policy.limits
         if not spec.ephemeral:
             existing = cli.containers.list(
-                all=True,
-                filters={
-                    "label": [
-                        f"sourdough.instance_id={spec.instance_id}",
-                        f"sourdough.agent_id={spec.agent_id}",
-                    ]
-                },
+                all=True, filters=self._agent_filters(spec.instance_id, spec.agent_id)
             )
             for container in existing:
+                cid = str(container.id)
                 labels = getattr(container, "labels", {}) or {}
                 if (
                     container.status == "running"
                     and labels.get("sourdough.policy_sha") == spec.policy_sha
                 ):
-                    cid = str(container.id)
-                    with self._idle_lock:
-                        self._idle_since.pop(cid, None)
-                        self._idle_timeouts[cid] = limits.idle_timeout_seconds
+                    if not self._try_mark_acquired(cid, limits.idle_timeout_seconds):
+                        continue
                     return SandboxHandle(
                         sandbox_id=cid,
                         runtime_name=self.runtime_name,
@@ -134,9 +163,7 @@ class DockerSandboxRuntime:
                         policy_sha=spec.policy_sha,
                         reused=True,
                     )
-                with self._idle_lock:
-                    self._idle_since.pop(str(container.id), None)
-                    self._idle_timeouts.pop(str(container.id), None)
+                self._clear_tracking(cid)
                 container.remove(force=True)
 
         labels = {
@@ -172,9 +199,7 @@ class DockerSandboxRuntime:
             labels=labels,
         )
         cid = str(container.id)
-        with self._idle_lock:
-            self._idle_since.pop(cid, None)
-            self._idle_timeouts[cid] = limits.idle_timeout_seconds
+        self._try_mark_acquired(cid, limits.idle_timeout_seconds)
         return SandboxHandle(
             sandbox_id=cid,
             runtime_name=self.runtime_name,
@@ -185,32 +210,8 @@ class DockerSandboxRuntime:
         )
 
     def write_file(self, handle: SandboxHandle, sandbox_path: str, content: bytes) -> None:
-        if not sandbox_path.startswith("/"):
-            raise ValidationFailedError("sandbox_path must be an absolute path inside the sandbox.")
-        cli = self._client()
-        container = cli.containers.get(handle.sandbox_id)
-        chunks = [
-            content[i : i + _WRITE_CHUNK_BYTES] for i in range(0, len(content), _WRITE_CHUNK_BYTES)
-        ] or [b""]
-        last_idx = len(chunks) - 1
-        for idx, chunk in enumerate(chunks):
-            b64 = base64.b64encode(chunk).decode("ascii")
-            rc, out = container.exec_run(
-                [
-                    "python3",
-                    "-c",
-                    _WRITE_CHUNK_PY,
-                    sandbox_path,
-                    "0" if idx == 0 else "1",
-                    b64,
-                    "1" if idx == last_idx else "0",
-                ]
-            )
-            if rc != 0:
-                detail = out.decode("utf-8", errors="replace") if isinstance(out, bytes) else ""
-                raise DomainRefused(
-                    f"Sandbox write_file failed for '{sandbox_path}' (rc={rc}): {detail}"
-                )
+        container = self._client().containers.get(handle.sandbox_id)
+        write_container_file(container, sandbox_path, content)
 
     def start_exec(self, handle: SandboxHandle, request: ExecRequest) -> DockerExecHandle:
         cli = self._client()
@@ -226,57 +227,63 @@ class DockerSandboxRuntime:
         return DockerExecHandle(cli, container, str(created["Id"]), request.timeout_seconds)
 
     def release(self, handle: SandboxHandle, *, destroy: bool = False) -> None:
-        if not destroy:
-            with self._idle_lock:
-                timeout_s = self._idle_timeouts.get(handle.sandbox_id, 600)
-                self._idle_since[handle.sandbox_id] = (time.monotonic(), timeout_s)
-            return
+        cid = handle.sandbox_id
         with self._idle_lock:
-            self._idle_since.pop(handle.sandbox_id, None)
-            self._idle_timeouts.pop(handle.sandbox_id, None)
-        cli = self._client()
-        container = cli.containers.get(handle.sandbox_id)
-        container.remove(force=True)
+            self._in_use.discard(cid)
+            idle_s = self._idle_timeouts.get(cid, _DEFAULT_IDLE_TIMEOUT_SECONDS)
+            if not destroy:
+                self._idle_since[cid] = (time.monotonic(), idle_s)
+                return
+            self._idle_since.pop(cid, None)
+            self._sweeping.add(cid)
+        self._remove_tracked(
+            self._client(),
+            cid,
+            fallback_at=0.0,
+            timeout_s=idle_s,
+            log_event="sandbox_destroy_failed",
+        )
 
     def sweep_idle(self, *, now_monotonic: float | None = None) -> int:
         """Destroy warm sandboxes that have exceeded their configured idle_timeout_seconds."""
         now = time.monotonic() if now_monotonic is None else now_monotonic
-        expired: list[str] = []
+        expired: list[tuple[str, float, int]] = []
         with self._idle_lock:
             for cid, (released_at, timeout_s) in list(self._idle_since.items()):
-                if timeout_s > 0 and (now - released_at) >= timeout_s:
-                    expired.append(cid)
+                if cid in self._in_use or cid in self._sweeping:
                     self._idle_since.pop(cid, None)
-                    self._idle_timeouts.pop(cid, None)
+                elif timeout_s > 0 and (now - released_at) >= timeout_s:
+                    expired.append((cid, released_at, timeout_s))
+                    self._idle_since.pop(cid, None)
+                    self._sweeping.add(cid)
         if not expired:
             return 0
         cli = self._client()
-        destroyed = 0
-        for cid in expired:
-            with contextlib.suppress(Exception):
-                cli.containers.get(cid).remove(force=True)
-                destroyed += 1
-        return destroyed
+        return sum(
+            1
+            for cid, released_at, timeout_s in expired
+            if self._remove_tracked(
+                cli,
+                cid,
+                fallback_at=released_at,
+                timeout_s=timeout_s,
+                log_event="sweep_idle_remove_failed",
+            )
+        )
 
     def destroy_agent_sandbox(self, instance_id: str, agent_id: str) -> int:
         """Force-remove all warm/stopped sandboxes owned by one agent (e.g. on retire)."""
         cli = self._client()
-        existing = cli.containers.list(
-            all=True,
-            filters={
-                "label": [
-                    f"sourdough.instance_id={instance_id}",
-                    f"sourdough.agent_id={agent_id}",
-                ]
-            },
-        )
+        existing = cli.containers.list(all=True, filters=self._agent_filters(instance_id, agent_id))
         destroyed = 0
         for container in existing:
             cid = str(container.id)
             with self._idle_lock:
+                self._in_use.discard(cid)
                 self._idle_since.pop(cid, None)
-                self._idle_timeouts.pop(cid, None)
-            with contextlib.suppress(Exception):
-                container.remove(force=True)
+                self._sweeping.add(cid)
+            if self._remove_tracked(
+                cli, cid, fallback_at=0.0, timeout_s=1, log_event="destroy_agent_sandbox_failed"
+            ):
                 destroyed += 1
         return destroyed

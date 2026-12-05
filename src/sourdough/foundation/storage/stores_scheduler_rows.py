@@ -8,6 +8,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection, RowMapping
 
+from sourdough.foundation.contracts.state import InboxSettlementUpdate
 from sourdough.foundation.contracts.state_models import (
     EventSubscriptionRecord,
     InboxItemRecord,
@@ -231,54 +232,121 @@ def select_partitioned_batch(
     return selected
 
 
-def reclaim_expired_shift_leases(conn: Connection, *, now_ns: int) -> list[str]:
-    """Reclaim expired running shift leases, advance fencing tokens, and requeue inbox items."""
-    expired = list(
-        conn.execute(
-            sa.select(inbox_table.c.shift_id, inbox_table.c.agent_id)
-            .where(
-                inbox_table.c.state == "running",
+def settle_shift_inbox_rows(conn: Connection, update: InboxSettlementUpdate) -> int:
+    """Settle inbox items for one shift, enforcing optional fencing & per-item dead-lettering."""
+    base_where = [
+        inbox_table.c.shift_id == update.shift_id,
+        inbox_table.c.state.in_(["running", "batched"]),
+    ]
+    if update.fencing_token is not None:
+        base_where.append(inbox_table.c.fencing_token == update.fencing_token)
+
+    total = 0
+    if update.final_state == "queued" and update.max_attempts is not None:
+        dead_res = conn.execute(
+            sa.update(inbox_table)
+            .where(*base_where, inbox_table.c.attempt_count >= update.max_attempts)
+            .values(
+                state="dead_letter",
+                updated_at_ns=update.updated_at_ns,
+                lease_expires_at_ns=None,
+                last_error=update.last_error,
+            )
+        )
+        total += int(dead_res.rowcount)
+        base_where = [*base_where, inbox_table.c.attempt_count < update.max_attempts]
+
+    values: dict[str, object] = {
+        "state": update.final_state,
+        "updated_at_ns": update.updated_at_ns,
+        "lease_expires_at_ns": None,
+        "last_error": update.last_error,
+    }
+    if update.final_state == "queued":
+        values["shift_id"] = None
+        values["fencing_token"] = None
+        if update.next_attempt_at_ns is not None:
+            values["next_attempt_at_ns"] = update.next_attempt_at_ns
+    res = conn.execute(sa.update(inbox_table).where(*base_where).values(**values))
+    return total + int(res.rowcount)
+
+
+def _find_reclaimable_shifts(
+    conn: Connection,
+    *,
+    now_ns: int,
+    reclaim_all_running: bool,
+    limit: int,
+) -> list[tuple[str, str]]:
+    cap = max(1, limit)
+    seen: dict[str, str] = {}
+    inbox_where = [inbox_table.c.state == "running"]
+    if not reclaim_all_running:
+        inbox_where.extend(
+            [
                 inbox_table.c.lease_expires_at_ns.is_not(None),
                 inbox_table.c.lease_expires_at_ns <= now_ns,
-            )
-            .distinct()
-        ).all()
+            ]
+        )
+    rows = conn.execute(
+        sa.select(inbox_table.c.shift_id, inbox_table.c.agent_id)
+        .where(*inbox_where)
+        .distinct()
+        .limit(cap)
+    ).all()
+    for row in rows:
+        if row.shift_id:
+            seen[str(row.shift_id)] = str(row.agent_id)
+    if reclaim_all_running and len(seen) < cap:
+        orphan_stmt = sa.select(shifts_table.c.shift_id, shifts_table.c.agent_id).where(
+            shifts_table.c.status == "running"
+        )
+        if seen:
+            orphan_stmt = orphan_stmt.where(shifts_table.c.shift_id.notin_(list(seen)))
+        orphan_rows = conn.execute(orphan_stmt.limit(cap - len(seen))).all()
+        for row in orphan_rows:
+            seen[str(row.shift_id)] = str(row.agent_id)
+    return list(seen.items())
+
+
+def reclaim_expired_shift_leases(
+    conn: Connection,
+    *,
+    now_ns: int,
+    reclaim_all_running: bool = False,
+    max_attempts: int = 5,
+    limit: int = 64,
+) -> list[str]:
+    """Reclaim expired (or all startup) running shift leases, bumping fencing tokens."""
+    targets = _find_reclaimable_shifts(
+        conn, now_ns=now_ns, reclaim_all_running=reclaim_all_running, limit=limit
     )
     reclaimed_shifts: list[str] = []
-    for row in expired:
-        shift_id = row.shift_id
-        agent_id = row.agent_id
-        if not shift_id:
-            continue
+    for shift_id, agent_id in targets:
         conn.execute(
             sa.update(agents_table)
             .where(agents_table.c.agent_id == agent_id)
             .values(fencing_token=agents_table.c.fencing_token + 1)
         )
-        conn.execute(
-            sa.update(inbox_table)
-            .where(
-                inbox_table.c.shift_id == shift_id,
-                inbox_table.c.state.in_(["running", "batched"]),
-            )
-            .values(
-                state="queued",
-                shift_id=None,
-                fencing_token=None,
-                lease_expires_at_ns=None,
+        settle_shift_inbox_rows(
+            conn,
+            InboxSettlementUpdate(
+                shift_id=shift_id,
+                final_state="queued",
+                updated_at_ns=now_ns,
                 next_attempt_at_ns=now_ns,
                 last_error="shift_lease_expired",
-                updated_at_ns=now_ns,
-            )
+                max_attempts=max_attempts,
+            ),
         )
         conn.execute(
             sa.update(shifts_table)
-            .where(shifts_table.c.shift_id == shift_id)
+            .where(shifts_table.c.shift_id == shift_id, shifts_table.c.status == "running")
             .values(
                 status="timed_out",
                 finished_at_ns=now_ns,
                 error_code="shift_lease_expired",
             )
         )
-        reclaimed_shifts.append(str(shift_id))
+        reclaimed_shifts.append(shift_id)
     return reclaimed_shifts

@@ -81,6 +81,7 @@ class DispatcherHooks:
     consolidation: ConsolidationPlannerPort | None = None
     on_shift_settled: Callable[[str], None] | None = None
     reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
+    destroy_agent_sandbox: Callable[[str, str], int] | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
 
@@ -368,3 +369,124 @@ def load_agent_consolidation_outcomes(
             )
         )
     return tuple(out)
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedShift:
+    """In-memory snapshot of one claimed Shift lease and its session decision."""
+
+    agent: AgentRecord
+    profile: ExecutionProfileConfig
+    shift_id: str
+    fencing: int
+    now_ns: int
+    batch: Sequence[InboxItemRecord]
+    is_cons: bool
+    decision: SessionDecision
+    work_id: str | None = None
+
+
+def build_shift_started_spec(claimed: ClaimedShift) -> LifecycleEventSpec:
+    """Build canonical shift.started lifecycle event payload."""
+    return LifecycleEventSpec(
+        topic="shift.started",
+        agent_id=claimed.agent.agent_id,
+        shift_id=claimed.shift_id,
+        occurred_at_ns=claimed.now_ns,
+        payload={
+            "shift_id": claimed.shift_id,
+            "agent_id": claimed.agent.agent_id,
+            "work_id": claimed.work_id,
+            "fencing_token": claimed.fencing,
+            "trigger_count": len(claimed.batch),
+            "is_consolidation": claimed.is_cons,
+            "session_scope": claimed.decision.session_scope,
+            "reset_session": claimed.decision.reset_session,
+        },
+    )
+
+
+def build_shift_finished_spec(
+    claimed: ClaimedShift,
+    result: ShiftExecutionResult,
+    *,
+    finished_ns: int,
+    final_inbox: str,
+    next_attempt_ns: int,
+) -> LifecycleEventSpec:
+    """Build canonical shift.finished lifecycle event payload."""
+    max_attempt = max((it.attempt_count for it in claimed.batch), default=1)
+    return LifecycleEventSpec(
+        topic="shift.finished",
+        agent_id=claimed.agent.agent_id,
+        shift_id=claimed.shift_id,
+        occurred_at_ns=finished_ns,
+        payload={
+            "shift_id": claimed.shift_id,
+            "agent_id": claimed.agent.agent_id,
+            "status": result.status,
+            "error_code": result.error_code,
+            "repo_before_sha": result.repo_before_sha,
+            "repo_after_sha": result.repo_after_sha,
+            "final_inbox_state": final_inbox,
+            "attempt_count": max_attempt,
+            "next_attempt_at_ns": next_attempt_ns,
+            "no_op": result.no_op,
+        },
+    )
+
+
+def build_consolidation_flagged_spec(
+    *,
+    agent_id: str,
+    shift_id: str,
+    finished_ns: int,
+    result: ShiftExecutionResult,
+) -> LifecycleEventSpec:
+    """Build canonical agent.consolidation_flagged lifecycle event payload."""
+    return LifecycleEventSpec(
+        topic="agent.consolidation_flagged",
+        agent_id=agent_id,
+        shift_id=shift_id,
+        occurred_at_ns=finished_ns,
+        payload={
+            "shift_id": shift_id,
+            "agent_id": agent_id,
+            "branch": result.consolidation_diverted_branch,
+            "reason": "memory_drop_exceeds_50_percent",
+            "summary": result.summary or "",
+        },
+    )
+
+
+def build_sync_conflict_spec(
+    *,
+    agent_id: str,
+    shift_id: str,
+    finished_ns: int,
+    result: ShiftExecutionResult,
+) -> LifecycleEventSpec | None:
+    """Build agent.sync_conflict lifecycle event payload if a Git conflict occurred."""
+    conflict_branch = result.sync_conflict_branch
+    if not (
+        conflict_branch
+        or result.error_code == "sync_conflict"
+        or "conflict/" in (result.summary or "")
+    ):
+        return None
+    return LifecycleEventSpec(
+        topic="agent.sync_conflict",
+        agent_id=agent_id,
+        shift_id=shift_id,
+        occurred_at_ns=finished_ns,
+        actor_id="system",
+        resource_ref=f"agent:{agent_id}",
+        target_ids=tuple(dict.fromkeys((agent_id, "ceo"))),
+        payload={
+            "shift_id": shift_id,
+            "agent_id": agent_id,
+            "conflict_branch": conflict_branch or "",
+            "error_code": result.error_code or "sync_conflict",
+            "summary": result.summary or "",
+        },
+    )

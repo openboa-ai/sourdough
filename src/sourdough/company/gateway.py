@@ -1,4 +1,4 @@
-"""ActionGateway: Pause -> Policy -> Repeat Guard -> Action Traces -> Core & Dynamic Actions."""
+"""ActionGateway: Fence -> Pause -> Policy -> Repeat Guard -> Traces -> Core & Dynamic Actions."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from sourdough.foundation.errors import (
     NotFoundError,
     PausedError,
     PolicyDeniedError,
+    ShiftFencedError,
     SourdoughError,
     ThrashingDetectedError,
 )
@@ -131,12 +132,14 @@ class ActionGateway:
         policies: PolicyService,
         pause: OperationalPauseService,
         connector_bridge: DynamicConnectorBridge | None = None,
+        fencing_validator: Callable[[str, int], None] | None = None,
         repeat_threshold: int = DEFAULT_REPEAT_THRESHOLD,
     ) -> None:
         self._catalog = dict(catalog)
         self._policies = policies
         self._pause = pause
         self._connectors = connector_bridge
+        self._fencing_validator = fencing_validator
         self._repeat_guard = _ToolRepeatGuard(threshold=repeat_threshold)
         self._action_recorder = _ShiftActionRecorder()
 
@@ -273,9 +276,30 @@ class ActionGateway:
             trace_id=request.trace_id or current_trace_id(),
         )
 
+    def _check_shift_fencing(self, request: ActionCallRequest, spec: ActionSpec | None) -> None:
+        if self._fencing_validator is None or request.fencing_token is None:
+            return
+        agent_id = _extract_agent_id(request.actor_id)
+        if not agent_id:
+            return
+        try:
+            self._fencing_validator(agent_id, request.fencing_token)
+        except ShiftFencedError as exc:
+            self._action_recorder.record(
+                request.shift_id,
+                ShiftActionTrace(
+                    action=request.action,
+                    mutating=spec.descriptor.mutating if spec else True,
+                    outcome="denied",
+                    error_code=exc.code.value,
+                ),
+            )
+            raise
+
     async def call_action(self, request: ActionCallRequest) -> ActionCallResult:
-        """Admission pipeline: Pause -> Lookup -> Policy -> Repeat Guard -> Trace -> Execute."""
+        """Admission pipeline: Fence -> Pause -> Lookup -> Policy -> Repeat -> Trace -> Execute."""
         spec = self._catalog.get(request.action)
+        self._check_shift_fencing(request, spec)
         conn_name = _extract_connector_name(request.action)
         paused = self._pause.is_paused(
             agent_id=_extract_agent_id(request.actor_id),

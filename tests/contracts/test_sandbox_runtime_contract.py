@@ -22,6 +22,7 @@ from sourdough.runtime.sandbox import (
     OpenShellSandboxRuntime,
     SandboxRuntimeRegistry,
 )
+from sourdough.runtime.sandbox.docker_exec import DockerExecHandle
 from sourdough.runtime.sandbox.openshell import build_openshell_policy_dict
 
 
@@ -163,6 +164,107 @@ def test_docker_sandbox_enforces_hardened_oci_flags_and_network() -> None:
     assert rt.sweep_idle(now_monotonic=0.0) == 0
     assert rt.sweep_idle(now_monotonic=10**12) == 1
     assert fake_client.containers.items[0].removed is True
+
+
+class _FlakyContainer(_FakeContainer):
+    def __init__(self, cid: str, labels: dict[str, str], *, fail_removes: int = 0) -> None:
+        super().__init__(cid, labels)
+        self.fail_removes = fail_removes
+        self.exec_cmds: list[list[str]] = []
+
+    def remove(self, *, force: bool = False) -> None:
+        if self.fail_removes > 0:
+            self.fail_removes -= 1
+            raise RuntimeError("daemon busy")
+        self.removed = True
+
+    def exec_run(self, cmd: list[str]) -> tuple[int, bytes]:
+        self.exec_cmds.append(cmd)
+        return 0, b""
+
+
+class _MultiContainers(_FakeContainers):
+    def list(self, **kwargs: Any) -> list[_FakeContainer]:
+        lbl_filter = (kwargs.get("filters") or {}).get("label")
+        if not lbl_filter:
+            return list(self.items)
+        wanted = [lbl_filter] if isinstance(lbl_filter, str) else list(lbl_filter)
+        return [
+            item
+            for item in self.items
+            if all(item.labels.get(k) == v for w in wanted for k, v in [w.split("=", 1)])
+        ]
+
+    def get(self, cid: str) -> _FakeContainer:
+        for item in self.items:
+            if item.id == cid:
+                return item
+        raise KeyError(cid)
+
+
+def test_docker_sandbox_reconcile_seeds_idle_in_use_guard_and_retry_on_remove_error() -> None:
+    """REQ-REF-05: reconcile_instance seeds idle tracking; sweep_idle guards _in_use & retries."""
+    captured_run: dict[str, Any] = {}
+    fake_client = _FakeDockerClient(captured_run)
+    fake_client.containers = _MultiContainers(captured_run)
+    idle_only = _FlakyContainer(
+        "cid-idle-only",
+        {
+            "sourdough.instance_id": "inst-a",
+            "sourdough.agent_id": "idle-agent",
+            "sourdough.policy_sha": "sha-1",
+            "sourdough.ephemeral": "false",
+        },
+    )
+    preserved = _FlakyContainer(
+        "cid-preserved",
+        {
+            "sourdough.instance_id": "inst-a",
+            "sourdough.agent_id": "ceo",
+            "sourdough.policy_sha": "sha-1",
+            "sourdough.ephemeral": "false",
+        },
+        fail_removes=1,
+    )
+    fake_client.containers.items.extend([idle_only, preserved])
+    rt = DockerSandboxRuntime(socket_proxy_url="http://docker-proxy:2375", client=fake_client)
+
+    # 1. reconcile_instance preserves running containers, kills stray procs, seeds _idle_since.
+    report = rt.reconcile_instance("inst-a")
+    assert report.preserved_sandboxes == 2
+    assert preserved.exec_cmds and "pkill" in " ".join(preserved.exec_cmds[0])
+
+    # 2. Acquire ceo -> _in_use blocks sweep on ceo while un-reacquired idle_only IS swept!
+    handle = rt.acquire(_spec("inst-a", "ceo", "sha-1"))
+    assert handle.reused is True and handle.sandbox_id == "cid-preserved"
+    assert rt.sweep_idle(now_monotonic=10**12) == 1
+    assert idle_only.removed is True
+    assert preserved.removed is False
+
+    # 3. Failed release(destroy=True) retains container in _idle_since for next sweep_idle retry.
+    rt.release(handle, destroy=True)
+    assert preserved.removed is False
+    assert rt.sweep_idle(now_monotonic=10**12) == 1
+    assert preserved.removed is True
+
+
+def test_docker_exec_handle_sets_transport_error_on_api_failure() -> None:
+    """REQ-REF-04: DockerExecHandle distinguishes daemon transport failure from agent exit."""
+
+    class _BrokenApi:
+        def exec_start(self, exec_id: str, **kwargs: Any) -> tuple[bytes, bytes]:
+            raise RuntimeError("socket proxy dropped connection")
+
+        def exec_inspect(self, exec_id: str) -> dict[str, Any]:
+            return {"ExitCode": 0, "Pid": 0}
+
+    class _BrokenClient:
+        api = _BrokenApi()
+
+    handle = DockerExecHandle(_BrokenClient(), _FakeContainer("cid-x", {}), "exec-x", 10.0)
+    res = handle.wait(timeout_seconds=5.0)
+    assert res.transport_error is True
+    assert b"socket proxy dropped connection" in res.stderr
 
 
 def test_openshell_policy_mapping_and_wait_deleted_replacement() -> None:

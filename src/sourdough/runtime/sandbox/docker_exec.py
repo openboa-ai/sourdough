@@ -1,12 +1,55 @@
-"""Docker API exec handle with process-group kill and dynamic timeout propagation."""
+"""Docker API exec handle, process-group kill, and atomic chunked container file writes."""
 
 from __future__ import annotations
 
+import base64
 import threading
 import time
 from typing import Any
 
 from sourdough.foundation.contracts.sandbox import ExecResult
+from sourdough.foundation.errors import DomainRefused, ValidationFailedError
+from sourdough.foundation.telemetry import get_logger
+
+_WRITE_CHUNK_BYTES = 48 * 1024
+_WRITE_CHUNK_PY = (
+    "import base64,os,pathlib,sys;"
+    "p=pathlib.Path(sys.argv[1]);"
+    "p.parent.mkdir(parents=True,exist_ok=True);"
+    "mode='wb' if sys.argv[2]=='0' else 'ab';"
+    "tmp=p.with_name(p.name+'.sd_tmp');"
+    "open(tmp,mode).write(base64.b64decode(sys.argv[3]));"
+    "os.chmod(tmp,0o600);"
+    "(os.replace(tmp,p) if sys.argv[4]=='1' else None)"
+)
+
+
+def write_container_file(container: Any, sandbox_path: str, content: bytes) -> None:
+    """Atomically write bytes to an absolute path inside a running container via chunked exec."""
+    if not sandbox_path.startswith("/"):
+        raise ValidationFailedError("sandbox_path must be an absolute path inside the sandbox.")
+    chunks = [
+        content[i : i + _WRITE_CHUNK_BYTES] for i in range(0, len(content), _WRITE_CHUNK_BYTES)
+    ] or [b""]
+    last_idx = len(chunks) - 1
+    for idx, chunk in enumerate(chunks):
+        b64 = base64.b64encode(chunk).decode("ascii")
+        rc, out = container.exec_run(
+            [
+                "python3",
+                "-c",
+                _WRITE_CHUNK_PY,
+                sandbox_path,
+                "0" if idx == 0 else "1",
+                b64,
+                "1" if idx == last_idx else "0",
+            ]
+        )
+        if rc != 0:
+            detail = out.decode("utf-8", errors="replace") if isinstance(out, bytes) else ""
+            raise DomainRefused(
+                f"Sandbox write_file failed for '{sandbox_path}' (rc={rc}): {detail}"
+            )
 
 
 class DockerExecHandle:
@@ -19,9 +62,12 @@ class DockerExecHandle:
         self._timeout = timeout_seconds
         self._cancelled = threading.Event()
         self._done = threading.Event()
+        self._result_lock = threading.Lock()
         self._stdout = b""
         self._stderr = b""
         self._exit_code = -1
+        self._transport_error = False
+        self._logger = get_logger("sourdough.sandbox.docker")
         set_timeout = getattr(self._client.api, "set_exec_timeout", None)
         if callable(set_timeout):
             set_timeout(self.exec_id, max(30.0, timeout_seconds + 30.0))
@@ -29,19 +75,30 @@ class DockerExecHandle:
         self._thread.start()
 
     def _run(self) -> None:
+        stdout = b""
+        stderr = b""
+        exit_code = -1
+        transport_error = False
         try:
             output = self._client.api.exec_start(self.exec_id, demux=True, stream=False)
             if isinstance(output, tuple) and len(output) == 2:
-                self._stdout = output[0] or b""
-                self._stderr = output[1] or b""
+                stdout = output[0] or b""
+                stderr = output[1] or b""
             elif isinstance(output, bytes):
-                self._stdout = output
+                stdout = output
             inspect = self._client.api.exec_inspect(self.exec_id)
-            self._exit_code = int(inspect.get("ExitCode", 0))
+            exit_code = int(inspect.get("ExitCode", 0))
         except Exception as exc:
-            self._stderr = f"docker exec error: {exc}".encode()
-            self._exit_code = 137 if self._cancelled.is_set() else 1
+            stderr = f"docker exec error: {exc}".encode()
+            cancelled = self._cancelled.is_set()
+            exit_code = 137 if cancelled else 1
+            transport_error = not cancelled
         finally:
+            with self._result_lock:
+                self._stdout = stdout
+                self._stderr = stderr
+                self._exit_code = exit_code
+                self._transport_error = transport_error
             self._done.set()
 
     def kill(self) -> None:
@@ -56,7 +113,8 @@ class DockerExecHandle:
                     f"kill -KILL -{pid} 2>/dev/null || kill -KILL {pid} 2>/dev/null || true"
                 )
                 self._container.exec_run(["/bin/sh", "-c", kill_cmd])
-        except Exception:
+        except Exception as exc:
+            self._logger.warning("docker_exec_kill_failed", exec_id=self.exec_id, error=str(exc))
             return
 
     def wait(
@@ -78,11 +136,17 @@ class DockerExecHandle:
                 break
         self._done.wait(timeout=2.0)
         elapsed_ms = int((time.monotonic() - started) * 1000)
+        with self._result_lock:
+            stdout = self._stdout
+            stderr = self._stderr
+            exit_code = self._exit_code
+            transport_error = self._transport_error
         return ExecResult(
-            exit_code=self._exit_code,
-            stdout=self._stdout,
-            stderr=self._stderr,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr=stderr,
             timed_out=timed_out,
             cancelled=self._cancelled.is_set() and not timed_out,
             duration_ms=elapsed_ms,
+            transport_error=transport_error,
         )

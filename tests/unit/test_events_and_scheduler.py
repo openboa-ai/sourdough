@@ -11,20 +11,29 @@ from hypothesis.stateful import RuleBasedStateMachine, rule
 from tests.fakes.events import FakeEventTransport
 
 from sourdough.company import (
+    ActionGateway,
+    BindPolicyInput,
     EventRouter,
     InboxCoordinator,
     OperationalPauseService,
+    PolicyService,
     ScheduleTimerInput,
     SourceRateLimit,
     TimerScheduler,
 )
+from sourdough.company.handlers.common import ActionSpec
+from sourdough.company.scheduler.inbox import ShiftSettlementRequest
+from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope
+from sourdough.foundation.contracts.proxy import ActionCallRequest, ActionDescriptor
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
     EventSubscriptionRecord,
     InboxItemRecord,
+    PolicyStatementRecord,
+    ShiftRecord,
 )
-from sourdough.foundation.errors import VersionConflictError
+from sourdough.foundation.errors import ShiftFencedError
 from sourdough.foundation.storage import SqlStateStore
 
 
@@ -272,7 +281,8 @@ class _InboxLeaseFencingMachine(RuleBasedStateMachine):
     @rule(delta=st.integers(min_value=1, max_value=250))
     def advance_time_and_reclaim(self, delta: int) -> None:
         self.clock.t += delta
-        reclaimed = list(self.coord.reclaim_expired())
+        reclaimed_pairs = list(self.coord.reclaim_expired())
+        reclaimed = [sid for sid, _ in reclaimed_pairs]
         if self.active_shift is not None:
             sid, tok, exp = self.active_shift
             if exp <= self.clock.now_ns():
@@ -306,7 +316,9 @@ class _InboxLeaseFencingMachine(RuleBasedStateMachine):
         if not self.stale_shifts:
             return
         sid, stale_tok = self.stale_shifts[-1]
-        with pytest.raises(VersionConflictError):
+        with pytest.raises(ShiftFencedError):
+            self.coord.assert_current_fencing("ceo", stale_tok)
+        with pytest.raises(ShiftFencedError):
             self.coord.settle(
                 agent_id="ceo",
                 shift_id=sid,
@@ -314,6 +326,9 @@ class _InboxLeaseFencingMachine(RuleBasedStateMachine):
                 shift_status="succeeded",
                 final_inbox_state="done",
             )
+        with self.state.begin_read() as ro:
+            sh = ro.scheduler.get_shift(sid)
+            assert sh is not None and sh.status == "timed_out"
 
     def teardown(self) -> None:
         self.state.close()
@@ -323,3 +338,198 @@ _InboxLeaseFencingMachine.TestCase.settings = settings(
     max_examples=40, stateful_step_count=25, deadline=None
 )
 TestInboxLeaseFencingStateMachine = _InboxLeaseFencingMachine.TestCase
+
+
+def test_per_item_dead_letter_and_bounded_reclaim() -> None:
+    """REQ-REF-02: Healthy co-batched items requeue while exhausted ones dead-letter."""
+    clock = _MutableClock(1_000)
+    state = SqlStateStore("sqlite:///:memory:", run_migrations=True)
+    try:
+        _seed_agent(state, "ceo")
+        _seed_agent(state, "cfo")
+        with state.begin_write() as uow:
+            # Item A already attempted 4 times (will hit 5 on claim); Item B is brand new (hits 1).
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    "inb-exhausted", "ceo", "ev-a", "message.posted", "{}", 1, "queued", 4, 0, 1, 1
+                )
+            )
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    "inb-fresh", "ceo", "ev-b", "message.posted", "{}", 1, "queued", 0, 0, 2, 2
+                )
+            )
+            tok, batch = uow.scheduler.claim_next_batch(
+                "ceo", shift_id="sh-mix", now_ns=1_000, lease_expires_at_ns=2_000, max_batch_size=8
+            )
+            assert len(batch) == 2
+            uow.scheduler.insert_shift(ShiftRecord("sh-mix", "ceo", tok, "{}", "running", 1_000))
+            uow.commit()
+
+        coord = InboxCoordinator(state, clock=clock)
+        ok, settled = coord.try_settle(
+            ShiftSettlementRequest(
+                agent_id="ceo",
+                shift_id="sh-mix",
+                fencing_token=tok,
+                shift_status="failed",
+                final_inbox_state="queued",
+                finished_at_ns=1_000,
+                next_attempt_at_ns=1_500,
+                max_attempts=5,
+            )
+        )
+        assert ok is True and settled == 2
+        with state.begin_read() as ro:
+            items = {it.item_id: it for it in ro.scheduler.list_inbox_items(agent_id="ceo")}
+            assert items["inb-exhausted"].state == "dead_letter"
+            assert items["inb-fresh"].state == "queued"
+
+        # Bounded reclaim (limit=1) reclaims one shift per tick and dead-letters exhausted items.
+        with state.begin_write() as uow:
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    "inb-cfo-max", "cfo", "ev-c", "message.posted", "{}", 1, "queued", 4, 0, 1, 1
+                )
+            )
+            t1, _ = uow.scheduler.claim_next_batch(
+                "ceo",
+                shift_id="sh-exp-1",
+                now_ns=2_000,
+                lease_expires_at_ns=3_000,
+                max_batch_size=4,
+            )
+            uow.scheduler.insert_shift(ShiftRecord("sh-exp-1", "ceo", t1, "{}", "running", 2_000))
+            t2, _ = uow.scheduler.claim_next_batch(
+                "cfo",
+                shift_id="sh-exp-2",
+                now_ns=2_000,
+                lease_expires_at_ns=3_000,
+                max_batch_size=4,
+            )
+            uow.scheduler.insert_shift(ShiftRecord("sh-exp-2", "cfo", t2, "{}", "running", 2_000))
+            uow.commit()
+
+        clock.t = 5_000
+        first_batch = coord.reclaim_expired(max_attempts=5, limit=1)
+        second_batch = coord.reclaim_expired(max_attempts=5, limit=1)
+        assert len(first_batch) == 1 and len(second_batch) == 1
+        assert {first_batch[0][0], second_batch[0][0]} == {"sh-exp-1", "sh-exp-2"}
+        with state.begin_read() as ro:
+            cfo_items = {it.item_id: it for it in ro.scheduler.list_inbox_items(agent_id="cfo")}
+            ceo_items = {it.item_id: it for it in ro.scheduler.list_inbox_items(agent_id="ceo")}
+            assert cfo_items["inb-cfo-max"].state == "dead_letter"
+            assert ceo_items["inb-fresh"].state == "queued"
+    finally:
+        state.close()
+
+
+async def test_action_gateway_fencing_validator_rejects_stale_shift(
+    tmp_path: pathlib.Path,
+) -> None:
+    """REQ-REF-01: ActionGateway blocks stale fencing_token with ShiftFencedError (409)."""
+    state = SqlStateStore("sqlite:///:memory:", run_migrations=True)
+    try:
+        _seed_agent(state, "ceo")
+        clock = _MutableClock(100)
+        coord = InboxCoordinator(state, clock=clock)
+        with state.begin_write() as uow:
+            uow.scheduler.enqueue_inbox_idempotent(
+                InboxItemRecord(
+                    "inb-1", "ceo", "ev-1", "message.posted", "{}", 1, "queued", 0, 0, 1, 1
+                )
+            )
+            uow.commit()
+        claimed = coord.claim("ceo", shift_id="sh-1", lease_duration_ns=100)
+        assert claimed is not None
+        stale_token = claimed.fencing_token
+
+        # Reclaim bumps fencing_token monotonically so stale_token is now obsolete.
+        clock.t = 500
+        assert coord.reclaim_expired() == [("sh-1", "ceo")]
+
+        async def _ping(req: ActionCallRequest) -> dict[str, bool]:
+            return {"ok": True}
+
+        catalog = {
+            "demo.ping": ActionSpec(
+                descriptor=ActionDescriptor(
+                    name="demo.ping",
+                    namespace="demo",
+                    summary="Ping action",
+                    input_schema={
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                ),
+                handler=_ping,
+            )
+        }
+        cfg = RuntimeConfig()
+        policies = PolicyService(state=state, config_provider=lambda: cfg)
+        pol = policies.upsert_policy(
+            actor_id=cfg.company.admin_ids[0],
+            name="allow-demo",
+            description="Allow demo.ping for test",
+            statements=(
+                PolicyStatementRecord(
+                    statement_id="allow-ping",
+                    policy_id="",
+                    effect="allow",
+                    action_pattern="demo.ping",
+                    resource_pattern="*",
+                ),
+            ),
+        )
+        policies.bind_policy(
+            BindPolicyInput(
+                actor_id=cfg.company.admin_ids[0],
+                policy_id=pol.policy_id,
+                subject_id="agent:ceo",
+                binding_kind="grant",
+                reason="test",
+            )
+        )
+        pause = OperationalPauseService(state_path=tmp_path / "pause.json")
+        gateway = ActionGateway(
+            catalog=catalog,
+            policies=policies,
+            pause=pause,
+            fencing_validator=coord.assert_current_fencing,
+        )
+
+        with pytest.raises(ShiftFencedError) as exc_info:
+            await gateway.call_action(
+                ActionCallRequest(
+                    action="demo.ping",
+                    actor_id="agent:ceo",
+                    shift_id="sh-1",
+                    fencing_token=stale_token,
+                    args={},
+                )
+            )
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.code.value == "shift_fenced"
+        traces = gateway.get_shift_actions("sh-1")
+        assert len(traces) == 1
+        assert traces[0].outcome == "denied"
+        assert traces[0].error_code == "shift_fenced"
+
+        # Current fencing token passes the fencing gate cleanly.
+        with state.begin_read() as ro:
+            current_agent = ro.agents.get("ceo")
+            assert current_agent is not None
+            current_token = current_agent.fencing_token
+        resp = await gateway.call_action(
+            ActionCallRequest(
+                action="demo.ping",
+                actor_id="agent:ceo",
+                shift_id="sh-2",
+                fencing_token=current_token,
+                args={},
+            )
+        )
+        assert resp.data == {"ok": True}
+    finally:
+        state.close()

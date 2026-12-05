@@ -38,6 +38,7 @@ from sourdough.foundation.contracts.sandbox import (
 )
 from sourdough.foundation.contracts.state_models import ShiftStatus
 from sourdough.foundation.contracts.types import Clock, SystemClock
+from sourdough.foundation.telemetry import get_logger
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +80,15 @@ class ShiftRunnerHooks:
 
 _FATAL_EXIT_CODES = frozenset({134, 137, 139})
 _FATAL_ERROR_CODES = frozenset(
-    {"shift_timeout", "exit_134", "exit_137", "exit_139", "prepare_failed", "git_sync_error"}
+    {
+        "shift_timeout",
+        "exit_134",
+        "exit_137",
+        "exit_139",
+        "prepare_failed",
+        "git_sync_error",
+        "exec_transport_error",
+    }
 )
 
 
@@ -109,6 +118,7 @@ class _FinalizeContext:
     interrupted: bool
     sync_conflict: str | None = None
     destroy_sandbox: bool = False
+    error_code_override: str | None = None
 
 
 class AgentShiftRunner:
@@ -134,6 +144,7 @@ class AgentShiftRunner:
         self._get_usage = h.get_shift_usage
         self._get_pushed_branches = h.get_shift_pushed_branches
         self._clock: Clock = h.clock or SystemClock()
+        self._logger = get_logger("sourdough.runner")
         self._lock = threading.Lock()
         self._active: dict[
             str, tuple[SandboxHandle, ExecHandle, threading.Event, ShiftExecutionInput]
@@ -196,8 +207,9 @@ class AgentShiftRunner:
         if not callable(prepare_fn):
             return None
         for prep_req in prepare_fn(shift, warm_sandbox=handle.reused):
-            prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=30.0)
-            if prep_res.exit_code != 0:
+            timeout_s = prep_req.timeout_seconds if prep_req.timeout_seconds > 0 else 30.0
+            prep_res = self._sandbox.start_exec(handle, prep_req).wait(timeout_seconds=timeout_s)
+            if prep_res.exit_code != 0 or prep_res.timed_out or prep_res.transport_error:
                 return prep_res
         return None
 
@@ -228,12 +240,13 @@ class AgentShiftRunner:
             ephemeral=False,
         )
         handle = self._sandbox.acquire(spec)
+        should_destroy = True
         try:
             repo_before, sync_conflict = self._pull_repo(handle, shift)
             staged_paths = self._stage_shift_inputs(handle, shift)
             prep_fail = self._run_prepare(handle, shift)
             if prep_fail is not None:
-                return self._finalize(
+                result, should_destroy = self._finalize(
                     shift,
                     handle,
                     _FinalizeContext(
@@ -242,8 +255,10 @@ class AgentShiftRunner:
                         interrupted=False,
                         sync_conflict=sync_conflict,
                         destroy_sandbox=True,
+                        error_code_override="prepare_failed",
                     ),
                 )
+                return result
 
             exec_req = self._adapter.build_exec_request(
                 shift, prompt_path=staged_paths[0], warm_sandbox=handle.reused
@@ -262,7 +277,19 @@ class AgentShiftRunner:
                     self._active.pop(shift.shift_id, None)
                 for path in staged_paths:
                     self._cleanup_prompt(handle, path)
+
+            result, should_destroy = self._finalize(
+                shift,
+                handle,
+                _FinalizeContext(
+                    repo_before=repo_before,
+                    exec_res=exec_res,
+                    interrupted=cancel_ev.is_set(),
+                    sync_conflict=sync_conflict,
+                ),
+            )
         except Exception as exc:
+            should_destroy = True
             with contextlib.suppress(Exception):
                 self._sessions.append(
                     shift.agent_id,
@@ -280,20 +307,19 @@ class AgentShiftRunner:
                         },
                     ),
                 )
-            with contextlib.suppress(Exception):
-                self._sandbox.release(handle, destroy=True)
             raise
-
-        return self._finalize(
-            shift,
-            handle,
-            _FinalizeContext(
-                repo_before=repo_before,
-                exec_res=exec_res,
-                interrupted=cancel_ev.is_set(),
-                sync_conflict=sync_conflict,
-            ),
-        )
+        else:
+            return result
+        finally:
+            try:
+                self._sandbox.release(handle, destroy=should_destroy)
+            except Exception as rel_exc:
+                self._logger.warning(
+                    "sandbox_release_failed",
+                    sandbox_id=handle.sandbox_id,
+                    destroy=should_destroy,
+                    error=str(rel_exc),
+                )
 
     def _cleanup_prompt(self, handle: SandboxHandle, prompt_path: str) -> None:
         with contextlib.suppress(Exception):
@@ -317,14 +343,17 @@ class AgentShiftRunner:
         self,
         shift: ShiftExecutionInput,
         handle: SandboxHandle,
-        repo_before: str,
-        exec_res: ExecResult,
-        *,
-        interrupted: bool,
+        ctx: _FinalizeContext,
         parsed: ParsedAgentOutput,
     ) -> tuple[ShiftStatus, str | None, str, str, GitPushResult | None]:
-        if interrupted:
+        repo_before = ctx.repo_before
+        exec_res = ctx.exec_res
+        if ctx.error_code_override is not None:
+            return "failed", ctx.error_code_override, repo_before, "failed", None
+        if ctx.interrupted:
             return "interrupted", None, repo_before, "interrupted", None
+        if exec_res.transport_error:
+            return "failed", "exec_transport_error", repo_before, "failed", None
         if exec_res.timed_out:
             self._best_effort_cancel(shift, handle)
             return "timed_out", "shift_timeout", repo_before, "timed_out", None
@@ -347,20 +376,14 @@ class AgentShiftRunner:
         shift: ShiftExecutionInput,
         handle: SandboxHandle,
         ctx: _FinalizeContext,
-    ) -> ShiftExecutionResult:
+    ) -> tuple[ShiftExecutionResult, bool]:
         repo_before = ctx.repo_before
         exec_res = ctx.exec_res
-        interrupted = ctx.interrupted
         sync_conflict = ctx.sync_conflict
         destroy_sandbox = ctx.destroy_sandbox
         parsed = self._parse_adapter_output(exec_res)
         status, error_code, repo_after, git_status, push = self._classify_outcome(
-            shift,
-            handle,
-            repo_before,
-            exec_res,
-            interrupted=interrupted,
-            parsed=parsed,
+            shift, handle, ctx, parsed
         )
         actions = tuple(self._get_actions(shift.shift_id)) if self._get_actions else ()
         usage = tuple(self._get_usage(shift.shift_id)) if self._get_usage else ()
@@ -432,18 +455,38 @@ class AgentShiftRunner:
         )
         should_destroy = (
             destroy_sandbox
+            or exec_res.transport_error
+            or exec_res.exit_code < 0
             or status == "timed_out"
             or (error_code in _FATAL_ERROR_CODES)
             or (exec_res.exit_code in _FATAL_EXIT_CODES)
         )
-        if not should_destroy:
-            drain_fn = getattr(self._adapter, "build_drain_request", None)
-            if callable(drain_fn):
-                with contextlib.suppress(Exception):
-                    drain_req = drain_fn(shift)
-                    if drain_req is not None:
-                        self._sandbox.start_exec(handle, drain_req).wait(
-                            timeout_seconds=drain_req.timeout_seconds
-                        )
-        self._sandbox.release(handle, destroy=should_destroy)
-        return result
+        if not should_destroy and not self._try_drain_warm_sandbox(shift, handle):
+            should_destroy = True
+        return result, should_destroy
+
+    def _try_drain_warm_sandbox(self, shift: ShiftExecutionInput, handle: SandboxHandle) -> bool:
+        drain_fn = getattr(self._adapter, "build_drain_request", None)
+        if not callable(drain_fn):
+            return True
+        drain_req = drain_fn(shift)
+        if drain_req is None:
+            return True
+        try:
+            drain_res = self._sandbox.start_exec(handle, drain_req).wait(
+                timeout_seconds=drain_req.timeout_seconds
+            )
+        except Exception as exc:
+            self._logger.warning(
+                "sandbox_drain_error", sandbox_id=handle.sandbox_id, error=str(exc)
+            )
+            return False
+        if drain_res.timed_out or drain_res.transport_error or drain_res.exit_code != 0:
+            self._logger.warning(
+                "sandbox_drain_failed",
+                sandbox_id=handle.sandbox_id,
+                exit_code=drain_res.exit_code,
+                timed_out=drain_res.timed_out,
+            )
+            return False
+        return True

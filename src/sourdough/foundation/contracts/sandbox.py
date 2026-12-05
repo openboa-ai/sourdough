@@ -115,6 +115,7 @@ class ExecResult:
     timed_out: bool = False
     cancelled: bool = False
     duration_ms: int = 0
+    transport_error: bool = False
 
 
 @dataclass(frozen=True, slots=True)
