@@ -39,8 +39,6 @@ class AccessDecision:
 
     allowed: bool
     reason_code: str
-    matched_binding_id: str | None = None
-    matched_statement_id: str | None = None
 
 
 def _stmt_matches(
@@ -56,32 +54,33 @@ def _stmt_matches(
     )
 
 
-def _first_match(
+def _has_match(
     bindings: Sequence[ResolvedBinding],
     req: AccessRequest,
     *,
     effect: str,
     kind: str | None = None,
-) -> tuple[str, str] | None:
+) -> bool:
     for rb in bindings:
         if kind is not None and rb.binding.binding_kind != kind:
             continue
-        for stmt in rb.statements:
-            if stmt.effect == effect and _stmt_matches(rb.binding, stmt, req):
-                return rb.binding.binding_id, stmt.statement_id
-    return None
+        if any(
+            stmt.effect == effect and _stmt_matches(rb.binding, stmt, req) for stmt in rb.statements
+        ):
+            return True
+    return False
 
 
-def _boundaries_allow(bindings: Sequence[ResolvedBinding], req: AccessRequest) -> str | None:
-    """Return failing boundary_id if any active boundary fails to allow req, else None."""
+def _boundaries_allow(bindings: Sequence[ResolvedBinding], req: AccessRequest) -> bool:
+    """Return True iff every active boundary binding allows req."""
     for rb in bindings:
         if rb.binding.binding_kind != "boundary":
             continue
         if not any(
             s.effect == "allow" and _stmt_matches(rb.binding, s, req) for s in rb.statements
         ):
-            return rb.binding.binding_id
-    return None
+            return False
+    return True
 
 
 def evaluate_access(
@@ -108,15 +107,12 @@ def evaluate_access(
         and req.context.get("env") == "live"
     ):
         return AccessDecision(allowed=False, reason_code="company_guardrail_live_denied")
-    deny_hit = _first_match(active, req, effect="deny")
-    if deny_hit is not None:
-        return AccessDecision(False, "explicit_deny", deny_hit[0], deny_hit[1])
-    failed_boundary = _boundaries_allow(active, req)
-    if failed_boundary is not None:
-        return AccessDecision(False, "boundary_not_allowed", failed_boundary)
-    grant_hit = _first_match(active, req, effect="allow", kind="grant")
-    if grant_hit is not None:
-        return AccessDecision(True, "grant_allowed", grant_hit[0], grant_hit[1])
+    if _has_match(active, req, effect="deny"):
+        return AccessDecision(allowed=False, reason_code="explicit_deny")
+    if not _boundaries_allow(active, req):
+        return AccessDecision(allowed=False, reason_code="boundary_not_allowed")
+    if _has_match(active, req, effect="allow", kind="grant"):
+        return AccessDecision(allowed=True, reason_code="grant_allowed")
     return AccessDecision(allowed=False, reason_code="default_deny")
 
 

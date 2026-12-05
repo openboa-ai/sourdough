@@ -89,13 +89,11 @@ class OpenShellConfig(_StrictModel):
     cluster: str | None = None
     workspace: str = "sd-sourdough-main"
     landlock_compatibility: Literal["hard_requirement", "best_effort"] = "hard_requirement"
-    provider_profiles: list[str] = Field(default_factory=list)
 
 
 class DockerConfig(_StrictModel):
     socket_proxy_url: str = "http://docker-proxy:2375"
     network_name: str = "sourdough_sandbox_internal"
-    host_gateway: str = "host.docker.internal"
 
 
 class SandboxPolicyConfig(_StrictModel):
@@ -146,9 +144,6 @@ class RepoConfig(_StrictModel):
         default="local", json_schema_extra={"reload": "restart_required"}
     )
     default_branch: str = Field(default="main", json_schema_extra={"reload": "restart_required"})
-    publish_mode: Literal["review", "pr"] = Field(
-        default="review", json_schema_extra={"reload": "live"}
-    )
     github: GitHubRepoConfig = Field(default_factory=GitHubRepoConfig)
 
 
@@ -243,28 +238,6 @@ class RuntimeConfig(_StrictModel):
 
 
 @dataclass(frozen=True, slots=True)
-class BackendHealthEntry:
-    """Typed availability probe result for a single pluggable infrastructure port."""
-
-    backend: str
-    available: bool
-    detail: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"backend": self.backend, "available": self.available, "detail": self.detail}
-
-
-@dataclass(frozen=True, slots=True)
-class BackendHealthReport:
-    """Typed map of infrastructure port health attached to ConfigSnapshot."""
-
-    entries: Mapping[str, BackendHealthEntry]
-
-    def to_dict(self) -> dict[str, dict[str, Any]]:
-        return {name: entry.to_dict() for name, entry in self.entries.items()}
-
-
-@dataclass(frozen=True, slots=True)
 class ConfigSnapshot:
     """Return payload for config.get (REQ-CFG-02)."""
 
@@ -272,7 +245,6 @@ class ConfigSnapshot:
     base_hash: str
     json_schema: dict[str, Any]
     env_overrides: dict[str, str]
-    backend_health: BackendHealthReport
 
 
 def _collect_env_overrides(environ: Mapping[str, str]) -> dict[str, str]:
@@ -346,11 +318,7 @@ class ConfigManager:
             tmp.unlink(missing_ok=True)
             raise
 
-    def get(
-        self,
-        *,
-        backend_health: BackendHealthReport | Mapping[str, BackendHealthEntry] | None = None,
-    ) -> ConfigSnapshot:
+    def get(self) -> ConfigSnapshot:
         """Load effective RuntimeConfig alongside authored base_hash and JSON Schema."""
         authored = self._read_authored()
         base_hash = compute_config_hash(authored)
@@ -360,17 +328,11 @@ class ConfigManager:
             effective = RuntimeConfig.model_validate(effective_raw)
         except ValidationError as exc:
             raise ValidationFailedError(f"Invalid effective RuntimeConfig: {exc}") from None
-        health_report = (
-            backend_health
-            if isinstance(backend_health, BackendHealthReport)
-            else BackendHealthReport(entries=dict(backend_health or {}))
-        )
         return ConfigSnapshot(
             config=effective,
             base_hash=base_hash,
             json_schema=RuntimeConfig.model_json_schema(),
             env_overrides=env_overrides,
-            backend_health=health_report,
         )
 
     def patch(

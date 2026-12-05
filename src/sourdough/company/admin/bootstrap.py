@@ -163,7 +163,6 @@ def _seed_agents_and_schedules(
                 HireAgentInput(
                     agent_id=aid,
                     name=str(raw["name"]) if raw.get("name") else None,
-                    display_name=str(raw["display_name"]) if raw.get("display_name") else None,
                     role=str(raw.get("role") or ""),
                     avatar_type=str(raw_av["type"]) if raw_av and raw_av.get("type") else None,
                     avatar_color=str(raw_av["color"]) if raw_av and raw_av.get("color") else None,

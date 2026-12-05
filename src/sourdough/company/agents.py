@@ -58,7 +58,6 @@ class HireAgentInput:
     execution_profile_ref: str
     actor_id: str
     name: str | None = None
-    display_name: str | None = None
     role: str = ""
     avatar_type: str | None = None
     avatar_color: str | None = None
@@ -311,7 +310,7 @@ class AgentService:
             raise ValidationFailedError(
                 "Explicit avatar requires both 'type' and 'color' (or omit both for auto-assign)."
             )
-        requested_name = (req.name or req.display_name or "").strip() or None
+        requested_name = (req.name or "").strip() or None
         requested_avatar = (
             (req.avatar_type, req.avatar_color) if req.avatar_type and req.avatar_color else None
         )

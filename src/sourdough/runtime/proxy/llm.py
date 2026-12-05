@@ -21,7 +21,6 @@ from sourdough.runtime.proxy.llm_codec import (
 )
 from sourdough.runtime.proxy.llm_codec import (
     ProviderEndpoint,
-    extract_tokens,
     normalize_upstream_body,
     parse_credential_headers,
 )
@@ -32,14 +31,8 @@ from sourdough.runtime.proxy.llm_usage import (
 )
 from sourdough.runtime.proxy.tokens import ShiftTokenRegistry
 
-_extract_tokens = extract_tokens
-_normalize_upstream_body = normalize_upstream_body
-_parse_credential_headers = parse_credential_headers
-
-
 _MAX_USAGE_HEAD_BYTES = 64 * 1024
 _MAX_USAGE_TAIL_BYTES = 512 * 1024
-MAX_LLM_USAGE_CAPTURE_BYTES = _MAX_USAGE_HEAD_BYTES + _MAX_USAGE_TAIL_BYTES
 
 
 class _BoundedUsageCapture:

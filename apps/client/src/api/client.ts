@@ -18,7 +18,7 @@ import type {
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
-export interface RequestOptions {
+interface RequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
 }

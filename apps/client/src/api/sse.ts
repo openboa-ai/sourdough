@@ -2,10 +2,10 @@ import type { SsePulseEvent } from "./types";
 
 export type SseConnectionState = "connecting" | "live" | "reconnecting" | "disconnected";
 
-export const MAX_SSE_BUFFER_CHARS = 1_048_576; // 1 MiB frame accumulation cap (REQ-REF-18)
+const MAX_SSE_BUFFER_CHARS = 1_048_576; // 1 MiB frame accumulation cap (REQ-REF-18)
 const PERMANENT_STOP_STATUSES = new Set([401, 403, 404]);
 
-export interface SseSubscriptionOptions {
+interface SseSubscriptionOptions {
   baseUrl: string;
   token: string;
   onEvent: (event: SsePulseEvent) => void;

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button, ButtonGroup, Dialog, DisclosureRow, Stack, Text } from "@openboa/yogurt";
 
-export interface ConsequenceConfirmProps {
+interface ConsequenceConfirmProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;

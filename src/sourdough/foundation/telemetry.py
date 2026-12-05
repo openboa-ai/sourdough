@@ -16,26 +16,14 @@ from opentelemetry.trace import Tracer
 
 from sourdough.foundation.scrubbing import scrub_value
 
-# Standard OpenTelemetry GenAI Semantic Convention attribute keys (ADR-14).
-GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
-GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
-GEN_AI_REQUEST_MODEL = "gen_ai.request.model"
-GEN_AI_RESPONSE_MODEL = "gen_ai.response.model"
-GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
-GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
-GEN_AI_INPUT_MESSAGES = "gen_ai.input.messages"
-GEN_AI_OUTPUT_MESSAGES = "gen_ai.output.messages"
-GEN_AI_SYSTEM_INSTRUCTIONS = "gen_ai.system_instructions"
-
 
 @dataclass(frozen=True, slots=True)
 class TelemetryConfig:
-    """Explicit telemetry settings (content capture defaults strictly OFF)."""
+    """Explicit telemetry settings for structlog and optional OTLP export."""
 
     service_name: str = "sourdough-server"
     instance_id: str = "default"
     otlp_endpoint: str | None = None
-    capture_content: bool = False
 
 
 def current_trace_id() -> str:

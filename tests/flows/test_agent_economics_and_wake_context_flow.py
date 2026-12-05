@@ -88,7 +88,7 @@ def test_layer1_cheatsheet_and_acp_max_turns() -> None:
         instance_id="inst-1",
         shift_id="sh-1",
         agent_id="ceo",
-        display_name="CEO",
+        name="CEO",
         fencing_token=1,
         adapter="acp",
         provider="openai_codex",

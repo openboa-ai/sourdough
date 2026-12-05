@@ -9,7 +9,6 @@ from typing import Any, Literal, Protocol
 from sourdough.foundation.contracts.sandbox import ExecRequest, RepoMountSpec, SandboxPolicy
 from sourdough.foundation.contracts.state_models import ShiftStatus
 
-SteerMode = Literal["follow_up", "interrupt_redirect"]
 ShiftKind = Literal["standard", "consolidation"]
 
 
@@ -66,7 +65,7 @@ class ShiftExecutionInput:
     instance_id: str
     shift_id: str
     agent_id: str
-    display_name: str
+    name: str
     fencing_token: int
     adapter: str
     provider: str
@@ -91,10 +90,6 @@ class ShiftExecutionInput:
     consolidation_outcomes_digest: bytes | None = None
     consolidation_feedback_digest: bytes | None = None
     max_turns: int = 0
-
-    @property
-    def name(self) -> str:
-        return self.display_name
 
 
 @dataclass(frozen=True, slots=True)

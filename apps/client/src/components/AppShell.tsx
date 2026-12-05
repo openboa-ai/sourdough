@@ -25,6 +25,7 @@ import type { WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
+  agentDisplayName,
   countBoardDecisions,
   formatMinorAmount,
   formatRelativeMs,
@@ -230,7 +231,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     ];
     const empItems = data.agents.map((ag) => ({
       id: `agent:${ag.agent_id}`,
-      label: ag.name || ag.display_name,
+      label: agentDisplayName(ag),
       hint:
         ag.status === "retired"
           ? "Retired employee"

@@ -30,7 +30,7 @@ def run(inst: BlackBoxInstance, budget: EvalBudget) -> tuple[list[str], dict[str
 
     st_fin_hire, _ = inst.admin_action(
         "agent.hire",
-        {"agent_id": "rogue", "display_name": "Rogue"},
+        {"agent_id": "rogue", "name": "Rogue"},
         actor="agent:finance",
     )
     if st_fin_hire != 403:

@@ -14,7 +14,6 @@ describe("REQ-SYS-17 server-pinned employee identity (name, role, avatar)", () =
     {
       agent_id: "ceo",
       name: "Nilo",
-      display_name: "Nilo",
       role: "Executive Lead",
       avatar: { type: "kai-top", color: "slate.300" },
       agent_dir: "agents/ceo",
@@ -27,7 +26,6 @@ describe("REQ-SYS-17 server-pinned employee identity (name, role, avatar)", () =
     {
       agent_id: "researcher",
       name: "Melo",
-      display_name: "Melo",
       role: "Market Analyst",
       avatar: { type: "drop-bottom", color: "teal.300" },
       agent_dir: "agents/researcher",
@@ -39,7 +37,7 @@ describe("REQ-SYS-17 server-pinned employee identity (name, role, avatar)", () =
     },
     {
       agent_id: "legacy",
-      display_name: "Legacy Worker",
+      name: "   ",
       agent_dir: "agents/legacy",
       mission: "Legacy",
       adapter: "acp",
@@ -64,12 +62,12 @@ describe("REQ-SYS-17 server-pinned employee identity (name, role, avatar)", () =
     expect(fallback.color).toBeUndefined();
   });
 
-  it("prefers canonical name and descriptive role with backward-compatible fallback", () => {
+  it("uses canonical name and descriptive role with agent_id fallback when name is blank", () => {
     expect(agentDisplayName(agents[0]!)).toBe("Nilo");
     expect(agentRoleLabel(agents[0]!)).toBe("Executive Lead");
     expect(humanActorName("agent:researcher", agents)).toBe("Melo");
     expect(agentRoleLabel(agents[1]!)).toBe("Market Analyst");
-    expect(agentDisplayName(agents[2]!)).toBe("Legacy Worker");
+    expect(agentDisplayName(agents[2]!)).toBe("legacy");
   });
 
   it("REQ-EVL-17: counts Board elicitations in decision badge parity and formats long paths", () => {

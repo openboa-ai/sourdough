@@ -941,7 +941,7 @@ def test_prereceive_blocks_nested_shared_paths_in_agent_dir(tmp_path: pathlib.Pa
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "alpha", "display_name": "Alpha"}]}},
+                json={"team": {"agents": [{"agent_id": "alpha", "name": "Alpha"}]}},
             )
         hook_env = {
             "SOURDOUGH_PUSH_AGENT_ID": "alpha",

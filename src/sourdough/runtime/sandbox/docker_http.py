@@ -162,17 +162,6 @@ class _HttpContainer:
             return exit_code, out[0] + out[1]
         return exit_code, out
 
-    def put_archive(self, path: str, data: bytes) -> bool:
-        with httpx.Client(base_url=self._base_url, timeout=30.0) as client:
-            resp = client.put(
-                f"/containers/{self.id}/archive",
-                params={"path": path},
-                content=data,
-                headers={"Content-Type": "application/x-tar"},
-            )
-            resp.raise_for_status()
-        return True
-
 
 class _HttpContainers:
     """Collection adapter matching docker-py .containers.{list,run,get}."""

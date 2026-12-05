@@ -107,13 +107,13 @@ assert handle.reused is False, "Expected fresh Plane 2 container"
 handle2 = rt.acquire(spec)
 assert handle2.reused is True and handle2.sandbox_id == handle.sandbox_id
 
-# Verify Layer 1 + prompt staging via put_archive is readable by non-root UID 1000 inside read-only container
+# Verify Layer 1 + prompt staging via write_file is readable by non-root UID 1000 inside read-only container
 adapter = AcpAdapter()
 shift = ShiftExecutionInput(
     instance_id=cfg.instance_id,
     shift_id="sh-live-canary",
     agent_id="ceo",
-    display_name="Executive Lead",
+    name="Executive Lead",
     fencing_token=1,
     adapter="acp",
     provider="openai_codex",
@@ -155,7 +155,7 @@ try:
 except OSError:
     pass
 
-# Layer 1 & prompt staged by put_archive MUST be readable by UID 1000
+# Layer 1 & prompt staged by write_file MUST be readable by UID 1000
 agents_md = open("/home/agent/.codex/AGENTS.md").read()
 assert "work.create" in agents_md
 prompt_md = open("/tmp/shift_prompt.md").read()
@@ -294,9 +294,9 @@ class _CanaryAdapter:
                 "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_KEY_0": f"http.{shift.repo_mount.proxy_url}.extraheader",
                 "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: Bearer {shift.shift_token}",
-                "GIT_AUTHOR_NAME": shift.display_name,
+                "GIT_AUTHOR_NAME": shift.name,
                 "GIT_AUTHOR_EMAIL": f"{shift.agent_id}@live-shift.sourdough",
-                "GIT_COMMITTER_NAME": shift.display_name,
+                "GIT_COMMITTER_NAME": shift.name,
                 "GIT_COMMITTER_EMAIL": f"{shift.agent_id}@live-shift.sourdough",
             },
             timeout_seconds=60.0,

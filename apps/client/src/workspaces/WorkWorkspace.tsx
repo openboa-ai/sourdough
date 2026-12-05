@@ -24,6 +24,7 @@ import { WorkDetailSheet } from "../components/WorkDetailSheet";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
+  agentDisplayName,
   avatarPropsForAgent,
   hasBoardOpenElicitation,
   humanActorName,
@@ -490,7 +491,7 @@ export function WorkWorkspace({
                     onValueChange={setAssigneeId}
                     options={activeAgents.map((ag) => ({
                       id: ag.agent_id,
-                      label: ag.display_name,
+                      label: agentDisplayName(ag),
                     }))}
                   />
                 </Stack>

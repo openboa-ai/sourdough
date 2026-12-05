@@ -27,7 +27,7 @@ def _shift() -> ShiftExecutionInput:
         instance_id="inst-a",
         shift_id="sh-runner-1",
         agent_id="ceo",
-        display_name="CEO",
+        name="CEO",
         fencing_token=2,
         adapter="acp",
         provider="openai_codex",

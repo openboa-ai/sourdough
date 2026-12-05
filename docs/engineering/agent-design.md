@@ -16,7 +16,7 @@ All five Track A design decisions (`ADR-17`..`ADR-21`) are locked prior to imple
 | **`ADR-18`** | Immutable Provider Identity, Unified ACP Single-Adapter Execution (`acpx --ttl 2` + drain per `ADR-45`, Zero Plane 2 MCP), Two-Line Session Lifecycle & Clean 3-Mode Steer | **LOCKED (Normative)** |
 | **`ADR-19`** | Git-Native File Memory (`/repo/agents/<id>/MEMORY.md` + `memory/YYYY-MM-DD.md` + `memory/<topic>.md`), Disabled Ephemeral CLI Memory & Guardrailed `Memory Consolidation` | **LOCKED (Normative)** |
 | **`ADR-20`** | Operational Hygiene (`NO_OP`, Intra-Shift Tool-Repeat Guard), Ephemeral Subagent vs. Company Delegation Layering & 4-Tier Self-Modification Safety | **LOCKED (Normative)** |
-| **`ADR-21`** | Role-Free Founding Team Starter Kit (Executive + Finance/Accounting Day-1 Separation of Duties, Starter Chart of Accounts & Channels) | **LOCKED (Normative)** |
+| **`ADR-21`** | Role-Free Founding Team Starter Kit (Executive + Finance/Accounting Day-1 Separation of Duties, Starter Chart of Accounts & Founding Policies) | **LOCKED (Normative)** |
 | **`ADR-35`..`ADR-37`, `ADR-40`** | Shift Lifecycle FSM, Taint Isolation, Boundary `ShiftReceipt` SSOT, Work-Scoped Sessions (`-s work-<id>`), Context-Pressure Rollover, Operational Turn Ceiling, Wired `Memory Consolidation` Flywheel & Unified Onboarding ([autonomous-runtime-architecture/spec.md](autonomous-runtime-architecture/spec.md)) | **LOCKED (Normative)** |
 | **`ADR-45`..`ADR-49`** | Self-Healing Execution Kernel (`acpx --ttl 2` + drain, `Init: True`/`tini`), Unified Company Events, Pure Cron Universal 2-Rhythm (`work-checkin` + `dreaming`), Structured Desk + 4 Prebuilt Shared Skills, 3-Stage Dreaming Engine, Redaction Gate, KV-Frozen Layer 1 Cheat-Sheet, Self-Contained Wake Context/Radar/Memory Hydration & Event-Class Adaptive Turn Limits ([runtime-and-agent-evolution/spec.md](runtime-and-agent-evolution/spec.md)) | **LOCKED (Normative)** |
 
@@ -33,8 +33,8 @@ All five Track A design decisions (`ADR-17`..`ADR-21`) are locked prior to imple
   1. **Layer 1 — Company/OS-Enforced Layer (Read-Only, Staged Outside `/repo` in Container Runtime Global/System Scope):**
      - Staged fresh per Shift by Plane 1 (`AgentRunner` + `AgentAdapter`) into the harness's native global/system paths outside `/repo`:
        - **Codex:** `~/.codex/AGENTS.md` + `~/.codex/skills/`
-       - **Claude:** `--append-system-prompt-file /tmp/sourdough/system.md` + `~/.claude/skills/`
-       - **Gemini:** `~/.gemini/GEMINI.md` + `~/.gemini/skills/` (with `settings.json` `"context": {"fileName": ["AGENTS.md"]}`)
+       - **Claude:** `--append-system-prompt` (inline Layer 1 prompt) + `~/.claude/skills/` (+ untracked `.claude/skills -> .agents/skills` symlinks excluded via `.git/info/exclude`)
+       - **Gemini:** `~/.gemini/GEMINI.md` + `~/.gemini/skills/` (with `settings.json` `"context": {"fileName": ["GEMINI.md", "AGENTS.md"]}`)
      - Contains strictly: (a) company security, honesty, `sd` CLI / `sourdough_client`, standard `git` branch rules, and `NO_OP` operating contract, (b) the employee's Control-Plane-governed official **Mission (`agents.mission`) & Active Capability Summary**, and (c) the 4 Layer 1 OS `SKILL.md` playbooks (`sourdough-core`, `sourdough-org`, `sourdough-finance`, `sourdough-connectors`, `ADR-23`).
      - Never committed to `/repo` Git and never writable by the employee.
   2. **Layer 2 — Single Company Git Repo (`/repo`, Native Up-Tree Discovery from `cwd = /repo/agents/<id>`):**
@@ -89,7 +89,7 @@ Plane 2 Container Runtime (Ephemeral per Sandbox — Never Committed to /repo Gi
   - *Piggybacking steer messages onto unrelated tool JSON responses* corrupts schemas, misses non-tool stretches, and leaves ambiguous `Inbox` acknowledgment state.
   - *Requiring persistent `stdin` streams or vendor-specific RPC servers* breaks uniform `no-stdin` cloud sandbox portability and fails on harnesses lacking headless live-steer support.
 - **Decision:** Lock four cohesive execution invariants:
-  1. **Immutable Provider Identity:** Every `agents` record binds immutable `(adapter, provider)` columns directly in DB at `agent.hire` time. `agent.update` MAY update `execution_profile_ref` (model version, `reasoning_effort`, billing tier, resource limits) strictly within the **same `(adapter, provider)`**; any cross-provider change MUST fail closed (`DomainRefused`) and be executed as `agent.update(retire)` + `agent.hire`.
+  1. **Immutable Provider Identity:** Every `agents` record binds immutable `(adapter, provider)` columns directly in DB at `agent.hire` time. `agent.update` MAY update `execution_profile_ref` (model version, `reasoning_effort`, billing tier, `context_window_tokens`, `sandbox_image`) strictly within the **same `(adapter, provider)`**; any cross-provider change MUST fail closed (`DomainRefused`) and be executed as `agent.update(retire)` + `agent.hire`.
   2. **Unified `AcpAdapter` via `acpx --ttl 2` (`src/sourdough/agent/adapters/acp.py`, `ADR-45`):**
      - Standardizes Phase 1 execution on **one** adapter driving `codex` (`@agentclientprotocol/codex-acp`), `claude` (`@agentclientprotocol/claude-agent-acp`), `gemini` (`gemini --acp`), and future ACP-compliant harnesses through identical `no-stdin` commands (`acpx --ttl 2 --format json <agent> ...`, `cwd = /repo/agents/<id>`, zero `--mcp-config`; actions execute via pre-installed `sd` CLI & stdlib `sourdough_client`, `ADR-23`, `ADR-45`).
      - **`--ttl 2` Lifetime & Drain Rule (`ADR-45`):** Because `acpx --ttl 0` keeps the queue owner alive forever, `AcpAdapter` invokes `acpx --ttl 2` (2-second idle shutdown) paired with a bounded shift-end queue drain (`build_drain_request`) before warm container reuse. The queue owner flushes its ACP session snapshot cleanly to `~/.acpx/sessions/` and exits with all child threads (zero `PidsLimit` exhaustion, zero zombie processes under `Init: True`/`tini`), ensuring every subsequent Shift launches with the freshly minted `ShiftToken` env while natively reusing the warm session ledger (`resume -> load -> fresh` automatic fallback).
@@ -104,7 +104,7 @@ Plane 2 Container Runtime (Ephemeral per Sandbox — Never Committed to /repo Gi
 | Mode | Trigger | Normative Behavior |
 |---|---|---|
 | **1. `Follow-up`** *(Default)* | Standard work entry or directive (`work.comment` or `board.steer` `follow_up`) while employee is mid-shift | Does **NOT** interrupt the active Shift. Enqueues into `Inbox` (Board directives carry `priority = 0`). Immediately after the active Shift finishes cleanly, the next Shift runs via warm ACP resume with the new input. |
-| **2. `Interrupt & Redirect`** *(Explicit Steer)* | Explicit operator steer (`POST /v1/admin/agents/{id}/steer`, `mode="interrupt_redirect"`) requiring immediate course correction | (1) Plane 1 issues cooperative `acpx <agent> cancel -s main` (`session/cancel`, escalating to `SIGINT` -> `SIGTERM` after grace window); (2) settles current Shift as `status = 'interrupted'` while preserving the Warm Sandbox working tree without pushing partial `agents/<id>/` edits; (3) immediately dispatches the next Shift with the `priority = 0` steer directive (`acpx` automatically executes `resume -> load -> fresh`, and any partial disk edits remain inspectable via `git diff`). |
+| **2. `Interrupt & Redirect`** *(Explicit Steer)* | Explicit operator steer (`POST /v1/admin/agents/{id}/steer`, `mode="interrupt_redirect"`) requiring immediate course correction | (1) Plane 1 issues cooperative `acpx <agent> cancel -s <scope>` (`session/cancel`, escalating to `SIGINT` -> `SIGTERM` after grace window); (2) settles current Shift as `status = 'interrupted'` while preserving the Warm Sandbox working tree without pushing partial `agents/<id>/` edits; (3) immediately dispatches the next Shift with the `priority = 0` steer directive (`acpx` automatically executes `resume -> load -> fresh`, and any partial disk edits remain inspectable via `git diff`). |
 | **3. `Emergency Pause`** *(Kill Switch)* | `Operational Pause` (`company:all`, `agent:<id>`, `connector:<name>`) | Synchronous `0ms` `ShiftToken` revocation + `ExecHandle.kill()` + dispatch halt until explicitly released. |
 
 - **Consequences & Trade-Offs:**
@@ -121,7 +121,7 @@ flowchart TB
   WARM -->|"No (Cold / Reset)"| FRESH["acpx --ttl 2 --format json\nsessions new -> prompt -s <scope>\n(Clean Fresh Context)"]
 
   BUSY -->|"Yes: Follow-up (Default)"| Q["Stay queued in Inbox (Board priority=0)\nRuns immediately after current Shift finishes"]
-  BUSY -->|"Yes: Interrupt & Redirect"| CANCEL["acpx cancel -s main (fallback SIGINT/SIGTERM)\nSettle Shift='interrupted' (keep Warm tree)\n-> Immediate next Shift with priority=0 steer"]
+  BUSY -->|"Yes: Interrupt & Redirect"| CANCEL["acpx cancel -s <scope> (fallback SIGINT/SIGTERM)\nSettle Shift='interrupted' (keep Warm tree)\n-> Immediate next Shift with priority=0 steer"]
   BUSY -->|"Yes: Emergency Pause"| PAUSE["0ms ShiftToken Revoke + ExecHandle.kill()\nHalt all dispatch until released"]
 ```
 
@@ -159,7 +159,7 @@ flowchart TB
 - **Objective:** Prevent runaway intra-shift token burn and unsafe company-wide self-modification using minimal, deterministic server controls—without adding fuzzy heuristics that false-positive on legitimate multi-shift work.
 - **Decision:**
   1. **Silent Exit (`NO_OP`):** When a shift (such as a periodic check) determines zero action is needed and leaves `/repo/agents/<id>/` clean (`git status --porcelain == ""`), Shift-end `git_sync.py` MUST skip creating empty commits and emit zero channel noise.
-  2. **Deterministic Intra-Shift Tool-Repeat Guard (`ActionGateway`):** Repeating the exact same `(action, canonical_args)` **`>= 3` consecutive times** within a single Shift MUST fail closed with `thrashing_detected`, instructing the employee to change strategy or escalate. *(Local shell/file loops are bounded by the external CLI's native loop detector and `shift_timeout_seconds`; cross-agent chat loops are bounded by `EventRouter` `loop_depth < 6`. Ambiguous cross-shift "no-progress" counters are intentionally omitted.)*
+  2. **Deterministic Intra-Shift Tool-Repeat Guard (`ActionGateway`):** Repeating the exact same `(action, canonical_args)` **`>= 3` consecutive times** within a single Shift MUST fail closed with `thrashing_detected`, instructing the employee to change strategy or escalate. *(Local shell/file loops are bounded by the external CLI's native loop detector and `shift_timeout_seconds`; cross-agent chat loops are bounded by `EventRouter` `loop_depth < max_loop_depth` (default `12`). Ambiguous cross-shift "no-progress" counters are intentionally omitted.)*
   3. **Ephemeral Subagents vs. Company Delegation:** External harnesses MAY spawn internal ephemeral subagents for context hygiene (e.g., parallel codebase search) strictly inside the employee's existing sandbox and `Permissions Boundary`. Any task requiring Separation of Duties, different permissions, or persistent multi-shift ownership MUST be delegated via company `work_items` or `agent.hire`.
   4. **Four-Tier Self-Modification Safety Model:**
 

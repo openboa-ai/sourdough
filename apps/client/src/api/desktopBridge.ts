@@ -11,7 +11,6 @@ interface NativeZeroBridge {
   credentials?: {
     get?: (options: { service: string; account: string }) => Promise<string | null>;
     set?: (options: { service: string; account: string; secret: string }) => Promise<boolean>;
-    delete?: (options: { service: string; account: string }) => Promise<boolean>;
   };
 }
 
@@ -19,10 +18,6 @@ function getZero(): NativeZeroBridge | null {
   if (typeof window === "undefined") return null;
   const candidate = (window as unknown as { zero?: NativeZeroBridge }).zero;
   return candidate && typeof candidate === "object" ? candidate : null;
-}
-
-export function hasDesktopBridge(): boolean {
-  return getZero() !== null;
 }
 
 export async function readDesktopToken(instanceId: string): Promise<string | null> {
@@ -49,19 +44,6 @@ export async function saveDesktopToken(instanceId: string, secret: string): Prom
     });
   } catch {
     // Non-fatal fallback: keep token in process memory only.
-  }
-}
-
-export async function deleteDesktopToken(instanceId: string): Promise<void> {
-  const zero = getZero();
-  if (!zero?.credentials?.delete || !instanceId) return;
-  try {
-    await zero.credentials.delete({
-      service: DESKTOP_KEYCHAIN_SERVICE,
-      account: instanceId,
-    });
-  } catch {
-    // Best-effort cleanup.
   }
 }
 

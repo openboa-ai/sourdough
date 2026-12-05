@@ -607,7 +607,7 @@ async def test_shift_work_attribution_board_elicitation_and_briefings_loop(
         with TestClient(rt.server.admin_app, base_url="http://127.0.0.1:8080") as client:
             client.post(
                 "/v1/admin/bootstrap",
-                json={"team": {"agents": [{"agent_id": "ceo", "display_name": "CEO"}]}},
+                json={"team": {"agents": [{"agent_id": "ceo", "name": "CEO"}]}},
             )
             w = client.post(
                 "/v1/admin/actions/call",

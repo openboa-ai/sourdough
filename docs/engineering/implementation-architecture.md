@@ -24,37 +24,64 @@ sourdough/
 │   │   │   ├── sandbox.py                # Port 1: SandboxRuntime (7 compute-only methods), SandboxSpec, explicit-argv no-stdin ExecRequest
 │   │   │   ├── repos.py                  # Port 2: RepoStore (single-repo LocalGit default | GitHub swappable; zero host-path fields in RepoMountSpec)
 │   │   │   ├── state.py                  # Port 3: UnitOfWork composing bounded-context Stores (AgentStore, PolicyStore, SchedulerStore, CollabStore, ConnectorStore, AuditStore, LedgerStore, BoardStateStore)
+│   │   │   ├── state_models.py           # Canonical StateStore record DTOs and input models
 │   │   │   ├── secrets.py                # Port 4: SecretStore (pure secret CRUD/resolve) & MaskedSecret
 │   │   │   ├── events.py                 # Port 5: EventTransport & EventEnvelope (dot-delimited topics, dedupe_key)
 │   │   │   ├── execution.py              # ShiftRunner, AgentAdapter, SessionStore (closes company/ ⊥ agent/ DIP)
 │   │   │   ├── admin.py                  # Frozen :8080 Admin response DTOs (REQ-REF-13)
 │   │   │   ├── proxy.py                  # ActionDispatcher, PauseGuard, UsageSink, WebhookIngress, AdminHandler (closes runtime/proxy/ ⊥ company/ DIP)
-│   │   │   └── connector.py              # ConnectorAdapter, HttpClient (SSRF-enforced), AuthContext, OAuthConfig, NormalizedInboundEvent, ConnectorViewSpec
+│   │   │   ├── connector.py              # ConnectorAdapter, HttpClient (SSRF-enforced), AuthContext, OAuthConfig, NormalizedInboundEvent, ConnectorViewSpec
+│   │   │   └── types.py                  # Canonical AGENT_ID_PATTERN / AGENT_ID_RE identifier validation
 │   │   ├── config.py                     # RuntimeConfig (Pydantic v2 extra="forbid", single repo block, base_hash CAS, RFC 7396 Merge Patch, llm.rate_cards, sandbox_proxy, admin_ingress)
+│   │   ├── config_patch.py               # RFC 7396 JSON Merge Patch & replace_paths guard helpers
 │   │   ├── errors.py                     # Typed SourdoughError domain exception hierarchy & 11 canonical action error codes
 │   │   ├── inbox_payload.py              # Canonical Tier 0 inbox payload envelope codec & bucket classifier (REQ-REF-13)
 │   │   ├── work_branches.py              # Canonical Tier 0 work/* branch-link & directional alias normalizer (REQ-REF-13)
 │   │   ├── scrubbing.py                  # Shared secret redaction processor (scrub_text / scrub_value — decoupled from SecretStore backends)
 │   │   ├── telemetry.py                  # OpenTelemetry API/SDK (OTLP + gen_ai.* SemConv) & structlog JSON bootstrap wired to scrubbing.py
+│   │   ├── topics.py                     # Dot-delimited topic matcher & wildcard validator
 │   │   └── storage/                      # Port 3 Impl: SQLAlchemy 2.0 Core + Alembic migrations (19 Core tables; SQLite WAL | PostgreSQL; WriterLease flock)
 │   ├── sdk/                              # Plane 2 Agent-Native Toolkit (stdlib-only; zero Plane 1/DB imports; installed inside sourdough-agent OCI image)
 │   │   ├── cli.py                        # `sd` binary (`sd actions`, `sd describe`, `sd call --json|--file|--stdin --dry-run --fields`; pure JSON stdout)
-│   │   └── client.py                     # `sourdough_client` (~50-line stdlib HTTP client for Native Python Code Mode)
+│   │   ├── client.py                     # `sourdough_client` (~50-line stdlib HTTP client for Native Python Code Mode)
+│   │   └── verify.py                     # `sd verify` deterministic Plane 2 `.sourdough/checks.json` check runner (`shell=False`, 16 KiB cap)
 │   ├── runtime/                          # Tier 1A: Pluggable Infrastructure Drivers + Dual-Listener Proxy (imports foundation/ ONLY)
-│   │   ├── sandbox/                      # Port 1 Impl: openshell.py (default), docker.py (restricted socket proxy), registry.py (fail-closed)
-│   │   ├── repos/                        # Port 2 Impl: local_git.py (default bare repo + pre-receive hook), github.py (shared bare mirror + githubkit PRs), git_sync.py (pull + Shift-end safety net), registry.py
+│   │   ├── sandbox/                      # Port 1 Impl: openshell.py (default), docker.py (restricted socket proxy), docker_exec.py, docker_http.py, registry.py (fail-closed)
+│   │   │   ├── openshell.py
+│   │   │   ├── docker.py
+│   │   │   ├── docker_exec.py
+│   │   │   ├── docker_http.py
+│   │   │   └── registry.py
+│   │   ├── repos/                        # Port 2 Impl: local_git.py, github.py, branches.py, git_sync.py, git_reconcile.py, pre_receive.py, skill_gate.py, registry.py
+│   │   │   ├── local_git.py
+│   │   │   ├── github.py
+│   │   │   ├── branches.py
+│   │   │   ├── git_sync.py
+│   │   │   ├── git_reconcile.py
+│   │   │   ├── pre_receive.py
+│   │   │   ├── skill_gate.py
+│   │   │   └── registry.py
 │   │   ├── secrets/                      # Port 4 Impl: file.py (/run/secrets/*), env.py, keychain.py (scoped), registry.py
 │   │   ├── events/                       # Port 5 Impl: sql.py (transport-private event_stream), nats.py (nats-py + event_outbox relay), registry.py
 │   │   └── proxy/                        # Dual-Listener Control Plane Proxy (Starlette + uvicorn + httpx — NOT a driver port)
 │   │       ├── server.py                 # Dual ASGI entrypoints (:8000 sandbox_proxy on internal net | :8080 admin_ingress on egress net, RFC 9457, SSE)
 │   │       ├── tokens.py                 # In-memory ShiftTokenRegistry (CSPRNG 256-bit, SHA-256 digests, instant revoke)
 │   │       ├── actions.py                # Stateless :8000 JSON Action routes (GET /v1/actions, GET /v1/actions/{action}, POST /v1/actions/call)
+│   │       ├── body.py                   # Bounded HTTP body reader & dataclass_to_json_response serializer
 │   │       ├── llm.py                    # Per-provider transparent LLM Proxy (header normalization, API key / lock-serialized OAuth refresh, shift usage sink)
-│   │       └── git.py                    # Single-Repo Git Proxy (/v1/git/repo.git/*): ShiftToken auth, native pre-receive path/size gate, SecretStore upstream auth
+│   │       ├── llm_codec.py              # LLM proxy header normalization & token extraction codecs
+│   │       ├── llm_usage.py              # Shift LLM usage & peak_context_tokens accumulator
+│   │       ├── git.py                    # Single-Repo Git Proxy (/v1/git/repo.git/*): ShiftToken auth, native pre-receive path/size gate, SecretStore upstream auth
+│   │       ├── admin.py                  # :8080 Admin API core routes (/v1/admin/status, config, bootstrap, export, actions/call, SSE)
+│   │       ├── admin_audit.py            # :8080 /v1/admin/{audit,outbox,ledger,usage,repos} routes
+│   │       ├── admin_connectors.py       # :8080 /v1/admin/connectors*, /v1/webhooks/*, /v1/connectors/*/views/* routes
+│   │       ├── admin_production.py       # :8080 /v1/admin/{overview,digest,board/ack,briefings,inbox,shifts,work/approve} routes
+│   │       └── admin_security.py         # :8080 CORS, bearer token auth & AdminActorGuardMiddleware
 │   ├── agent/                            # Tier 1B: Shift Execution & Adapters (imports foundation/ ONLY; zero DB or SecretStore imports)
 │   │   ├── state_dir.py                  # AgentStateDir layout & Layer 1 global/system + 4 SKILL.md staging builders (outside /repo Git)
 │   │   ├── sessions.py                   # Canonical JSONL SessionStore under <data_dir>/state/agents/<id>/sessions/
 │   │   ├── consolidation.py              # Guardrailed Memory Consolidation (idle skip, 200-line/16KiB cap, >50% anti-wipeout guard)
+│   │   ├── receipt.py                    # Boundary ACP NDJSON parser & ShiftReceipt builder (ParsedAgentOutput, parse_acp_ndjson)
 │   │   ├── runner.py                     # ShiftRunner impl orchestrating SandboxRuntime, RepoStore, git_sync, & AgentAdapter (3-mode Steer)
 │   │   └── adapters/                     # Unified AcpAdapter (acp.py via acpx --ttl 2 + drain, zero --mcp-config, for codex/claude/gemini) + extensible AgentAdapter Protocol
 │   ├── company/                          # Tier 1C: Core Company OS (1 Instance = 1 Company; imports foundation/ + croniter ONLY)
@@ -67,14 +94,26 @@ sourdough/
 │   │   ├── gateway.py                    # ActionGateway (ActionDispatcher impl: Pause -> Policy -> Tool-Repeat Guard -> 25 Core actions or ConnectorService, fuzzy hints)
 │   │   ├── handlers/                     # Focused domain action handler modules (25 workflow-consolidated actions; zero monolithic god-files)
 │   │   ├── connectors/                   # ConnectorService (atomic resolve-and-pin SSRF HttpClient, OAuth 2.1, connector_outbox + request_hash, webhooks, bounded LRU+TTL Read-Through cache, untrusted_external framing)
+│   │   ├── context_vm.py                 # Work-scoped session lifecycle & context-pressure rollover tracker
+│   │   ├── dispatch_consolidation.py     # Effectful consolidation digest/outcome/feedback loader & cursor advancer
+│   │   ├── dispatch_inputs.py            # Pure shift input & consolidation threshold builders
 │   │   ├── dispatcher.py                 # Async shift dispatcher invoking ShiftRunner Protocol + Startup Reconciliation
+│   │   ├── identity_catalog.py           # Neutral 15-family x 26-color employee identity allocator (backed by identity_catalog_data.json)
+│   │   ├── loop.py                       # ControlPlaneOrchestrator async run loop & periodic watchdog/reclaim sweeps
+│   │   ├── wake_context.py               # Bounded <= 12 KiB State-Carrying Wake Context & Company Actionable Radar builder
+│   │   ├── watchdog.py                   # Periodic $0 read-only HealthWatchdog emitting deduplicated company.health_alert events
 │   │   ├── collab/                       # Work-Centric Collaboration Layer (work_items, work_entries, work_relations, elicitation, outcomes, PublishCoordinator)
 │   │   ├── ledger/                       # Corporate General Ledger & AI Usage (ledger_accounts, ledger_transactions, ledger_entries, usage_records, settlement schema)
 │   │   └── admin/                        # AdminHandler impl (RFC 9457, SSE stream, bootstrap/export, config.get/patch, Board action reuse, projections)
-│   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations (mcp.py [extra mcp, SHA-256 pinning], http_webhook.py [lean <=150 LOC], custom adapters)
+│   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations
+│   │   ├── mcp.py                        # McpConnectorAdapter (optional mcp extra, SHA-256 schema pinning)
+│   │   ├── http_webhook.py               # Lean <= 150-LOC generic REST & signed webhook adapter
+│   │   ├── webhook_verify.py             # Shared raw-body HMAC & replay-window verification helpers
+│   │   └── registry.py                   # Built-in & entry_points("sourdough.connectors") adapter registry
 │   └── server.py / server_wiring.py / cli.py # Tier 2: Single Composition Root (server.py + server_wiring.py) & thin operator CLI (cli.py talking strictly to :8080 / control.sock)
 ├── templates/founding/                   # External Role-Free Day-0 Starter Bundle (team.yaml + starter CHARTER/AGENTS/agents/{ceo,finance}; never duplicated in live /repo)
 ├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; external widgets under src/external/)
+├── apps/desktop/                         # Attach-First Native SDK Zig WebView host (app.zon, build.zig, src/main.zig, src/watcher.zig)
 ├── tests/
 │   ├── fakes/                            # Test-only doubles (FakeSandboxRuntime, FakeEventTransport, fake SDK clients — MUST NOT be imported by src/)
 │   ├── contracts/                        # Shared Contract Test Suites for all 5 Ports + ConnectorAdapter (StateStore, SecretStore, SandboxRuntime, RepoStore, EventTransport, ConnectorAdapter)

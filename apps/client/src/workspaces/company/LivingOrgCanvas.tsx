@@ -24,7 +24,7 @@ import {
   isInternalPeerReview,
 } from "../../state/format";
 
-export interface LivingOrgCanvasProps {
+interface LivingOrgCanvasProps {
   runningAgentIds: Set<string>;
   pendingApprovalsCount: number;
   totalExceptions: number;
@@ -79,7 +79,7 @@ export function LivingOrgCanvas({
       );
       if (activeItem && ag.agent_id !== ceoAgent?.agent_id && ceoAgent) {
         map.set(ag.agent_id, {
-          label: `Assigned ← ${ceoAgent.display_name}`,
+          label: `Assigned ← ${agentDisplayName(ceoAgent)}`,
           counterpartId: ceoAgent.agent_id,
           active: false,
         });
@@ -370,7 +370,7 @@ export function LivingOrgCanvas({
                             data-state={m.presenceState}
                             aria-hidden="true"
                           />
-                          <span>{ag.display_name}</span>
+                          <span>{agentDisplayName(ag)}</span>
                         </button>
                       );
                     })}
@@ -393,7 +393,7 @@ export function LivingOrgCanvas({
                   emphasis="quiet"
                   onClick={() => openEmployeeDesk(ag.agent_id)}
                 >
-                  {ag.display_name} (Retired)
+                  {agentDisplayName(ag)} (Retired)
                 </Button>
               ))}
             </Inline>

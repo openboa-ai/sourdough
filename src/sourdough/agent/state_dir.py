@@ -32,7 +32,7 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
     role_line = f"- Role: `{shift.role}`\n" if shift.role.strip() else ""
     text = (
         "# Sourdough Operating Contract (Layer 1 — Read-Only)\n\n"
-        f"- Employee ID: `{shift.agent_id}` (`{shift.display_name}`)\n"
+        f"- Employee ID: `{shift.agent_id}` (`{shift.name}`)\n"
         f"{role_line}"
         f"- Personal Directory: `/repo/{shift.repo_mount.agent_dir}` "
         "(100% employee-owned R/W via standard `git`)\n"

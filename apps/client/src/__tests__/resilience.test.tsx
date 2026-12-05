@@ -372,7 +372,7 @@ function makeResilientSeedFetch(state: {
             agents: [
               {
                 agent_id: "ceo",
-                display_name: "Executive Lead",
+                name: "Executive Lead",
                 agent_dir: "agents/ceo",
                 mission: "Deliver CHARTER.md objectives",
                 adapter: "acp",

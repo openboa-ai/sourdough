@@ -93,11 +93,6 @@ class AdminEventHub:
                 queue.get_nowait()
             queue.put_nowait(event)
 
-    def replay_since(self, last_event_id: str | None) -> list[AdminSseEvent]:
-        """Return buffered events strictly after last_event_id if present in the ring."""
-        events, _ = self.replay_with_gap(last_event_id)
-        return events
-
     def replay_with_gap(self, last_event_id: str | None) -> tuple[list[AdminSseEvent], bool]:
         """Return (replayed_events, has_gap) when last_event_id was evicted or server restarted."""
         if not last_event_id:

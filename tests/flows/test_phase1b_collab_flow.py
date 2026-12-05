@@ -37,7 +37,7 @@ def _setup_board_agents(admin: TestClient) -> None:
                 "action": "agent.hire",
                 "args": {
                     "agent_id": aid,
-                    "display_name": name,
+                    "name": name,
                     "mission": f"Mission for {aid}",
                     "grant_policy_ids": [pid],
                 },

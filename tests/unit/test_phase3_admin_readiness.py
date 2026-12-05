@@ -311,8 +311,11 @@ def test_admin_event_hub_single_consumer_replay_scrubbing_and_heartbeat() -> Non
             )
             await asyncio.sleep(0.05)
 
-            assert [ev.event_id for ev in hub.replay_since("ev-1")] == ["ev-2"]
-            assert hub.replay_since(None) == []
+            replayed, has_gap = hub.replay_with_gap("ev-1")
+            assert [ev.event_id for ev in replayed] == ["ev-2"]
+            assert has_gap is False
+            assert hub.replay_with_gap(None) == ([], False)
+            assert hub.replay_with_gap("ev-missing") == ([], True)
 
             slow_iter = hub.subscribe(last_event_id="ev-1").__aiter__()
             first = await asyncio.wait_for(slow_iter.__anext__(), timeout=1.0)

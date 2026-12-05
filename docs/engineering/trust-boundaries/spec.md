@@ -21,7 +21,7 @@ This specification locks the architectural boundaries, typing invariants, failur
 - `typed_action()` MUST derive `ActionDescriptor.input_schema` directly via `model_cls.model_json_schema()`, validate `req.args` via `model_cls.model_validate()`, and translate `pydantic.ValidationError` into `ValidationFailedError` (`422`) with a self-correcting `sd describe <action>` hint while allowing explicit domain exceptions (such as `DomainRefused` on immutable agent identity fields) to propagate unchanged.
 - All boolean action fields MUST use `StrictBool` and all integer action fields MUST use `StrictInt`, so `"false"` is rejected with `422 ValidationFailedError` rather than coerced to `True`.
 - The following 8 drifts and silent fallthroughs MUST be resolved identically in schema and runtime:
-  1. `agent.update`: canonical `mode: Literal["update", "retire"] = "update"`, rejecting immutable identity keys (`name`, `display_name`, `avatar`, `avatar_type`, `avatar_color`) with `DomainRefused`.
+  1. `agent.update`: canonical `mode: Literal["update", "retire"] = "update"`, rejecting immutable identity keys (`name`, `avatar`, `avatar_type`, `avatar_color`) with `DomainRefused`.
   2. `timer.set`: canonical `mode: Literal["once", "recurring", "cancel"]`, `interval_ns`, requiring `timer_id` on `cancel` and `label` on `once`/`recurring`.
   3. `timer.list`: honors `status: Literal["active", "done", "cancelled"] = "active"`.
   4. `ledger.accounts`: strict `mode: Literal["list", "create"] = "list"` plus `owner_id`, requiring `code`/`name`/`account_type` on `create`.

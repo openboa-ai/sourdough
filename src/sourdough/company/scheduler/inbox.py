@@ -130,35 +130,6 @@ class InboxCoordinator:
             uow.commit()
             return True, settled
 
-    def settle(
-        self,
-        *,
-        agent_id: str,
-        shift_id: str,
-        fencing_token: int,
-        shift_status: ShiftStatus,
-        final_inbox_state: Literal["done", "queued", "dead_letter"],
-    ) -> int:
-        """Settle a shift strictly if its fencing_token still matches; raise ShiftFencedError."""
-        now_ns = self._clock.now_ns()
-        ok, settled = self.try_settle(
-            ShiftSettlementRequest(
-                agent_id=agent_id,
-                shift_id=shift_id,
-                fencing_token=fencing_token,
-                shift_status=shift_status,
-                final_inbox_state=final_inbox_state,
-                finished_at_ns=now_ns,
-                next_attempt_at_ns=now_ns,
-            )
-        )
-        if not ok:
-            raise ShiftFencedError(
-                f"Stale fencing_token={fencing_token} cannot settle shift '{shift_id}'.",
-                hint="Shift lease was superseded; stale settlement rejected.",
-            )
-        return settled
-
     def reclaim_expired(
         self,
         *,

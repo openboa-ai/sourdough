@@ -17,7 +17,7 @@ All changes to `main` go through a squash PR with resolved review conversations.
 
 - **Contribution names:** Enforces Conventional Commits 1.0 branch and PR title rules.
 - **Repository hygiene:** Runs `actionlint`, `git diff --check`, and `gitleaks` over reachable history and working tree. If a real credential is exposed, revoke it immediately and report via [SECURITY.md](SECURITY.md).
-- **Product checks & mechanical gates ([Code Standards §2](docs/engineering/code-standards.md#2-mechanical-ci-enforcement-four-practical-gates)):** Code PRs run on `ubuntu-24.04` executing `ruff format --check`, `ruff check`, strict static typing (`ty` / `basedpyright`), AST package-boundary checks (`tests/unit/test_architecture.py`), and `pytest` unit, Port/Adapter contract, and `Hypothesis` invariant suites.
+- **Product checks & mechanical gates ([Code Standards §2](docs/engineering/code-standards.md#2-mechanical-ci-enforcement-four-practical-gates)):** Code PRs run on `ubuntu-24.04` executing `ruff format --check`, `ruff check`, strict static typing (`mypy --strict`), AST package-boundary checks (`tests/unit/test_architecture.py`), and `pytest` unit, Port/Adapter contract, and `Hypothesis` invariant suites.
 
 ## Running Checks Locally
 
@@ -25,6 +25,7 @@ All changes to `main` go through a squash PR with resolved review conversations.
 git diff --check origin/main...HEAD
 python -m ruff format --check src tests
 python -m ruff check src tests
+python -m mypy --strict src tests
 python -m pytest tests/unit tests/contracts
 ```
 

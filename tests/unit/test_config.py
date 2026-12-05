@@ -8,8 +8,6 @@ import stat
 import pytest
 
 from sourdough.foundation.config import (
-    BackendHealthEntry,
-    BackendHealthReport,
     ConfigManager,
     RuntimeConfig,
 )
@@ -22,15 +20,11 @@ def test_config_get_returns_schema_hash_and_env_overrides(tmp_path: pathlib.Path
         tmp_path / "config.json",
         environ={"SOURDOUGH_INSTANCE_ID": "override-inst"},
     )
-    health = BackendHealthReport(
-        entries={"sandbox": BackendHealthEntry(backend="docker", available=True)}
-    )
-    snap = mgr.get(backend_health=health)
+    snap = mgr.get()
     assert snap.config.instance_id == "override-inst"
     assert snap.env_overrides == {"instance_id": "override-inst"}
     assert len(snap.base_hash) == 64
     assert "properties" in snap.json_schema
-    assert snap.backend_health == health
 
 
 def test_config_patch_enforces_cas_and_rfc7396_array_shrink_guard(

@@ -73,7 +73,7 @@ export interface CompanyDataState {
   pulseEvents: SsePulseEvent[];
 }
 
-export const EMPTY_COMPANY_DATA: CompanyDataState = {
+const EMPTY_COMPANY_DATA: CompanyDataState = {
   status: null,
   overview: null,
   digest: null,
@@ -158,7 +158,7 @@ export interface SnapshotSyncCallbacks {
   onCompanyMetadata: (baseUrl: string, companyName: string, instanceId: string) => void;
 }
 
-export interface SnapshotContextValue {
+interface SnapshotContextValue {
   data: CompanyDataState;
   loadingData: boolean;
   lastSyncedAt: number | null;
@@ -175,7 +175,6 @@ export interface SnapshotContextValue {
   appendPulseEvent: (ev: SsePulseEvent) => void;
   resetSnapshot: () => void;
   invalidatePendingFetches: () => void;
-  setSyncError: (err: string | null) => void;
 }
 
 const SnapshotContext = createContext<SnapshotContextValue | null>(null);
@@ -911,7 +910,6 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
       appendPulseEvent,
       resetSnapshot,
       invalidatePendingFetches,
-      setSyncError,
     }),
     [
       data,
