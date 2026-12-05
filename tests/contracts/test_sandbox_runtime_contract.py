@@ -248,6 +248,28 @@ def test_docker_sandbox_reconcile_seeds_idle_in_use_guard_and_retry_on_remove_er
     assert preserved.removed is True
 
 
+def test_docker_sweep_idle_client_failure_preserves_tracking() -> None:
+    """REQ-REF-03: Transient _client() failure during sweep_idle preserves _idle_since."""
+    recovered = _FakeContainer("cid-recover", {"sourdough.instance_id": "inst-a"})
+    cli2 = _FakeDockerClient({})
+    cli2.containers.items.append(recovered)
+    rt2: Any = DockerSandboxRuntime(socket_proxy_url="http://docker-proxy:2375", client=cli2)
+    rt2._idle_since["cid-recover"] = (0.0, 10)
+    orig_client = rt2._client
+
+    def _boom() -> Any:
+        raise RuntimeError("socket proxy temporarily down")
+
+    rt2._client = _boom
+    with pytest.raises(RuntimeError, match="socket proxy"):
+        rt2.sweep_idle(now_monotonic=100.0)
+    assert "cid-recover" in rt2._idle_since
+    assert "cid-recover" not in rt2._sweeping
+    rt2._client = orig_client
+    assert rt2.sweep_idle(now_monotonic=100.0) == 1
+    assert recovered.removed is True
+
+
 def test_docker_exec_handle_sets_transport_error_on_api_failure() -> None:
     """REQ-REF-04: DockerExecHandle distinguishes daemon transport failure from agent exit."""
 

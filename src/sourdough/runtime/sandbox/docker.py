@@ -234,10 +234,13 @@ class DockerSandboxRuntime:
             if not destroy:
                 self._idle_since[cid] = (time.monotonic(), idle_s)
                 return
+            self._idle_since[cid] = (0.0, max(1, idle_s))
+        cli = self._client()
+        with self._idle_lock:
             self._idle_since.pop(cid, None)
             self._sweeping.add(cid)
         self._remove_tracked(
-            self._client(),
+            cli,
             cid,
             fallback_at=0.0,
             timeout_s=idle_s,
@@ -247,6 +250,17 @@ class DockerSandboxRuntime:
     def sweep_idle(self, *, now_monotonic: float | None = None) -> int:
         """Destroy warm sandboxes that have exceeded their configured idle_timeout_seconds."""
         now = time.monotonic() if now_monotonic is None else now_monotonic
+        with self._idle_lock:
+            has_expired = any(
+                cid not in self._in_use
+                and cid not in self._sweeping
+                and timeout_s > 0
+                and (now - released_at) >= timeout_s
+                for cid, (released_at, timeout_s) in self._idle_since.items()
+            )
+        if not has_expired:
+            return 0
+        cli = self._client()
         expired: list[tuple[str, float, int]] = []
         with self._idle_lock:
             for cid, (released_at, timeout_s) in list(self._idle_since.items()):
@@ -256,9 +270,6 @@ class DockerSandboxRuntime:
                     expired.append((cid, released_at, timeout_s))
                     self._idle_since.pop(cid, None)
                     self._sweeping.add(cid)
-        if not expired:
-            return 0
-        cli = self._client()
         return sum(
             1
             for cid, released_at, timeout_s in expired

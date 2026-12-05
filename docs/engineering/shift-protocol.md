@@ -62,12 +62,12 @@ Phase 1 standardizes execution on **one unified `AcpAdapter`** (`src/sourdough/a
 
 ## 4. Crash Recovery & Startup Reconciliation
 
-Upon Control Plane restart following an abrupt failure (`SPEC.md §9.2`):
+Upon Control Plane restart following an abrupt failure (`SPEC.md §9.2`, `structural-refactoring/spec.md`):
 
 1. The in-memory `ShiftTokenRegistry` initializes empty, immediately invalidating 100% of pre-crash `ShiftToken`s (`HTTP 401`).
-2. `reclaim_expired_shifts()` increments `fencing_token` and transitions expired `inbox` leases back to queued state (also executed periodically by `ControlPlaneOrchestrator` alongside `idle_timeout_seconds` warm sandbox sweeps, `ADR-45`).
+2. `ControlPlaneOrchestrator.startup_reconcile()` invokes `reclaim_expired_shifts(reclaim_all_running=True)` in a bounded loop before serving traffic, immediately reclaiming **every** pre-crash `running` shift (including unexpired future leases and orphaned `shifts.status = 'running'` rows without live inbox rows), incrementing `fencing_token`, destroying each affected agent's warm sandbox via `destroy_agent_sandbox()` so pre-crash execs cannot linger, and requeuing or per-item dead-lettering inbox items at `attempt_count >= MAX_INBOX_ATTEMPTS` (during steady-state operation, periodic `reclaim_expired_shifts()` recovers expired leases and revokes their `ShiftToken`s alongside `idle_timeout_seconds` warm sandbox sweeps, `ADR-45`).
 3. Unreconciled `connector_outbox` rows in `dispatching`/`outcome_unknown` schedule query-first `ConnectorAdapter.reconcile(idempotency_key)` before any retry (and any linked `pending` `ledger_transactions` MUST NOT auto-void while `outcome_unknown`).
-4. `SandboxRuntime.reconcile_instance(instance_id)` enumerates exclusively sandboxes labeled with this instance's `sourdough.instance_id`, cancels orphaned executions from dead `shift_id`s, deletes leaked ephemeral sandboxes, and preserves healthy persistent sandboxes for reuse without touching sibling instances.
+4. `SandboxRuntime.reconcile_instance(instance_id)` enumerates exclusively sandboxes labeled with this instance's `sourdough.instance_id`, deletes leaked/stopped or crashed ephemeral sandboxes, seeds idle-timeout tracking (`_idle_since`) for surviving healthy warm sandboxes of idle agents, and leaves sibling instances untouched.
 
 ---
 
