@@ -137,7 +137,11 @@ async def _agent_hire(
 
 
 async def _agent_update(
-    req: ActionCallRequest, *, agents: AgentService, transport: EventTransport | None
+    req: ActionCallRequest,
+    *,
+    state: StateStore,
+    agents: AgentService,
+    transport: EventTransport | None,
 ) -> Mapping[str, Any]:
     aid = require_str(req.args, "agent_id")
     mode = optional_str(req.args, "mode") or "update"
@@ -153,6 +157,17 @@ async def _agent_update(
     if mode == "retire":
         reason = optional_str(req.args, "reason") or ""
         retired = agents.retire(aid, actor_id=req.actor_id, reason=reason)
+        with state.begin_read() as ro:
+            orphaned_ids = [
+                w.work_id
+                for w in ro.collab.list_work_items(assignee_id=retired.agent_id, limit=200)
+                if w.status in {"open", "in_progress", "needs_input", "blocked", "in_review"}
+            ]
+            ceo = ro.agents.get("ceo")
+            ceo_active = ceo is not None and ceo.status == "active"
+        retire_targets: tuple[str, ...] = (
+            ("ceo",) if orphaned_ids and retired.agent_id != "ceo" and ceo_active else ()
+        )
         await _emit_agent_event(
             transport,
             topic="agent.retired",
@@ -162,12 +177,15 @@ async def _agent_update(
                 "agent_id": retired.agent_id,
                 "reason": reason,
                 "fencing_token": retired.fencing_token,
+                "orphaned_work_ids": orphaned_ids,
             },
+            target_ids=retire_targets,
         )
         return {
             "agent_id": retired.agent_id,
             "status": retired.status,
             "fencing_token": retired.fencing_token,
+            "orphaned_work_ids": orphaned_ids,
         }
     mission = optional_str(req.args, "mission")
     role = optional_str(req.args, "role")
@@ -237,7 +255,9 @@ def build_governance_actions(
                 mutating=True,
                 supports_dry_run=True,
             ),
-            handler=functools.partial(_agent_update, agents=agents, transport=transport),
+            handler=functools.partial(
+                _agent_update, state=state, agents=agents, transport=transport
+            ),
         ),
         *build_policy_actions(
             state=state, policies=policies, transport=transport, clk=clk, idg=idg

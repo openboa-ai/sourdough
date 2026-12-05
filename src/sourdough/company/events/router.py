@@ -129,6 +129,9 @@ def _priority_for_topic(topic: str, *, actor_id: str | None = None) -> int:
             "work.changes",
             "work.input_",
             "work.triaged_in",
+            "work.ready_unassigned",
+            "work.unblocked",
+            "work.cancelled",
             "work.children_completed",
             "board.escalation",
         )

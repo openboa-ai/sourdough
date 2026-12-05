@@ -7,7 +7,7 @@ import contextlib
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal
 
 from sourdough.company.context_vm import (
     SessionDecision,
@@ -16,27 +16,27 @@ from sourdough.company.context_vm import (
     resolve_session_scope,
 )
 from sourdough.company.dispatch_inputs import (
+    DispatcherHooks,
+    DispatchOutcome,
     ShiftBuildParams,
+    ShiftTokenMinter,
     build_shift_input,
     classify_shift_exception,
-    load_agent_consolidation_outcomes,
+    plan_agent_consolidation,
     resolve_execution_profile,
     retry_backoff_seconds,
 )
 from sourdough.company.events.causal import extract_batch_causal_context
 from sourdough.company.wake_context import build_wake_context_md
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
-from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.execution import (
     ConsolidationPlan,
-    ConsolidationPlannerPort,
-    SessionStore,
     ShiftExecutionInput,
     ShiftExecutionResult,
     ShiftRunner,
 )
-from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
-from sourdough.foundation.contracts.repos import RepoStore
+from sourdough.foundation.contracts.proxy import ShiftPrincipal
 from sourdough.foundation.contracts.sandbox import ReconcileReport
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord, ShiftRecord
@@ -44,38 +44,7 @@ from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock
 
 MAX_INBOX_BATCH_SIZE = 16
 MAX_INBOX_ATTEMPTS = 5
-
-
-class ShiftTokenMinter(Protocol):
-    """Narrow DIP callback minting/revoking ShiftTokens without importing runtime/proxy/."""
-
-    def mint(self, principal: ShiftPrincipal) -> str: ...
-    def revoke_shift(self, shift_id: str) -> bool: ...
-
-
-@dataclass(frozen=True, slots=True)
-class DispatchOutcome:
-    """Result returned by CompanyDispatcher.dispatch_agent()."""
-
-    dispatched: bool
-    shift_id: str | None = None
-    result: ShiftExecutionResult | None = None
-    reason: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class DispatcherHooks:
-    """Optional lifecycle hooks & clocks for CompanyDispatcher."""
-
-    pause_guard: PauseGuard | None = None
-    transport: EventTransport | None = None
-    sessions: SessionStore | None = None
-    repo: RepoStore | None = None
-    consolidation: ConsolidationPlannerPort | None = None
-    on_shift_settled: Callable[[str], None] | None = None
-    reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
-    clock: Clock | None = None
-    ids: IdGenerator | None = None
+__all__ = ["CompanyDispatcher", "DispatchOutcome", "DispatcherHooks", "ShiftTokenMinter"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +58,18 @@ class _ClaimedShift:
     is_cons: bool
     decision: SessionDecision
     work_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _LifecycleEventSpec:
+    topic: str
+    agent_id: str
+    shift_id: str
+    occurred_at_ns: int
+    payload: dict[str, object]
+    actor_id: str | None = None
+    resource_ref: str | None = None
+    target_ids: tuple[str, ...] = ()
 
 
 class CompanyDispatcher:
@@ -123,29 +104,21 @@ class CompanyDispatcher:
         """Mark a completed/cancelled work item's session scope for fresh reset on next touch."""
         self._context_vm.mark_work_closed(work_id)
 
-    async def _publish_lifecycle(
-        self,
-        *,
-        topic: str,
-        agent_id: str,
-        shift_id: str,
-        occurred_at_ns: int,
-        payload: dict[str, object],
-    ) -> None:
+    async def _publish_lifecycle(self, spec: _LifecycleEventSpec) -> None:
         if self._transport is None:
             return
         with contextlib.suppress(Exception):
             await self._transport.publish(
                 EventEnvelope(
                     event_id=self._ids.new_id("ev"),
-                    topic=topic,
+                    topic=spec.topic,
                     source="core.dispatcher",
-                    actor_id=f"agent:{agent_id}",
-                    resource_ref=f"shift:{shift_id}",
-                    target_ids=(),
-                    dedupe_key=f"{topic}:{shift_id}",
-                    occurred_at_ns=occurred_at_ns,
-                    payload=payload,
+                    actor_id=spec.actor_id or f"agent:{spec.agent_id}",
+                    resource_ref=spec.resource_ref or f"shift:{spec.shift_id}",
+                    target_ids=spec.target_ids,
+                    dedupe_key=f"{spec.topic}:{spec.shift_id}",
+                    occurred_at_ns=spec.occurred_at_ns,
+                    payload=spec.payload,
                 )
             )
 
@@ -211,12 +184,13 @@ class CompanyDispatcher:
     def _plan_consolidation(self, claimed: _ClaimedShift) -> ConsolidationPlan | None:
         if not claimed.is_cons or self._consolidation is None or self._sessions is None:
             return None
-        recent = self._sessions.read_recent(claimed.agent.agent_id, limit=200)
-        after_entry = self._consolidation.read_outcome_cursor(claimed.agent.agent_id)
-        outcomes = load_agent_consolidation_outcomes(
-            self._state, claimed.agent.agent_id, after_entry_id=after_entry
+        return plan_agent_consolidation(
+            state=self._state,
+            sessions=self._sessions,
+            consolidation=self._consolidation,
+            agent_id=claimed.agent.agent_id,
+            batch=claimed.batch,
         )
-        return self._consolidation.plan(claimed.agent.agent_id, recent, recent_outcomes=outcomes)
 
     def _provision_shift_input(
         self,
@@ -269,6 +243,9 @@ class CompanyDispatcher:
                 consolidation_outcomes_digest=(
                     cons_plan.outcome_digest_bytes if cons_plan else None
                 ),
+                consolidation_feedback_digest=(
+                    cons_plan.feedback_digest_bytes if cons_plan else None
+                ),
             )
         )
 
@@ -316,20 +293,22 @@ class CompanyDispatcher:
                     cons_plan=cons_plan,
                 )
                 await self._publish_lifecycle(
-                    topic="shift.started",
-                    agent_id=agent_id,
-                    shift_id=claimed.shift_id,
-                    occurred_at_ns=claimed.now_ns,
-                    payload={
-                        "shift_id": claimed.shift_id,
-                        "agent_id": agent_id,
-                        "work_id": claimed.work_id,
-                        "fencing_token": claimed.fencing,
-                        "trigger_count": len(claimed.batch),
-                        "is_consolidation": claimed.is_cons,
-                        "session_scope": claimed.decision.session_scope,
-                        "reset_session": claimed.decision.reset_session,
-                    },
+                    _LifecycleEventSpec(
+                        topic="shift.started",
+                        agent_id=agent_id,
+                        shift_id=claimed.shift_id,
+                        occurred_at_ns=claimed.now_ns,
+                        payload={
+                            "shift_id": claimed.shift_id,
+                            "agent_id": agent_id,
+                            "work_id": claimed.work_id,
+                            "fencing_token": claimed.fencing,
+                            "trigger_count": len(claimed.batch),
+                            "is_consolidation": claimed.is_cons,
+                            "session_scope": claimed.decision.session_scope,
+                            "reset_session": claimed.decision.reset_session,
+                        },
+                    )
                 )
                 settled_result = await self._runner.run_shift(shift_input)
         except asyncio.CancelledError:
@@ -380,24 +359,37 @@ class CompanyDispatcher:
         finished_ns: int,
     ) -> None:
         if result.consolidation_diverted_branch:
+            if self._consolidation is not None:
+                self._consolidation.record_diversion(
+                    agent_id,
+                    result.consolidation_diverted_branch,
+                    shift_id=cons_plan.newest_shift_id if cons_plan else None,
+                    updated_at_ns=finished_ns,
+                )
             await self._publish_lifecycle(
-                topic="agent.consolidation_flagged",
-                agent_id=agent_id,
-                shift_id=shift_id,
-                occurred_at_ns=finished_ns,
-                payload={
-                    "shift_id": shift_id,
-                    "agent_id": agent_id,
-                    "branch": result.consolidation_diverted_branch,
-                    "reason": "memory_drop_exceeds_50_percent",
-                    "summary": result.summary or "",
-                },
+                _LifecycleEventSpec(
+                    topic="agent.consolidation_flagged",
+                    agent_id=agent_id,
+                    shift_id=shift_id,
+                    occurred_at_ns=finished_ns,
+                    payload={
+                        "shift_id": shift_id,
+                        "agent_id": agent_id,
+                        "branch": result.consolidation_diverted_branch,
+                        "reason": "memory_drop_exceeds_50_percent",
+                        "summary": result.summary or "",
+                    },
+                )
             )
             return
         if (
             cons_plan is not None
             and cons_plan.should_run
-            and (cons_plan.newest_shift_id or cons_plan.newest_outcome_entry_id is not None)
+            and (
+                cons_plan.newest_shift_id
+                or cons_plan.newest_outcome_entry_id is not None
+                or cons_plan.newest_feedback_entry_id is not None
+            )
             and result.status == "succeeded"
             and self._consolidation is not None
         ):
@@ -406,6 +398,7 @@ class CompanyDispatcher:
                 cons_plan.newest_shift_id,
                 updated_at_ns=finished_ns,
                 outcome_entry_id=cons_plan.newest_outcome_entry_id,
+                feedback_entry_id=cons_plan.newest_feedback_entry_id,
             )
 
     async def _settle_shift(
@@ -450,22 +443,24 @@ class CompanyDispatcher:
             )
             uow.commit()
         await self._publish_lifecycle(
-            topic="shift.finished",
-            agent_id=agent_id,
-            shift_id=shift_id,
-            occurred_at_ns=finished_ns,
-            payload={
-                "shift_id": shift_id,
-                "agent_id": agent_id,
-                "status": result.status,
-                "error_code": result.error_code,
-                "repo_before_sha": result.repo_before_sha,
-                "repo_after_sha": result.repo_after_sha,
-                "final_inbox_state": final_inbox,
-                "attempt_count": max_attempt,
-                "next_attempt_at_ns": next_attempt_ns,
-                "no_op": result.no_op,
-            },
+            _LifecycleEventSpec(
+                topic="shift.finished",
+                agent_id=agent_id,
+                shift_id=shift_id,
+                occurred_at_ns=finished_ns,
+                payload={
+                    "shift_id": shift_id,
+                    "agent_id": agent_id,
+                    "status": result.status,
+                    "error_code": result.error_code,
+                    "repo_before_sha": result.repo_before_sha,
+                    "repo_after_sha": result.repo_after_sha,
+                    "final_inbox_state": final_inbox,
+                    "attempt_count": max_attempt,
+                    "next_attempt_at_ns": next_attempt_ns,
+                    "no_op": result.no_op,
+                },
+            )
         )
         await self._finalize_consolidation_outcome(
             agent_id=agent_id,
@@ -480,16 +475,22 @@ class CompanyDispatcher:
             or result.error_code == "sync_conflict"
             or "conflict/" in (result.summary or "")
         ):
+            conflict_targets = tuple(dict.fromkeys((agent_id, "ceo")))
             await self._publish_lifecycle(
-                topic="agent.sync_conflict",
-                agent_id=agent_id,
-                shift_id=shift_id,
-                occurred_at_ns=finished_ns,
-                payload={
-                    "shift_id": shift_id,
-                    "agent_id": agent_id,
-                    "conflict_branch": conflict_branch or "",
-                    "error_code": result.error_code or "sync_conflict",
-                    "summary": result.summary or "",
-                },
+                _LifecycleEventSpec(
+                    topic="agent.sync_conflict",
+                    agent_id=agent_id,
+                    shift_id=shift_id,
+                    occurred_at_ns=finished_ns,
+                    actor_id="system",
+                    resource_ref=f"agent:{agent_id}",
+                    target_ids=conflict_targets,
+                    payload={
+                        "shift_id": shift_id,
+                        "agent_id": agent_id,
+                        "conflict_branch": conflict_branch or "",
+                        "error_code": result.error_code or "sync_conflict",
+                        "summary": result.summary or "",
+                    },
+                )
             )

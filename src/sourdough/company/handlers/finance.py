@@ -205,7 +205,17 @@ async def _ledger_post(
     if not idem:
         raise ValidationFailedError("ledger.post requires a deterministic 'idempotency_key'.")
     if mode == "reverse":
-        return _post_reversal(req, state=state, clk=clk, idg=idg, idem=idem)
+        rev_res = _post_reversal(req, state=state, clk=clk, idg=idg, idem=idem)
+        if not req.dry_run and isinstance(rev_res.get("tx_id"), str):
+            await _emit_ledger(
+                transport,
+                tx_id=str(rev_res["tx_id"]),
+                status=str(rev_res.get("status", "posted")),
+                actor_id=req.actor_id,
+                clk=clk,
+                idg=idg,
+            )
+        return rev_res
     if mode not in {"posted", "pending"}:
         raise ValidationFailedError(
             "ledger.post mode must be 'posted', 'pending', 'finalize', 'void', or 'reverse'."

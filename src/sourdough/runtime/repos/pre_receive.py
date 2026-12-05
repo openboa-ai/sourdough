@@ -8,13 +8,17 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from sourdough.foundation.contracts.repos import PreReceiveDecision
+from sourdough.runtime.repos.skill_gate import (
+    check_shared_skill_redaction_gate,
+    is_nested_shared_in_agent_dir,
+)
 
 MAX_PERSONAL_DOC_LINES = 200
 MAX_PERSONAL_DOC_BYTES = 16 * 1024
 MAX_CONSOLIDATION_DROP_RATIO = 0.5
 
 TIER3_EXACT_PATHS = frozenset({"CHARTER.md", "AGENTS.md"})
-TIER3_PREFIXES = (".agents/skills/",)
+TIER3_PREFIXES = (".agents/skills/", ".sourdough/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,17 +100,6 @@ def _check_personal_doc_guards(req: PushEvaluationInput) -> PreReceiveDecision |
     return None
 
 
-def _is_nested_shared_in_agent_dir(path: str, agent_dir: str) -> bool:
-    """Detect mirrored shared roots miscommitted inside agents/<id>/ on work/* branches."""
-    clean = path.lstrip("/")
-    prefix = agent_dir.strip("/")
-    return (
-        clean.startswith(f"{prefix}/company/")
-        or clean == f"{prefix}/company"
-        or clean == f"{prefix}/CHARTER.md"
-    )
-
-
 def _allowed_feature_branch(ref_name: str, agent_id: str) -> bool:
     allowed_prefixes = (
         f"refs/heads/work/{agent_id}/",
@@ -130,7 +123,7 @@ def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision
             hint="Create a new branch slug or fast-forward cleanly.",
         )
     if req.ref_name.startswith(f"refs/heads/work/{req.agent_id}/"):
-        nested = [p for p in req.changed_files if _is_nested_shared_in_agent_dir(p, req.agent_dir)]
+        nested = [p for p in req.changed_files if is_nested_shared_in_agent_dir(p, req.agent_dir)]
         if nested:
             prefix = req.agent_dir.strip("/")
             return PreReceiveDecision(
@@ -144,6 +137,12 @@ def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision
                     "(use $SOURDOUGH_REPO_ROOT), not relative to your personal directory."
                 ),
             )
+        doc_guard = _check_personal_doc_guards(req)
+        if doc_guard is not None:
+            return doc_guard
+        skill_guard = check_shared_skill_redaction_gate(req.new_file_contents)
+        if skill_guard is not None:
+            return skill_guard
     return PreReceiveDecision(allowed=True)
 
 
@@ -203,7 +202,9 @@ def _inspect_git_update(
     files = tuple(f for f in subprocess.check_output(diff_cmd, text=True).splitlines() if f)
     contents: dict[str, bytes] = {}
     for path in files:
-        if path in {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"}:
+        if path in {f"{agent_dir}/AGENTS.md", f"{agent_dir}/MEMORY.md"} or path.startswith(
+            ".agents/skills/"
+        ):
             proc = subprocess.run(["git", "show", f"{new_sha}:{path}"], capture_output=True)
             if proc.returncode == 0:
                 contents[path] = proc.stdout

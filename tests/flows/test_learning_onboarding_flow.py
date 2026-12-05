@@ -378,13 +378,18 @@ async def test_unified_onboarding_15_hires_maximal_distinctness_and_immutability
         assert len(hues) == 15
         assert len(names_lower) == 15
 
-        # Every hired agent received consolidation timer, sync_conflict sub & repo files.
+        # Every hired agent received universal 2-rhythm timers, scoped sync_conflict & Desk files.
         with state.begin_read() as ro:
             timers_0 = ro.scheduler.list_timers(agent_id="emp00", status="active")
             subs_0 = ro.scheduler.list_subscriptions(agent_id="emp00")
-        assert any(t.label == "weekly-consolidation" for t in timers_0)
-        assert any(s.topic_pattern == "agent.sync_conflict" for s in subs_0)
-        assert repo.read_file("agents/emp00/MEMORY.md")
+        assert {t.label for t in timers_0} >= {"work-checkin", "dreaming"}
+        assert any(
+            s.topic_pattern == "agent.sync_conflict" and s.resource_filter == "agent:emp00"
+            for s in subs_0
+        )
+        assert repo.read_file("agents/emp00/MEMORY.md") and repo.read_file(
+            "agents/emp00/state/progress.json"
+        )
 
         # Duplicate active name (case-insensitive) fails closed with hints.
         first_name = hired_rows[0]["name"]
@@ -482,7 +487,12 @@ async def test_founding_template_bootstrap_provisions_presets_roles_and_no_dup_t
         assert ceo.role == "Executive Lead" and fin.role == "Finance & Accounting"
         assert shape_family(ceo.avatar_type) != shape_family(fin.avatar_type)
         assert hue_family(ceo.avatar_color) != hue_family(fin.avatar_color)
-        assert sum(1 for t in ceo_timers if t.label == "weekly-consolidation") == 1
+        assert sum(1 for t in ceo_timers if t.label == "work-checkin") == 1
+        assert sum(1 for t in ceo_timers if t.label == "dreaming") == 1
+        assert not any(
+            t.label in {"daily-operating-review", "daily-reconciliation", "weekly-consolidation"}
+            for t in ceo_timers
+        )
     finally:
         state.close()
 

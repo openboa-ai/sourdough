@@ -42,11 +42,26 @@ class JsonlSessionStore:
         state_dir = AgentStateDir(self._data_dir, agent_id)
         if not state_dir.sessions_dir.exists():
             return ()
-        files = sorted(state_dir.sessions_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)
-        records: list[SessionRecord] = []
+        cap = max(1, limit)
+        files = sorted(
+            state_dir.sessions_dir.glob("*.jsonl"),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        chunks: list[list[SessionRecord]] = []
+        collected = 0
         for path in files:
-            records.extend(self._read_file(path))
-        return records[-max(1, limit) :]
+            recs = self._read_file(path)
+            if not recs:
+                continue
+            chunks.append(recs)
+            collected += len(recs)
+            if collected >= cap:
+                break
+        ordered: list[SessionRecord] = []
+        for recs in reversed(chunks):
+            ordered.extend(recs)
+        return ordered[-cap:]
 
     def read_shift(self, agent_id: str, shift_id: str) -> Sequence[SessionRecord]:
         if not shift_id or "/" in shift_id or "\\" in shift_id or ".." in shift_id:

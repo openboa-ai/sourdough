@@ -79,7 +79,9 @@ def _detect_consecutive_failures(
 
     alerts: list[HealthAlert] = []
     for ag in active_agents:
-        settled = [s for s in by_agent.get(ag.agent_id, []) if s.status != "running"]
+        settled = [
+            s for s in by_agent.get(ag.agent_id, []) if s.status not in {"running", "interrupted"}
+        ]
         settled.sort(key=lambda s: s.started_at_ns, reverse=True)
         if len(settled) < threshold:
             continue
@@ -148,31 +150,79 @@ def _detect_unmerged_done_work(
     return alerts
 
 
+def _is_board_actor_id(raw: str | None) -> bool:
+    return bool(raw and (raw == "board" or raw.startswith("board:")))
+
+
+def _work_ids_awaiting_board_elicitation(open_elicitations: Sequence[WorkEntryRecord]) -> set[str]:
+    found: set[str] = set()
+    for el in open_elicitations:
+        try:
+            meta = json.loads(el.meta_json or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        raw_target = str(meta.get("target_id") or "") if isinstance(meta, dict) else ""
+        if _is_board_actor_id(raw_target):
+            found.add(el.work_id)
+    return found
+
+
+def _is_waiting_on_board_children(
+    item: WorkItemRecord,
+    children_by_parent: Mapping[str, list[WorkItemRecord]],
+    board_elicit_work_ids: set[str],
+) -> bool:
+    """Return True when all incomplete children of an in_progress parent await Board action."""
+    children = children_by_parent.get(item.work_id, [])
+    incomplete = [c for c in children if c.status not in {"done", "cancelled"}]
+    if not incomplete:
+        return False
+    for child in incomplete:
+        awaiting_review = child.status == "in_review" and _is_board_actor_id(child.reviewer_id)
+        awaiting_input = child.status == "needs_input" and child.work_id in board_elicit_work_ids
+        if not (awaiting_review or awaiting_input):
+            return False
+    return True
+
+
+def _last_shift_timestamps(shifts: Sequence[ShiftRecord]) -> tuple[dict[str, int], dict[str, int]]:
+    by_work: dict[str, int] = {}
+    by_agent: dict[str, int] = {}
+    for sh in shifts:
+        ts = sh.finished_at_ns or sh.started_at_ns
+        if sh.work_id and ts > by_work.get(sh.work_id, 0):
+            by_work[sh.work_id] = ts
+        if ts > by_agent.get(sh.agent_id, 0):
+            by_agent[sh.agent_id] = ts
+    return by_work, by_agent
+
+
 def _detect_stalled_work(
     work_items: list[WorkItemRecord],
     shifts: list[ShiftRecord],
     *,
+    open_elicitations: Sequence[WorkEntryRecord] = (),
     now_ns: int,
     stall_ns: int,
 ) -> list[HealthAlert]:
-    last_shift_by_work: dict[str, int] = {}
-    last_shift_by_agent: dict[str, int] = {}
-    for sh in shifts:
-        ts = sh.finished_at_ns or sh.started_at_ns
-        if sh.work_id and ts > last_shift_by_work.get(sh.work_id, 0):
-            last_shift_by_work[sh.work_id] = ts
-        if ts > last_shift_by_agent.get(sh.agent_id, 0):
-            last_shift_by_agent[sh.agent_id] = ts
+    last_shift_by_work, last_shift_by_agent = _last_shift_timestamps(shifts)
+    children_by_parent: dict[str, list[WorkItemRecord]] = {}
+    for w in work_items:
+        if w.parent_id:
+            children_by_parent.setdefault(w.parent_id, []).append(w)
+    board_elicit_ids = _work_ids_awaiting_board_elicitation(open_elicitations)
 
     alerts: list[HealthAlert] = []
     for item in work_items:
-        if item.status != "in_progress":
+        if (
+            item.status != "in_progress"
+            or (now_ns - item.updated_at_ns) < stall_ns
+            or _is_waiting_on_board_children(item, children_by_parent, board_elicit_ids)
+        ):
             continue
-        if (now_ns - item.updated_at_ns) < stall_ns:
-            continue
-        last_activity = last_shift_by_work.get(item.work_id, 0)
-        if last_activity == 0 and item.assignee_id:
-            last_activity = last_shift_by_agent.get(item.assignee_id, 0)
+        last_activity = last_shift_by_work.get(item.work_id, 0) or (
+            last_shift_by_agent.get(item.assignee_id, 0) if item.assignee_id else 0
+        )
         if last_activity >= item.updated_at_ns and (now_ns - last_activity) < stall_ns:
             continue
         alerts.append(
@@ -308,7 +358,13 @@ class HealthWatchdog:
                 now_ns=now_ns,
                 grace_ns=int(self._cfg.unmerged_done_grace_seconds * 1_000_000_000),
             ),
-            *_detect_stalled_work(work_items, shifts, now_ns=now_ns, stall_ns=stall_ns),
+            *_detect_stalled_work(
+                work_items,
+                shifts,
+                open_elicitations=open_elicitations,
+                now_ns=now_ns,
+                stall_ns=stall_ns,
+            ),
             *_detect_elicitation_anomalies(
                 work_items, open_elicitations, active_ids, now_ns=now_ns, stall_ns=stall_ns
             ),

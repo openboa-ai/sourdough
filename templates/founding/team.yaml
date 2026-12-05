@@ -89,15 +89,12 @@
       "grant_policies": ["founding-ceo-boundary"],
       "boundary_policies": ["founding-ceo-boundary"],
       "subscriptions": [
-        {"label": "sync-conflicts", "topic_pattern": "agent.sync_conflict"},
+        {"label": "sync-conflicts", "topic_pattern": "agent.sync_conflict", "resource_filter": "agent:ceo"},
         {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"},
         {"label": "consolidation-flags", "topic_pattern": "agent.consolidation_flagged"},
         {"label": "health-alerts", "topic_pattern": "company.health_alert"}
       ],
-      "timers": [
-        {"label": "daily-operating-review", "kind": "recurring", "cron_expr": "0 9 * * *", "timezone": "UTC"},
-        {"label": "weekly-consolidation", "kind": "recurring", "cron_expr": "0 3 * * 0", "timezone": "UTC", "payload": {"topic": "memory.consolidation_due"}}
-      ]
+      "timers": []
     },
     {
       "agent_id": "finance",
@@ -110,10 +107,7 @@
         {"label": "financial-settled", "topic_pattern": "connector.*.financial.settled"},
         {"label": "outbox-unknown", "topic_pattern": "connector.*.outcome_unknown"}
       ],
-      "timers": [
-        {"label": "daily-reconciliation", "kind": "recurring", "cron_expr": "0 22 * * *", "timezone": "UTC"},
-        {"label": "weekly-consolidation", "kind": "recurring", "cron_expr": "30 3 * * 0", "timezone": "UTC", "payload": {"topic": "memory.consolidation_due"}}
-      ]
+      "timers": []
     }
   ]
 }

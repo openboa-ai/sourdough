@@ -238,6 +238,9 @@ class CollabStore(Protocol):
     def list_outcomes_for_agent(
         self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
     ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]: ...
+    def list_feedback_for_agent(
+        self, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
+    ) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]: ...
     def get_work_execution_stats(self, work_id: str) -> WorkExecutionStats: ...
 
 

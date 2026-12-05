@@ -224,4 +224,31 @@ def build_create_events(
                 },
             )
         )
+    elif (
+        saved.assignee_id is None
+        and saved.status == "open"
+        and triage_target
+        and triage_target != actor_agent
+    ):
+        events.append(
+            EventEnvelope(
+                event_id=ids.new_id("ev"),
+                topic="work.ready_unassigned",
+                source="core.collab",
+                actor_id=req.created_by,
+                resource_ref=f"work:{saved.work_id}",
+                target_ids=(triage_target,),
+                dedupe_key=f"work-ready-unassigned:{saved.work_id}:v{saved.version}",
+                correlation_id=corr,
+                causation_id=caus,
+                loop_depth=depth,
+                occurred_at_ns=now_ns,
+                payload={
+                    "work_id": saved.work_id,
+                    "title": saved.title,
+                    "priority": saved.priority,
+                    "status": saved.status,
+                },
+            )
+        )
     return events

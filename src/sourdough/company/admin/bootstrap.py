@@ -234,15 +234,18 @@ async def run_bootstrap(deps: BootstrapDeps, req: BootstrapRequest) -> dict[str,
     idg = deps.ids or UuidIdGenerator()
     now_ns = clk.now_ns()
 
+    # Seed repo template files BEFORE AgentService.hire() so founding AGENTS.md/MEMORY.md,
+    # prebuilt shared .agents/skills/**, and .sourdough/checks.json are never shadowed by stubs.
+    clean_files = {k: v for k, v in req.repo_files.items() if k.lstrip("/") != "team.yaml"}
+    repo_sha = deps.repo.ensure_repo(initial_files=clean_files or None)
+
     accts_created = _seed_accounts(deps, req.template_spec, now_ns, idg)
     policy_ids = _seed_policies(deps, req.template_spec, req.actor_id)
     agents_created, agent_ids = _seed_agents_and_schedules(
         deps, req.template_spec, policy_ids, req.actor_id, now_ns, idg
     )
-
-    # Filter out any accidental team.yaml from repo_files (3-SSOT invariant ADR-22).
-    clean_files = {k: v for k, v in req.repo_files.items() if k.lstrip("/") != "team.yaml"}
-    repo_sha = deps.repo.ensure_repo(initial_files=clean_files or None)
+    # Refresh head SHA after agent desk scaffolding fills any missing per-agent Desk files.
+    repo_sha = deps.repo.ensure_repo(initial_files=None)
 
     deps.audit.record(
         AuditEventInput(

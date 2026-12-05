@@ -89,6 +89,7 @@ class ShiftExecutionInput:
     role: str = ""
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None
+    consolidation_feedback_digest: bytes | None = None
 
     @property
     def name(self) -> str:
@@ -128,8 +129,20 @@ class ConsolidationOutcomeInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ConsolidationFeedbackInput:
+    """Contrastive feedback signal (review critique, escalation, failed verify, audit deny)."""
+
+    entry_id: int
+    source_kind: Literal["review_feedback", "escalation", "verification_failed", "audit_denied"]
+    work_id: str
+    summary: str
+    body: str
+    created_at_ns: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ConsolidationPlan:
-    """Decision whether to skip Consolidation at $0 or stage redacted shift & outcome digests."""
+    """Decision whether to skip Dreaming at $0 or stage shift, outcome & feedback digests."""
 
     should_run: bool
     newest_shift_id: str | None = None
@@ -138,14 +151,19 @@ class ConsolidationPlan:
     newest_outcome_entry_id: int | None = None
     outcome_digest_bytes: bytes = b""
     outcome_count: int = 0
+    newest_feedback_entry_id: int | None = None
+    feedback_digest_bytes: bytes = b""
+    feedback_count: int = 0
 
 
 class ConsolidationPlannerPort(Protocol):
-    """DIP port for Plane 1 Memory Consolidation planning & post-push cursor advancement."""
+    """DIP port for Plane 1 Dreaming / Memory Consolidation planning & cursor management."""
 
     def read_cursor(self, agent_id: str) -> str | None: ...
 
     def read_outcome_cursor(self, agent_id: str) -> int: ...
+
+    def read_feedback_cursor(self, agent_id: str) -> int: ...
 
     def plan(
         self,
@@ -153,6 +171,8 @@ class ConsolidationPlannerPort(Protocol):
         recent_records: Sequence[SessionRecord],
         *,
         recent_outcomes: Sequence[ConsolidationOutcomeInput] = (),
+        recent_feedback: Sequence[ConsolidationFeedbackInput] = (),
+        min_shifts: int = 1,
     ) -> ConsolidationPlan: ...
 
     def advance_cursor(
@@ -162,6 +182,16 @@ class ConsolidationPlannerPort(Protocol):
         *,
         updated_at_ns: int,
         outcome_entry_id: int | None = None,
+        feedback_entry_id: int | None = None,
+    ) -> None: ...
+
+    def record_diversion(
+        self,
+        agent_id: str,
+        branch: str,
+        *,
+        shift_id: str | None,
+        updated_at_ns: int,
     ) -> None: ...
 
 

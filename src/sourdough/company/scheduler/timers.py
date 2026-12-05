@@ -140,6 +140,9 @@ class TimerScheduler:
         with self._state.begin_write() as uow:
             due = uow.scheduler.list_due_timers(now_ns=now_ns, limit=limit)
             for timer in due:
+                agent = uow.agents.get(timer.agent_id)
+                if agent is None or agent.status != "active":
+                    continue
                 if (
                     self._pause_guard is not None
                     and self._pause_guard.is_paused(agent_id=timer.agent_id) is not None

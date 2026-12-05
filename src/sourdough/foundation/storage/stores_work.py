@@ -369,6 +369,8 @@ def query_outcomes_for_agent(
                 work_items_table.c.assignee_id == clean,
                 work_items_table.c.reviewer_id == clean,
                 work_items_table.c.reviewer_id == f"agent:{clean}",
+                work_items_table.c.created_by == clean,
+                work_items_table.c.created_by == f"agent:{clean}",
             ),
         )
         .order_by(work_entries_table.c.entry_id.asc())
@@ -380,6 +382,45 @@ def query_outcomes_for_agent(
         offset = len(work_entries_table.columns)
         w_map = {col.name: row[offset + i] for i, col in enumerate(work_items_table.columns)}
         out.append((row_to_work_entry(e_map), row_to_work(w_map)))  # type: ignore[arg-type]
+    return out
+
+
+def query_feedback_for_agent(
+    conn: Connection, agent_id: str, *, after_entry_id: int = 0, limit: int = 50
+) -> Sequence[tuple[WorkEntryRecord, WorkItemRecord]]:
+    """Query post-cursor review_feedback, escalation & failed verification entries for an agent."""
+    clean = agent_id.removeprefix("agent:")
+    stmt = (
+        sa.select(work_entries_table, work_items_table)
+        .join(work_items_table, work_entries_table.c.work_id == work_items_table.c.work_id)
+        .where(
+            work_entries_table.c.kind.in_(["review_feedback", "escalation", "verification"]),
+            work_entries_table.c.entry_id > after_entry_id,
+            sa.or_(
+                work_items_table.c.assignee_id == clean,
+                work_items_table.c.reviewer_id == clean,
+                work_items_table.c.reviewer_id == f"agent:{clean}",
+                work_items_table.c.created_by == clean,
+                work_items_table.c.created_by == f"agent:{clean}",
+            ),
+        )
+        .order_by(work_entries_table.c.entry_id.asc())
+        .limit(max(1, min(limit, 200)))
+    )
+    out: list[tuple[WorkEntryRecord, WorkItemRecord]] = []
+    for row in conn.execute(stmt):
+        e_map = {col.name: row[i] for i, col in enumerate(work_entries_table.columns)}
+        offset = len(work_entries_table.columns)
+        w_map = {col.name: row[offset + i] for i, col in enumerate(work_items_table.columns)}
+        entry = row_to_work_entry(e_map)  # type: ignore[arg-type]
+        if entry.kind == "verification":
+            try:
+                meta = json.loads(entry.meta_json or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            if isinstance(meta, dict) and meta.get("passed") is True:
+                continue
+        out.append((entry, row_to_work(w_map)))  # type: ignore[arg-type]
     return out
 
 

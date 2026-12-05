@@ -3,29 +3,71 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Protocol
 from urllib.parse import urlparse
 
 from sourdough.company.context_vm import SessionDecision
 from sourdough.foundation.config import ExecutionProfileConfig, RuntimeConfig
+from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.execution import (
+    ConsolidationFeedbackInput,
     ConsolidationOutcomeInput,
+    ConsolidationPlan,
+    ConsolidationPlannerPort,
+    SessionStore,
     ShiftExecutionInput,
+    ShiftExecutionResult,
     ShiftTriggerEvent,
 )
+from sourdough.foundation.contracts.proxy import PauseGuard, ShiftPrincipal
+from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import (
     NetworkEndpointRule,
+    ReconcileReport,
     RepoMountSpec,
     SandboxPolicy,
     SandboxResourceLimits,
 )
 from sourdough.foundation.contracts.state import StateStore
 from sourdough.foundation.contracts.state_models import AgentRecord, InboxItemRecord
+from sourdough.foundation.contracts.types import Clock, IdGenerator
 from sourdough.foundation.errors import DomainRefused
 
 MAX_BACKOFF_SECONDS = 300
+
+
+class ShiftTokenMinter(Protocol):
+    """Narrow DIP callback minting/revoking ShiftTokens without importing runtime/proxy/."""
+
+    def mint(self, principal: ShiftPrincipal) -> str: ...
+    def revoke_shift(self, shift_id: str) -> bool: ...
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchOutcome:
+    """Result returned by CompanyDispatcher.dispatch_agent()."""
+
+    dispatched: bool
+    shift_id: str | None = None
+    result: ShiftExecutionResult | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DispatcherHooks:
+    """Optional lifecycle hooks & clocks for CompanyDispatcher."""
+
+    pause_guard: PauseGuard | None = None
+    transport: EventTransport | None = None
+    sessions: SessionStore | None = None
+    repo: RepoStore | None = None
+    consolidation: ConsolidationPlannerPort | None = None
+    on_shift_settled: Callable[[str], None] | None = None
+    reconcile_sandboxes: Callable[[str], ReconcileReport] | None = None
+    clock: Clock | None = None
+    ids: IdGenerator | None = None
 
 
 def retry_backoff_seconds(attempt: int) -> int:
@@ -117,6 +159,7 @@ class ShiftBuildParams:
     wake_context_md: str = ""
     consolidation_digest: bytes | None = None
     consolidation_outcomes_digest: bytes | None = None
+    consolidation_feedback_digest: bytes | None = None
 
 
 def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
@@ -157,6 +200,91 @@ def build_shift_input(params: ShiftBuildParams) -> ShiftExecutionInput:
         wake_context_md=params.wake_context_md,
         consolidation_digest=params.consolidation_digest,
         consolidation_outcomes_digest=params.consolidation_outcomes_digest,
+        consolidation_feedback_digest=params.consolidation_feedback_digest,
+    )
+
+
+def load_agent_consolidation_feedback(
+    state: StateStore, agent_id: str, *, after_entry_id: int
+) -> tuple[ConsolidationFeedbackInput, ...]:
+    """Load contrastive critiques, escalations, failed verifications & denied audits (ADR-48)."""
+    clean = agent_id.removeprefix("agent:")
+    with state.begin_read() as ro:
+        work_fb = ro.collab.list_feedback_for_agent(clean, after_entry_id=after_entry_id, limit=40)
+        denied = ro.audit.list_entries(actor_id=f"agent:{clean}", outcome="denied", limit=15)
+    out: list[ConsolidationFeedbackInput] = []
+    for entry, work in work_fb:
+        kind_lit: Literal["review_feedback", "escalation", "verification_failed"] = (
+            "verification_failed"
+            if entry.kind == "verification"
+            else ("escalation" if entry.kind == "escalation" else "review_feedback")
+        )
+        out.append(
+            ConsolidationFeedbackInput(
+                entry_id=entry.entry_id,
+                source_kind=kind_lit,
+                work_id=work.work_id,
+                summary=work.title,
+                body=entry.body[:600],
+                created_at_ns=entry.created_at_ns,
+            )
+        )
+    for rec in denied:
+        out.append(
+            ConsolidationFeedbackInput(
+                entry_id=0,
+                source_kind="audit_denied",
+                work_id="",
+                summary=f"Policy denied {rec.action} on {rec.resource}",
+                body=f"reason={rec.reason_code}",
+                created_at_ns=rec.occurred_at_ns,
+            )
+        )
+    return tuple(out)
+
+
+def extract_consolidation_min_shifts(batch: Sequence[InboxItemRecord]) -> int:
+    """Read optional `min_shifts` threshold from a memory.consolidation_due inbox batch."""
+    for item in batch:
+        if item.topic != "memory.consolidation_due":
+            continue
+        try:
+            raw = json.loads(item.event_payload_json)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        inner = raw.get("payload")
+        payload = inner if isinstance(inner, dict) else raw
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        val = data.get("min_shifts") if isinstance(data, dict) else None
+        if isinstance(val, int) and val >= 1:
+            return val
+    return 1
+
+
+def plan_agent_consolidation(
+    *,
+    state: StateStore,
+    sessions: SessionStore,
+    consolidation: ConsolidationPlannerPort,
+    agent_id: str,
+    batch: Sequence[InboxItemRecord],
+) -> ConsolidationPlan:
+    """Assemble shift, outcome, and contrastive feedback inputs for Dreaming planning."""
+    recent = sessions.read_recent(agent_id, limit=200)
+    outcomes = load_agent_consolidation_outcomes(
+        state, agent_id, after_entry_id=consolidation.read_outcome_cursor(agent_id)
+    )
+    feedback = load_agent_consolidation_feedback(
+        state, agent_id, after_entry_id=consolidation.read_feedback_cursor(agent_id)
+    )
+    return consolidation.plan(
+        agent_id,
+        recent,
+        recent_outcomes=outcomes,
+        recent_feedback=feedback,
+        min_shifts=extract_consolidation_min_shifts(batch),
     )
 
 
