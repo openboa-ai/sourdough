@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Card, CodeBlock, Inline, Text } from "@openboa/yogurt";
+import { CodeBlock } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 
 export function SystemBackupTab() {
@@ -33,35 +33,47 @@ export function SystemBackupTab() {
   };
 
   return (
-    <Card
-      title="Portable Company Export"
-      description="Generate and download a secret-free JSON snapshot of company structure, policies, and records."
-      headerAction={
-        <Inline gap={8}>
+    <div className="sd-system-inner">
+      <div className="sd-section-head">
+        <div>
+          <h2 className="sd-md-h2" style={{ margin: 0 }}>
+            Portable Company Export
+          </h2>
+          <p className="sd-muted-small" style={{ marginTop: 4 }}>
+            Generate a secret-free JSON snapshot of company structure, policies, and records.
+          </p>
+        </div>
+        <div className="sd-section-actions">
           {exportPreview && (
-            <Button size="compact" emphasis="soft" onClick={handleDownloadExport}>
+            <button
+              type="button"
+              className="sd-mini-btn"
+              onClick={handleDownloadExport}
+            >
               Download .json
-            </Button>
+            </button>
           )}
-          <Button
-            size="compact"
-            emphasis="filled"
-            tone="brand"
-            pending={exporting}
+          <button
+            type="button"
+            className="sd-mini-btn"
+            data-tone="brand"
+            disabled={exporting}
             onClick={() => void handleExport()}
           >
-            Generate backup
-          </Button>
-        </Inline>
-      }
-    >
+            {exporting ? "Generating…" : "Generate backup"}
+          </button>
+        </div>
+      </div>
+
       {exportPreview ? (
         <CodeBlock code={exportPreview} language="json" />
       ) : (
-        <Text variant="help">
-          Credentials and private API secrets are automatically excluded from backup bundles.
-        </Text>
+        <div className="sd-card-block">
+          <span className="sd-muted-small">
+            Credentials and private API secrets are automatically excluded from backup bundles.
+          </span>
+        </div>
       )}
-    </Card>
+    </div>
   );
 }

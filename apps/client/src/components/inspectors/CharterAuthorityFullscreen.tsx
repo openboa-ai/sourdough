@@ -1,40 +1,27 @@
-import { useEffect, useMemo, useState } from "react";
-import {
-  Badge,
-  Button,
-  Card,
-  CodeBlock,
-  EmptyResult,
-  Inline,
-  List,
-  ListRow,
-  RecordFacts,
-  Select,
-  Stack,
-  Text,
-} from "@openboa/yogurt";
+import { Fragment, useEffect, useMemo, useState } from "react";
+import { AgentAvatar, EmptyResult } from "@openboa/yogurt";
 import type { RepoFileContent } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
   activeAgentsOnly,
   agentDisplayName,
+  agentRoleLabel,
+  avatarPropsForAgent,
+  formatCompactTokens,
   formatMinorAmount,
-  formatNsDateTime,
-  formatTokenCount,
+  normalizeAgentId,
 } from "../../state/format";
-import { ConsequenceConfirmDialog } from "../ConsequenceConfirmDialog";
-import { MarkdownView } from "../MarkdownView";
+import { extractMarkdownToc, MarkdownRenderer } from "../../ui/MarkdownRenderer";
+import { ShareBar } from "../../ui/MiniBar";
+import { SegmentedTabs } from "../../ui/SegmentedTabs";
+import { StatusDot } from "../../ui/StatusDot";
 
 export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?: string }) {
-  const { client, data, openDirectCeo, refreshAll, pushToast } = useCompany();
-  const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
-  const [selectedAgentId, setSelectedAgentId] = useState<string>(
-    initialAgentId ?? activeAgents[0]?.agent_id ?? "ceo",
-  );
+  const { client, data, openDirectCeo, openEmployeeDesk } = useCompany();
+  const [tab, setTab] = useState<"charter" | "matrix">(initialAgentId ? "matrix" : "charter");
   const [charter, setCharter] = useState<RepoFileContent | null>(null);
   const [charterRaw, setCharterRaw] = useState(false);
-  const [confirmAction, setConfirmAction] = useState<"pause" | "retire" | null>(null);
-  const [busyInboxId, setBusyInboxId] = useState<string | null>(null);
+  const [expandedAgentId, setExpandedAgentId] = useState<string | null>(initialAgentId ?? null);
 
   useEffect(() => {
     if (!client) return;
@@ -52,313 +39,198 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
     };
   }, [client]);
 
-  const agent = data.agents.find((a) => a.agent_id === selectedAgentId) ?? activeAgents[0] ?? null;
-  const agentSubject = agent ? `agent:${agent.agent_id}` : "";
-  const agentBindings = useMemo(
-    () => data.policyBindings.filter((b) => b.subject_id === agentSubject),
-    [data.policyBindings, agentSubject],
-  );
-  const agentInbox = useMemo(
-    () => (agent ? data.inboxItems.filter((i) => i.agent_id === agent.agent_id) : []),
-    [data.inboxItems, agent],
-  );
-  const agentPaused = Boolean(
-    agent && (data.status?.active_pauses ?? []).includes(`agent:${agent.agent_id}`),
+  const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
+  const toc = useMemo(
+    () => (charter && !charterRaw ? extractMarkdownToc(charter.content) : []),
+    [charter, charterRaw],
   );
 
-  // REQ-FIN-04 compliant post-hoc observed AI spend share (zero unenforced budget caps)
-  const spendStats = useMemo(() => {
-    const totalMinor = data.usageRecords.reduce(
-      (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
-      0,
-    );
-    const mine = agent
-      ? data.usageRecords.filter((u) => u.agent_id === agent.agent_id)
-      : [];
-    const myMinor = mine.reduce(
-      (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
-      0,
-    );
-    const myTokens = mine.reduce((s, u) => s + u.input_tokens + u.output_tokens, 0);
-    const pct = totalMinor > 0 ? Math.round((myMinor / totalMinor) * 100) : 0;
-    return { myMinor, myTokens, pct };
-  }, [data.usageRecords, agent]);
-
-  const handleInboxOp = async (itemId: string, op: "retry" | "cancel") => {
-    if (!client) return;
-    setBusyInboxId(itemId);
-    try {
-      if (op === "retry") {
-        await client.retryInbox(itemId);
-        pushToast("Re-queued inbox item for immediate retry.");
-      } else {
-        await client.cancelInbox(itemId);
-        pushToast("Cancelled inbox item.");
-      }
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not update inbox item.");
-    } finally {
-      setBusyInboxId(null);
-    }
-  };
-
-  const handleConfirmedGovernance = async () => {
-    if (!client || !agent || !confirmAction) return;
-    try {
-      if (confirmAction === "pause") {
-        if (agentPaused) {
-          await client.resumePause(`agent:${agent.agent_id}`);
-          pushToast(`Resumed ${agentDisplayName(agent)}.`);
-        } else {
-          await client.engagePause(`agent:${agent.agent_id}`, "Board scoped pause");
-          pushToast(`Paused ${agentDisplayName(agent)}.`);
-        }
-      } else {
-        await client.callAction("agent.update", {
-          agent_id: agent.agent_id,
-          mode: "retire",
-          reason: "Retired by Board governance action",
-        });
-        pushToast(`Retired ${agentDisplayName(agent)}.`);
-      }
-      await refreshAll();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Governance action failed.");
-    } finally {
-      setConfirmAction(null);
-    }
-  };
+  const totalTokensAll = useMemo(
+    () => data.usageRecords.reduce((sum, u) => sum + u.input_tokens + u.output_tokens, 0),
+    [data.usageRecords],
+  );
 
   return (
-    <Stack gap={24}>
-      <Card
-        title="Company Charter"
-        description="Governing purpose, risk guardrails, and operating boundaries published in /repo/CHARTER.md."
-        headerAction={
-          <Inline gap={8}>
-            <Button size="compact" emphasis="quiet" onClick={() => setCharterRaw((v) => !v)}>
-              {charterRaw ? "Rendered" : "Raw"}
-            </Button>
-            <Button
-              size="compact"
-              emphasis="filled"
-              tone="brand"
-              onClick={() =>
-                openDirectCeo({
-                  contextLabel: "Charter Amendment Proposal",
-                  initialText:
-                    "Draft a proposed amendment to /repo/CHARTER.md on a work/* branch for Board review:",
-                  createGoal: true,
-                })
-              }
+    <div className="sd-stage-inner">
+      <div className="sd-section-head">
+        <SegmentedTabs
+          label="Charter and authority views"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "charter", label: "Company Charter" },
+            { value: "matrix", label: "Authority Matrix", count: activeAgents.length },
+          ]}
+        />
+        <div className="sd-section-actions">
+          {tab === "charter" && charter && (
+            <button
+              type="button"
+              className="sd-mini-btn"
+              onClick={() => setCharterRaw((v) => !v)}
             >
-              Propose Charter Amendment (via CEO)
-            </Button>
-          </Inline>
-        }
-      >
-        {charter ? (
+              {charterRaw ? "Rendered" : "Raw"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="sd-mini-btn"
+            data-tone="brand"
+            onClick={() =>
+              openDirectCeo({
+                contextLabel: "Charter Amendment Proposal",
+                initialText:
+                  "Draft a proposed amendment to /repo/CHARTER.md on a work/* branch for Board review: ",
+                createGoal: true,
+              })
+            }
+          >
+            Propose Charter amendment
+          </button>
+        </div>
+      </div>
+
+      {tab === "charter" ? (
+        charter ? (
           charterRaw ? (
-            <CodeBlock code={charter.content} language="markdown" />
+            <pre className="sd-code-pre">{charter.content}</pre>
           ) : (
-            <MarkdownView content={charter.content} />
+            <div className="sd-repo-doc-grid" data-toc={toc.length > 1 ? "true" : "false"}>
+              <MarkdownRenderer content={charter.content} />
+              {toc.length > 1 && (
+                <nav className="sd-doc-toc" aria-label="Charter outline">
+                  <span className="sd-doc-toc-title">On this page</span>
+                  {toc.map((h) => (
+                    <a
+                      key={h.id}
+                      href={`#${h.id}`}
+                      className="sd-doc-toc-link"
+                      data-level={h.level}
+                    >
+                      {h.text}
+                    </a>
+                  ))}
+                </nav>
+              )}
+            </div>
           )
         ) : (
           <EmptyResult empty="CHARTER.md has not been published yet." />
-        )}
-      </Card>
+        )
+      ) : (
+        <div className="sd-table-scroll">
+          <table className="sd-data-table">
+            <thead>
+              <tr>
+                <th scope="col">Employee</th>
+                <th scope="col">Status</th>
+                <th scope="col">Bindings</th>
+                <th scope="col">Observed Tokens</th>
+                <th scope="col">Token Share</th>
+                <th scope="col" data-align="right">Observed Spend</th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.agents.map((ag) => {
+                const bindings = data.policyBindings.filter(
+                  (b) => b.subject_id === `agent:${ag.agent_id}`,
+                );
+                const mine = data.usageRecords.filter(
+                  (u) => normalizeAgentId(u.agent_id) === ag.agent_id,
+                );
+                const tokens = mine.reduce((s, u) => s + u.input_tokens + u.output_tokens, 0);
+                const spendMinor = mine.reduce(
+                  (s, u) => s + (u.billing_mode === "api_usage" ? u.cost_minor ?? 0 : 0),
+                  0,
+                );
+                const pct = totalTokensAll > 0 ? Math.round((tokens / totalTokensAll) * 100) : 0;
+                const isExpanded = expandedAgentId === ag.agent_id;
+                const paused = (data.status?.active_pauses ?? []).includes(`agent:${ag.agent_id}`);
 
-      <Card
-        title="Employee Authority & Permissions Boundaries"
-        description="Inspect effective grants, hard permission boundaries, observed AI spend share, and inbox recovery."
-        headerAction={
-          data.agents.length > 0 ? (
-            <Select
-              label="Employee"
-              value={selectedAgentId}
-              onValueChange={setSelectedAgentId}
-              options={data.agents.map((a) => ({
-                id: a.agent_id,
-                label: `${agentDisplayName(a)}${a.role ? ` · ${a.role}` : ""}${a.status === "retired" ? " (Retired)" : ""}`,
-              }))}
-            />
-          ) : undefined
-        }
-      >
-        {agent ? (
-          <Stack gap={16}>
-            <RecordFacts
-              source={`${agentDisplayName(agent)}${agent.role ? ` · ${agent.role}` : ""} (${agent.status})`}
-              asOf="Observed telemetry (post-hoc)"
-              facts={[
-                {
-                  id: "spend",
-                  label: "Observed AI Spend",
-                  value: formatMinorAmount(spendStats.myMinor, "USD", 6),
-                },
-                { id: "share", label: "Company Spend Share", value: `${spendStats.pct}%` },
-                {
-                  id: "tokens",
-                  label: "Observed Tokens",
-                  value: formatTokenCount(spendStats.myTokens),
-                },
-                {
-                  id: "bindings",
-                  label: "Active Policy Bindings",
-                  value: String(agentBindings.length),
-                },
-              ]}
-            />
-
-            <Stack gap={8}>
-              <Text variant="cap">Effective Grants &amp; Permissions Boundaries</Text>
-              {agentBindings.length === 0 ? (
-                <EmptyResult empty="No explicit policy bindings attached to this employee." />
-              ) : (
-                <List label="Employee policy bindings" divided>
-                  {agentBindings.map((b) => (
-                    <ListRow
-                      key={b.binding_id}
-                      title={b.policy_name || b.policy_id}
-                      description={
-                        b.statements
-                          .map(
-                            (s) =>
-                              `${s.effect.toUpperCase()} ${s.action_pattern} on ${s.resource_pattern}`,
-                          )
-                          .join(" · ") || `Scope ${b.resource_scope}`
+                return (
+                  <Fragment key={ag.agent_id}>
+                    <tr
+                      data-clickable="true"
+                      onClick={() =>
+                        setExpandedAgentId(isExpanded ? null : ag.agent_id)
                       }
-                      trailing={
-                        <Badge
-                          tone={b.binding_kind === "boundary" ? "warning" : "brand"}
-                          dot={false}
-                        >
-                          {b.binding_kind === "boundary" ? "Permissions Boundary" : "Grant"}
-                        </Badge>
-                      }
-                    />
-                  ))}
-                </List>
-              )}
-            </Stack>
-
-            <Stack gap={8}>
-              <Text variant="cap">Pending &amp; Failed Wake Queue ({agentInbox.length})</Text>
-              {agentInbox.length === 0 ? (
-                <Text variant="help">Inbox queue is clear for {agentDisplayName(agent)}.</Text>
-              ) : (
-                <List label="Employee inbox items" divided>
-                  {agentInbox.slice(0, 10).map((it) => (
-                    <ListRow
-                      key={it.item_id}
-                      title={`${it.topic} (${it.state.replace(/_/g, " ")})`}
-                      description={
-                        it.last_error
-                          ? `Attempt ${it.attempt_count} · Error: ${it.last_error}`
-                          : `Attempt ${it.attempt_count} · Created ${formatNsDateTime(it.created_at_ns)}`
-                      }
-                      trailing={
-                        <Badge
+                    >
+                      <td>
+                        <div className="sd-agent-identity">
+                          <AgentAvatar
+                            {...avatarPropsForAgent(ag.agent_id, data.agents)}
+                            size={26}
+                            label=""
+                          />
+                          <div className="sd-agent-title-block">
+                            <span className="sd-label">{agentDisplayName(ag)}</span>
+                            <span className="sd-muted-small">{agentRoleLabel(ag)}</span>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <StatusDot
                           tone={
-                            it.state === "dead_letter"
-                              ? "danger"
-                              : it.state === "running"
-                                ? "brand"
-                                : "neutral"
+                            ag.status === "retired" || paused ? "neutral" : "success"
                           }
-                          dot={false}
-                        >
-                          {it.state.replace(/_/g, " ")}
-                        </Badge>
-                      }
-                      actions={
-                        it.state === "dead_letter" || it.state === "queued" ? (
-                          <Inline gap={6}>
-                            <Button
-                              size="compact"
-                              emphasis="soft"
-                              pending={busyInboxId === it.item_id}
-                              onClick={() => void handleInboxOp(it.item_id, "retry")}
+                          label={ag.status === "retired" ? "Retired" : paused ? "Paused" : "Active"}
+                        />
+                      </td>
+                      <td className="sd-tabular">{bindings.length} policy binding(s)</td>
+                      <td className="sd-tabular">{formatCompactTokens(tokens)}</td>
+                      <td>
+                        <ShareBar pct={pct} tone="brand" label={`${pct}%`} />
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {formatMinorAmount(spendMinor, "USD", 6)}
+                      </td>
+                    </tr>
+                    {isExpanded && (
+                      <tr key={`${ag.agent_id}-details`}>
+                        <td colSpan={6} style={{ background: "var(--yg-z-recessed)", padding: 14 }}>
+                          <div className="sd-section-head">
+                            <span className="sd-section-title">
+                              Effective policy statements for {agentDisplayName(ag)}
+                            </span>
+                            <button
+                              type="button"
+                              className="sd-mini-btn"
+                              onClick={() => openEmployeeDesk(ag.agent_id, "authority")}
                             >
-                              Retry
-                            </Button>
-                            <Button
-                              size="compact"
-                              emphasis="quiet"
-                              tone="danger"
-                              pending={busyInboxId === it.item_id}
-                              onClick={() => void handleInboxOp(it.item_id, "cancel")}
-                            >
-                              Cancel
-                            </Button>
-                          </Inline>
-                        ) : undefined
-                      }
-                    />
-                  ))}
-                </List>
-              )}
-            </Stack>
-
-            {agent.status === "active" && (
-              <Inline justify="end" gap={8}>
-                <Button
-                  size="compact"
-                  emphasis="soft"
-                  tone={agentPaused ? "brand" : "danger"}
-                  onClick={() => setConfirmAction("pause")}
-                >
-                  {agentPaused ? `Resume ${agentDisplayName(agent)}` : `Pause ${agentDisplayName(agent)}`}
-                </Button>
-                {agent.agent_id !== "ceo" && (
-                  <Button
-                    size="compact"
-                    emphasis="quiet"
-                    tone="danger"
-                    onClick={() => setConfirmAction("retire")}
-                  >
-                    Retire employee
-                  </Button>
-                )}
-              </Inline>
-            )}
-          </Stack>
-        ) : (
-          <EmptyResult empty="No employees registered." />
-        )}
-      </Card>
-
-      <ConsequenceConfirmDialog
-        open={confirmAction !== null && agent !== null}
-        onOpenChange={(open) => {
-          if (!open) setConfirmAction(null);
-        }}
-        title={
-          confirmAction === "retire"
-            ? `Retire ${agent ? agentDisplayName(agent) : "employee"}?`
-            : agentPaused
-              ? `Resume ${agent ? agentDisplayName(agent) : "employee"}?`
-              : `Pause ${agent ? agentDisplayName(agent) : "employee"}?`
-        }
-        whatChanges={
-          confirmAction === "retire"
-            ? "Revokes active tokens, halts future autonomous runs, and moves this employee to the retired custody ledger."
-            : agentPaused
-              ? "Restores autonomous scheduling and queued work for this employee."
-              : "Halts this employee's active tokens and future runs without pausing the rest of the company."
-        }
-        whatStaysUntouched="Published /repo files, historical shifts, audit records, and other employees remain intact."
-        confirmLabel={
-          confirmAction === "retire"
-            ? "Retire employee"
-            : agentPaused
-              ? "Resume employee"
-              : "Pause employee"
-        }
-        tone={confirmAction === "pause" && agentPaused ? "brand" : "danger"}
-        onConfirm={handleConfirmedGovernance}
-      />
-    </Stack>
+                              Open Employee Desk
+                            </button>
+                          </div>
+                          {bindings.length === 0 ? (
+                            <span className="sd-muted-small">
+                              No explicit policy bindings attached.
+                            </span>
+                          ) : (
+                            bindings.flatMap((b) =>
+                              b.statements.map((st) => (
+                                <div key={`${b.binding_id}-${st.statement_id}`} className="sd-policy-rule-row">
+                                  <span className="sd-effect-pill" data-effect={st.effect}>
+                                    {st.effect}
+                                  </span>
+                                  <span className="sd-mono">{st.action_pattern}</span>
+                                  <span className="sd-muted-small">on</span>
+                                  <span className="sd-mono">{st.resource_pattern}</span>
+                                  <span className="sd-muted-small">
+                                    ({b.binding_kind === "boundary" ? "Boundary" : "Grant"})
+                                  </span>
+                                </div>
+                              )),
+                            )
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }

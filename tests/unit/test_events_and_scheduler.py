@@ -543,3 +543,81 @@ async def test_action_gateway_fencing_validator_rejects_stale_shift(
         assert resp.data == {"ok": True}
     finally:
         state.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_event_hub_shift_progress_streaming_and_scrubbing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """shift.progress streams scrubbed live action & LLM turns without bloating durable storage."""
+    from sourdough.company import AdminEventHub
+    from sourdough.company.admin.events import ShiftProgressUpdate
+    from sourdough.runtime.proxy.llm_codec import ProviderEndpoint
+    from sourdough.runtime.proxy.llm_usage import ShiftUsageTracker
+
+    transport = FakeEventTransport()
+    hub = AdminEventHub(transport)
+    await hub.start()
+    stream = hub.subscribe()
+
+    try:
+        # 1. Direct publish_shift_progress delivers scrubbed payload with zero durable writes.
+        hub.publish_shift_progress(
+            ShiftProgressUpdate(
+                shift_id="sh-live-1",
+                agent_id="ceo",
+                action="repo.read",
+                outcome="allowed",
+                resource="Bearer sk-live-secret-token-1234567890",
+                turn=2,
+                delta_tokens=450,
+                model="gpt-6-luna",
+            )
+        )
+        ev = await stream.__anext__()
+        assert ev.event_type == "shift.progress"
+        assert ev.data["topic"] == "shift.progress"
+        assert ev.data["actor_id"] == "agent:ceo"
+        assert "sk-live-secret-token" not in str(ev.data)
+        assert ev.data["payload"]["turn"] == 2
+        assert ev.data["payload"]["delta_tokens"] == 450
+        assert len(transport.events) == 0
+
+        # 2. ShiftUsageTracker callback emits shift.progress turn telemetry cleanly.
+        tracker = ShiftUsageTracker(
+            on_turn_usage=lambda aid, sid, model, turn, delta: hub.publish_shift_progress(
+                ShiftProgressUpdate(
+                    shift_id=sid,
+                    agent_id=aid,
+                    action="llm.turn",
+                    outcome="allowed",
+                    resource=model,
+                    turn=turn,
+                    delta_tokens=delta,
+                    model=model,
+                )
+            )
+        )
+        endpoint = ProviderEndpoint(
+            provider="openai_codex",
+            upstream_base_url="https://api.openai.com/v1",
+            secret_ref="env:OPENAI_API_KEY",
+            auth_header="Authorization",
+            auth_prefix="Bearer ",
+            billing_mode="api_usage",
+        )
+        tracker.record_turn(
+            agent_id="finance",
+            shift_id="sh-live-2",
+            endpoint=endpoint,
+            body=b'{"model":"gpt-6-luna","usage":{"input_tokens":300,"output_tokens":120}}',
+        )
+        ev2 = await stream.__anext__()
+        assert ev2.event_type == "shift.progress"
+        assert ev2.data["actor_id"] == "agent:finance"
+        assert ev2.data["payload"]["action"] == "llm.turn"
+        assert ev2.data["payload"]["delta_tokens"] == 420
+        assert ev2.data["payload"]["turn"] == 1
+    finally:
+        await stream.aclose()
+        await hub.stop()

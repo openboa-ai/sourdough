@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Badge, Button, Card, EmptyResult, Inline, List, ListRow, Stack } from "@openboa/yogurt";
+import { EmptyResult } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
+import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemPoliciesRecoveryTab() {
   const { client, data, refreshAll, pushToast } = useCompany();
@@ -27,95 +28,131 @@ export function SystemPoliciesRecoveryTab() {
   };
 
   return (
-    <Stack gap={16}>
-      <Card
-        title="Governance Policies & Active Bindings"
-        description="Effective grants and hard Permissions Boundaries enforced at the Control Plane gateway."
-      >
+    <div className="sd-system-wide">
+      <section>
+        <div className="sd-section-head">
+          <span className="sd-section-title">
+            Governance policies &amp; rules ({data.policies.length})
+          </span>
+        </div>
+
         {data.policies.length === 0 ? (
           <EmptyResult empty="No dynamic policies configured yet." />
         ) : (
-          <List label="Company policies" divided>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             {data.policies.map((p) => (
-              <ListRow
-                key={p.policy_id}
-                title={`${p.name} (v${p.version})`}
-                description={
-                  (p.statements ?? [])
-                    .map(
-                      (s) =>
-                        `${s.effect.toUpperCase()} ${s.action_pattern} (${s.resource_pattern})`,
-                    )
-                    .join(" · ") || p.description
-                }
-                trailing={
-                  <Badge tone="neutral" dot={false}>
-                    {(p.statements ?? []).length} rule(s)
-                  </Badge>
-                }
-              />
+              <div key={p.policy_id} className="sd-settings-section">
+                <header className="sd-settings-section-head">
+                  <div className="sd-attention-top">
+                    <span>
+                      {p.name} <span className="sd-muted-small">v{p.version}</span>
+                    </span>
+                    <span className="sd-muted-small sd-tabular">
+                      {(p.statements ?? []).length} rule(s)
+                    </span>
+                  </div>
+                </header>
+                {(p.statements ?? []).length === 0 ? (
+                  <div style={{ padding: "12px 16px" }}>
+                    <span className="sd-muted-small">{p.description || "No statements."}</span>
+                  </div>
+                ) : (
+                  (p.statements ?? []).map((st) => (
+                    <div key={st.statement_id} className="sd-policy-rule-row">
+                      <span className="sd-effect-pill" data-effect={st.effect}>
+                        {st.effect}
+                      </span>
+                      <span className="sd-mono">{st.action_pattern}</span>
+                      <span className="sd-muted-small">on</span>
+                      <span className="sd-mono">{st.resource_pattern}</span>
+                    </div>
+                  ))
+                )}
+              </div>
             ))}
-          </List>
+          </div>
         )}
-      </Card>
+      </section>
 
-      <Card
-        title="Wake Queue & Dead-Letter Recovery"
-        description="Inspect queued, in-flight, and dead-lettered autonomous triggers; retry or cancel safely."
-      >
+      <section>
+        <div className="sd-section-head">
+          <span className="sd-section-title">
+            Wake queue &amp; dead-letter recovery ({data.inboxItems.length})
+          </span>
+        </div>
+
         {data.inboxItems.length === 0 ? (
           <EmptyResult empty="Wake queue is completely empty." />
         ) : (
-          <List label="Inbox items" divided>
-            {data.inboxItems.slice(0, 30).map((it) => (
-              <ListRow
-                key={it.item_id}
-                title={`${humanActorName(it.agent_id, data.agents)} · ${it.topic}`}
-                description={`Attempts: ${it.attempt_count}${it.last_error ? ` · Error: ${it.last_error}` : ""} · ${formatNsDateTime(it.updated_at_ns)}`}
-                trailing={
-                  <Badge
-                    tone={
-                      it.state === "dead_letter"
-                        ? "danger"
-                        : it.state === "running"
-                          ? "brand"
-                          : it.state === "done"
-                            ? "success"
-                            : "neutral"
-                    }
-                    dot={false}
-                  >
-                    {it.state.replace(/_/g, " ")}
-                  </Badge>
-                }
-                actions={
-                  it.state === "dead_letter" || it.state === "queued" ? (
-                    <Inline gap={6}>
-                      <Button
-                        size="compact"
-                        emphasis="soft"
-                        pending={busyInboxId === it.item_id}
-                        onClick={() => void handleInboxOp(it.item_id, "retry")}
-                      >
-                        Retry
-                      </Button>
-                      <Button
-                        size="compact"
-                        emphasis="quiet"
-                        tone="danger"
-                        pending={busyInboxId === it.item_id}
-                        onClick={() => void handleInboxOp(it.item_id, "cancel")}
-                      >
-                        Cancel
-                      </Button>
-                    </Inline>
-                  ) : undefined
-                }
-              />
-            ))}
-          </List>
+          <div className="sd-table-scroll">
+            <table className="sd-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Employee &amp; Topic</th>
+                  <th scope="col">Attempts</th>
+                  <th scope="col">Updated</th>
+                  <th scope="col">State</th>
+                  <th scope="col" data-align="right">Recovery</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.inboxItems.slice(0, 30).map((it) => (
+                  <tr key={it.item_id}>
+                    <td>
+                      <span className="sd-label">
+                        {humanActorName(it.agent_id, data.agents)}
+                      </span>
+                      <span className="sd-acct-subcode">
+                        {it.topic}
+                        {it.last_error ? ` · ${it.last_error}` : ""}
+                      </span>
+                    </td>
+                    <td className="sd-tabular">{it.attempt_count}</td>
+                    <td className="sd-tabular">{formatNsDateTime(it.updated_at_ns)}</td>
+                    <td>
+                      <StatusDot
+                        tone={
+                          it.state === "dead_letter"
+                            ? "danger"
+                            : it.state === "running"
+                              ? "brand"
+                              : it.state === "done"
+                                ? "success"
+                                : "neutral"
+                        }
+                        label={it.state.replace(/_/g, " ")}
+                      />
+                    </td>
+                    <td data-align="right">
+                      {(it.state === "dead_letter" || it.state === "queued") && (
+                        <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="sd-mini-btn"
+                            disabled={busyInboxId === it.item_id}
+                            onClick={() => void handleInboxOp(it.item_id, "retry")}
+                          >
+                            Retry
+                          </button>
+                          <button
+                            type="button"
+                            className="sd-mini-btn"
+                            data-tone="danger"
+                            disabled={busyInboxId === it.item_id}
+                            onClick={() => void handleInboxOp(it.item_id, "cancel")}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
-      </Card>
-    </Stack>
+      </section>
+    </div>
   );
 }

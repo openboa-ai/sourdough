@@ -245,6 +245,11 @@ export function ConnectionProvider({ children }: { children: ReactNode }) {
       },
       onEvent: (ev) => {
         appendPulseEvent(ev);
+        // Ephemeral high-frequency shift.progress updates live Desk traces in place
+        // without triggering full-domain HTTP refetch storms.
+        if (ev.event_type === "shift.progress") {
+          return;
+        }
         pendingTopicsRef.current.add(ev.event_type);
         if (debounceTimerRef.current !== null) {
           window.clearTimeout(debounceTimerRef.current);

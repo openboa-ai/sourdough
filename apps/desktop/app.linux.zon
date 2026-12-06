@@ -68,6 +68,16 @@
                 .permissions = .{"notifications"},
                 .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
             },
+            .{
+                .name = "sourdough.desktop.setAppearance",
+                .permissions = .{"command"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
+            .{
+                .name = "sourdough.desktop.startWindowDrag",
+                .permissions = .{"command"},
+                .origins = .{ "zero://app", "zero://inline", "http://127.0.0.1:5173" },
+            },
         },
     },
     .frontend = .{

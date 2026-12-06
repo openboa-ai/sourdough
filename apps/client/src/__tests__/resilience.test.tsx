@@ -920,7 +920,8 @@ describe("REQ-REF-18 Error-preserving snapshot state & sequence fencing", () => 
       expect(screen.getByText("Live event stream unavailable")).toBeTruthy();
     });
     expect(screen.queryByText(/Reconnecting to/i)).toBeNull();
-    expect(screen.getByRole("button", { name: "Direct CEO" }).hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("textbox", { name: /Direct /i }).hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "Pause" }).hasAttribute("disabled")).toBe(false);
     expect(screen.getAllByText("Publish Q1 operating cadence").length).toBeGreaterThan(0);
 
     // Manual Refresh now succeeds without hiding permanent SSE error banner.

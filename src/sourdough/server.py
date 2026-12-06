@@ -275,6 +275,8 @@ def build_control_plane(
             connectors=connectors,
             sessions=sessions,
             interrupt_shift=runner.interrupt_shift,
+            gateway=gateway,
+            llm_proxy=llm_proxy,
         )
     )
     sandbox_app = create_sandbox_proxy_app(
