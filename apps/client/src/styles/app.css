@@ -2927,16 +2927,20 @@
     white-space: nowrap;
   }
 
-  /* 2.5D Soft Glassmorphism / Clear Frosted Ice Squircle for <AgentAvatar /> */
+  /* 2.5D Uniform Clear Soft-Glass Squircle for <AgentAvatar /> */
   .sd-avatar-aperture {
     --sd-glass-spec: var(--yg-canvas);
-    --sd-glass-sheen-op: 0.72;
-    --sd-glass-sheen-mid: 0.18;
+    --sd-glass-sheen-op: 0.78;
+    --sd-glass-sheen-mid: 0.2;
     --sd-glass-dome-op: 0.44;
-    --sd-glass-bounce-op: 0.42;
-    --sd-glass-rim-hi: 0.96;
-    --sd-glass-rim-mid: 0.34;
-    --sd-glass-rim-lo: 0.62;
+    --sd-glass-bounce-op: 0.44;
+    --sd-glass-caustic-op: 0.65;
+    --sd-glass-caustic-mid: 0.22;
+    --sd-glass-beam-op: 0.14;
+    --sd-glass-beam-peak: 0.36;
+    --sd-glass-rim-hi: 0.98;
+    --sd-glass-rim-mid: 0.36;
+    --sd-glass-rim-lo: 0.64;
 
     position: relative;
     display: inline-flex;
@@ -2946,15 +2950,15 @@
     block-size: 46px;
     padding: 6px;
     border-radius: 16px;
-    border: 1px solid color-mix(in srgb, var(--yg-border-chrome) 46%, var(--yg-canvas));
-    background: color-mix(in srgb, var(--yg-canvas) 54%, var(--yg-surface) 32%);
-    -webkit-backdrop-filter: blur(16px) saturate(175%);
-    backdrop-filter: blur(16px) saturate(175%);
+    border: 1px solid color-mix(in srgb, var(--yg-border-chrome) 48%, var(--yg-canvas));
+    background: color-mix(in srgb, var(--yg-canvas) 52%, var(--yg-surface) 38%);
+    -webkit-backdrop-filter: blur(16px) saturate(145%);
+    backdrop-filter: blur(16px) saturate(145%);
     overflow: hidden;
     flex-shrink: 0;
     isolation: isolate;
     box-shadow:
-      inset 0 1.5px 1px color-mix(in srgb, var(--yg-canvas) 95%, transparent),
+      inset 0 1.5px 1px color-mix(in srgb, var(--yg-canvas) 96%, transparent),
       inset 1px 0 1px color-mix(in srgb, var(--yg-canvas) 65%, transparent),
       inset 0 -2px 6px color-mix(in srgb, var(--yg-text) 5%, transparent),
       0 2px 6px -1px color-mix(in srgb, var(--yg-text) 7%, transparent),
@@ -2967,18 +2971,22 @@
 
   .yg-root[data-appearance="dark"] .sd-avatar-aperture {
     --sd-glass-spec: var(--yg-text);
-    --sd-glass-sheen-op: 0.28;
+    --sd-glass-sheen-op: 0.3;
     --sd-glass-sheen-mid: 0.08;
-    --sd-glass-dome-op: 0.18;
+    --sd-glass-dome-op: 0.16;
     --sd-glass-bounce-op: 0.16;
+    --sd-glass-caustic-op: 0.18;
+    --sd-glass-caustic-mid: 0.06;
+    --sd-glass-beam-op: 0.05;
+    --sd-glass-beam-peak: 0.14;
     --sd-glass-rim-hi: 0.56;
     --sd-glass-rim-mid: 0.16;
     --sd-glass-rim-lo: 0.28;
 
     border-color: color-mix(in srgb, var(--yg-text) 16%, transparent);
     background: color-mix(in srgb, var(--yg-text) 6%, var(--yg-elevated) 44%);
-    -webkit-backdrop-filter: blur(16px) saturate(185%);
-    backdrop-filter: blur(16px) saturate(185%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    backdrop-filter: blur(16px) saturate(150%);
     box-shadow:
       inset 0 1px 1px color-mix(in srgb, var(--yg-text) 34%, transparent),
       inset 1px 0 1px color-mix(in srgb, var(--yg-text) 16%, transparent),
@@ -3009,35 +3017,20 @@
     border-radius: 20px;
   }
 
-  .sd-glass-bloom {
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    transform: scale(1.26) translateY(2px);
-    filter: blur(10px) saturate(155%);
-    opacity: 0.36;
-    pointer-events: none;
-  }
-
-  .yg-root[data-appearance="dark"] .sd-glass-bloom {
-    opacity: 0.48;
-    filter: blur(11px) saturate(170%);
-  }
-
-  .sd-avatar-aperture[data-size="sm"] .sd-glass-bloom {
-    filter: blur(6px) saturate(145%);
-    opacity: 0.34;
-  }
-
+  .sd-acrylic-back,
   .sd-acrylic-front {
     position: absolute;
     inset: 0;
     inline-size: 100%;
     block-size: 100%;
     pointer-events: none;
+  }
+
+  .sd-acrylic-back {
+    z-index: 0;
+  }
+
+  .sd-acrylic-front {
     z-index: 2;
   }
 
