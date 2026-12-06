@@ -29,6 +29,8 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
   let current: ParsedDiffFile | null = null;
   let oldLine = 0;
   let newLine = 0;
+  let oldRemaining = 0;
+  let newRemaining = 0;
 
   const ensureFallbackFile = () => {
     if (!current) {
@@ -48,7 +50,9 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
   };
 
   for (const line of rawLines) {
-    if (line.startsWith("diff --git ")) {
+    const inHunk = oldRemaining > 0 || newRemaining > 0;
+
+    if (!inHunk && line.startsWith("diff --git ")) {
       const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
       const oldPath = m?.[1] ?? "unknown";
       const newPath = m?.[2] ?? oldPath;
@@ -66,29 +70,30 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
       continue;
     }
 
-    if (line.startsWith("new file mode")) {
+    if (!inHunk && line.startsWith("new file mode")) {
       if (current) current.status = "added";
       continue;
     }
-    if (line.startsWith("deleted file mode")) {
+    if (!inHunk && line.startsWith("deleted file mode")) {
       if (current) current.status = "deleted";
       continue;
     }
     if (
-      line.startsWith("index ") ||
-      line.startsWith("old mode ") ||
-      line.startsWith("new mode ") ||
-      line.startsWith("similarity index ") ||
-      line.startsWith("rename from ") ||
-      line.startsWith("rename to ")
+      !inHunk &&
+      (line.startsWith("index ") ||
+        line.startsWith("old mode ") ||
+        line.startsWith("new mode ") ||
+        line.startsWith("similarity index ") ||
+        line.startsWith("rename from ") ||
+        line.startsWith("rename to "))
     ) {
       continue;
     }
-    if (line.startsWith("--- ")) {
+    if (!inHunk && line.startsWith("--- ")) {
       if (current && line.includes("/dev/null")) current.status = "added";
       continue;
     }
-    if (line.startsWith("+++ ")) {
+    if (!inHunk && line.startsWith("+++ ")) {
       if (current) {
         if (line.includes("/dev/null")) {
           current.status = "deleted";
@@ -103,12 +108,14 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
       continue;
     }
 
-    if (line.startsWith("@@")) {
+    if (!inHunk && line.startsWith("@@")) {
       const target = ensureFallbackFile();
-      const hunkMatch = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
+      const hunkMatch = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/.exec(line);
       if (hunkMatch) {
         oldLine = Number(hunkMatch[1]);
-        newLine = Number(hunkMatch[2]);
+        oldRemaining = hunkMatch[2] !== undefined ? Number(hunkMatch[2]) : 1;
+        newLine = Number(hunkMatch[3]);
+        newRemaining = hunkMatch[4] !== undefined ? Number(hunkMatch[4]) : 1;
       }
       target.lines.push({
         kind: "hunk",
@@ -135,6 +142,7 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
         text: line.slice(1),
       });
       if (newLine > 0) newLine += 1;
+      if (newRemaining > 0) newRemaining -= 1;
     } else if (line.startsWith("-")) {
       target.removed += 1;
       target.lines.push({
@@ -144,6 +152,7 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
         text: line.slice(1),
       });
       if (oldLine > 0) oldLine += 1;
+      if (oldRemaining > 0) oldRemaining -= 1;
     } else {
       const text = line.startsWith(" ") ? line.slice(1) : line;
       target.lines.push({
@@ -154,6 +163,8 @@ export function parseUnifiedDiff(diff: string): ParsedDiffFile[] {
       });
       if (oldLine > 0) oldLine += 1;
       if (newLine > 0) newLine += 1;
+      if (oldRemaining > 0) oldRemaining -= 1;
+      if (newRemaining > 0) newRemaining -= 1;
     }
   }
 

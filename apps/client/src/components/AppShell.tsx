@@ -191,14 +191,17 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     };
   }, []);
 
+  const togglePalette = useCallback(() => setPaletteOpen((p) => !p), []);
+  const toggleShortcuts = useCallback(() => setShortcutsOpen((p) => !p), []);
+
   const { gChordVisible } = useShellShortcuts({
     canGoBack,
     goBack,
     goForward,
     setWorkspace,
     onToggleSidebar: toggleSidebar,
-    onTogglePalette: () => setPaletteOpen((p) => !p),
-    onToggleShortcuts: () => setShortcutsOpen((p) => !p),
+    onTogglePalette: togglePalette,
+    onToggleShortcuts: toggleShortcuts,
     modalOpen: paletteOpen || shortcutsOpen || pauseDialogOpen,
   });
 

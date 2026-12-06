@@ -42,10 +42,14 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
     }
     setSaving(true);
     try {
+      const mergedConfig =
+        Object.keys(parsedConfig).length > 0
+          ? { ...(connector.config ?? {}), ...parsedConfig }
+          : undefined;
       await client.patchConnector(connector.name, {
         environment: env,
-        ...(Object.keys(parsedConfig).length > 0 ? { config: parsedConfig } : {}),
-        ...(secretRef.trim() ? { config: { ...parsedConfig, secret_ref: secretRef.trim() } } : {}),
+        ...(mergedConfig ? { config: mergedConfig } : {}),
+        ...(secretRef.trim() ? { secret_ref: secretRef.trim() } : {}),
       });
       pushToast(`Updated '${connector.name}' settings.`);
       await refreshAll();

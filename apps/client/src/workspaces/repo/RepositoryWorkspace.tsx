@@ -116,7 +116,9 @@ export function RepositoryWorkspace() {
   useEffect(() => {
     if (inspectedRepoPath) {
       setSelectedPath(inspectedRepoPath);
-      setTab("files");
+      const requestedMode =
+        activeRoute.kind === "repository" && activeRoute.mode ? activeRoute.mode : "files";
+      setTab(requestedMode);
       clearInspectedRepoPath();
       return;
     }
@@ -124,7 +126,7 @@ export function RepositoryWorkspace() {
       const preferred = visibleFiles.find((f) => f.path === "CHARTER.md") ?? visibleFiles[0];
       if (preferred) setSelectedPath(preferred.path);
     }
-  }, [clearInspectedRepoPath, inspectedRepoPath, selectedPath, visibleFiles]);
+  }, [activeRoute, clearInspectedRepoPath, inspectedRepoPath, selectedPath, visibleFiles]);
 
   useEffect(() => {
     if (!client || !selectedPath || tab !== "files") return;

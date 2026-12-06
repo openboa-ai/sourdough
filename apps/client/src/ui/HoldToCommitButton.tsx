@@ -57,6 +57,12 @@ export function HoldToCommitButton({
     }
   }, [durationMs]);
 
+  useEffect(() => {
+    const onWindowBlur = () => cancelHold(false);
+    window.addEventListener("blur", onWindowBlur);
+    return () => window.removeEventListener("blur", onWindowBlur);
+  }, [cancelHold]);
+
   const executeCommit = useCallback(async () => {
     holdingRef.current = false;
     if (rafRef.current !== null) {
@@ -129,6 +135,7 @@ export function HoldToCommitButton({
         onPointerUp={() => cancelHold(true)}
         onPointerLeave={() => cancelHold(false)}
         onPointerCancel={() => cancelHold(false)}
+        onBlur={() => cancelHold(false)}
         onKeyDown={(e) => {
           if ((e.key === " " || e.key === "Enter") && !e.repeat) {
             e.preventDefault();

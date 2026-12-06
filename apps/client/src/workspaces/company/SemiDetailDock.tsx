@@ -85,8 +85,8 @@ export function SemiDetailDock({
   const isShiftRunning = selected?.runningShift !== null;
 
   useEffect(() => {
+    setTranscript(null);
     if (!client || !activeShiftId) {
-      setTranscript(null);
       return;
     }
     let cancelled = false;
@@ -96,6 +96,7 @@ export function SemiDetailDock({
         if (!cancelled) setTranscript(res);
       } catch {
         // fallback cleanly to viewport.recentTrace
+        if (!cancelled) setTranscript(null);
       }
     };
     void load();

@@ -163,12 +163,12 @@ function formatWakeShort(dueAtNs: number, nowMs: number): string {
   return `T-${Math.floor(hrs / 24)}d`;
 }
 
-function shortMoney(minor: number, currency = "USD"): string {
-  const major = Math.abs(minor) / 100;
+function shortMoney(minor: number, currency = "USD", exponent = 6): string {
+  const major = Math.abs(minor) / 10 ** exponent;
   if (major >= 1000) return `${(major / 1000).toFixed(2)}k`;
   if (major >= 100) return major.toFixed(0);
   if (major >= 1) return major.toFixed(1);
-  return formatMinorAmount(minor, currency, 2).replace(/^\$/, "");
+  return formatMinorAmount(minor, currency, exponent).replace(/^\$/, "");
 }
 
 function splitCurrencyParts(formatted: string): { main: string; frac?: string } {
@@ -203,18 +203,21 @@ function extractLedgerRows(
   usageRecords: readonly UsageRecordItem[],
   escalatedWork: WorkItem | null,
 ): DeskLedgerRow[] {
+  const apiExponent =
+    usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
   const rows: DeskLedgerRow[] = [];
   for (const acc of accounts.slice(0, 3)) {
+    const exp = acc.minor_exponent ?? 6;
     const net = acc.posted_debit_minor - acc.posted_credit_minor;
     const pending = acc.pending_debit_minor - acc.pending_credit_minor;
-    const formatted = formatMinorAmount(Math.abs(net), acc.currency, acc.minor_exponent || 2);
+    const formatted = formatMinorAmount(Math.abs(net), acc.currency, exp);
     const parts = splitCurrencyParts(formatted);
     rows.push({
       code: (acc.code || acc.name).slice(0, 4).toUpperCase(),
       label: acc.name,
       col1: parts.main,
       col1Frac: parts.frac,
-      col2: pending !== 0 ? shortMoney(pending, acc.currency) : acc.account_type.slice(0, 5),
+      col2: pending !== 0 ? shortMoney(pending, acc.currency, exp) : acc.account_type.slice(0, 5),
       col3: pending !== 0 ? "pend" : acc.currency,
       highlight: pending !== 0,
     });
@@ -223,7 +226,7 @@ function extractLedgerRows(
     for (const tx of transactions.slice(0, 3 - rows.length)) {
       const formatted =
         tx.amount_minor !== undefined
-          ? formatMinorAmount(tx.amount_minor, tx.currency ?? "USD", 2)
+          ? formatMinorAmount(tx.amount_minor, tx.currency ?? "USD", 6)
           : "—";
       const parts = splitCurrencyParts(formatted);
       rows.push({
@@ -250,7 +253,7 @@ function extractLedgerRows(
         code: prov.slice(0, 4).toUpperCase(),
         label: `${prov} compute`,
         col1: formatCompactTokens(v.tokens),
-        col2: v.mode === "subscription" && v.cost === 0 ? "SUB" : shortMoney(v.cost),
+        col2: v.mode === "subscription" && v.cost === 0 ? "SUB" : shortMoney(v.cost, "USD", apiExponent),
         col3: v.mode === "subscription" ? "flat" : "API",
       });
     }
@@ -667,19 +670,22 @@ export function buildAgentDeskViewport({
   const relayPeers = [...relayPeerMap.values()].slice(0, 3);
 
   // Real Finance KPI strip (strictly from real ledger accounts & usage summary)
+  const apiExponent =
+    data.usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
   const financeKpis: DeskKpiMetric[] = [];
   const cashAcc = findOperatingCashAccount(data.accounts);
+  const cashExponent = cashAcc?.minor_exponent ?? 6;
   if (cashAcc) {
     const netCash = cashAcc.posted_debit_minor - cashAcc.posted_credit_minor;
     const parts = splitCurrencyParts(
-      formatMinorAmount(netCash, cashAcc.currency, cashAcc.minor_exponent || 2),
+      formatMinorAmount(netCash, cashAcc.currency, cashExponent),
     );
     financeKpis.push({ label: "Operating cash", value: parts.main, frac: parts.frac });
   }
   const mtdApiMinor =
     data.usageSummary?.total_api_cost_minor ??
     data.usageRecords.reduce((s, u) => s + (u.cost_minor ?? 0), 0);
-  const spendParts = splitCurrencyParts(formatMinorAmount(mtdApiMinor, "USD", 2));
+  const spendParts = splitCurrencyParts(formatMinorAmount(mtdApiMinor, "USD", apiExponent));
   financeKpis.push({ label: "API spend", value: spendParts.main, frac: spendParts.frac });
   const pendingTxCount = data.transactions.filter((t) => t.status === "pending").length;
   financeKpis.push({
@@ -687,12 +693,11 @@ export function buildAgentDeskViewport({
     value: String(pendingTxCount > 0 ? pendingTxCount : data.transactions.length),
   });
 
+  const cashMajor = cashAcc ? cashAcc.posted_debit_minor / 10 ** cashExponent : 0;
+  const spendMajor = mtdApiMinor / 10 ** apiExponent;
   const ledgerUtilizationPct =
-    cashAcc && cashAcc.posted_debit_minor > 0
-      ? Math.max(
-          6,
-          Math.min(100, Math.round((mtdApiMinor / Math.max(1, cashAcc.posted_debit_minor)) * 100)),
-        )
+    cashMajor > 0
+      ? Math.max(6, Math.min(100, Math.round((spendMajor / cashMajor) * 100)))
       : data.transactions.length > 0
         ? Math.min(100, Math.round(((data.transactions.length - pendingTxCount) / data.transactions.length) * 100))
         : 0;

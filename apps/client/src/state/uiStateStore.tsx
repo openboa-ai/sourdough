@@ -191,13 +191,19 @@ const UiStateContext = createContext<UiStateContextValue | null>(null);
 
 export function UiStateProvider({ children }: { children: ReactNode }) {
   const [appearance, setAppearance] = useState<AppearanceMode>(() => initialAppearance());
-  const [routeStack, setRouteStack] = useState<Route[]>(() => initialRouteStack());
-  const [forwardStack, setForwardStack] = useState<Route[]>([]);
+  const [navHistory, setNavHistory] = useState<{ stack: Route[]; forward: Route[] }>(() => ({
+    stack: initialRouteStack(),
+    forward: [],
+  }));
+  const routeStack = navHistory.stack;
+  const forwardStack = navHistory.forward;
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const triggerStackRef = useRef<Array<HTMLElement | null>>([]);
+  const navStackRef = useRef(routeStack);
+  navStackRef.current = routeStack;
 
   useEffect(() => {
     void syncDesktopAppearance(appearance);
@@ -244,76 +250,83 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   const inspectedAgentId = activeRoute.kind === "employee" ? activeRoute.agentId : null;
 
   const pushRoute = useCallback((route: Route) => {
-    const activeEl =
-      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    triggerStackRef.current.push(activeEl);
-    setForwardStack([]);
-    setRouteStack((prev) => {
-      const top = prev[prev.length - 1];
-      if (top && JSON.stringify(top) === JSON.stringify(route)) return prev;
-      return [...prev, route];
+    const currentTop = navStackRef.current[navStackRef.current.length - 1];
+    const isSameTop = currentTop != null && JSON.stringify(currentTop) === JSON.stringify(route);
+    if (!isSameTop) {
+      const activeEl =
+        typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      triggerStackRef.current.push(activeEl);
+    }
+    setNavHistory((prev) => {
+      const top = prev.stack[prev.stack.length - 1];
+      if (top && JSON.stringify(top) === JSON.stringify(route)) {
+        return prev.forward.length === 0 ? prev : { stack: prev.stack, forward: [] };
+      }
+      return { stack: [...prev.stack, route], forward: [] };
     });
   }, []);
 
   const replaceRoute = useCallback((route: Route) => {
-    setForwardStack([]);
-    setRouteStack((prev) => {
-      if (prev.length <= 1) return [route];
-      return [...prev.slice(0, -1), route];
-    });
+    setNavHistory((prev) => ({
+      stack: prev.stack.length <= 1 ? [route] : [...prev.stack.slice(0, -1), route],
+      forward: [],
+    }));
   }, []);
 
   const goBack = useCallback(() => {
-    setRouteStack((prev) => {
-      if (prev.length <= 1) return prev;
-      const popped = prev[prev.length - 1];
-      setForwardStack((fwd) => [popped, ...fwd]);
-      const trigger = triggerStackRef.current.pop();
-      if (trigger && trigger.isConnected) {
-        window.requestAnimationFrame(() => {
-          trigger.focus();
-        });
-      }
-      return prev.slice(0, -1);
+    if (navStackRef.current.length <= 1) return;
+    const trigger = triggerStackRef.current.pop();
+    setNavHistory((prev) => {
+      if (prev.stack.length <= 1) return prev;
+      const popped = prev.stack[prev.stack.length - 1];
+      return {
+        stack: prev.stack.slice(0, -1),
+        forward: [popped, ...prev.forward],
+      };
     });
+    if (trigger && trigger.isConnected) {
+      window.requestAnimationFrame(() => {
+        trigger.focus();
+      });
+    }
   }, []);
 
   const goForward = useCallback(() => {
-    setForwardStack((fwd) => {
-      if (fwd.length === 0) return fwd;
-      const [next, ...rest] = fwd;
-      setRouteStack((prev) => [...prev, next]);
-      return rest;
+    setNavHistory((prev) => {
+      if (prev.forward.length === 0) return prev;
+      const [next, ...rest] = prev.forward;
+      return {
+        stack: [...prev.stack, next],
+        forward: rest,
+      };
     });
   }, []);
 
   const resetTransientUi = useCallback((resetWorkspace = false) => {
     triggerStackRef.current = [];
-    setForwardStack([]);
     setInspectedRepoPath(null);
-    if (resetWorkspace) {
-      setRouteStack([{ kind: "company" }]);
-    } else {
-      setRouteStack((prev) => [prev[0] ?? { kind: "company" }]);
-    }
+    setNavHistory((prev) => ({
+      stack: resetWorkspace ? [{ kind: "company" }] : [prev.stack[0] ?? { kind: "company" }],
+      forward: [],
+    }));
   }, []);
 
   const setWorkspace = useCallback((ws: WorkspaceId) => {
     triggerStackRef.current = [];
-    setForwardStack([]);
-    if (ws === "app") {
-      setRouteStack([{ kind: "company" }]);
-      return;
-    }
-    setRouteStack([{ kind: ws }]);
+    setNavHistory({
+      stack: ws === "app" ? [{ kind: "company" }] : [{ kind: ws }],
+      forward: [],
+    });
   }, []);
 
   const openAppView = useCallback((connectorName: string, viewId: string) => {
     triggerStackRef.current = [];
-    setForwardStack([]);
-    setRouteStack([{ kind: "app_view", connectorName, viewId }]);
+    setNavHistory({
+      stack: [{ kind: "app_view", connectorName, viewId }],
+      forward: [],
+    });
   }, []);
 
   const openDirectCeo = useCallback(
@@ -382,15 +395,19 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
 
   const openRepoFile = useCallback((path: string, mode?: RepoTabMode) => {
     triggerStackRef.current = [];
-    setForwardStack([]);
     setInspectedRepoPath(path);
-    setRouteStack([{ kind: "repository", path, mode: mode ?? "files" }]);
+    setNavHistory({
+      stack: [{ kind: "repository", path, mode: mode ?? "files" }],
+      forward: [],
+    });
   }, []);
 
   const openSystemSection = useCallback((section: SystemSectionId) => {
     triggerStackRef.current = [];
-    setForwardStack([]);
-    setRouteStack([{ kind: "system", section }]);
+    setNavHistory({
+      stack: [{ kind: "system", section }],
+      forward: [],
+    });
   }, []);
 
   const clearInspectedRepoPath = useCallback(() => {

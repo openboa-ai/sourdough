@@ -137,6 +137,7 @@ export function WorkWorkspace() {
           (w) =>
             w.status === "in_progress" ||
             w.status === "blocked" ||
+            (w.status === "needs_input" && !hasBoardOpenElicitation(w)) ||
             isInternalPeerReview(w, data.agents),
         ),
       },

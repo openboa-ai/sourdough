@@ -151,6 +151,8 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
     (data.usageSummary?.total_input_tokens ?? 0) +
     (data.usageSummary?.total_output_tokens ?? 0);
   const totalApiCostMinor = data.usageSummary?.total_api_cost_minor ?? 0;
+  const apiExponent =
+    data.usageRecords.find((u) => u.minor_exponent != null)?.minor_exponent ?? 6;
 
   const companyName = data.overview?.company_name || data.status?.instance_id || "Company";
   const showAckButton =
@@ -185,6 +187,13 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
     () => computeFloorPositions(filteredViewports),
     [filteredViewports],
   );
+  const floorHeight = useMemo(() => {
+    let maxY = 405;
+    for (const pos of floorPositions.values()) {
+      if (pos.y > maxY) maxY = pos.y;
+    }
+    return Math.max(520, maxY + 115);
+  }, [floorPositions]);
 
   // Employee-to-employee links only for Spatial Floor (Board strictly excluded!)
   const employeeEdges = useMemo(
@@ -224,7 +233,9 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                 {totalApiCostMinor > 0 && (
                   <>
                     <span className="sd-dot-sep" aria-hidden="true">·</span>
-                    <span className="sd-mono">{formatMinorAmount(totalApiCostMinor, "USD", 2)}</span>
+                    <span className="sd-mono">
+                      {formatMinorAmount(totalApiCostMinor, "USD", apiExponent)}
+                    </span>
                   </>
                 )}
                 {showAckButton && (
@@ -428,10 +439,14 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
             </div>
           ) : (
             /* Pure Employee Organic Spatial Floor (Zero dot-grid, Zero fake Board box) */
-            <div className="sd-floor-canvas" aria-label="Spatial organization floor">
+            <div
+              className="sd-floor-canvas"
+              aria-label="Spatial organization floor"
+              style={{ minBlockSize: floorHeight }}
+            >
               <svg
                 className="sd-floor-links"
-                viewBox="0 0 1000 520"
+                viewBox={`0 0 1000 ${floorHeight}`}
                 preserveAspectRatio="none"
                 aria-hidden="true"
               >
@@ -466,7 +481,7 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                     aria-label={`${vp.name} — ${vp.role}`}
                     style={{
                       left: `${(pos.x / 1000) * 100}%`,
-                      top: `${(pos.y / 520) * 100}%`,
+                      top: `${(pos.y / floorHeight) * 100}%`,
                     }}
                     onClick={() => setSelectedAgentId(vp.agentId)}
                     onDoubleClick={() => openEmployeeDesk(vp.agentId)}
