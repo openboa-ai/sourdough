@@ -8,12 +8,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { syncDesktopAppearance } from "../api/desktopBridge";
 import { loadAppearance, saveAppearance } from "../api/connection";
 import type {
   ActiveAppView,
   AppearanceMode,
   DirectCeoPrefill,
   EmployeeDeskTab,
+  FlowTabMode,
   FullscreenInspector,
   RepoTabMode,
   Route,
@@ -36,6 +38,8 @@ function routeToParentWorkspace(route: Route, stack: readonly Route[]): Workspac
     case "direct_ceo":
     case "charter":
       return "company";
+    case "flow":
+      return "flow";
     case "briefings":
       return "briefings";
     case "work":
@@ -86,16 +90,18 @@ function initialRouteStack(): Route[] {
   const params = new URLSearchParams(window.location.search);
   const ws = params.get("ws") as WorkspaceId | null;
   const root: Route =
-    ws === "work"
-      ? { kind: "work", view: (params.get("view") as WorkViewMode | null) ?? undefined }
-      : ws === "system"
-        ? {
-            kind: "system",
-            section: (params.get("section") as SystemSectionId | null) ?? undefined,
-          }
-        : ws === "briefings" || ws === "finance" || ws === "repository"
-          ? { kind: ws }
-          : { kind: "company" };
+    ws === "flow"
+      ? { kind: "flow", tab: (params.get("tab") as FlowTabMode | null) ?? undefined }
+      : ws === "work"
+        ? { kind: "work", view: (params.get("view") as WorkViewMode | null) ?? undefined }
+        : ws === "system"
+          ? {
+              kind: "system",
+              section: (params.get("section") as SystemSectionId | null) ?? undefined,
+            }
+          : ws === "briefings" || ws === "finance" || ws === "repository"
+            ? { kind: ws }
+            : { kind: "company" };
 
   const diffWorkId = params.get("diff");
   if (diffWorkId) return [root, { kind: "diff_review", workId: diffWorkId }];
@@ -176,6 +182,10 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
 
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const triggerStackRef = useRef<Array<HTMLElement | null>>([]);
+
+  useEffect(() => {
+    void syncDesktopAppearance(appearance);
+  }, [appearance]);
 
   useEffect(() => {
     const timers = toastTimersRef.current;

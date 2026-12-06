@@ -6,7 +6,7 @@ import {
   humanRuntimeLabel,
   type DerivedEmployeeSummary,
 } from "../state/format";
-import { OpticalAvatarFrame } from "./OpticalAvatarFrame";
+import { AgentGlyph } from "./AgentGlyph";
 import { StatusDot } from "./StatusDot";
 
 export type MicroPulseOutcome = "ok" | "active" | "fail";
@@ -50,18 +50,16 @@ export function AgentCard({
       onFocus={() => onHoverChange?.(true)}
       onBlur={() => onHoverChange?.(false)}
     >
-      {/* Zone 1: Optical-Framed Identity + Single-Truth Status */}
       <div className="sd-agent-card-top">
         <div className="sd-agent-identity">
-          <OpticalAvatarFrame
+          <AgentGlyph
             agentId={agent.agent_id}
             agents={allAgents}
-            size={30}
-            frameSize="md"
+            size={42}
             state={summary.avatarState}
           />
           <div className="sd-agent-title-block">
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <div className="sd-agent-name-row">
               <span className="sd-agent-name">{displayName}</span>
               {runtimeLabel && <span className="sd-runtime-chip">{runtimeLabel}</span>}
             </div>
@@ -79,10 +77,8 @@ export function AgentCard({
         />
       </div>
 
-      {/* Zone 2: Current Focus */}
       <p className="sd-agent-focus">{summary.focusTitle}</p>
 
-      {/* Zone 3: Quiet Precision Footer */}
       <div className="sd-agent-card-foot">
         <span className="sd-agent-foot-left">
           {summary.directionLabel ?? "Standing by"}

@@ -1,8 +1,7 @@
 import { useMemo, useState } from "react";
-import { AgentAvatar, EmptyResult, Icon } from "@openboa/yogurt";
+import { EmptyResult, Icon } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import {
-  avatarPropsForAgent,
   cleanBriefingCopy,
   formatCompactTokens,
   formatRelativeNs,
@@ -10,6 +9,8 @@ import {
   humanWorkHealth,
   normalizeAgentId,
 } from "../../state/format";
+import { deriveAvatarStateForAgent } from "../../state/graph";
+import { AgentGlyph } from "../../ui/AgentGlyph";
 import { StatusDot } from "../../ui/StatusDot";
 
 type ActivityFilter = "all" | "briefings" | "milestones";
@@ -34,6 +35,7 @@ export function BriefingsMilestonesPanel() {
     setWorkspace,
   } = useCompany();
   const [filter, setFilter] = useState<ActivityFilter>("all");
+  const activePauses = data.status?.active_pauses ?? [];
 
   const rows = useMemo<FeedRow[]>(() => {
     const list: FeedRow[] = [];
@@ -98,16 +100,16 @@ export function BriefingsMilestonesPanel() {
   }, [data.agents, data.briefings, data.shifts, data.transactions, filter, openShiftTrace, pushRoute, setWorkspace]);
 
   return (
-    <section aria-label="Recent activity and executive briefings">
+    <section className="sd-briefings-section" aria-label="Recent activity and executive briefings">
       <div className="sd-section-head">
-        <span className="sd-section-title">Recent activity &amp; briefings</span>
+        <span className="sd-coord-cap">RECENT BRIEFINGS &amp; MILESTONES</span>
         <div className="sd-section-actions">
-          <div className="sd-pill-switch" role="group" aria-label="Activity filter">
+          <div className="sd-soft-switch" role="group" aria-label="Activity filter">
             {(["all", "briefings", "milestones"] as const).map((key) => (
               <button
                 key={key}
                 type="button"
-                className="sd-pill-switch-btn"
+                className="sd-soft-switch-btn"
                 data-active={filter === key ? "true" : "false"}
                 onClick={() => setFilter(key)}
               >
@@ -130,29 +132,38 @@ export function BriefingsMilestonesPanel() {
         <EmptyResult empty="No recent briefings or completed milestones yet." />
       ) : (
         <div className="sd-feed-list">
-          {rows.map((row) => {
-            const avatar = avatarPropsForAgent(row.agentId, data.agents);
-            return (
-              <button
-                key={row.id}
-                type="button"
-                className="sd-feed-row"
-                onClick={row.onClick}
-              >
-                <div className="sd-feed-row-main">
-                  <AgentAvatar agent={avatar.agent} color={avatar.color} size={22} label="" />
-                  <div className="sd-feed-text">
-                    <span className="sd-feed-author">{row.author}</span>
-                    <span className="sd-feed-summary">{row.title}</span>
-                  </div>
+          {rows.map((row) => (
+            <button
+              key={row.id}
+              type="button"
+              className="sd-feed-row"
+              onClick={row.onClick}
+            >
+              <div className="sd-feed-row-main">
+                <AgentGlyph
+                  agentId={row.agentId}
+                  agents={data.agents}
+                  state={deriveAvatarStateForAgent(
+                    row.agentId,
+                    data.workItems,
+                    data.shifts,
+                    activePauses,
+                    data.agents,
+                  )}
+                  size={26}
+                  showOrbit={false}
+                />
+                <div className="sd-feed-text">
+                  <span className="sd-feed-author">{row.author}</span>
+                  <span className="sd-feed-summary">{row.title}</span>
                 </div>
-                <div className="sd-section-actions">
-                  <StatusDot tone={row.tone ?? "neutral"} label={row.meta} />
-                  <span className="sd-feed-time sd-tabular">{formatRelativeNs(row.atNs)}</span>
-                </div>
-              </button>
-            );
-          })}
+              </div>
+              <div className="sd-section-actions">
+                <StatusDot tone={row.tone ?? "neutral"} label={row.meta} />
+                <span className="sd-feed-time sd-tabular">{formatRelativeNs(row.atNs)}</span>
+              </div>
+            </button>
+          ))}
         </div>
       )}
     </section>

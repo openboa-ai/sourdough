@@ -42,7 +42,7 @@ export function ConnectionScreen() {
             <Inline gap={12} align="center">
               <ProjectMark project="sourdough" label="Sourdough" size={32} />
               <Stack gap={2}>
-                <Heading level={2}>Sourdough Board</Heading>
+                <Heading level={2}>Sourdough</Heading>
                 <Text variant="meta">Always-On Autonomous Company Workspace</Text>
               </Stack>
             </Inline>

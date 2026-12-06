@@ -75,6 +75,26 @@ export async function reportDesktopOverview(overview: AdminOverview): Promise<vo
   }
 }
 
+export async function syncDesktopAppearance(appearance: "light" | "dark"): Promise<void> {
+  const zero = getZero();
+  if (!zero?.invoke) return;
+  try {
+    await zero.invoke("sourdough.desktop.setAppearance", { appearance });
+  } catch {
+    // Browser or older desktop shell without appearance sync.
+  }
+}
+
+export async function startDesktopWindowDrag(): Promise<void> {
+  const zero = getZero();
+  if (!zero?.invoke) return;
+  try {
+    await zero.invoke("sourdough.desktop.startWindowDrag", {});
+  } catch {
+    // Browser or desktop shell without custom window drag handler.
+  }
+}
+
 export async function openExternalUrl(url: string): Promise<void> {
   const zero = getZero();
   if (zero?.os?.openUrl) {

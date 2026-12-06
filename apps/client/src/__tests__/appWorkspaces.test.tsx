@@ -458,7 +458,9 @@ describe("Sourdough Board Client v3 production workflows", () => {
     expect(
       screen.getByRole("heading", { name: "Publish Q1 operating cadence" }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/Approval · Executive Lead/)).toBeInTheDocument();
+    // Decision folio renders live AgentRelay daisy-chain (Executive Lead ── AWAITING BOARD ──▶ Board)
+    expect(screen.getAllByText(/Executive Lead/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Board/i).length).toBeGreaterThan(0);
     expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
 
     // Pinned external App metric renders in top continuity strip
@@ -1009,6 +1011,53 @@ describe("Sourdough Board Client v3 production workflows", () => {
         summary: "Delivered 62 qualified demos.",
       });
     });
+    vi.unstubAllGlobals();
+  });
+
+  it("switches to Flow workspace (Agent Mesh & Work DAG) and enforces CommandDock single-wake safety", async () => {
+    const fetchMock = makeSeededFetch({ bootstrapped: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    // CommandDock renders bottom directive input and requires confirmation on Interrupt mode
+    const input = screen.getByRole("textbox", { name: /Direct /i });
+    fireEvent.change(input, { target: { value: "Review treasury allocation" } });
+    fireEvent.click(screen.getByRole("button", { name: "Interrupt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Interrupt & redirect" }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Interrupt .* active cycle/i)).toBeInTheDocument();
+    });
+    // Cancel interrupt dialog
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // Navigate to Flow workspace via top bar
+    fireEvent.click(screen.getByRole("button", { name: /^Flow$/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Organization agent mesh")).toBeInTheDocument();
+    });
+
+    // Switch to Work DAG inside Flow workspace
+    fireEvent.click(screen.getByRole("tab", { name: /Work DAG/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/TRAJECTORY · /i)).toBeInTheDocument();
+      expect(screen.getAllByText("Publish Q1 operating cadence").length).toBeGreaterThan(0);
+    });
+
+    // Verify unified "Sourdough" brand & collapsible 1-line rail sidebar default + toggle
+    expect(screen.getByRole("button", { name: "Sourdough" })).toBeInTheDocument();
+    const layout = document.querySelector(".yg-sidebar-layout");
+    expect(layout?.getAttribute("data-panel")).toBe("rail");
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(layout?.getAttribute("data-panel")).toBe("full");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(layout?.getAttribute("data-panel")).toBe("rail");
+
     vi.unstubAllGlobals();
   });
 });

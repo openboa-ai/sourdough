@@ -12,7 +12,7 @@ import {
   normalizeAgentId,
 } from "../../state/format";
 import { DiffViewer } from "../../ui/DiffViewer";
-import { OpticalAvatarFrame } from "../../ui/OpticalAvatarFrame";
+import { AgentGlyph } from "../../ui/AgentGlyph";
 import { SegmentedTabs } from "../../ui/SegmentedTabs";
 import { StatusDot } from "../../ui/StatusDot";
 
@@ -171,11 +171,10 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
     <div className="sd-stage-inner">
       <div className="sd-identity-hero">
         <div className="sd-agent-identity" style={{ gap: 12 }}>
-          <OpticalAvatarFrame
+          <AgentGlyph
             agentId={agentId}
             agents={data.agents}
-            size={36}
-            frameSize="md"
+            size={44}
             state={transcript.shift.status === "running" ? "working" : "ready"}
           />
           <div>

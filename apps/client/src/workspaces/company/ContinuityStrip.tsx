@@ -81,45 +81,36 @@ export function ContinuityStrip({ totalExceptions }: ContinuityStripProps) {
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const cyclesOk =
     digest?.shifts_completed ?? data.shifts.filter((s) => s.status === "succeeded").length;
+  const shipped = digest?.work_completed ?? 0;
 
-  // Healthy is green even when routine Board decisions await review (fixes false amber warning)
   const healthTone = isPaused ? "neutral" : totalExceptions > 0 ? "danger" : "success";
   const healthLabel = isPaused
-    ? "Paused"
+    ? "PAUSED"
     : totalExceptions > 0
-      ? `${totalExceptions} exception${totalExceptions === 1 ? "" : "s"}`
-      : digest?.ack_at_ns
-        ? `Healthy · since ${formatRelativeNs(digest.ack_at_ns)}`
-        : "Autonomy healthy";
+      ? `${totalExceptions} EXCEPTION${totalExceptions === 1 ? "" : "S"}`
+      : "NOMINAL";
 
   return (
-    <section className="sd-continuity-bar" aria-label="Since last visit and autonomy health">
+    <section className="sd-continuity-line" aria-label="Since last visit and autonomy health">
       <div className="sd-continuity-left sd-tabular">
         <StatusDot tone={healthTone} label={healthLabel} pulse={!isPaused && totalExceptions === 0} />
-        <span className="sd-continuity-sep" aria-hidden="true">
-          |
+        <span className="sd-continuity-sep" aria-hidden="true">·</span>
+        <span className="sd-coord-cap">
+          {String(cyclesOk).padStart(2, "0")} CYCLES OK
         </span>
-        <div className="sd-telemetry-cells">
-          <span className="sd-telemetry-cell">
-            <span className="sd-coord-cap">SHIPPED</span>
-            <span className="sd-telemetry-val">{digest?.work_completed ?? 0}</span>
-          </span>
-          <span className="sd-telemetry-cell">
-            <span className="sd-coord-cap">CYCLES OK</span>
-            <span className="sd-telemetry-val">{cyclesOk}</span>
-          </span>
-          <span className="sd-telemetry-cell">
-            <span className="sd-coord-cap">LAST RUN</span>
-            <span className="sd-telemetry-val">
-              {formatRelativeNs(digest?.last_run_at_ns ?? data.shifts[0]?.started_at_ns)}
-            </span>
-          </span>
-        </div>
+        <span className="sd-continuity-sep" aria-hidden="true">·</span>
+        <span className="sd-coord-cap">
+          {String(shipped).padStart(2, "0")} SHIPPED
+        </span>
+        <span className="sd-continuity-sep" aria-hidden="true">·</span>
+        <span className="sd-coord-cap">
+          LAST RUN {formatRelativeNs(digest?.last_run_at_ns ?? data.shifts[0]?.started_at_ns).toUpperCase()}
+        </span>
         {pinnedMetrics.map((m) => (
           <button
             key={`${m.connectorName}:${m.viewId}`}
             type="button"
-            className="sd-file-chip"
+            className="sd-inline-metric"
             onClick={() => openAppView(m.connectorName, m.viewId)}
           >
             <span>{m.label}</span>

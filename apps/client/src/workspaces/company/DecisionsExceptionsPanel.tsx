@@ -11,6 +11,8 @@ import {
   getBoardOpenElicitations,
   humanActorName,
 } from "../../state/format";
+import { deriveWorkRelaySteps } from "../../state/graph";
+import { AgentRelay } from "../../ui/AgentRelay";
 import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
 import { StatusDot } from "../../ui/StatusDot";
 
@@ -34,6 +36,7 @@ export function DecisionsExceptionsPanel({
     data,
     openDiffReview,
     openWorkDetail,
+    openEmployeeDesk,
     openRepoFile,
     setWorkspace,
     openSystemSection,
@@ -64,10 +67,6 @@ export function DecisionsExceptionsPanel({
     () => data.repoBranches.filter((b) => b.kind === "consolidation" || b.kind === "conflict"),
     [data.repoBranches],
   );
-
-  if (totalDecisions === 0 && totalExceptions === 0) {
-    return null;
-  }
 
   const handleApproveConfirmed = async (item: WorkItem) => {
     if (!client) return;
@@ -158,127 +157,82 @@ export function DecisionsExceptionsPanel({
     }
   };
 
-  const totalAttention = totalDecisions + totalExceptions;
-  const shownElicitations = boardElicitations.slice(0, 1);
-  const shownApprovals = pendingApprovals.slice(0, shownElicitations.length > 0 ? 1 : 2);
-  const remainingDecisions =
-    totalDecisions - shownElicitations.length - shownApprovals.length;
+  const shownElicitations = boardElicitations.slice(0, 2);
+  const shownApprovals = pendingApprovals.slice(0, 3);
+  const remainingDecisions = Math.max(
+    0,
+    totalDecisions - shownElicitations.length - shownApprovals.length,
+  );
+
+  const editorialHeadline =
+    totalDecisions > 0
+      ? `${totalDecisions} decision${totalDecisions === 1 ? "" : "s"} awaiting your sign-off.`
+      : totalExceptions > 0
+        ? `${totalExceptions} operational exception${totalExceptions === 1 ? "" : "s"} need attention.`
+        : "Operations are nominal.";
+
+  const activePauses = data.status?.active_pauses ?? [];
 
   return (
-    <section aria-label="Exceptions and decisions requiring your attention">
-      <div className="sd-section-head">
-        <span className="sd-section-title">
-          Needs your attention
-          <span className="sd-utab-count sd-tabular">{totalAttention}</span>
-        </span>
-        <div className="sd-section-actions">
-          {remainingDecisions > 0 && (
-            <span className="sd-muted-small sd-tabular">+{remainingDecisions} more</span>
-          )}
-          <button
-            type="button"
-            className="sd-link-btn"
-            onClick={() => setWorkspace("briefings")}
-          >
-            <span>Open inbox</span>
-            <Icon name="next" />
-          </button>
-        </div>
+    <section
+      className="sd-editorial-stage"
+      aria-label="Exceptions and decisions requiring your attention"
+    >
+      <div className="sd-editorial-header">
+        <h1 className="sd-editorial-headline">{editorialHeadline}</h1>
+        {(totalDecisions > 0 || remainingDecisions > 0) && (
+          <div className="sd-section-actions">
+            {remainingDecisions > 0 && (
+              <span className="sd-coord-cap">+{remainingDecisions} MORE</span>
+            )}
+            <button
+              type="button"
+              className="sd-link-btn"
+              onClick={() => setWorkspace("briefings")}
+            >
+              <span>Open inbox</span>
+              <Icon name="next" />
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Operational Exception Banner (when blocked work, dead-letters, outbox holds or conflicts exist) */}
       {(blockedWork.length > 0 ||
         deadLetterItems.length > 0 ||
         unknownOutbox.length > 0 ||
         escalationBranches.length > 0) && (
-        <div style={{ marginBlockEnd: 12 }}>
-          <Notice
-            tone="danger"
-            title="Operational exceptions require intervention"
-            action={
-              <button
-                type="button"
-                className="sd-mini-btn"
-                onClick={() =>
-                  deadLetterItems.length > 0
-                    ? openSystemSection("policies")
-                    : unknownOutbox.length > 0
-                      ? openSystemSection("apps")
-                      : setWorkspace("briefings")
-                }
-              >
-                Inspect exceptions
-              </button>
-            }
-          >
-            {[
-              blockedWork.length > 0 ? `${blockedWork.length} blocked work` : null,
-              deadLetterItems.length > 0 ? `${deadLetterItems.length} failed wake` : null,
-              unknownOutbox.length > 0 ? `${unknownOutbox.length} unresolved external action` : null,
-              escalationBranches.length > 0
-                ? `${escalationBranches.length} conflict branch`
-                : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-          </Notice>
-        </div>
+        <Notice
+          tone="danger"
+          title="Operational exceptions require intervention"
+          action={
+            <button
+              type="button"
+              className="sd-mini-btn"
+              onClick={() =>
+                deadLetterItems.length > 0
+                  ? openSystemSection("policies")
+                  : unknownOutbox.length > 0
+                    ? openSystemSection("apps")
+                    : setWorkspace("briefings")
+              }
+            >
+              Inspect exceptions
+            </button>
+          }
+        >
+          {[
+            blockedWork.length > 0 ? `${blockedWork.length} blocked work` : null,
+            deadLetterItems.length > 0 ? `${deadLetterItems.length} failed wake` : null,
+            unknownOutbox.length > 0 ? `${unknownOutbox.length} unresolved external action` : null,
+            escalationBranches.length > 0 ? `${escalationBranches.length} conflict branch` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </Notice>
       )}
 
-      {/* Compact 2-Column Decision Strip */}
-      {(shownElicitations.length > 0 || shownApprovals.length > 0) && (
-        <div className="sd-attention-grid">
-          {shownElicitations.map(({ work, entry }) => {
-            const key = String(entry.entry_id);
-            const author = humanActorName(entry.author_id, data.agents);
-            const draft = elicitDrafts[key] ?? "";
-            return (
-              <article
-                key={`elicit-${entry.entry_id}`}
-                className="sd-attention-card"
-                data-urgent="true"
-              >
-                <div className="sd-attention-top">
-                  <StatusDot tone="warning" label={`Question · ${author}`} />
-                  <button
-                    type="button"
-                    className="sd-link-btn"
-                    onClick={() => openWorkDetail(work.work_id)}
-                  >
-                    Open work
-                  </button>
-                </div>
-                <h3 className="sd-attention-title">{work.title}</h3>
-                <div className="sd-attention-body">
-                  <MarkdownRenderer content={cleanBriefingCopy(entry.body)} compact />
-                </div>
-                <form
-                  className="sd-attention-reply-row"
-                  onSubmit={(e) => void handleAnswerElicitation(e, work, entry)}
-                >
-                  <input
-                    type="text"
-                    className="sd-native-input"
-                    aria-label={`Answer ${author} on ${work.title}`}
-                    placeholder={`Answer ${author} to resume work…`}
-                    value={draft}
-                    onChange={(e) =>
-                      setElicitDrafts((prev) => ({ ...prev, [key]: e.target.value }))
-                    }
-                  />
-                  <button
-                    type="submit"
-                    className="sd-mini-btn"
-                    data-tone="inverse"
-                    disabled={!draft.trim() || sendingCardId === `elicit-${key}`}
-                  >
-                    Answer
-                  </button>
-                </form>
-              </article>
-            );
-          })}
-
+      {(shownApprovals.length > 0 || shownElicitations.length > 0) && (
+        <div className="sd-folio-stack">
           {shownApprovals.map((item) => {
             const proposer = humanActorName(item.assignee_id, data.agents);
             const branch = extractWorkBranch(item);
@@ -286,36 +240,47 @@ export function DecisionsExceptionsPanel({
             const conflictHint = conflictByWorkId[item.work_id];
             const isFeedbackOpen = feedbackOpenId === item.work_id;
             const feedbackDraft = feedbackDrafts[item.work_id] ?? "";
+            const relaySteps = deriveWorkRelaySteps({
+              work: item,
+              agents: data.agents,
+              allWork: data.workItems,
+              shifts: data.shifts,
+              activePauses,
+            });
 
             return (
               <article
                 key={item.work_id}
-                className="sd-attention-card"
-                data-urgent="true"
+                className="sd-decision-folio"
                 data-severity={conflictHint ? "danger" : undefined}
               >
-                <div className="sd-attention-top">
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <StatusDot tone="warning" label={`Approval · ${proposer}`} pulse />
+                <div className="sd-folio-top">
+                  <AgentRelay
+                    steps={relaySteps}
+                    agents={data.agents}
+                    size="sm"
+                    onSelectAgent={(aid) => openEmployeeDesk(aid)}
+                  />
+                  <div className="sd-folio-top-right">
                     {(item.dependents?.length ?? 0) > 0 && (
                       <span className="sd-runtime-chip">
-                        unblocks {item.dependents!.length}
+                        UNBLOCKS {item.dependents!.length}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      className="sd-link-btn"
+                      onClick={() => openWorkDetail(item.work_id)}
+                    >
+                      Open work
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="sd-link-btn"
-                    onClick={() => openWorkDetail(item.work_id)}
-                  >
-                    Open work
-                  </button>
                 </div>
 
-                <h3 className="sd-attention-title">{item.title}</h3>
+                <h2 className="sd-folio-title">{item.title}</h2>
 
                 {item.description && (
-                  <div className="sd-attention-body">
+                  <div className="sd-folio-body">
                     <MarkdownRenderer content={item.description} compact />
                   </div>
                 )}
@@ -370,7 +335,7 @@ export function DecisionsExceptionsPanel({
                   </div>
                 )}
 
-                <div className="sd-attention-foot">
+                <div className="sd-folio-foot">
                   <div className="sd-file-chip-row">
                     {files.slice(0, 2).map((path) => (
                       <button
@@ -411,6 +376,68 @@ export function DecisionsExceptionsPanel({
                     </button>
                   </div>
                 </div>
+              </article>
+            );
+          })}
+
+          {shownElicitations.map(({ work, entry }) => {
+            const key = String(entry.entry_id);
+            const author = humanActorName(entry.author_id, data.agents);
+            const draft = elicitDrafts[key] ?? "";
+            const relaySteps = deriveWorkRelaySteps({
+              work,
+              agents: data.agents,
+              allWork: data.workItems,
+              shifts: data.shifts,
+              activePauses,
+            });
+            return (
+              <article key={`elicit-${entry.entry_id}`} className="sd-decision-folio">
+                <div className="sd-folio-top">
+                  <AgentRelay
+                    steps={relaySteps}
+                    agents={data.agents}
+                    size="sm"
+                    onSelectAgent={(aid) => openEmployeeDesk(aid)}
+                  />
+                  <div className="sd-folio-top-right">
+                    <StatusDot tone="warning" label={`Question · ${author}`} />
+                    <button
+                      type="button"
+                      className="sd-link-btn"
+                      onClick={() => openWorkDetail(work.work_id)}
+                    >
+                      Open work
+                    </button>
+                  </div>
+                </div>
+                <h2 className="sd-folio-title">{work.title}</h2>
+                <div className="sd-folio-body">
+                  <MarkdownRenderer content={cleanBriefingCopy(entry.body)} compact />
+                </div>
+                <form
+                  className="sd-attention-reply-row"
+                  onSubmit={(e) => void handleAnswerElicitation(e, work, entry)}
+                >
+                  <input
+                    type="text"
+                    className="sd-native-input"
+                    aria-label={`Answer ${author} on ${work.title}`}
+                    placeholder={`Answer ${author} to resume work…`}
+                    value={draft}
+                    onChange={(e) =>
+                      setElicitDrafts((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                  />
+                  <button
+                    type="submit"
+                    className="sd-mini-btn"
+                    data-tone="inverse"
+                    disabled={!draft.trim() || sendingCardId === `elicit-${key}`}
+                  >
+                    Answer
+                  </button>
+                </form>
               </article>
             );
           })}

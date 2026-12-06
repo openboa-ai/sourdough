@@ -20,7 +20,8 @@ import {
   isInternalPeerReview,
   normalizeAgentId,
 } from "../state/format";
-import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
+import { AgentGlyph } from "../ui/AgentGlyph";
+import { deriveAvatarStateForAgent } from "../state/graph";
 import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { StatusDot } from "../ui/StatusDot";
 import { WorkFlowGraph } from "../ui/WorkFlowGraph";
@@ -289,7 +290,19 @@ export function WorkWorkspace() {
               title={`Open ${ownerName}'s desk`}
               onClick={() => openEmployeeDesk(ownerId)}
             >
-              <OpticalAvatarFrame agentId={ownerId} agents={data.agents} size={18} frameSize="sm" />
+              <AgentGlyph
+                agentId={ownerId}
+                agents={data.agents}
+                state={deriveAvatarStateForAgent(
+                  ownerId,
+                  data.workItems,
+                  data.shifts,
+                  data.status?.active_pauses ?? [],
+                  data.agents,
+                )}
+                size={22}
+                showOrbit={false}
+              />
               <span>{ownerName}</span>
             </button>
           )}
@@ -432,11 +445,18 @@ export function WorkWorkspace() {
                       <td>
                         <div className="sd-agent-identity">
                           {ownerId && (
-                            <OpticalAvatarFrame
+                            <AgentGlyph
                               agentId={ownerId}
                               agents={data.agents}
-                              size={20}
-                              frameSize="sm"
+                              state={deriveAvatarStateForAgent(
+                                ownerId,
+                                data.workItems,
+                                data.shifts,
+                                data.status?.active_pauses ?? [],
+                                data.agents,
+                              )}
+                              size={24}
+                              showOrbit={false}
                             />
                           )}
                           <span>{humanActorName(t.agent_id, data.agents)}</span>
@@ -518,6 +538,8 @@ export function WorkWorkspace() {
           <WorkFlowGraph
             items={filteredItems}
             agents={data.agents}
+            shifts={data.shifts}
+            activePauses={data.status?.active_pauses ?? []}
             onOpenWork={(id) => openWorkDetail(id)}
           />
         ) : (
@@ -550,11 +572,18 @@ export function WorkWorkspace() {
                           {humanActorName(item.assignee_id, data.agents)}
                         </span>
                         {ownerId && (
-                          <OpticalAvatarFrame
+                          <AgentGlyph
                             agentId={ownerId}
                             agents={data.agents}
-                            size={18}
-                            frameSize="sm"
+                            state={deriveAvatarStateForAgent(
+                              ownerId,
+                              data.workItems,
+                              data.shifts,
+                              data.status?.active_pauses ?? [],
+                              data.agents,
+                            )}
+                            size={24}
+                            showOrbit={false}
                           />
                         )}
                       </div>

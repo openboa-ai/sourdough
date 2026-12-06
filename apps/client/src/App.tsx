@@ -16,6 +16,7 @@ import { BriefingsWorkspace } from "./workspaces/BriefingsWorkspace";
 import { CompanyWorkspace } from "./workspaces/CompanyWorkspace";
 import { ExternalAppWorkspace } from "./workspaces/ExternalAppWorkspace";
 import { FinanceWorkspace } from "./workspaces/FinanceWorkspace";
+import { FlowWorkspace } from "./workspaces/FlowWorkspace";
 import { RepositoryWorkspace } from "./workspaces/RepositoryWorkspace";
 import { SystemWorkspace } from "./workspaces/SystemWorkspace";
 import { WorkWorkspace } from "./workspaces/WorkWorkspace";
@@ -40,11 +41,10 @@ function RoutedClient() {
   switch (activeRoute.kind) {
     case "company":
       content = <CompanyWorkspace />;
-      topbarAction = (
-        <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
-          Direct CEO
-        </Button>
-      );
+      fillHeight = true;
+      break;
+    case "flow":
+      content = <FlowWorkspace initialTab={activeRoute.tab} />;
       break;
     case "briefings":
       content = <BriefingsWorkspace />;
@@ -117,7 +117,7 @@ function RoutedClient() {
   }
 
   return (
-    <Yogurt appearance={appearance} material="mist">
+    <Yogurt appearance={appearance} material="neutral">
       {!connected ? (
         <ConnectionScreen />
       ) : needsFounding ? (

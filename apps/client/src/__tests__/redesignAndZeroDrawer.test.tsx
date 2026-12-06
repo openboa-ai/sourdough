@@ -8,11 +8,18 @@ import {
   humanCron,
 } from "../state/format";
 import { parseUnifiedDiff, summarizeDiff } from "../ui/DiffViewer";
+import { AgentGlyph } from "../ui/AgentGlyph";
+import { AgentRelay } from "../ui/AgentRelay";
 import { HoldToCommitButton } from "../ui/HoldToCommitButton";
 import { extractMarkdownToc, MarkdownRenderer } from "../ui/MarkdownRenderer";
 import { RollingNumber } from "../ui/RollingNumber";
 import { StringListInput } from "../ui/StringListInput";
 import { WorkFlowGraph } from "../ui/WorkFlowGraph";
+import {
+  buildCausalTrajectoryLayout,
+  deriveAgentConnections,
+  deriveWorkRelaySteps,
+} from "../state/graph";
 
 const SAMPLE_AGENTS: AgentItem[] = [
   {
@@ -358,5 +365,102 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     const { container } = render(<RollingNumber value="$267,080.00" splitDecimals />);
     expect(container.textContent).toBe("$267,080.00");
     expect(container.querySelector(".sd-currency-frac")?.textContent).toBe(".00");
+  });
+
+  it("derives typed AgentMesh connections across authority, peer_review, delegation, blocker, and escalation", () => {
+    const workItems: WorkItem[] = [
+      {
+        work_id: "w-1",
+        title: "Q1 Operating Plan",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "ceo",
+        reviewer_id: "board:owner",
+        version: 1,
+      },
+      {
+        work_id: "w-2",
+        title: "Compute Audit",
+        status: "in_review",
+        priority: 2,
+        parent_id: "w-1",
+        assignee_id: "finance",
+        reviewer_id: "ceo",
+        version: 1,
+      },
+      {
+        work_id: "w-3",
+        title: "Market Memo",
+        status: "blocked",
+        priority: 2,
+        assignee_id: "research",
+        reviewer_id: null,
+        blocked_by: ["w-2"],
+        version: 1,
+      },
+    ];
+
+    const graph = deriveAgentConnections(SAMPLE_AGENTS, workItems, []);
+
+    expect(graph.edges.some((c) => c.kind === "escalation" && c.from === "ceo" && c.to === "board")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "peer_review" && c.from === "finance" && c.to === "ceo")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "delegation" && c.from === "ceo" && c.to === "finance")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "blocker" && c.from === "finance" && c.to === "research")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "authority" && c.from === "ceo" && c.to === "research")).toBe(true);
+  });
+
+  it("lays out causal trajectories beyond 4 layers without arbitrary column capping", () => {
+    const deepChain: WorkItem[] = Array.from({ length: 6 }, (_, idx) => ({
+      work_id: `w-${idx}`,
+      title: `Stage ${idx + 1}`,
+      status: idx === 5 ? "in_progress" : "done",
+      priority: 2,
+      parent_id: idx > 0 ? `w-${idx - 1}` : null,
+      assignee_id: SAMPLE_AGENTS[idx % SAMPLE_AGENTS.length].agent_id,
+      reviewer_id: null,
+      version: 1,
+    }));
+
+    const layout = buildCausalTrajectoryLayout(deepChain);
+    expect(layout.nodes).toHaveLength(6);
+    expect(layout.edges).toHaveLength(5);
+    expect(layout.columnCount).toBe(6);
+    expect(Math.max(...layout.nodes.map((n) => n.col))).toBe(5);
+  });
+
+  it("renders naked AgentGlyph orbital arc only when working and emits relay click callbacks", () => {
+    const { container: workingContainer } = render(
+      <AgentGlyph agentId="ceo" agents={SAMPLE_AGENTS} state="working" size={40} />,
+    );
+    expect(workingContainer.querySelector(".yg-agent-glyph-orbit")).not.toBeNull();
+
+    const { container: readyContainer } = render(
+      <AgentGlyph agentId="ceo" agents={SAMPLE_AGENTS} state="ready" size={40} />,
+    );
+    expect(readyContainer.querySelector(".yg-agent-glyph-orbit")).toBeNull();
+
+    const onSelect = vi.fn();
+    const steps = deriveWorkRelaySteps({
+      work: {
+        work_id: "w-rel",
+        title: "Board Memo",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "finance",
+        reviewer_id: "board:owner",
+        version: 1,
+      },
+      agents: SAMPLE_AGENTS,
+      allWork: [],
+      shifts: [],
+      activePauses: [],
+    });
+
+    const { container: relayContainer } = render(
+      <AgentRelay steps={steps} agents={SAMPLE_AGENTS} onSelectAgent={onSelect} />,
+    );
+    expect(relayContainer.querySelectorAll(".yg-relay-filament").length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole("button", { name: /Elin/i }));
+    expect(onSelect).toHaveBeenCalledWith("finance");
   });
 });

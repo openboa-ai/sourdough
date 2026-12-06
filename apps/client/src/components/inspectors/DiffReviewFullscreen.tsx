@@ -257,7 +257,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
 
       {/* Right Diff Review Stage */}
       <section className="sd-diff-stage" aria-label="Proposal diff review">
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingBottom: 16, borderBottom: "1px solid var(--yg-border-subtle)" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingBottom: 16 }}>
           <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
               <div className="sd-section-actions">
@@ -376,7 +376,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
             <span className="sd-section-title">Proposal summary</span>
             {item?.description && <MarkdownRenderer content={item.description} compact />}
             {item?.expected_outcome && (
-              <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--yg-border-subtle)" }}>
+              <div style={{ marginTop: 12, paddingTop: 10 }}>
                 <span className="sd-coord-cap">EXPECTED OUTCOME</span>
                 <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--yg-text)" }}>
                   {item.expected_outcome}

@@ -10,6 +10,7 @@ export interface SegmentedTabsProps<T extends string> {
   onChange: (next: T) => void;
   options: ReadonlyArray<TabOption<T>>;
   size?: "compact" | "default";
+  roleMode?: "tab" | "button";
   className?: string;
 }
 
@@ -19,13 +20,15 @@ export function SegmentedTabs<T extends string>({
   onChange,
   options,
   size = "default",
+  roleMode = "tab",
   className = "",
 }: SegmentedTabsProps<T>) {
+  const isTabMode = roleMode === "tab";
   return (
     <div
       className={`sd-utabs ${className}`.trim()}
       data-size={size}
-      role="tablist"
+      role={isTabMode ? "tablist" : "group"}
       aria-label={label}
     >
       {options.map((opt) => {
@@ -34,8 +37,9 @@ export function SegmentedTabs<T extends string>({
           <button
             key={opt.value}
             type="button"
-            role="tab"
-            aria-selected={active}
+            role={isTabMode ? "tab" : undefined}
+            aria-selected={isTabMode ? active : undefined}
+            aria-pressed={!isTabMode ? active : undefined}
             className="sd-utab"
             data-active={active ? "true" : "false"}
             onClick={() => onChange(opt.value)}

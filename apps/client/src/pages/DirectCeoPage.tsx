@@ -8,7 +8,7 @@ import {
   formatRelativeNs,
   normalizeAgentId,
 } from "../state/format";
-import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
+import { AgentGlyph } from "../ui/AgentGlyph";
 import { StatusDot } from "../ui/StatusDot";
 
 export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }) {
@@ -258,11 +258,10 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
       <aside className="sd-record-rail" aria-label="Executive Lead status and recent directives">
         <div className="sd-card-block" style={{ padding: 14 }}>
           <div className="sd-agent-identity">
-            <OpticalAvatarFrame
+            <AgentGlyph
               agentId={ceoId}
               agents={data.agents}
-              size={34}
-              frameSize="md"
+              size={42}
               state={ceoRunning ? "working" : "ready"}
             />
             <div className="sd-agent-title-block">

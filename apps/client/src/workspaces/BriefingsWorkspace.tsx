@@ -25,7 +25,9 @@ import {
   normalizeAgentId,
 } from "../state/format";
 import { MarkdownRenderer } from "../ui/MarkdownRenderer";
-import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
+import { AgentGlyph } from "../ui/AgentGlyph";
+import { AgentRelay } from "../ui/AgentRelay";
+import { deriveAvatarStateForAgent, deriveWorkRelaySteps } from "../state/graph";
 import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { StatusDot } from "../ui/StatusDot";
 
@@ -45,6 +47,7 @@ export function BriefingsWorkspace() {
     activeRoute,
     openDirectCeo,
     openDiffReview,
+    openEmployeeDesk,
     openWorkDetail,
     openRepoFile,
     loadMoreBriefings,
@@ -589,16 +592,38 @@ export function BriefingsWorkspace() {
                 </div>
               )}
 
+              <div className="sd-relay-banner">
+                <AgentRelay
+                  steps={deriveWorkRelaySteps({
+                    work: activeEntry.work,
+                    agents: data.agents,
+                    allWork: data.workItems,
+                    shifts: data.shifts,
+                    activePauses: data.status?.active_pauses ?? [],
+                  })}
+                  agents={data.agents}
+                  size="sm"
+                  onSelectAgent={(aid) => openEmployeeDesk(aid)}
+                />
+              </div>
+
               <div className="sd-briefing-telemetry" aria-label="Proposal verification telemetry">
                 <div>
                   <div className="sd-coord-cap">PROPOSED BY</div>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 4 }}>
                     {normalizeAgentId(activeEntry.work.assignee_id) && (
-                      <OpticalAvatarFrame
+                      <AgentGlyph
                         agentId={normalizeAgentId(activeEntry.work.assignee_id)!}
                         agents={data.agents}
-                        size={20}
-                        frameSize="sm"
+                        state={deriveAvatarStateForAgent(
+                          activeEntry.work.assignee_id,
+                          data.workItems,
+                          data.shifts,
+                          data.status?.active_pauses ?? [],
+                          data.agents,
+                        )}
+                        size={24}
+                        showOrbit={false}
                       />
                     )}
                     <span className="sd-telemetry-val">
@@ -710,12 +735,12 @@ export function BriefingsWorkspace() {
                     <div className="sd-coord-cap">ASKED BY</div>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 4 }}>
                       {normalizeAgentId(activeEntry.entry.author_id) && (
-                        <OpticalAvatarFrame
+                        <AgentGlyph
                           agentId={normalizeAgentId(activeEntry.entry.author_id)!}
                           agents={data.agents}
-                          size={20}
-                          frameSize="sm"
+                          size={24}
                           state="waiting"
+                          showOrbit={false}
                         />
                       )}
                       <span className="sd-telemetry-val">
@@ -831,11 +856,18 @@ export function BriefingsWorkspace() {
               <div className="sd-stage-narrow">
                 <div className="sd-section-head">
                   <div className="sd-agent-identity">
-                    <OpticalAvatarFrame
+                    <AgentGlyph
                       agentId={normalizeAgentId(activeEntry.briefing.author_id) ?? "ceo"}
                       agents={data.agents}
-                      size={26}
-                      frameSize="sm"
+                      state={deriveAvatarStateForAgent(
+                        activeEntry.briefing.author_id,
+                        data.workItems,
+                        data.shifts,
+                        data.status?.active_pauses ?? [],
+                        data.agents,
+                      )}
+                      size={32}
+                      showOrbit={false}
                     />
                     <div className="sd-agent-title-block">
                       <span className="sd-label">

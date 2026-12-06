@@ -77,6 +77,14 @@ export function humanRuntimeLabel(provider?: string | null, adapter?: string | n
 export function isDesktopWebView(): boolean {
   if (typeof window === "undefined") return false;
   if (window.location.origin.startsWith("zero://")) return true;
+  const win = window as unknown as {
+    zero?: unknown;
+    __SOURDOUGH_DESKTOP__?: boolean;
+  };
+  if (win.__SOURDOUGH_DESKTOP__ || win.zero) return true;
+  if (typeof document !== "undefined" && document.documentElement.dataset.sdDesktop === "true") {
+    return true;
+  }
   return new URLSearchParams(window.location.search).get("desktop") === "1";
 }
 
@@ -426,6 +434,17 @@ export function deriveEmployeeSummary(input: {
     if (!norm || norm === agent.agent_id || isBoardActor(reviewerId)) return null;
     return allAgents.some((a) => a.agent_id === norm) ? norm : null;
   };
+  const anyPeerCounterpart =
+    resolveCounterpart(peerReviewWork?.reviewer_id) ??
+    (() => {
+      const reviewingForPeer = workItems.find(
+        (w) =>
+          w.status === "in_review" &&
+          normalizeAgentId(w.reviewer_id) === agent.agent_id &&
+          normalizeAgentId(w.assignee_id) !== agent.agent_id,
+      );
+      return resolveCounterpart(reviewingForPeer?.assignee_id);
+    })();
 
   // 1. Paused
   if (isPaused) {
@@ -505,7 +524,7 @@ export function deriveEmployeeSummary(input: {
       focusTitle: runningWork?.title ?? runningShift.session_scope ?? "Running autonomous cycle",
       directionLabel: "Active cycle",
       artifactSummary: summarizeArtifacts(runningWork),
-      counterpartId: null,
+      counterpartId: anyPeerCounterpart,
     };
   }
 

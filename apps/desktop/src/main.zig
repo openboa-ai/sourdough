@@ -1,7 +1,26 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const runner = @import("runner");
 const native_sdk = @import("native_sdk");
 const watcher = @import("watcher.zig");
+
+const use_macos_surface = builtin.os.tag == .macos and !builtin.is_test;
+
+extern fn sourdough_macos_configure_surface() void;
+extern fn sourdough_macos_set_appearance(mode: c_int) void;
+extern fn sourdough_macos_start_window_drag() void;
+
+fn macosConfigureSurface() void {
+    if (comptime use_macos_surface) sourdough_macos_configure_surface();
+}
+
+fn macosSetAppearance(mode: c_int) void {
+    if (comptime use_macos_surface) sourdough_macos_set_appearance(mode);
+}
+
+fn macosStartWindowDrag() void {
+    if (comptime use_macos_surface) sourdough_macos_start_window_drag();
+}
 
 pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
@@ -23,6 +42,8 @@ pub const cmd_quit = "board.quit";
 
 pub const bridge_set_watch_target = "sourdough.desktop.setWatchTarget";
 pub const bridge_sync_tray = "sourdough.desktop.syncTray";
+pub const bridge_set_appearance = "sourdough.desktop.setAppearance";
+pub const bridge_start_window_drag = "sourdough.desktop.startWindowDrag";
 
 pub const desktop_permissions = [_][]const u8{
     native_sdk.security.permission_notifications,
@@ -78,6 +99,8 @@ pub const builtin_bridge_policy = native_sdk.BridgePolicy{
 pub const app_bridge_commands = [_]native_sdk.BridgeCommandPolicy{
     .{ .name = bridge_set_watch_target, .permissions = &perm_network, .origins = &allowed_origins },
     .{ .name = bridge_sync_tray, .permissions = &perm_notifications, .origins = &allowed_origins },
+    .{ .name = bridge_set_appearance, .permissions = &perm_command, .origins = &allowed_origins },
+    .{ .name = bridge_start_window_drag, .permissions = &perm_command, .origins = &allowed_origins },
 };
 
 pub const app_bridge_policy = native_sdk.BridgePolicy{
@@ -166,6 +189,10 @@ const WatchTargetPayload = struct {
     company_name: ?[]const u8 = null,
 };
 
+const AppearancePayload = struct {
+    appearance: ?[]const u8 = null,
+};
+
 pub const DesktopApp = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
@@ -227,7 +254,7 @@ pub const DesktopApp = struct {
         };
     }
 
-    pub fn bridgeHandlers(self: *@This()) [2]native_sdk.BridgeHandler {
+    pub fn bridgeHandlers(self: *@This()) [4]native_sdk.BridgeHandler {
         return .{
             .{
                 .name = bridge_set_watch_target,
@@ -238,6 +265,16 @@ pub const DesktopApp = struct {
                 .name = bridge_sync_tray,
                 .context = self,
                 .invoke_fn = handleSyncTray,
+            },
+            .{
+                .name = bridge_set_appearance,
+                .context = self,
+                .invoke_fn = handleSetAppearance,
+            },
+            .{
+                .name = bridge_start_window_drag,
+                .context = self,
+                .invoke_fn = handleStartWindowDrag,
             },
         };
     }
@@ -250,6 +287,9 @@ pub const DesktopApp = struct {
     fn onStart(context: *anyopaque, runtime: *native_sdk.Runtime) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(context));
         self.runtime_ptr = runtime;
+        // Ensure primary WebView exists prior to initial load so native chrome and appearance hooks bind cleanly.
+        runtime.options.platform.services.setWebViewLayer(1, "main", 0) catch {};
+        macosConfigureSurface();
         self.installTray(runtime);
         if (self.poll_enabled) {
             runtime.startTimer(watcher_timer_id, watcher_interval_ns, true) catch {};
@@ -309,7 +349,7 @@ pub const DesktopApp = struct {
         };
         runtime.createTray(.{
             .title = display_name,
-            .tooltip = "Sourdough Autonomous Board Client",
+            .tooltip = "Sourdough",
             .visible = true,
             .items = &items,
             .activation_command = cmd_open_board,
@@ -418,6 +458,49 @@ pub const DesktopApp = struct {
         if (self.runtime_ptr) |rt| {
             self.applyOverviewSnapshot(rt, snap);
         }
+        return std.fmt.bufPrint(output, "{{\"ok\":true}}", .{});
+    }
+
+    fn handleSetAppearance(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        const parsed = try std.json.parseFromSlice(
+            AppearancePayload,
+            self.allocator,
+            invocation.request.payload,
+            .{ .ignore_unknown_fields = true },
+        );
+        defer parsed.deinit();
+
+        const raw = parsed.value.appearance orelse "system";
+        var scheme: native_sdk.platform.WindowColorScheme = .system;
+        var mode: c_int = 0;
+        if (std.mem.eql(u8, raw, "light")) {
+            scheme = .light;
+            mode = 1;
+        } else if (std.mem.eql(u8, raw, "dark")) {
+            scheme = .dark;
+            mode = 2;
+        }
+
+        if (self.runtime_ptr) |rt| {
+            rt.options.platform.services.setWindowColorScheme(1, scheme) catch {};
+        }
+        macosSetAppearance(mode);
+        return std.fmt.bufPrint(output, "{{\"ok\":true,\"appearance\":\"{s}\"}}", .{raw});
+    }
+
+    fn handleStartWindowDrag(
+        context: *anyopaque,
+        invocation: native_sdk.bridge.Invocation,
+        output: []u8,
+    ) anyerror![]const u8 {
+        _ = context;
+        _ = invocation;
+        macosStartWindowDrag();
         return std.fmt.bufPrint(output, "{{\"ok\":true}}", .{});
     }
 };
@@ -547,7 +630,11 @@ test "builtin and app bridge policies allowlist expected commands strictly on pi
 
     try std.testing.expect(app_bridge_policy.allows(bridge_set_watch_target, "zero://app"));
     try std.testing.expect(app_bridge_policy.allows(bridge_sync_tray, "zero://app"));
+    try std.testing.expect(app_bridge_policy.allows(bridge_set_appearance, "zero://app"));
+    try std.testing.expect(app_bridge_policy.allows(bridge_start_window_drag, "zero://app"));
     try std.testing.expect(!app_bridge_policy.allows(bridge_set_watch_target, "https://untrusted.example"));
+    try std.testing.expect(!app_bridge_policy.allows(bridge_set_appearance, "https://untrusted.example"));
+    try std.testing.expect(!app_bridge_policy.allows(bridge_start_window_drag, "https://untrusted.example"));
 }
 
 test "DesktopApp installs tray, updates badge, coalesces escalation notifications, and routes commands" {

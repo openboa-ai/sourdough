@@ -20,6 +20,8 @@ import {
   isInternalPeerReview,
   normalizeAgentId,
 } from "../state/format";
+import { deriveWorkRelaySteps } from "../state/graph";
+import { AgentRelay } from "../ui/AgentRelay";
 import { MarkdownRenderer } from "../ui/MarkdownRenderer";
 import { ShareBar } from "../ui/MiniBar";
 import { StatusDot } from "../ui/StatusDot";
@@ -236,6 +238,22 @@ export function WorkDetailPage({ workId }: { workId: string }) {
               </button>
             )}
           </div>
+        </div>
+
+        {/* Inline Agent Handoff Lineage */}
+        <div className="sd-relay-banner">
+          <AgentRelay
+            steps={deriveWorkRelaySteps({
+              work: details,
+              agents: data.agents,
+              allWork: data.workItems,
+              shifts: data.shifts,
+              activePauses: data.status?.active_pauses ?? [],
+            })}
+            agents={data.agents}
+            size="sm"
+            onSelectAgent={(aid) => openEmployeeDesk(aid)}
+          />
         </div>
 
         {/* Description */}

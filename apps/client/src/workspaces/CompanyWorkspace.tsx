@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { useCompany } from "../state/companyStore";
 import { countBoardDecisions, isBoardEscalatedWork } from "../state/format";
+import { CommandDock } from "../ui/CommandDock";
 import { BriefingsMilestonesPanel } from "./company/BriefingsMilestonesPanel";
 import { ContinuityStrip } from "./company/ContinuityStrip";
 import { DecisionsExceptionsPanel } from "./company/DecisionsExceptionsPanel";
@@ -34,18 +35,30 @@ export function CompanyWorkspace() {
   const totalExceptions =
     data.overview?.exception_count ?? blockedWork.length + deadLetterItems.length;
 
+  const openCommandPalette = () => {
+    window.dispatchEvent(new Event("sourdough:open-palette"));
+  };
+
   return (
-    <div className="sd-stage-inner">
-      <ContinuityStrip totalExceptions={totalExceptions} />
-      <DecisionsExceptionsPanel
-        pendingApprovals={pendingApprovals}
-        blockedWork={blockedWork}
-        deadLetterItems={deadLetterItems}
-        totalDecisions={totalDecisions}
-        totalExceptions={totalExceptions}
-      />
-      <LivingOrgCanvas />
-      <BriefingsMilestonesPanel />
+    <div className="sd-desk-shell">
+      <div className="sd-desk-scroll">
+        <div className="sd-desk-inner">
+          <ContinuityStrip totalExceptions={totalExceptions} />
+          <LivingOrgCanvas />
+          <DecisionsExceptionsPanel
+            pendingApprovals={pendingApprovals}
+            blockedWork={blockedWork}
+            deadLetterItems={deadLetterItems}
+            totalDecisions={totalDecisions}
+            totalExceptions={totalExceptions}
+          />
+          <BriefingsMilestonesPanel />
+        </div>
+      </div>
+
+      <footer className="sd-desk-footer">
+        <CommandDock onOpenPalette={openCommandPalette} />
+      </footer>
     </div>
   );
 }

@@ -13,7 +13,8 @@ import {
   splitMinorAmount,
 } from "../state/format";
 import { ComparisonBar } from "../ui/MiniBar";
-import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
+import { AgentGlyph } from "../ui/AgentGlyph";
+import { deriveAvatarStateForAgent } from "../state/graph";
 import { RollingNumber } from "../ui/RollingNumber";
 import { StatusDot } from "../ui/StatusDot";
 
@@ -383,11 +384,18 @@ export function FinanceWorkspace() {
                       <td>
                         <div className="sd-agent-identity">
                           {agent && (
-                            <OpticalAvatarFrame
+                            <AgentGlyph
                               agentId={agent.agent_id}
                               agents={data.agents}
-                              size={24}
-                              frameSize="sm"
+                              state={deriveAvatarStateForAgent(
+                                agent.agent_id,
+                                data.workItems,
+                                data.shifts,
+                                data.status?.active_pauses ?? [],
+                                data.agents,
+                              )}
+                              size={28}
+                              showOrbit={false}
                             />
                           )}
                           <div className="sd-agent-title-block">

@@ -18,7 +18,7 @@ import {
 } from "../state/format";
 import { MarkdownRenderer } from "../ui/MarkdownRenderer";
 import { ShareBar } from "../ui/MiniBar";
-import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
+import { AgentGlyph } from "../ui/AgentGlyph";
 import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { StatusDot } from "../ui/StatusDot";
 
@@ -226,11 +226,10 @@ export function EmployeeDeskPage({
         {/* Identity Hero Band */}
         <div className="sd-identity-hero">
           <div className="sd-agent-identity" style={{ gap: 14 }}>
-            <OpticalAvatarFrame
+            <AgentGlyph
               agentId={agent.agent_id}
               agents={data.agents}
-              size={40}
-              frameSize="lg"
+              size={52}
               state={summary.avatarState}
             />
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>

@@ -6,6 +6,8 @@ import {
   humanActorName,
   normalizeAgentId,
 } from "../state/format";
+import { deriveAvatarStateForAgent } from "../state/graph";
+import { AgentGlyph } from "./AgentGlyph";
 import { StatusDot } from "./StatusDot";
 
 interface UnifiedPulseItem {
@@ -29,7 +31,7 @@ function formatTMinus(targetNs: number | null | undefined, nowMs: number): strin
   const m = Math.floor((diffSec % 3600) / 60);
   const s = diffSec % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `T-${pad(h)}:${pad(m)}:${pad(s)}`;
+  return h > 0 ? `T-${pad(h)}:${pad(m)}:${pad(s)}` : `T-${pad(m)}:${pad(s)}`;
 }
 
 function humanizeTopic(topic: string, payload: Record<string, unknown>): string {
@@ -68,6 +70,7 @@ export function LivePulseIsland() {
     openWorkDetail,
     openEmployeeDesk,
     setWorkspace,
+    refreshAll,
   } = useCompany();
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const [open, setOpen] = useState(false);
@@ -78,14 +81,12 @@ export function LivePulseIsland() {
   const activeShifts = data.overview?.active_shifts ?? 0;
   const exceptions = data.overview?.exception_count ?? 0;
 
-  // Live 1s T-minus ticker only when a future wake exists within 24h
   useEffect(() => {
     if (!nextWakeNs) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [nextWakeNs]);
 
-  // Close popover on outside click or Escape
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -104,7 +105,6 @@ export function LivePulseIsland() {
     };
   }, [open]);
 
-  // Hydrate immediately from shifts + auditEntries and merge real-time SSE pulseEvents on top
   const streamItems = useMemo<UnifiedPulseItem[]>(() => {
     const out: UnifiedPulseItem[] = [];
     const seen = new Set<string>();
@@ -196,9 +196,9 @@ export function LivePulseIsland() {
   const primaryStatus = isPaused
     ? "PAUSED"
     : activeShifts > 0
-      ? `${activeShifts} RUNNING`
+      ? `${activeShifts} ACTIVE`
       : sseState === "live"
-        ? "AUTONOMY LIVE"
+        ? "LIVE"
         : sseState.toUpperCase();
 
   const handleRowClick = (item: UnifiedPulseItem) => {
@@ -215,7 +215,7 @@ export function LivePulseIsland() {
   };
 
   return (
-    <div ref={containerRef} className="sd-topbar-center">
+    <div ref={containerRef} className="sd-pulse-anchor">
       <button
         type="button"
         className="sd-pulse-island"
@@ -228,61 +228,39 @@ export function LivePulseIsland() {
           tone={pillTone}
           pulse={!isPaused && (activeShifts > 0 || sseState === "live")}
         />
-        <span className="sd-coord-cap" style={{ color: "var(--yg-text)" }}>
-          {primaryStatus}
-        </span>
+        <span className="sd-coord-cap sd-pulse-status">{primaryStatus}</span>
         {countdown && !isPaused && (
           <>
             <span className="sd-pulse-sep" aria-hidden="true">
               ·
             </span>
-            <span className="sd-mono sd-tabular" style={{ fontSize: 11.5, color: "var(--yg-muted)" }}>
+            <span className="sd-mono sd-tabular sd-pulse-countdown">
               {countdown}
             </span>
           </>
-        )}
-        {activeShifts > 0 && !isPaused && (
-          <span className="sd-pulse-island-scan" aria-hidden="true">
-            <span className="sd-scan-rail-bar" />
-          </span>
         )}
       </button>
 
       {open && (
         <div className="sd-pulse-popover" role="region" aria-label="Live telemetry feed">
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div className="sd-pulse-head">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <StatusDot tone={pillTone} pulse={!isPaused && sseState === "live"} />
-              <span className="sd-coord-cap" style={{ color: "var(--yg-text)" }}>
-                TELEMETRY STREAM
-              </span>
+              <span className="sd-coord-cap">TELEMETRY STREAM</span>
             </div>
-            <span className="sd-mono sd-muted-small" style={{ fontSize: 11 }}>
-              {data.pulseEvents.length > 0 ? `${data.pulseEvents.length} live` : "Snapshot hydrated"}
+            <span className="sd-mono sd-muted-small">
+              {data.pulseEvents.length > 0 ? `${data.pulseEvents.length} live` : "Synced"}
             </span>
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-              gap: 6,
-              padding: "8px 10px",
-              borderRadius: 8,
-              border: "1px solid var(--yg-border-subtle)",
-              background: "var(--yg-field)",
-            }}
-          >
+          <div className="sd-pulse-stats">
             <div>
               <div className="sd-coord-cap">ACTIVE</div>
               <div className="sd-telemetry-val">{activeShifts}</div>
             </div>
             <div>
               <div className="sd-coord-cap">EXCEPTIONS</div>
-              <div
-                className="sd-telemetry-val"
-                style={{ color: exceptions > 0 ? "var(--yg-danger)" : "var(--yg-text)" }}
-              >
+              <div className="sd-telemetry-val" data-danger={exceptions > 0 ? "true" : "false"}>
                 {exceptions}
               </div>
             </div>
@@ -300,55 +278,64 @@ export function LivePulseIsland() {
                 Awaiting first autonomous event.
               </span>
             ) : (
-              streamItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="sd-pulse-row"
-                  onClick={() => handleRowClick(item)}
-                >
-                  <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
-                    <span style={{ marginTop: 4 }}>
-                      <StatusDot tone={item.tone} />
-                    </span>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                      <span
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: 500,
-                          color: "var(--yg-text)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {item.title}
-                      </span>
-                      <span className="sd-muted-small" style={{ fontSize: 11 }}>
-                        {item.actor} · {item.source === "live" ? "SSE" : item.source}
-                      </span>
+              streamItems.map((item) => {
+                const isKnownAgent = Boolean(
+                  item.agentId && data.agents.some((a) => normalizeAgentId(a.agent_id) === item.agentId),
+                );
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="sd-pulse-row"
+                    onClick={() => handleRowClick(item)}
+                  >
+                    <div className="sd-pulse-row-left">
+                      {isKnownAgent && item.agentId ? (
+                        <AgentGlyph
+                          agentId={item.agentId}
+                          agents={data.agents}
+                          state={deriveAvatarStateForAgent(
+                            item.agentId,
+                            data.workItems,
+                            data.shifts,
+                            data.status?.active_pauses ?? [],
+                            data.agents,
+                          )}
+                          size={22}
+                          showOrbit={false}
+                        />
+                      ) : (
+                        <span style={{ marginTop: 4 }}>
+                          <StatusDot tone={item.tone} />
+                        </span>
+                      )}
+                      <div className="sd-pulse-row-body">
+                        <span className="sd-pulse-row-title">{item.title}</span>
+                        <span className="sd-muted-small">
+                          {item.actor} · {item.source === "live" ? "SSE" : item.source}
+                        </span>
+                      </div>
                     </div>
-                  </div>
-                  <span className="sd-mono sd-muted-small" style={{ fontSize: 11, flexShrink: 0 }}>
-                    {formatRelativeNs(item.tsNs)}
-                  </span>
-                </button>
-              ))
+                    <span className="sd-mono sd-muted-small sd-pulse-row-time">
+                      {formatRelativeNs(item.tsNs)}
+                    </span>
+                  </button>
+                );
+              })
             )}
           </div>
 
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingTop: 6,
-              borderTop: "1px solid var(--yg-border-subtle)",
-            }}
-          >
-            <span className="sd-muted-small sd-mono" style={{ fontSize: 11 }}>
-              SSE: {sseState}
-            </span>
+          <div className="sd-pulse-foot">
+            <button
+              type="button"
+              className="sd-link-btn"
+              onClick={() => {
+                setOpen(false);
+                void refreshAll();
+              }}
+            >
+              Refresh
+            </button>
             <button
               type="button"
               className="sd-link-btn"
