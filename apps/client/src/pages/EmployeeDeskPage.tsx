@@ -229,7 +229,7 @@ export function EmployeeDeskPage({
             <OpticalAvatarFrame
               agentId={agent.agent_id}
               agents={data.agents}
-              size={44}
+              size={40}
               frameSize="lg"
               state={summary.avatarState}
             />

@@ -56,7 +56,7 @@ export function AgentCard({
           <OpticalAvatarFrame
             agentId={agent.agent_id}
             agents={allAgents}
-            size={34}
+            size={30}
             frameSize="md"
             state={summary.avatarState}
           />

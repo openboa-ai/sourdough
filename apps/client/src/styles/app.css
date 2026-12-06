@@ -2927,71 +2927,142 @@
     white-space: nowrap;
   }
 
-  /* Optical Specimen Framing for <AgentAvatar /> */
+  /* 2.5D Clear Optical Acrylic / Polished Ice Capsule for <AgentAvatar /> */
   .sd-avatar-aperture {
+    --sd-ice-accent: var(--yg-brand-ink);
+    --sd-ice-highlight: var(--yg-canvas);
+    --sd-ice-core-top: var(--yg-canvas);
+    --sd-ice-core-mid: var(--yg-surface);
+    --sd-ice-core-bot: var(--yg-hover);
+    --sd-ice-inner-wall: color-mix(in srgb, var(--yg-border-chrome) 52%, transparent);
+    --sd-ice-dome-top-op: 0.72;
+    --sd-ice-dome-mid-op: 0.22;
+    --sd-ice-glint-op: 0.22;
+    --sd-ice-glint-peak: 0.56;
+
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 3px;
+    inline-size: 44px;
+    block-size: 44px;
+    padding: 5px;
     border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--sd-ice-accent) 26%, var(--yg-border-chrome));
     background: var(--yg-surface);
-    border: 1px solid var(--yg-border-subtle);
+    overflow: hidden;
     flex-shrink: 0;
+    isolation: isolate;
+    box-shadow:
+      inset 0 1px 0 var(--yg-canvas),
+      inset 0 -4px 6px color-mix(in srgb, var(--sd-ice-accent) 18%, transparent),
+      0 1px 2px color-mix(in srgb, var(--yg-text) 10%, transparent),
+      0 5px 12px -3px color-mix(in srgb, var(--sd-ice-accent) 22%, transparent);
     transition:
+      transform 220ms var(--yg-settle),
       border-color var(--yg-press) var(--yg-settle),
-      background-color var(--yg-press) var(--yg-settle);
+      box-shadow 220ms var(--yg-settle);
+  }
+
+  .yg-root[data-appearance="dark"] .sd-avatar-aperture {
+    --sd-ice-highlight: var(--yg-text);
+    --sd-ice-core-top: color-mix(in srgb, var(--yg-elevated) 76%, var(--yg-text) 10%);
+    --sd-ice-core-mid: color-mix(in srgb, var(--yg-canvas) 82%, var(--sd-ice-accent) 8%);
+    --sd-ice-core-bot: var(--yg-surface);
+    --sd-ice-inner-wall: color-mix(in srgb, var(--yg-text) 18%, transparent);
+    --sd-ice-dome-top-op: 0.28;
+    --sd-ice-dome-mid-op: 0.08;
+    --sd-ice-glint-op: 0.14;
+    --sd-ice-glint-peak: 0.32;
+
+    border-color: color-mix(in srgb, var(--sd-ice-accent) 42%, var(--yg-border-chrome));
+    box-shadow:
+      inset 0 1px 0 color-mix(in srgb, var(--yg-text) 34%, transparent),
+      inset 0 -4px 8px color-mix(in srgb, var(--sd-ice-accent) 34%, transparent),
+      0 2px 6px color-mix(in srgb, var(--yg-surface) 80%, transparent),
+      0 7px 16px -4px color-mix(in srgb, var(--sd-ice-accent) 30%, transparent);
   }
 
   .sd-avatar-aperture[data-size="sm"] {
-    padding: 2px;
+    inline-size: 28px;
+    block-size: 28px;
+    padding: 3px;
     border-radius: 8px;
   }
 
   .sd-avatar-aperture[data-size="lg"] {
-    padding: 4px;
+    inline-size: 58px;
+    block-size: 58px;
+    padding: 7px;
     border-radius: 16px;
   }
 
   .sd-avatar-aperture[data-state="working"],
   .sd-avatar-aperture[data-state="thinking"] {
-    border-color: var(--yg-brand-ink);
+    --sd-ice-accent: var(--yg-brand-ink);
   }
 
   .sd-avatar-aperture[data-state="waiting"] {
-    border-color: var(--yg-warning);
+    --sd-ice-accent: var(--yg-warning);
   }
 
   .sd-avatar-aperture[data-state="blocked"] {
-    border-color: var(--yg-danger);
+    --sd-ice-accent: var(--yg-danger);
   }
 
   .sd-avatar-aperture[data-state="done"] {
-    border-color: var(--yg-success);
+    --sd-ice-accent: var(--yg-success);
   }
 
-  .sd-aperture-corner {
+  .sd-acrylic-back,
+  .sd-acrylic-front {
     position: absolute;
-    inline-size: 4px;
-    block-size: 4px;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
     pointer-events: none;
-    border-color: var(--yg-border-chrome);
-    border-style: solid;
-    border-width: 0;
   }
-  .sd-aperture-corner[data-pos="tl"] {
-    inset-block-start: -1px;
-    inset-inline-start: -1px;
-    border-block-start-width: 1px;
-    border-inline-start-width: 1px;
-    border-start-start-radius: 4px;
+
+  .sd-acrylic-back {
+    z-index: 0;
   }
-  .sd-aperture-corner[data-pos="br"] {
-    inset-block-end: -1px;
-    inset-inline-end: -1px;
-    border-block-end-width: 1px;
-    border-inline-end-width: 1px;
-    border-end-end-radius: 4px;
+
+  .sd-acrylic-subject {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transform: translateY(-1px);
+    filter: drop-shadow(0 3px 3px color-mix(in srgb, var(--yg-text) 20%, transparent));
+    transition: transform 240ms var(--yg-settle);
+  }
+
+  .yg-root[data-appearance="dark"] .sd-acrylic-subject {
+    filter: drop-shadow(0 4px 5px color-mix(in srgb, var(--yg-surface) 85%, transparent));
+  }
+
+  .sd-acrylic-front {
+    z-index: 2;
+  }
+
+  .sd-acrylic-glint {
+    transition: transform 320ms var(--yg-settle);
+  }
+
+  .sd-agent-card:hover .sd-avatar-aperture,
+  .sd-avatar-aperture:hover {
+    transform: translateY(-1px);
+  }
+
+  .sd-agent-card:hover .sd-acrylic-subject,
+  .sd-avatar-aperture:hover .sd-acrylic-subject {
+    transform: translateY(-2px) scale(1.03);
+  }
+
+  .sd-agent-card:hover .sd-acrylic-glint,
+  .sd-avatar-aperture:hover .sd-acrylic-glint {
+    transform: translate(8px, 6px);
   }
 
   /* Topbar Centered Live Autonomy Pulse Island */
