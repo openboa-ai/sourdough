@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { AgentAvatar, EmptyResult, Notice } from "@openboa/yogurt";
+import { EmptyResult, Notice, Progress } from "@openboa/yogurt";
 import type { ShiftTranscript } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
-  avatarPropsForAgent,
   formatCompactTokens,
   formatMinorAmount,
   formatNsDateTime,
@@ -13,6 +12,7 @@ import {
   normalizeAgentId,
 } from "../../state/format";
 import { DiffViewer } from "../../ui/DiffViewer";
+import { OpticalAvatarFrame } from "../../ui/OpticalAvatarFrame";
 import { SegmentedTabs } from "../../ui/SegmentedTabs";
 import { StatusDot } from "../../ui/StatusDot";
 
@@ -103,21 +103,21 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
           payload: act,
         });
       });
-    } else {
-      transcript.session_entries.forEach((s, idx) => {
-        const flagged = s.kind.includes("fail") || s.kind.includes("error");
-        list.push({
-          id: `sess-${idx}`,
-          time: formatNsTime(s.occurred_at_ns),
-          title: s.kind.replace(/_/g, " "),
-          resource: s.agent_id,
-          outcome: flagged ? "error" : "ok",
-          mutating: false,
-          flagged,
-          payload: s.data,
-        });
-      });
     }
+    // Always include session_entries so timestamped runtime events are never discarded
+    transcript.session_entries.forEach((s, idx) => {
+      const flagged = s.kind.includes("fail") || s.kind.includes("error");
+      list.push({
+        id: `sess-${idx}`,
+        time: formatNsTime(s.occurred_at_ns),
+        title: s.kind.replace(/_/g, " "),
+        resource: s.agent_id,
+        outcome: flagged ? "error" : "ok",
+        mutating: false,
+        flagged,
+        payload: s.data,
+      });
+    });
     transcript.audit_entries.forEach((a) => {
       list.push({
         id: a.audit_id,
@@ -171,19 +171,30 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
     <div className="sd-stage-inner">
       <div className="sd-identity-hero">
         <div className="sd-agent-identity" style={{ gap: 12 }}>
-          <AgentAvatar
-            {...avatarPropsForAgent(agentId, data.agents)}
+          <OpticalAvatarFrame
+            agentId={agentId}
+            agents={data.agents}
             size={36}
+            frameSize="md"
             state={transcript.shift.status === "running" ? "working" : "ready"}
-            label=""
           />
           <div>
             <div className="sd-section-actions">
               <h1 className="sd-md-h1" style={{ margin: 0 }}>
-                {actorName} · Execution Trace
+                {actorName} · Flight Recorder
               </h1>
-              <StatusDot tone={st.tone} label={st.label} />
-              {receipt?.no_op && <span className="sd-type-tag">NO_OP</span>}
+              <StatusDot
+                tone={st.tone}
+                label={st.label}
+                pulse={transcript.shift.status === "running"}
+              />
+              {receipt?.no_op && <span className="sd-runtime-chip">NO_OP</span>}
+              {transcript.shift.repo_before_sha && transcript.shift.repo_after_sha && (
+                <span className="sd-runtime-chip">
+                  {transcript.shift.repo_before_sha.slice(0, 7)} →{" "}
+                  {transcript.shift.repo_after_sha.slice(0, 7)}
+                </span>
+              )}
             </div>
             <span className="sd-muted-small sd-tabular">
               Started {formatNsDateTime(transcript.shift.started_at_ns)}
@@ -233,6 +244,15 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
           <span className="sd-kpi-val sd-tabular">
             {cachePct}% · {formatCompactTokens(usageTotals.peakContext)}
           </span>
+          <div className="sd-seg-compact" style={{ marginTop: 4 }}>
+            <Progress
+              label={`Cache hit ${cachePct}%`}
+              presentation="segmented"
+              segments={10}
+              value={cachePct}
+              max={100}
+            />
+          </div>
         </div>
         <div className="sd-kpi-cell">
           <span className="sd-kpi-label">Observed spend</span>

@@ -7,7 +7,7 @@ export type WorkspaceId =
   | "repository"
   | "system";
 
-export type WorkViewMode = "list" | "tree" | "board" | "routines";
+export type WorkViewMode = "list" | "tree" | "board" | "flow" | "routines";
 export type EmployeeDeskTab = "overview" | "cycles" | "files" | "authority" | "direct";
 export type RepoTabMode = "files" | "branches" | "history";
 export type SystemSectionId = "settings" | "apps" | "policies" | "audit" | "backup";

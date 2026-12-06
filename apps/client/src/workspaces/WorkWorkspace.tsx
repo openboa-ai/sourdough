@@ -1,12 +1,11 @@
 import { useMemo, useState } from "react";
-import { AgentAvatar, EmptyResult, Icon } from "@openboa/yogurt";
+import { EmptyResult, Icon, Progress } from "@openboa/yogurt";
 import type { WorkItem, WorkViewMode } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
   activeAgentsOnly,
   agentDisplayName,
-  avatarPropsForAgent,
   extractWorkBranch,
   formatCompactTokens,
   formatFutureRelativeNs,
@@ -21,9 +20,10 @@ import {
   isInternalPeerReview,
   normalizeAgentId,
 } from "../state/format";
-import { ShareBar } from "../ui/MiniBar";
+import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
 import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { StatusDot } from "../ui/StatusDot";
+import { WorkFlowGraph } from "../ui/WorkFlowGraph";
 
 export function WorkWorkspace() {
   const {
@@ -245,14 +245,37 @@ export function WorkWorkspace() {
               {blockedCount > 0 && (
                 <StatusDot tone="danger" label={`Blocked by ${blockedCount}`} />
               )}
-              {branch && <span className="sd-mono">{branch}</span>}
+              {(item.dependents?.length ?? 0) > 0 && (
+                <span className="sd-runtime-chip">unblocks {item.dependents!.length}</span>
+              )}
+              {branch && !isBoardApproval && (
+                <span className="sd-muted-small">Changes staged</span>
+              )}
             </div>
+            {item.status === "in_progress" && (
+              <div className="sd-scan-rail" style={{ maxInlineSize: 160, marginTop: 4 }} aria-hidden="true">
+                <span className="sd-scan-rail-bar" />
+              </div>
+            )}
           </div>
         </div>
 
         <div className="sd-work-row-right" onClick={(e) => e.stopPropagation()}>
           {childPct !== null && (
-            <ShareBar pct={childPct} tone="brand" label={`${doneKids}/${kids.length}`} />
+            <div className="sd-seg-inline sd-seg-compact">
+              <div className="sd-seg-inline-bar">
+                <Progress
+                  label={`Sub-items ${doneKids}/${kids.length}`}
+                  presentation="segmented"
+                  segments={8}
+                  value={childPct}
+                  max={100}
+                />
+              </div>
+              <span className="sd-muted-small sd-mono sd-tabular">
+                {doneKids}/{kids.length}
+              </span>
+            </div>
           )}
           {healthInfo && <StatusDot tone={healthInfo.tone} label={healthInfo.label} />}
           {outcomeInfo && <StatusDot tone={outcomeInfo.tone} label={outcomeInfo.label} />}
@@ -266,7 +289,7 @@ export function WorkWorkspace() {
               title={`Open ${ownerName}'s desk`}
               onClick={() => openEmployeeDesk(ownerId)}
             >
-              <AgentAvatar {...avatarPropsForAgent(ownerId, data.agents)} size={20} label="" />
+              <OpticalAvatarFrame agentId={ownerId} agents={data.agents} size={18} frameSize="sm" />
               <span>{ownerName}</span>
             </button>
           )}
@@ -330,6 +353,7 @@ export function WorkWorkspace() {
             { value: "list", label: "List", count: filteredItems.length },
             { value: "tree", label: "Tree", count: treeRoots.length },
             { value: "board", label: "Board" },
+            { value: "flow", label: "Flow" },
             { value: "routines", label: "Routines", count: data.timers.length },
           ]}
         />
@@ -408,10 +432,11 @@ export function WorkWorkspace() {
                       <td>
                         <div className="sd-agent-identity">
                           {ownerId && (
-                            <AgentAvatar
-                              {...avatarPropsForAgent(ownerId, data.agents)}
-                              size={22}
-                              label=""
+                            <OpticalAvatarFrame
+                              agentId={ownerId}
+                              agents={data.agents}
+                              size={20}
+                              frameSize="sm"
                             />
                           )}
                           <span>{humanActorName(t.agent_id, data.agents)}</span>
@@ -489,6 +514,12 @@ export function WorkWorkspace() {
               );
             })}
           </section>
+        ) : view === "flow" ? (
+          <WorkFlowGraph
+            items={filteredItems}
+            agents={data.agents}
+            onOpenWork={(id) => openWorkDetail(id)}
+          />
         ) : (
           <div className="sd-kanban-grid">
             {kanbanCols.map((col) => (
@@ -519,10 +550,11 @@ export function WorkWorkspace() {
                           {humanActorName(item.assignee_id, data.agents)}
                         </span>
                         {ownerId && (
-                          <AgentAvatar
-                            {...avatarPropsForAgent(ownerId, data.agents)}
-                            size={20}
-                            label=""
+                          <OpticalAvatarFrame
+                            agentId={ownerId}
+                            agents={data.agents}
+                            size={18}
+                            frameSize="sm"
                           />
                         )}
                       </div>

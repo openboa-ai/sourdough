@@ -1,12 +1,15 @@
-import { AgentAvatar, Icon } from "@openboa/yogurt";
+import { Icon } from "@openboa/yogurt";
 import type { AgentItem } from "../api/types";
 import {
   agentDisplayName,
   agentRoleLabel,
-  avatarPropsForAgent,
+  humanRuntimeLabel,
   type DerivedEmployeeSummary,
 } from "../state/format";
+import { OpticalAvatarFrame } from "./OpticalAvatarFrame";
 import { StatusDot } from "./StatusDot";
+
+export type MicroPulseOutcome = "ok" | "active" | "fail";
 
 export interface AgentCardProps {
   agent: AgentItem;
@@ -14,6 +17,7 @@ export interface AgentCardProps {
   summary: DerivedEmployeeSummary;
   variant?: "executive" | "specialist";
   highlighted?: boolean;
+  recentPulses?: readonly MicroPulseOutcome[];
   onSelect: () => void;
   onHoverChange?: (hovering: boolean) => void;
 }
@@ -24,12 +28,13 @@ export function AgentCard({
   summary,
   variant = "specialist",
   highlighted = false,
+  recentPulses = [],
   onSelect,
   onHoverChange,
 }: AgentCardProps) {
   const displayName = agentDisplayName(agent);
   const roleLabel = agentRoleLabel(agent);
-  const avatarSpec = avatarPropsForAgent(agent.agent_id, allAgents);
+  const runtimeLabel = humanRuntimeLabel(agent.provider, agent.adapter);
 
   return (
     <button
@@ -45,37 +50,55 @@ export function AgentCard({
       onFocus={() => onHoverChange?.(true)}
       onBlur={() => onHoverChange?.(false)}
     >
-      {/* Zone 1: Identity + Single-Truth Status */}
+      {/* Zone 1: Optical-Framed Identity + Single-Truth Status */}
       <div className="sd-agent-card-top">
         <div className="sd-agent-identity">
-          <AgentAvatar
-            agent={avatarSpec.agent}
-            color={avatarSpec.color}
-            size={36}
+          <OpticalAvatarFrame
+            agentId={agent.agent_id}
+            agents={allAgents}
+            size={34}
+            frameSize="md"
             state={summary.avatarState}
-            label=""
           />
           <div className="sd-agent-title-block">
-            <span className="sd-agent-name">{displayName}</span>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <span className="sd-agent-name">{displayName}</span>
+              {runtimeLabel && <span className="sd-runtime-chip">{runtimeLabel}</span>}
+            </div>
             <span className="sd-agent-role">{roleLabel}</span>
           </div>
         </div>
         <StatusDot
           tone={summary.statusTone}
           label={summary.statusLabel}
-          pulse={summary.statusTone === "brand"}
+          pulse={
+            summary.statusTone === "brand" ||
+            summary.statusTone === "warning" ||
+            summary.statusTone === "danger"
+          }
         />
       </div>
 
       {/* Zone 2: Current Focus */}
       <p className="sd-agent-focus">{summary.focusTitle}</p>
 
-      {/* Zone 3: Quiet Zero-Pill Metadata Footer */}
+      {/* Zone 3: Quiet Precision Footer */}
       <div className="sd-agent-card-foot">
         <span className="sd-agent-foot-left">
           {summary.directionLabel ?? "Standing by"}
         </span>
         <span className="sd-agent-foot-right">
+          {recentPulses.length > 0 && (
+            <span
+              className="sd-micro-pulses"
+              title={`Last ${recentPulses.length} cycles`}
+              aria-hidden="true"
+            >
+              {recentPulses.slice(0, 5).map((outcome, i) => (
+                <span key={i} className="sd-micro-pulse-cell" data-outcome={outcome} />
+              ))}
+            </span>
+          )}
           {summary.artifactSummary && (
             <span className="sd-agent-artifact sd-mono">{summary.artifactSummary}</span>
           )}

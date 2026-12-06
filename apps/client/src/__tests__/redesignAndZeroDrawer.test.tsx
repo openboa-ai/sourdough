@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentItem, LedgerAccountItem, WorkItem } from "../api/types";
 import {
@@ -8,8 +8,11 @@ import {
   humanCron,
 } from "../state/format";
 import { parseUnifiedDiff, summarizeDiff } from "../ui/DiffViewer";
+import { HoldToCommitButton } from "../ui/HoldToCommitButton";
 import { extractMarkdownToc, MarkdownRenderer } from "../ui/MarkdownRenderer";
+import { RollingNumber } from "../ui/RollingNumber";
 import { StringListInput } from "../ui/StringListInput";
+import { WorkFlowGraph } from "../ui/WorkFlowGraph";
 
 const SAMPLE_AGENTS: AgentItem[] = [
   {
@@ -238,5 +241,122 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Remove board:owner" }));
     expect(onChange).toHaveBeenCalledWith([]);
+  });
+
+  it("enforces async-aware hold interlock and resets cleanly on server error", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+
+    try {
+      const onCommit = vi.fn().mockRejectedValueOnce(new Error("409 merge conflict"));
+      render(
+        <HoldToCommitButton
+          label="Pause company"
+          tone="danger"
+          durationMs={1200}
+          onCommit={onCommit}
+        />,
+      );
+
+      const btn = screen.getByRole("button", { name: "Pause company" });
+
+      // Early release (< 1200ms) must NOT trigger onCommit
+      fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      now = 400;
+      act(() => {
+        rafQueue.shift()?.(now);
+      });
+      fireEvent.pointerUp(btn);
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(screen.getByText("Hold 1.2s to confirm")).toBeInTheDocument();
+
+      // Full 1200ms hold triggers onCommit and surfaces rejection instead of false success
+      fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      now = 1700;
+      await act(async () => {
+        rafQueue.shift()?.(now);
+        await Promise.resolve();
+      });
+      expect(onCommit).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("409 merge conflict")).toBeInTheDocument();
+      expect(btn).toHaveAttribute("data-state", "error");
+    } finally {
+      rafSpy.mockRestore();
+      nowSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders causal dependency DAG in WorkFlowGraph and highlights lineage on selection", () => {
+    const onOpenWork = vi.fn();
+    const graphItems: WorkItem[] = [
+      {
+        work_id: "w-root",
+        kind: "initiative",
+        title: "Q1 Operating Plan",
+        description: "",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "ceo",
+        reviewer_id: "board:owner",
+        version: 2,
+        created_at_ns: 1,
+        updated_at_ns: 1,
+      },
+      {
+        work_id: "w-child",
+        kind: "work",
+        title: "Compute Allocation",
+        description: "",
+        status: "in_progress",
+        priority: 2,
+        parent_id: "w-root",
+        assignee_id: "finance",
+        reviewer_id: "ceo",
+        version: 1,
+        created_at_ns: 2,
+        updated_at_ns: 2,
+      },
+      {
+        work_id: "w-unlinked",
+        kind: "work",
+        title: "Standalone Audit",
+        description: "",
+        status: "open",
+        priority: 3,
+        assignee_id: "research",
+        reviewer_id: null,
+        version: 1,
+        created_at_ns: 3,
+        updated_at_ns: 3,
+      },
+    ];
+
+    const { container } = render(
+      <WorkFlowGraph items={graphItems} agents={SAMPLE_AGENTS} onOpenWork={onOpenWork} />,
+    );
+
+    expect(container.querySelectorAll(".sd-flow-edge")).toHaveLength(1);
+    const childNode = screen.getByText("Compute Allocation").closest(".sd-flow-node")!;
+    const unlinkedNode = screen.getByText("Standalone Audit").closest(".sd-flow-node")!;
+
+    fireEvent.click(childNode);
+    expect(childNode).toHaveAttribute("data-selected", "true");
+    expect(unlinkedNode).toHaveAttribute("data-dimmed", "true");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Open →" })[0]);
+    expect(onOpenWork).toHaveBeenCalled();
+  });
+
+  it("splits fractional currency decimals in RollingNumber", () => {
+    const { container } = render(<RollingNumber value="$267,080.00" splitDecimals />);
+    expect(container.textContent).toBe("$267,080.00");
+    expect(container.querySelector(".sd-currency-frac")?.textContent).toBe(".00");
   });
 });

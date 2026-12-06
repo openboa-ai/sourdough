@@ -28,11 +28,11 @@ import {
   agentDisplayName,
   countActiveWork,
   countBoardDecisions,
-  formatNsTime,
   formatRelativeMs,
   isDesktopWebView,
 } from "../state/format";
 import { isFullscreenRoute } from "../state/uiStateStore";
+import { LivePulseIsland } from "../ui/LivePulseIsland";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
 
 const VIEW_LABELS: Record<WorkspaceId, string> = {
@@ -152,6 +152,7 @@ export function AppShell({
   const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
   const [companySwitcherOpen, setCompanySwitcherOpen] = useState(false);
   const [pauseDialogOpen, setPauseDialogOpen] = useState(false);
+  const [gChordVisible, setGChordVisible] = useState(false);
   const gChordTimerRef = useRef<number | null>(null);
   const awaitingGChordRef = useRef(false);
 
@@ -224,6 +225,7 @@ export function AppShell({
   useEffect(() => {
     const clearChord = () => {
       awaitingGChordRef.current = false;
+      setGChordVisible(false);
       if (gChordTimerRef.current !== null) {
         window.clearTimeout(gChordTimerRef.current);
         gChordTimerRef.current = null;
@@ -301,6 +303,7 @@ export function AppShell({
         }
         if (lower === "g" && !paletteOpen && !shortcutsOpen && !pauseDialogOpen) {
           awaitingGChordRef.current = true;
+          setGChordVisible(true);
           gChordTimerRef.current = window.setTimeout(clearChord, 900);
         }
       }
@@ -426,10 +429,7 @@ export function AppShell({
     if (isFullscreen) return null;
     switch (activeRoute.kind) {
       case "company": {
-        const wake = data.overview?.next_scheduled_wake_ns
-          ? ` · Next wake ${formatNsTime(data.overview.next_scheduled_wake_ns)}`
-          : "";
-        return `${activeAgents.length} employee${activeAgents.length === 1 ? "" : "s"}${wake}`;
+        return `${activeAgents.length} employee${activeAgents.length === 1 ? "" : "s"}`;
       }
       case "briefings":
         return decisionCount > 0 ? `${decisionCount} awaiting decision` : "All clear";
@@ -810,6 +810,8 @@ export function AppShell({
               )}
             </div>
 
+            {!isFullscreen && <LivePulseIsland />}
+
             <div className="sd-topbar-right">{topbarAction}</div>
           </header>
 
@@ -893,7 +895,9 @@ export function AppShell({
           )}
 
           <main className="sd-stage" data-fill={fillHeight ? "true" : "false"}>
-            {children}
+            <div key={JSON.stringify(activeRoute)} className="sd-route-frame">
+              {children}
+            </div>
           </main>
         </div>
       </SidebarLayout>
@@ -950,6 +954,31 @@ export function AppShell({
         tone={isPaused ? "brand" : "danger"}
         onConfirm={handleTogglePauseConfirmed}
       />
+
+      {gChordVisible && (
+        <div className="sd-chord-hud" role="status" aria-label="Navigation shortcuts">
+          <span className="sd-kbd-key">G</span>
+          <span className="sd-coord-cap">JUMP</span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">C</span> Company
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">B</span> Briefings
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">W</span> Work
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">F</span> Finance
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">R</span> Repo
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">S</span> System
+          </span>
+        </div>
+      )}
 
       {toasts.length > 0 && (
         <div className="sd-toast-host">

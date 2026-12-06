@@ -117,7 +117,7 @@ function RoutedClient() {
   }
 
   return (
-    <Yogurt appearance={appearance} material="neutral">
+    <Yogurt appearance={appearance} material="mist">
       {!connected ? (
         <ConnectionScreen />
       ) : needsFounding ? (

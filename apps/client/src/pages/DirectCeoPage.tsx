@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { AgentAvatar, Notice } from "@openboa/yogurt";
+import { Notice } from "@openboa/yogurt";
 import type { DirectCeoPrefill } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 import {
   agentDisplayName,
-  avatarPropsForAgent,
   formatRelativeNs,
   normalizeAgentId,
 } from "../state/format";
+import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
 import { StatusDot } from "../ui/StatusDot";
 
 export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }) {
@@ -258,17 +258,24 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
       <aside className="sd-record-rail" aria-label="Executive Lead status and recent directives">
         <div className="sd-card-block" style={{ padding: 14 }}>
           <div className="sd-agent-identity">
-            <AgentAvatar
-              {...avatarPropsForAgent(ceoId, data.agents)}
+            <OpticalAvatarFrame
+              agentId={ceoId}
+              agents={data.agents}
               size={34}
+              frameSize="md"
               state={ceoRunning ? "working" : "ready"}
-              label=""
             />
             <div className="sd-agent-title-block">
-              <span className="sd-label">{ceoName}</span>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <span className="sd-label">{ceoName}</span>
+                {ceoAgent?.provider && (
+                  <span className="sd-runtime-chip">{ceoAgent.provider}</span>
+                )}
+              </div>
               <StatusDot
                 tone={companyPaused ? "danger" : ceoRunning ? "brand" : "success"}
                 label={companyPaused ? "Paused" : ceoRunning ? "Working" : "Ready"}
+                pulse={ceoRunning && !companyPaused}
               />
             </div>
           </div>
@@ -312,7 +319,7 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
                   className="sd-feed-row"
                   onClick={() => openWorkDetail(w.work_id)}
                 >
-                  <span className="sd-feed-summary" style={{ color: "var(--yg-ink)" }}>
+                  <span className="sd-feed-summary" style={{ color: "var(--yg-text)" }}>
                     {w.title}
                   </span>
                 </button>

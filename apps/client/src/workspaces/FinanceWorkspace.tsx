@@ -1,10 +1,9 @@
-import { useMemo, useState } from "react";
-import { AgentAvatar, EmptyResult } from "@openboa/yogurt";
+import { Fragment, useMemo, useState } from "react";
+import { EmptyResult, Progress } from "@openboa/yogurt";
 import { useCompany } from "../state/companyStore";
 import {
   agentDisplayName,
   agentRoleLabel,
-  avatarPropsForAgent,
   findOperatingCashAccount,
   formatCompactTokens,
   formatMinorAmount,
@@ -13,7 +12,9 @@ import {
   normalizeAgentId,
   splitMinorAmount,
 } from "../state/format";
-import { ComparisonBar, ShareBar } from "../ui/MiniBar";
+import { ComparisonBar } from "../ui/MiniBar";
+import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
+import { RollingNumber } from "../ui/RollingNumber";
 import { StatusDot } from "../ui/StatusDot";
 
 function HeroAmount({
@@ -29,9 +30,48 @@ function HeroAmount({
   return (
     <div className="sd-hero-amount">
       <span className="sd-amount-currency">{parts.currency}</span>
-      <span>{parts.whole}</span>
-      <span className="sd-amount-dec">{parts.decimals}</span>
+      <RollingNumber value={`${parts.whole}${parts.decimals}`} splitDecimals />
     </div>
+  );
+}
+
+function UsageSparkline({ points }: { points: readonly number[] }) {
+  if (points.length === 0) return null;
+  const max = Math.max(1, ...points);
+  if (points.length === 1) {
+    return (
+      <svg className="sd-sparkline-svg" viewBox="0 0 160 28" aria-hidden="true">
+        <line
+          x1="0"
+          y1="22"
+          x2="160"
+          y2="22"
+          stroke="var(--yg-border-subtle)"
+          strokeWidth="1"
+          strokeDasharray="3 3"
+        />
+        <circle cx="80" cy="14" r="3" fill="var(--yg-brand-ink)" />
+      </svg>
+    );
+  }
+  const coords = points.map((v, i) => {
+    const x = (i / (points.length - 1)) * 156 + 2;
+    const y = 24 - (v / max) * 20;
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const last = coords[coords.length - 1].split(",");
+  return (
+    <svg className="sd-sparkline-svg" viewBox="0 0 160 28" aria-hidden="true">
+      <polyline
+        fill="none"
+        stroke="var(--yg-brand-ink)"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        points={coords.join(" ")}
+      />
+      <circle cx={last[0]} cy={last[1]} r="2.5" fill="var(--yg-brand-ink)" />
+    </svg>
   );
 }
 
@@ -46,6 +86,15 @@ export function FinanceWorkspace() {
   }, [data.accounts, data.incomeStatement]);
 
   const [selectedCurrency, setSelectedCurrency] = useState<string>("ALL");
+  const [expandedTxId, setExpandedTxId] = useState<string | null>(null);
+  const sparklinePoints = useMemo(
+    () =>
+      [...data.usageRecords]
+        .sort((a, b) => (a.recorded_at_ns ?? 0) - (b.recorded_at_ns ?? 0))
+        .slice(-16)
+        .map((r) => r.input_tokens + r.output_tokens),
+    [data.usageRecords],
+  );
   const activeCurrency =
     currencies.length > 1 && selectedCurrency !== "ALL"
       ? selectedCurrency
@@ -249,6 +298,7 @@ export function FinanceWorkspace() {
         <div className="sd-finance-hero-cell">
           <span className="sd-kpi-label">Observed AI Spend</span>
           <HeroAmount minor={totalApiCostMinor} currency="USD" />
+          <UsageSparkline points={sparklinePoints} />
           <span className="sd-muted-small sd-tabular">
             {formatCompactTokens(totalTokens)} tok · {totalRequests} turns · 24h{" "}
             {formatMinorAmount(burn24hMinor, "USD", 6)}
@@ -260,7 +310,7 @@ export function FinanceWorkspace() {
             <>
               <span className="sd-kpi-label">Subscription Usage</span>
               <span className="sd-hero-amount sd-tabular">
-                {formatCompactTokens(subTotalTokens)} tok
+                <RollingNumber value={`${formatCompactTokens(subTotalTokens)} tok`} />
               </span>
               <span className="sd-muted-small sd-tabular">
                 {subUsageRecords.length} cycle(s) · peak {formatCompactTokens(maxPeakContext)}
@@ -269,7 +319,18 @@ export function FinanceWorkspace() {
           ) : (
             <>
               <span className="sd-kpi-label">Cache Efficiency &amp; Peak Context</span>
-              <span className="sd-hero-amount sd-tabular">{cacheHitPct}%</span>
+              <span className="sd-hero-amount sd-tabular">
+                <RollingNumber value={`${cacheHitPct}%`} />
+              </span>
+              <div className="sd-seg-compact" style={{ marginBlock: 2 }}>
+                <Progress
+                  label={`Cache efficiency ${cacheHitPct}%`}
+                  presentation="segmented"
+                  segments={12}
+                  value={cacheHitPct}
+                  max={100}
+                />
+              </div>
               <span className="sd-muted-small sd-tabular">
                 {formatCompactTokens(totalCachedTokens)} cached · peak{" "}
                 {formatCompactTokens(maxPeakContext)} tok
@@ -322,10 +383,11 @@ export function FinanceWorkspace() {
                       <td>
                         <div className="sd-agent-identity">
                           {agent && (
-                            <AgentAvatar
-                              {...avatarPropsForAgent(agent.agent_id, data.agents)}
-                              size={26}
-                              label=""
+                            <OpticalAvatarFrame
+                              agentId={agent.agent_id}
+                              agents={data.agents}
+                              size={24}
+                              frameSize="sm"
                             />
                           )}
                           <div className="sd-agent-title-block">
@@ -345,11 +407,20 @@ export function FinanceWorkspace() {
                         {row.tokens.toLocaleString()}
                       </td>
                       <td>
-                        <ShareBar
-                          pct={row.cacheHitPct}
-                          tone="success"
-                          label={`${row.cacheHitPct}%`}
-                        />
+                        <div className="sd-seg-inline sd-seg-compact">
+                          <div className="sd-seg-inline-bar">
+                            <Progress
+                              label={`Cache hit ${row.cacheHitPct}%`}
+                              presentation="segmented"
+                              segments={10}
+                              value={row.cacheHitPct}
+                              max={100}
+                            />
+                          </div>
+                          <span className="sd-muted-small sd-mono sd-tabular">
+                            {row.cacheHitPct}%
+                          </span>
+                        </div>
                       </td>
                       <td className="sd-tabular" data-align="right">
                         {row.peakContext.toLocaleString()}
@@ -358,7 +429,20 @@ export function FinanceWorkspace() {
                         {formatMinorAmount(row.apiMinor, "USD", 6)}
                       </td>
                       <td>
-                        <ShareBar pct={sharePct} tone="brand" label={`${sharePct}%`} />
+                        <div className="sd-seg-inline sd-seg-compact">
+                          <div className="sd-seg-inline-bar">
+                            <Progress
+                              label={`Token share ${sharePct}%`}
+                              presentation="segmented"
+                              segments={10}
+                              value={sharePct}
+                              max={100}
+                            />
+                          </div>
+                          <span className="sd-muted-small sd-mono sd-tabular">
+                            {sharePct}%
+                          </span>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -374,10 +458,12 @@ export function FinanceWorkspace() {
         <div className="sd-section-head">
           <span className="sd-section-title">Trial balance</span>
           {data.trialBalance && (
-            <StatusDot
-              tone={data.trialBalance.balanced ? "success" : "danger"}
-              label={data.trialBalance.balanced ? "Balanced" : "Out of balance"}
-            />
+            <span className="sd-seal" data-balanced={data.trialBalance.balanced ? "true" : "false"}>
+              <StatusDot tone={data.trialBalance.balanced ? "success" : "danger"} />
+              <span>
+                {data.trialBalance.balanced ? "BALANCED · DR == CR" : "OUT OF BALANCE"}
+              </span>
+            </span>
           )}
         </div>
 
@@ -455,31 +541,63 @@ export function FinanceWorkspace() {
                 </tr>
               </thead>
               <tbody>
-                {data.transactions.slice(0, 25).map((tx) => (
-                  <tr key={tx.tx_id}>
-                    <td className="sd-tabular">
-                      {formatNsDateTime(tx.posted_at_ns ?? tx.created_at_ns)}
-                    </td>
-                    <td>
-                      <span className="sd-label">{tx.description}</span>
-                      <span className="sd-acct-subcode">{tx.source_ref}</span>
-                    </td>
-                    <td>{humanActorName(tx.actor_id, data.agents)}</td>
-                    <td data-align="right">
-                      {tx.shift_id ? (
-                        <button
-                          type="button"
-                          className="sd-mini-btn"
-                          onClick={() => openShiftTrace(tx.shift_id!)}
-                        >
-                          Trace
-                        </button>
-                      ) : (
-                        <span className="sd-muted-small">{tx.status}</span>
+                {data.transactions.slice(0, 25).map((tx) => {
+                  const isOpen = expandedTxId === tx.tx_id;
+                  return (
+                    <Fragment key={tx.tx_id}>
+                      <tr
+                        data-clickable="true"
+                        onClick={() => setExpandedTxId(isOpen ? null : tx.tx_id)}
+                      >
+                        <td className="sd-tabular">
+                          {formatNsDateTime(tx.posted_at_ns ?? tx.created_at_ns)}
+                        </td>
+                        <td>
+                          <span className="sd-label">{tx.description}</span>
+                          <span className="sd-acct-subcode">{tx.source_ref}</span>
+                        </td>
+                        <td>{humanActorName(tx.actor_id, data.agents)}</td>
+                        <td data-align="right" onClick={(e) => e.stopPropagation()}>
+                          {tx.shift_id ? (
+                            <button
+                              type="button"
+                              className="sd-mini-btn"
+                              onClick={() => openShiftTrace(tx.shift_id!)}
+                            >
+                              Trace
+                            </button>
+                          ) : (
+                            <span className="sd-muted-small">{tx.status}</span>
+                          )}
+                        </td>
+                      </tr>
+                      {isOpen && (
+                        <tr>
+                          <td colSpan={4} style={{ background: "var(--yg-surface)", padding: 14 }}>
+                            <dl className="sd-impact-dl">
+                              <dt>Transaction ID</dt>
+                              <dd className="sd-mono">{tx.tx_id}</dd>
+                              <dt>Source ref</dt>
+                              <dd className="sd-mono">{tx.source_ref || "—"}</dd>
+                              {tx.idempotency_key && (
+                                <>
+                                  <dt>Idempotency key</dt>
+                                  <dd className="sd-mono">{tx.idempotency_key}</dd>
+                                </>
+                              )}
+                              {tx.outbox_id && (
+                                <>
+                                  <dt>Outbox ID</dt>
+                                  <dd className="sd-mono">{tx.outbox_id}</dd>
+                                </>
+                              )}
+                            </dl>
+                          </td>
+                        </tr>
                       )}
-                    </td>
-                  </tr>
-                ))}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>

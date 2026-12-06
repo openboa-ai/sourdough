@@ -226,13 +226,13 @@ export function FoundingWizard() {
                     <ListRow
                       title="Executive Lead"
                       description="Leads strategy, hiring, and delegation within policy boundaries. Cannot post ledger entries directly."
-                      leading={<AgentAvatar agent="Kai" state="ready" size={32} animated={false} />}
+                      leading={<AgentAvatar agent="Kai" state="ready" size={32} />}
                       trailing={<Badge tone="brand" dot={false}>Executive Boundary</Badge>}
                     />
                     <ListRow
                       title="Finance & Accounting"
                       description="Owns General Ledger entries, P&L, and external reconciliation. Cannot hire employees or edit policies."
-                      leading={<AgentAvatar agent="Sol" state="ready" size={32} animated={false} />}
+                      leading={<AgentAvatar agent="Sol" state="ready" size={32} />}
                       trailing={<Badge tone="neutral" dot={false}>Finance Boundary</Badge>}
                     />
                   </List>

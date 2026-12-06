@@ -1,23 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
-import { AgentAvatar, DisclosureRow, EmptyResult, Icon, Notice } from "@openboa/yogurt";
+import { DisclosureRow, EmptyResult, Icon, Notice, Progress } from "@openboa/yogurt";
 import type { EmployeeDeskTab, RepoFileContent } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 import {
   agentDisplayName,
   agentRoleLabel,
-  avatarPropsForAgent,
   deriveEmployeeSummary,
   formatCompactTokens,
   formatMinorAmount,
   formatNsDateTime,
   humanCron,
+  humanRuntimeLabel,
   humanShiftStatus,
   humanWorkStatus,
   normalizeAgentId,
 } from "../state/format";
 import { MarkdownRenderer } from "../ui/MarkdownRenderer";
 import { ShareBar } from "../ui/MiniBar";
+import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
 import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { StatusDot } from "../ui/StatusDot";
 
@@ -216,7 +217,7 @@ export function EmployeeDeskPage({
 
   const displayName = agentDisplayName(agent);
   const roleLabel = agentRoleLabel(agent);
-  const avatar = avatarPropsForAgent(agent.agent_id, data.agents);
+  const runtimeLabel = humanRuntimeLabel(agent.provider, agent.adapter);
 
   return (
     <div className="sd-record-layout">
@@ -225,19 +226,24 @@ export function EmployeeDeskPage({
         {/* Identity Hero Band */}
         <div className="sd-identity-hero">
           <div className="sd-agent-identity" style={{ gap: 14 }}>
-            <AgentAvatar
-              agent={avatar.agent}
-              color={avatar.color}
+            <OpticalAvatarFrame
+              agentId={agent.agent_id}
+              agents={data.agents}
               size={44}
+              frameSize="lg"
               state={summary.avatarState}
-              label=""
             />
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <div className="sd-section-actions">
                 <h1 className="sd-md-h1" style={{ margin: 0 }}>
                   {displayName}
                 </h1>
-                <StatusDot tone={summary.statusTone} label={summary.statusLabel} />
+                <StatusDot
+                  tone={summary.statusTone}
+                  label={summary.statusLabel}
+                  pulse={summary.statusTone === "brand" || summary.statusTone === "warning"}
+                />
+                {runtimeLabel && <span className="sd-runtime-chip">{runtimeLabel}</span>}
               </div>
               <span className="sd-muted-small">{roleLabel}</span>
             </div>
@@ -281,6 +287,15 @@ export function EmployeeDeskPage({
             <span className="sd-kpi-val sd-tabular">
               {formatCompactTokens(spendStats.tokens)} · {spendStats.cachePct}%
             </span>
+            <div className="sd-seg-compact" style={{ marginTop: 4 }}>
+              <Progress
+                label={`Cache hit ${spendStats.cachePct}%`}
+                presentation="segmented"
+                segments={10}
+                value={spendStats.cachePct}
+                max={100}
+              />
+            </div>
           </div>
           <div className="sd-kpi-cell">
             <span className="sd-kpi-label">Observed AI spend</span>

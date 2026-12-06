@@ -6,7 +6,7 @@ import { SegmentedTabs } from "../../ui/SegmentedTabs";
 import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemAuditTab() {
-  const { data, loadMoreAudit } = useCompany();
+  const { data, loadMoreAudit, openShiftTrace } = useCompany();
   const [auditOutcome, setAuditOutcome] = useState<"all" | "denied" | "allowed" | "error">("all");
   const [auditQuery, setAuditQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -103,6 +103,34 @@ export function SystemAuditTab() {
                               <dd className="sd-mono">{e.actor_id}</dd>
                               <dt>Reason code</dt>
                               <dd className="sd-mono">{e.reason_code}</dd>
+                              {e.trace_id && (
+                                <>
+                                  <dt>Trace ID</dt>
+                                  <dd className="sd-mono">{e.trace_id}</dd>
+                                </>
+                              )}
+                              {typeof e.metadata?.shift_id === "string" && (
+                                <>
+                                  <dt>Work cycle</dt>
+                                  <dd>
+                                    <button
+                                      type="button"
+                                      className="sd-link-btn sd-mono"
+                                      onClick={() => openShiftTrace(String(e.metadata!.shift_id))}
+                                    >
+                                      {String(e.metadata.shift_id)} →
+                                    </button>
+                                  </dd>
+                                </>
+                              )}
+                              {e.metadata && Object.keys(e.metadata).length > 0 && (
+                                <>
+                                  <dt>Metadata</dt>
+                                  <dd className="sd-mono" style={{ whiteSpace: "pre-wrap", fontSize: 11.5 }}>
+                                    {JSON.stringify(e.metadata, null, 2)}
+                                  </dd>
+                                </>
+                              )}
                             </dl>
                           </td>
                         </tr>

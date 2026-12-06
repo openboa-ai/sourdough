@@ -295,7 +295,14 @@ export function DecisionsExceptionsPanel({
                 data-severity={conflictHint ? "danger" : undefined}
               >
                 <div className="sd-attention-top">
-                  <StatusDot tone="warning" label={`Approval · ${proposer}`} />
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <StatusDot tone="warning" label={`Approval · ${proposer}`} pulse />
+                    {(item.dependents?.length ?? 0) > 0 && (
+                      <span className="sd-runtime-chip">
+                        unblocks {item.dependents!.length}
+                      </span>
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="sd-link-btn"

@@ -94,24 +94,38 @@ export function SystemSettingsTab() {
 
   return (
     <div className="sd-system-inner">
-      <div>
-        <h2 className="sd-md-h2" style={{ margin: 0 }}>
-          General &amp; Runtime Settings
-        </h2>
-        <p className="sd-muted-small" style={{ marginTop: 4 }}>
-          Schema-validated company configuration protected by optimistic version hashes.
-        </p>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <h2 className="sd-md-h2" style={{ margin: 0 }}>
+            General &amp; Runtime Settings
+          </h2>
+          <p className="sd-muted-small" style={{ marginTop: 4 }}>
+            Schema-validated company configuration protected by optimistic version hashes.
+          </p>
+        </div>
+        {data.configSnapshot?.base_hash && (
+          <span className="sd-runtime-chip">
+            CAS · {data.configSnapshot.base_hash.slice(0, 8)}
+          </span>
+        )}
       </div>
 
-      {/* Quiet 1-line Backend Health Strip */}
+      {/* Hardware-Grade Subsystem Diagnostic Rack */}
       {healthEntries.length > 0 && (
-        <div className="sd-health-strip" aria-label="Control Plane backend health">
+        <div className="sd-diag-grid" aria-label="Control Plane backend health">
           {healthEntries.map(([name, info]) => (
-            <StatusDot
-              key={name}
-              tone={info.ok ? "success" : "danger"}
-              label={`${name.replace(/_/g, " ")}: ${info.backend}${info.ok ? "" : ` (${info.detail ?? "degraded"})`}`}
-            />
+            <div key={name} className="sd-diag-tile">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <span className="sd-coord-cap">{name.replace(/_/g, " ")}</span>
+                <StatusDot tone={info.ok ? "success" : "danger"} pulse={info.ok} />
+              </div>
+              <span className="sd-telemetry-val">{info.backend}</span>
+              {!info.ok && info.detail && (
+                <span className="sd-muted-small" style={{ color: "var(--yg-danger)" }}>
+                  {info.detail}
+                </span>
+              )}
+            </div>
           ))}
         </div>
       )}

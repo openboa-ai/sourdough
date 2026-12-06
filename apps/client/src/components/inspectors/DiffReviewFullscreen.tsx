@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { EmptyResult, Notice } from "@openboa/yogurt";
+import { EmptyResult, Notice, Progress } from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
 import type { WorkItem } from "../../api/types";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
@@ -257,7 +257,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
 
       {/* Right Diff Review Stage */}
       <section className="sd-diff-stage" aria-label="Proposal diff review">
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingBottom: 16, borderBottom: "1px solid var(--yg-line-subtle)" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingBottom: 16, borderBottom: "1px solid var(--yg-border-subtle)" }}>
           <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
               <div className="sd-section-actions">
@@ -371,10 +371,18 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
           </div>
         )}
 
-        {item?.description && (
+        {(item?.description || item?.expected_outcome) && (
           <div className="sd-card-block" style={{ padding: "12px 16px" }}>
             <span className="sd-section-title">Proposal summary</span>
-            <MarkdownRenderer content={item.description} compact />
+            {item?.description && <MarkdownRenderer content={item.description} compact />}
+            {item?.expected_outcome && (
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--yg-border-subtle)" }}>
+                <span className="sd-coord-cap">EXPECTED OUTCOME</span>
+                <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--yg-text)" }}>
+                  {item.expected_outcome}
+                </p>
+              </div>
+            )}
           </div>
         )}
 
@@ -399,23 +407,43 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
         )}
 
         {/* Diff Toolbar */}
-        <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
-          <span className="sd-section-title">
-            {branchName ? `Git diff · main .. ${branchName}` : "Linked repository diff"}
-          </span>
-          <div className="sd-pill-switch" role="group" aria-label="Diff view mode">
+        <div className="sd-section-head" style={{ marginBlockEnd: 0, flexWrap: "wrap", gap: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+            <span className="sd-section-title">
+              {branchName ? `Git diff · main .. ${branchName}` : "Linked repository diff"}
+            </span>
+            {parsedFiles.length > 0 && (
+              <div className="sd-seg-inline sd-seg-compact">
+                <div className="sd-seg-inline-bar">
+                  <Progress
+                    label={`Reviewed ${viewedFiles.size} of ${parsedFiles.length} files`}
+                    presentation="segmented"
+                    segments={Math.min(12, Math.max(4, parsedFiles.length * 2))}
+                    value={Math.round((viewedFiles.size / parsedFiles.length) * 100)}
+                    max={100}
+                  />
+                </div>
+                <span className="sd-muted-small sd-mono sd-tabular">
+                  {viewedFiles.size}/{parsedFiles.length} reviewed
+                </span>
+              </div>
+            )}
+          </div>
+          <div className="sd-seg-group" role="tablist" aria-label="Diff view mode">
             <button
               type="button"
-              className="sd-pill-switch-btn"
-              data-active={mode === "unified" ? "true" : "false"}
+              role="tab"
+              aria-selected={mode === "unified"}
+              className="sd-seg-btn"
               onClick={() => setMode("unified")}
             >
               Unified
             </button>
             <button
               type="button"
-              className="sd-pill-switch-btn"
-              data-active={mode === "split" ? "true" : "false"}
+              role="tab"
+              aria-selected={mode === "split"}
+              className="sd-seg-btn"
               onClick={() => setMode("split")}
             >
               Split
@@ -423,8 +451,9 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
             {hasMarkdownChanges && (
               <button
                 type="button"
-                className="sd-pill-switch-btn"
-                data-active={mode === "rendered" ? "true" : "false"}
+                role="tab"
+                aria-selected={mode === "rendered"}
+                className="sd-seg-btn"
                 onClick={() => setMode("rendered")}
               >
                 Rendered
@@ -447,6 +476,41 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
           />
         ) : (
           <EmptyResult empty="This deliverable has no linked feature branch; approving marks it complete and unblocks dependents." />
+        )}
+
+        {item && !loading && (
+          <div className="sd-armed-rail" role="region" aria-label="Review decision bar">
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <span className="sd-coord-cap">VERIFICATION BENCH</span>
+              <span className="sd-mono sd-muted-small">
+                {parsedFiles.length > 0
+                  ? `${viewedFiles.size}/${parsedFiles.length} reviewed · +${stats.added} / -${stats.removed}`
+                  : "No branch diff"}
+              </span>
+              {dependents.length > 0 && (
+                <span className="sd-runtime-chip">unblocks {dependents.length}</span>
+              )}
+            </div>
+            <div className="sd-section-actions">
+              <button
+                type="button"
+                className="sd-mini-btn"
+                disabled={busy}
+                onClick={() => setFeedbackOpen((v) => !v)}
+              >
+                Request changes
+              </button>
+              <button
+                type="button"
+                className="sd-mini-btn"
+                data-tone="inverse"
+                disabled={busy}
+                onClick={() => setConfirmApproveOpen(true)}
+              >
+                {branchName ? "Merge & Approve" : "Approve"}
+              </button>
+            </div>
+          </div>
         )}
       </section>
 

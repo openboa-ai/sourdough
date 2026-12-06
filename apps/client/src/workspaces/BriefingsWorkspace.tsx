@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { AgentAvatar, EmptyResult, Icon, Notice } from "@openboa/yogurt";
+import { EmptyResult, Icon, Notice, Progress } from "@openboa/yogurt";
 import { AdminApiError } from "../api/client";
 import type {
   BriefingItem,
@@ -11,7 +11,6 @@ import type {
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../state/companyStore";
 import {
-  avatarPropsForAgent,
   cleanBriefingCopy,
   countBoardDecisions,
   extractRepoPaths,
@@ -26,6 +25,7 @@ import {
   normalizeAgentId,
 } from "../state/format";
 import { MarkdownRenderer } from "../ui/MarkdownRenderer";
+import { OpticalAvatarFrame } from "../ui/OpticalAvatarFrame";
 import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { StatusDot } from "../ui/StatusDot";
 
@@ -313,7 +313,7 @@ export function BriefingsWorkspace() {
     <div className="sd-split-pane">
       {/* Left 340px Unified Inbox Rail */}
       <aside className="sd-split-list-col" aria-label="Briefings and decisions list">
-        <div className="sd-split-list-head">
+        <div className="sd-split-list-head" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <SegmentedTabs
             label="Briefings filter"
             size="compact"
@@ -325,6 +325,22 @@ export function BriefingsWorkspace() {
               { value: "updates", label: "Updates" },
               { value: "outcomes", label: "Outcomes" },
             ]}
+          />
+          <Progress
+            label="Decision triage queue"
+            presentation="segmented"
+            segments={12}
+            value={
+              allEntries.length === 0
+                ? 100
+                : Math.round(((allEntries.length - totalDecisionsCount) / allEntries.length) * 100)
+            }
+            max={100}
+            valueLabel={
+              totalDecisionsCount === 0
+                ? "Clear"
+                : `${totalDecisionsCount} pending`
+            }
           />
         </div>
 
@@ -573,6 +589,56 @@ export function BriefingsWorkspace() {
                 </div>
               )}
 
+              <div className="sd-briefing-telemetry" aria-label="Proposal verification telemetry">
+                <div>
+                  <div className="sd-coord-cap">PROPOSED BY</div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+                    {normalizeAgentId(activeEntry.work.assignee_id) && (
+                      <OpticalAvatarFrame
+                        agentId={normalizeAgentId(activeEntry.work.assignee_id)!}
+                        agents={data.agents}
+                        size={20}
+                        frameSize="sm"
+                      />
+                    )}
+                    <span className="sd-telemetry-val">
+                      {humanActorName(activeEntry.work.assignee_id, data.agents)}
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <div className="sd-coord-cap">PRIORITY · REVISION</div>
+                  <div className="sd-telemetry-val" style={{ marginTop: 4 }}>
+                    P{activeEntry.work.priority} · v{activeEntry.work.version}
+                  </div>
+                </div>
+                <div>
+                  <div className="sd-coord-cap">DELIVERABLES</div>
+                  <div className="sd-telemetry-val" style={{ marginTop: 4 }}>
+                    {extractWorkFiles(activeEntry.work).length} file
+                    {extractWorkFiles(activeEntry.work).length === 1 ? "" : "s"}
+                    {extractWorkBranch(activeEntry.work) ? " · staged" : ""}
+                  </div>
+                </div>
+                <div>
+                  <div className="sd-coord-cap">BLAST RADIUS</div>
+                  <div className="sd-telemetry-val" style={{ marginTop: 4 }}>
+                    {(activeEntry.work.dependents?.length ?? 0) > 0
+                      ? `Unblocks ${activeEntry.work.dependents!.length}`
+                      : "Isolated"}
+                  </div>
+                </div>
+              </div>
+
+              {activeEntry.work.expected_outcome && (
+                <div className="sd-card-block" style={{ padding: "12px 14px", marginTop: 12 }}>
+                  <span className="sd-coord-cap">EXPECTED OUTCOME</span>
+                  <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--yg-text)" }}>
+                    {activeEntry.work.expected_outcome}
+                  </p>
+                </div>
+              )}
+
               <div className="sd-attention-foot">
                 <div className="sd-section-actions">
                   {extractWorkBranch(activeEntry.work) && (
@@ -609,7 +675,7 @@ export function BriefingsWorkspace() {
                   <button
                     type="button"
                     className="sd-mini-btn"
-                    data-tone="brand"
+                    data-tone="inverse"
                     disabled={busy}
                     onClick={() => setConfirmApproveWork(activeEntry.work)}
                   >
@@ -638,6 +704,38 @@ export function BriefingsWorkspace() {
                 </div>
                 <h1 className="sd-md-h1">{activeEntry.work.title}</h1>
                 <MarkdownRenderer content={cleanBriefingCopy(activeEntry.entry.body)} />
+
+                <div className="sd-briefing-telemetry" data-cols="3" aria-label="Question context telemetry">
+                  <div>
+                    <div className="sd-coord-cap">ASKED BY</div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 4 }}>
+                      {normalizeAgentId(activeEntry.entry.author_id) && (
+                        <OpticalAvatarFrame
+                          agentId={normalizeAgentId(activeEntry.entry.author_id)!}
+                          agents={data.agents}
+                          size={20}
+                          frameSize="sm"
+                          state="waiting"
+                        />
+                      )}
+                      <span className="sd-telemetry-val">
+                        {humanActorName(activeEntry.entry.author_id, data.agents)}
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="sd-coord-cap">WORK STATE</div>
+                    <div className="sd-telemetry-val" style={{ marginTop: 4 }}>
+                      Paused · waiting on reply
+                    </div>
+                  </div>
+                  <div>
+                    <div className="sd-coord-cap">PRIORITY</div>
+                    <div className="sd-telemetry-val" style={{ marginTop: 4 }}>
+                      P{activeEntry.work.priority}
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
             <form
@@ -733,13 +831,11 @@ export function BriefingsWorkspace() {
               <div className="sd-stage-narrow">
                 <div className="sd-section-head">
                   <div className="sd-agent-identity">
-                    <AgentAvatar
-                      {...avatarPropsForAgent(
-                        normalizeAgentId(activeEntry.briefing.author_id) ?? "ceo",
-                        data.agents,
-                      )}
-                      size={28}
-                      label=""
+                    <OpticalAvatarFrame
+                      agentId={normalizeAgentId(activeEntry.briefing.author_id) ?? "ceo"}
+                      agents={data.agents}
+                      size={26}
+                      frameSize="sm"
                     />
                     <div className="sd-agent-title-block">
                       <span className="sd-label">
@@ -840,6 +936,26 @@ export function BriefingsWorkspace() {
             </form>
           </>
         )}
+
+        <footer className="sd-kbd-legend" aria-label="Keyboard shortcuts">
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">J</span>
+            <span className="sd-kbd-key">K</span>
+            Navigate
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">A</span>
+            Approve
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">R</span>
+            Request changes
+          </span>
+          <span className="sd-kbd-legend-item">
+            <span className="sd-kbd-key">⌘K</span>
+            Command
+          </span>
+        </footer>
       </section>
 
       {confirmApproveWork && (

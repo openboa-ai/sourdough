@@ -48,6 +48,7 @@ export function RepositoryWorkspace() {
     activeRoute,
     inspectedRepoPath,
     clearInspectedRepoPath,
+    openShiftTrace,
     refreshAll,
     pushToast,
   } = useCompany();
@@ -62,6 +63,7 @@ export function RepositoryWorkspace() {
     inspectedRepoPath ?? (activeRoute.kind === "repository" ? activeRoute.path ?? null : null),
   );
   const [fileContent, setFileContent] = useState<RepoFileContent | null>(null);
+  const [fileLatestCommit, setFileLatestCommit] = useState<RepoCommitItem | null>(null);
   const [rawMode, setRawMode] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
@@ -135,18 +137,24 @@ export function RepositoryWorkspace() {
     }
   }, [clearInspectedRepoPath, inspectedRepoPath, selectedPath, visibleFiles]);
 
-  // Fetch file content
+  // Fetch file content + latest file provenance commit on demand
   useEffect(() => {
     if (!client || !selectedPath || tab !== "files") return;
     let cancelled = false;
     setLoadingFile(true);
-    void client
-      .readRepoFile(selectedPath, "main")
-      .then((res) => {
-        if (!cancelled) setFileContent(res);
-      })
-      .catch(() => {
-        if (!cancelled) setFileContent(null);
+    setFileLatestCommit(null);
+    void Promise.all([
+      client.readRepoFile(selectedPath, "main").catch(() => null),
+      client
+        .listRepoLog(1, selectedPath, "main")
+        .then((res) => res.commits?.[0] ?? null)
+        .catch(() => null),
+    ])
+      .then(([content, latest]) => {
+        if (!cancelled) {
+          setFileContent(content);
+          setFileLatestCommit(latest);
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingFile(false);
@@ -407,27 +415,48 @@ export function RepositoryWorkspace() {
           ) : fileContent ? (
             <>
               <header className="sd-repo-doc-head">
-                <div>
-                  <span className="sd-label sd-mono">{fileContent.path}</span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span className="sd-label sd-mono">{fileContent.path}</span>
+                    {fileLatestCommit && (
+                      <span className="sd-runtime-chip">
+                        {fileLatestCommit.sha.slice(0, 7)} · {fileLatestCommit.author_name}
+                      </span>
+                    )}
+                  </div>
                   <span className="sd-muted-small sd-tabular" style={{ display: "block" }}>
                     {fileContent.size_bytes.toLocaleString()} bytes on {fileContent.ref}
+                    {fileLatestCommit
+                      ? ` · Updated ${formatRelativeNs(fileLatestCommit.timestamp_ns)}`
+                      : ""}
                   </span>
                 </div>
                 <div className="sd-section-actions">
+                  {fileLatestCommit?.shift_id && (
+                    <button
+                      type="button"
+                      className="sd-mini-btn"
+                      onClick={() => openShiftTrace(fileLatestCommit.shift_id!)}
+                    >
+                      Origin trace
+                    </button>
+                  )}
                   {isMarkdown && (
-                    <div className="sd-pill-switch">
+                    <div className="sd-seg-group" role="tablist" aria-label="Document view mode">
                       <button
                         type="button"
-                        className="sd-pill-switch-btn"
-                        data-active={!rawMode ? "true" : "false"}
+                        role="tab"
+                        aria-selected={!rawMode}
+                        className="sd-seg-btn"
                         onClick={() => setRawMode(false)}
                       >
                         Rendered
                       </button>
                       <button
                         type="button"
-                        className="sd-pill-switch-btn"
-                        data-active={rawMode ? "true" : "false"}
+                        role="tab"
+                        aria-selected={rawMode}
+                        className="sd-seg-btn"
                         onClick={() => setRawMode(true)}
                       >
                         Raw
@@ -476,7 +505,7 @@ export function RepositoryWorkspace() {
                   )}
                 </div>
               ) : (
-                <pre className="sd-code-pre" style={{ borderRadius: 10, background: "var(--yg-surface)" }}>
+                <pre className="sd-code-pre" style={{ borderRadius: 12, background: "var(--yg-surface)" }}>
                   {fileContent.content}
                 </pre>
               )}
@@ -534,24 +563,35 @@ export function RepositoryWorkspace() {
                 </span>
               </div>
               <div className="sd-section-actions">
-                <div className="sd-pill-switch">
+                <div className="sd-seg-group" role="tablist" aria-label="Commit diff mode">
                   <button
                     type="button"
-                    className="sd-pill-switch-btn"
-                    data-active={diffMode === "unified" ? "true" : "false"}
+                    role="tab"
+                    aria-selected={diffMode === "unified"}
+                    className="sd-seg-btn"
                     onClick={() => setDiffMode("unified")}
                   >
                     Unified
                   </button>
                   <button
                     type="button"
-                    className="sd-pill-switch-btn"
-                    data-active={diffMode === "split" ? "true" : "false"}
+                    role="tab"
+                    aria-selected={diffMode === "split"}
+                    className="sd-seg-btn"
                     onClick={() => setDiffMode("split")}
                   >
                     Split
                   </button>
                 </div>
+                {selectedCommit.shift_id && (
+                  <button
+                    type="button"
+                    className="sd-mini-btn"
+                    onClick={() => openShiftTrace(selectedCommit.shift_id!)}
+                  >
+                    Cycle trace
+                  </button>
+                )}
                 {selectedCommit.agent_id && (
                   <button
                     type="button"

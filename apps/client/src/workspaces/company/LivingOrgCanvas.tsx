@@ -1,16 +1,17 @@
 import { useMemo, useState } from "react";
-import { AgentAvatar, DisclosureRow, Icon } from "@openboa/yogurt";
+import { DisclosureRow, Icon } from "@openboa/yogurt";
 import type { AgentItem } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
   activeAgentsOnly,
   agentDisplayName,
   agentRoleLabel,
-  avatarPropsForAgent,
   deriveEmployeeSummary,
+  normalizeAgentId,
   type DerivedEmployeeSummary,
 } from "../../state/format";
-import { AgentCard } from "../../ui/AgentCard";
+import { AgentCard, type MicroPulseOutcome } from "../../ui/AgentCard";
+import { OpticalAvatarFrame } from "../../ui/OpticalAvatarFrame";
 import { StatusDot } from "../../ui/StatusDot";
 
 type OrgViewMode = "tree" | "roster";
@@ -44,6 +45,25 @@ export function LivingOrgCanvas() {
     }
     return map;
   }, [activeAgents, data.agents, data.workItems, data.shifts, data.timers, activePauses]);
+
+  const pulsesByAgent = useMemo(() => {
+    const map = new Map<string, MicroPulseOutcome[]>();
+    for (const sh of data.shifts) {
+      const id = normalizeAgentId(sh.agent_id);
+      if (!id) continue;
+      const list = map.get(id) ?? [];
+      if (list.length >= 5) continue;
+      const outcome: MicroPulseOutcome =
+        sh.status === "running"
+          ? "active"
+          : sh.status === "failed" || Boolean(sh.error_code)
+            ? "fail"
+            : "ok";
+      list.push(outcome);
+      map.set(id, list);
+    }
+    return map;
+  }, [data.shifts]);
 
   const ceoAgent = useMemo(
     () => activeAgents.find((a) => a.agent_id === "ceo") ?? activeAgents[0] ?? null,
@@ -97,6 +117,7 @@ export function LivingOrgCanvas() {
         summary={summary}
         variant={variant}
         highlighted={highlightedIds.has(agent.agent_id)}
+        recentPulses={pulsesByAgent.get(agent.agent_id) ?? []}
         onSelect={() => openEmployeeDesk(agent.agent_id)}
         onHoverChange={(h) => setHoveredAgentId(h ? agent.agent_id : null)}
       />
@@ -104,6 +125,11 @@ export function LivingOrgCanvas() {
   };
 
   const useCompactChips = specialists.length >= 9;
+  const ceoSummary = ceoAgent ? summaryById.get(ceoAgent.agent_id) : undefined;
+  const ceoBoardSignalActive =
+    ceoSummary?.statusTone === "warning" ||
+    ceoSummary?.statusTone === "brand" ||
+    hoveredAgentId === ceoAgent?.agent_id;
 
   return (
     <section aria-label="Living organization">
@@ -113,19 +139,21 @@ export function LivingOrgCanvas() {
           <span className="sd-utab-count sd-tabular">{activeAgents.length}</span>
         </span>
         <div className="sd-section-actions">
-          <div className="sd-pill-switch" role="group" aria-label="Organization view mode">
+          <div className="sd-seg-group" role="tablist" aria-label="Organization view mode">
             <button
               type="button"
-              className="sd-pill-switch-btn"
-              data-active={viewMode === "tree" ? "true" : "false"}
+              role="tab"
+              aria-selected={viewMode === "tree"}
+              className="sd-seg-btn"
               onClick={() => setViewMode("tree")}
             >
               Org Tree
             </button>
             <button
               type="button"
-              className="sd-pill-switch-btn"
-              data-active={viewMode === "roster" ? "true" : "false"}
+              role="tab"
+              aria-selected={viewMode === "roster"}
+              className="sd-seg-btn"
               onClick={() => setViewMode("roster")}
             >
               Roster
@@ -153,7 +181,6 @@ export function LivingOrgCanvas() {
               {activeAgents.map((agent) => {
                 const summary = summaryById.get(agent.agent_id);
                 if (!summary) return null;
-                const avatar = avatarPropsForAgent(agent.agent_id, data.agents);
                 return (
                   <tr
                     key={agent.agent_id}
@@ -162,12 +189,12 @@ export function LivingOrgCanvas() {
                   >
                     <td>
                       <div className="sd-agent-identity">
-                        <AgentAvatar
-                          agent={avatar.agent}
-                          color={avatar.color}
-                          size={28}
+                        <OpticalAvatarFrame
+                          agentId={agent.agent_id}
+                          agents={data.agents}
+                          size={26}
+                          frameSize="sm"
                           state={summary.avatarState}
-                          label=""
                         />
                         <div className="sd-agent-title-block">
                           <span className="sd-label">{agentDisplayName(agent)}</span>
@@ -176,7 +203,11 @@ export function LivingOrgCanvas() {
                       </div>
                     </td>
                     <td>
-                      <StatusDot tone={summary.statusTone} label={summary.statusLabel} />
+                      <StatusDot
+                        tone={summary.statusTone}
+                        label={summary.statusLabel}
+                        pulse={summary.statusTone === "brand"}
+                      />
                     </td>
                     <td>{summary.focusTitle}</td>
                     <td className="sd-muted-small">{summary.directionLabel ?? "Standing by"}</td>
@@ -187,58 +218,136 @@ export function LivingOrgCanvas() {
           </table>
         </div>
       ) : (
-        <div className="sd-org-open">
-          <div className="sd-org-board-node">
-            <Icon name="person" />
-            <span>Board Chairman</span>
-          </div>
+        <div className="sd-org-stage">
+          {/* Pure SVG dot-matrix precision canvas (inherits theme token via currentColor) */}
+          <svg className="sd-org-dotgrid" aria-hidden="true">
+            <defs>
+              <pattern id="sd-org-dots" width="24" height="24" patternUnits="userSpaceOnUse">
+                <circle cx="12" cy="12" r="1" fill="currentColor" />
+              </pattern>
+            </defs>
+            <rect width="100%" height="100%" fill="url(#sd-org-dots)" />
+          </svg>
+          <span className="sd-org-regmark" data-pos="tl" aria-hidden="true" />
+          <span className="sd-org-regmark" data-pos="tr" aria-hidden="true" />
+          <span className="sd-org-regmark" data-pos="bl" aria-hidden="true" />
+          <span className="sd-org-regmark" data-pos="br" aria-hidden="true" />
 
-          {ceoAgent && (
-            <>
-              <div className="sd-org-stem" aria-hidden="true" />
-              <div className="sd-org-exec-slot">{renderCard(ceoAgent, "executive")}</div>
-            </>
-          )}
-
-          {specialists.length > 0 && (
-            <div className="sd-org-branch-bar">
-              {useCompactChips ? (
-                <div className="sd-org-chip-grid">
-                  {specialists.map((agent) => {
-                    const summary = summaryById.get(agent.agent_id);
-                    if (!summary) return null;
-                    const avatar = avatarPropsForAgent(agent.agent_id, data.agents);
-                    return (
-                      <button
-                        key={agent.agent_id}
-                        type="button"
-                        className="sd-org-chip"
-                        onClick={() => openEmployeeDesk(agent.agent_id)}
-                      >
-                        <AgentAvatar
-                          agent={avatar.agent}
-                          color={avatar.color}
-                          size={22}
-                          state={summary.avatarState}
-                          label=""
-                        />
-                        <span className="sd-label">{agentDisplayName(agent)}</span>
-                        <span className="sd-muted-small">{agentRoleLabel(agent)}</span>
-                        <StatusDot tone={summary.statusTone} label={summary.statusLabel} />
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div
-                  className="sd-org-grid"
-                  data-multi={specialists.length > 1 ? "true" : "false"}
-                >
-                  {specialists.map((agent) => renderCard(agent, "specialist"))}
-                </div>
-              )}
+          <div className="sd-org-content">
+            <div className="sd-org-board-node">
+              <Icon name="person" />
+              <span>Board Chairman</span>
+              <span className="sd-coord-cap" style={{ marginInlineStart: 4 }}>
+                GOV-01
+              </span>
             </div>
-          )}
+
+            {ceoAgent && (
+              <>
+                <div style={{ inlineSize: 2, blockSize: 24, position: "relative" }} aria-hidden="true">
+                  <svg viewBox="0 0 2 24" style={{ inlineSize: 2, blockSize: 24, overflow: "visible" }}>
+                    <path
+                      d="M 1 0 L 1 24"
+                      className="sd-bus-path"
+                      data-active={ceoBoardSignalActive ? "true" : "false"}
+                      data-tone={ceoSummary?.statusTone === "warning" ? "warning" : undefined}
+                    />
+                    {ceoBoardSignalActive && (
+                      <path
+                        d="M 1 24 L 1 0"
+                        className="sd-bus-pulse"
+                        data-tone={ceoSummary?.statusTone === "warning" ? "warning" : undefined}
+                      />
+                    )}
+                  </svg>
+                </div>
+                <div className="sd-org-exec-slot">{renderCard(ceoAgent, "executive")}</div>
+              </>
+            )}
+
+            {specialists.length > 0 && (
+              <>
+                {/* Responsive orthogonal SVG collaboration signal bus */}
+                {!useCompactChips && (
+                  <div className="sd-org-bus-wrap" aria-hidden="true">
+                    <svg
+                      className="sd-org-bus-svg"
+                      viewBox="0 0 1000 36"
+                      preserveAspectRatio="none"
+                    >
+                      {specialists.map((sp, idx) => {
+                        const sum = summaryById.get(sp.agent_id);
+                        const x =
+                          specialists.length === 1
+                            ? 500
+                            : ((idx + 0.5) / specialists.length) * 1000;
+                        const pathD = `M 500 0 L 500 18 L ${x} 18 L ${x} 36`;
+                        const reverseD = `M ${x} 36 L ${x} 18 L 500 18 L 500 0`;
+                        const isPeerActive =
+                          hoveredAgentId === sp.agent_id ||
+                          highlightedIds.has(sp.agent_id) ||
+                          sum?.statusTone === "brand" ||
+                          sum?.statusTone === "warning" ||
+                          Boolean(sum?.counterpartId && ceoAgent && sum.counterpartId === ceoAgent.agent_id);
+                        const isWarn = sum?.statusTone === "warning";
+                        return (
+                          <g key={sp.agent_id}>
+                            <path
+                              d={pathD}
+                              className="sd-bus-path"
+                              data-active={isPeerActive ? "true" : "false"}
+                              data-tone={isWarn ? "warning" : undefined}
+                            />
+                            {isPeerActive && (
+                              <path
+                                d={sum?.counterpartId === ceoAgent?.agent_id ? reverseD : pathD}
+                                className="sd-bus-pulse"
+                                data-tone={isWarn ? "warning" : undefined}
+                              />
+                            )}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                )}
+
+                <div style={{ inlineSize: "100%", maxInlineSize: 920 }}>
+                  {useCompactChips ? (
+                    <div className="sd-org-chip-grid" style={{ marginTop: 14 }}>
+                      {specialists.map((agent) => {
+                        const summary = summaryById.get(agent.agent_id);
+                        if (!summary) return null;
+                        return (
+                          <button
+                            key={agent.agent_id}
+                            type="button"
+                            className="sd-org-chip"
+                            onClick={() => openEmployeeDesk(agent.agent_id)}
+                          >
+                            <OpticalAvatarFrame
+                              agentId={agent.agent_id}
+                              agents={data.agents}
+                              size={20}
+                              frameSize="sm"
+                              state={summary.avatarState}
+                            />
+                            <span className="sd-label">{agentDisplayName(agent)}</span>
+                            <span className="sd-muted-small">{agentRoleLabel(agent)}</span>
+                            <StatusDot tone={summary.statusTone} label={summary.statusLabel} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="sd-org-grid" data-multi="false">
+                      {specialists.map((agent) => renderCard(agent, "specialist"))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
       )}
 

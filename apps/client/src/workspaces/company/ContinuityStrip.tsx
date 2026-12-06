@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useCompany } from "../../state/companyStore";
-import { formatNsTime, formatRelativeNs } from "../../state/format";
+import { formatRelativeNs } from "../../state/format";
 import { StatusDot } from "../../ui/StatusDot";
 
 interface PinnedAppMetric {
@@ -78,7 +78,6 @@ export function ContinuityStrip({ totalExceptions }: ContinuityStripProps) {
   }, [client, data.connectors]);
 
   const digest = data.digest;
-  const overview = data.overview;
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const cyclesOk =
     digest?.shifts_completed ?? data.shifts.filter((s) => s.status === "succeeded").length;
@@ -96,33 +95,26 @@ export function ContinuityStrip({ totalExceptions }: ContinuityStripProps) {
   return (
     <section className="sd-continuity-bar" aria-label="Since last visit and autonomy health">
       <div className="sd-continuity-left sd-tabular">
-        <StatusDot tone={healthTone} label={healthLabel} />
+        <StatusDot tone={healthTone} label={healthLabel} pulse={!isPaused && totalExceptions === 0} />
         <span className="sd-continuity-sep" aria-hidden="true">
-          ·
+          |
         </span>
-        <span>
-          <span className="sd-continuity-strong">{digest?.work_completed ?? 0}</span> shipped
-        </span>
-        <span className="sd-continuity-sep" aria-hidden="true">
-          ·
-        </span>
-        <span>
-          <span className="sd-continuity-strong">{cyclesOk}</span> cycles ok
-        </span>
-        <span className="sd-continuity-sep" aria-hidden="true">
-          ·
-        </span>
-        <span>
-          Last run {formatRelativeNs(digest?.last_run_at_ns ?? data.shifts[0]?.started_at_ns)}
-        </span>
-        {overview?.next_scheduled_wake_ns && (
-          <>
-            <span className="sd-continuity-sep" aria-hidden="true">
-              ·
+        <div className="sd-telemetry-cells">
+          <span className="sd-telemetry-cell">
+            <span className="sd-coord-cap">SHIPPED</span>
+            <span className="sd-telemetry-val">{digest?.work_completed ?? 0}</span>
+          </span>
+          <span className="sd-telemetry-cell">
+            <span className="sd-coord-cap">CYCLES OK</span>
+            <span className="sd-telemetry-val">{cyclesOk}</span>
+          </span>
+          <span className="sd-telemetry-cell">
+            <span className="sd-coord-cap">LAST RUN</span>
+            <span className="sd-telemetry-val">
+              {formatRelativeNs(digest?.last_run_at_ns ?? data.shifts[0]?.started_at_ns)}
             </span>
-            <span>Next wake {formatNsTime(overview.next_scheduled_wake_ns)}</span>
-          </>
-        )}
+          </span>
+        </div>
         {pinnedMetrics.map((m) => (
           <button
             key={`${m.connectorName}:${m.viewId}`}
@@ -131,7 +123,7 @@ export function ContinuityStrip({ totalExceptions }: ContinuityStripProps) {
             onClick={() => openAppView(m.connectorName, m.viewId)}
           >
             <span>{m.label}</span>
-            <strong>{m.value}</strong>
+            <strong className="sd-mono">{m.value}</strong>
           </button>
         ))}
       </div>

@@ -65,6 +65,15 @@ export function agentRoleLabel(
   return agent.agent_id === "ceo" ? "Executive Lead" : "Autonomous Specialist";
 }
 
+export function humanRuntimeLabel(provider?: string | null, adapter?: string | null): string {
+  const raw = (provider ?? adapter ?? "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw === "openai_codex" || raw === "codex") return "CODEX";
+  if (raw === "anthropic_claude" || raw === "claude_code") return "CLAUDE";
+  if (raw === "google_gemini" || raw === "gemini") return "GEMINI";
+  return raw.replace(/_/g, " ").toUpperCase();
+}
+
 export function isDesktopWebView(): boolean {
   if (typeof window === "undefined") return false;
   if (window.location.origin.startsWith("zero://")) return true;
