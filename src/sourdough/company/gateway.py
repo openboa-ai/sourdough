@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import difflib
 import json
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Protocol
+
+import structlog
 
 from sourdough.company.access import PolicyService
 from sourdough.company.handlers import ActionSpec
@@ -140,10 +141,10 @@ class ActionGateway:
         self._fencing_validator = fencing_validator
         self._repeat_guard = _ToolRepeatGuard(threshold=repeat_threshold)
         self._action_recorder = _ShiftActionRecorder()
-        self._on_shift_action: Callable[[str, str, ShiftActionTrace], None] | None = None
+        self._on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = None
 
     def set_on_shift_action(
-        self, callback: Callable[[str, str, ShiftActionTrace], None] | None
+        self, callback: Callable[[str, str, ShiftActionTrace], object] | None
     ) -> None:
         """Attach an optional live progress observer for recorded shift actions."""
         self._on_shift_action = callback
@@ -152,8 +153,15 @@ class ActionGateway:
         self._action_recorder.record(request.shift_id, trace)
         if request.shift_id and self._on_shift_action is not None:
             agent_id = _extract_agent_id(request.actor_id) or request.actor_id
-            with contextlib.suppress(Exception):
+            try:
                 self._on_shift_action(agent_id, request.shift_id, trace)
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "shift_action_observer_failed",
+                    shift_id=request.shift_id,
+                    action=trace.action,
+                    error=str(exc),
+                )
 
     def get_shift_actions(self, shift_id: str) -> tuple[ShiftActionTrace, ...]:
         """Return ordered action traces observed during shift_id for ShiftReceipt (ADR-36)."""

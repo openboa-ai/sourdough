@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import structlog
 from starlette.responses import JSONResponse
 
 from sourdough.foundation.contracts.proxy import UsageRecordInput, UsageSink
@@ -84,7 +84,7 @@ class ShiftUsageTracker:
     def __init__(
         self,
         usage_sink: UsageSink | None = None,
-        on_turn_usage: Callable[[str, str, str, int, int], None] | None = None,
+        on_turn_usage: Callable[[str, str, str, int, int], object] | None = None,
     ) -> None:
         self._usage_sink = usage_sink
         self._on_turn_usage = on_turn_usage
@@ -93,7 +93,7 @@ class ShiftUsageTracker:
         self._request_counts: dict[str, int] = {}
 
     def set_on_turn_usage(
-        self, callback: Callable[[str, str, str, int, int], None] | None
+        self, callback: Callable[[str, str, str, int, int], object] | None
     ) -> None:
         """Attach an optional live progress observer fired after each recorded LLM turn."""
         self._on_turn_usage = callback
@@ -140,8 +140,15 @@ class ShiftUsageTracker:
             totals.reasoning_tokens += reasoning
             turn_num = totals.request_count
         if self._on_turn_usage is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self._on_turn_usage(agent_id, shift_id, model, turn_num, in_tok + out_tok)
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "shift_usage_observer_failed",
+                    shift_id=shift_id,
+                    model=model,
+                    error=str(exc),
+                )
 
     def snapshot_shift(self, shift_id: str) -> tuple[UsageRecordInput, ...]:
         """Return non-destructive usage snapshot for ShiftReceipt assembly prior to flush."""

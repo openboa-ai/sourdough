@@ -688,12 +688,17 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    // Open separated Briefings workspace -> select briefing row carrying CHARTER.md chip
-    fireEvent.click(screen.getByRole("button", { name: /^Briefings/i, hidden: true }));
+    // Open separated Decisions workspace -> switch to Updates mode -> briefing auto-selects with CHARTER.md chip
+    fireEvent.click(screen.getByRole("button", { name: /^Decisions/i, hidden: true }));
     await waitFor(() => {
-      expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Updates/i })).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByText(/Charter reviewed and initial operating plan ready/));
+    fireEvent.click(screen.getByRole("tab", { name: /Updates/i }));
+    await waitFor(() => {
+      expect(
+        screen.getAllByText(/Charter reviewed and initial operating plan ready/).length,
+      ).toBeGreaterThan(0);
+    });
 
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "CHARTER.md" })).toBeInTheDocument();
@@ -870,13 +875,17 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    // Open 2-column Briefings Inbox -> select executive briefing -> reply
-    fireEvent.click(screen.getByRole("button", { name: /^Briefings/i, hidden: true }));
+    // Open 2-column Decisions Inbox -> switch to Updates mode -> briefing auto-selects -> reply
+    fireEvent.click(screen.getByRole("button", { name: /^Decisions/i, hidden: true }));
     await waitFor(() => {
-      expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /Updates/i })).toBeInTheDocument();
     });
-
-    fireEvent.click(screen.getByText(/Charter reviewed and initial operating plan ready/));
+    fireEvent.click(screen.getByRole("tab", { name: /Updates/i }));
+    await waitFor(() => {
+      expect(
+        screen.getAllByText(/Charter reviewed and initial operating plan ready/).length,
+      ).toBeGreaterThan(0);
+    });
 
     await waitFor(() => {
       expect(screen.getByLabelText("Reply on briefing")).toBeInTheDocument();
@@ -1069,7 +1078,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("switches to Flow workspace (Agent Mesh & Work DAG) and enforces CommandDock single-wake safety", async () => {
+  it("verifies 5-surface IA (Work DAG + Desks Floor, zero redundant Flow tab) and enforces CommandDock single-wake safety", async () => {
     const fetchMock = makeSeededFetch({ bootstrapped: true });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -1079,7 +1088,10 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    // CommandDock renders bottom directive input and requires confirmation on Interrupt mode
+    // Confirm redundant Flow tab is removed in the 5-surface IA
+    expect(screen.queryByRole("button", { name: /^Flow$/i })).not.toBeInTheDocument();
+
+    // Carved -Z CommandDock renders bottom directive input and requires confirmation on Interrupt mode
     const input = screen.getByRole("textbox", { name: /Direct /i });
     fireEvent.change(input, { target: { value: "Review treasury allocation" } });
     fireEvent.click(screen.getByRole("button", { name: "Interrupt" }));
@@ -1091,14 +1103,12 @@ describe("Sourdough Board Client v3 production workflows", () => {
     // Cancel interrupt dialog
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
-    // Navigate to Flow workspace via top bar
-    fireEvent.click(screen.getByRole("button", { name: /^Flow$/i }));
+    // Navigate to Work workspace -> switch to DAG tab (consolidated from removed Flow tab)
+    fireEvent.click(screen.getByRole("button", { name: /^Work/i, hidden: true }));
     await waitFor(() => {
-      expect(screen.getByLabelText("Organization agent mesh")).toBeInTheDocument();
+      expect(screen.getByRole("tab", { name: /^DAG$/i })).toBeInTheDocument();
     });
-
-    // Switch to Work DAG inside Flow workspace
-    fireEvent.click(screen.getByRole("tab", { name: /Work DAG/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /^DAG$/i }));
     await waitFor(() => {
       expect(screen.getByText(/TRAJECTORY · /i)).toBeInTheDocument();
       expect(screen.getAllByText("Publish Q1 operating cadence").length).toBeGreaterThan(0);

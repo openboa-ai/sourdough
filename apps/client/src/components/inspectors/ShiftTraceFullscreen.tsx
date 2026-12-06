@@ -261,15 +261,9 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
         </div>
       </div>
 
-      {/* 2-Column Trace Explorer */}
-      <section className="sd-card-block" style={{ padding: 0, overflow: "hidden" }}>
-        <div
-          style={{
-            padding: "8px 14px 0",
-            borderBlockEnd: "1px solid var(--yg-border-subtle)",
-            background: "var(--yg-surface)",
-          }}
-        >
+      {/* 2-Column Borderless Trace Explorer (-Z Span List | +Z Inspector) */}
+      <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div>
           <SegmentedTabs
             label="Span filter"
             size="compact"
@@ -292,16 +286,21 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
         </div>
 
         {filteredSpans.length === 0 ? (
-          <div style={{ padding: 24 }}>
+          <div className="sd-card-block" style={{ padding: 24 }}>
             <EmptyResult empty="No execution spans recorded in this filter." />
           </div>
         ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "320px minmax(0, 1fr)" }}>
+          <div style={{ display: "grid", gridTemplateColumns: "312px minmax(0, 1fr)", gap: 8 }}>
             <div
               style={{
-                borderInlineEnd: "1px solid var(--yg-border-subtle)",
+                borderRadius: "var(--yg-radius-panel)",
+                background: "var(--yg-z-recessed)",
+                padding: 8,
                 maxBlockSize: 380,
                 overflowY: "auto",
+                display: "flex",
+                flexDirection: "column",
+                gap: 2,
               }}
             >
               {filteredSpans.map((sp) => (
@@ -317,7 +316,7 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                       tone={sp.flagged ? "danger" : sp.mutating ? "brand" : "success"}
                       label={sp.outcome}
                     />
-                    <span className="sd-mono">{sp.time}</span>
+                    <span className="sd-mono sd-muted-small">{sp.time}</span>
                   </div>
                   <span className="sd-inbox-item-title sd-mono">{sp.title}</span>
                   <span className="sd-inbox-item-sub sd-mono">{sp.resource}</span>
@@ -325,9 +324,9 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
               ))}
             </div>
 
-            <div style={{ padding: 18, minWidth: 0 }}>
+            <div className="sd-card-block" style={{ minWidth: 0 }}>
               {activeSpan ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div className="sd-attention-top">
                     <span className="sd-label sd-mono">{activeSpan.title}</span>
                     <StatusDot
@@ -341,9 +340,11 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                     <dt>Mutating</dt>
                     <dd>{activeSpan.mutating ? "Yes" : "Read-only"}</dd>
                   </dl>
-                  <pre className="sd-code-pre" style={{ borderRadius: 8, background: "var(--yg-surface)" }}>
-                    {JSON.stringify(activeSpan.payload, null, 2)}
-                  </pre>
+                  <div className="sd-code-card">
+                    <pre className="sd-code-pre">
+                      {JSON.stringify(activeSpan.payload, null, 2)}
+                    </pre>
+                  </div>
                 </div>
               ) : null}
             </div>

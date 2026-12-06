@@ -103,7 +103,7 @@ class LlmProxyService:
         self._max_requests_per_shift = limit
 
     def set_on_turn_usage(
-        self, callback: Callable[[str, str, str, int, int], None] | None
+        self, callback: Callable[[str, str, str, int, int], object] | None
     ) -> None:
         """Attach an optional live progress observer fired on each recorded LLM turn."""
         self._tracker.set_on_turn_usage(callback)

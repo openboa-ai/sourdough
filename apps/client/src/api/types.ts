@@ -1,6 +1,5 @@
 export type WorkspaceId =
   | "company"
-  | "flow"
   | "briefings"
   | "work"
   | "app"
@@ -8,8 +7,9 @@ export type WorkspaceId =
   | "repository"
   | "system";
 
-export type FlowTabMode = "mesh" | "dag";
-export type WorkViewMode = "list" | "tree" | "board" | "flow" | "routines";
+export type FleetLayoutMode = "grid" | "floor";
+export type DecisionsMode = "action" | "updates";
+export type WorkViewMode = "list" | "board" | "dag" | "routines";
 export type EmployeeDeskTab = "overview" | "cycles" | "files" | "authority" | "direct";
 export type RepoTabMode = "files" | "branches" | "history";
 export type SystemSectionId = "settings" | "apps" | "policies" | "audit" | "backup";
@@ -22,9 +22,8 @@ export interface DirectCeoPrefill {
 }
 
 export type Route =
-  | { kind: "company" }
-  | { kind: "flow"; tab?: FlowTabMode }
-  | { kind: "briefings"; selectedId?: string }
+  | { kind: "company"; mode?: FleetLayoutMode }
+  | { kind: "briefings"; selectedId?: string; mode?: DecisionsMode }
   | { kind: "work"; view?: WorkViewMode }
   | { kind: "work_detail"; workId: string }
   | { kind: "work_new"; parentId?: string }

@@ -1,4 +1,4 @@
-import { Button, Yogurt } from "@openboa/yogurt";
+import { Yogurt } from "@openboa/yogurt";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
 import { FoundingWizard } from "./components/FoundingWizard";
@@ -16,7 +16,6 @@ import { BriefingsWorkspace } from "./workspaces/BriefingsWorkspace";
 import { CompanyWorkspace } from "./workspaces/CompanyWorkspace";
 import { ExternalAppWorkspace } from "./workspaces/ExternalAppWorkspace";
 import { FinanceWorkspace } from "./workspaces/FinanceWorkspace";
-import { FlowWorkspace } from "./workspaces/FlowWorkspace";
 import { RepositoryWorkspace } from "./workspaces/RepositoryWorkspace";
 import { SystemWorkspace } from "./workspaces/SystemWorkspace";
 import { WorkWorkspace } from "./workspaces/WorkWorkspace";
@@ -40,28 +39,25 @@ function RoutedClient() {
 
   switch (activeRoute.kind) {
     case "company":
-      content = <CompanyWorkspace />;
+      content = <CompanyWorkspace initialMode={activeRoute.mode} />;
       fillHeight = true;
-      break;
-    case "flow":
-      content = <FlowWorkspace initialTab={activeRoute.tab} />;
       break;
     case "briefings":
       content = <BriefingsWorkspace />;
       fillHeight = true;
       topbarAction = (
-        <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
+        <button type="button" className="sd-z-chip-btn" onClick={() => openDirectCeo()}>
           Direct CEO
-        </Button>
+        </button>
       );
       break;
     case "work":
       content = <WorkWorkspace />;
       fillHeight = true;
       topbarAction = (
-        <Button size="compact" emphasis="filled" tone="brand" onClick={() => openWorkNew()}>
+        <button type="button" className="sd-z-chip-btn" onClick={() => openWorkNew()}>
           New Initiative
-        </Button>
+        </button>
       );
       break;
     case "work_detail":
@@ -92,9 +88,9 @@ function RoutedClient() {
     case "app_view":
       content = <ExternalAppWorkspace />;
       topbarAction = (
-        <Button size="compact" emphasis="soft" onClick={openConnectApp}>
+        <button type="button" className="sd-z-chip-btn" onClick={openConnectApp}>
           Connect app
-        </Button>
+        </button>
       );
       break;
     case "app_connect":

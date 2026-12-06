@@ -15,7 +15,7 @@ import type {
   AppearanceMode,
   DirectCeoPrefill,
   EmployeeDeskTab,
-  FlowTabMode,
+  FleetLayoutMode,
   FullscreenInspector,
   RepoTabMode,
   Route,
@@ -38,8 +38,6 @@ function routeToParentWorkspace(route: Route, stack: readonly Route[]): Workspac
     case "direct_ceo":
     case "charter":
       return "company";
-    case "flow":
-      return "flow";
     case "briefings":
       return "briefings";
     case "work":
@@ -85,23 +83,41 @@ export function isFullscreenRoute(route: Route): boolean {
   );
 }
 
+function parseWorkView(raw: string | null): WorkViewMode | undefined {
+  if (raw === "list" || raw === "board" || raw === "dag" || raw === "routines") return raw;
+  if (raw === "flow") return "dag";
+  if (raw === "tree") return "list";
+  return undefined;
+}
+
 function initialRouteStack(): Route[] {
   if (typeof window === "undefined") return [{ kind: "company" }];
   const params = new URLSearchParams(window.location.search);
-  const ws = params.get("ws") as WorkspaceId | null;
+  const ws = params.get("ws");
+  const modeParam = params.get("mode") as FleetLayoutMode | null;
   const root: Route =
     ws === "flow"
-      ? { kind: "flow", tab: (params.get("tab") as FlowTabMode | null) ?? undefined }
+      ? params.get("tab") === "dag"
+        ? { kind: "work", view: "dag" }
+        : { kind: "company", mode: "floor" }
       : ws === "work"
-        ? { kind: "work", view: (params.get("view") as WorkViewMode | null) ?? undefined }
+        ? { kind: "work", view: parseWorkView(params.get("view")) }
         : ws === "system"
           ? {
               kind: "system",
               section: (params.get("section") as SystemSectionId | null) ?? undefined,
             }
-          : ws === "briefings" || ws === "finance" || ws === "repository"
-            ? { kind: ws }
-            : { kind: "company" };
+          : ws === "briefings" || ws === "decisions"
+            ? {
+                kind: "briefings",
+                mode: params.get("mode") === "updates" ? "updates" : undefined,
+              }
+            : ws === "finance" || ws === "repository"
+              ? { kind: ws }
+              : {
+                  kind: "company",
+                  mode: modeParam === "floor" || modeParam === "grid" ? modeParam : undefined,
+                };
 
   const diffWorkId = params.get("diff");
   if (diffWorkId) return [root, { kind: "diff_review", workId: diffWorkId }];

@@ -187,7 +187,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                     </tr>
                     {isExpanded && (
                       <tr key={`${ag.agent_id}-details`}>
-                        <td colSpan={6} style={{ background: "var(--yg-surface)", padding: 14 }}>
+                        <td colSpan={6} style={{ background: "var(--yg-z-recessed)", padding: 14 }}>
                           <div className="sd-section-head">
                             <span className="sd-section-title">
                               Effective policy statements for {agentDisplayName(ag)}

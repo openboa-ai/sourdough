@@ -1,20 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { AgentAvatar } from "@openboa/yogurt/agent-avatar";
-import { Badge } from "@openboa/yogurt/badge";
-import { Button } from "@openboa/yogurt/button";
 import { IconButton } from "@openboa/yogurt/icon-button";
-import { Card } from "@openboa/yogurt/card";
-import { Heading } from "@openboa/yogurt/heading";
-import { Inline } from "@openboa/yogurt/inline";
-import { List } from "@openboa/yogurt/list";
-import { ListRow } from "@openboa/yogurt/list-row";
 import { Notice } from "@openboa/yogurt/notice";
 import { ProjectMark } from "@openboa/yogurt/project-mark";
-import { Stack } from "@openboa/yogurt/stack";
 import { Switch } from "@openboa/yogurt/switch";
-import { Text } from "@openboa/yogurt/text";
-import { TextField } from "@openboa/yogurt/text-field";
-import { Textarea } from "@openboa/yogurt/textarea";
 import { useCompany } from "../state/companyStore";
 import { encodeUtf8Base64, isDesktopWebView } from "../state/format";
 
@@ -140,6 +129,10 @@ Operate an autonomous, auditable organization that delivers measurable outcomes 
 3. Escalate policy boundary changes, live external connectors, and unresolved outbox states to the Board.
 `;
 
+/**
+ * Day-0 Founding Studio Folio: single +Z plane directly on Z=0 ground,
+ * carved -Z charter editor & side-by-side founding leadership pair preview.
+ */
 export function FoundingWizard() {
   const { client, baseUrl, appearance, toggleAppearance, disconnect, refreshAll, pushToast } =
     useCompany();
@@ -177,98 +170,121 @@ export function FoundingWizard() {
 
   return (
     <div className="sd-center-page" data-desktop={isDesktopWebView() ? "true" : "false"}>
-      <div className="sd-founding-card">
-        <Stack gap={16}>
-          <Inline justify="between" align="center" wrap>
-            <Inline gap={12} align="center">
-              <ProjectMark project="sourdough" label="Sourdough" size={32} />
-              <Stack gap={2}>
-                <Heading level={2}>Day-0 Founding Wizard</Heading>
-                <Text variant="meta">Attached to {baseUrl} · 0 employees initialized</Text>
-              </Stack>
-            </Inline>
-            <Inline gap={8} align="center">
-              <Button size="compact" emphasis="quiet" onClick={disconnect}>
-                Switch server
-              </Button>
-              <IconButton
-                icon={appearance === "dark" ? "sun" : "moon"}
-                label={appearance === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-                emphasis="soft"
-                onClick={toggleAppearance}
+      <section className="sd-studio-folio sd-studio-folio-wide" aria-label="Day-0 Founding Wizard">
+        <header className="sd-attention-top">
+          <div className="sd-agent-identity">
+            <ProjectMark project="sourdough" label="Sourdough" size={30} />
+            <div className="sd-agent-title-block">
+              <h1 className="sd-page-headline">Day-0 Founding Wizard</h1>
+              <span className="sd-muted-small">
+                Attached to {baseUrl} · 0 employees initialized
+              </span>
+            </div>
+          </div>
+          <div className="sd-section-actions">
+            <button type="button" className="sd-link-btn" onClick={disconnect}>
+              Switch server
+            </button>
+            <IconButton
+              icon={appearance === "dark" ? "sun" : "moon"}
+              label={appearance === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              emphasis="soft"
+              onClick={toggleAppearance}
+            />
+          </div>
+        </header>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <span className="sd-label">Initialize Your Autonomous Company</span>
+          <p className="sd-muted-small" style={{ margin: 0 }}>
+            Creates your company Charter, shared conventions, double-entry accounts, Work OS
+            policies, and founding leadership pair safely.
+          </p>
+        </div>
+
+        <form
+          onSubmit={(e) => void handleBootstrap(e)}
+          style={{ display: "flex", flexDirection: "column", gap: 14 }}
+        >
+          {error && (
+            <Notice tone="danger" title="Founding bootstrap error">
+              {error}
+            </Notice>
+          )}
+
+          <div className="sd-studio-field">
+            <label className="sd-label" htmlFor="sd-founding-charter">
+              Company Charter
+            </label>
+            <textarea
+              id="sd-founding-charter"
+              className="sd-native-textarea sd-mono"
+              rows={7}
+              value={charter}
+              onChange={(e) => setCharter(e.target.value)}
+            />
+            <span className="sd-muted-small">
+              Becomes the authoritative mission document read by every autonomous employee.
+            </span>
+          </div>
+
+          <div className="sd-studio-field">
+            <span className="sd-coord-cap">Founding Pair · Separation of Duties</span>
+            <div className="sd-founding-pair">
+              <div className="sd-founding-member">
+                <AgentAvatar agent="Kai" state="ready" size={34} />
+                <div className="sd-founding-member-copy">
+                  <span className="sd-label">Executive Lead</span>
+                  <span className="sd-muted-small">
+                    Strategy, hiring &amp; delegation. Zero ledger writes.
+                  </span>
+                </div>
+              </div>
+              <div className="sd-founding-member">
+                <AgentAvatar agent="Sol" state="ready" size={34} />
+                <div className="sd-founding-member-copy">
+                  <span className="sd-label">Finance &amp; Accounting</span>
+                  <span className="sd-muted-small">
+                    Double-entry books &amp; reconciliation. Zero hiring.
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <Switch
+            label="Send founding kickoff directive to Executive Lead immediately"
+            help="Wakes your Executive Lead right away to begin autonomous planning once founding completes."
+            checked={startKickoff}
+            onCheckedChange={setStartKickoff}
+          />
+
+          {startKickoff && (
+            <div className="sd-studio-field">
+              <label className="sd-label" htmlFor="sd-founding-kickoff">
+                Kickoff message
+              </label>
+              <input
+                id="sd-founding-kickoff"
+                type="text"
+                className="sd-native-input"
+                value={kickoffMessage}
+                onChange={(e) => setKickoffMessage(e.target.value)}
               />
-            </Inline>
-          </Inline>
+            </div>
+          )}
 
-          <Card
-            title="Initialize Your Autonomous Company"
-            description="Creates your company Charter, shared conventions, double-entry accounts, Work OS policies, and founding leadership pair safely."
-          >
-            <form onSubmit={(e) => void handleBootstrap(e)}>
-              <Stack gap={16}>
-                {error && (
-                  <Notice tone="danger" title="Founding bootstrap error">
-                    {error}
-                  </Notice>
-                )}
-
-                <Textarea
-                  label="Company Charter"
-                  help="Becomes the authoritative mission document read by every autonomous employee."
-                  rows={8}
-                  value={charter}
-                  onChange={(e) => setCharter(e.target.value)}
-                />
-
-                <Stack gap={8}>
-                  <Text variant="cap">Founding Pair Separation of Duties</Text>
-                  <List label="Founding employees" divided>
-                    <ListRow
-                      title="Executive Lead"
-                      description="Leads strategy, hiring, and delegation within policy boundaries. Cannot post ledger entries directly."
-                      leading={<AgentAvatar agent="Kai" state="ready" size={32} />}
-                      trailing={<Badge tone="brand" dot={false}>Executive Boundary</Badge>}
-                    />
-                    <ListRow
-                      title="Finance & Accounting"
-                      description="Owns General Ledger entries, P&L, and external reconciliation. Cannot hire employees or edit policies."
-                      leading={<AgentAvatar agent="Sol" state="ready" size={32} />}
-                      trailing={<Badge tone="neutral" dot={false}>Finance Boundary</Badge>}
-                    />
-                  </List>
-                </Stack>
-
-                <Switch
-                  label="Send founding kickoff directive to Executive Lead immediately"
-                  help="Wakes your Executive Lead right away to begin autonomous planning once founding completes."
-                  checked={startKickoff}
-                  onCheckedChange={setStartKickoff}
-                />
-
-                {startKickoff && (
-                  <TextField
-                    label="Kickoff message"
-                    value={kickoffMessage}
-                    onChange={(e) => setKickoffMessage(e.target.value)}
-                  />
-                )}
-
-                <Inline justify="end" gap={8}>
-                  <Button
-                    type="submit"
-                    tone="brand"
-                    emphasis="filled"
-                    pending={submitting}
-                    pendingLabel="Founding company"
-                  >
-                    Found company
-                  </Button>
-                </Inline>
-              </Stack>
-            </form>
-          </Card>
-        </Stack>
-      </div>
+          <div className="sd-studio-actions">
+            <button
+              type="submit"
+              className="sd-z-btn sd-z-btn-primary"
+              disabled={submitting}
+            >
+              {submitting ? "Founding company…" : "Found company"}
+            </button>
+          </div>
+        </form>
+      </section>
     </div>
   );
 }

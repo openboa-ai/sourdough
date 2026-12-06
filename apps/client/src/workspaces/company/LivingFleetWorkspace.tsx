@@ -74,7 +74,7 @@ function computeFloorPositions(
   return map;
 }
 
-export function LivingFleetWorkspace() {
+export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: FleetViewMode }) {
   const {
     data,
     digestAcknowledged,
@@ -85,11 +85,15 @@ export function LivingFleetWorkspace() {
     setWorkspace,
   } = useCompany();
 
-  const [viewMode, setViewMode] = useState<FleetViewMode>("grid");
+  const [viewMode, setViewMode] = useState<FleetViewMode>(initialMode);
   const [filter, setFilter] = useState<FleetFilter>("all");
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [ackingDigest, setAckingDigest] = useState(false);
+
+  useEffect(() => {
+    setViewMode(initialMode);
+  }, [initialMode]);
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 5000);

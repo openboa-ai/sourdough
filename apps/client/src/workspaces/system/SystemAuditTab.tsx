@@ -95,7 +95,7 @@ export function SystemAuditTab() {
                       </tr>
                       {isOpen && (
                         <tr>
-                          <td colSpan={5} style={{ background: "var(--yg-surface)", padding: 14 }}>
+                          <td colSpan={5} style={{ padding: "8px 13px 12px" }}>
                             <dl className="sd-impact-dl">
                               <dt>Audit ID</dt>
                               <dd className="sd-mono">{e.audit_id}</dd>

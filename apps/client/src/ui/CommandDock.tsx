@@ -1,5 +1,4 @@
-import { useMemo, useState } from "react";
-import { CommandBar, type CommandBarMode } from "@openboa/yogurt";
+import { useMemo, useState, type FormEvent } from "react";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 import { activeAgentsOnly, agentDisplayName } from "../state/format";
@@ -8,7 +7,7 @@ import { AgentGlyph } from "./AgentGlyph";
 
 type CommandMode = "directive" | "initiative" | "interrupt";
 
-const MODES: readonly CommandBarMode[] = [
+const MODES: ReadonlyArray<{ id: CommandMode; label: string; danger?: boolean }> = [
   { id: "directive", label: "Directive" },
   { id: "initiative", label: "Initiative" },
   { id: "interrupt", label: "Interrupt", danger: true },
@@ -19,7 +18,7 @@ export interface CommandDockProps {
 }
 
 /**
- * Sourdough executive command dock built directly on @openboa/yogurt's SSOT <CommandBar />.
+ * Carved -Z executive command well aligned strictly with Sourdough's spatial Z-axis physics.
  * Enforces single-wake safety: Directive (`steer:follow_up`) XOR Initiative (`work.create`)
  * XOR Interrupt (`ConsequenceConfirmDialog` -> `steer:interrupt_redirect`).
  */
@@ -50,7 +49,8 @@ export function CommandDock({ onOpenPalette }: CommandDockProps) {
   );
 
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
-  const canSubmit = connected && Boolean(client) && Boolean(ceo) && text.trim().length > 0 && !submitting;
+  const canSubmit =
+    connected && Boolean(client) && Boolean(ceo) && text.trim().length > 0 && !submitting;
 
   const dispatchNow = async (overrideMode: CommandMode) => {
     const trimmed = text.trim();
@@ -96,7 +96,8 @@ export function CommandDock({ onOpenPalette }: CommandDockProps) {
     }
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
     if (!canSubmit) return;
     if (mode === "interrupt") {
       setConfirmInterrupt(true);
@@ -115,44 +116,77 @@ export function CommandDock({ onOpenPalette }: CommandDockProps) {
 
   return (
     <>
-      <CommandBar
-        leading={
-          ceo ? (
+      <form className="sd-cmd-well" onSubmit={handleSubmit}>
+        {ceo && (
+          <button
+            type="button"
+            className="sd-dock-avatar-btn"
+            title={`Open ${ceoName}'s Desk`}
+            aria-label={`Open ${ceoName}'s Desk`}
+            onClick={() => openEmployeeDesk(ceo.agent_id)}
+          >
+            <AgentGlyph
+              agentId={ceo.agent_id}
+              agents={data.agents}
+              state={ceoState}
+              size={28}
+              showOrbit={false}
+            />
+          </button>
+        )}
+
+        <input
+          type="text"
+          className="sd-cmd-input"
+          aria-label={`Direct ${ceoName}`}
+          placeholder={placeholder}
+          disabled={!connected || submitting}
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (receipt) setReceipt(null);
+          }}
+        />
+
+        {receipt && <span className="sd-cmd-receipt">{receipt}</span>}
+
+        <div className="sd-cmd-modes" role="group" aria-label="Directive mode">
+          {MODES.map((m) => (
             <button
+              key={m.id}
               type="button"
-              className="sd-dock-avatar-btn"
-              title={`Open ${ceoName}'s Desk`}
-              aria-label={`Open ${ceoName}'s Desk`}
-              onClick={() => openEmployeeDesk(ceo.agent_id)}
+              className="sd-cmd-mode-btn"
+              data-active={mode === m.id ? "true" : "false"}
+              data-danger={m.danger ? "true" : "false"}
+              aria-pressed={mode === m.id}
+              onClick={() => setMode(m.id)}
             >
-              <AgentGlyph
-                agentId={ceo.agent_id}
-                agents={data.agents}
-                state={ceoState}
-                size={30}
-                showOrbit={false}
-              />
+              {m.label}
             </button>
-          ) : undefined
-        }
-        value={text}
-        onChange={(next) => {
-          setText(next);
-          if (receipt) setReceipt(null);
-        }}
-        onSubmit={handleSubmit}
-        placeholder={placeholder}
-        inputLabel={`Direct ${ceoName}`}
-        disabled={!connected || submitting}
-        canSubmit={canSubmit}
-        submitLabel={mode === "interrupt" ? "Interrupt & redirect" : "Send directive"}
-        modes={MODES}
-        activeMode={mode}
-        onModeChange={(id) => setMode(id as CommandMode)}
-        shortcutLabel={onOpenPalette ? "⌘K" : undefined}
-        onShortcutClick={onOpenPalette}
-        receipt={receipt}
-      />
+          ))}
+        </div>
+
+        <button
+          type="submit"
+          className="sd-cmd-send"
+          data-danger={mode === "interrupt" ? "true" : "false"}
+          aria-label={mode === "interrupt" ? "Interrupt & redirect" : "Send directive"}
+          disabled={!canSubmit}
+        >
+          {mode === "interrupt" ? "Interrupt & redirect" : "↵"}
+        </button>
+
+        {onOpenPalette && (
+          <button
+            type="button"
+            className="sd-cmd-kbd"
+            aria-label="Open command palette"
+            onClick={onOpenPalette}
+          >
+            ⌘K
+          </button>
+        )}
+      </form>
 
       <ConsequenceConfirmDialog
         open={confirmInterrupt}

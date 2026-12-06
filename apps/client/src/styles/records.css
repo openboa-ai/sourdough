@@ -1,0 +1,120 @@
+/*
+ * Sourdough Board Client — Full-Screen 2-Column Record Pages & Creation Flows
+ * Built strictly on @openboa/yogurt SSOT tokens inside @layer yg.patterns.
+ */
+
+@layer yg.patterns {
+  .sd-record-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 292px;
+    gap: 16px;
+    inline-size: 100%;
+    max-inline-size: 1120px;
+    margin-inline: auto;
+    padding: 8px 14px 28px;
+    align-items: start;
+    overflow: auto;
+    flex: 1;
+  }
+  .sd-record-main {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-inline-size: 0;
+  }
+  .sd-record-rail {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+  .sd-identity-hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding: 14px 16px;
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-raised);
+  }
+  .sd-agent-identity {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    min-inline-size: 0;
+  }
+  .sd-agent-title-block {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-inline-size: 0;
+  }
+  .sd-card-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-raised);
+  }
+  .sd-prop-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 13px 15px;
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-raised);
+    margin: 0;
+  }
+  .sd-prop-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    font: var(--yg-font-help);
+  }
+  .sd-prop-row dt {
+    color: var(--yg-muted);
+  }
+  .sd-prop-row dd {
+    margin: 0;
+    color: var(--yg-text);
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Radio Cards & Catalog Grid (AppConnect, DirectCeo, WorkNew) */
+  .sd-radio-cards,
+  .sd-catalog-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 8px;
+  }
+  .sd-radio-card,
+  .sd-catalog-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 13px 15px;
+    border: 0;
+    border-radius: var(--yg-radius-panel);
+    background: var(--yg-z-raised);
+    color: var(--yg-text);
+    text-align: start;
+    cursor: pointer;
+    transition: background-color var(--yg-press) var(--yg-settle);
+  }
+  .sd-radio-card:hover,
+  .sd-catalog-card:hover {
+    background: var(--yg-z-thumb);
+  }
+  .sd-radio-card[data-selected="true"] {
+    background: var(--yg-inverse);
+    color: var(--yg-on-inverse);
+  }
+  .sd-radio-card[data-selected="true"] .sd-muted-small {
+    color: var(--yg-on-inverse);
+    opacity: 0.76;
+  }
+}
