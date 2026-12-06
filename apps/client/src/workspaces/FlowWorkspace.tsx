@@ -14,7 +14,7 @@ import {
   agentRoleLabel,
   avatarPropsForAgent,
   deriveEmployeeSummary,
-  humanRuntimeLabel,
+  resolveAgentModelProfile,
 } from "../state/format";
 import { deriveAgentConnections } from "../state/graph";
 import { AgentGlyph } from "../ui/AgentGlyph";
@@ -83,11 +83,13 @@ export function FlowWorkspace({ initialTab }: FlowWorkspaceProps) {
 
     for (const ag of sorted) {
       const sum = summaryById.get(ag.agent_id);
+      const model = resolveAgentModelProfile(ag, data.usageRecords);
       const av = avatarPropsForAgent(ag.agent_id, data.agents);
       nodes.push({
         id: ag.agent_id,
         name: agentDisplayName(ag),
         role: agentRoleLabel(ag),
+        modelLabel: model.displayLabel,
         agent: av.agent,
         color: av.color,
         state: sum?.avatarState ?? "ready",
@@ -95,12 +97,12 @@ export function FlowWorkspace({ initialTab }: FlowWorkspaceProps) {
         statusLabel: sum?.statusLabel ?? "Ready",
         statusTone: sum?.statusTone ?? "neutral",
         focusTitle: sum?.focusTitle,
-        runtimeLabel: humanRuntimeLabel(ag.provider, ag.adapter),
+        runtimeLabel: `${model.fullLabel}${model.billingMode === "subscription" ? " · SUB" : ""}`,
       });
     }
 
     return nodes;
-  }, [activeAgents, data.agents, summaryById]);
+  }, [activeAgents, data.agents, data.usageRecords, summaryById]);
 
   const meshEdges = useMemo<AgentMeshEdge[]>(
     () =>

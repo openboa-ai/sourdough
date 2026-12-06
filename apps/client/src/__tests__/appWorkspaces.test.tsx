@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 
@@ -446,7 +446,7 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("displays Living Org, pinned external App outcome, inline decision card, and Pause confirmation", async () => {
+  it("displays pure Employee Living Fleet, separated Board Sign-off pill, Apps rail, and Pause confirmation", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
 
     render(<App />);
@@ -455,18 +455,19 @@ describe("Sourdough Board Client v3 production workflows", () => {
       expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    expect(
-      screen.getByRole("heading", { name: "Publish Q1 operating cadence" }),
-    ).toBeInTheDocument();
-    // Decision folio renders live AgentRelay daisy-chain (Executive Lead ── AWAITING BOARD ──▶ Board)
+    // Main screen is pure Employee Desks ONLY — separated Board Sign-off pill lives cleanly in Topbar
+    const signOffPill = screen.getByRole("button", { name: /Board sign-off: Publish Q1 operating cadence/i });
+    expect(signOffPill).toBeInTheDocument();
     expect(screen.getAllByText(/Executive Lead/).length).toBeGreaterThan(0);
-    expect(screen.getAllByText(/Board/i).length).toBeGreaterThan(0);
-    expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
 
-    // Pinned external App metric renders in top continuity strip
+    // Clicking Topbar Board Sign-off pill opens separated Decisions & Briefings workspace
+    fireEvent.click(signOffPill);
     await waitFor(() => {
-      expect(screen.getByText("Active Releases")).toBeInTheDocument();
+      expect(
+        screen.getByRole("heading", { name: "Publish Q1 operating cadence" }),
+      ).toBeInTheDocument();
     });
+    expect(screen.getAllByText(/Board/i).length).toBeGreaterThan(0);
 
     // First-class App view appears directly in sidebar navigation
     fireEvent.click(screen.getByRole("button", { name: /deploy/i, hidden: true }));
@@ -523,16 +524,21 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Merge & Approve" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Board sign-off:/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Board sign-off:/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Merge & Approve/i })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Merge & Approve" }));
+    fireEvent.click(screen.getByRole("button", { name: /Merge & Approve/i }));
 
     // Symmetric consequence confirmation dialog gates merge
     await waitFor(() => {
       expect(screen.getByText(/Merge & approve "Publish Q1 operating cadence"/i)).toBeInTheDocument();
     });
-    const confirmBtns = screen.getAllByRole("button", { name: "Merge & Approve" });
+    const confirmBtns = screen.getAllByRole("button", { name: /Merge & Approve/i });
     fireEvent.click(confirmBtns[confirmBtns.length - 1]);
 
     await waitFor(() => {
@@ -557,14 +563,19 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Merge & Approve" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Board sign-off:/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Board sign-off:/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Merge & Approve/i })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Merge & Approve" }));
+    fireEvent.click(screen.getByRole("button", { name: /Merge & Approve/i }));
     await waitFor(() => {
       expect(screen.getByText(/Merge & approve "Publish Q1 operating cadence"/i)).toBeInTheDocument();
     });
-    const confirmBtns = screen.getAllByRole("button", { name: "Merge & Approve" });
+    const confirmBtns = screen.getAllByRole("button", { name: /Merge & Approve/i });
     fireEvent.click(confirmBtns[confirmBtns.length - 1]);
 
     await waitFor(() => {
@@ -624,16 +635,34 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens full-width Proposal Diff Review and Charter & Authority views with integrated 48px Breadcrumb return", async () => {
+  it("opens full-width Proposal Diff Review and Charter & Authority views with integrated Breadcrumb return", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
 
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Review diff" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Board sign-off:/i })).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Review diff" }));
+    // Open Charter & Boundaries directly from Living Fleet header
+    fireEvent.click(screen.getByRole("button", { name: "Charter & Boundaries" }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /Propose Charter amendment/i }),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    // Open separated Board Sign-off -> Review full diff -> Go back
+    fireEvent.click(screen.getByRole("button", { name: /Board sign-off:/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Review full diff/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Review full diff/i }));
 
     await waitFor(() => {
       expect(screen.getByRole("region", { name: "Git diff" })).toBeInTheDocument();
@@ -642,13 +671,8 @@ describe("Sourdough Board Client v3 production workflows", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     await waitFor(() => {
-      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Charter & Boundaries" }));
-    await waitFor(() => {
       expect(
-        screen.getByRole("button", { name: /Propose Charter amendment/i }),
+        screen.getByLabelText("Exceptions and decisions requiring your attention"),
       ).toBeInTheDocument();
     });
     vi.unstubAllGlobals();
@@ -661,10 +685,14 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    // Open briefing detail where CHARTER.md artifact chip is linked
+    // Open separated Briefings workspace -> select briefing row carrying CHARTER.md chip
+    fireEvent.click(screen.getByRole("button", { name: /^Briefings/i, hidden: true }));
+    await waitFor(() => {
+      expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByText(/Charter reviewed and initial operating plan ready/));
 
     await waitFor(() => {
@@ -703,10 +731,16 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Board sign-off:/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Board sign-off:/i }));
+
+    await waitFor(() => {
       expect(screen.getByLabelText("Exceptions and decisions requiring your attention")).toBeInTheDocument();
     });
-    expect(screen.queryByRole("heading", { name: "Internal Finance peer check" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Internal prefixed peer check" })).not.toBeInTheDocument();
+    const decisionsPane = screen.getByLabelText("Exceptions and decisions requiring your attention");
+    expect(within(decisionsPane).queryByText("Internal Finance peer check")).not.toBeInTheDocument();
+    expect(within(decisionsPane).queryByText("Internal prefixed peer check")).not.toBeInTheDocument();
 
     // Open System -> Apps & Outbox -> Remove opens ConsequenceConfirmDialog first
     fireEvent.click(screen.getByRole("button", { name: "System", hidden: true }));
@@ -731,16 +765,27 @@ describe("Sourdough Board Client v3 production workflows", () => {
     vi.unstubAllGlobals();
   });
 
-  it("gates non-CEO specialist steering behind Emergency Board override in Full-Screen Employee Desk", async () => {
+  it("gates non-CEO specialist steering behind Emergency Board override in Semi-Detail and Full-Screen Employee Desk", async () => {
     vi.stubGlobal("fetch", makeSeededFetch({ bootstrapped: true }));
 
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Finance & Accounting/i })).toBeInTheDocument();
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /Finance & Accounting/i }));
+    // Click Finance & Accounting desk card -> 1-click Semi-Detail Studio Deck
+    const financeCard = screen.getByRole("button", { name: /^Finance & Accounting/i });
+    fireEvent.click(financeCard);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Semi-detail inspector for Finance & Accounting/i)).toBeInTheDocument();
+    });
+    // Non-CEO steering is gated inside Semi-Detail too!
+    expect(screen.getByText(/Emergency Board override/i)).toBeInTheDocument();
+
+    // Open full-screen Employee Desk from Semi-Detail -> Direct tab also enforces Emergency Board override
+    fireEvent.click(screen.getByRole("button", { name: /Open Desk/i }));
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: "Direct" })).toBeInTheDocument();
     });
@@ -822,10 +867,15 @@ describe("Sourdough Board Client v3 production workflows", () => {
     render(<App />);
 
     await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    // Open 2-column Briefings Inbox -> select executive briefing -> reply
+    fireEvent.click(screen.getByRole("button", { name: /^Briefings/i, hidden: true }));
+    await waitFor(() => {
       expect(screen.getByText(/Charter reviewed and initial operating plan ready/)).toBeInTheDocument();
     });
 
-    // Click briefing row on Company Home -> opens 2-column Briefings Inbox focused on that briefing
     fireEvent.click(screen.getByText(/Charter reviewed and initial operating plan ready/));
 
     await waitFor(() => {
@@ -956,13 +1006,18 @@ describe("Sourdough Board Client v3 production workflows", () => {
 
     render(<App />);
 
-    // 1. Board elicitation surfaces on Company Home and answering calls work.comment(reply_to_entry_id=99)
+    // 1. Board elicitation surfaces via separated Board Sign-off pill -> Briefings -> Answer & resume
     await waitFor(() => {
-      expect(screen.getByText(/Question · Executive Lead/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Board sign-off: Approve vendor contract/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Board sign-off: Approve vendor contract/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Question awaiting input · Asked by Executive Lead/i)).toBeInTheDocument();
     });
     const ansInput = screen.getByPlaceholderText(/Answer Executive Lead to resume work/i);
     fireEvent.change(ansInput, { target: { value: "Approved up to USD 5,000." } });
-    fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+    fireEvent.click(screen.getByRole("button", { name: /Answer & resume/i }));
 
     await waitFor(() => {
       const commentCall = fetchMock.mock.calls
@@ -1057,6 +1112,78 @@ describe("Sourdough Board Client v3 production workflows", () => {
     expect(layout?.getAttribute("data-panel")).toBe("full");
     fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
     expect(layout?.getAttribute("data-panel")).toBe("rail");
+
+    vi.unstubAllGlobals();
+  });
+
+  it("toggles Grid and Pure Employee Spatial Floor, opens 1-click Semi-Detail with Esc close, and consumes shift.progress without HTTP refetch storms", async () => {
+    const fetchMock = makeSeededFetch({
+      bootstrapped: true,
+      sseEvents: [
+        {
+          id: 99,
+          event: "shift.progress",
+          data: {
+            event_id: "progress:sh-1:1",
+            topic: "shift.progress",
+            actor_id: "agent:ceo",
+            resource_ref: "CHARTER.md",
+            occurred_at_ns: Date.now() * 1_000_000,
+            payload: {
+              shift_id: "sh-1",
+              agent_id: "ceo",
+              action: "repo.read",
+              resource: "CHARTER.md",
+              outcome: "allowed",
+            },
+          },
+        },
+      ],
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Living organization")).toBeInTheDocument();
+    });
+
+    // Zero fake Board card in Employee Grid
+    const deskCards = Array.from(document.querySelectorAll(".sd-desk-card"));
+    expect(deskCards.length).toBe(2);
+    expect(deskCards.every((el) => !/Board Governance/i.test(el.textContent ?? ""))).toBe(true);
+
+    // Toggle to Pure Employee Spatial Floor (Zero fake Board box on Floor)
+    fireEvent.click(screen.getByRole("tab", { name: "Floor" }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Spatial organization floor")).toBeInTheDocument();
+    });
+    expect(document.querySelectorAll(".sd-floor-desk").length).toBe(2);
+
+    // Click CEO Desk on Spatial Floor -> opens 1-click Semi-Detail Studio Deck
+    const ceoFloorDesk = Array.from(document.querySelectorAll(".sd-floor-desk"))[0];
+    fireEvent.click(ceoFloorDesk);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Semi-detail inspector for Executive Lead/i)).toBeInTheDocument();
+    });
+
+    // Click Desk file chip in Semi-Detail -> loads real file preview via /v1/admin/repos/file
+    fireEvent.click(screen.getByRole("button", { name: "AGENTS.md" }));
+    await waitFor(() => {
+      expect(screen.getByText(/Contents of agents\/ceo\/AGENTS\.md/)).toBeInTheDocument();
+    });
+
+    // Pressing Esc closes Semi-Detail cleanly back to Fleet
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(screen.queryByLabelText(/Semi-detail inspector/i)).not.toBeInTheDocument();
+    });
+
+    // Ephemeral shift.progress SSE must NOT trigger extra /v1/admin/shifts refetch storms
+    const shiftFetches = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/v1/admin/shifts?"),
+    ).length;
+    expect(shiftFetches).toBe(1);
 
     vi.unstubAllGlobals();
   });

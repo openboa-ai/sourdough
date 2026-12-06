@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
 
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import AdminSseEvent
@@ -14,6 +17,20 @@ from sourdough.foundation.scrubbing import scrub_value
 DEFAULT_RING_SIZE = 500
 DEFAULT_SUBSCRIBER_QUEUE_SIZE = 128
 DEFAULT_MAX_SUBSCRIBERS = 64
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftProgressUpdate:
+    """Typed ephemeral live progress frame emitted during an active shift."""
+
+    shift_id: str
+    agent_id: str
+    action: str
+    outcome: str = "allowed"
+    resource: str = ""
+    turn: int | None = None
+    delta_tokens: int | None = None
+    model: str | None = None
 
 
 def _envelope_to_sse(env: EventEnvelope) -> AdminSseEvent:
@@ -54,11 +71,14 @@ class AdminEventHub:
         self._subscribers: set[asyncio.Queue[AdminSseEvent | None]] = set()
         self._handle: ConsumerHandle | None = None
         self._start_lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._progress_seq = itertools.count(1)
         self._closed = False
 
     async def start(self) -> None:
         """Idempotently start the single Port 5 pull_consume loop (topic_filter='>')."""
         async with self._start_lock:
+            self._loop = asyncio.get_running_loop()
             if self._handle is not None or self._closed:
                 return
             self._handle = await self._transport.pull_consume(
@@ -92,6 +112,54 @@ class AdminEventHub:
             if queue.full():
                 queue.get_nowait()
             queue.put_nowait(event)
+
+    def publish_shift_progress(self, update: ShiftProgressUpdate) -> AdminSseEvent:
+        """Emit an ephemeral, scrubbed shift.progress SSE frame without bloating durable storage."""
+        seq = next(self._progress_seq)
+        event_id = f"progress:{update.shift_id}:{seq}"
+        norm_agent = update.agent_id.removeprefix("agent:")
+        actor_id = f"agent:{norm_agent}"
+        payload: dict[str, object] = {
+            "shift_id": update.shift_id,
+            "agent_id": norm_agent,
+            "action": update.action,
+            "outcome": update.outcome,
+        }
+        if update.resource:
+            payload["resource"] = update.resource
+        if update.turn is not None:
+            payload["turn"] = update.turn
+        if update.delta_tokens is not None:
+            payload["delta_tokens"] = update.delta_tokens
+        if update.model:
+            payload["model"] = update.model
+
+        event = AdminSseEvent(
+            event_id=event_id,
+            event_type="shift.progress",
+            data=scrub_value(
+                {
+                    "event_id": event_id,
+                    "topic": "shift.progress",
+                    "source": "control_plane",
+                    "actor_id": actor_id,
+                    "resource_ref": update.resource or update.shift_id,
+                    "occurred_at_ns": time.time_ns(),
+                    "payload": payload,
+                }
+            ),
+        )
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self.publish_local, event)
+                return event
+        self.publish_local(event)
+        return event
 
     def replay_with_gap(self, last_event_id: str | None) -> tuple[list[AdminSseEvent], bool]:
         """Return (replayed_events, has_gap) when last_event_id was evicted or server restarted."""
@@ -176,4 +244,9 @@ class _ReservedEventStream(AsyncIterator[AdminSseEvent]):
             self._finish()
 
 
-__all__ = ["DEFAULT_RING_SIZE", "DEFAULT_SUBSCRIBER_QUEUE_SIZE", "AdminEventHub"]
+__all__ = [
+    "DEFAULT_RING_SIZE",
+    "DEFAULT_SUBSCRIBER_QUEUE_SIZE",
+    "AdminEventHub",
+    "ShiftProgressUpdate",
+]

@@ -39,6 +39,11 @@ function humanizeTopic(topic: string, payload: Record<string, unknown>): string 
   switch (topic) {
     case "shift.started":
       return "Started autonomous cycle";
+    case "shift.progress": {
+      const action = typeof payload.action === "string" ? payload.action : "step";
+      const resource = typeof payload.resource === "string" ? payload.resource : "";
+      return resource ? `${action} · ${resource}` : `Progress · ${action}`;
+    }
     case "shift.finished":
       return "Completed autonomous cycle";
     case "work.created":

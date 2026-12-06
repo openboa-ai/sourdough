@@ -15,6 +15,7 @@ import {
   humanShiftStatus,
   humanWorkStatus,
   normalizeAgentId,
+  resolveAgentModelProfile,
 } from "../state/format";
 import { MarkdownRenderer } from "../ui/MarkdownRenderer";
 import { ShareBar } from "../ui/MiniBar";
@@ -218,6 +219,8 @@ export function EmployeeDeskPage({
   const displayName = agentDisplayName(agent);
   const roleLabel = agentRoleLabel(agent);
   const runtimeLabel = humanRuntimeLabel(agent.provider, agent.adapter);
+  const modelProfile = resolveAgentModelProfile(agent, data.usageRecords);
+  const badgeLabel = modelProfile.model ? modelProfile.fullLabel : runtimeLabel;
 
   return (
     <div className="sd-record-layout">
@@ -229,12 +232,12 @@ export function EmployeeDeskPage({
             <AgentGlyph
               agentId={agent.agent_id}
               agents={data.agents}
-              size={52}
+              size={48}
               state={summary.avatarState}
             />
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
               <div className="sd-section-actions">
-                <h1 className="sd-md-h1" style={{ margin: 0 }}>
+                <h1 className="sd-page-headline" style={{ margin: 0 }}>
                   {displayName}
                 </h1>
                 <StatusDot
@@ -242,7 +245,12 @@ export function EmployeeDeskPage({
                   label={summary.statusLabel}
                   pulse={summary.statusTone === "brand" || summary.statusTone === "warning"}
                 />
-                {runtimeLabel && <span className="sd-runtime-chip">{runtimeLabel}</span>}
+                {badgeLabel && (
+                  <span className="sd-runtime-chip">
+                    {badgeLabel}
+                    {modelProfile.billingMode === "subscription" ? " · SUB" : ""}
+                  </span>
+                )}
               </div>
               <span className="sd-muted-small">{roleLabel}</span>
             </div>
@@ -282,11 +290,11 @@ export function EmployeeDeskPage({
             <span className="sd-kpi-val sd-tabular">{agentShifts.length}</span>
           </div>
           <div className="sd-kpi-cell">
-            <span className="sd-kpi-label">Tokens · Cache hit</span>
+            <span className="sd-kpi-label">Tokens · Cache</span>
             <span className="sd-kpi-val sd-tabular">
               {formatCompactTokens(spendStats.tokens)} · {spendStats.cachePct}%
             </span>
-            <div className="sd-seg-compact" style={{ marginTop: 4 }}>
+            <div className="sd-seg-compact" style={{ marginTop: 2 }}>
               <Progress
                 label={`Cache hit ${spendStats.cachePct}%`}
                 presentation="segmented"
@@ -299,7 +307,9 @@ export function EmployeeDeskPage({
           <div className="sd-kpi-cell">
             <span className="sd-kpi-label">Observed AI spend</span>
             <span className="sd-kpi-val sd-tabular">
-              {formatMinorAmount(spendStats.minor, "USD", 6)}
+              {modelProfile.billingMode === "subscription" && spendStats.minor === 0
+                ? "Subscription"
+                : formatMinorAmount(spendStats.minor, "USD", 6)}
             </span>
           </div>
         </div>
@@ -692,12 +702,26 @@ export function EmployeeDeskPage({
               <dd>{roleLabel}</dd>
             </div>
             <div className="sd-prop-row">
-              <dt>Adapter</dt>
-              <dd className="sd-mono">{agent.adapter}</dd>
+              <dt>Model</dt>
+              <dd className="sd-mono">{modelProfile.model ?? "—"}</dd>
             </div>
             <div className="sd-prop-row">
               <dt>Provider</dt>
-              <dd className="sd-mono">{agent.provider}</dd>
+              <dd className="sd-mono">{modelProfile.provider}</dd>
+            </div>
+            <div className="sd-prop-row">
+              <dt>Billing</dt>
+              <dd className="sd-mono">
+                {modelProfile.billingMode === "subscription"
+                  ? "subscription"
+                  : modelProfile.billingMode === "api_usage"
+                    ? "metered api"
+                    : modelProfile.billingMode}
+              </dd>
+            </div>
+            <div className="sd-prop-row">
+              <dt>Adapter</dt>
+              <dd className="sd-mono">{agent.adapter}</dd>
             </div>
             <div className="sd-prop-row">
               <dt>Profile</dt>

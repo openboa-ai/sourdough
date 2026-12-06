@@ -102,6 +102,12 @@ class LlmProxyService:
         """Configure operational per-shift LLM request ceiling (`0` disables, ADR-37.3)."""
         self._max_requests_per_shift = limit
 
+    def set_on_turn_usage(
+        self, callback: Callable[[str, str, str, int, int], None] | None
+    ) -> None:
+        """Attach an optional live progress observer fired on each recorded LLM turn."""
+        self._tracker.set_on_turn_usage(callback)
+
     def _current_turn_limit(self) -> int:
         if callable(self._max_requests_per_shift):
             return max(0, int(self._max_requests_per_shift()))

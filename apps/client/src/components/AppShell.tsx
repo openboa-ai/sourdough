@@ -34,6 +34,8 @@ import {
   countActiveWork,
   countBoardDecisions,
   formatRelativeMs,
+  getBoardOpenElicitations,
+  isBoardEscalatedWork,
   isDesktopWebView,
 } from "../state/format";
 import { isFullscreenRoute } from "../state/uiStateStore";
@@ -351,6 +353,20 @@ export function AppShell({
       }),
     [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
+
+  const topBoardDecisionLabel = useMemo(() => {
+    const escalated = data.workItems.find((w) => isBoardEscalatedWork(w, data.agents));
+    if (escalated) return escalated.title;
+    const elicitWork = data.workItems.find((w) => getBoardOpenElicitations(w).length > 0);
+    if (elicitWork) return elicitWork.title;
+    const unknown = data.outbox.find((o) => o.state === "outcome_unknown");
+    if (unknown) return unknown.action_name;
+    const conflict = data.repoBranches.find(
+      (b) => b.kind === "consolidation" || b.kind === "conflict",
+    );
+    if (conflict) return conflict.name;
+    return null;
+  }, [data.agents, data.outbox, data.repoBranches, data.workItems]);
 
   const activeWorkCount = useMemo(() => countActiveWork(data.workItems), [data.workItems]);
 
@@ -758,7 +774,12 @@ export function AppShell({
               icon={<NavGlyph kind={item.glyph} />}
               active={workspace === item.id}
               badge={
-                item.count !== undefined ? (
+                item.id === "briefings" && item.count !== undefined ? (
+                  <span className="sd-nav-signal-badge" aria-label={`${item.count} pending sign-off`}>
+                    <span className="sd-signal-pip" aria-hidden="true" />
+                    {!sidebarCollapsed && <span className="sd-tabular">{item.count}</span>}
+                  </span>
+                ) : item.count !== undefined ? (
                   <span className="sd-nav-count sd-tabular" aria-label={`${item.count} pending`}>
                     {item.count}
                   </span>
@@ -969,6 +990,22 @@ export function AppShell({
           <div className="sd-topbar-spacer" aria-hidden="true" />
 
           <div className="sd-topbar-right">
+            {!isFullscreen && decisionCount > 0 && workspace !== "briefings" && (
+              <button
+                type="button"
+                className="sd-board-signoff-pill"
+                aria-label={`Board sign-off: ${topBoardDecisionLabel ?? `${decisionCount} pending`}`}
+                onClick={() => setWorkspace("briefings")}
+              >
+                <span className="sd-signal-pip" aria-hidden="true" />
+                <span className="sd-board-signoff-text">
+                  {decisionCount === 1 && topBoardDecisionLabel
+                    ? topBoardDecisionLabel
+                    : `${decisionCount} Board sign-offs`}
+                </span>
+                <span className="sd-board-signoff-arrow" aria-hidden="true">↗</span>
+              </button>
+            )}
             {topbarAction}
             {!isFullscreen && <LivePulseIsland />}
             <button

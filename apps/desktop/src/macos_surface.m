@@ -65,9 +65,10 @@ static void applyWindowColors(NSWindow *win, int mode) {
 
     [NSApp setAppearance:targetAppearance];
     [win setAppearance:targetAppearance];
+    // Match calibrated --yg-z-ground (#1A1A1D Dark / #F4F4F6 Light) so resize/first-paint never flashes.
     win.backgroundColor = isDark
-        ? [NSColor colorWithSRGBRed:0.0392 green:0.0392 blue:0.0510 alpha:1.0]
-        : [NSColor colorWithSRGBRed:0.9804 green:0.9804 blue:0.9804 alpha:1.0];
+        ? [NSColor colorWithSRGBRed:0.1020 green:0.1020 blue:0.1137 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.9569 green:0.9569 blue:0.9647 alpha:1.0];
 }
 
 static NSString *buildChromeMetricsJS(NSWindow *win) {

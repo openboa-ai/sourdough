@@ -6,6 +6,7 @@ import {
   findOperatingCashAccount,
   humanConfigHeading,
   humanCron,
+  resolveAgentModelProfile,
 } from "../state/format";
 import { parseUnifiedDiff, summarizeDiff } from "../ui/DiffViewer";
 import { AgentGlyph } from "../ui/AgentGlyph";
@@ -20,6 +21,8 @@ import {
   deriveAgentConnections,
   deriveWorkRelaySteps,
 } from "../state/graph";
+import { buildAgentDeskViewport } from "../workspaces/company/deskViewportModel";
+import type { CompanyDataState } from "../state/snapshotStore";
 
 const SAMPLE_AGENTS: AgentItem[] = [
   {
@@ -462,5 +465,162 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(relayContainer.querySelectorAll(".yg-relay-filament").length).toBeGreaterThanOrEqual(1);
     fireEvent.click(screen.getByRole("button", { name: /Elin/i }));
     expect(onSelect).toHaveBeenCalledWith("finance");
+  });
+
+  it("resolves distinct per-agent models and separates metered API vs subscription billing", () => {
+    const records = [
+      {
+        usage_id: "u1",
+        agent_id: "ceo",
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        billing_mode: "api_usage" as const,
+        input_tokens: 10000,
+        output_tokens: 2000,
+        cost_minor: 500_000,
+        recorded_at_ns: 100,
+      },
+      {
+        usage_id: "u2",
+        agent_id: "finance",
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        billing_mode: "subscription" as const,
+        input_tokens: 8000,
+        output_tokens: 1000,
+        cost_minor: 0,
+        recorded_at_ns: 200,
+      },
+    ];
+
+    const ceoProfile = resolveAgentModelProfile(SAMPLE_AGENTS[0], records);
+    expect(ceoProfile.displayLabel).toBe("gpt-6.2-sol");
+    expect(ceoProfile.provider).toBe("openai");
+    expect(ceoProfile.billingMode).toBe("api_usage");
+
+    const finProfile = resolveAgentModelProfile(SAMPLE_AGENTS[1], records);
+    expect(finProfile.displayLabel).toBe("claude-sonnet-4-6");
+    expect(finProfile.provider).toBe("anthropic");
+    expect(finProfile.billingMode).toBe("subscription");
+  });
+
+  it("derives deterministic 24h shift rhythm, finance KPIs, peer relays, and Board sign-off pip in buildAgentDeskViewport", () => {
+    const nowMs = Date.now();
+    const nowNs = nowMs * 1_000_000;
+    const data: CompanyDataState = {
+      status: {
+        instance_id: "acme",
+        agent_count: 3,
+        active_pauses: [],
+        repo_backend: "local",
+        repo_available: true,
+        repo_error: null,
+      },
+      overview: null,
+      digest: null,
+      agents: SAMPLE_AGENTS,
+      briefings: [],
+      briefingsNextCursor: null,
+      workItems: [
+        {
+          work_id: "w-1",
+          title: "Publish Q1 Plan",
+          status: "in_review",
+          priority: 1,
+          assignee_id: "ceo",
+          reviewer_id: "board:owner",
+          version: 1,
+          children: [
+            {
+              work_id: "w-2",
+              kind: "work",
+              title: "Ledger close",
+              status: "in_progress",
+              assignee_id: "finance",
+              outcome_status: "none",
+            },
+          ],
+        },
+        {
+          work_id: "w-2",
+          title: "Ledger close",
+          status: "in_progress",
+          priority: 2,
+          parent_id: "w-1",
+          assignee_id: "finance",
+          reviewer_id: "ceo",
+          version: 1,
+        },
+      ],
+      workNextCursor: null,
+      shifts: [
+        {
+          shift_id: "sh-1",
+          agent_id: "ceo",
+          fencing_token: 1,
+          status: "running",
+          error_code: null,
+          sandbox_id: "sbx-1",
+          repo_before_sha: null,
+          repo_after_sha: null,
+          started_at_ns: nowNs - 15 * 60 * 1e9,
+          finished_at_ns: null,
+        },
+      ],
+      shiftsNextCursor: null,
+      inboxItems: [],
+      policies: [],
+      policyBindings: [],
+      timers: [],
+      accounts: [
+        {
+          account_id: "a1",
+          code: "1000",
+          name: "Operating Cash",
+          account_type: "asset",
+          currency: "USD",
+          minor_exponent: 2,
+          posted_debit_minor: 2500000,
+          posted_credit_minor: 0,
+          pending_debit_minor: 0,
+          pending_credit_minor: 0,
+        },
+      ],
+      transactions: [],
+      txNextCursor: null,
+      trialBalance: null,
+      incomeStatement: null,
+      usageSummary: {
+        total_records: 1,
+        total_input_tokens: 10000,
+        total_output_tokens: 2000,
+        total_api_cost_minor: 450,
+      },
+      usageRecords: [],
+      connectors: [],
+      catalog: [],
+      outbox: [],
+      auditEntries: [],
+      auditNextCursor: null,
+      configSnapshot: null,
+      repoFiles: [{ path: "agents/ceo/AGENTS.md", kind: "file", size_bytes: 120 }],
+      repoCommits: [],
+      repoBranches: [],
+      pulseEvents: [],
+    };
+    const graph = deriveAgentConnections(data.agents, data.workItems, data.shifts);
+
+    const ceoVp = buildAgentDeskViewport({ agent: SAMPLE_AGENTS[0], data, connectionGraph: graph, nowMs });
+    expect(ceoVp.escalatedToBoard).toBe(true);
+    expect(ceoVp.shiftRhythm).toHaveLength(20);
+    expect(ceoVp.shiftRhythm[19]).toBe(2); // running shift lights up most recent bucket
+    expect(ceoVp.checklistItems[0].title).toBe("Ledger close");
+    expect(ceoVp.peerIds).not.toContain("board");
+    expect(ceoVp.relayPeers.some((p) => p.id === "finance")).toBe(true);
+
+    const finVp = buildAgentDeskViewport({ agent: SAMPLE_AGENTS[1], data, connectionGraph: graph, nowMs });
+    expect(finVp.mode).toBe("ledger");
+    expect(finVp.financeKpis[0].label).toBe("Operating cash");
+    expect(finVp.ledgerRows.length).toBeGreaterThan(0);
   });
 });

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from sourdough.agent.runner import GitPullResult, GitPushResult
 from sourdough.company import (
+    ActionGateway,
     AdminAuditDeps,
     AdminEventHub,
     AdminHandlerDeps,
@@ -26,9 +27,10 @@ from sourdough.company import (
     TimerScheduler,
     WorkBoardService,
 )
+from sourdough.company.admin.events import ShiftProgressUpdate
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
-from sourdough.foundation.contracts.execution import SessionStore
+from sourdough.foundation.contracts.execution import SessionStore, ShiftActionTrace
 from sourdough.foundation.contracts.repos import RepoStore
 from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxHandle, SandboxRuntime
 from sourdough.foundation.contracts.secrets import SecretStore
@@ -38,6 +40,7 @@ from sourdough.foundation.telemetry import TelemetryConfig, configure_telemetry
 from sourdough.runtime.events import create_event_transport
 from sourdough.runtime.proxy import (
     AdminSecurityConfig,
+    LlmProxyService,
     ProviderEndpoint,
     ShiftTokenRegistry,
     parse_cors_origins,
@@ -208,6 +211,8 @@ class AdminStackInput:
     connectors: ConnectorService
     sessions: SessionStore
     interrupt_shift: Callable[[str, str], Awaitable[bool]]
+    gateway: ActionGateway | None = None
+    llm_proxy: LlmProxyService | None = None
 
 
 def build_admin_stack(
@@ -215,6 +220,8 @@ def build_admin_stack(
 ) -> tuple[AdminEventHub, CompanyAdminHandler, CompanyAdminAuditOps, CompanyAdminProductionOps]:
     """Assemble the :8080 AdminEventHub and all 3 cohesive Admin handler stacks."""
     event_hub = AdminEventHub(inp.events)
+    if inp.gateway is not None and inp.llm_proxy is not None:
+        wire_shift_progress_stream(event_hub, inp.gateway, inp.llm_proxy)
     admin_handler = CompanyAdminHandler(
         AdminHandlerDeps(
             config_mgr=inp.config_mgr,
@@ -265,3 +272,39 @@ def build_admin_stack(
         )
     )
     return event_hub, admin_handler, admin_audit, admin_prod
+
+
+def wire_shift_progress_stream(
+    event_hub: AdminEventHub,
+    gateway: ActionGateway,
+    llm_proxy: LlmProxyService,
+) -> None:
+    """Connect ActionGateway and LlmProxyService live observers to ephemeral shift.progress SSE."""
+
+    def _on_action(aid: str, sid: str, trace: ShiftActionTrace) -> None:
+        event_hub.publish_shift_progress(
+            ShiftProgressUpdate(
+                shift_id=sid,
+                agent_id=aid,
+                action=trace.action,
+                outcome=trace.outcome,
+                resource=trace.resource,
+            )
+        )
+
+    def _on_turn(aid: str, sid: str, model: str, turn: int, delta_tok: int) -> None:
+        event_hub.publish_shift_progress(
+            ShiftProgressUpdate(
+                shift_id=sid,
+                agent_id=aid,
+                action="llm.turn",
+                outcome="allowed",
+                resource=model,
+                turn=turn,
+                delta_tokens=delta_tok,
+                model=model,
+            )
+        )
+
+    gateway.set_on_shift_action(_on_action)
+    llm_proxy.set_on_turn_usage(_on_turn)

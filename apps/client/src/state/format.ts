@@ -7,6 +7,7 @@ import type {
   RepoBranchItem,
   ShiftItem,
   TimerItem,
+  UsageRecordItem,
   WorkEntryItem,
   WorkHealth,
   WorkItem,
@@ -652,6 +653,83 @@ export function extractRepoPaths(text: string): string[] {
   const matches = text.match(/(?:\/repo\/)?[A-Za-z0-9._/-]+\.(?:md|yaml|yml|json|py|ts|tsx|csv)/g) ?? [];
   const cleaned = matches.map((m) => (m.startsWith("/repo/") ? m.slice("/repo/".length) : m));
   return Array.from(new Set(cleaned)).slice(0, 4);
+}
+
+export interface AgentModelProfile {
+  provider: string;
+  model: string | null;
+  displayLabel: string;
+  fullLabel: string;
+  billingMode: "api_usage" | "subscription" | "mixed" | "unknown";
+  extraModelCount: number;
+}
+
+/**
+ * Derive an employee's distinct active LLM model & billing posture from observed
+ * usage_records (falling back cleanly to configured provider/profile when unrecorded).
+ */
+export function resolveAgentModelProfile(
+  agent: AgentItem | null | undefined,
+  usageRecords: readonly UsageRecordItem[],
+): AgentModelProfile {
+  const normId = normalizeAgentId(agent?.agent_id);
+  const matching = normId
+    ? usageRecords.filter((r) => normalizeAgentId(r.agent_id) === normId)
+    : [];
+
+  if (matching.length > 0) {
+    const byModel = new Map<
+      string,
+      {
+        provider: string;
+        model: string;
+        tokens: number;
+        latestNs: number;
+        modes: Set<"api_usage" | "subscription">;
+      }
+    >();
+    const allModes = new Set<"api_usage" | "subscription">();
+    for (const r of matching) {
+      const key = `${r.provider}/${r.model}`;
+      allModes.add(r.billing_mode);
+      const cur = byModel.get(key) ?? {
+        provider: r.provider,
+        model: r.model,
+        tokens: 0,
+        latestNs: 0,
+        modes: new Set(),
+      };
+      cur.tokens += r.input_tokens + r.output_tokens;
+      cur.latestNs = Math.max(cur.latestNs, r.recorded_at_ns ?? 0);
+      cur.modes.add(r.billing_mode);
+      byModel.set(key, cur);
+    }
+    const ranked = Array.from(byModel.values()).sort(
+      (a, b) => b.latestNs - a.latestNs || b.tokens - a.tokens,
+    );
+    const primary = ranked[0];
+    const billingMode: AgentModelProfile["billingMode"] =
+      allModes.size > 1 ? "mixed" : allModes.has("subscription") ? "subscription" : "api_usage";
+    return {
+      provider: primary.provider,
+      model: primary.model,
+      displayLabel: primary.model,
+      fullLabel: `${primary.provider}/${primary.model}`,
+      billingMode,
+      extraModelCount: Math.max(0, ranked.length - 1),
+    };
+  }
+
+  const provider = agent?.provider || "unconfigured";
+  const runtime = humanRuntimeLabel(agent?.provider, agent?.adapter);
+  return {
+    provider,
+    model: null,
+    displayLabel: runtime || provider,
+    fullLabel: runtime || provider,
+    billingMode: "unknown",
+    extraModelCount: 0,
+  };
 }
 
 export function encodeUtf8Base64(text: string): string {

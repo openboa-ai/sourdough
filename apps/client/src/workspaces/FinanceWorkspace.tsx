@@ -10,6 +10,7 @@ import {
   formatNsDateTime,
   humanActorName,
   normalizeAgentId,
+  resolveAgentModelProfile,
   splitMinorAmount,
 } from "../state/format";
 import { ComparisonBar } from "../ui/MiniBar";
@@ -160,66 +161,117 @@ export function FinanceWorkspace() {
   }, [apiUsageRecords]);
 
   const modelBreakdown = useMemo(() => {
-    const map = new Map<string, { label: string; tokens: number; turns: number }>();
+    const map = new Map<
+      string,
+      {
+        key: string;
+        provider: string;
+        model: string;
+        billingMode: "api_usage" | "subscription" | "mixed";
+        tokens: number;
+        input: number;
+        cached: number;
+        turns: number;
+        apiMinor: number;
+        agentIds: Set<string>;
+      }
+    >();
     for (const r of data.usageRecords) {
       const key = `${r.provider}/${r.model}`;
-      const cur = map.get(key) ?? { label: key, tokens: 0, turns: 0 };
+      const cur = map.get(key) ?? {
+        key,
+        provider: r.provider,
+        model: r.model,
+        billingMode: r.billing_mode,
+        tokens: 0,
+        input: 0,
+        cached: 0,
+        turns: 0,
+        apiMinor: 0,
+        agentIds: new Set<string>(),
+      };
+      if (cur.billingMode !== r.billing_mode) cur.billingMode = "mixed";
       cur.tokens += r.input_tokens + r.output_tokens;
+      cur.input += r.input_tokens;
+      cur.cached += r.cached_tokens ?? 0;
       cur.turns += r.request_count ?? 1;
+      if (r.billing_mode === "api_usage") cur.apiMinor += r.cost_minor ?? 0;
+      const aid = normalizeAgentId(r.agent_id);
+      if (aid) cur.agentIds.add(aid);
       map.set(key, cur);
     }
-    return Array.from(map.values()).sort((a, b) => b.tokens - a.tokens);
+    return Array.from(map.values())
+      .map((m) => ({
+        ...m,
+        cacheHitPct: m.input > 0 ? Math.round((m.cached / m.input) * 100) : 0,
+        agents: Array.from(m.agentIds),
+      }))
+      .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
   }, [data.usageRecords]);
 
   const spendByEmployee = useMemo(() => {
     const serverRows = data.usageSummary?.by_agent;
-    if (serverRows && serverRows.length > 0) {
-      return [...serverRows]
-        .map((r) => ({
-          agentId: normalizeAgentId(r.agent_id) ?? r.agent_id,
-          requests: r.request_count,
-          tokens: r.input_tokens + r.output_tokens,
-          peakContext: r.max_peak_context_tokens,
-          cacheHitPct: Math.round(r.cache_hit_ratio * 100),
-          apiMinor: r.api_cost_minor,
-        }))
-        .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
-    }
-    const byAgent = new Map<
-      string,
-      { requests: number; input: number; output: number; cached: number; peakContext: number; apiMinor: number }
-    >();
-    for (const r of data.usageRecords) {
-      const aid = normalizeAgentId(r.agent_id) ?? "unassigned";
-      const cur = byAgent.get(aid) ?? {
-        requests: 0,
-        input: 0,
-        output: 0,
-        cached: 0,
-        peakContext: 0,
-        apiMinor: 0,
-      };
-      cur.requests += r.request_count ?? 1;
-      cur.input += r.input_tokens;
-      cur.output += r.output_tokens;
-      cur.cached += r.cached_tokens ?? 0;
-      cur.peakContext = Math.max(cur.peakContext, r.peak_context_tokens ?? 0);
-      if (r.billing_mode === "api_usage") cur.apiMinor += r.cost_minor ?? 0;
-      byAgent.set(aid, cur);
-    }
-    return Array.from(byAgent.entries())
-      .map(([agentId, v]) => ({
-        agentId,
-        requests: v.requests,
-        tokens: v.input + v.output,
-        peakContext: v.peakContext,
-        cacheHitPct: v.input > 0 ? Math.round((v.cached / v.input) * 100) : 0,
-        apiMinor: v.apiMinor,
-      }))
-      .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
-  }, [data.usageRecords, data.usageSummary]);
+    const baseRows =
+      serverRows && serverRows.length > 0
+        ? serverRows.map((r) => ({
+            agentId: normalizeAgentId(r.agent_id) ?? r.agent_id,
+            requests: r.request_count,
+            tokens: r.input_tokens + r.output_tokens,
+            peakContext: r.max_peak_context_tokens,
+            cacheHitPct: Math.round(r.cache_hit_ratio * 100),
+            apiMinor: r.api_cost_minor,
+          }))
+        : (() => {
+            const byAgent = new Map<
+              string,
+              {
+                requests: number;
+                input: number;
+                output: number;
+                cached: number;
+                peakContext: number;
+                apiMinor: number;
+              }
+            >();
+            for (const r of data.usageRecords) {
+              const aid = normalizeAgentId(r.agent_id) ?? "unassigned";
+              const cur = byAgent.get(aid) ?? {
+                requests: 0,
+                input: 0,
+                output: 0,
+                cached: 0,
+                peakContext: 0,
+                apiMinor: 0,
+              };
+              cur.requests += r.request_count ?? 1;
+              cur.input += r.input_tokens;
+              cur.output += r.output_tokens;
+              cur.cached += r.cached_tokens ?? 0;
+              cur.peakContext = Math.max(cur.peakContext, r.peak_context_tokens ?? 0);
+              if (r.billing_mode === "api_usage") cur.apiMinor += r.cost_minor ?? 0;
+              byAgent.set(aid, cur);
+            }
+            return Array.from(byAgent.entries()).map(([agentId, v]) => ({
+              agentId,
+              requests: v.requests,
+              tokens: v.input + v.output,
+              peakContext: v.peakContext,
+              cacheHitPct: v.input > 0 ? Math.round((v.cached / v.input) * 100) : 0,
+              apiMinor: v.apiMinor,
+            }));
+          })();
 
-  const totalEmpTokens = spendByEmployee.reduce((s, r) => s + r.tokens, 0);
+    return baseRows
+      .map((row) => {
+        const agent = data.agents.find((a) => a.agent_id === row.agentId) ?? null;
+        const model = resolveAgentModelProfile(agent, data.usageRecords);
+        return { ...row, model };
+      })
+      .sort((a, b) => b.apiMinor - a.apiMinor || b.tokens - a.tokens);
+  }, [data.agents, data.usageRecords, data.usageSummary]);
+
+  const totalEmpApiMinor = spendByEmployee.reduce((s, r) => s + r.apiMinor, 0);
+  const totalModelApiMinor = modelBreakdown.reduce((s, m) => s + m.apiMinor, 0);
 
   const visibleTrialRows = useMemo(() => {
     const rows = data.trialBalance?.rows ?? [];
@@ -236,9 +288,18 @@ export function FinanceWorkspace() {
 
   return (
     <div className="sd-stage-inner">
-      {currencies.length > 1 && (
-        <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
-          <span className="sd-section-title">Treasury currency</span>
+      <div className="sd-page-header">
+        <div className="sd-page-header-copy">
+          <h1 className="sd-page-headline">Finance</h1>
+          <span className="sd-coord-cap">
+            {String(modelBreakdown.length).padStart(2, "0")} MODELS ACTIVE ·{" "}
+            {subUsageRecords.length > 0
+              ? `${apiUsageRecords.length} METERED API · ${subUsageRecords.length} SUBSCRIPTION`
+              : `${totalRequests} TURNS RECORDED`}
+          </span>
+        </div>
+
+        {currencies.length > 1 && (
           <div className="sd-pill-switch">
             {["ALL", ...currencies].map((cur) => (
               <button
@@ -252,8 +313,8 @@ export function FinanceWorkspace() {
               </button>
             ))}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {/* Dynamic 4-Cell Editorial Hero Verdict Row */}
       <section className="sd-finance-hero" aria-label="Financial summary">
@@ -297,61 +358,47 @@ export function FinanceWorkspace() {
         </div>
 
         <div className="sd-finance-hero-cell">
-          <span className="sd-kpi-label">Observed AI Spend</span>
+          <span className="sd-kpi-label">Observed AI Spend (API)</span>
           <HeroAmount minor={totalApiCostMinor} currency="USD" />
           <UsageSparkline points={sparklinePoints} />
           <span className="sd-muted-small sd-tabular">
-            {formatCompactTokens(totalTokens)} tok · {totalRequests} turns · 24h{" "}
-            {formatMinorAmount(burn24hMinor, "USD", 6)}
+            {formatCompactTokens(totalTokens)} tok · {totalRequests} turns
+            {subUsageRecords.length > 0
+              ? ` · +${formatCompactTokens(subTotalTokens)} sub`
+              : ` · 24h ${formatMinorAmount(burn24hMinor, "USD", 6)}`}
           </span>
         </div>
 
         <div className="sd-finance-hero-cell">
-          {subUsageRecords.length > 0 ? (
-            <>
-              <span className="sd-kpi-label">Subscription Usage</span>
-              <span className="sd-hero-amount sd-tabular">
-                <RollingNumber value={`${formatCompactTokens(subTotalTokens)} tok`} />
-              </span>
-              <span className="sd-muted-small sd-tabular">
-                {subUsageRecords.length} cycle(s) · peak {formatCompactTokens(maxPeakContext)}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="sd-kpi-label">Cache Efficiency &amp; Peak Context</span>
-              <span className="sd-hero-amount sd-tabular">
-                <RollingNumber value={`${cacheHitPct}%`} />
-              </span>
-              <div className="sd-seg-compact" style={{ marginBlock: 2 }}>
-                <Progress
-                  label={`Cache efficiency ${cacheHitPct}%`}
-                  presentation="segmented"
-                  segments={12}
-                  value={cacheHitPct}
-                  max={100}
-                />
-              </div>
-              <span className="sd-muted-small sd-tabular">
-                {formatCompactTokens(totalCachedTokens)} cached · peak{" "}
-                {formatCompactTokens(maxPeakContext)} tok
-              </span>
-            </>
-          )}
+          <span className="sd-kpi-label">Cache Efficiency &amp; Peak Context</span>
+          <span className="sd-hero-amount sd-tabular">
+            <RollingNumber value={`${cacheHitPct}%`} />
+          </span>
+          <div className="sd-seg-compact" style={{ marginBlock: 2 }}>
+            <Progress
+              label={`Cache efficiency ${cacheHitPct}%`}
+              presentation="segmented"
+              segments={12}
+              value={cacheHitPct}
+              max={100}
+            />
+          </div>
+          <span className="sd-muted-small sd-tabular">
+            {formatCompactTokens(totalCachedTokens)} cached · peak{" "}
+            {formatCompactTokens(maxPeakContext)} tok
+          </span>
         </div>
       </section>
 
-      {/* Observed AI Spend by Employee (Single Header + AgentAvatar + Inline Share Bars) */}
+      {/* Observed AI Spend by Employee (Per-Agent Heterogeneous Models + Accurate Spend Share) */}
       <section>
         <div className="sd-section-head">
           <span className="sd-section-title">Observed AI spend by employee</span>
-          <div className="sd-file-chip-row">
-            {modelBreakdown.map((m) => (
-              <span key={m.label} className="sd-file-chip" style={{ cursor: "default" }}>
-                {m.label} · {formatCompactTokens(m.tokens)}
-              </span>
-            ))}
-          </div>
+          <span className="sd-coord-cap">
+            {modelBreakdown.length > 0
+              ? `${modelBreakdown.length} DISTINCT MODEL${modelBreakdown.length === 1 ? "" : "S"} · ${formatCompactTokens(totalTokens).toUpperCase()} TOK`
+              : `${formatCompactTokens(totalTokens).toUpperCase()} TOK`}
+          </span>
         </div>
 
         {spendByEmployee.length === 0 ? (
@@ -362,19 +409,22 @@ export function FinanceWorkspace() {
               <thead>
                 <tr>
                   <th scope="col">Employee</th>
+                  <th scope="col">Model</th>
                   <th scope="col" data-align="right">Turns</th>
                   <th scope="col" data-align="right">Tokens</th>
                   <th scope="col">Cache Hit</th>
-                  <th scope="col" data-align="right">Peak Context</th>
-                  <th scope="col" data-align="right">Observed API Spend</th>
-                  <th scope="col">Token Share</th>
+                  <th scope="col" data-align="right">Observed Spend</th>
+                  <th scope="col">Spend Share</th>
                 </tr>
               </thead>
               <tbody>
                 {spendByEmployee.map((row) => {
                   const agent = data.agents.find((a) => a.agent_id === row.agentId);
+                  const isSubOnly = row.model.billingMode === "subscription" && row.apiMinor === 0;
                   const sharePct =
-                    totalEmpTokens > 0 ? Math.round((row.tokens / totalEmpTokens) * 100) : 0;
+                    !isSubOnly && totalEmpApiMinor > 0
+                      ? Math.round((row.apiMinor / totalEmpApiMinor) * 100)
+                      : 0;
                   return (
                     <tr
                       key={row.agentId}
@@ -394,7 +444,7 @@ export function FinanceWorkspace() {
                                 data.status?.active_pauses ?? [],
                                 data.agents,
                               )}
-                              size={28}
+                              size={26}
                               showOrbit={false}
                             />
                           )}
@@ -406,6 +456,18 @@ export function FinanceWorkspace() {
                               <span className="sd-muted-small">{agentRoleLabel(agent)}</span>
                             )}
                           </div>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="sd-model-cell">
+                          <span className="sd-mono sd-model-name">
+                            {row.model.displayLabel}
+                            {row.model.extraModelCount > 0 ? ` +${row.model.extraModelCount}` : ""}
+                          </span>
+                          <span className="sd-muted-small sd-mono">
+                            {row.model.provider}
+                            {row.model.billingMode === "subscription" ? " · sub" : " · api"}
+                          </span>
                         </div>
                       </td>
                       <td className="sd-tabular" data-align="right">
@@ -431,26 +493,31 @@ export function FinanceWorkspace() {
                         </div>
                       </td>
                       <td className="sd-tabular" data-align="right">
-                        {row.peakContext.toLocaleString()}
-                      </td>
-                      <td className="sd-tabular" data-align="right">
-                        {formatMinorAmount(row.apiMinor, "USD", 6)}
+                        {isSubOnly ? (
+                          <span className="sd-runtime-chip">SUBSCRIPTION</span>
+                        ) : (
+                          formatMinorAmount(row.apiMinor, "USD", 6)
+                        )}
                       </td>
                       <td>
-                        <div className="sd-seg-inline sd-seg-compact">
-                          <div className="sd-seg-inline-bar">
-                            <Progress
-                              label={`Token share ${sharePct}%`}
-                              presentation="segmented"
-                              segments={10}
-                              value={sharePct}
-                              max={100}
-                            />
+                        {isSubOnly ? (
+                          <span className="sd-muted-small sd-mono">—</span>
+                        ) : (
+                          <div className="sd-seg-inline sd-seg-compact">
+                            <div className="sd-seg-inline-bar">
+                              <Progress
+                                label={`Spend share ${sharePct}%`}
+                                presentation="segmented"
+                                segments={10}
+                                value={sharePct}
+                                max={100}
+                              />
+                            </div>
+                            <span className="sd-muted-small sd-mono sd-tabular">
+                              {sharePct}%
+                            </span>
                           </div>
-                          <span className="sd-muted-small sd-mono sd-tabular">
-                            {sharePct}%
-                          </span>
-                        </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -460,6 +527,117 @@ export function FinanceWorkspace() {
           </div>
         )}
       </section>
+
+      {/* Spend & Usage by Model (Heterogeneous Provider / Pricing Visibility) */}
+      {modelBreakdown.length > 0 && (
+        <section>
+          <div className="sd-section-head">
+            <span className="sd-section-title">Spend &amp; usage by model</span>
+            <span className="sd-coord-cap">HETEROGENEOUS FLEET BREAKDOWN</span>
+          </div>
+          <div className="sd-table-scroll">
+            <table className="sd-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">Model</th>
+                  <th scope="col">Billing</th>
+                  <th scope="col">Employees</th>
+                  <th scope="col" data-align="right">Turns</th>
+                  <th scope="col" data-align="right">Tokens</th>
+                  <th scope="col" data-align="right">Cache Hit</th>
+                  <th scope="col" data-align="right">Observed Spend</th>
+                  <th scope="col">Spend Share</th>
+                </tr>
+              </thead>
+              <tbody>
+                {modelBreakdown.map((m) => {
+                  const isSub = m.billingMode === "subscription" && m.apiMinor === 0;
+                  const sharePct =
+                    !isSub && totalModelApiMinor > 0
+                      ? Math.round((m.apiMinor / totalModelApiMinor) * 100)
+                      : 0;
+                  return (
+                    <tr key={m.key}>
+                      <td>
+                        <div className="sd-model-cell">
+                          <span className="sd-mono sd-model-name">{m.model}</span>
+                          <span className="sd-muted-small sd-mono">{m.provider}</span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className="sd-runtime-chip">
+                          {m.billingMode === "subscription"
+                            ? "SUBSCRIPTION"
+                            : m.billingMode === "mixed"
+                              ? "MIXED"
+                              : "METERED API"}
+                        </span>
+                      </td>
+                      <td>
+                        <div className="sd-model-agents">
+                          {m.agents.map((aid) => {
+                            const ag = data.agents.find((a) => a.agent_id === aid);
+                            return (
+                              <span key={aid} className="sd-model-agent-pill">
+                                {ag && (
+                                  <AgentGlyph
+                                    agentId={ag.agent_id}
+                                    agents={data.agents}
+                                    state="ready"
+                                    size={18}
+                                    showOrbit={false}
+                                  />
+                                )}
+                                <span>{ag ? agentDisplayName(ag) : aid}</span>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {m.turns}
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {m.tokens.toLocaleString()}
+                      </td>
+                      <td className="sd-tabular sd-mono" data-align="right">
+                        {m.cacheHitPct}%
+                      </td>
+                      <td className="sd-tabular" data-align="right">
+                        {isSub ? (
+                          <span className="sd-muted-small sd-mono">Included</span>
+                        ) : (
+                          formatMinorAmount(m.apiMinor, "USD", 6)
+                        )}
+                      </td>
+                      <td>
+                        {isSub ? (
+                          <span className="sd-muted-small sd-mono">—</span>
+                        ) : (
+                          <div className="sd-seg-inline sd-seg-compact">
+                            <div className="sd-seg-inline-bar">
+                              <Progress
+                                label={`Model spend share ${sharePct}%`}
+                                presentation="segmented"
+                                segments={10}
+                                value={sharePct}
+                                max={100}
+                              />
+                            </div>
+                            <span className="sd-muted-small sd-mono sd-tabular">
+                              {sharePct}%
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Corporate Trial Balance (Code stacked under name + Totals footer row!) */}
       <section>

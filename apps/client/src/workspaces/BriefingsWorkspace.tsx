@@ -313,7 +313,10 @@ export function BriefingsWorkspace() {
   };
 
   return (
-    <div className="sd-split-pane">
+    <div
+      className="sd-split-pane"
+      aria-label="Exceptions and decisions requiring your attention"
+    >
       {/* Left 340px Unified Inbox Rail */}
       <aside className="sd-split-list-col" aria-label="Briefings and decisions list">
         <div className="sd-split-list-head" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -367,7 +370,10 @@ export function BriefingsWorkspace() {
                     onClick={() => setSelectedId(entry.id)}
                   >
                     <div className="sd-inbox-item-top">
-                      <StatusDot tone="warning" label="Approval" />
+                      <span className="sd-signoff-tag">
+                        <span className="sd-signal-pip" aria-hidden="true" />
+                        <span>Sign-off</span>
+                      </span>
                       <span>{owner}</span>
                     </div>
                     <span className="sd-inbox-item-title">{entry.work.title}</span>
@@ -388,7 +394,10 @@ export function BriefingsWorkspace() {
                     onClick={() => setSelectedId(entry.id)}
                   >
                     <div className="sd-inbox-item-top">
-                      <StatusDot tone="warning" label="Question" />
+                      <span className="sd-signoff-tag">
+                        <span className="sd-signal-pip" aria-hidden="true" />
+                        <span>Question</span>
+                      </span>
                       <span>{author}</span>
                     </div>
                     <span className="sd-inbox-item-title">{entry.work.title}</span>
@@ -485,10 +494,12 @@ export function BriefingsWorkspace() {
           <div className="sd-split-detail-scroll">
             <div className="sd-stage-narrow">
               <div className="sd-section-head">
-                <StatusDot
-                  tone="warning"
-                  label={`Needs Approval · Proposed by ${humanActorName(activeEntry.work.assignee_id, data.agents)} · v${activeEntry.work.version}`}
-                />
+                <span className="sd-signoff-tag sd-signoff-tag-detail">
+                  <span className="sd-signal-pip" aria-hidden="true" />
+                  <span>
+                    Board sign-off · Proposed by {humanActorName(activeEntry.work.assignee_id, data.agents)} · v{activeEntry.work.version}
+                  </span>
+                </span>
                 <button
                   type="button"
                   className="sd-link-btn"
@@ -537,7 +548,7 @@ export function BriefingsWorkspace() {
               {conflictHint && (
                 <Notice
                   tone="danger"
-                  title="Merge conflict detected"
+                  title="Merge conflict on main"
                   action={
                     <button
                       type="button"
@@ -550,7 +561,7 @@ export function BriefingsWorkspace() {
                         )
                       }
                     >
-                      Send back to rebase
+                      Send back to {humanActorName(activeEntry.work.assignee_id, data.agents)} to rebase
                     </button>
                   }
                 >
