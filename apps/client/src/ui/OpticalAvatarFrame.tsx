@@ -17,9 +17,10 @@ export interface OpticalAvatarFrameProps {
 }
 
 /**
- * 2.5D Clear Optical Acrylic / Polished Ice Specimen Capsule.
- * Suspends <AgentAvatar /> between a recessed crystal back chamber (with retracted 3D wall
- * and caustic floor pool) and a front curved acrylic specular dome + edge-lit refraction rim.
+ * 2.5D Soft Glassmorphism / Clear Frosted Ice Squircle for <AgentAvatar />.
+ * Pure colorless optical glass with backdrop translucency, subsurface color diffusion
+ * derived from the avatar itself (never tinted by warning/status colors), and soft
+ * curved specular glass reflections.
  */
 export function OpticalAvatarFrame({
   agentId,
@@ -41,60 +42,20 @@ export function OpticalAvatarFrame({
     <span
       className={`sd-avatar-aperture ${className}`.trim()}
       data-size={frameSize}
-      data-state={state}
     >
-      {/* Layer 1: Recessed 3D Ice / Acrylic Back Chamber + Retracted Wall + Caustic Floor */}
-      <svg
-        className="sd-acrylic-back"
-        viewBox="0 0 100 100"
-        preserveAspectRatio="none"
-        aria-hidden="true"
-      >
-        <defs>
-          <linearGradient id={`ice-core-${uid}`} x1="0" y1="0" x2="0.15" y2="1">
-            <stop offset="0%" stopColor="var(--sd-ice-core-top)" stopOpacity="0.96" />
-            <stop offset="68%" stopColor="var(--sd-ice-core-mid)" stopOpacity="0.82" />
-            <stop offset="100%" stopColor="var(--sd-ice-core-bot)" stopOpacity="0.92" />
-          </linearGradient>
-          <radialGradient id={`ice-caustic-${uid}`} cx="50%" cy="84%" r="48%">
-            <stop offset="0%" stopColor="var(--sd-ice-accent)" stopOpacity="0.34" />
-            <stop offset="60%" stopColor="var(--sd-ice-accent)" stopOpacity="0.1" />
-            <stop offset="100%" stopColor="var(--sd-ice-accent)" stopOpacity="0" />
-          </radialGradient>
-        </defs>
+      {/* Layer 1: Subsurface Color Bloom — avatar's own pigment diffusing softly inside frosted glass */}
+      <span className="sd-glass-bloom" aria-hidden="true">
+        <AgentAvatar
+          agent={resolved.agent}
+          color={resolved.color}
+          state="ready"
+          size={size}
+          animated={false}
+          label=""
+        />
+      </span>
 
-        {/* Translucent ice body */}
-        <rect x="0" y="0" width="100" height="100" fill={`url(#ice-core-${uid})`} />
-
-        {/* Subtle retracted 3D back-wall plane (creates immediate thick-block depth cue) */}
-        {!isCompact && (
-          <rect
-            x="11"
-            y="11"
-            width="78"
-            height="72"
-            rx="16"
-            fill="none"
-            stroke="var(--sd-ice-inner-wall)"
-            strokeWidth="1.4"
-          />
-        )}
-
-        {/* Internal perspective corner depth seams linking front corners to back chamber */}
-        {!isCompact && (
-          <g stroke="var(--sd-ice-inner-wall)" strokeWidth="1" opacity="0.65">
-            <line x1="4" y1="4" x2="15" y2="15" />
-            <line x1="96" y1="4" x2="85" y2="15" />
-            <line x1="4" y1="92" x2="15" y2="79" />
-            <line x1="96" y1="92" x2="85" y2="79" />
-          </g>
-        )}
-
-        {/* Luminous internal caustic pool on the acrylic floor beneath the creature */}
-        <ellipse cx="50" cy="84" rx="38" ry="12" fill={`url(#ice-caustic-${uid})`} />
-      </svg>
-
-      {/* Layer 2: Floating Suspended Creature (Mid Z-Plane) */}
+      {/* Layer 2: Suspended Living Avatar (Mid Z-Plane) */}
       <span className="sd-acrylic-subject">
         <AgentAvatar
           agent={resolved.agent}
@@ -106,7 +67,7 @@ export function OpticalAvatarFrame({
         />
       </span>
 
-      {/* Layer 3: Front Curved Glass Specular Dome, Diagonal Glint & Thick Edge-Lit Bevel */}
+      {/* Layer 3: Pure Colorless Curved Glass Specular Reflections & Rim */}
       <svg
         className="sd-acrylic-front"
         viewBox="0 0 100 100"
@@ -114,78 +75,56 @@ export function OpticalAvatarFrame({
         aria-hidden="true"
       >
         <defs>
-          <linearGradient id={`ice-dome-${uid}`} x1="0.2" y1="0" x2="0.5" y2="1">
-            <stop offset="0%" stopColor="var(--sd-ice-highlight)" stopOpacity="var(--sd-ice-dome-top-op)" />
-            <stop offset="55%" stopColor="var(--sd-ice-highlight)" stopOpacity="var(--sd-ice-dome-mid-op)" />
-            <stop offset="100%" stopColor="var(--sd-ice-highlight)" stopOpacity="0" />
+          {/* Soft top-left studio light diffusion across curved glass face */}
+          <radialGradient id={`glass-sheen-${uid}`} cx="22%" cy="12%" r="72%">
+            <stop offset="0%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-sheen-op)" />
+            <stop offset="48%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-sheen-mid)" />
+            <stop offset="100%" stopColor="var(--sd-glass-spec)" stopOpacity="0" />
+          </radialGradient>
+
+          {/* Soft lower-right internal Fresnel edge bounce */}
+          <radialGradient id={`glass-bounce-${uid}`} cx="78%" cy="92%" r="48%">
+            <stop offset="0%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-bounce-op)" />
+            <stop offset="100%" stopColor="var(--sd-glass-spec)" stopOpacity="0" />
+          </radialGradient>
+
+          {/* Diagonal optical rim: luminous top-left -> whisper mid -> crystalline bottom-right */}
+          <linearGradient id={`glass-rim-${uid}`} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-rim-hi)" />
+            <stop offset="38%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-rim-mid)" />
+            <stop offset="72%" stopColor="var(--sd-glass-spec)" stopOpacity="0.06" />
+            <stop offset="100%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-rim-lo)" />
           </linearGradient>
-          <linearGradient id={`ice-glint-${uid}`} x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="var(--sd-ice-highlight)" stopOpacity="0" />
-            <stop offset="38%" stopColor="var(--sd-ice-highlight)" stopOpacity="var(--sd-ice-glint-op)" />
-            <stop offset="52%" stopColor="var(--sd-ice-highlight)" stopOpacity="var(--sd-ice-glint-peak)" />
-            <stop offset="68%" stopColor="var(--sd-ice-highlight)" stopOpacity="0" />
-          </linearGradient>
-          <linearGradient id={`ice-bottom-rim-${uid}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--sd-ice-accent)" stopOpacity="0" />
-            <stop offset="65%" stopColor="var(--sd-ice-accent)" stopOpacity="0.24" />
-            <stop offset="100%" stopColor="var(--sd-ice-accent)" stopOpacity="0.52" />
-          </linearGradient>
-          <linearGradient id={`ice-rim-stroke-${uid}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--sd-ice-highlight)" stopOpacity="0.88" />
-            <stop offset="45%" stopColor="var(--sd-ice-highlight)" stopOpacity="0.16" />
-            <stop offset="82%" stopColor="var(--sd-ice-accent)" stopOpacity="0.28" />
-            <stop offset="100%" stopColor="var(--sd-ice-highlight)" stopOpacity="0.6" />
+
+          {/* Upper curved glossy meniscus fade */}
+          <linearGradient id={`glass-dome-${uid}`} x1="0.25" y1="0" x2="0.55" y2="1">
+            <stop offset="0%" stopColor="var(--sd-glass-spec)" stopOpacity="var(--sd-glass-dome-op)" />
+            <stop offset="100%" stopColor="var(--sd-glass-spec)" stopOpacity="0" />
           </linearGradient>
         </defs>
 
-        {/* Curved upper glossy dome meniscus */}
+        {/* Soft top-left curved glass reflection */}
+        <rect x="0" y="0" width="100" height="100" fill={`url(#glass-sheen-${uid})`} />
+
+        {/* Subtle organic curved upper lens highlight */}
         <path
-          d="M 3 32 Q 50 47 97 32 L 97 0 L 3 0 Z"
-          fill={`url(#ice-dome-${uid})`}
+          d="M 4 28 Q 50 42 96 28 L 96 0 L 4 0 Z"
+          fill={`url(#glass-dome-${uid})`}
         />
 
-        {/* Diagonal crystal prism reflection band (glides slightly on card hover) */}
-        <polygon
-          className="sd-acrylic-glint"
-          points="-10,36 42,-10 64,-10 -10,58"
-          fill={`url(#ice-glint-${uid})`}
-        />
+        {/* Delicate lower-right Fresnel bounce inside thick glass edge */}
+        <rect x="0" y="0" width="100" height="100" fill={`url(#glass-bounce-${uid})`} />
 
-        {/* Thick bottom edge-lit acrylic slab refraction */}
-        <path
-          d="M 0 82 Q 50 93 100 82 L 100 100 L 0 100 Z"
-          fill={`url(#ice-bottom-rim-${uid})`}
-        />
-
-        {/* Crisp top specular meniscus hairline */}
-        <path
-          d="M 14 4.5 L 86 4.5"
-          stroke="var(--sd-ice-highlight)"
-          strokeWidth={isCompact ? "2.4" : "1.8"}
-          strokeLinecap="round"
-          opacity="0.85"
-        />
-
-        {/* Bottom internal Fresnel bounce line */}
-        <path
-          d="M 18 94.5 Q 50 97.5 82 94.5"
-          fill="none"
-          stroke="var(--sd-ice-highlight)"
-          strokeWidth={isCompact ? "2" : "1.4"}
-          strokeLinecap="round"
-          opacity="0.58"
-        />
-
-        {/* Full polished beveled glass perimeter */}
+        {/* Smooth specular perimeter rim */}
         <rect
-          x="1.5"
-          y="1.5"
-          width="97"
-          height="97"
-          rx={isCompact ? "24" : "22"}
+          x="1.25"
+          y="1.25"
+          width="97.5"
+          height="97.5"
+          rx={isCompact ? "28" : "33"}
           fill="none"
-          stroke={`url(#ice-rim-stroke-${uid})`}
-          strokeWidth={isCompact ? "3" : "2.2"}
+          stroke={`url(#glass-rim-${uid})`}
+          strokeWidth={isCompact ? "2.6" : "2"}
         />
       </svg>
     </span>

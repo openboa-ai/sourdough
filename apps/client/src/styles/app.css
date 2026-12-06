@@ -2927,104 +2927,118 @@
     white-space: nowrap;
   }
 
-  /* 2.5D Clear Optical Acrylic / Polished Ice Capsule for <AgentAvatar /> */
+  /* 2.5D Soft Glassmorphism / Clear Frosted Ice Squircle for <AgentAvatar /> */
   .sd-avatar-aperture {
-    --sd-ice-accent: var(--yg-brand-ink);
-    --sd-ice-highlight: var(--yg-canvas);
-    --sd-ice-core-top: var(--yg-canvas);
-    --sd-ice-core-mid: var(--yg-surface);
-    --sd-ice-core-bot: var(--yg-hover);
-    --sd-ice-inner-wall: color-mix(in srgb, var(--yg-border-chrome) 52%, transparent);
-    --sd-ice-dome-top-op: 0.72;
-    --sd-ice-dome-mid-op: 0.22;
-    --sd-ice-glint-op: 0.22;
-    --sd-ice-glint-peak: 0.56;
+    --sd-glass-spec: var(--yg-canvas);
+    --sd-glass-sheen-op: 0.72;
+    --sd-glass-sheen-mid: 0.18;
+    --sd-glass-dome-op: 0.44;
+    --sd-glass-bounce-op: 0.42;
+    --sd-glass-rim-hi: 0.96;
+    --sd-glass-rim-mid: 0.34;
+    --sd-glass-rim-lo: 0.62;
 
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    inline-size: 44px;
-    block-size: 44px;
-    padding: 5px;
-    border-radius: 12px;
-    border: 1px solid color-mix(in srgb, var(--sd-ice-accent) 26%, var(--yg-border-chrome));
-    background: var(--yg-surface);
+    inline-size: 46px;
+    block-size: 46px;
+    padding: 6px;
+    border-radius: 16px;
+    border: 1px solid color-mix(in srgb, var(--yg-border-chrome) 46%, var(--yg-canvas));
+    background: color-mix(in srgb, var(--yg-canvas) 54%, var(--yg-surface) 32%);
+    -webkit-backdrop-filter: blur(16px) saturate(175%);
+    backdrop-filter: blur(16px) saturate(175%);
     overflow: hidden;
     flex-shrink: 0;
     isolation: isolate;
     box-shadow:
-      inset 0 1px 0 var(--yg-canvas),
-      inset 0 -4px 6px color-mix(in srgb, var(--sd-ice-accent) 18%, transparent),
-      0 1px 2px color-mix(in srgb, var(--yg-text) 10%, transparent),
-      0 5px 12px -3px color-mix(in srgb, var(--sd-ice-accent) 22%, transparent);
+      inset 0 1.5px 1px color-mix(in srgb, var(--yg-canvas) 95%, transparent),
+      inset 1px 0 1px color-mix(in srgb, var(--yg-canvas) 65%, transparent),
+      inset 0 -2px 6px color-mix(in srgb, var(--yg-text) 5%, transparent),
+      0 2px 6px -1px color-mix(in srgb, var(--yg-text) 7%, transparent),
+      0 8px 18px -6px color-mix(in srgb, var(--yg-text) 10%, transparent);
     transition:
       transform 220ms var(--yg-settle),
-      border-color var(--yg-press) var(--yg-settle),
-      box-shadow 220ms var(--yg-settle);
+      box-shadow 220ms var(--yg-settle),
+      border-color var(--yg-press) var(--yg-settle);
   }
 
   .yg-root[data-appearance="dark"] .sd-avatar-aperture {
-    --sd-ice-highlight: var(--yg-text);
-    --sd-ice-core-top: color-mix(in srgb, var(--yg-elevated) 76%, var(--yg-text) 10%);
-    --sd-ice-core-mid: color-mix(in srgb, var(--yg-canvas) 82%, var(--sd-ice-accent) 8%);
-    --sd-ice-core-bot: var(--yg-surface);
-    --sd-ice-inner-wall: color-mix(in srgb, var(--yg-text) 18%, transparent);
-    --sd-ice-dome-top-op: 0.28;
-    --sd-ice-dome-mid-op: 0.08;
-    --sd-ice-glint-op: 0.14;
-    --sd-ice-glint-peak: 0.32;
+    --sd-glass-spec: var(--yg-text);
+    --sd-glass-sheen-op: 0.28;
+    --sd-glass-sheen-mid: 0.08;
+    --sd-glass-dome-op: 0.18;
+    --sd-glass-bounce-op: 0.16;
+    --sd-glass-rim-hi: 0.56;
+    --sd-glass-rim-mid: 0.16;
+    --sd-glass-rim-lo: 0.28;
 
-    border-color: color-mix(in srgb, var(--sd-ice-accent) 42%, var(--yg-border-chrome));
+    border-color: color-mix(in srgb, var(--yg-text) 16%, transparent);
+    background: color-mix(in srgb, var(--yg-text) 6%, var(--yg-elevated) 44%);
+    -webkit-backdrop-filter: blur(16px) saturate(185%);
+    backdrop-filter: blur(16px) saturate(185%);
     box-shadow:
-      inset 0 1px 0 color-mix(in srgb, var(--yg-text) 34%, transparent),
-      inset 0 -4px 8px color-mix(in srgb, var(--sd-ice-accent) 34%, transparent),
-      0 2px 6px color-mix(in srgb, var(--yg-surface) 80%, transparent),
-      0 7px 16px -4px color-mix(in srgb, var(--sd-ice-accent) 30%, transparent);
+      inset 0 1px 1px color-mix(in srgb, var(--yg-text) 34%, transparent),
+      inset 1px 0 1px color-mix(in srgb, var(--yg-text) 16%, transparent),
+      inset 0 -2px 6px color-mix(in srgb, var(--yg-text) 6%, transparent),
+      0 3px 10px -2px color-mix(in srgb, var(--yg-surface) 82%, transparent),
+      0 10px 22px -8px color-mix(in srgb, var(--yg-surface) 90%, transparent);
+  }
+
+  @media (prefers-reduced-transparency: reduce) {
+    .sd-avatar-aperture {
+      background: var(--yg-surface);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
   }
 
   .sd-avatar-aperture[data-size="sm"] {
     inline-size: 28px;
     block-size: 28px;
-    padding: 3px;
+    padding: 4px;
     border-radius: 8px;
   }
 
   .sd-avatar-aperture[data-size="lg"] {
-    inline-size: 58px;
-    block-size: 58px;
-    padding: 7px;
-    border-radius: 16px;
+    inline-size: 60px;
+    block-size: 60px;
+    padding: 8px;
+    border-radius: 20px;
   }
 
-  .sd-avatar-aperture[data-state="working"],
-  .sd-avatar-aperture[data-state="thinking"] {
-    --sd-ice-accent: var(--yg-brand-ink);
+  .sd-glass-bloom {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transform: scale(1.26) translateY(2px);
+    filter: blur(10px) saturate(155%);
+    opacity: 0.36;
+    pointer-events: none;
   }
 
-  .sd-avatar-aperture[data-state="waiting"] {
-    --sd-ice-accent: var(--yg-warning);
+  .yg-root[data-appearance="dark"] .sd-glass-bloom {
+    opacity: 0.48;
+    filter: blur(11px) saturate(170%);
   }
 
-  .sd-avatar-aperture[data-state="blocked"] {
-    --sd-ice-accent: var(--yg-danger);
+  .sd-avatar-aperture[data-size="sm"] .sd-glass-bloom {
+    filter: blur(6px) saturate(145%);
+    opacity: 0.34;
   }
 
-  .sd-avatar-aperture[data-state="done"] {
-    --sd-ice-accent: var(--yg-success);
-  }
-
-  .sd-acrylic-back,
   .sd-acrylic-front {
     position: absolute;
     inset: 0;
     inline-size: 100%;
     block-size: 100%;
     pointer-events: none;
-  }
-
-  .sd-acrylic-back {
-    z-index: 0;
+    z-index: 2;
   }
 
   .sd-acrylic-subject {
@@ -3033,21 +3047,13 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transform: translateY(-1px);
-    filter: drop-shadow(0 3px 3px color-mix(in srgb, var(--yg-text) 20%, transparent));
+    transform: translateY(-0.5px);
+    filter: drop-shadow(0 3px 5px color-mix(in srgb, var(--yg-text) 14%, transparent));
     transition: transform 240ms var(--yg-settle);
   }
 
   .yg-root[data-appearance="dark"] .sd-acrylic-subject {
-    filter: drop-shadow(0 4px 5px color-mix(in srgb, var(--yg-surface) 85%, transparent));
-  }
-
-  .sd-acrylic-front {
-    z-index: 2;
-  }
-
-  .sd-acrylic-glint {
-    transition: transform 320ms var(--yg-settle);
+    filter: drop-shadow(0 4px 6px color-mix(in srgb, var(--yg-surface) 75%, transparent));
   }
 
   .sd-agent-card:hover .sd-avatar-aperture,
@@ -3057,12 +3063,7 @@
 
   .sd-agent-card:hover .sd-acrylic-subject,
   .sd-avatar-aperture:hover .sd-acrylic-subject {
-    transform: translateY(-2px) scale(1.03);
-  }
-
-  .sd-agent-card:hover .sd-acrylic-glint,
-  .sd-avatar-aperture:hover .sd-acrylic-glint {
-    transform: translate(8px, 6px);
+    transform: translateY(-1.5px) scale(1.03);
   }
 
   /* Topbar Centered Live Autonomy Pulse Island */
