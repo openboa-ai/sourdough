@@ -56,6 +56,7 @@ _NON_SECRET_COUNTER_KEYS: frozenset[str] = frozenset(
         "context_window_tokens",
         "prompt_tokens",
         "completion_tokens",
+        "delta_tokens",
     }
 )
 

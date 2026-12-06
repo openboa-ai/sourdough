@@ -1,21 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import {
-  Badge,
-  Button,
-  Card,
-  CodeBlock,
-  DisclosureRow,
-  Inline,
-  Notice,
-  Stack,
-  Surface,
-  Text,
-  Textarea,
-} from "@openboa/yogurt";
+import { CodeBlock, DisclosureRow, Notice } from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
 import type { BackendHealthEntry } from "../../api/types";
 import { SchemaFormFields } from "../../external/SchemaFormFields";
 import { useCompany } from "../../state/companyStore";
+import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemSettingsTab() {
   const { client, data, refreshAll, pushToast } = useCompany();
@@ -104,132 +93,160 @@ export function SystemSettingsTab() {
   }, [data.configSnapshot]);
 
   return (
-    <Stack gap={16}>
+    <div className="sd-system-inner">
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+        <div>
+          <h2 className="sd-md-h2" style={{ margin: 0 }}>
+            General &amp; Runtime Settings
+          </h2>
+          <p className="sd-muted-small" style={{ marginTop: 4 }}>
+            Schema-validated company configuration protected by optimistic version hashes.
+          </p>
+        </div>
+        {data.configSnapshot?.base_hash && (
+          <span className="sd-runtime-chip">
+            CAS · {data.configSnapshot.base_hash.slice(0, 8)}
+          </span>
+        )}
+      </div>
+
+      {/* Hardware-Grade Subsystem Diagnostic Rack */}
       {healthEntries.length > 0 && (
-        <Surface variant="surface" density="compact">
-          <Stack gap={8}>
-            <Text variant="cap">Control Plane Backend Health</Text>
-            <Inline gap={8} wrap>
-              {healthEntries.map(([name, info]) => (
-                <Badge key={name} tone={info.ok ? "success" : "danger"} dot={false}>
-                  {name.replace(/_/g, " ")}: {info.backend} (
-                  {info.ok ? "ok" : info.detail ?? "degraded"})
-                </Badge>
-              ))}
-            </Inline>
-          </Stack>
-        </Surface>
+        <div className="sd-diag-grid" aria-label="Control Plane backend health">
+          {healthEntries.map(([name, info]) => (
+            <div key={name} className="sd-diag-tile">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <span className="sd-coord-cap">{name.replace(/_/g, " ")}</span>
+                <StatusDot tone={info.ok ? "success" : "danger"} pulse={info.ok} />
+              </div>
+              <span className="sd-telemetry-val">{info.backend}</span>
+              {!info.ok && info.detail && (
+                <span className="sd-muted-small" style={{ color: "var(--yg-danger)" }}>
+                  {info.detail}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
       )}
 
-      <Card
-        title="Company Settings"
-        description="Schema-validated runtime settings guarded by optimistic version hashes."
-      >
-        <Stack gap={16}>
-          {(configConflict || serverChangedWhileDirty) && (
-            <Notice
-              tone="warning"
-              title="Settings changed while editing (409 CAS protection)"
-              action={
-                <Inline gap={6}>
-                  <Button size="compact" emphasis="soft" onClick={handleReloadLatestConfig}>
-                    Reload latest
-                  </Button>
-                  <Button
-                    size="compact"
-                    emphasis="filled"
-                    tone="brand"
-                    pending={savingConfig}
-                    onClick={() => void handleSaveConfig(true)}
-                  >
-                    Apply my edits to latest
-                  </Button>
-                </Inline>
-              }
-            >
-              <Stack gap={8}>
-                <Text variant="help">
-                  {configConflict ??
-                    "Newer settings were saved on the server. Review both snapshots before saving."}
-                </Text>
-                {data.configSnapshot && (
-                  <div className="sd-grid-two">
-                    <Stack gap={4}>
-                      <Text variant="cap">Your Unsaved Draft</Text>
-                      <CodeBlock code={configDraft} language="json" />
-                    </Stack>
-                    <Stack gap={4}>
-                      <Text variant="cap">
-                        Server Latest ({data.configSnapshot.base_hash.slice(0, 8)})
-                      </Text>
-                      <CodeBlock
-                        code={JSON.stringify(data.configSnapshot.config, null, 2)}
-                        language="json"
-                      />
-                    </Stack>
-                  </div>
-                )}
-              </Stack>
-            </Notice>
-          )}
-
-          {data.configSnapshot && Object.keys(data.configSnapshot.env_overrides).length > 0 && (
-            <Notice tone="brand" title="Environment overrides active">
-              Locked by host environment: {Object.keys(data.configSnapshot.env_overrides).join(", ")}.
-            </Notice>
-          )}
-
-          {data.configSnapshot?.json_schema && (
-            <SchemaFormFields
-              schema={data.configSnapshot.json_schema}
-              values={configObj}
-              envOverrides={data.configSnapshot.env_overrides}
-              onReplacePath={(p) =>
-                setReplacePaths((prev) => (prev.includes(p) ? prev : [...prev, p]))
-              }
-              onChange={(nextObj) => {
-                setConfigObj(nextObj);
-                setConfigDraft(JSON.stringify(nextObj, null, 2));
-                setIsDirty(true);
-              }}
-            />
-          )}
-
-          <DisclosureRow label="Advanced JSON configuration">
-            <Textarea
-              label="Raw configuration JSON"
-              rows={12}
-              value={configDraft}
-              onChange={(e) => {
-                setConfigDraft(e.target.value);
-                setIsDirty(true);
-                try {
-                  setConfigObj(JSON.parse(e.target.value) as Record<string, unknown>);
-                } catch {
-                  // Allow in-progress typing.
-                }
-              }}
-            />
-          </DisclosureRow>
-
-          <Inline justify="end" gap={8}>
-            {isDirty && (
-              <Button emphasis="quiet" onClick={handleReloadLatestConfig}>
-                Discard changes
-              </Button>
+      {(configConflict || serverChangedWhileDirty) && (
+        <Notice
+          tone="warning"
+          title="Settings changed while editing (409 CAS protection)"
+          action={
+            <div className="sd-section-actions">
+              <button
+                type="button"
+                className="sd-mini-btn"
+                onClick={handleReloadLatestConfig}
+              >
+                Reload latest
+              </button>
+              <button
+                type="button"
+                className="sd-mini-btn"
+                data-tone="brand"
+                disabled={savingConfig}
+                onClick={() => void handleSaveConfig(true)}
+              >
+                Apply my edits to latest
+              </button>
+            </div>
+          }
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <span>
+              {configConflict ??
+                "Newer settings were saved on the server. Review both snapshots before saving."}
+            </span>
+            {data.configSnapshot && (
+              <div className="sd-radio-cards">
+                <div>
+                  <span className="sd-section-title">Your unsaved draft</span>
+                  <CodeBlock code={configDraft} language="json" />
+                </div>
+                <div>
+                  <span className="sd-section-title">
+                    Server latest ({data.configSnapshot.base_hash.slice(0, 8)})
+                  </span>
+                  <CodeBlock
+                    code={JSON.stringify(data.configSnapshot.config, null, 2)}
+                    language="json"
+                  />
+                </div>
+              </div>
             )}
-            <Button
-              emphasis="filled"
-              tone="brand"
-              pending={savingConfig}
-              disabled={!isDirty}
+          </div>
+        </Notice>
+      )}
+
+      {data.configSnapshot && Object.keys(data.configSnapshot.env_overrides).length > 0 && (
+        <Notice tone="brand" title="Environment overrides active">
+          Locked by host environment: {Object.keys(data.configSnapshot.env_overrides).join(", ")}.
+        </Notice>
+      )}
+
+      {data.configSnapshot?.json_schema && (
+        <SchemaFormFields
+          schema={data.configSnapshot.json_schema}
+          values={configObj}
+          envOverrides={data.configSnapshot.env_overrides}
+          onReplacePath={(p) =>
+            setReplacePaths((prev) => (prev.includes(p) ? prev : [...prev, p]))
+          }
+          onChange={(nextObj) => {
+            setConfigObj(nextObj);
+            setConfigDraft(JSON.stringify(nextObj, null, 2));
+            setIsDirty(true);
+          }}
+        />
+      )}
+
+      <DisclosureRow label="Advanced JSON configuration">
+        <div style={{ paddingBlockStart: 10 }}>
+          <textarea
+            aria-label="Raw configuration JSON"
+            className="sd-native-textarea sd-mono"
+            rows={12}
+            value={configDraft}
+            onChange={(e) => {
+              setConfigDraft(e.target.value);
+              setIsDirty(true);
+              try {
+                setConfigObj(JSON.parse(e.target.value) as Record<string, unknown>);
+              } catch {
+                // Allow in-progress editing
+              }
+            }}
+          />
+        </div>
+      </DisclosureRow>
+
+      {/* Sticky Dirty Save Bar */}
+      {isDirty && (
+        <div className="sd-sticky-save-bar" role="region" aria-label="Unsaved settings actions">
+          <StatusDot tone="warning" label="You have unsaved configuration changes" />
+          <div className="sd-section-actions">
+            <button
+              type="button"
+              className="sd-mini-btn"
+              onClick={handleReloadLatestConfig}
+            >
+              Discard changes
+            </button>
+            <button
+              type="button"
+              className="sd-mini-btn"
+              data-tone="brand"
+              disabled={savingConfig}
               onClick={() => void handleSaveConfig(false)}
             >
-              Save settings
-            </Button>
-          </Inline>
-        </Stack>
-      </Card>
-    </Stack>
+              {savingConfig ? "Saving…" : "Save settings"}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

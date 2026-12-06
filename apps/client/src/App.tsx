@@ -1,8 +1,16 @@
-import { useState } from "react";
-import { Button, Yogurt } from "@openboa/yogurt";
+import { Yogurt } from "@openboa/yogurt";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
 import { FoundingWizard } from "./components/FoundingWizard";
+import { CharterAuthorityFullscreen } from "./components/inspectors/CharterAuthorityFullscreen";
+import { DiffReviewFullscreen } from "./components/inspectors/DiffReviewFullscreen";
+import { ShiftTraceFullscreen } from "./components/inspectors/ShiftTraceFullscreen";
+import { AppConnectPage } from "./pages/AppConnectPage";
+import { AppSettingsPage } from "./pages/AppSettingsPage";
+import { DirectCeoPage } from "./pages/DirectCeoPage";
+import { EmployeeDeskPage } from "./pages/EmployeeDeskPage";
+import { WorkDetailPage } from "./pages/WorkDetailPage";
+import { WorkNewPage } from "./pages/WorkNewPage";
 import { CompanyProvider, useCompany } from "./state/companyStore";
 import { BriefingsWorkspace } from "./workspaces/BriefingsWorkspace";
 import { CompanyWorkspace } from "./workspaces/CompanyWorkspace";
@@ -13,54 +21,95 @@ import { SystemWorkspace } from "./workspaces/SystemWorkspace";
 import { WorkWorkspace } from "./workspaces/WorkWorkspace";
 
 function RoutedClient() {
-  const { appearance, connected, workspace, data, openDirectCeo, openConnectApp } = useCompany();
-  const [workCreateOpen, setWorkCreateOpen] = useState(false);
+  const {
+    appearance,
+    connected,
+    activeRoute,
+    data,
+    openDirectCeo,
+    openWorkNew,
+    openConnectApp,
+  } = useCompany();
 
   const needsFounding = connected && data.status !== null && data.status.agent_count === 0;
 
   let content = <CompanyWorkspace />;
-  let topbarAction = (
-    <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
-      Direct CEO
-    </Button>
-  );
+  let topbarAction: React.ReactNode = null;
   let fillHeight = false;
 
-  if (workspace === "briefings") {
-    content = <BriefingsWorkspace />;
-    topbarAction = (
-      <Button size="compact" emphasis="filled" tone="brand" onClick={() => openDirectCeo()}>
-        Direct CEO
-      </Button>
-    );
-  } else if (workspace === "work") {
-    content = (
-      <WorkWorkspace createOpen={workCreateOpen} onCreateOpenChange={setWorkCreateOpen} />
-    );
-    topbarAction = (
-      <Button
-        size="compact"
-        emphasis="filled"
-        tone="brand"
-        onClick={() => setWorkCreateOpen(true)}
-      >
-        Delegate goal
-      </Button>
-    );
-  } else if (workspace === "app") {
-    content = <ExternalAppWorkspace />;
-    topbarAction = (
-      <Button size="compact" emphasis="soft" onClick={openConnectApp}>
-        Connect app
-      </Button>
-    );
-  } else if (workspace === "finance") {
-    content = <FinanceWorkspace />;
-  } else if (workspace === "repository") {
-    content = <RepositoryWorkspace />;
-    fillHeight = true;
-  } else if (workspace === "system") {
-    content = <SystemWorkspace />;
+  switch (activeRoute.kind) {
+    case "company":
+      content = <CompanyWorkspace initialMode={activeRoute.mode} />;
+      fillHeight = true;
+      break;
+    case "briefings":
+      content = <BriefingsWorkspace />;
+      fillHeight = true;
+      topbarAction = (
+        <button type="button" className="sd-z-chip-btn" onClick={() => openDirectCeo()}>
+          Direct CEO
+        </button>
+      );
+      break;
+    case "work":
+      content = <WorkWorkspace />;
+      fillHeight = true;
+      topbarAction = (
+        <button type="button" className="sd-z-chip-btn" onClick={() => openWorkNew()}>
+          New Initiative
+        </button>
+      );
+      break;
+    case "work_detail":
+      content = <WorkDetailPage workId={activeRoute.workId} />;
+      fillHeight = true;
+      break;
+    case "work_new":
+      content = <WorkNewPage initialParentId={activeRoute.parentId} />;
+      break;
+    case "employee":
+      content = <EmployeeDeskPage agentId={activeRoute.agentId} initialTab={activeRoute.tab} />;
+      fillHeight = true;
+      break;
+    case "direct_ceo":
+      content = <DirectCeoPage prefill={activeRoute.prefill} />;
+      fillHeight = true;
+      break;
+    case "diff_review":
+      content = <DiffReviewFullscreen workId={activeRoute.workId} />;
+      fillHeight = true;
+      break;
+    case "shift_trace":
+      content = <ShiftTraceFullscreen shiftId={activeRoute.shiftId} />;
+      break;
+    case "charter":
+      content = <CharterAuthorityFullscreen initialAgentId={activeRoute.agentId} />;
+      break;
+    case "app_view":
+      content = <ExternalAppWorkspace />;
+      topbarAction = (
+        <button type="button" className="sd-z-chip-btn" onClick={openConnectApp}>
+          Connect app
+        </button>
+      );
+      break;
+    case "app_connect":
+      content = <AppConnectPage />;
+      break;
+    case "app_settings":
+      content = <AppSettingsPage connectorName={activeRoute.connectorName} />;
+      break;
+    case "finance":
+      content = <FinanceWorkspace />;
+      break;
+    case "repository":
+      content = <RepositoryWorkspace />;
+      fillHeight = true;
+      break;
+    case "system":
+      content = <SystemWorkspace initialSection={activeRoute.section} />;
+      fillHeight = true;
+      break;
   }
 
   return (

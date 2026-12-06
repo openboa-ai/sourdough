@@ -7,6 +7,38 @@ export type WorkspaceId =
   | "repository"
   | "system";
 
+export type FleetLayoutMode = "grid" | "floor";
+export type DecisionsMode = "action" | "updates";
+export type WorkViewMode = "list" | "board" | "dag" | "routines";
+export type EmployeeDeskTab = "overview" | "cycles" | "files" | "authority" | "direct";
+export type RepoTabMode = "files" | "branches" | "history";
+export type SystemSectionId = "settings" | "apps" | "policies" | "audit" | "backup";
+
+export interface DirectCeoPrefill {
+  contextLabel?: string;
+  initialText?: string;
+  urgent?: boolean;
+  createGoal?: boolean;
+}
+
+export type Route =
+  | { kind: "company"; mode?: FleetLayoutMode }
+  | { kind: "briefings"; selectedId?: string; mode?: DecisionsMode }
+  | { kind: "work"; view?: WorkViewMode }
+  | { kind: "work_detail"; workId: string }
+  | { kind: "work_new"; parentId?: string }
+  | { kind: "employee"; agentId: string; tab?: EmployeeDeskTab }
+  | { kind: "direct_ceo"; prefill?: DirectCeoPrefill }
+  | { kind: "diff_review"; workId: string }
+  | { kind: "shift_trace"; shiftId: string; agentId?: string }
+  | { kind: "charter"; agentId?: string }
+  | { kind: "app_view"; connectorName: string; viewId: string }
+  | { kind: "app_connect" }
+  | { kind: "app_settings"; connectorName: string }
+  | { kind: "finance" }
+  | { kind: "repository"; path?: string; mode?: RepoTabMode }
+  | { kind: "system"; section?: SystemSectionId };
+
 export interface ActiveAppView {
   connectorName: string;
   viewId: string;

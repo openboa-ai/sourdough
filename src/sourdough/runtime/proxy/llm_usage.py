@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
+import structlog
 from starlette.responses import JSONResponse
 
 from sourdough.foundation.contracts.proxy import UsageRecordInput, UsageSink
@@ -79,11 +81,22 @@ def shift_turn_limit_response(*, shift_id: str, limit: int) -> JSONResponse:
 class ShiftUsageTracker:
     """Thread-safe per-shift LLM request counter, peak context & token accumulator."""
 
-    def __init__(self, usage_sink: UsageSink | None = None) -> None:
+    def __init__(
+        self,
+        usage_sink: UsageSink | None = None,
+        on_turn_usage: Callable[[str, str, str, int, int], object] | None = None,
+    ) -> None:
         self._usage_sink = usage_sink
+        self._on_turn_usage = on_turn_usage
         self._lock = threading.Lock()
         self._totals: dict[tuple[str, str, str, BillingMode], _UsageTotals] = {}
         self._request_counts: dict[str, int] = {}
+
+    def set_on_turn_usage(
+        self, callback: Callable[[str, str, str, int, int], object] | None
+    ) -> None:
+        """Attach an optional live progress observer fired after each recorded LLM turn."""
+        self._on_turn_usage = callback
 
     def acquire_turn(self, shift_id: str, *, max_requests: int) -> bool:
         """Increment per-shift request count; return False when operational ceiling is exceeded."""
@@ -125,6 +138,17 @@ class ShiftUsageTracker:
             totals.cached_tokens += cached
             totals.peak_context_tokens = max(totals.peak_context_tokens, in_tok)
             totals.reasoning_tokens += reasoning
+            turn_num = totals.request_count
+        if self._on_turn_usage is not None:
+            try:
+                self._on_turn_usage(agent_id, shift_id, model, turn_num, in_tok + out_tok)
+            except Exception as exc:
+                structlog.get_logger().warning(
+                    "shift_usage_observer_failed",
+                    shift_id=shift_id,
+                    model=model,
+                    error=str(exc),
+                )
 
     def snapshot_shift(self, shift_id: str) -> tuple[UsageRecordInput, ...]:
         """Return non-destructive usage snapshot for ShiftReceipt assembly prior to flush."""

@@ -1,51 +1,113 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  Badge,
   Button,
-  Command,
-  Dialog,
-  Divider,
-  Icon,
-  Inline,
   Notice,
-  Popover,
-  ProjectMark,
   SidebarContent,
+  SidebarFooter,
   SidebarGroup,
   SidebarItem,
   SidebarLayout,
-  SidebarTrigger,
   Stack,
-  Text,
   ToastStack,
-  type IconName,
 } from "@openboa/yogurt";
-import { IconButton } from "@openboa/yogurt/icon-button";
-import type { WorkspaceId } from "../api/types";
+import type { Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
 import {
-  activeAgentsOnly,
   agentDisplayName,
+  countActiveWork,
   countBoardDecisions,
-  formatMinorAmount,
   formatRelativeMs,
+  getBoardOpenElicitations,
+  isBoardEscalatedWork,
   isDesktopWebView,
 } from "../state/format";
-import { ConnectAppSheet } from "./ConnectAppSheet";
+import { isFullscreenRoute } from "../state/uiStateStore";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
-import { DirectCeoSheet } from "./DirectCeoSheet";
-import { EmployeeDeskSheet } from "./EmployeeDeskSheet";
-import { FullscreenInspectors } from "./FullscreenInspectors";
+import { NavGlyph, type NavGlyphKind } from "./shell/NavGlyph";
+import { ShellCommandPalette, type AppViewNavEntry } from "./shell/ShellCommandPalette";
+import { ShellTopbar } from "./shell/ShellTopbar";
+import { useShellShortcuts } from "./shell/useShellShortcuts";
+
+const SIDEBAR_STORAGE_KEY = "sourdough.sidebar.collapsed";
 
 const VIEW_LABELS: Record<WorkspaceId, string> = {
-  company: "Company",
-  briefings: "Briefings",
+  company: "Desks",
+  briefings: "Decisions",
   work: "Work",
-  app: "App",
+  app: "Apps",
   finance: "Finance",
-  repository: "Repository",
+  repository: "Repo",
   system: "System",
 };
+
+function readInitialSidebarCollapsed(): boolean {
+  if (typeof window === "undefined") return true;
+  const param = new URLSearchParams(window.location.search).get("sidebar");
+  if (param === "expanded" || param === "full") return false;
+  if (param === "rail" || param === "collapsed") return true;
+  try {
+    const saved = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    if (saved === "false") return false;
+    if (saved === "true") return true;
+  } catch {
+    // ignore storage access errors
+  }
+  return true;
+}
+
+function labelForRoute(
+  route: Route,
+  ctx: {
+    agents: ReturnType<typeof useCompany>["data"]["agents"];
+    workItems: ReturnType<typeof useCompany>["data"]["workItems"];
+    appTitle: (connectorName: string, viewId: string) => string;
+  },
+): string {
+  switch (route.kind) {
+    case "company":
+      return "Desks";
+    case "briefings":
+      return "Decisions";
+    case "work":
+      return "Work";
+    case "work_detail": {
+      const w = ctx.workItems.find((item) => item.work_id === route.workId);
+      return w?.title ?? "Work Detail";
+    }
+    case "work_new":
+      return "New Initiative";
+    case "employee": {
+      const a = ctx.agents.find((ag) => ag.agent_id === route.agentId);
+      return a ? agentDisplayName(a) : route.agentId;
+    }
+    case "direct_ceo": {
+      const ceo = ctx.agents.find((ag) => ag.agent_id === "ceo");
+      return ceo ? `Direct ${agentDisplayName(ceo)}` : "Direct Executive Lead";
+    }
+    case "diff_review": {
+      const w = ctx.workItems.find((item) => item.work_id === route.workId);
+      return w ? `Diff · ${w.title}` : "Proposal Diff Review";
+    }
+    case "shift_trace": {
+      const a = route.agentId ? ctx.agents.find((ag) => ag.agent_id === route.agentId) : null;
+      return a ? `Cycle Trace · ${agentDisplayName(a)}` : "Cycle Execution Trace";
+    }
+    case "charter":
+      return "Charter & Authority";
+    case "app_view":
+      return ctx.appTitle(route.connectorName, route.viewId);
+    case "app_connect":
+      return "Connect App";
+    case "app_settings":
+      return `Configure ${route.connectorName}`;
+    case "finance":
+      return "Finance";
+    case "repository":
+      return "Repo";
+    case "system":
+      return "System";
+  }
+}
 
 interface AppShellProps {
   children: ReactNode;
@@ -62,19 +124,24 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     lastSyncedAt,
     syncError,
     appearance,
+    routeStack,
+    activeRoute,
+    canGoBack,
     workspace,
     activeAppView,
-    fullscreenInspector,
     client,
     data,
     toasts,
+    goBack,
+    goForward,
     setWorkspace,
     openAppView,
     openDirectCeo,
     openConnectApp,
     openEmployeeDesk,
+    openWorkDetail,
+    openWorkNew,
     openCharterAuthority,
-    openDiffReview,
     openRepoFile,
     toggleAppearance,
     switchCompany,
@@ -84,13 +151,60 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     dismissToast,
   } = useCompany();
 
+  const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() =>
+    readInitialSidebarCollapsed(),
+  );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
-  const [companySwitcherOpen, setCompanySwitcherOpen] = useState(false);
   const [pauseDialogOpen, setPauseDialogOpen] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() => isDesktopWebView());
 
-  const isDesktop = useMemo(() => isDesktopWebView(), []);
+  const setSidebarCollapsed = useCallback((next: boolean) => {
+    setSidebarCollapsedState(next);
+    try {
+      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsedState((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const onDesktopChrome = () => setIsDesktop(isDesktopWebView());
+    const onOpenPalette = () => setPaletteOpen(true);
+    window.addEventListener("sourdough:desktop-chrome", onDesktopChrome);
+    window.addEventListener("sourdough:open-palette", onOpenPalette);
+    return () => {
+      window.removeEventListener("sourdough:desktop-chrome", onDesktopChrome);
+      window.removeEventListener("sourdough:open-palette", onOpenPalette);
+    };
+  }, []);
+
+  const togglePalette = useCallback(() => setPaletteOpen((p) => !p), []);
+  const toggleShortcuts = useCallback(() => setShortcutsOpen((p) => !p), []);
+
+  const { gChordVisible } = useShellShortcuts({
+    canGoBack,
+    goBack,
+    goForward,
+    setWorkspace,
+    onToggleSidebar: toggleSidebar,
+    onTogglePalette: togglePalette,
+    onToggleShortcuts: toggleShortcuts,
+    modalOpen: paletteOpen || shortcutsOpen || pauseDialogOpen,
+  });
+
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const isReconnecting = sseState === "connecting" || sseState === "reconnecting";
   const isOffline =
@@ -99,7 +213,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     () => /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(baseUrl),
     [baseUrl],
   );
-  const activeAgents = useMemo(() => activeAgentsOnly(data.agents), [data.agents]);
+
   const decisionCount = useMemo(
     () =>
       countBoardDecisions({
@@ -110,93 +224,41 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
       }),
     [data.workItems, data.agents, data.outbox, data.repoBranches],
   );
-  const exceptionCount =
-    data.overview?.exception_count ??
-    data.workItems.filter((w) => w.status === "blocked").length +
-      data.inboxItems.filter((i) => i.state === "dead_letter").length;
-  const attentionTotal = decisionCount + exceptionCount;
 
-  const activeWorkCount = data.workItems.filter(
-    (w) =>
-      w.status === "open" ||
-      w.status === "in_progress" ||
-      w.status === "blocked" ||
-      w.status === "in_review",
-  ).length;
+  const topBoardDecisionLabel = useMemo(() => {
+    const escalated = data.workItems.find((w) => isBoardEscalatedWork(w, data.agents));
+    if (escalated) return escalated.title;
+    const elicitWork = data.workItems.find((w) => getBoardOpenElicitations(w).length > 0);
+    if (elicitWork) return elicitWork.title;
+    const unknown = data.outbox.find((o) => o.state === "outcome_unknown");
+    if (unknown) return unknown.action_name;
+    const conflict = data.repoBranches.find(
+      (b) => b.kind === "consolidation" || b.kind === "conflict",
+    );
+    return conflict?.name ?? null;
+  }, [data.agents, data.outbox, data.repoBranches, data.workItems]);
 
-  const operatingCash = useMemo(() => {
-    const cashAcct = data.accounts.find((a) => a.code.startsWith("asset:cash"));
-    if (!cashAcct) return null;
-    const netMinor = cashAcct.posted_debit_minor - cashAcct.posted_credit_minor;
-    return formatMinorAmount(netMinor, cashAcct.currency, cashAcct.minor_exponent);
-  }, [data.accounts]);
-
-  const apiSpendLabel = useMemo(() => {
-    const minor = data.usageSummary?.total_api_cost_minor ?? 0;
-    return formatMinorAmount(minor, "USD", 6);
-  }, [data.usageSummary]);
-
+  const activeWorkCount = useMemo(() => countActiveWork(data.workItems), [data.workItems]);
   const companyDisplayName =
     data.overview?.company_name || data.status?.instance_id || "Sourdough";
 
-  const appViewEntries = useMemo(() => {
-    const entries: Array<{
-      connectorName: string;
-      viewId: string;
-      title: string;
-      environment: "sandbox" | "test" | "live";
-      hasUnknown: boolean;
-    }> = [];
-    for (const conn of data.connectors) {
-      const hasUnknown = data.outbox.some(
-        (o) => o.connector_id === conn.connector_id && o.state === "outcome_unknown",
-      );
-      if (conn.views.length > 0) {
-        for (const v of conn.views) {
-          entries.push({
-            connectorName: conn.name,
-            viewId: v.view_id,
-            title: conn.views.length === 1 ? conn.name : `${conn.name} · ${v.title}`,
-            environment: conn.environment,
-            hasUnknown,
-          });
-        }
-      } else {
-        entries.push({
-          connectorName: conn.name,
-          viewId: "__summary__",
-          title: conn.name,
-          environment: conn.environment,
-          hasUnknown,
-        });
-      }
-    }
-    return entries;
-  }, [data.connectors, data.outbox]);
+  const appViewEntries = useMemo<AppViewNavEntry[]>(
+    () =>
+      data.connectors.map((conn) => ({
+        connectorName: conn.name,
+        viewId: conn.views[0]?.view_id ?? "__summary__",
+        title: conn.name,
+        environment: conn.environment,
+        hasUnknown: data.outbox.some(
+          (o) => o.connector_id === conn.connector_id && o.state === "outcome_unknown",
+        ),
+      })),
+    [data.connectors, data.outbox],
+  );
 
-  // Global keyboard shortcuts (Cmd+K, ?)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((prev) => !prev);
-        return;
-      }
-      const target = e.target as HTMLElement | null;
-      const isEditing =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
-      if (!isEditing && e.key === "?" && !e.metaKey && !e.ctrlKey) {
-        e.preventDefault();
-        setShortcutsOpen((prev) => !prev);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  const resolveAppTitle = (connectorName: string, viewId: string) =>
+    appViewEntries.find((e) => e.connectorName === connectorName && e.viewId === viewId)?.title ??
+    connectorName;
 
   const handleTogglePauseConfirmed = async () => {
     if (!client) return;
@@ -214,244 +276,168 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     }
   };
 
-  // Rich ⌘K Command Palette indexing Work, Briefings, Files, Apps, Employees & Charter
-  const commandItems = useMemo(() => {
-    const base = [
-      { id: "direct-ceo", label: "Direct CEO", hint: "Delegate a goal or priority shift", icon: "send" as IconName },
-      { id: "charter", label: "Charter & Authority Boundaries", hint: "Governing charter & permissions", icon: "sliders" as IconName },
-      { id: "connect-app", label: "Connect external app", hint: "Attach a service with live views", icon: "plus" as IconName },
-      { id: "pause-toggle", label: isPaused ? "Resume company operations" : "Pause company operations", hint: "Global safety control", icon: "sliders" as IconName },
-      { id: "nav:company", label: "Company", hint: "Living organization & executive feed", icon: "home" as IconName },
-      { id: "nav:briefings", label: "Briefings", hint: "Executive updates, decisions & outcomes", icon: "chat" as IconName },
-      { id: "nav:work", label: "Work", hint: "Initiatives, approvals & routines", icon: "workflow" as IconName },
-      { id: "nav:finance", label: "Finance", hint: "Cash, ledger & AI spend", icon: "chart" as IconName },
-      { id: "nav:repository", label: "Repository", hint: "Company files, branches & restore", icon: "folder" as IconName },
-      { id: "nav:system", label: "System", hint: "Settings, apps, policies & audit log", icon: "sliders" as IconName },
-      { id: "theme", label: `Switch to ${appearance === "light" ? "dark" : "light"} mode`, hint: "Appearance", icon: (appearance === "light" ? "moon" : "sun") as IconName },
-    ];
-    const empItems = data.agents.map((ag) => ({
-      id: `agent:${ag.agent_id}`,
-      label: agentDisplayName(ag),
-      hint:
-        ag.status === "retired"
-          ? "Retired employee"
-          : ag.role?.trim() || "Employee desk",
-      icon: "person" as IconName,
-    }));
-    const workCmds = data.workItems.slice(0, 12).map((w) => ({
-      id: `work:${w.work_id}`,
-      label: w.title,
-      hint: `Work · ${w.status.replace(/_/g, " ")}`,
-      icon: "workflow" as IconName,
-    }));
-    const fileCmds = data.repoFiles
-      .filter((f) => f.kind === "file")
-      .slice(0, 12)
-      .map((f) => ({
-        id: `file:${f.path}`,
-        label: f.path,
-        hint: "Repository file",
-        icon: "folder" as IconName,
-      }));
-    const appItems = appViewEntries.map((entry) => ({
-      id: `app:${entry.connectorName}:${entry.viewId}`,
-      label: entry.title,
-      hint: `${entry.environment} app`,
-      icon: "puzzle" as IconName,
-    }));
-    return [...base, ...empItems, ...workCmds, ...fileCmds, ...appItems];
-  }, [appearance, isPaused, data.agents, data.workItems, data.repoFiles, appViewEntries]);
+  const isFullscreen = isFullscreenRoute(activeRoute);
+  const activeTitle = labelForRoute(activeRoute, {
+    agents: data.agents,
+    workItems: data.workItems,
+    appTitle: resolveAppTitle,
+  });
 
-  const handleCommandSelect = (id: string) => {
-    setPaletteOpen(false);
-    if (id === "direct-ceo") {
-      openDirectCeo();
-    } else if (id === "charter") {
-      openCharterAuthority();
-    } else if (id === "connect-app") {
-      openConnectApp();
-    } else if (id === "pause-toggle") {
-      setPauseDialogOpen(true);
-    } else if (id === "theme") {
-      toggleAppearance();
-    } else if (id.startsWith("nav:")) {
-      setWorkspace(id.slice(4) as WorkspaceId);
-    } else if (id.startsWith("agent:")) {
-      openEmployeeDesk(id.slice(6));
-    } else if (id.startsWith("work:")) {
-      openDiffReview(id.slice(5));
-    } else if (id.startsWith("file:")) {
-      openRepoFile(id.slice(5));
-    } else if (id.startsWith("app:")) {
-      const [, connectorName, viewId] = id.split(":");
-      if (connectorName && viewId) openAppView(connectorName, viewId);
-    }
-  };
+  const parentBreadcrumbLabel = useMemo(() => {
+    if (routeStack.length < 2) return VIEW_LABELS[workspace];
+    const parent = routeStack[routeStack.length - 2];
+    return labelForRoute(parent, {
+      agents: data.agents,
+      workItems: data.workItems,
+      appTitle: resolveAppTitle,
+    });
+  }, [data.agents, data.workItems, routeStack, workspace]);
 
-  const liveDotState = isPaused
-    ? "danger"
-    : sseState === "live"
-      ? "live"
-      : isReconnecting
-        ? "warning"
-        : "muted";
-  const liveLabel = isPaused
-    ? "Paused"
-    : sseState === "live"
-      ? "Live"
-      : isReconnecting
-        ? "Reconnecting"
-        : "Offline";
-
-  const activeTitle = fullscreenInspector
-    ? fullscreenInspector.kind === "diff"
-      ? "Proposal Review"
-      : fullscreenInspector.kind === "trace"
-        ? "Execution Trace"
-        : "Charter & Authority"
-    : workspace === "app" && activeAppView
-      ? appViewEntries.find(
-          (e) =>
-            e.connectorName === activeAppView.connectorName && e.viewId === activeAppView.viewId,
-        )?.title ?? activeAppView.connectorName
-      : VIEW_LABELS[workspace];
-
-  const primaryNav: Array<{ id: WorkspaceId; label: string; icon: IconName; count?: number }> = [
-    { id: "company", label: "Company", icon: "home", count: attentionTotal || undefined },
-    { id: "briefings", label: "Briefings", icon: "chat", count: decisionCount || undefined },
-    { id: "work", label: "Work", icon: "workflow", count: activeWorkCount || undefined },
+  // 5-Surface Core IA (Flow merged cleanly into Desks->Floor and Work->DAG)
+  const primaryItems: Array<{
+    id: WorkspaceId;
+    label: string;
+    glyph: NavGlyphKind;
+    count?: number;
+  }> = [
+    { id: "company", label: "Desks", glyph: "desk" },
+    { id: "briefings", label: "Decisions", glyph: "decisions", count: decisionCount || undefined },
+    { id: "work", label: "Work", glyph: "work", count: activeWorkCount || undefined },
+    { id: "finance", label: "Finance", glyph: "finance" },
+    { id: "repository", label: "Repo", glyph: "repo" },
   ];
 
-  const recordNav: Array<{ id: WorkspaceId; label: string; icon: IconName }> = [
-    { id: "finance", label: "Finance", icon: "chart" },
-    { id: "repository", label: "Repository", icon: "folder" },
-  ];
-
-  const companySwitcherPopover = (
-    <Popover
-      label="Switch company"
-      side="bottom"
-      align="start"
-      open={companySwitcherOpen}
-      onOpenChange={setCompanySwitcherOpen}
-      trigger={
-        <Button size="compact" emphasis="quiet">
-          <span className="sd-brand-row">
-            <ProjectMark project="sourdough" size={20} label="" />
-            <Text className="sd-brand-name">{companyDisplayName}</Text>
-            <span className="sd-chevron-hint" aria-hidden="true">
-              ▾
-            </span>
-          </span>
-        </Button>
-      }
-    >
-      <div className="sd-popover-body">
-        <Stack gap={12}>
-          <Text variant="cap">Connected Companies</Text>
-          <Stack gap={4}>
-            {savedCompanies.map((entry) => (
+  const banners = (isPaused ||
+    isReconnecting ||
+    isOffline ||
+    Boolean(syncError) ||
+    Boolean(ssePermanentError)) && (
+    <div className="sd-banner-slot">
+      <Stack gap={8}>
+        {isPaused && (
+          <Notice
+            tone="danger"
+            title="Company operations are paused"
+            action={
               <Button
-                key={entry.baseUrl}
                 size="compact"
-                emphasis={entry.baseUrl === baseUrl ? "soft" : "quiet"}
-                onClick={() => {
-                  setCompanySwitcherOpen(false);
-                  void switchCompany(entry.baseUrl);
-                }}
+                emphasis="filled"
+                tone="brand"
+                disabled={isOffline}
+                onClick={() => setPauseDialogOpen(true)}
               >
-                <span className="sd-switcher-item">
-                  <span>{entry.label}</span>
-                  {entry.baseUrl === baseUrl && (
-                    <Badge tone="brand" dot={false}>
-                      Active
-                    </Badge>
-                  )}
-                </span>
+                Resume company
               </Button>
-            ))}
-          </Stack>
-          <Divider />
-          <Button
-            size="compact"
-            emphasis="quiet"
-            onClick={() => {
-              setCompanySwitcherOpen(false);
-              disconnect();
-            }}
+            }
           >
-            + Connect another server
-          </Button>
-        </Stack>
-      </div>
-    </Popover>
+            All autonomous employees and scheduled routines are safely halted until you resume.
+            Board read-only visibility stays active.
+          </Notice>
+        )}
+        {!isPaused && (isReconnecting || isOffline) && (
+          <Notice
+            tone="warning"
+            title={
+              isLoopbackTarget
+                ? "Reconnecting to local company server"
+                : "Reconnecting to remote company server"
+            }
+          >
+            {isLoopbackTarget
+              ? `Local daemon at ${baseUrl} appears stopped or restarting. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`
+              : `Network connection to ${baseUrl} interrupted. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`}
+          </Notice>
+        )}
+        {syncError && (
+          <Notice
+            tone="warning"
+            title="Showing last verified snapshot"
+            action={
+              <Button size="compact" emphasis="quiet" onClick={() => void refreshAll()}>
+                Retry sync
+              </Button>
+            }
+          >
+            {syncError}
+          </Notice>
+        )}
+        {ssePermanentError && (
+          <Notice
+            tone="warning"
+            title="Live event stream unavailable"
+            action={
+              <Button size="compact" emphasis="quiet" onClick={() => void refreshAll()}>
+                Refresh now
+              </Button>
+            }
+          >
+            {ssePermanentError}
+          </Notice>
+        )}
+      </Stack>
+    </div>
   );
 
-  const navigation = (
+  const stageArea = (
+    <div className="sd-stage-column">
+      {banners}
+      <main className="sd-stage" data-fill={fillHeight ? "true" : "false"}>
+        <div key={JSON.stringify(activeRoute)} className="sd-route-frame">
+          {children}
+        </div>
+      </main>
+    </div>
+  );
+
+  const sidebarNavigation = (
     <>
-      <div className="sd-rail-head">
-        {!isDesktop && companySwitcherPopover}
-        <button
-          type="button"
-          className="sd-kbd-pill"
-          aria-label="Open command palette"
-          onClick={() => setPaletteOpen(true)}
-        >
-          <Icon name="search" />
-          <span>⌘K</span>
-        </button>
-      </div>
+      <SidebarContent label="Workspace navigation">
+        <SidebarGroup>
+          {primaryItems.map((item) => {
+            // In collapsed 44px rail: ONLY Decisions shows the rare #175174 micro-dot (zero dot clutter on Work)
+            const badge =
+              item.id === "briefings" && item.count !== undefined ? (
+                <span className="sd-nav-signal-badge" aria-label={`${item.count} pending sign-off`}>
+                  <span className="sd-signal-pip" aria-hidden="true" />
+                  {!sidebarCollapsed && <span className="sd-tabular">{item.count}</span>}
+                </span>
+              ) : !sidebarCollapsed && item.count !== undefined ? (
+                <span className="sd-nav-count sd-tabular" aria-label={`${item.count} pending`}>
+                  {item.count}
+                </span>
+              ) : undefined;
 
-      {isDesktop && <div className="sd-rail-company-band">{companySwitcherPopover}</div>}
-
-      <div className="sd-rail-body">
-        <SidebarContent label="Workspace navigation">
-          <SidebarGroup label="Company">
-            {primaryNav.map((item) => (
+            return (
               <SidebarItem
                 key={item.id}
                 label={item.label}
-                icon={<Icon name={item.icon} />}
-                active={!fullscreenInspector && workspace === item.id}
-                badge={
-                  item.count ? (
-                    <span className="sd-nav-count" aria-label={`${item.count} pending`}>
-                      {item.count}
-                    </span>
-                  ) : undefined
-                }
+                icon={<NavGlyph kind={item.glyph} />}
+                active={workspace === item.id}
+                badge={badge}
                 onSelect={() => setWorkspace(item.id)}
               />
-            ))}
-          </SidebarGroup>
+            );
+          })}
+        </SidebarGroup>
 
+        {(appViewEntries.length > 0 || !sidebarCollapsed) && (
           <SidebarGroup label="Apps">
             {appViewEntries.map((entry) => {
               const isCurrent =
-                !fullscreenInspector &&
-                workspace === "app" &&
-                activeAppView?.connectorName === entry.connectorName &&
-                activeAppView?.viewId === entry.viewId;
+                activeRoute.kind === "app_view" &&
+                activeAppView?.connectorName === entry.connectorName;
               return (
                 <SidebarItem
                   key={`${entry.connectorName}:${entry.viewId}`}
                   label={entry.title}
-                  icon={<Icon name="puzzle" />}
+                  icon={<NavGlyph kind="app" />}
                   active={isCurrent}
                   badge={
                     entry.hasUnknown ? (
                       <span
                         className="sd-env-dot"
                         data-env="test"
-                        aria-label="Needs status reconciliation"
-                        title="Unresolved external action needs reconciliation"
-                      />
-                    ) : entry.environment !== "sandbox" ? (
-                      <span
-                        className="sd-env-dot"
-                        data-env={entry.environment}
-                        aria-label={entry.environment}
-                        title={`Environment: ${entry.environment}`}
+                        aria-label="Needs reconciliation"
                       />
                     ) : undefined
                   }
@@ -459,331 +445,123 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 />
               );
             })}
-            <SidebarItem
-              label="Connect app"
-              icon={<Icon name="plus" />}
-              active={false}
-              onSelect={openConnectApp}
-            />
-          </SidebarGroup>
-
-          <SidebarGroup label="Records">
-            {recordNav.map((item) => (
+            {!sidebarCollapsed && (
               <SidebarItem
-                key={item.id}
-                label={item.label}
-                icon={<Icon name={item.icon} />}
-                active={!fullscreenInspector && workspace === item.id}
-                onSelect={() => setWorkspace(item.id)}
+                label="Connect app"
+                icon={<NavGlyph kind="plus" />}
+                onSelect={() => openConnectApp()}
               />
-            ))}
+            )}
           </SidebarGroup>
-        </SidebarContent>
-      </div>
+        )}
+      </SidebarContent>
 
-      <div className="sd-rail-foot">
-        <Popover
-          label="Connection and system menu"
-          side="top"
-          align="start"
-          open={statusPopoverOpen}
-          onOpenChange={setStatusPopoverOpen}
-          trigger={
-            <Button size="compact" emphasis="quiet">
-              <span className="sd-live-trigger">
-                <span className="sd-live-dot" data-state={liveDotState} aria-hidden="true" />
-                <span>{liveLabel}</span>
-                {attentionTotal > 0 && (
-                  <span className="sd-amber-pill" aria-label={`${attentionTotal} needing attention`}>
-                    {attentionTotal}
-                  </span>
-                )}
-                <span className="sd-chevron-hint" aria-hidden="true">
-                  ▾
-                </span>
-              </span>
-            </Button>
-          }
-        >
-          <div className="sd-popover-body">
-            <Stack gap={12}>
-              <Stack gap={2}>
-                <Text className="sd-label">{companyDisplayName}</Text>
-                <Text variant="help" className="sd-tabular">
-                  {baseUrl} · Synced {formatRelativeMs(lastSyncedAt)}
-                </Text>
-              </Stack>
-              <Divider />
-              <Stack gap={6}>
-                <Button
-                  size="compact"
-                  emphasis="quiet"
-                  onClick={() => {
-                    setStatusPopoverOpen(false);
-                    openCharterAuthority();
-                  }}
-                >
-                  Charter &amp; authority boundaries
-                </Button>
-                <Button
-                  size="compact"
-                  emphasis="quiet"
-                  onClick={() => {
-                    setStatusPopoverOpen(false);
-                    setWorkspace("system");
-                  }}
-                >
-                  System settings &amp; audit
-                </Button>
-                <Button
-                  size="compact"
-                  emphasis="quiet"
-                  onClick={() => {
-                    setStatusPopoverOpen(false);
-                    void refreshAll();
-                  }}
-                >
-                  Sync now
-                </Button>
-                <Button
-                  size="compact"
-                  emphasis="quiet"
-                  onClick={() => {
-                    setStatusPopoverOpen(false);
-                    setShortcutsOpen(true);
-                  }}
-                >
-                  Keyboard shortcuts (?)
-                </Button>
-                <Button
-                  size="compact"
-                  emphasis="quiet"
-                  tone="danger"
-                  onClick={() => {
-                    setStatusPopoverOpen(false);
-                    disconnect();
-                  }}
-                >
-                  Switch server
-                </Button>
-              </Stack>
-            </Stack>
-          </div>
-        </Popover>
-
-        <Inline gap={4} align="center" wrap={false}>
-          <Button
-            size="compact"
-            emphasis={isPaused ? "filled" : "quiet"}
-            tone={isPaused ? "brand" : "danger"}
-            disabled={isOffline}
-            onClick={() => setPauseDialogOpen(true)}
-          >
-            {isPaused ? "Resume" : "Pause"}
-          </Button>
-          <IconButton
-            icon={appearance === "light" ? "moon" : "sun"}
-            size="compact"
-            emphasis="quiet"
-            label={`Switch to ${appearance === "light" ? "dark" : "light"} mode`}
-            onClick={toggleAppearance}
+      <SidebarFooter
+        compact={
+          <>
+            <SidebarItem
+              label="System"
+              icon={<NavGlyph kind="system" />}
+              active={workspace === "system"}
+              onSelect={() => setWorkspace("system")}
+            />
+            <SidebarItem
+              label={`Switch to ${appearance === "light" ? "dark" : "light"} mode`}
+              icon={<NavGlyph kind={appearance === "light" ? "moon" : "sun"} />}
+              onSelect={toggleAppearance}
+            />
+          </>
+        }
+      >
+        <div className="sd-sidebar-footer-stack">
+          <SidebarItem
+            label="System"
+            icon={<NavGlyph kind="system" />}
+            active={workspace === "system"}
+            onSelect={() => setWorkspace("system")}
           />
-        </Inline>
-      </div>
+          <SidebarItem
+            label={appearance === "light" ? "Dark mode" : "Light mode"}
+            icon={<NavGlyph kind={appearance === "light" ? "moon" : "sun"} />}
+            onSelect={toggleAppearance}
+          />
+        </div>
+      </SidebarFooter>
     </>
   );
 
   return (
     <div className="sd-root" data-desktop={isDesktop ? "true" : "false"}>
-      <SidebarLayout
-        label="Sourdough navigation"
-        width="15.5rem"
-        compactAt={860}
-        variant="flat"
-        collapse="hide"
-        navigation={navigation}
-      >
-        <div className="sd-main-column">
-          <header className="sd-topbar">
-            <div className="sd-topbar-left">
-              <span className="sd-sidebar-trigger-slot">
-                <SidebarTrigger label="Toggle sidebar" />
-              </span>
-              <Text className="sd-topbar-title">{activeTitle}</Text>
-              <span className="sd-verdict-strip" aria-label="Company verdict summary">
-                <span className="sd-verdict-sep" aria-hidden="true">
-                  ·
-                </span>
-                <Text variant="help">
-                  {activeAgents.length} employee{activeAgents.length === 1 ? "" : "s"}
-                </Text>
-                {decisionCount > 0 && (
-                  <>
-                    <span className="sd-verdict-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <Button
-                      size="compact"
-                      emphasis="quiet"
-                      onClick={() => setWorkspace("briefings")}
-                    >
-                      {decisionCount} awaiting decision
-                    </Button>
-                  </>
-                )}
-                {operatingCash && (
-                  <>
-                    <span className="sd-verdict-sep" aria-hidden="true">
-                      ·
-                    </span>
-                    <Button
-                      size="compact"
-                      emphasis="quiet"
-                      onClick={() => setWorkspace("finance")}
-                    >
-                      {operatingCash}
-                    </Button>
-                  </>
-                )}
-                <span className="sd-verdict-sep" aria-hidden="true">
-                  ·
-                </span>
-                <Text variant="help">AI {apiSpendLabel}</Text>
-              </span>
-            </div>
-
-            <div className="sd-topbar-right">
-              {topbarAction ?? (
-                <Button
-                  size="compact"
-                  emphasis="filled"
-                  tone="brand"
-                  disabled={isOffline}
-                  onClick={() => openDirectCeo()}
-                >
-                  Direct CEO
-                </Button>
-              )}
-            </div>
-          </header>
-
-          {(isPaused ||
-            isReconnecting ||
-            isOffline ||
-            Boolean(syncError) ||
-            Boolean(ssePermanentError)) && (
-            <div className="sd-banner-slot">
-              <Stack gap={8}>
-                {isPaused && (
-                  <Notice
-                    tone="danger"
-                    title="Company operations are paused"
-                    action={
-                      <Button
-                        size="compact"
-                        emphasis="filled"
-                        tone="brand"
-                        disabled={isOffline}
-                        onClick={() => setPauseDialogOpen(true)}
-                      >
-                        Resume company
-                      </Button>
-                    }
-                  >
-                    All autonomous employees and scheduled routines are safely halted until you resume. Board read-only visibility stays active.
-                  </Notice>
-                )}
-                {!isPaused && (isReconnecting || isOffline) && (
-                  <Notice
-                    tone="warning"
-                    title={
-                      isLoopbackTarget
-                        ? "Reconnecting to local company server"
-                        : "Reconnecting to remote company server"
-                    }
-                  >
-                    {isLoopbackTarget
-                      ? `Local daemon at ${baseUrl} appears stopped or restarting. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`
-                      : `Network connection to ${baseUrl} interrupted. Showing verified data from ${formatRelativeMs(lastSyncedAt)}; mutating controls are paused until live connection resumes.`}
-                  </Notice>
-                )}
-                {syncError && (
-                  <Notice
-                    tone="warning"
-                    title="Showing last verified snapshot"
-                    action={
-                      <Button
-                        size="compact"
-                        emphasis="quiet"
-                        onClick={() => void refreshAll()}
-                      >
-                        Retry sync
-                      </Button>
-                    }
-                  >
-                    {syncError}
-                  </Notice>
-                )}
-                {ssePermanentError && (
-                  <Notice
-                    tone="warning"
-                    title="Live event stream unavailable"
-                    action={
-                      <Button
-                        size="compact"
-                        emphasis="quiet"
-                        onClick={() => void refreshAll()}
-                      >
-                        Refresh now
-                      </Button>
-                    }
-                  >
-                    {ssePermanentError}
-                  </Notice>
-                )}
-              </Stack>
-            </div>
-          )}
-
-          <main className="sd-stage" data-fill={!fullscreenInspector && fillHeight ? "true" : "false"}>
-            {fullscreenInspector ? <FullscreenInspectors /> : children}
-          </main>
-        </div>
-      </SidebarLayout>
-
-      <Dialog
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        title="Command palette"
-        description="Jump to any employee, work proposal, repository file, app view, or governance action."
-      >
-        <Command
-          presentation="inline"
-          label="Command palette"
-          items={commandItems}
-          onSelect={handleCommandSelect}
+      <div className="sd-shell">
+        <ShellTopbar
+          isDesktop={isDesktop}
+          isFullscreen={isFullscreen}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={toggleSidebar}
+          companyDisplayName={companyDisplayName}
+          baseUrl={baseUrl}
+          savedCompanies={savedCompanies}
+          onSwitchCompany={(url) => void switchCompany(url)}
+          onOpenCharter={() => openCharterAuthority()}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
+          onDisconnect={disconnect}
+          parentBreadcrumbLabel={parentBreadcrumbLabel}
+          activeTitle={activeTitle}
+          onGoBack={goBack}
+          workspace={workspace}
+          decisionCount={decisionCount}
+          topBoardDecisionLabel={topBoardDecisionLabel}
+          onOpenDecisions={() => setWorkspace("briefings")}
+          topbarAction={topbarAction}
+          isPaused={isPaused}
+          isOffline={isOffline}
+          onOpenPauseDialog={() => setPauseDialogOpen(true)}
+          onOpenPalette={() => setPaletteOpen(true)}
         />
-      </Dialog>
 
-      <Dialog
-        open={shortcutsOpen}
-        onOpenChange={setShortcutsOpen}
-        title="Keyboard shortcuts"
-        description="Navigate Sourdough cleanly without lifting your hands."
-      >
-        <dl className="sd-impact-dl">
-          <dt>⌘K / Ctrl+K</dt>
-          <dd>Open Command Palette</dd>
-          <dt>j / k</dt>
-          <dd>Move across briefings and decisions</dd>
-          <dt>Enter / a / r</dt>
-          <dd>Inspect diff, approve, or request changes on selected decision</dd>
-          <dt>Esc</dt>
-          <dd>Return from fullscreen view or close active sheet</dd>
-          <dt>?</dt>
-          <dd>Show this keyboard guide</dd>
-        </dl>
-      </Dialog>
+        {isFullscreen ? (
+          stageArea
+        ) : (
+          <div className="sd-body-layout">
+            <SidebarLayout
+              label="Sourdough navigation"
+              variant="flat"
+              collapse="rail"
+              width="212px"
+              compactAt={0}
+              collapsed={sidebarCollapsed}
+              onCollapsedChange={setSidebarCollapsed}
+              navigation={sidebarNavigation}
+            >
+              {stageArea}
+            </SidebarLayout>
+          </div>
+        )}
+      </div>
+
+      <ShellCommandPalette
+        paletteOpen={paletteOpen}
+        onPaletteOpenChange={setPaletteOpen}
+        shortcutsOpen={shortcutsOpen}
+        onShortcutsOpenChange={setShortcutsOpen}
+        appearance={appearance}
+        isPaused={isPaused}
+        sidebarCollapsed={sidebarCollapsed}
+        data={data}
+        appViewEntries={appViewEntries}
+        onToggleSidebar={toggleSidebar}
+        onDirectCeo={() => openDirectCeo()}
+        onNewInitiative={() => openWorkNew()}
+        onOpenCharter={() => openCharterAuthority()}
+        onConnectApp={openConnectApp}
+        onOpenPauseDialog={() => setPauseDialogOpen(true)}
+        onToggleAppearance={toggleAppearance}
+        onSelectWorkspace={setWorkspace}
+        onOpenEmployee={(id) => openEmployeeDesk(id)}
+        onOpenWork={(id) => openWorkDetail(id)}
+        onOpenFile={(path) => openRepoFile(path)}
+        onOpenAppView={openAppView}
+      />
 
       <ConsequenceConfirmDialog
         open={pauseDialogOpen}
@@ -800,9 +578,15 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         onConfirm={handleTogglePauseConfirmed}
       />
 
-      <DirectCeoSheet />
-      <ConnectAppSheet />
-      <EmployeeDeskSheet />
+      {gChordVisible && (
+        <div className="sd-chord-hud" role="status" aria-label="Navigation shortcuts">
+          <span className="sd-kbd-key">G</span>
+          <span className="sd-coord-cap">JUMP</span>
+          <span className="sd-muted-small">
+            d Desks · b Decisions · w Work · f Finance · r Repo · s System
+          </span>
+        </div>
+      )}
 
       {toasts.length > 0 && (
         <div className="sd-toast-host">

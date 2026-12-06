@@ -1,0 +1,626 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { AgentItem, LedgerAccountItem, WorkItem } from "../api/types";
+import {
+  deriveEmployeeSummary,
+  findOperatingCashAccount,
+  humanConfigHeading,
+  humanCron,
+  resolveAgentModelProfile,
+} from "../state/format";
+import { parseUnifiedDiff, summarizeDiff } from "../ui/DiffViewer";
+import { AgentGlyph } from "../ui/AgentGlyph";
+import { AgentRelay } from "../ui/AgentRelay";
+import { HoldToCommitButton } from "../ui/HoldToCommitButton";
+import { extractMarkdownToc, MarkdownRenderer } from "../ui/MarkdownRenderer";
+import { RollingNumber } from "../ui/RollingNumber";
+import { StringListInput } from "../ui/StringListInput";
+import { WorkFlowGraph } from "../ui/WorkFlowGraph";
+import {
+  buildCausalTrajectoryLayout,
+  deriveAgentConnections,
+  deriveWorkRelaySteps,
+} from "../state/graph";
+import { buildAgentDeskViewport } from "../workspaces/company/deskViewportModel";
+import type { CompanyDataState } from "../state/snapshotStore";
+
+const SAMPLE_AGENTS: AgentItem[] = [
+  {
+    agent_id: "ceo",
+    name: "Nilo",
+    role: "Executive Lead",
+    agent_dir: "agents/ceo",
+    mission: "Steer priorities",
+    adapter: "codex",
+    provider: "openai",
+    execution_profile_ref: "default",
+    status: "active",
+  },
+  {
+    agent_id: "finance",
+    name: "Elin",
+    role: "Finance & Treasury",
+    agent_dir: "agents/finance",
+    mission: "Ledger",
+    adapter: "codex",
+    provider: "openai",
+    execution_profile_ref: "default",
+    status: "active",
+  },
+  {
+    agent_id: "research",
+    name: "Gari",
+    role: "Research & Strategy",
+    agent_dir: "agents/research",
+    mission: "Research",
+    adapter: "codex",
+    provider: "openai",
+    execution_profile_ref: "default",
+    status: "active",
+  },
+];
+
+describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
+  it("parses non-zero minute interval crons and weekday schedules cleanly", () => {
+    expect(humanCron("22 */4 * * *")).toBe("Every 4h at :22");
+    expect(humanCron("0 */4 * * *")).toBe("Every 4h");
+    expect(humanCron("*/15 * * * *")).toBe("Every 15m");
+    expect(humanCron("0 9 * * 1-5")).toBe("Weekdays at 09:00");
+    expect(humanCron("30 * * * *")).toBe("Hourly at :30");
+  });
+
+  it("derives single-truth employee status including needs_input and bare-ID peer review counterpart", () => {
+    const workItems: WorkItem[] = [
+      {
+        work_id: "w-board",
+        title: "Publish Q1 Operating Plan",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "ceo",
+        reviewer_id: "board:owner",
+        version: 3,
+        links: ["branch:work/ceo/q1-operating-plan", "CHARTER.md", "docs/q1-operating-plan.md"],
+      },
+      {
+        work_id: "w-peer",
+        title: "Reconcile Monthly Compute",
+        status: "in_review",
+        priority: 2,
+        assignee_id: "finance",
+        reviewer_id: "ceo", // bare agent ID without "agent:" prefix
+        version: 1,
+      },
+      {
+        work_id: "w-elicit",
+        title: "Prioritize Q1 Market Sectors",
+        status: "needs_input",
+        priority: 1,
+        assignee_id: "research",
+        reviewer_id: "board:owner",
+        version: 1,
+        open_elicitations: [
+          {
+            entry_id: 10,
+            work_id: "w-elicit",
+            author_id: "agent:research",
+            kind: "elicitation",
+            reply_to_entry_id: null,
+            body: "Which sector first?",
+            mentions: [],
+            links: [],
+            meta: { target_id: "board:owner" },
+            created_at_ns: 1,
+          },
+        ],
+      },
+    ];
+
+    const nilo = deriveEmployeeSummary({
+      agent: SAMPLE_AGENTS[0],
+      allAgents: SAMPLE_AGENTS,
+      workItems,
+      shifts: [],
+      timers: [],
+      activePauses: [],
+    });
+    expect(nilo.statusLabel).toBe("Awaiting approval");
+    expect(nilo.statusTone).toBe("warning");
+    expect(nilo.artifactSummary).toBe("CHARTER.md, +1");
+
+    const elin = deriveEmployeeSummary({
+      agent: SAMPLE_AGENTS[1],
+      allAgents: SAMPLE_AGENTS,
+      workItems,
+      shifts: [],
+      timers: [],
+      activePauses: [],
+    });
+    expect(elin.statusLabel).toBe("In peer review");
+    expect(elin.counterpartId).toBe("ceo");
+
+    const gari = deriveEmployeeSummary({
+      agent: SAMPLE_AGENTS[2],
+      allAgents: SAMPLE_AGENTS,
+      workItems,
+      shifts: [],
+      timers: [
+        {
+          timer_id: "t-1",
+          agent_id: "research",
+          kind: "cron",
+          label: "Digest",
+          due_at_ns: Date.now() * 1_000_000 + 3_600_000_000_000,
+          cron_expr: "22 */4 * * *",
+          status: "active",
+        },
+      ],
+      activePauses: [],
+    });
+    expect(gari.statusLabel).toBe("Needs your input");
+    expect(gari.statusTone).toBe("warning");
+    expect(gari.focusTitle).toBe("Prioritize Q1 Market Sectors");
+  });
+
+  it("parses unified Git diffs into per-file sections with real Old/New line numbers", () => {
+    const raw = [
+      "diff --git a/CHARTER.md b/CHARTER.md",
+      "index 1111..2222 100644",
+      "--- a/CHARTER.md",
+      "+++ b/CHARTER.md",
+      "@@ -3,2 +3,4 @@",
+      " ## Mission",
+      "+1. Weekly close",
+      "+2. Research cadence",
+      " Operate cleanly.",
+      "diff --git a/docs/plan.md b/docs/plan.md",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/docs/plan.md",
+      "@@ -0,0 +1,2 @@",
+      "+# Plan",
+      "+Ship it",
+    ].join("\n");
+
+    const files = parseUnifiedDiff(raw);
+    expect(files).toHaveLength(2);
+    expect(files[0].displayPath).toBe("CHARTER.md");
+    expect(files[0].status).toBe("modified");
+    expect(files[0].lines[1]).toMatchObject({ kind: "ctx", oldNum: 3, newNum: 3 });
+    expect(files[0].lines[2]).toMatchObject({ kind: "add", oldNum: null, newNum: 4 });
+    expect(files[1].displayPath).toBe("docs/plan.md");
+    expect(files[1].status).toBe("added");
+    expect(summarizeDiff(raw)).toEqual({ files: 2, added: 4, removed: 0 });
+  });
+
+  it("renders GFM ordered lists, tables, task lists, and extracts TOC headings", () => {
+    const md = [
+      "# Company Charter",
+      "## Priorities",
+      "1. Automate weekly close",
+      "2. Ship customer memos",
+      "",
+      "| Metric | Target |",
+      "| --- | --- |",
+      "| Balance | `USD 267,080` |",
+    ].join("\n");
+
+    const toc = extractMarkdownToc(md);
+    expect(toc.map((h) => h.text)).toEqual(["Company Charter", "Priorities"]);
+
+    const { container } = render(<MarkdownRenderer content={md} />);
+    expect(container.querySelectorAll("ol li")).toHaveLength(2);
+    expect(container.querySelector("table")).not.toBeNull();
+    expect(screen.getByText("USD 267,080")).toBeInTheDocument();
+  });
+
+  it("humanizes Pydantic config section headings and matches both canonical and named cash accounts", () => {
+    expect(humanConfigHeading("CompanyConfig")).toBe("Company");
+    expect(humanConfigHeading("RepoConfig")).toBe("Repository");
+
+    const numericCash: LedgerAccountItem[] = [
+      {
+        account_id: "a1",
+        code: "1000",
+        name: "Operating Cash",
+        account_type: "asset",
+        currency: "USD",
+        minor_exponent: 6,
+        posted_debit_minor: 1000,
+        posted_credit_minor: 0,
+        pending_debit_minor: 0,
+        pending_credit_minor: 0,
+      },
+    ];
+    expect(findOperatingCashAccount(numericCash)?.account_id).toBe("a1");
+  });
+
+  it("adds and removes chips interactively in StringListInput", () => {
+    const onChange = vi.fn();
+    render(
+      <StringListInput
+        label="Admin Ids"
+        values={["board:owner"]}
+        onChange={onChange}
+      />,
+    );
+
+    const input = screen.getByLabelText("Admin Ids");
+    fireEvent.change(input, { target: { value: "board:audit" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith(["board:owner", "board:audit"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove board:owner" }));
+    expect(onChange).toHaveBeenCalledWith([]);
+  });
+
+  it("enforces async-aware hold interlock and resets cleanly on server error", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const rafQueue: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+
+    try {
+      const onCommit = vi.fn().mockRejectedValueOnce(new Error("409 merge conflict"));
+      render(
+        <HoldToCommitButton
+          label="Pause company"
+          tone="danger"
+          durationMs={1200}
+          onCommit={onCommit}
+        />,
+      );
+
+      const btn = screen.getByRole("button", { name: "Pause company" });
+
+      // Early release (< 1200ms) must NOT trigger onCommit
+      fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      now = 400;
+      act(() => {
+        rafQueue.shift()?.(now);
+      });
+      fireEvent.pointerUp(btn);
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(screen.getByText("Hold 1.2s to confirm")).toBeInTheDocument();
+
+      // Full 1200ms hold triggers onCommit and surfaces rejection instead of false success
+      fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      now = 1700;
+      await act(async () => {
+        rafQueue.shift()?.(now);
+        await Promise.resolve();
+      });
+      expect(onCommit).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("409 merge conflict")).toBeInTheDocument();
+      expect(btn).toHaveAttribute("data-state", "error");
+    } finally {
+      rafSpy.mockRestore();
+      nowSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders causal dependency DAG in WorkFlowGraph and highlights lineage on selection", () => {
+    const onOpenWork = vi.fn();
+    const graphItems: WorkItem[] = [
+      {
+        work_id: "w-root",
+        kind: "initiative",
+        title: "Q1 Operating Plan",
+        description: "",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "ceo",
+        reviewer_id: "board:owner",
+        version: 2,
+        created_at_ns: 1,
+        updated_at_ns: 1,
+      },
+      {
+        work_id: "w-child",
+        kind: "work",
+        title: "Compute Allocation",
+        description: "",
+        status: "in_progress",
+        priority: 2,
+        parent_id: "w-root",
+        assignee_id: "finance",
+        reviewer_id: "ceo",
+        version: 1,
+        created_at_ns: 2,
+        updated_at_ns: 2,
+      },
+      {
+        work_id: "w-unlinked",
+        kind: "work",
+        title: "Standalone Audit",
+        description: "",
+        status: "open",
+        priority: 3,
+        assignee_id: "research",
+        reviewer_id: null,
+        version: 1,
+        created_at_ns: 3,
+        updated_at_ns: 3,
+      },
+    ];
+
+    const { container } = render(
+      <WorkFlowGraph items={graphItems} agents={SAMPLE_AGENTS} onOpenWork={onOpenWork} />,
+    );
+
+    expect(container.querySelectorAll(".sd-flow-edge")).toHaveLength(1);
+    const childNode = screen.getByText("Compute Allocation").closest(".sd-flow-node")!;
+    const unlinkedNode = screen.getByText("Standalone Audit").closest(".sd-flow-node")!;
+
+    fireEvent.click(childNode);
+    expect(childNode).toHaveAttribute("data-selected", "true");
+    expect(unlinkedNode).toHaveAttribute("data-dimmed", "true");
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Open →" })[0]);
+    expect(onOpenWork).toHaveBeenCalled();
+  });
+
+  it("splits fractional currency decimals in RollingNumber", () => {
+    const { container } = render(<RollingNumber value="$267,080.00" splitDecimals />);
+    expect(container.textContent).toBe("$267,080.00");
+    expect(container.querySelector(".sd-currency-frac")?.textContent).toBe(".00");
+  });
+
+  it("derives typed AgentMesh connections across authority, peer_review, delegation, blocker, and escalation", () => {
+    const workItems: WorkItem[] = [
+      {
+        work_id: "w-1",
+        title: "Q1 Operating Plan",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "ceo",
+        reviewer_id: "board:owner",
+        version: 1,
+      },
+      {
+        work_id: "w-2",
+        title: "Compute Audit",
+        status: "in_review",
+        priority: 2,
+        parent_id: "w-1",
+        assignee_id: "finance",
+        reviewer_id: "ceo",
+        version: 1,
+      },
+      {
+        work_id: "w-3",
+        title: "Market Memo",
+        status: "blocked",
+        priority: 2,
+        assignee_id: "research",
+        reviewer_id: null,
+        blocked_by: ["w-2"],
+        version: 1,
+      },
+    ];
+
+    const graph = deriveAgentConnections(SAMPLE_AGENTS, workItems, []);
+
+    expect(graph.edges.some((c) => c.kind === "escalation" && c.from === "ceo" && c.to === "board")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "peer_review" && c.from === "finance" && c.to === "ceo")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "delegation" && c.from === "ceo" && c.to === "finance")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "blocker" && c.from === "finance" && c.to === "research")).toBe(true);
+    expect(graph.edges.some((c) => c.kind === "authority" && c.from === "ceo" && c.to === "research")).toBe(true);
+  });
+
+  it("lays out causal trajectories beyond 4 layers without arbitrary column capping", () => {
+    const deepChain: WorkItem[] = Array.from({ length: 6 }, (_, idx) => ({
+      work_id: `w-${idx}`,
+      title: `Stage ${idx + 1}`,
+      status: idx === 5 ? "in_progress" : "done",
+      priority: 2,
+      parent_id: idx > 0 ? `w-${idx - 1}` : null,
+      assignee_id: SAMPLE_AGENTS[idx % SAMPLE_AGENTS.length].agent_id,
+      reviewer_id: null,
+      version: 1,
+    }));
+
+    const layout = buildCausalTrajectoryLayout(deepChain);
+    expect(layout.nodes).toHaveLength(6);
+    expect(layout.edges).toHaveLength(5);
+    expect(layout.columnCount).toBe(6);
+    expect(Math.max(...layout.nodes.map((n) => n.col))).toBe(5);
+  });
+
+  it("renders naked AgentGlyph orbital arc only when working and emits relay click callbacks", () => {
+    const { container: workingContainer } = render(
+      <AgentGlyph agentId="ceo" agents={SAMPLE_AGENTS} state="working" size={40} />,
+    );
+    expect(workingContainer.querySelector(".yg-agent-glyph-orbit")).not.toBeNull();
+
+    const { container: readyContainer } = render(
+      <AgentGlyph agentId="ceo" agents={SAMPLE_AGENTS} state="ready" size={40} />,
+    );
+    expect(readyContainer.querySelector(".yg-agent-glyph-orbit")).toBeNull();
+
+    const onSelect = vi.fn();
+    const steps = deriveWorkRelaySteps({
+      work: {
+        work_id: "w-rel",
+        title: "Board Memo",
+        status: "in_review",
+        priority: 1,
+        assignee_id: "finance",
+        reviewer_id: "board:owner",
+        version: 1,
+      },
+      agents: SAMPLE_AGENTS,
+      allWork: [],
+      shifts: [],
+      activePauses: [],
+    });
+
+    const { container: relayContainer } = render(
+      <AgentRelay steps={steps} agents={SAMPLE_AGENTS} onSelectAgent={onSelect} />,
+    );
+    expect(relayContainer.querySelectorAll(".yg-relay-filament").length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole("button", { name: /Elin/i }));
+    expect(onSelect).toHaveBeenCalledWith("finance");
+  });
+
+  it("resolves distinct per-agent models and separates metered API vs subscription billing", () => {
+    const records = [
+      {
+        usage_id: "u1",
+        agent_id: "ceo",
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        billing_mode: "api_usage" as const,
+        input_tokens: 10000,
+        output_tokens: 2000,
+        cost_minor: 500_000,
+        recorded_at_ns: 100,
+      },
+      {
+        usage_id: "u2",
+        agent_id: "finance",
+        provider: "anthropic",
+        model: "claude-sonnet-4-6",
+        billing_mode: "subscription" as const,
+        input_tokens: 8000,
+        output_tokens: 1000,
+        cost_minor: 0,
+        recorded_at_ns: 200,
+      },
+    ];
+
+    const ceoProfile = resolveAgentModelProfile(SAMPLE_AGENTS[0], records);
+    expect(ceoProfile.displayLabel).toBe("gpt-6.2-sol");
+    expect(ceoProfile.provider).toBe("openai");
+    expect(ceoProfile.billingMode).toBe("api_usage");
+
+    const finProfile = resolveAgentModelProfile(SAMPLE_AGENTS[1], records);
+    expect(finProfile.displayLabel).toBe("claude-sonnet-4-6");
+    expect(finProfile.provider).toBe("anthropic");
+    expect(finProfile.billingMode).toBe("subscription");
+  });
+
+  it("derives deterministic 24h shift rhythm, finance KPIs, peer relays, and Board sign-off pip in buildAgentDeskViewport", () => {
+    const nowMs = Date.now();
+    const nowNs = nowMs * 1_000_000;
+    const data: CompanyDataState = {
+      status: {
+        instance_id: "acme",
+        agent_count: 3,
+        active_pauses: [],
+        repo_backend: "local",
+        repo_available: true,
+        repo_error: null,
+      },
+      overview: null,
+      digest: null,
+      agents: SAMPLE_AGENTS,
+      briefings: [],
+      briefingsNextCursor: null,
+      workItems: [
+        {
+          work_id: "w-1",
+          title: "Publish Q1 Plan",
+          status: "in_review",
+          priority: 1,
+          assignee_id: "ceo",
+          reviewer_id: "board:owner",
+          version: 1,
+          children: [
+            {
+              work_id: "w-2",
+              kind: "work",
+              title: "Ledger close",
+              status: "in_progress",
+              assignee_id: "finance",
+              outcome_status: "none",
+            },
+          ],
+        },
+        {
+          work_id: "w-2",
+          title: "Ledger close",
+          status: "in_progress",
+          priority: 2,
+          parent_id: "w-1",
+          assignee_id: "finance",
+          reviewer_id: "ceo",
+          version: 1,
+        },
+      ],
+      workNextCursor: null,
+      shifts: [
+        {
+          shift_id: "sh-1",
+          agent_id: "ceo",
+          fencing_token: 1,
+          status: "running",
+          error_code: null,
+          sandbox_id: "sbx-1",
+          repo_before_sha: null,
+          repo_after_sha: null,
+          started_at_ns: nowNs - 15 * 60 * 1e9,
+          finished_at_ns: null,
+        },
+      ],
+      shiftsNextCursor: null,
+      inboxItems: [],
+      policies: [],
+      policyBindings: [],
+      timers: [],
+      accounts: [
+        {
+          account_id: "a1",
+          code: "1000",
+          name: "Operating Cash",
+          account_type: "asset",
+          currency: "USD",
+          minor_exponent: 2,
+          posted_debit_minor: 2500000,
+          posted_credit_minor: 0,
+          pending_debit_minor: 0,
+          pending_credit_minor: 0,
+        },
+      ],
+      transactions: [],
+      txNextCursor: null,
+      trialBalance: null,
+      incomeStatement: null,
+      usageSummary: {
+        total_records: 1,
+        total_input_tokens: 10000,
+        total_output_tokens: 2000,
+        total_api_cost_minor: 450,
+      },
+      usageRecords: [],
+      connectors: [],
+      catalog: [],
+      outbox: [],
+      auditEntries: [],
+      auditNextCursor: null,
+      configSnapshot: null,
+      repoFiles: [{ path: "agents/ceo/AGENTS.md", kind: "file", size_bytes: 120 }],
+      repoCommits: [],
+      repoBranches: [],
+      pulseEvents: [],
+    };
+    const graph = deriveAgentConnections(data.agents, data.workItems, data.shifts);
+
+    const ceoVp = buildAgentDeskViewport({ agent: SAMPLE_AGENTS[0], data, connectionGraph: graph, nowMs });
+    expect(ceoVp.escalatedToBoard).toBe(true);
+    expect(ceoVp.shiftRhythm).toHaveLength(20);
+    expect(ceoVp.shiftRhythm[19]).toBe(2); // running shift lights up most recent bucket
+    expect(ceoVp.checklistItems[0].title).toBe("Ledger close");
+    expect(ceoVp.peerIds).not.toContain("board");
+    expect(ceoVp.relayPeers.some((p) => p.id === "finance")).toBe(true);
+
+    const finVp = buildAgentDeskViewport({ agent: SAMPLE_AGENTS[1], data, connectionGraph: graph, nowMs });
+    expect(finVp.mode).toBe("ledger");
+    expect(finVp.financeKpis[0].label).toBe("Operating cash");
+    expect(finVp.ledgerRows.length).toBeGreaterThan(0);
+  });
+});

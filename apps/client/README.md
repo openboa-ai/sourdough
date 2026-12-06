@@ -4,7 +4,7 @@ Domain-neutral presentation tier for supervising an autonomous Always-On Sourdou
 
 ## UI development with Yogurt
 
-This app uses `@openboa/yogurt` (`0.2.0-local.1`) shared components, tokens, and composition rules. Its [Yogurt configuration](yogurt.config.json) declares the web presentation surface.
+This app uses `@openboa/yogurt` (`0.3.0-local.1`) shared components, tokens, and composition rules. Its [Yogurt configuration](yogurt.config.json) declares the web presentation surface.
 
 ### Install the local UI SDK
 
