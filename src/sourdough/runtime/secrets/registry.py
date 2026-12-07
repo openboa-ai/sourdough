@@ -13,11 +13,14 @@ from sourdough.runtime.secrets.file import FileSecretStore
 from sourdough.runtime.secrets.keychain import KeychainSecretStore
 
 
-def create_secret_store(config: SecretsConfig) -> SecretStore:
+def create_secret_store(
+    config: SecretsConfig, *, data_dir: pathlib.Path | None = None
+) -> SecretStore:
     """Instantiate the configured SecretStore backend fail-closed."""
     match config.backend:
         case "file":
-            return FileSecretStore(pathlib.Path(config.secrets_dir))
+            write_dir = (data_dir / "secrets") if data_dir is not None else None
+            return FileSecretStore(pathlib.Path(config.secrets_dir), write_dir=write_dir)
         case "env":
             return EnvSecretStore(prefix=config.env_prefix)
         case "keychain":

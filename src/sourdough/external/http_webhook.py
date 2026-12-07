@@ -1,14 +1,21 @@
-"""Lean built-in HttpWebhookAdapter (zero REST DSL, shared raw-body HMAC & replay window)."""
+"""Lean built-in HttpWebhookAdapter (zero REST DSL, views, slack_v0 challenge & HMAC)."""
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel
 
-from sourdough.external.webhook_verify import WebhookPreset, header_get, verify_webhook_signature
+from sourdough.external.http_webhook_models import (
+    HttpViewConfig,
+    HttpWebhookConfig,
+    OutboundJsonAction,
+    append_query_params,
+    parse_reconcile_body,
+)
+from sourdough.external.webhook_verify import header_get, verify_webhook_signature
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,
@@ -24,97 +31,49 @@ from sourdough.foundation.contracts.connector import (
     NormalizedInboundEvent,
     OAuthConfig,
     RawWebhookRequest,
-    ReconcileConfirmedFailed,
-    ReconcileConfirmedSucceeded,
-    ReconcileNotFound,
     ReconcileOutcome,
     ReconcileStillPending,
     ReconcileUnsupported,
+    WebhookParseResult,
 )
 from sourdough.foundation.errors import (
     ExternalTransportError,
+    NotFoundError,
     UnauthorizedError,
     ValidationFailedError,
 )
 
 
-class OutboundJsonAction(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    url: str
-    method: Literal["GET", "POST"] = "POST"
-    summary: str = "Invoke configured HTTP JSON endpoint."
-    read_only: bool = False
-    input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
-
-
-class HttpWebhookConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    webhook_preset: WebhookPreset = "standard_webhooks"
-    signature_header: str = "x-signature-256"
-    timestamp_header: str = "x-timestamp"
-    replay_window_seconds: int = Field(default=300, ge=1, le=3600)
-    health_url: str | None = None
-    reconcile_url: str | None = None
-    outbound_actions: dict[str, OutboundJsonAction] = Field(default_factory=dict)
-
-
-_URL_SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
-
-
-def _encode_query_value(value: str) -> str:
-    return "".join(chr(b) if b in _URL_SAFE_BYTES else f"%{b:02X}" for b in value.encode("utf-8"))
-
-
-_CONFIRMED_SUCCESS_STATES = frozenset({"succeeded", "completed", "filled"})
-_CONFIRMED_FAILED_STATES = frozenset({"failed", "rejected", "canceled", "cancelled"})
-
-
-def _parse_reconcile_body(status_code: int, raw: bytes) -> ReconcileOutcome:
-    if status_code == 404:
-        return ReconcileNotFound()
-    # Non-404 4xx (e.g. 401/403/429), 5xx, or 202 Accepted mean lookup did not confirm terminal
-    # outcome of the original action; preserve unresolved state so reconcile can safely retry.
-    if status_code != 200 or not raw:
-        return ReconcileStillPending()
-    try:
-        body: Any = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError:
-        return ReconcileStillPending()
-    if not isinstance(body, dict):
-        return ReconcileStillPending()
-    state = str(body.get("status") or "").strip().lower()
-    if state == "not_found":
-        return ReconcileNotFound()
-    if state in _CONFIRMED_FAILED_STATES:
-        return ReconcileConfirmedFailed(message=str(body.get("error", "")))
-    if state in _CONFIRMED_SUCCESS_STATES:
-        ext_ref = body.get("external_ref") or body.get("order_id") or body.get("id")
-        return ReconcileConfirmedSucceeded(
-            data=body,
-            external_ref_id=str(ext_ref) if isinstance(ext_ref, str) and ext_ref else None,
-        )
-    return ReconcileStillPending()
-
-
 class HttpWebhookAdapter:
-    """Built-in stateless HttpWebhookAdapter strictly outside company/ (ADR-26, ADR-34)."""
+    """Built-in stateless HttpWebhookAdapter strictly outside company/ (ADR-26, REQ-CONN-04)."""
 
     adapter_type = "http_webhook"
     capabilities = ConnectorCapabilities(
         supports_outbound=True,
         supports_webhook_inbound=True,
+        supports_stream_inbound=True,
         supports_idempotency_key=True,
         supports_reconcile=True,
+        supports_views=True,
     )
 
     def config_schema(self) -> type[BaseModel]:
         return HttpWebhookConfig
 
-    def oauth_config(self) -> OAuthConfig | None:
-        return None
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None:
+        if not isinstance(config, HttpWebhookConfig):
+            return None
+        if not (config.oauth_authorize_url and config.oauth_token_url):
+            return None
+        return OAuthConfig(
+            authorize_url=config.oauth_authorize_url,
+            token_url=config.oauth_token_url,
+            scopes=tuple(config.oauth_scopes),
+            pkce_required=True,
+            client_id=config.oauth_client_id,
+        )
 
     def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]:
-        """Return deterministic config-declared actions for restart hydration (ADR-34)."""
         assert isinstance(config, HttpWebhookConfig)
         return [
             ConnectorActionSpec(
@@ -164,10 +123,15 @@ class HttpWebhookAdapter:
             auth.apply_outbound_headers(headers)
         if request.idempotency_key:
             headers["Idempotency-Key"] = request.idempotency_key
+        url = (
+            append_query_params(spec.url, request.args)
+            if spec.method == "GET" and request.args
+            else spec.url
+        )
         try:
             resp = await http.request(
                 spec.method,
-                spec.url,
+                url,
                 headers=headers,
                 json_body=dict(request.args) if spec.method == "POST" else None,
                 timeout_seconds=request.timeout_seconds,
@@ -200,8 +164,7 @@ class HttpWebhookAdapter:
             return ReconcileUnsupported(
                 reason="HttpWebhookAdapter requires reconcile_url to reconcile outbox records."
             )
-        sep = "&" if "?" in config.reconcile_url else "?"
-        url = f"{config.reconcile_url}{sep}idempotency_key={_encode_query_value(idempotency_key)}"
+        url = append_query_params(config.reconcile_url, {"idempotency_key": idempotency_key})
         headers: dict[str, str] = {"Accept": "application/json"}
         if auth is not None:
             auth.apply_outbound_headers(headers)
@@ -209,11 +172,11 @@ class HttpWebhookAdapter:
             resp = await http.request("GET", url, headers=headers, timeout_seconds=10.0)
         except TimeoutError, ExternalTransportError:
             return ReconcileStillPending()
-        return _parse_reconcile_body(resp.status_code, resp.body)
+        return parse_reconcile_body(resp.status_code, resp.body)
 
     async def parse_webhook(
         self, config: BaseModel, raw_request: RawWebhookRequest, *, webhook_auth: AuthContext | None
-    ) -> Sequence[NormalizedInboundEvent]:
+    ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult:
         assert isinstance(config, HttpWebhookConfig)
         if webhook_auth is None:
             raise UnauthorizedError("Webhook connector requires configured webhook_secret_ref.")
@@ -233,6 +196,10 @@ class HttpWebhookAdapter:
             raise ValidationFailedError("Webhook body is not valid UTF-8 JSON.") from exc
         if not isinstance(payload, dict):
             payload = {"value": payload}
+        if payload.get("type") == "url_verification" and isinstance(payload.get("challenge"), str):
+            return WebhookParseResult(
+                events=(), challenge_response={"challenge": payload["challenge"]}
+            )
         ev_type = str(
             payload.get("type")
             or header_get(raw_request.headers, "x-github-event")
@@ -242,14 +209,21 @@ class HttpWebhookAdapter:
             NormalizedInboundEvent(
                 event_type=ev_type.lower().replace(" ", "_"),
                 dedupe_key=dedupe_key,
-                resource_ref=str(payload.get("id", "")),
+                resource_ref=str(payload.get("id") or payload.get("event_id") or ""),
                 payload=payload,
                 occurred_at_ns=raw_request.received_at_ns,
             ),
         )
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]:
-        return ()
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
+        if not isinstance(config, HttpWebhookConfig):
+            return ()
+        return tuple(
+            ConnectorViewSpec(
+                view_id=vid, title=spec.title, layout=spec.layout, ttl_seconds=spec.ttl_seconds
+            )
+            for vid, spec in sorted(config.views.items())
+        )
 
     async def fetch_view(
         self,
@@ -260,5 +234,25 @@ class HttpWebhookAdapter:
         http: HttpClient,
         auth: AuthContext | None,
     ) -> Mapping[str, Any]:
-        del config, params, http, auth
-        raise ValidationFailedError(f"HttpWebhookAdapter has no view '{view_id}'.")
+        assert isinstance(config, HttpWebhookConfig)
+        spec = config.views.get(view_id)
+        if spec is None:
+            raise NotFoundError(f"HttpWebhookAdapter has no view '{view_id}'.")
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if auth is not None:
+            auth.apply_outbound_headers(headers)
+        resp = await http.request(
+            "GET", append_query_params(spec.url, params), headers=headers, timeout_seconds=15.0
+        )
+        if not (200 <= resp.status_code < 300):
+            raise ExternalTransportError(f"View '{view_id}' upstream HTTP {resp.status_code}.")
+        try:
+            parsed: Any = json.loads(resp.body.decode("utf-8")) if resp.body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ExternalTransportError(f"View '{view_id}' malformed JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValidationFailedError(f"View '{view_id}' response must be a JSON object.")
+        return parsed
+
+
+__all__ = ["HttpViewConfig", "HttpWebhookAdapter", "HttpWebhookConfig", "OutboundJsonAction"]

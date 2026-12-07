@@ -42,7 +42,7 @@ from sourdough.company import (
     build_core_action_catalog,
 )
 from sourdough.company.admin.board_overview import import_legacy_board_ack
-from sourdough.external import discover_connector_adapters
+from sourdough.external import discover_connector_adapters, discover_connector_presets
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
@@ -167,7 +167,11 @@ def build_control_plane(
         secrets=secrets,
         transport=events,
         adapters=discover_connector_adapters(),
-        hooks=ConnectorServiceHooks(audit=audit),
+        hooks=ConnectorServiceHooks(
+            audit=audit,
+            pause_guard=pause,
+            presets=discover_connector_presets(),
+        ),
     )
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
@@ -353,6 +357,7 @@ async def _close_event_transport(events: object) -> None:
 async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bool) -> None:
     logger = get_logger("sourdough.server")
     await runtime.event_hub.start()
+    await runtime.connectors.stream_manager.start()
     stop_event = asyncio.Event()
     loop_task = (
         asyncio.create_task(runtime.orchestrator.run(stop_event), name="sourdough-loop")
@@ -370,6 +375,10 @@ async def _serve_with_orchestrator(runtime: ControlPlaneRuntime, *, run_loop: bo
                 pass
             except Exception as exc:
                 logger.warning("orchestrator_stop_failed", error=str(exc))
+        try:
+            await runtime.connectors.stream_manager.stop()
+        except Exception as exc:
+            logger.warning("connector_stream_stop_failed", error=str(exc))
         try:
             await runtime.event_hub.stop()
         except Exception as exc:

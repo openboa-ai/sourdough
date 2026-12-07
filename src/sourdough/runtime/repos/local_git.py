@@ -18,6 +18,7 @@ from sourdough.foundation.contracts.repos import (
     RepoFileEntry,
     UpstreamAuth,
 )
+from sourdough.foundation.contracts.types import is_board_principal
 from sourdough.foundation.errors import (
     NotFoundError,
     PolicyDeniedError,
@@ -26,6 +27,10 @@ from sourdough.foundation.errors import (
 )
 from sourdough.runtime.repos.branches import list_git_branches
 from sourdough.runtime.repos.pre_receive import install_pre_receive_hook, touches_tier3_paths
+from sourdough.runtime.repos.protected_paths import (
+    PROTECTED_PATHS_CONFIG_FILE,
+    enforce_protected_paths_on_merge,
+)
 
 
 class LocalGitRepoStore:
@@ -167,17 +172,9 @@ class LocalGitRepoStore:
             return ()
         commits: list[RepoCommit] = []
         for line in res.stdout.decode("utf-8").splitlines():
-            parts = line.split("\x1f")
-            if len(parts) == 5:
-                commits.append(
-                    RepoCommit(
-                        sha=parts[0],
-                        author_name=parts[1],
-                        author_email=parts[2],
-                        timestamp_ns=int(parts[3]) * 1_000_000_000,
-                        subject=parts[4],
-                    )
-                )
+            p = line.split("\x1f")
+            if len(p) == 5:
+                commits.append(RepoCommit(p[0], p[1], p[2], int(p[3]) * 1_000_000_000, p[4]))
         return commits
 
     def diff(self, base_ref: str, head_ref: str, *, path: str = "") -> str:
@@ -227,12 +224,8 @@ class LocalGitRepoStore:
     def publish_change(self, request: PublishRequest) -> PublishResult:
         if not request.branch.startswith("work/"):
             raise ValidationFailedError(f"Branch '{request.branch}' must start with 'work/<id>/'.")
-        if (
-            self._git(
-                ["rev-parse", "--verify", f"refs/heads/{request.branch}"], check=False
-            ).returncode
-            != 0
-        ):
+        ref_ok = self._git(["rev-parse", "--verify", f"refs/heads/{request.branch}"], check=False)
+        if ref_ok.returncode != 0:
             raise NotFoundError(f"Feature branch '{request.branch}' does not exist.")
 
         changed_raw = self._git(
@@ -244,15 +237,18 @@ class LocalGitRepoStore:
 
         parts = request.branch.split("/")
         branch_owner = f"agent:{parts[1]}" if len(parts) >= 2 else ""
-        if (
-            request.mode == "merge"
-            and touches_tier3_paths(changed_files)
-            and request.actor_id == branch_owner
-        ):
-            raise PolicyDeniedError(
-                "Self-merge is prohibited on Tier 3 files (CHARTER.md, AGENTS.md, skills).",
-                hint="Request an independent reviewer or Board to run company.publish.",
+        if request.mode == "merge":
+            is_board = request.is_board_actor or is_board_principal(request.actor_id)
+            prot_ref = f"{self.default_branch}:{PROTECTED_PATHS_CONFIG_FILE}"
+            prot = self._git(["show", prot_ref], check=False)
+            enforce_protected_paths_on_merge(
+                changed_files, prot.stdout if prot.returncode == 0 else None, is_board=is_board
             )
+            if touches_tier3_paths(changed_files) and request.actor_id == branch_owner:
+                raise PolicyDeniedError(
+                    "Self-merge is prohibited on Tier 3 files (CHARTER.md, AGENTS.md, skills).",
+                    hint="Request an independent reviewer or Board to run company.publish.",
+                )
         if request.dry_run or request.mode == "propose":
             return PublishResult(
                 status="dry_run" if request.dry_run else "proposed",

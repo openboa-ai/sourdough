@@ -61,6 +61,7 @@ class PublishRequest:
     dry_run: bool = False
     complete_work: bool = False
     expected_work_version: int | None = None
+    is_board_actor: bool = False
 
 
 @dataclass(frozen=True, slots=True)

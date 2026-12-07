@@ -50,7 +50,7 @@
     },
     {
       "name": "specialist-contributor-policy",
-      "description": "Reusable least-privilege boundary for specialist individual contributors (zero hiring/policy/ledger mutations, ADR-40).",
+      "description": "Reusable least-privilege default grant for specialist individual contributors (zero hiring/policy/ledger mutations, ADR-40).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
@@ -63,8 +63,22 @@
       ]
     },
     {
+      "name": "specialist-contributor-boundary",
+      "description": "Reusable authority ceiling for specialist contributors permitting Board-granted connector actions (REQ-CONN-05).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "connector.*"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
       "name": "independent-reviewer-policy",
-      "description": "Reusable least-privilege boundary for independent reviewers and QA auditors (read telemetry + atomic publish review, zero hiring/policy/ledger mutations, ADR-40).",
+      "description": "Reusable least-privilege default grant for independent reviewers and QA auditors (read telemetry + atomic publish review, ADR-40).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
@@ -74,6 +88,23 @@
         {"effect": "allow", "action_pattern": "audit.list"},
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "agent.*"},
+        {"effect": "deny", "action_pattern": "policy.*"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "independent-reviewer-boundary",
+      "description": "Reusable authority ceiling for independent reviewers permitting Board-granted connector inspection (REQ-CONN-05).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "connector.*"},
         {"effect": "deny", "action_pattern": "agent.*"},
         {"effect": "deny", "action_pattern": "policy.*"},
         {"effect": "deny", "action_pattern": "ledger.post"}

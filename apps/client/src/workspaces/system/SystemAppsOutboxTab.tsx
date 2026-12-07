@@ -22,7 +22,8 @@ export function SystemAppsOutboxTab() {
   const handleStartOauth = async (name: string) => {
     if (!client) return;
     try {
-      const res = await client.startConnectorOauth(name);
+      const redirectUri = `${window.location.origin}/oauth/callback?connector=${encodeURIComponent(name)}`;
+      const res = await client.startConnectorOauth(name, redirectUri);
       await openExternalUrl(res.authorize_url);
       pushToast(`Opened OAuth authorization for '${name}'.`);
     } catch (err) {
@@ -158,7 +159,7 @@ export function SystemAppsOutboxTab() {
                           >
                             Configure
                           </Button>
-                          {cat?.oauth_config && (
+                          {(c.auth_kind === "oauth2" || cat?.oauth_config) && (
                             <Button
                               type="button"
                               emphasis="quiet"

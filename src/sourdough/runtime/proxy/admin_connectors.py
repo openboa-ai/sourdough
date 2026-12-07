@@ -1,4 +1,4 @@
-"""Admin Ingress (:8080) Connector lifecycle route handlers."""
+"""Admin Ingress (:8080) Connector lifecycle & write-only SecretStore route handlers."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from sourdough.runtime.proxy.admin import (
     problem_response,
 )
 from sourdough.runtime.proxy.body import dataclass_to_json_response, read_json_object
+
+
+def _truthy_flag(val: str | None) -> bool:
+    return (val or "").strip().lower() in {"1", "true", "yes"}
 
 
 async def handle_list_connector_catalog(request: Request, deps: AdminIngressDeps) -> JSONResponse:
@@ -50,8 +54,17 @@ async def handle_sync_connector(request: Request, deps: AdminIngressDeps) -> JSO
     try:
         name = str(request.path_params["name"])
         actor = extract_admin_actor(request, deps)
+        body = await read_json_object(request, allow_empty=True, label="Connector sync body")
+        preview = _truthy_flag(request.query_params.get("preview")) or bool(
+            body.get("preview", False)
+        )
+        approve = _truthy_flag(request.query_params.get("approve")) or bool(
+            body.get("approve", False)
+        )
         return dataclass_to_json_response(
-            await deps.connector_admin.sync_connector(name, actor_id=actor)
+            await deps.connector_admin.sync_connector(
+                name, actor_id=actor, preview=preview, approve=approve
+            )
         )
     except SourdoughError as exc:
         return problem_response(exc, request)
@@ -92,5 +105,38 @@ async def handle_reconcile_connector(request: Request, deps: AdminIngressDeps) -
             name, idempotency_key=body["idempotency_key"], actor_id=actor
         )
         return dataclass_to_json_response(res)
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_put_secret(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.connector_admin is None:
+        return problem_response(NotFoundError("Secret admin not enabled."), request)
+    try:
+        key = str(request.path_params["key"])
+        body = await read_json_object(request, label="Secret put body")
+        val = body.get("value")
+        if not isinstance(val, str) or not val:
+            raise ValidationFailedError("PUT /v1/admin/secrets/{key} requires non-empty 'value'.")
+        allow_ephemeral = bool(body.get("allow_ephemeral", False))
+        actor = extract_admin_actor(request, deps)
+        return dataclass_to_json_response(
+            await deps.connector_admin.put_secret(
+                key, val, allow_ephemeral=allow_ephemeral, actor_id=actor
+            )
+        )
+    except SourdoughError as exc:
+        return problem_response(exc, request)
+
+
+async def handle_delete_secret(request: Request, deps: AdminIngressDeps) -> JSONResponse:
+    if deps.connector_admin is None:
+        return problem_response(NotFoundError("Secret admin not enabled."), request)
+    try:
+        key = str(request.path_params["key"])
+        actor = extract_admin_actor(request, deps)
+        return dataclass_to_json_response(
+            await deps.connector_admin.delete_secret(key, actor_id=actor)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)

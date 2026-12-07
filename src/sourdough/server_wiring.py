@@ -153,7 +153,7 @@ def init_ports(
     )
     db_url = os.environ.get("DATABASE_URL")
     state = SqlStateStore(db_url) if db_url else SqlStateStore.from_data_dir(data_dir)
-    secrets = create_secret_store(cfg.secrets)
+    secrets = create_secret_store(cfg.secrets, data_dir=data_dir)
     repo = create_repo_store(cfg.repo, data_dir=data_dir, secret_store=secrets)
     sandbox = sandbox_override or create_sandbox_runtime(
         cfg.sandbox, require_available=require_sandbox_available

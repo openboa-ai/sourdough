@@ -69,13 +69,11 @@ async def handle_healthz(request: Request, deps: AdminIngressDeps) -> JSONRespon
     del request
     return dataclass_to_json_response(await deps.admin.health())
 
-
 async def handle_status(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
         return dataclass_to_json_response(await deps.admin.status())
     except SourdoughError as exc:
         return problem_response(exc, request)
-
 
 async def handle_get_config(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
@@ -241,6 +239,8 @@ async def handle_webhook(request: Request, deps: AdminIngressDeps) -> JSONRespon
             raw_body=raw_body,
             received_at_ns=deps.clock.now_ns(),
         )
+        if res.challenge_response is not None:
+            return JSONResponse(dict(res.challenge_response), status_code=200)
         return JSONResponse(
             {"accepted": res.accepted_events, "deduplicated": res.deduplicated_events},
             status_code=202,

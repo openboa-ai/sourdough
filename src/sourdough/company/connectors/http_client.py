@@ -6,7 +6,7 @@ import asyncio
 import fnmatch
 import ipaddress
 import socket
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -49,8 +49,17 @@ class SsrfPolicy:
     max_response_bytes: int = 256 * 1024
 
 
+class ActionPolicyOverride(BaseModel):
+    """OS-owned per-action read-only / outbox override (takes precedence over upstream hints)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    read_only: StrictBool | None = None
+    outbox_required: StrictBool | None = None
+
+
 class ConnectorCallPolicyConfig(BaseModel):
-    """Strict validated schema for connector call_policy JSON (REQ-REF-07)."""
+    """Strict validated schema for connector call_policy JSON (REQ-REF-07, REQ-CONN-03)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -59,6 +68,7 @@ class ConnectorCallPolicyConfig(BaseModel):
     allow_private_ips: StrictBool = False
     allow_redirects: StrictBool = False
     max_response_bytes: StrictInt = Field(default=256 * 1024, gt=0, le=10 * 1024 * 1024)
+    action_policies: dict[str, ActionPolicyOverride] = Field(default_factory=dict)
 
     def to_ssrf_policy(self) -> SsrfPolicy:
         return SsrfPolicy(
@@ -128,7 +138,10 @@ def validate_and_pin_target(
             f"Host '{host}' is not in connector allowed_hosts ({list(policy.allowed_hosts)})."
         )
     port = parsed.port or (443 if scheme == "https" else 80)
-    resolved_ips = list(resolver(host, port))
+    try:
+        resolved_ips = list(resolver(host, port))
+    except OSError as exc:
+        raise ExternalTransportError(f"DNS resolution failed for host '{host}': {exc}") from exc
     if not resolved_ips:
         raise PolicyDeniedError(f"DNS resolution returned no addresses for '{host}'.")
     if not policy.allow_private_ips:
@@ -154,6 +167,35 @@ async def _read_capped_stream(resp: httpx.Response, max_bytes: int) -> bytes:
         if len(buf) >= max_bytes:
             break
     return bytes(buf)
+
+
+async def _iter_sse_frames(
+    resp: httpx.Response, *, max_bytes: int
+) -> AsyncIterator[tuple[str | None, str, str]]:
+    ev_id: str | None = None
+    ev_name = "message"
+    data_lines: list[str] = []
+    buf_size = 0
+    async for raw_line in resp.aiter_lines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            if data_lines:
+                yield ev_id, ev_name, "\n".join(data_lines)
+                ev_id, ev_name, data_lines, buf_size = None, "message", [], 0
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("id:"):
+            ev_id = line[3:].strip()
+        elif line.startswith("event:"):
+            ev_name = line[6:].strip() or "message"
+        elif line.startswith("data:"):
+            chunk = line[5:].lstrip()
+            buf_size += len(chunk)
+            if buf_size <= max_bytes:
+                data_lines.append(chunk)
+    if data_lines:
+        yield ev_id, ev_name, "\n".join(data_lines)
 
 
 def _pinned_request_target(
@@ -182,6 +224,14 @@ class PinnedSsrfHttpClient:
         self._policy = policy
         self._resolver: DnsResolver = resolver or _default_resolve
         self._transport = transport
+
+    @property
+    def policy(self) -> SsrfPolicy:
+        return self._policy
+
+    @property
+    def resolver(self) -> DnsResolver:
+        return self._resolver
 
     async def request(
         self,
@@ -242,3 +292,41 @@ class PinnedSsrfHttpClient:
         except httpx.TransportError as exc:
             raise ExternalTransportError(f"Connector HTTP transport error: {exc}") from exc
         return HttpResponse(status_code=status_code, headers=resp_headers, body=body)
+
+    async def stream_sse(
+        self,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        timeout_seconds: float = 60.0,
+    ) -> AsyncIterator[tuple[str | None, str, str]]:
+        """Stream bounded Server-Sent Events via SSRF-pinned GET -> (event_id, event_type, data)."""
+        scheme, host, port, pinned_ip = await asyncio.to_thread(
+            validate_and_pin_target, url, self._policy, resolver=self._resolver
+        )
+        req_headers = {"Accept": "text/event-stream", **dict(headers or {})}
+        target_url, extensions = (
+            _pinned_request_target(
+                url,
+                scheme=scheme,
+                host=host,
+                port=port,
+                pinned_ip=pinned_ip,
+                req_headers=req_headers,
+            )
+            if self._transport is None
+            else (url, {})
+        )
+        timeout = httpx.Timeout(timeout_seconds, read=None)
+        async with (
+            httpx.AsyncClient(
+                transport=self._transport, follow_redirects=False, timeout=timeout
+            ) as client,
+            client.stream(
+                "GET", target_url, headers=req_headers, extensions=extensions or None
+            ) as resp,
+        ):
+            if not (200 <= resp.status_code < 300):
+                raise ExternalTransportError(f"SSE stream returned HTTP {resp.status_code}.")
+            async for frame in _iter_sse_frames(resp, max_bytes=self._policy.max_response_bytes):
+                yield frame

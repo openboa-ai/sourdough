@@ -1,8 +1,7 @@
-"""ConnectorService: registration, sync, SSRF dispatch, Outbox, Webhooks & Views."""
+"""ConnectorService: registration, sync, SSRF dispatch, OAuth refresh, Streams & Views."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -11,20 +10,21 @@ from typing import Any
 import httpx
 from pydantic import BaseModel
 
-from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.company.audit import AuditService
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.company.connectors.catalog import (
-    build_patched_connector_record,
-    connector_action_descriptor,
-    connector_list_descriptor,
+    build_all_connector_descriptors,
     describe_adapter_catalog,
     describe_adapter_views,
-    validate_adapter_config,
+    describe_preset_catalog,
+    deserialize_action_specs,
+    format_connector_list_payload,
+    resolve_connector_action_spec,
 )
 from sourdough.company.connectors.http_client import (
+    ConnectorCallPolicyConfig,
     DnsResolver,
     PinnedSsrfHttpClient,
-    SsrfPolicy,
     parse_call_policy,
 )
 from sourdough.company.connectors.ingress import (
@@ -35,7 +35,9 @@ from sourdough.company.connectors.ingress import (
     fetch_connector_view,
     invoke_read_only_action,
     is_read_only_action,
+    publish_normalized_inbound_event,
 )
+from sourdough.company.connectors.oauth_tokens import OAuthTokenManager
 from sourdough.company.connectors.outbox import (
     OutboxCallTarget,
     OutboxDispatchDeps,
@@ -43,67 +45,64 @@ from sourdough.company.connectors.outbox import (
     invoke_via_outbox,
     reconcile_outbox_record,
 )
+from sourdough.company.connectors.stream_runner import (
+    ConnectorStreamManager,
+    StreamManagerDeps,
+)
+from sourdough.company.connectors.sync_ops import (
+    ConnectorSyncContext,
+    DriftAuditDeps,
+    RegisterConnectorInput,
+    SyncResult,
+    persist_patched_connector,
+    persist_registered_connector,
+    record_schema_drift_event,
+    run_connector_sync,
+)
 from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
     ConnectorActionSpec,
     ConnectorAdapter,
+    ConnectorPresetManifest,
     HealthStatus,
+    NormalizedInboundEvent,
+    OAuthConfig,
     RawWebhookRequest,
 )
-from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
+from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
     ActionDescriptor,
+    PauseGuard,
     WebhookDispatchResult,
 )
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.state import StateStore
-from sourdough.foundation.contracts.state_models import (
-    ConnectorAuthKind,
-    ConnectorEnv,
-    ConnectorInboundMode,
-    ConnectorRecord,
-)
+from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import (
-    NotFoundError,
-    SchemaDriftError,
-)
-
-
-@dataclass(frozen=True, slots=True)
-class RegisterConnectorInput:
-    """Configuration for registering or updating a named external connector."""
-
-    name: str
-    adapter_type: str
-    environment: ConnectorEnv
-    config: Mapping[str, Any]
-    auth_kind: ConnectorAuthKind = "none"
-    inbound_mode: ConnectorInboundMode = "none"
-    secret_ref: str | None = None
-    webhook_secret_ref: str | None = None
-    call_policy: Mapping[str, Any] | None = None
+from sourdough.foundation.errors import NotFoundError
 
 
 @dataclass(frozen=True, slots=True)
 class ConnectorServiceHooks:
-    """Optional hooks for testing, audit, DNS resolution, and custom HTTP transport."""
+    """Optional hooks for testing, audit, pause, DNS resolution, presets & HTTP transport."""
 
     audit: AuditService | None = None
     clock: Clock | None = None
     ids: IdGenerator | None = None
     dns_resolver: DnsResolver | None = None
     http_transport: httpx.AsyncBaseTransport | None = None
+    pause_guard: PauseGuard | None = None
+    presets: Sequence[ConnectorPresetManifest] = ()
 
 
-def _ssrf_policy_from_record(rec: ConnectorRecord) -> SsrfPolicy:
+def _call_policy_from_record(rec: ConnectorRecord) -> ConnectorCallPolicyConfig:
     raw = json.loads(rec.call_policy_json) if rec.call_policy_json else {}
-    return parse_call_policy(raw).to_ssrf_policy()
+    return parse_call_policy(raw)
 
 
 class ConnectorService:
-    """Plane 1 connector lifecycle, SSRF HttpClient, Outbox, Webhooks & Read-Through views."""
+    """Plane 1 connector lifecycle, SSRF HttpClient, Outbox, OAuth, Streams & Views."""
 
     def __init__(
         self,
@@ -119,14 +118,44 @@ class ConnectorService:
         self._secrets = secrets
         self._transport = transport
         self._adapters = dict(adapters)
+        self._presets = tuple(h.presets)
         self._audit = h.audit
+        self._pause_guard = h.pause_guard
         self._clock: Clock = h.clock or SystemClock()
         self._ids: IdGenerator = h.ids or UuidIdGenerator()
         self._resolver = h.dns_resolver
         self._http_transport = h.http_transport
         self._view_cache = BoundedViewCache(clock=self._clock)
+        self._oauth_tokens = OAuthTokenManager(self._secrets, clock=self._clock)
         self._cached_actions: dict[str, list[ConnectorActionSpec]] = {}
         self._inflight_outbox_ids: set[str] = set()
+        self._stream_manager = ConnectorStreamManager(
+            StreamManagerDeps(
+                list_connectors=lambda: list(self.list_connectors()),
+                build_http=self._build_http,
+                build_auth_headers=self._build_stream_auth_headers,
+                secrets=self._secrets,
+                on_event=self._publish_stream_event,
+                pause_guard=self._pause_guard,
+                clock=self._clock,
+            )
+        )
+
+    @property
+    def secret_store(self) -> SecretStore:
+        return self._secrets
+
+    @property
+    def stream_manager(self) -> ConnectorStreamManager:
+        return self._stream_manager
+
+    def stream_status(self, name: str) -> str | None:
+        return self._stream_manager.get_status(name)
+
+    def secret_presence(self, rec: ConnectorRecord) -> tuple[bool, bool]:
+        sec_ok = bool(rec.secret_ref and self._secrets.has_secret(rec.secret_ref))
+        wh_ok = bool(rec.webhook_secret_ref and self._secrets.has_secret(rec.webhook_secret_ref))
+        return sec_ok, wh_ok
 
     def _adapter_for(self, adapter_type: str) -> ConnectorAdapter:
         adapter = self._adapters.get(adapter_type)
@@ -138,12 +167,32 @@ class ConnectorService:
         raw = json.loads(rec.config_json) if rec.config_json else {}
         return adapter.config_schema().model_validate(raw)
 
+    def _adapter_oauth_config(
+        self, adapter: ConnectorAdapter, cfg: BaseModel
+    ) -> OAuthConfig | None:
+        try:
+            return adapter.oauth_config(cfg)
+        except TypeError:
+            return adapter.oauth_config()
+
     def _build_http(self, rec: ConnectorRecord) -> PinnedSsrfHttpClient:
         return PinnedSsrfHttpClient(
-            _ssrf_policy_from_record(rec),
+            _call_policy_from_record(rec).to_ssrf_policy(),
             resolver=self._resolver,
             transport=self._http_transport,
         )
+
+    def build_http_client(self, name: str) -> PinnedSsrfHttpClient:
+        return self._build_http(self.get_connector(name))
+
+    def resolve_oauth_config(self, name: str) -> OAuthConfig | None:
+        _rec, adapter, cfg = self._resolve_target(name)
+        return self._adapter_oauth_config(adapter, cfg)
+
+    def extract_discovery_url(self, name: str) -> str | None:
+        raw = json.loads(self.get_connector(name).config_json or "{}")
+        url = raw.get("server_url") or raw.get("health_url")
+        return str(url).strip() if isinstance(url, str) and url.strip() else None
 
     def _build_auth(self, rec: ConnectorRecord) -> SecretStoreAuthContext | None:
         if rec.auth_kind == "none" and not rec.secret_ref:
@@ -152,75 +201,79 @@ class ConnectorService:
             auth_kind=rec.auth_kind, secret_store=self._secrets, secret_ref=rec.secret_ref
         )
 
+    async def _prepare_http_and_auth(
+        self, rec: ConnectorRecord, adapter: ConnectorAdapter, cfg: BaseModel
+    ) -> tuple[PinnedSsrfHttpClient, SecretStoreAuthContext | None]:
+        http = self._build_http(rec)
+        if rec.auth_kind == "oauth2" and rec.secret_ref:
+            await self._oauth_tokens.ensure_fresh_token(
+                secret_ref=rec.secret_ref,
+                oauth=self._adapter_oauth_config(adapter, cfg),
+                http=http,
+            )
+        return http, self._build_auth(rec)
+
+    async def _build_stream_auth_headers(self, rec: ConnectorRecord) -> dict[str, str]:
+        adapter = self._adapter_for(rec.adapter_type)
+        cfg = self._parse_config(rec, adapter)
+        _http, auth = await self._prepare_http_and_auth(rec, adapter, cfg)
+        headers: dict[str, str] = {"Mcp-Protocol-Version": "2025-06-18"}
+        if auth is not None:
+            auth.apply_outbound_headers(headers)
+        return headers
+
+    async def _publish_stream_event(
+        self, rec: ConnectorRecord, ev: NormalizedInboundEvent
+    ) -> bool:
+        deps = WebhookIngressDeps(
+            secrets=self._secrets,
+            transport=self._transport,
+            ids=self._ids,
+            pause_guard=self._pause_guard,
+        )
+        return await publish_normalized_inbound_event(
+            rec, ev, deps=deps, fallback_ns=self._clock.now_ns(), dedupe_prefix="stream"
+        )
+
     def register_connector(self, req: RegisterConnectorInput) -> ConnectorRecord:
         adapter = self._adapter_for(req.adapter_type)
-        cfg_json = validate_adapter_config(adapter, req.config)
-        pol_json = parse_call_policy(req.call_policy).model_dump_json()
-        now_ns = self._clock.now_ns()
-        with self._state.begin_write() as uow:
-            existing = uow.connectors.get_connector(req.name)
-            rec = ConnectorRecord(
-                connector_id=existing.connector_id if existing else self._ids.new_id("conn"),
-                name=req.name,
-                adapter_type=req.adapter_type,
-                environment=req.environment,
-                config_json=cfg_json,
-                auth_kind=req.auth_kind,
-                inbound_mode=req.inbound_mode,
-                call_policy_json=pol_json,
-                status="active",
-                created_at_ns=existing.created_at_ns if existing else now_ns,
-                updated_at_ns=now_ns,
-                secret_ref=req.secret_ref,
-                webhook_secret_ref=req.webhook_secret_ref,
-            )
-            uow.connectors.upsert_connector(rec)
-            uow.commit()
+        rec = persist_registered_connector(
+            self._state, req, adapter=adapter, ids=self._ids, now_ns=self._clock.now_ns()
+        )
         self._cached_actions.pop(req.name, None)
         self._view_cache.invalidate(req.name)
+        self._stream_manager.reconcile()
         return rec
 
     def patch_connector(
-        self,
-        name: str,
-        payload: Mapping[str, Any],
-        *,
-        actor_id: str | None = None,
+        self, name: str, payload: Mapping[str, Any], *, actor_id: str | None = None
     ) -> ConnectorRecord:
-        """Atomically validate, update & audit a connector record inside a single UnitOfWork."""
-        now_ns = self._clock.now_ns()
-        with self._state.begin_write() as uow:
-            existing = uow.connectors.get_connector(name)
-            if existing is None:
-                raise NotFoundError(f"Connector '{name}' not found.")
-            adapter = self._adapter_for(existing.adapter_type)
-            updated = build_patched_connector_record(
-                existing, payload, adapter=adapter, now_ns=now_ns
-            )
-            uow.connectors.upsert_connector(updated)
-            if self._audit is not None and actor_id is not None:
-                self._audit.record_in_uow(
-                    uow,
-                    AuditEventInput(
-                        actor_id=actor_id,
-                        action="connector.patch",
-                        resource=f"connector:{name}",
-                        outcome="allowed",
-                        reason_code="connector_updated",
-                        metadata={"fields": sorted(str(k) for k in payload)},
-                    ),
-                    now_ns=now_ns,
-                )
-            uow.commit()
+        updated = persist_patched_connector(
+            self._state,
+            name,
+            payload,
+            adapter_lookup=self._adapter_for,
+            now_ns=self._clock.now_ns(),
+            audit_actor=(self._audit, actor_id),
+        )
         self._cached_actions.pop(name, None)
         self._view_cache.invalidate(name)
+        self._stream_manager.reconcile()
         return updated
 
     def list_catalog(self) -> list[dict[str, Any]]:
         return describe_adapter_catalog(self._adapters)
 
-    def list_connector_views(self, adapter_type: str) -> list[dict[str, str]]:
-        adapter = self._adapters.get(adapter_type)
+    def list_presets(self) -> list[dict[str, Any]]:
+        return describe_preset_catalog(self._presets)
+
+    def list_connector_views(self, target: ConnectorRecord | str) -> list[dict[str, str]]:
+        if isinstance(target, ConnectorRecord):
+            adapter = self._adapters.get(target.adapter_type)
+            if adapter is None:
+                return []
+            return describe_adapter_views(adapter, self._parse_config(target, adapter))
+        adapter = self._adapters.get(target)
         return describe_adapter_views(adapter) if adapter is not None else []
 
     def list_connectors(self) -> Sequence[ConnectorRecord]:
@@ -236,132 +289,129 @@ class ConnectorService:
 
     def delete_connector(self, name: str) -> bool:
         self._cached_actions.pop(name, None)
+        self._view_cache.invalidate(name)
         with self._state.begin_write() as uow:
             removed = uow.connectors.delete_connector(name)
             uow.commit()
-            return removed
+        self._stream_manager.reconcile()
+        return removed
 
-    async def test_connector(self, name: str) -> HealthStatus:
+    def _resolve_target(self, name: str) -> tuple[ConnectorRecord, ConnectorAdapter, BaseModel]:
         rec = self.get_connector(name)
         adapter = self._adapter_for(rec.adapter_type)
-        cfg = self._parse_config(rec, adapter)
-        return await adapter.health_check(
-            cfg, http=self._build_http(rec), auth=self._build_auth(rec)
-        )
+        return rec, adapter, self._parse_config(rec, adapter)
+
+    async def test_connector(self, name: str) -> HealthStatus:
+        t = await self._prepare_target(name)
+        return await t.adapter.health_check(t.cfg, http=t.http, auth=t.auth)
 
     async def _record_schema_drift(self, rec: ConnectorRecord, actor_id: str, detail: str) -> None:
-        now_ns = self._clock.now_ns()
-        if self._audit is not None:
-            self._audit.record(
-                AuditEventInput(
-                    actor_id=actor_id,
-                    action=f"connector.{rec.name}.sync",
-                    resource=f"connector:{rec.name}",
-                    outcome="denied",
-                    reason_code="schema_drift",
-                    metadata={"detail": detail},
-                )
-            )
-        digest = hashlib.sha256(detail.encode()).hexdigest()[:16]
-        await self._transport.publish(
-            EventEnvelope(
-                event_id=self._ids.new_id("ev"),
-                topic=f"connector.{rec.name}.schema_drift",
-                source=f"connector.{rec.name}",
-                actor_id="system",
-                resource_ref=f"connector:{rec.name}",
-                dedupe_key=f"schema-drift:{rec.name}:{digest}",
-                occurred_at_ns=now_ns,
-                payload={"connector": rec.name, "detail": detail},
-            )
+        await record_schema_drift_event(
+            rec,
+            actor_id=actor_id,
+            detail=detail,
+            deps=DriftAuditDeps(
+                now_ns=self._clock.now_ns(),
+                ids=self._ids,
+                transport=self._transport,
+                audit=self._audit,
+            ),
         )
+
+    async def sync_actions_with_pins(
+        self,
+        name: str,
+        *,
+        actor_id: str = "board:owner",
+        preview: bool = False,
+        approve: bool = False,
+    ) -> SyncResult:
+        t = await self._prepare_target(name)
+        res = await run_connector_sync(
+            ConnectorSyncContext(
+                rec=t.rec,
+                adapter=t.adapter,
+                cfg=t.cfg,
+                http=t.http,
+                auth=t.auth,
+                state=self._state,
+                now_ns=self._clock.now_ns(),
+                actor_id=actor_id,
+                audit=self._audit,
+                on_schema_drift=self._record_schema_drift,
+            ),
+            preview=preview,
+            approve=approve,
+        )
+        if not preview or approve:
+            self._cached_actions[name] = list(res.actions)
+        return res
 
     async def sync_actions(
         self, name: str, *, actor_id: str = "board:owner"
     ) -> list[ConnectorActionSpec]:
-        """Discover and verify connector actions; fail closed & audit on schema_drift."""
-        rec = self.get_connector(name)
-        adapter = self._adapter_for(rec.adapter_type)
-        cfg = self._parse_config(rec, adapter)
-        try:
-            specs = list(
-                await adapter.list_actions(
-                    cfg, http=self._build_http(rec), auth=self._build_auth(rec)
-                )
-            )
-        except SchemaDriftError as exc:
-            await self._record_schema_drift(rec, actor_id, exc.message)
-            raise
-        self._cached_actions[name] = specs
-        return specs
+        return (await self.sync_actions_with_pins(name, actor_id=actor_id)).actions
 
     def _hydrate_static_actions(self, rec: ConnectorRecord) -> Sequence[ConnectorActionSpec]:
         cached = self._cached_actions.get(rec.name)
         if cached is not None:
             return cached
+        persisted = deserialize_action_specs(rec.cached_actions_json)
+        if persisted:
+            self._cached_actions[rec.name] = persisted
+            return persisted
         adapter = self._adapters.get(rec.adapter_type)
         static_fn = getattr(adapter, "static_actions", None)
         if adapter is None or not callable(static_fn):
             return ()
-        cfg = self._parse_config(rec, adapter)
-        specs = list(static_fn(cfg))
+        specs = list(static_fn(self._parse_config(rec, adapter)))
         self._cached_actions[rec.name] = specs
         return specs
 
+    def list_action_names(self, rec: ConnectorRecord) -> tuple[str, ...]:
+        return tuple(f"connector.{rec.name}.{s.name}" for s in self._hydrate_static_actions(rec))
+
     def list_connector_descriptors(self) -> Sequence[ActionDescriptor]:
-        descs: list[ActionDescriptor] = [connector_list_descriptor()]
-        for rec in self.list_connectors():
-            if rec.status != "active":
-                continue
-            descs.extend(
-                connector_action_descriptor(rec.name, spec)
-                for spec in self._hydrate_static_actions(rec)
-            )
-        return descs
+        return build_all_connector_descriptors(
+            self.list_connectors(), hydrate_actions=self._hydrate_static_actions
+        )
 
     def resolve_connector_action(
         self, action: str
     ) -> tuple[ActionDescriptor, str, Mapping[str, Any]] | None:
-        if action == "connector.list":
-            return connector_list_descriptor(), "connector:*", {}
-        if not action.startswith("connector."):
-            return None
-        parts = action.split(".", 2)
-        if len(parts) != 3:
-            return None
-        _, conn_name, act_name = parts
-        with self._state.begin_read() as ro:
-            rec = ro.connectors.get_connector(conn_name)
-        if rec is None or rec.status != "active":
-            return None
-        spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
-        if spec is None:
-            return None
-        return (
-            connector_action_descriptor(rec.name, spec),
-            f"connector:{rec.name}",
-            {"env": rec.environment},
+        return resolve_connector_action_spec(
+            self.list_connectors(), hydrate_actions=self._hydrate_static_actions, action=action
         )
+
+    def _outbox_target(self, target: ConnectorHttpTarget, act_name: str) -> OutboxCallTarget:
+        return OutboxCallTarget(
+            rec=target.rec,
+            adapter=target.adapter,
+            cfg=target.cfg,
+            http=target.http,
+            auth=target.auth,
+            act_name=act_name,
+            in_flight_ids=self._inflight_outbox_ids,
+        )
+
+    async def _prepare_target(self, name: str) -> ConnectorHttpTarget:
+        rec, adapter, cfg = self._resolve_target(name)
+        http, auth = await self._prepare_http_and_auth(rec, adapter, cfg)
+        return ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth)
 
     async def invoke_connector_action(self, request: ActionCallRequest) -> Mapping[str, Any]:
         if request.action == "connector.list":
-            return {
-                "connectors": [
-                    {
-                        "name": c.name,
-                        "adapter_type": c.adapter_type,
-                        "environment": c.environment,
-                        "status": c.status,
-                    }
-                    for c in self.list_connectors()
-                ]
-            }
+            return format_connector_list_payload(self.list_connectors())
         _, conn_name, act_name = request.action.split(".", 2)
-        rec = self.get_connector(conn_name)
-        adapter = self._adapter_for(rec.adapter_type)
-        cfg = self._parse_config(rec, adapter)
+        rec, adapter, cfg = self._resolve_target(conn_name)
         spec = next((s for s in self._hydrate_static_actions(rec) if s.name == act_name), None)
-        read_only = is_read_only_action(spec, connector_name=conn_name, action_name=act_name)
+        read_only = is_read_only_action(
+            spec,
+            connector_name=conn_name,
+            action_name=act_name,
+            adapter_type=rec.adapter_type,
+            call_policy=_call_policy_from_record(rec),
+        )
         if request.dry_run:
             return {
                 "dry_run": True,
@@ -369,59 +419,31 @@ class ConnectorService:
                 "action": act_name,
                 "environment": rec.environment,
             }
+        http, auth = await self._prepare_http_and_auth(rec, adapter, cfg)
+        target = ConnectorHttpTarget(rec=rec, adapter=adapter, cfg=cfg, http=http, auth=auth)
         if read_only:
             return await invoke_read_only_action(
-                ConnectorHttpTarget(
-                    rec=rec,
-                    adapter=adapter,
-                    cfg=cfg,
-                    http=self._build_http(rec),
-                    auth=self._build_auth(rec),
-                ),
+                target,
                 act_name=act_name,
                 request=request,
                 on_schema_drift=self._record_schema_drift,
             )
-
         return await invoke_via_outbox(
             deps=OutboxDispatchDeps(
-                state=self._state,
-                transport=self._transport,
-                clock=self._clock,
-                ids=self._ids,
-                on_schema_drift=self._record_schema_drift,
+                self._state, self._transport, self._clock, self._ids, self._record_schema_drift
             ),
-            target=self._outbox_target(rec, adapter, cfg, act_name),
+            target=self._outbox_target(target, act_name),
             request=request,
         )
 
-    def _outbox_target(
-        self, rec: ConnectorRecord, adapter: ConnectorAdapter, cfg: BaseModel, act_name: str
-    ) -> OutboxCallTarget:
-        return OutboxCallTarget(
-            rec=rec,
-            adapter=adapter,
-            cfg=cfg,
-            http=self._build_http(rec),
-            auth=self._build_auth(rec),
-            act_name=act_name,
-            in_flight_ids=self._inflight_outbox_ids,
-        )
-
     async def reconcile_outbox(
-        self,
-        name: str,
-        *,
-        idempotency_key: str,
-        actor_id: str = "board:owner",
+        self, name: str, *, idempotency_key: str, actor_id: str = "board:owner"
     ) -> dict[str, Any]:
-        rec = self.get_connector(name)
-        adapter = self._adapter_for(rec.adapter_type)
-        cfg = self._parse_config(rec, adapter)
+        target = await self._prepare_target(name)
         return await reconcile_outbox_record(
             state=self._state,
             clock=self._clock,
-            target=self._outbox_target(rec, adapter, cfg, "reconcile"),
+            target=self._outbox_target(target, "reconcile"),
             idempotency_key=idempotency_key,
             actor_id=actor_id,
             audit=self._audit,
@@ -435,14 +457,14 @@ class ConnectorService:
         raw_body: bytes,
         received_at_ns: int,
     ) -> WebhookDispatchResult:
-        """Verify inbound webhook raw bytes & publish normalized events -> fast 202 Accepted."""
-        rec = self.get_connector(connector_name)
-        adapter = self._adapter_for(rec.adapter_type)
-        cfg = self._parse_config(rec, adapter)
+        rec, adapter, cfg = self._resolve_target(connector_name)
         return await dispatch_webhook_ingress(
             ConnectorWebhookTarget(rec=rec, adapter=adapter, cfg=cfg),
             deps=WebhookIngressDeps(
-                secrets=self._secrets, transport=self._transport, ids=self._ids
+                secrets=self._secrets,
+                transport=self._transport,
+                ids=self._ids,
+                pause_guard=self._pause_guard,
             ),
             raw=RawWebhookRequest(
                 headers=headers, raw_body=raw_body, received_at_ns=received_at_ns
@@ -457,21 +479,9 @@ class ConnectorService:
         params: Mapping[str, Any],
         refresh: bool = False,
     ) -> Mapping[str, Any]:
-        rec = self.get_connector(connector_name)
-        adapter = self._adapter_for(rec.adapter_type)
-        cfg = self._parse_config(rec, adapter)
+        target = await self._prepare_target(connector_name)
         return await fetch_connector_view(
-            ConnectorHttpTarget(
-                rec=rec,
-                adapter=adapter,
-                cfg=cfg,
-                http=self._build_http(rec),
-                auth=self._build_auth(rec),
-            ),
-            view_id=view_id,
-            params=params,
-            refresh=refresh,
-            view_cache=self._view_cache,
+            target, view_id=view_id, params=params, refresh=refresh, view_cache=self._view_cache
         )
 
 

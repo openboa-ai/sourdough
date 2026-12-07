@@ -113,6 +113,49 @@
     box-shadow: inset 0 0 0 1.5px var(--yg-action);
   }
 
+  /* Multi-panel Declarative Apps & Company Widget Grid (REQ-CONN-06) */
+  .sd-widget-grid {
+    display: grid;
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  .sd-widget-cell {
+    grid-column: span 12;
+    min-inline-size: 0;
+  }
+  .sd-widget-cell[data-span="4"] {
+    grid-column: span 4;
+  }
+  .sd-widget-cell[data-span="6"] {
+    grid-column: span 6;
+  }
+  .sd-widget-cell[data-span="8"] {
+    grid-column: span 8;
+  }
+  .sd-widget-cell[data-span="12"] {
+    grid-column: span 12;
+  }
+  .sd-access-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-block: 8px;
+  }
+  .sd-access-row + .sd-access-row {
+    box-shadow: inset 0 1px 0 0 var(--yg-z-recessed);
+  }
+
+  @media (max-width: 960px) {
+    .sd-widget-cell[data-span="4"],
+    .sd-widget-cell[data-span="6"],
+    .sd-widget-cell[data-span="8"] {
+      grid-column: span 12;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .sd-catalog-card {
       transition: none;

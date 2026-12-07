@@ -1,12 +1,19 @@
 import { useMemo, useState } from "react";
 import {
+  Badge,
   Button,
+  Card,
+  Checkbox,
   EmptyResult,
+  Inline,
   Select,
+  Stack,
   Status,
+  Text,
   TextField,
   Textarea,
 } from "@openboa/yogurt";
+import { openExternalUrl } from "../api/desktopBridge";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
 
@@ -27,8 +34,20 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const [env, setEnv] = useState<"sandbox" | "test" | "live">(
     connector?.environment ?? "sandbox",
   );
-  const [secretRef, setSecretRef] = useState("");
+  const [secretRef, setSecretRef] = useState(connector?.secret_ref ?? "");
+  const [secretValue, setSecretValue] = useState("");
+  const [allowHttp, setAllowHttp] = useState(
+    Boolean((connector?.call_policy as Record<string, unknown> | undefined)?.allow_http),
+  );
+  const [allowPrivateIps, setAllowPrivateIps] = useState(
+    Boolean((connector?.call_policy as Record<string, unknown> | undefined)?.allow_private_ips),
+  );
   const [configJson, setConfigJson] = useState("{}");
+  const [pendingPins, setPendingPins] = useState<Array<{
+    name: string;
+    summary?: string;
+    sha256: string;
+  }> | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -54,12 +73,23 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
     }
     setSaving(true);
     try {
+      const targetSecretRef = secretRef.trim() || `${connector.name}_token`;
+      if (secretValue.trim()) {
+        await client.putSecret(targetSecretRef, secretValue.trim());
+        setSecretValue("");
+      }
       const mergedConfig =
         Object.keys(parsedConfig).length > 0
           ? { ...(connector.config ?? {}), ...parsedConfig }
           : undefined;
+      const mergedCallPolicy = {
+        ...(connector.call_policy ?? {}),
+        allow_http: allowHttp,
+        allow_private_ips: allowPrivateIps,
+      };
       await client.patchConnector(connector.name, {
         environment: env,
+        call_policy: mergedCallPolicy,
         ...(mergedConfig ? { config: mergedConfig } : {}),
         ...(secretRef.trim() ? { secret_ref: secretRef.trim() } : {}),
       });
@@ -83,14 +113,47 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
     }
   };
 
-  const handleSync = async () => {
+  const handleSyncPreview = async () => {
     if (!client) return;
     try {
-      await client.syncConnector(connector.name);
-      pushToast(`Synced ${connector.name} actions.`);
+      if (connector.adapter_type === "mcp") {
+        const res = await client.syncConnector(connector.name, { preview: true });
+        const pins = res.pending_pins ?? [];
+        if (pins.length > 0) {
+          setPendingPins(pins);
+          pushToast(`Previewed ${pins.length} MCP tool(s) — click Approve to pin.`);
+          return;
+        }
+      }
+      const res = await client.syncConnector(connector.name);
+      pushToast(`Synced ${connector.name}: ${res.actions.length} action(s).`);
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Sync failed.");
+    }
+  };
+
+  const handleApprovePins = async () => {
+    if (!client) return;
+    try {
+      const res = await client.syncConnector(connector.name, { approve: true });
+      setPendingPins(null);
+      pushToast(`Pinned ${res.actions.length} MCP tool(s) for '${connector.name}'.`);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not approve pins.");
+    }
+  };
+
+  const handleReconnectOauth = async () => {
+    if (!client) return;
+    try {
+      const redirectUri = `${window.location.origin}/oauth/callback?connector=${encodeURIComponent(connector.name)}`;
+      const res = await client.startConnectorOauth(connector.name, redirectUri);
+      await openExternalUrl(res.authorize_url);
+      pushToast(`Opened OAuth 2.1 authorization for '${connector.name}'.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not start OAuth flow.");
     }
   };
 
@@ -109,23 +172,83 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
           <h1 className="sd-md-h1" style={{ margin: 0 }}>
             {connector.name}
           </h1>
-          <span className="sd-muted-small sd-mono">
-            {connector.adapter_type} · {connector.auth_kind} · {connector.inbound_mode}
-          </span>
+          <Inline gap={8} align="center" wrap>
+            <span className="sd-muted-small sd-mono">
+              {connector.adapter_type} · {connector.auth_kind} · {connector.inbound_mode}
+            </span>
+            {connector.auth_kind !== "none" && (
+              <Badge tone={connector.secret_present ? "success" : "warning"} dot={false}>
+                {connector.secret_present ? "Secret stored" : "Secret missing"}
+              </Badge>
+            )}
+            {connector.stream_status && (
+              <Badge
+                tone={connector.stream_status === "connected" ? "success" : "warning"}
+                dot
+              >
+                Stream: {connector.stream_status}
+              </Badge>
+            )}
+          </Inline>
         </div>
         <div className="sd-section-actions">
           <Status
             tone={connector.status === "active" ? "success" : "warning"}
             label={connector.status}
           />
+          {connector.auth_kind === "oauth2" && (
+            <Button
+              type="button"
+              emphasis="quiet"
+              size="compact"
+              onClick={() => void handleReconnectOauth()}
+            >
+              Authorize OAuth
+            </Button>
+          )}
           <Button type="button" emphasis="quiet" size="compact" onClick={() => void handleTest()}>
             Test
           </Button>
-          <Button type="button" emphasis="quiet" size="compact" onClick={() => void handleSync()}>
+          <Button
+            type="button"
+            emphasis="quiet"
+            size="compact"
+            onClick={() => void handleSyncPreview()}
+          >
             Sync
           </Button>
         </div>
       </div>
+
+      {pendingPins && (
+        <Card
+          title="Pending MCP tool schema pins"
+          description="Confirm SHA-256 digests before updating pinned tools."
+          headerAction={
+            <Button
+              type="button"
+              emphasis="filled"
+              tone="brand"
+              size="compact"
+              onClick={() => void handleApprovePins()}
+            >
+              Approve &amp; Pin ({pendingPins.length})
+            </Button>
+          }
+        >
+          <Stack gap={6}>
+            {pendingPins.map((tool) => (
+              <Inline key={tool.name} justify="between" gap={12}>
+                <span className="sd-label sd-mono">
+                  {tool.name}
+                  {tool.summary ? ` — ${tool.summary}` : ""}
+                </span>
+                <Text variant="meta">{tool.sha256.slice(0, 16)}…</Text>
+              </Inline>
+            ))}
+          </Stack>
+        </Card>
+      )}
 
       <section className="sd-card-block" style={{ gap: 16 }}>
         <Select
@@ -136,13 +259,36 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
           onValueChange={(next) => setEnv(next as "sandbox" | "test" | "live")}
         />
 
-        <TextField
-          id="edit-conn-secret"
-          label="Rotate secret key reference (optional)"
-          placeholder="Leave empty to keep existing secret reference"
-          value={secretRef}
-          onChange={(e) => setSecretRef(e.target.value)}
-        />
+        <div className="sd-radio-cards">
+          <TextField
+            id="edit-conn-secret"
+            label="Secret key reference"
+            placeholder="Leave empty to keep existing reference"
+            value={secretRef}
+            onChange={(e) => setSecretRef(e.target.value)}
+          />
+          <TextField
+            id="edit-conn-secret-value"
+            type="password"
+            label="Rotate secret value (write-only)"
+            placeholder="Optional new secret value"
+            value={secretValue}
+            onChange={(e) => setSecretValue(e.target.value)}
+          />
+        </div>
+
+        <Inline gap={16} wrap>
+          <Checkbox
+            label="Allow HTTP (local dev / loopback)"
+            checked={allowHttp}
+            onCheckedChange={(v) => setAllowHttp(v === true)}
+          />
+          <Checkbox
+            label="Allow private / loopback IPs"
+            checked={allowPrivateIps}
+            onCheckedChange={(v) => setAllowPrivateIps(v === true)}
+          />
+        </Inline>
 
         <Textarea
           id="edit-conn-json"

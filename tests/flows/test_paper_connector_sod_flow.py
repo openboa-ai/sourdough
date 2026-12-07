@@ -230,7 +230,7 @@ def _assert_outbox_and_sod(
 
 
 def _assert_webhook_and_ledger(
-    admin: TestClient, sbx: TestClient, wh_secret: str, ext_ref: str, fin_tok: str
+    admin: TestClient, sbx: TestClient, base_url: str, wh_secret: str, ext_ref: str, fin_tok: str
 ) -> None:
     wh_payload = json.dumps(
         {
@@ -276,7 +276,8 @@ def _assert_webhook_and_ledger(
     ).json()["data"]["accounts"]
     by_code = {a["code"]: a["account_id"] for a in accts}
 
-    post_tx = sbx.post(
+    # REQ-CONN-05: Sandbox/paper connector MUST NOT post into Corporate Finance Ledger.
+    sandbox_post = sbx.post(
         "/v1/actions/call",
         headers={"Authorization": f"Bearer {fin_tok}"},
         json={
@@ -286,6 +287,38 @@ def _assert_webhook_and_ledger(
                 "mode": "posted",
                 "description": "Paper execution commission fee",
                 "source_ref": f"paper_broker:{ext_ref}",
+                "entries": [
+                    {
+                        "account_id": by_code["expense:external:fees"],
+                        "direction": "debit",
+                        "amount_minor": 1_000_000,
+                        "currency": "USD",
+                    },
+                    {
+                        "account_id": by_code["asset:cash:operating"],
+                        "direction": "credit",
+                        "amount_minor": 1_000_000,
+                        "currency": "USD",
+                    },
+                ],
+            },
+        },
+    )
+    assert sandbox_post.status_code == 403
+    assert "non_live_connector_ledger_denied" in sandbox_post.json()["error"]["message"]
+
+    # Once Board explicitly promotes a live connector, Finance CAN post real settled fees.
+    _register_paper_broker(admin, base_url, "live", "live_broker")
+    post_tx = sbx.post(
+        "/v1/actions/call",
+        headers={"Authorization": f"Bearer {fin_tok}"},
+        json={
+            "action": "ledger.post",
+            "idempotency_key": f"ext:live_broker:{ext_ref}",
+            "args": {
+                "mode": "posted",
+                "description": "Live execution commission fee",
+                "source_ref": f"live_broker:{ext_ref}",
                 "entries": [
                     {
                         "account_id": by_code["expense:external:fees"],
@@ -393,7 +426,7 @@ async def test_paper_connector_end_to_end_sod_outbox_and_webhook_settlement(
         )
 
         ext_ref = _assert_outbox_and_sod(admin, sbx, base_url, ceo_tok, fin_tok)
-        _assert_webhook_and_ledger(admin, sbx, wh_secret, ext_ref, fin_tok)
+        _assert_webhook_and_ledger(admin, sbx, base_url, wh_secret, ext_ref, fin_tok)
     finally:
         broker_srv.shutdown()
         broker_srv.server_close()

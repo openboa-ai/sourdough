@@ -59,6 +59,7 @@ interface CompanyContextValue {
   goForward: () => void;
   setWorkspace: (ws: WorkspaceId) => void;
   openAppView: (connectorName: string, viewId: string) => void;
+  openCompanyWidget: (widgetPath: string) => void;
   openDirectCeo: (prefill?: DirectCeoPrefill) => void;
   openConnectApp: () => void;
   openAppSettings: (connectorName: string) => void;
@@ -148,6 +149,7 @@ export function useCompany(): CompanyContextValue {
       goForward: ui.goForward,
       setWorkspace: ui.setWorkspace,
       openAppView: ui.openAppView,
+      openCompanyWidget: ui.openCompanyWidget,
       openDirectCeo: ui.openDirectCeo,
       openConnectApp: ui.openConnectApp,
       openAppSettings: ui.openAppSettings,

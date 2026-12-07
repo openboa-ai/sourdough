@@ -148,6 +148,7 @@ class ConsolidationPlan:
     outcome_digest_bytes: bytes = b""
     outcome_count: int = 0
     newest_feedback_entry_id: int | None = None
+    newest_audit_denied_ns: int | None = None
     feedback_digest_bytes: bytes = b""
     feedback_count: int = 0
 
@@ -160,6 +161,8 @@ class ConsolidationPlannerPort(Protocol):
     def read_outcome_cursor(self, agent_id: str) -> int: ...
 
     def read_feedback_cursor(self, agent_id: str) -> int: ...
+
+    def read_audit_denied_cursor(self, agent_id: str) -> int: ...
 
     def plan(
         self,
@@ -179,6 +182,7 @@ class ConsolidationPlannerPort(Protocol):
         updated_at_ns: int,
         outcome_entry_id: int | None = None,
         feedback_entry_id: int | None = None,
+        audit_denied_ns: int | None = None,
     ) -> None: ...
 
     def record_diversion(

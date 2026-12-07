@@ -37,6 +37,26 @@ def check_replay_window(ts_raw: str, received_at_ns: int, window_seconds: int) -
     return str(ts_s)
 
 
+def _verify_standard_webhooks(
+    raw_request: RawWebhookRequest, auth: AuthContext, window: int
+) -> str:
+    wid = header_get(raw_request.headers, "webhook-id")
+    ts = check_replay_window(
+        header_get(raw_request.headers, "webhook-timestamp"),
+        raw_request.received_at_ns,
+        window,
+    )
+    sigs = [
+        s.split(",", 1)[1]
+        for s in header_get(raw_request.headers, "webhook-signature").split()
+        if s.startswith("v1,")
+    ]
+    signed = f"{wid}.{ts}.".encode() + raw_request.raw_body
+    if not wid or not any(auth.verify_hmac_sha256(signed, sig) for sig in sigs):
+        raise UnauthorizedError("Invalid standard_webhooks signature.")
+    return wid
+
+
 def verify_webhook_signature(
     *,
     preset: WebhookPreset,
@@ -48,21 +68,7 @@ def verify_webhook_signature(
 ) -> str:
     """Verify raw-body HMAC webhook signature and return a deterministic dedupe key."""
     if preset == "standard_webhooks":
-        wid = header_get(raw_request.headers, "webhook-id")
-        ts = check_replay_window(
-            header_get(raw_request.headers, "webhook-timestamp"),
-            raw_request.received_at_ns,
-            replay_window_seconds,
-        )
-        sigs = [
-            s.split(",", 1)[1]
-            for s in header_get(raw_request.headers, "webhook-signature").split()
-            if s.startswith("v1,")
-        ]
-        signed = f"{wid}.{ts}.".encode() + raw_request.raw_body
-        if not wid or not any(auth.verify_hmac_sha256(signed, sig) for sig in sigs):
-            raise UnauthorizedError("Invalid standard_webhooks signature.")
-        return wid
+        return _verify_standard_webhooks(raw_request, auth, replay_window_seconds)
 
     if preset == "stripe_v1":
         parts = dict(

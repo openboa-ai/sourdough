@@ -19,6 +19,29 @@ def _secret_key_bytes(secret: str) -> bytes:
     return secret.encode("utf-8")
 
 
+def _extract_bearer_token(raw: str, *, is_oauth: bool) -> str:
+    """Extract only access_token from structured OAuth JSON envelopes; never leak refresh_token."""
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            if is_oauth:
+                raise ValidationFailedError(
+                    "OAuth2 connector secret is malformed JSON; re-authorize connector."
+                ) from None
+            return raw
+        if isinstance(parsed, dict):
+            access = parsed.get("access_token")
+            if isinstance(access, str) and access.strip():
+                return access.strip()
+            if is_oauth or "refresh_token" in parsed:
+                raise ValidationFailedError(
+                    "OAuth2 secret envelope missing required 'access_token'."
+                )
+    return raw
+
+
 class SecretStoreAuthContext:
     """Implements AuthContext with Bearer/multi-header injection & opaque HMAC sign/verify."""
 
@@ -84,7 +107,8 @@ class SecretStoreAuthContext:
                 headers[header_name] = val
             return
         if self.auth_kind in {"bearer", "oauth2"}:
-            token = self._secrets.resolve_secret(self._secret_ref).reveal()
+            raw = self._secrets.resolve_secret(self._secret_ref).reveal()
+            token = _extract_bearer_token(raw, is_oauth=(self.auth_kind == "oauth2"))
             headers["Authorization"] = f"Bearer {token}"
 
     def verify_hmac_sha256(self, payload: bytes, expected_hex_digest: str) -> bool:

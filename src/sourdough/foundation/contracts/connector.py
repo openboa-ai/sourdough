@@ -13,6 +13,7 @@ from pydantic import BaseModel
 class ConnectorCapabilities:
     supports_outbound: bool = True
     supports_webhook_inbound: bool = False
+    supports_stream_inbound: bool = False
     supports_idempotency_key: bool = False
     supports_reconcile: bool = False
     supports_views: bool = False
@@ -26,6 +27,51 @@ class OAuthConfig:
     token_url: str
     scopes: tuple[str, ...] = ()
     pkce_required: bool = True
+    client_id: str | None = None
+    resource: str | None = None
+    discovery_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialFieldSpec:
+    """Declarative write-only credential slot exposed by a prebuilt connector preset."""
+
+    field_id: str
+    label: str
+    kind: Literal["token", "json_secret", "oauth2", "webhook_secret"]
+    required: bool = False
+    description: str = ""
+    target: Literal["secret_ref", "webhook_secret_ref"] = "secret_ref"
+    suggested_key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionPresetSpec:
+    """Named least-privilege employee access template for one connector preset."""
+
+    preset_id: str
+    label: str
+    description: str
+    action_patterns: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorPresetManifest:
+    """Static prebuilt connector manifest rendered by Board Client with zero code execution."""
+
+    preset_id: str
+    adapter_type: str
+    display_name: str
+    category: str
+    description: str
+    default_environment: Literal["sandbox", "test", "live"] = "sandbox"
+    default_auth_kind: Literal["none", "bearer", "oauth2"] = "none"
+    default_inbound_mode: Literal["none", "webhook", "transport", "stream"] = "none"
+    default_config: Mapping[str, Any] = field(default_factory=dict)
+    default_call_policy: Mapping[str, Any] = field(default_factory=dict)
+    auth_fields: tuple[CredentialFieldSpec, ...] = ()
+    permission_presets: tuple[PermissionPresetSpec, ...] = ()
+    default_views_hint: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,12 +224,21 @@ class NormalizedInboundEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class WebhookParseResult:
+    """Parsed webhook result allowing verified challenge handshakes (e.g. url_verification)."""
+
+    events: Sequence[NormalizedInboundEvent] = ()
+    challenge_response: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectorViewSpec:
     """Optional read-through dashboard view declaration (zero Core DB tables)."""
 
     view_id: str
     title: str
     layout: Literal["metrics", "table", "series", "json"]
+    ttl_seconds: int | None = None
 
 
 class ConnectorAdapter(Protocol):
@@ -194,7 +249,7 @@ class ConnectorAdapter(Protocol):
 
     def config_schema(self) -> type[BaseModel]: ...
 
-    def oauth_config(self) -> OAuthConfig | None: ...
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None: ...
 
     async def health_check(
         self,
@@ -236,9 +291,9 @@ class ConnectorAdapter(Protocol):
         raw_request: RawWebhookRequest,
         *,
         webhook_auth: AuthContext | None,
-    ) -> Sequence[NormalizedInboundEvent]: ...
+    ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult: ...
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]: ...
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]: ...
 
     async def fetch_view(
         self,

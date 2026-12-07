@@ -1,4 +1,12 @@
-import type { DataColumn, DataRow, Fact, Reading } from "@openboa/yogurt";
+import type {
+  ChartSeries,
+  DataColumn,
+  DataRow,
+  Fact,
+  ProgressComparisonItem,
+  Reading,
+} from "@openboa/yogurt";
+import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import { Badge } from "@openboa/yogurt/badge";
 import { Button } from "@openboa/yogurt/button";
 import { Card } from "@openboa/yogurt/card";
@@ -7,15 +15,17 @@ import { CodeBlock } from "@openboa/yogurt/code-block";
 import { DataTable } from "@openboa/yogurt/data-table";
 import { Inline } from "@openboa/yogurt/inline";
 import { Notice } from "@openboa/yogurt/notice";
+import { Progress } from "@openboa/yogurt/progress";
 import { RecordFacts } from "@openboa/yogurt/record-facts";
 import { Stack } from "@openboa/yogurt/stack";
 import { Text } from "@openboa/yogurt/text";
 import type { ConnectorViewResponse } from "../api/types";
 import { formatNsDateTime } from "../state/format";
 
-interface ViewBlockRendererProps {
+export interface ViewBlockRendererProps {
   title: string;
   connectorName?: string;
+  sourceLabel?: string;
   view: ConnectorViewResponse;
   refreshing?: boolean;
   onRefresh: () => void;
@@ -59,9 +69,11 @@ function asTable(data: Record<string, unknown>): { columns: DataColumn[]; rows: 
       : [];
 
   const columns: DataColumn[] = colIds.filter(Boolean).map((id) => {
-    const match = rawCols?.find(
-      (c) => typeof c === "object" && c !== null && (c as Record<string, unknown>).id === id,
-    ) as Record<string, unknown> | undefined;
+    const match = rawCols?.find((c) => {
+      if (typeof c !== "object" || c === null) return false;
+      const obj = c as Record<string, unknown>;
+      return obj.id === id || obj.key === id;
+    }) as Record<string, unknown> | undefined;
     return {
       id,
       label: typeof match?.label === "string" ? match.label : id,
@@ -83,35 +95,173 @@ function asTable(data: Record<string, unknown>): { columns: DataColumn[]; rows: 
   return { columns, rows };
 }
 
+interface ParsedPoint {
+  xLabel: string;
+  value: number | null;
+}
+
+function parsePointTupleOrObject(pt: unknown, idx: number): ParsedPoint {
+  if (Array.isArray(pt) && pt.length >= 2) {
+    const xLabel = String(pt[0] ?? `#${idx + 1}`);
+    const num = pt[1] === null || pt[1] === undefined ? NaN : Number(pt[1]);
+    return { xLabel, value: Number.isFinite(num) ? num : null };
+  }
+  const obj = (pt && typeof pt === "object" ? pt : {}) as Record<string, unknown>;
+  const rawVal = obj.value !== undefined ? obj.value : obj.y;
+  const num = rawVal === null || rawVal === undefined ? NaN : Number(rawVal);
+  return {
+    xLabel: String(obj.label ?? obj.x ?? obj.id ?? `#${idx + 1}`),
+    value: Number.isFinite(num) ? num : null,
+  };
+}
+
+function isMultiSeriesItem(entry: unknown): entry is Record<string, unknown> {
+  return (
+    Boolean(entry) &&
+    typeof entry === "object" &&
+    !Array.isArray(entry) &&
+    Array.isArray((entry as Record<string, unknown>).points)
+  );
+}
+
+/**
+ * Parse both single-series and ADR-28 multi-series payloads.
+ * Multi-series curves are aligned onto a shared union X-axis with null-padding
+ * so Yogurt <Chart seriesList={...} /> plots every strategy/series faithfully.
+ */
 function asSeries(data: Record<string, unknown>): {
   series: string;
   unit: string;
   points: Reading[];
+  seriesList?: ChartSeries[];
 } {
+  const unit = typeof data.unit === "string" ? data.unit : "";
+  const rawSeries = Array.isArray(data.series) ? data.series : null;
+
+  if (rawSeries && rawSeries.length > 0 && rawSeries.every(isMultiSeriesItem)) {
+    const unionXOrder: string[] = [];
+    const seenX = new Set<string>();
+    const parsedGroups = rawSeries.map((entry, sIdx) => {
+      const label = String(entry.label ?? entry.name ?? entry.id ?? `Series ${sIdx + 1}`);
+      const id = String(entry.id ?? entry.name ?? `series_${sIdx + 1}`);
+      const byX = new Map<string, number | null>();
+      const rawPts = Array.isArray(entry.points) ? entry.points : [];
+      rawPts.forEach((pt, pIdx) => {
+        const parsed = parsePointTupleOrObject(pt, pIdx);
+        if (!seenX.has(parsed.xLabel)) {
+          seenX.add(parsed.xLabel);
+          unionXOrder.push(parsed.xLabel);
+        }
+        byX.set(parsed.xLabel, parsed.value);
+      });
+      return { id, label, byX };
+    });
+
+    const seriesList: ChartSeries[] = parsedGroups.map((group) => ({
+      id: group.id,
+      label: group.label,
+      points: unionXOrder.map((xLabel, idx) => ({
+        id: `${group.id}:${idx}`,
+        label: xLabel,
+        value: group.byX.has(xLabel) ? (group.byX.get(xLabel) ?? null) : null,
+      })),
+    }));
+
+    return {
+      series:
+        typeof data.series_name === "string"
+          ? data.series_name
+          : (seriesList[0]?.label ?? "Series"),
+      unit,
+      points: seriesList[0]?.points ?? [],
+      seriesList,
+    };
+  }
+
   const rawPoints = Array.isArray(data.points)
     ? data.points
-    : Array.isArray(data.series)
-      ? data.series
-      : [];
+    : rawSeries ?? [];
   const points: Reading[] = rawPoints.map((pt, idx) => {
-    const obj = (pt && typeof pt === "object" ? pt : {}) as Record<string, unknown>;
-    const num = typeof obj.value === "number" ? obj.value : Number(obj.y ?? obj.value);
+    const parsed = parsePointTupleOrObject(pt, idx);
     return {
-      id: String(obj.id ?? obj.label ?? idx),
-      label: String(obj.label ?? obj.x ?? `#${idx + 1}`),
-      value: Number.isFinite(num) ? num : null,
+      id: String(
+        !Array.isArray(pt) && pt && typeof pt === "object"
+          ? ((pt as Record<string, unknown>).id ?? parsed.xLabel)
+          : idx,
+      ),
+      label: parsed.xLabel,
+      value: parsed.value,
     };
   });
   return {
     series: typeof data.series_name === "string" ? data.series_name : "Series",
-    unit: typeof data.unit === "string" ? data.unit : "",
+    unit,
     points,
+  };
+}
+
+function asMarkdown(data: Record<string, unknown>): string {
+  if (typeof data.markdown === "string") return data.markdown;
+  if (typeof data.content === "string") return data.content;
+  if (typeof data.body === "string") return data.body;
+  return JSON.stringify(data, null, 2);
+}
+
+const VALID_PROGRESS_TONES = new Set([
+  "chart-1",
+  "chart-2",
+  "chart-3",
+  "chart-4",
+  "neutral",
+  "brand",
+  "success",
+  "warning",
+  "danger",
+]);
+
+function asProgress(data: Record<string, unknown>, fallbackTitle: string): {
+  label: string;
+  value?: number;
+  max?: number;
+  valueLabel?: string;
+  presentation: "bar" | "segmented" | "comparison";
+  items?: ProgressComparisonItem[];
+} {
+  const rawItems = Array.isArray(data.items) ? data.items : null;
+  if (rawItems && rawItems.length > 0) {
+    const items: ProgressComparisonItem[] = rawItems.map((entry, idx) => {
+      const obj = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+      const rawTone = typeof obj.tone === "string" ? obj.tone : "";
+      return {
+        id: String(obj.id ?? obj.label ?? idx),
+        label: String(obj.label ?? `Item ${idx + 1}`),
+        value: Number.isFinite(Number(obj.value)) ? Number(obj.value) : 0,
+        tone: VALID_PROGRESS_TONES.has(rawTone)
+          ? (rawTone as ProgressComparisonItem["tone"])
+          : undefined,
+      };
+    });
+    return {
+      label: typeof data.label === "string" ? data.label : fallbackTitle,
+      presentation: "comparison",
+      items,
+      max: typeof data.max === "number" ? data.max : undefined,
+      valueLabel: typeof data.value_label === "string" ? data.value_label : undefined,
+    };
+  }
+  return {
+    label: typeof data.label === "string" ? data.label : fallbackTitle,
+    value: Number.isFinite(Number(data.value)) ? Number(data.value) : 0,
+    max: typeof data.max === "number" && data.max > 0 ? data.max : 100,
+    valueLabel: typeof data.value_label === "string" ? data.value_label : undefined,
+    presentation: data.presentation === "segmented" ? "segmented" : "bar",
   };
 }
 
 export function ViewBlockRenderer({
   title,
   connectorName,
+  sourceLabel,
   view,
   refreshing = false,
   onRefresh,
@@ -122,7 +272,7 @@ export function ViewBlockRenderer({
     (view as { connector_name?: string }).connector_name ??
     connectorName ??
     "app";
-  const source = `connector:${resolvedConnector}`;
+  const source = sourceLabel ?? `connector:${resolvedConnector}`;
 
   return (
     <Card
@@ -147,20 +297,13 @@ export function ViewBlockRenderer({
     >
       <Stack gap={12}>
         {view.stale && (
-          <Notice
-            tone="warning"
-            title="Showing last cached read-through snapshot"
-          >
+          <Notice tone="warning" title="Showing last cached read-through snapshot">
             {view.error_hint ?? "Upstream refresh returned an error; cached data preserved."}
           </Notice>
         )}
 
         {view.layout === "metrics" && (
-          <RecordFacts
-            facts={asMetricsFacts(view.data)}
-            source={source}
-            asOf={asOf}
-          />
+          <RecordFacts facts={asMetricsFacts(view.data)} source={source} asOf={asOf} />
         )}
 
         {view.layout === "table" && (() => {
@@ -181,10 +324,27 @@ export function ViewBlockRenderer({
             <Chart
               title={title}
               series={parsed.series}
+              seriesList={parsed.seriesList}
               unit={parsed.unit}
               points={parsed.points}
               source={source}
               asOf={asOf}
+            />
+          );
+        })()}
+
+        {view.layout === "markdown" && <MarkdownView content={asMarkdown(view.data)} />}
+
+        {view.layout === "progress" && (() => {
+          const prog = asProgress(view.data, title);
+          return (
+            <Progress
+              label={prog.label}
+              value={prog.value}
+              max={prog.max}
+              presentation={prog.presentation}
+              items={prog.items}
+              valueLabel={prog.valueLabel}
             />
           );
         })()}

@@ -30,6 +30,8 @@ from sourdough.foundation.contracts.admin import (
     HealthStatusDto,
     PauseEngageDto,
     PauseResumeDto,
+    SecretDeleteDto,
+    SecretPutDto,
     SystemStatusDto,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -42,7 +44,7 @@ from sourdough.foundation.contracts.state_models import (
     ConnectorInboundMode,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.admin.handler")
@@ -249,11 +251,16 @@ class CompanyAdminHandler:
         )
 
     async def list_connector_catalog(self) -> ConnectorCatalogDto:
-        return ConnectorCatalogDto(adapters=tuple(self._deps.connectors.list_catalog()))
+        return ConnectorCatalogDto(
+            adapters=tuple(self._deps.connectors.list_catalog()),
+            presets=tuple(self._deps.connectors.list_presets()),
+        )
 
     async def list_connectors(self) -> ConnectorListDto:
-        return ConnectorListDto(
-            connectors=tuple(
+        items: list[ConnectorSummaryDto] = []
+        for c in self._deps.connectors.list_connectors():
+            sec_ok, wh_ok = self._deps.connectors.secret_presence(c)
+            items.append(
                 ConnectorSummaryDto(
                     connector_id=c.connector_id,
                     name=c.name,
@@ -266,11 +273,14 @@ class CompanyAdminHandler:
                     call_policy=json.loads(c.call_policy_json or "{}"),
                     secret_ref=c.secret_ref,
                     webhook_secret_ref=c.webhook_secret_ref,
-                    views=tuple(self._deps.connectors.list_connector_views(c.adapter_type)),
+                    views=tuple(self._deps.connectors.list_connector_views(c)),
+                    secret_present=sec_ok,
+                    webhook_secret_present=wh_ok,
+                    stream_status=self._deps.connectors.stream_status(c.name),
+                    actions=self._deps.connectors.list_action_names(c),
                 )
-                for c in self._deps.connectors.list_connectors()
             )
-        )
+        return ConnectorListDto(connectors=tuple(items))
 
     async def register_connector(
         self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
@@ -294,10 +304,10 @@ class CompanyAdminHandler:
                 ),
             )
         in_raw = str(payload.get("inbound_mode") or "none").strip()
-        if in_raw not in {"none", "webhook", "transport"}:
+        if in_raw not in {"none", "webhook", "transport", "stream"}:
             raise ValidationFailedError(
                 f"Invalid connector inbound_mode '{in_raw}'.",
-                hint="Use 'none', 'webhook', or 'transport'.",
+                hint="Use 'none', 'webhook', 'transport', or 'stream'.",
             )
         raw_cfg = payload.get("config")
         if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
@@ -341,11 +351,81 @@ class CompanyAdminHandler:
             actions=tuple(synced),
         )
 
-    async def sync_connector(self, name: str, *, actor_id: str = "board:owner") -> ConnectorSyncDto:
-        specs = await self._deps.connectors.sync_actions(name, actor_id=actor_id)
-        return ConnectorSyncDto(
-            name=name, actions=tuple(f"connector.{name}.{s.name}" for s in specs)
+    async def sync_connector(
+        self,
+        name: str,
+        *,
+        actor_id: str = "board:owner",
+        preview: bool = False,
+        approve: bool = False,
+    ) -> ConnectorSyncDto:
+        res = await self._deps.connectors.sync_actions_with_pins(
+            name, actor_id=actor_id, preview=preview, approve=approve
         )
+        return ConnectorSyncDto(
+            name=name,
+            actions=tuple(f"connector.{name}.{s.name}" for s in res.actions),
+            pending_pins=tuple(res.pending_pins),
+            approved=res.approved,
+        )
+
+    async def put_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        allow_ephemeral: bool = False,
+        actor_id: str = "board:owner",
+    ) -> SecretPutDto:
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValidationFailedError("Secret key must be non-empty.")
+        store = self._deps.connectors.secret_store
+        is_persistent = store.store_name != "env"
+        if not is_persistent and not allow_ephemeral:
+            raise PreconditionFailedError(
+                "Configured SecretStore backend ('env') is ephemeral and resets on restart.",
+                hint=(
+                    "Switch secrets.backend to 'file' or 'keychain' for persistent Board storage, "
+                    "or pass allow_ephemeral=true explicitly."
+                ),
+            )
+        secret_ref = store.put_secret(clean_key, value)
+        audit = self._deps.audit or self._deps.bootstrap_deps.audit
+        if audit is not None:
+            audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="secret.put",
+                    resource=f"secret:{clean_key}",
+                    outcome="allowed",
+                    reason_code="secret_stored",
+                    metadata={"secret_ref": secret_ref, "persistent": is_persistent},
+                )
+            )
+        return SecretPutDto(
+            key=clean_key, secret_ref=secret_ref, stored=True, persistent=is_persistent
+        )
+
+    async def delete_secret(
+        self, key: str, *, actor_id: str = "board:owner"
+    ) -> SecretDeleteDto:
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValidationFailedError("Secret key must be non-empty.")
+        deleted = self._deps.connectors.secret_store.delete_secret(clean_key)
+        audit = self._deps.audit or self._deps.bootstrap_deps.audit
+        if audit is not None:
+            audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="secret.delete",
+                    resource=f"secret:{clean_key}",
+                    outcome="allowed",
+                    reason_code="secret_deleted" if deleted else "secret_not_found",
+                )
+            )
+        return SecretDeleteDto(key=clean_key, deleted=deleted)
 
     async def test_connector(self, name: str) -> ConnectorTestDto:
         status = await self._deps.connectors.test_connector(name)

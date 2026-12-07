@@ -10,6 +10,7 @@ import {
 } from "react";
 import { AdminApiError, isAbortError, type SourdoughAdminClient } from "../api/client";
 import { notifyDesktopWatchTarget, reportDesktopOverview } from "../api/desktopBridge";
+import { discoverRepoWidgets } from "../external/repoWidgets";
 import type {
   AdminOverview,
   AdminStatus,
@@ -20,10 +21,12 @@ import type {
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
+  ConnectorPresetManifest,
   InboxItem,
   IncomeStatementReport,
   LedgerAccountItem,
   LedgerTxItem,
+  LoadedRepoWidget,
   OutboxItem,
   PolicyBindingItem,
   PolicyItem,
@@ -63,11 +66,13 @@ export interface CompanyDataState {
   usageRecords: UsageRecordItem[];
   connectors: ConnectorItem[];
   catalog: ConnectorCatalogEntry[];
+  catalogPresets: ConnectorPresetManifest[];
   outbox: OutboxItem[];
   auditEntries: AuditEntryItem[];
   auditNextCursor: string | null;
   configSnapshot: ConfigSnapshot | null;
   repoFiles: RepoFileEntry[];
+  repoWidgets: LoadedRepoWidget[];
   repoCommits: RepoCommitItem[];
   repoBranches: RepoBranchItem[];
   pulseEvents: SsePulseEvent[];
@@ -97,11 +102,13 @@ const EMPTY_COMPANY_DATA: CompanyDataState = {
   usageRecords: [],
   connectors: [],
   catalog: [],
+  catalogPresets: [],
   outbox: [],
   auditEntries: [],
   auditNextCursor: null,
   configSnapshot: null,
   repoFiles: [],
+  repoWidgets: [],
   repoCommits: [],
   repoBranches: [],
   pulseEvents: [],
@@ -436,6 +443,13 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
 
         if (snapshotSeqRef.current !== seq || abortCtrl.signal.aborted) return;
 
+        const loadedRepoFiles = repoFilesRes ? (repoFilesRes.files ?? []) : null;
+        const repoWidgetsRes =
+          loadedRepoFiles !== null
+            ? await tracker.guard("company widgets", discoverRepoWidgets(api, loadedRepoFiles, reqOpts))
+            : null;
+        if (snapshotSeqRef.current !== seq || abortCtrl.signal.aborted) return;
+
         callbacks.onCompanyMetadata(
           api.baseUrl,
           overviewRes?.company_name || status.instance_id,
@@ -477,11 +491,13 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
           usageRecords: usageRawRes ? (usageRawRes.records ?? []) : prev.usageRecords,
           connectors: connRes ? (connRes.connectors ?? []) : prev.connectors,
           catalog: catRes ? (catRes.adapters ?? []) : prev.catalog,
+          catalogPresets: catRes ? (catRes.presets ?? []) : prev.catalogPresets,
           outbox: outboxRes ? (outboxRes.outbox ?? []) : prev.outbox,
           auditEntries: auditRes ? (auditRes.entries ?? []) : prev.auditEntries,
           auditNextCursor: auditRes ? (auditRes.next_cursor ?? null) : prev.auditNextCursor,
           configSnapshot: configRes ?? prev.configSnapshot,
-          repoFiles: repoFilesRes ? (repoFilesRes.files ?? []) : prev.repoFiles,
+          repoFiles: loadedRepoFiles ?? prev.repoFiles,
+          repoWidgets: repoWidgetsRes ?? prev.repoWidgets,
           repoCommits: repoLogRes ? (repoLogRes.commits ?? []) : prev.repoCommits,
           repoBranches: repoBranchesRes ? (repoBranchesRes.branches ?? []) : prev.repoBranches,
           pulseEvents: prev.pulseEvents,
@@ -627,8 +643,15 @@ export function SnapshotProvider({ children }: { children: ReactNode }) {
           Promise.all([
             tracker.guard("repository files", api.listRepoFiles("main", "", reqOpts)),
             tracker.guard("repository log", api.listRepoLog(30, "", "main", reqOpts)),
-          ]).then(([rf, rl]) => {
-            if (rf) patch.repoFiles = rf.files ?? [];
+          ]).then(async ([rf, rl]) => {
+            if (rf) {
+              patch.repoFiles = rf.files ?? [];
+              const widgets = await tracker.guard(
+                "company widgets",
+                discoverRepoWidgets(api, patch.repoFiles, reqOpts),
+              );
+              if (widgets) patch.repoWidgets = widgets;
+            }
             if (rl) patch.repoCommits = rl.commits ?? [];
           }),
         );

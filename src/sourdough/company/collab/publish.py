@@ -229,6 +229,7 @@ class PublishCoordinator:
     async def publish(self, req: PublishFlowInput) -> PublishResult:
         """Validate SoD & work links, run RepoStore.publish_change, and transition linked work."""
         target_work: WorkItemRecord | None = None
+        is_board = is_board_actor(req.actor_id, self._config_provider())
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
 
@@ -243,6 +244,7 @@ class PublishCoordinator:
                 dry_run=req.dry_run,
                 complete_work=req.complete_work,
                 expected_work_version=req.expected_work_version,
+                is_board_actor=is_board,
             )
         )
         work_id: str | None = None

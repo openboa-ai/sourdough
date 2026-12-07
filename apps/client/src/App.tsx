@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Button, ToastViewport, Yogurt } from "@openboa/yogurt";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
@@ -24,13 +25,46 @@ function RoutedClient() {
   const {
     appearance,
     connected,
+    client,
     activeRoute,
     data,
     toaster,
     openDirectCeo,
     openWorkNew,
     openConnectApp,
+    openAppView,
+    refreshAll,
+    pushToast,
   } = useCompany();
+
+  const oauthHandledRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!connected || !client || typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const isCallbackPath = url.pathname.replace(/\/+$/, "").endsWith("/oauth/callback");
+    const connector = url.searchParams.get("connector") || url.searchParams.get("oauth_connector");
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    if (!connector || !code || !state || (!isCallbackPath && !url.searchParams.has("oauth_connector"))) {
+      return;
+    }
+    const fingerprint = `${connector}:${state}`;
+    if (oauthHandledRef.current === fingerprint) return;
+    oauthHandledRef.current = fingerprint;
+    const redirectUri = `${url.origin}${url.pathname}?connector=${encodeURIComponent(connector)}`;
+    void client
+      .callbackConnectorOauth(connector, { code, state, redirect_uri: redirectUri })
+      .then(async () => {
+        pushToast(`Authorized OAuth connection for '${connector}'.`);
+        window.history.replaceState({}, "", "/");
+        await refreshAll();
+        openAppView(connector, "__summary__");
+      })
+      .catch((err: unknown) => {
+        pushToast(err instanceof Error ? err.message : "OAuth callback failed.");
+        window.history.replaceState({}, "", "/");
+      });
+  }, [connected, client, pushToast, refreshAll, openAppView]);
 
   const needsFounding = connected && data.status !== null && data.status.agent_count === 0;
 
@@ -87,6 +121,7 @@ function RoutedClient() {
       content = <CharterAuthorityFullscreen initialAgentId={activeRoute.agentId} />;
       break;
     case "app_view":
+    case "company_widget":
       content = <ExternalAppWorkspace />;
       topbarAction = (
         <Button size="compact" emphasis="soft" onClick={openConnectApp}>

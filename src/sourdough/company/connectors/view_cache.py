@@ -10,7 +10,11 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from sourdough.foundation.contracts.types import Clock, SystemClock
-from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
+from sourdough.foundation.errors import (
+    ErrorCode,
+    SourdoughError,
+    ValidationFailedError,
+)
 
 
 def validate_view_layout(
@@ -67,6 +71,46 @@ class BoundedViewCache:
         refresh: bool = False,
     ) -> dict[str, Any]:
         """Return cached snapshot or fetch fresh; fall back to stale snapshot on upstream error."""
+        return await self._fetch_with_ttl(
+            connector_name=connector_name,
+            view_id=view_id,
+            layout=layout,
+            params=params,
+            fetcher=fetcher,
+            opts=(refresh, None),
+        )
+
+    async def get_or_fetch_with_ttl(
+        self,
+        *,
+        connector_name: str,
+        view_id: str,
+        layout: Literal["metrics", "table", "series", "json"],
+        params: Mapping[str, Any],
+        fetcher: Callable[[], Awaitable[Mapping[str, Any]]],
+        opts: tuple[bool, int | None] = (False, None),
+    ) -> dict[str, Any]:
+        """Same as get_or_fetch with optional per-view (refresh, ttl_seconds) tuple."""
+        return await self._fetch_with_ttl(
+            connector_name=connector_name,
+            view_id=view_id,
+            layout=layout,
+            params=params,
+            fetcher=fetcher,
+            opts=opts,
+        )
+
+    async def _fetch_with_ttl(
+        self,
+        *,
+        connector_name: str,
+        view_id: str,
+        layout: Literal["metrics", "table", "series", "json"],
+        params: Mapping[str, Any],
+        fetcher: Callable[[], Awaitable[Mapping[str, Any]]],
+        opts: tuple[bool, int | None],
+    ) -> dict[str, Any]:
+        refresh, ttl_seconds = opts
         key = self._key(connector_name, view_id, params)
         now_ns = self._clock.now_ns()
         with self._lock:
@@ -93,16 +137,27 @@ class BoundedViewCache:
                     "stale": True,
                     "error_hint": str(exc),
                 }
-            raise PreconditionFailedError(
-                f"Upstream connector view '{connector_name}/{view_id}' failed: {exc}"
+            if isinstance(exc, ValidationFailedError):
+                raise
+            is_timeout = isinstance(exc, TimeoutError)
+            raise SourdoughError(
+                ErrorCode.OUTCOME_UNKNOWN,
+                f"Upstream connector view '{connector_name}/{view_id}' failed: {exc}",
+                status_code=504 if is_timeout else 502,
+                retryable=True,
             ) from exc
 
+        eff_ttl_ns = (
+            min(max(1, ttl_seconds), 300) * 1_000_000_000
+            if ttl_seconds is not None
+            else self._default_ttl_ns
+        )
         entry = _CacheEntry(
             view_id=view_id,
             layout=layout,
             data=dict(fresh),
             cached_at_ns=now_ns,
-            expires_at_ns=now_ns + self._default_ttl_ns,
+            expires_at_ns=now_ns + eff_ttl_ns,
         )
         with self._lock:
             self._items[key] = entry
