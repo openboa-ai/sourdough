@@ -534,7 +534,7 @@ export class SourdoughAdminClient {
     key: string,
     value: string,
     allowEphemeral = false,
-  ): Promise<{ key: string; stored: boolean; backend: string }> {
+  ): Promise<{ key: string; secret_ref?: string; stored: boolean; persistent?: boolean }> {
     return this.request(`/v1/admin/secrets/${encodeURIComponent(key)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -569,8 +569,20 @@ export class SourdoughAdminClient {
   callbackConnectorOauth(
     name: string,
     payload: { code: string; state: string; redirect_uri?: string },
-  ): Promise<{ name: string; connected: boolean; secret_ref: string; expires_at_s?: number | null }> {
+  ): Promise<{ name: string; connected: boolean; adapter_type?: string }> {
     return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/oauth/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  callbackConnectorOauthByState(payload: {
+    code: string;
+    state: string;
+    redirect_uri?: string;
+  }): Promise<{ name: string; connected: boolean; adapter_type?: string }> {
+    return this.request("/v1/admin/connectors/oauth/callback", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -579,7 +591,7 @@ export class SourdoughAdminClient {
 
   syncConnector(
     name: string,
-    opts?: { preview?: boolean; approve?: boolean },
+    opts?: { preview?: boolean; approve?: boolean; expected_pins?: Record<string, string> },
   ): Promise<{
     name: string;
     actions: string[];
@@ -597,6 +609,7 @@ export class SourdoughAdminClient {
       body: JSON.stringify({
         preview: opts?.preview ?? false,
         approve: opts?.approve ?? false,
+        ...(opts?.expected_pins !== undefined ? { expected_pins: opts.expected_pins } : {}),
       }),
     });
   }

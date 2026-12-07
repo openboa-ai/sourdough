@@ -13,9 +13,11 @@ ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements-dev.lock pyproject.toml README.md ./
 COPY src ./src
+COPY external ./external
 
 RUN python -m pip install --require-hashes -r requirements-dev.lock \
-    && python -m pip install --no-build-isolation --no-deps .
+    && python -m pip install --no-build-isolation --no-deps . \
+    && python -m pip install --no-build-isolation --no-deps ./external
 
 FROM python:3.14.2-slim AS runtime
 

@@ -43,7 +43,7 @@ def _grant_paper_connector_sod(admin: TestClient) -> None:
         "/v1/admin/actions/call",
         json={"action": "policy.list", "args": {}},
     ).json()["data"]["policies"]
-    ceo_boundary = next(p for p in ceo_pol if p["name"] == "founding-ceo-boundary")
+    ceo_grant = next(p for p in ceo_pol if p["name"] == "founding-ceo-policy")
     fin_boundary = next(p for p in ceo_pol if p["name"] == "founding-finance-boundary")
 
     admin.post(
@@ -51,9 +51,9 @@ def _grant_paper_connector_sod(admin: TestClient) -> None:
         json={
             "action": "policy.upsert",
             "args": {
-                "name": "founding-ceo-boundary",
-                "description": ceo_boundary["description"],
-                "expected_version": ceo_boundary["version"],
+                "name": "founding-ceo-policy",
+                "description": ceo_grant["description"],
+                "expected_version": ceo_grant["version"],
                 "statements": [
                     {"effect": "allow", "action_pattern": "collab.*"},
                     {"effect": "allow", "action_pattern": "work.*"},

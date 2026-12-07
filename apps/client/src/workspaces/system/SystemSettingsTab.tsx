@@ -10,7 +10,7 @@ import {
 } from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
 import type { BackendHealthEntry } from "../../api/types";
-import { SchemaFormFields } from "../../external/SchemaFormFields";
+import { SchemaFormFields } from "../../components/SchemaFormFields";
 import { useCompany } from "../../state/companyStore";
 
 export function SystemSettingsTab() {

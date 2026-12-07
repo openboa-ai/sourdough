@@ -244,6 +244,7 @@ class ConnectorRecord:
     secret_ref: str | None = None
     webhook_secret_ref: str | None = None
     cached_actions_json: str = "[]"
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -145,14 +145,15 @@ jobs:
         run: |
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-build-isolation --no-deps .
+          python -m pip install --no-build-isolation --no-deps ./external
       - name: Run format, lint, typecheck, and test gates
         shell: bash
         run: |
           set -euo pipefail
-          python -m ruff format --check src tests
-          python -m ruff check src tests
+          python -m ruff format --check src external tests
+          python -m ruff check src external tests
           if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('mypy') else 1)"; then
-            python -m mypy --strict src tests
+            python -m mypy --strict src external tests
           fi
           if python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('pytest') else 1)"; then
             python -m pytest -q tests

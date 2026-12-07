@@ -1,4 +1,4 @@
-"""Cohesive connector registration, patching, sync & MCP pin-approval helpers."""
+"""Cohesive connector registration, patching, sync & pin-approval helpers."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.connectors.catalog import (
     build_patched_connector_record,
+    reconcile_cached_actions_on_config_change,
     serialize_action_specs,
     validate_adapter_config,
 )
@@ -22,6 +23,7 @@ from sourdough.foundation.contracts.connector import (
     ConnectorActionSpec,
     ConnectorAdapter,
     HttpClient,
+    PinnableConnectorAdapter,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore
@@ -31,8 +33,8 @@ from sourdough.foundation.contracts.state_models import (
     ConnectorInboundMode,
     ConnectorRecord,
 )
-from sourdough.foundation.contracts.types import IdGenerator
-from sourdough.foundation.errors import NotFoundError, SchemaDriftError
+from sourdough.foundation.contracts.types import CONNECTOR_NAME_RE, IdGenerator
+from sourdough.foundation.errors import NotFoundError, SchemaDriftError, ValidationFailedError
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +50,7 @@ class RegisterConnectorInput:
     secret_ref: str | None = None
     webhook_secret_ref: str | None = None
     call_policy: Mapping[str, Any] | None = None
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +88,16 @@ class DriftAuditDeps:
     audit: AuditService | None
 
 
+def validate_connector_name(name: str) -> str:
+    """Validate connector slug strictly against CONNECTOR_NAME_RE (^[a-z][a-z0-9_-]{0,63}$)."""
+    if not isinstance(name, str) or not CONNECTOR_NAME_RE.fullmatch(name):
+        raise ValidationFailedError(
+            f"Invalid connector name '{name}'.",
+            hint="Use lowercase letters, digits, '_' or '-', starting with a letter (1-64 chars).",
+        )
+    return name
+
+
 def persist_registered_connector(
     state: StateStore,
     req: RegisterConnectorInput,
@@ -94,13 +107,24 @@ def persist_registered_connector(
     now_ns: int,
 ) -> ConnectorRecord:
     """Validate and upsert a connector record inside a single write UoW."""
+    clean_name = validate_connector_name(req.name)
     cfg_json = validate_adapter_config(adapter, req.config)
     pol_json = parse_call_policy(req.call_policy).model_dump_json()
     with state.begin_write() as uow:
-        existing = uow.connectors.get_connector(req.name)
+        existing = uow.connectors.get_connector(clean_name)
+        preset_id = (
+            req.preset_id
+            if req.preset_id is not None
+            else (existing.preset_id if existing else None)
+        )
+        next_cached = reconcile_cached_actions_on_config_change(
+            existing.cached_actions_json if existing else "[]",
+            adapter,
+            json.loads(cfg_json),
+        )
         rec = ConnectorRecord(
             connector_id=existing.connector_id if existing else ids.new_id("conn"),
-            name=req.name,
+            name=clean_name,
             adapter_type=req.adapter_type,
             environment=req.environment,
             config_json=cfg_json,
@@ -112,7 +136,8 @@ def persist_registered_connector(
             updated_at_ns=now_ns,
             secret_ref=req.secret_ref,
             webhook_secret_ref=req.webhook_secret_ref,
-            cached_actions_json=existing.cached_actions_json if existing else "[]",
+            cached_actions_json=next_cached,
+            preset_id=preset_id,
         )
         uow.connectors.upsert_connector(rec)
         uow.commit()
@@ -184,14 +209,45 @@ async def record_schema_drift_event(
     )
 
 
+def _validate_expected_pins(expected_pins: Mapping[str, str] | None) -> dict[str, str]:
+    if expected_pins is None:
+        raise ValidationFailedError(
+            "Approving connector pins requires 'expected_pins' from a prior preview.",
+            hint="Run sync with preview=true first, then pass expected_pins={tool: sha256}.",
+        )
+    normalized: dict[str, str] = {}
+    for k, v in expected_pins.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            raise ValidationFailedError("'expected_pins' must map non-empty tool names to hashes.")
+        normalized[k] = v
+    return normalized
+
+
+def _describe_pin_mismatch(expected: Mapping[str, str], live: Mapping[str, str]) -> str:
+    added = sorted(set(live) - set(expected))
+    removed = sorted(set(expected) - set(live))
+    changed = sorted(k for k in set(live) & set(expected) if live[k] != expected[k])
+    parts: list[str] = []
+    if added:
+        parts.append(f"added={added}")
+    if removed:
+        parts.append(f"removed={removed}")
+    if changed:
+        parts.append(f"changed={changed}")
+    return f"Pin approval TOCTOU drift detected ({', '.join(parts)})."
+
+
 async def run_connector_sync(
-    ctx: ConnectorSyncContext, *, preview: bool = False, approve: bool = False
+    ctx: ConnectorSyncContext,
+    *,
+    preview: bool = False,
+    approve: bool = False,
+    expected_pins: Mapping[str, str] | None = None,
 ) -> SyncResult:
-    """Execute connector action discovery, 2-step MCP pin approval, or fail-closed sync."""
-    preview_fn = getattr(ctx.adapter, "preview_tools", None)
-    if (preview or approve) and callable(preview_fn):
+    """Execute connector action discovery, 2-step TOCTOU-safe pin approval, or strict verify."""
+    if (preview or approve) and isinstance(ctx.adapter, PinnableConnectorAdapter):
         pairs: list[tuple[ConnectorActionSpec, str]] = list(
-            await preview_fn(ctx.cfg, http=ctx.http, auth=ctx.auth)
+            await ctx.adapter.preview_tools(ctx.cfg, http=ctx.http, auth=ctx.auth)
         )
         pending = [
             {
@@ -205,14 +261,16 @@ async def run_connector_sync(
         specs = [spec for spec, _ in pairs]
         if preview and not approve:
             return SyncResult(actions=[], pending_pins=pending, approved=False)
-        raw_cfg = json.loads(ctx.rec.config_json or "{}")
-        raw_cfg["pinned_tool_hashes"] = {spec.name: digest for spec, digest in pairs}
-        validated_cfg = ctx.adapter.config_schema().model_validate(raw_cfg).model_dump_json()
+        expected = _validate_expected_pins(expected_pins)
+        live_pins = {spec.name: digest for spec, digest in pairs}
+        if expected != live_pins:
+            detail = _describe_pin_mismatch(expected, live_pins)
+            await ctx.on_schema_drift(ctx.rec, ctx.actor_id, detail)
+            raise SchemaDriftError(detail)
         _persist_sync_state(
             ctx,
-            config_json=validated_cfg,
             cached_actions_json=serialize_action_specs(specs),
-            approved_pins=len(pairs),
+            approved_pins=live_pins,
         )
         return SyncResult(actions=specs, pending_pins=pending, approved=True)
 
@@ -223,9 +281,8 @@ async def run_connector_sync(
         raise
     _persist_sync_state(
         ctx,
-        config_json=ctx.rec.config_json,
         cached_actions_json=serialize_action_specs(specs),
-        approved_pins=0,
+        approved_pins=None,
     )
     return SyncResult(actions=specs, pending_pins=[], approved=False)
 
@@ -233,39 +290,48 @@ async def run_connector_sync(
 def _persist_sync_state(
     ctx: ConnectorSyncContext,
     *,
-    config_json: str,
     cached_actions_json: str,
-    approved_pins: int,
+    approved_pins: Mapping[str, str] | None,
 ) -> None:
-    rec = ctx.rec
-    updated = ConnectorRecord(
-        connector_id=rec.connector_id,
-        name=rec.name,
-        adapter_type=rec.adapter_type,
-        environment=rec.environment,
-        config_json=config_json,
-        auth_kind=rec.auth_kind,
-        inbound_mode=rec.inbound_mode,
-        call_policy_json=rec.call_policy_json,
-        status=rec.status,
-        created_at_ns=rec.created_at_ns,
-        updated_at_ns=ctx.now_ns,
-        secret_ref=rec.secret_ref,
-        webhook_secret_ref=rec.webhook_secret_ref,
-        cached_actions_json=cached_actions_json,
-    )
+    """Atomically re-read fresh connector state inside write UoW so PATCH/DELETE is never lost."""
     with ctx.state.begin_write() as uow:
+        fresh = uow.connectors.get_connector(ctx.rec.name)
+        if fresh is None:
+            raise NotFoundError(f"Connector '{ctx.rec.name}' was deleted during sync.")
+        next_cfg_json = fresh.config_json
+        if approved_pins is not None and isinstance(ctx.adapter, PinnableConnectorAdapter):
+            merged_cfg = ctx.adapter.apply_approved_pins(
+                json.loads(fresh.config_json or "{}"), approved_pins
+            )
+            next_cfg_json = ctx.adapter.config_schema().model_validate(merged_cfg).model_dump_json()
+        updated = ConnectorRecord(
+            connector_id=fresh.connector_id,
+            name=fresh.name,
+            adapter_type=fresh.adapter_type,
+            environment=fresh.environment,
+            config_json=next_cfg_json,
+            auth_kind=fresh.auth_kind,
+            inbound_mode=fresh.inbound_mode,
+            call_policy_json=fresh.call_policy_json,
+            status=fresh.status,
+            created_at_ns=fresh.created_at_ns,
+            updated_at_ns=ctx.now_ns,
+            secret_ref=fresh.secret_ref,
+            webhook_secret_ref=fresh.webhook_secret_ref,
+            cached_actions_json=cached_actions_json,
+            preset_id=fresh.preset_id,
+        )
         uow.connectors.upsert_connector(updated)
-        if ctx.audit is not None and approved_pins > 0:
+        if ctx.audit is not None and approved_pins is not None:
             ctx.audit.record_in_uow(
                 uow,
                 AuditEventInput(
                     actor_id=ctx.actor_id,
                     action="connector.sync_approve",
-                    resource=f"connector:{rec.name}",
+                    resource=f"connector:{fresh.name}",
                     outcome="allowed",
-                    reason_code="mcp_pins_approved",
-                    metadata={"pinned_count": approved_pins},
+                    reason_code="connector_pins_approved",
+                    metadata={"pinned_count": len(approved_pins)},
                 ),
                 now_ns=ctx.now_ns,
             )
@@ -281,4 +347,5 @@ __all__ = [
     "persist_registered_connector",
     "record_schema_drift_event",
     "run_connector_sync",
+    "validate_connector_name",
 ]

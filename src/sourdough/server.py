@@ -42,7 +42,7 @@ from sourdough.company import (
     build_core_action_catalog,
 )
 from sourdough.company.admin.board_overview import import_legacy_board_ack
-from sourdough.external import discover_connector_adapters, discover_connector_presets
+from sourdough.company.connectors.plugin_loader import load_connector_plugins
 from sourdough.foundation.config import ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
@@ -96,6 +96,23 @@ class ControlPlaneRuntime:
     orchestrator: ControlPlaneOrchestrator
     event_hub: AdminEventHub
     server: DualListenerServer
+
+
+def _build_connectors_service(
+    state: SqlStateStore,
+    secrets: SecretStore,
+    events: EventTransport,
+    audit: AuditService,
+    pause: OperationalPauseService,
+) -> ConnectorService:
+    adapters, presets = load_connector_plugins()
+    return ConnectorService(
+        state=state,
+        secrets=secrets,
+        transport=events,
+        adapters=adapters,
+        hooks=ConnectorServiceHooks(audit=audit, pause_guard=pause, presets=presets),
+    )
 
 
 def build_control_plane(
@@ -162,17 +179,7 @@ def build_control_plane(
         transport=events,
     )
     ledger = LedgerService(state=state, config_provider=_cfg_provider)
-    connectors = ConnectorService(
-        state=state,
-        secrets=secrets,
-        transport=events,
-        adapters=discover_connector_adapters(),
-        hooks=ConnectorServiceHooks(
-            audit=audit,
-            pause_guard=pause,
-            presets=discover_connector_presets(),
-        ),
-    )
+    connectors = _build_connectors_service(state, secrets, events, audit, pause)
     catalog = build_core_action_catalog(
         CoreCatalogDeps(
             state=state,

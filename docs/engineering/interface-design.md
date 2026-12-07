@@ -119,7 +119,7 @@ flowchart LR
   CLI & PY -->|"HTTP/HTTPS + Bearer ShiftToken (Single L7 Egress Rule)"| HTTP
 ```
 
-  1. **Zero Plane 2 MCP Server Dependency:** Plane 2 attaches zero MCP servers (`acpx` needs zero `--mcp-config`). Plane 1 STILL acts as an outbound MCP **client** (`src/sourdough/external/mcp.py` via optional `mcp` extra) to connect to external third-party Remote MCP servers. If a shell-less API-only `AgentAdapter` is ever added later, a thin `POST /mcp` adapter can sit on top of the exact same 3-method `ActionDispatcher` Protocol with zero Core changes.
+  1. **Zero Plane 2 MCP Server Dependency:** Plane 2 attaches zero MCP servers (`acpx` needs zero `--mcp-config`). Plane 1 STILL acts as an outbound MCP **client** (`external/drivers/mcp/` loaded via `entry_points(group="sourdough.connectors")`) to connect to external third-party Remote MCP servers. If a shell-less API-only `AgentAdapter` is ever added later, a thin `POST /mcp` adapter can sit on top of the exact same 3-method `ActionDispatcher` Protocol with zero Core changes.
   2. **Stream, Argument & Plane 2 Verification Discipline (`sd` CLI, `ADR-39`):**
      - `stdout` emits strictly pure JSON (never ANSI colors, tables, or logs); `stderr` emits structured JSON errors + non-zero exit codes.
      - Complex JSON arguments are accepted via `--json '<str>'`, `--file <path>`, or `--stdin` (eliminating shell-escaping failures).

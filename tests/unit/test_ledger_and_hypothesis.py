@@ -15,6 +15,7 @@ from sourdough.foundation.config import ConfigManager, RateCardConfig
 from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state_models import (
     AgentRecord,
+    ConnectorRecord,
     LedgerAccountRecord,
     LedgerEntryRecord,
     LedgerTransactionRecord,
@@ -121,6 +122,23 @@ def test_ledger_service_billing_mode_separation_and_external_settlement(
         assert len(txs) == 1  # ONLY sh-api auto-posted!
 
         # 3. External financial.settled uses deterministic ext:<conn>:<ref> idempotency key!
+        with state.begin_write() as uow:
+            uow.connectors.upsert_connector(
+                ConnectorRecord(
+                    connector_id="conn-stripe-live",
+                    name="stripe",
+                    adapter_type="http_webhook",
+                    environment="live",
+                    config_json="{}",
+                    auth_kind="none",
+                    inbound_mode="webhook",
+                    call_policy_json="{}",
+                    status="active",
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            uow.commit()
         payload = {
             "idempotency_key": "ext-evt-1",
             "external_ref": "settle_001",

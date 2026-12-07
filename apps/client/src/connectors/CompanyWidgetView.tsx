@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, EmptyResult, Inline, Notice, Stack, Text } from "@openboa/yogurt";
 import type { CompanyWidgetBlockSpec, ConnectorViewResponse } from "../api/types";
+import { clampWidgetRefreshSeconds } from "./repoWidgets";
 import { WidgetGridRenderer, type WidgetGridItem } from "./WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
 
@@ -97,17 +98,19 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
     return () => {
       seqRef.current += 1;
     };
-  }, [widgetPath, refreshAllBlocks]);
+  }, [widgetPath, data.status?.instance_id, refreshAllBlocks]);
+
+  const clampedRefreshSeconds = clampWidgetRefreshSeconds(widget?.manifest?.refresh_seconds);
 
   useEffect(() => {
-    const secs = widget?.manifest?.refresh_seconds;
-    if (!secs || secs < 5) return;
+    if (!clampedRefreshSeconds) return;
     const timer = window.setInterval(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      void refreshAllBlocks(true);
-    }, secs * 1000);
+      // Periodic polling honors Plane 1 read-through TTL cache (refresh=false).
+      void refreshAllBlocks(false);
+    }, clampedRefreshSeconds * 1000);
     return () => window.clearInterval(timer);
-  }, [widget?.manifest?.refresh_seconds, refreshAllBlocks]);
+  }, [clampedRefreshSeconds, refreshAllBlocks]);
 
   if (!widget) {
     return (
@@ -151,9 +154,9 @@ export function CompanyWidgetView({ widgetPath }: { widgetPath: string }) {
               <Badge tone="brand" dot={false}>
                 Company Widget
               </Badge>
-              {manifest?.refresh_seconds && (
+              {clampedRefreshSeconds && (
                 <Badge tone="neutral" dot={false}>
-                  Auto {manifest.refresh_seconds}s
+                  Auto {clampedRefreshSeconds}s
                 </Badge>
               )}
             </Inline>

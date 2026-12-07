@@ -6,6 +6,7 @@ import errno
 import os
 import pathlib
 import re
+import tempfile
 
 from sourdough.foundation.contracts.secrets import MaskedSecret
 from sourdough.foundation.errors import (
@@ -35,18 +36,32 @@ def _parse_key(secret_ref_or_key: str) -> str:
 def _write_secret_file(directory: pathlib.Path, clean_key: str, secret: str) -> None:
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     target = directory / clean_key
-    tmp = directory / f".{clean_key}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{clean_key}.", suffix=".tmp", dir=directory)
+    tmp = pathlib.Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(secret)
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
         os.replace(tmp, target)
         os.chmod(target, 0o600)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _read_nonblank_secret(path: pathlib.Path) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
+            return None
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        value = handle.read().strip()
+    return value or None
 
 
 class FileSecretStore:
@@ -55,7 +70,8 @@ class FileSecretStore:
     When primary ``secrets_dir`` is mounted read-only (e.g. ``/run/secrets:ro`` in hardened
     containers), writes fall back transparently to Plane 1 ``write_dir`` (``/data/secrets``)
     and reads resolve ``write_dir`` before ``secrets_dir`` so Board rotations and OAuth 2.1
-    refreshes persist without mutating read-only operator mounts.
+    refreshes persist without mutating read-only operator mounts. Writing to ``secrets_dir``
+    clears any shadowed copy in ``write_dir`` so reads always observe the latest value.
     """
 
     store_name = "file"
@@ -77,21 +93,20 @@ class FileSecretStore:
             candidates = self._read_candidates(secret_ref)
         except ValidationFailedError:
             return False
-        return any(p.is_file() and not p.is_symlink() for p in candidates)
+        for path in candidates:
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                if _read_nonblank_secret(path) is not None:
+                    return True
+            except OSError:
+                continue
+        return False
 
     def resolve_secret(self, secret_ref: str) -> MaskedSecret:
-        candidates = self._read_candidates(secret_ref)
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        for path in candidates:
-            try:
-                fd = os.open(path, flags)
-            except OSError as exc:
-                if exc.errno in {errno.ENOENT, errno.ELOOP, errno.ENOTDIR}:
-                    continue
-                raise
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                value = handle.read().strip()
-            if value:
+        for path in self._read_candidates(secret_ref):
+            value = _read_nonblank_secret(path)
+            if value is not None:
                 return MaskedSecret(value)
         raise NotFoundError(
             f"Secret '{secret_ref}' is not available in FileSecretStore.",
@@ -100,8 +115,8 @@ class FileSecretStore:
 
     def put_secret(self, key: str, secret: str) -> str:
         clean_key = _parse_key(key)
-        if not secret:
-            raise ValidationFailedError("Secret value must be non-empty.")
+        if not secret.strip():
+            raise ValidationFailedError("Secret value must not be empty or whitespace-only.")
         try:
             _write_secret_file(self._dir, clean_key, secret)
         except OSError as exc:
@@ -111,6 +126,8 @@ class FileSecretStore:
                     hint="Mount secrets_dir writable or configure a writable secret backend.",
                 ) from None
         else:
+            if self._write_dir is not None:
+                (self._write_dir / clean_key).unlink(missing_ok=True)
             return f"file:{clean_key}"
         try:
             _write_secret_file(self._write_dir, clean_key, secret)

@@ -83,6 +83,7 @@ class ConnectorSummaryDto:
     webhook_secret_present: bool = False
     stream_status: str | None = None
     actions: tuple[str, ...] = ()
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +99,7 @@ class ConnectorRegistrationDto:
     environment: str
     status: str
     actions: tuple[str, ...]
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

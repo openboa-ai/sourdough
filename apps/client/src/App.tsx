@@ -45,20 +45,33 @@ function RoutedClient() {
     const connector = url.searchParams.get("connector") || url.searchParams.get("oauth_connector");
     const code = url.searchParams.get("code");
     const state = url.searchParams.get("state");
-    if (!connector || !code || !state || (!isCallbackPath && !url.searchParams.has("oauth_connector"))) {
+    if (!code || !state || (!isCallbackPath && !connector)) {
       return;
     }
-    const fingerprint = `${connector}:${state}`;
+    const fingerprint = `${connector ?? "__state__"}:${state}`;
     if (oauthHandledRef.current === fingerprint) return;
     oauthHandledRef.current = fingerprint;
-    const redirectUri = `${url.origin}${url.pathname}?connector=${encodeURIComponent(connector)}`;
-    void client
-      .callbackConnectorOauth(connector, { code, state, redirect_uri: redirectUri })
-      .then(async () => {
-        pushToast(`Authorized OAuth connection for '${connector}'.`);
+    const fixedRedirectUri = `${url.origin}${url.pathname}`;
+    const call = connector
+      ? client.callbackConnectorOauth(connector, {
+          code,
+          state,
+          redirect_uri: `${fixedRedirectUri}?connector=${encodeURIComponent(connector)}`,
+        })
+      : client.callbackConnectorOauthByState({
+          code,
+          state,
+          redirect_uri: fixedRedirectUri,
+        });
+    void call
+      .then(async (res) => {
+        const resolvedName = res.name || connector || "";
+        pushToast(`Authorized OAuth connection for '${resolvedName}'.`);
         window.history.replaceState({}, "", "/");
         await refreshAll();
-        openAppView(connector, "__summary__");
+        if (resolvedName) {
+          openAppView(resolvedName, "__summary__");
+        }
       })
       .catch((err: unknown) => {
         pushToast(err instanceof Error ? err.message : "OAuth callback failed.");
@@ -133,7 +146,9 @@ function RoutedClient() {
       content = <AppConnectPage />;
       break;
     case "app_settings":
-      content = <AppSettingsPage connectorName={activeRoute.connectorName} />;
+      content = (
+        <AppSettingsPage key={activeRoute.connectorName} connectorName={activeRoute.connectorName} />
+      );
       break;
     case "finance":
       content = <FinanceWorkspace />;

@@ -1,4 +1,4 @@
-"""Lean built-in HttpWebhookAdapter (zero REST DSL, views, slack_v0 challenge & HMAC)."""
+"""Lean HttpWebhookAdapter supporting signed webhooks, verified challenges, JSON calls & views."""
 
 from __future__ import annotations
 
@@ -8,14 +8,15 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from sourdough.external.http_webhook_models import (
+from external.drivers.http_webhook.models import (
     HttpViewConfig,
     HttpWebhookConfig,
     OutboundJsonAction,
     append_query_params,
     parse_reconcile_body,
+    resolve_endpoint_url,
 )
-from sourdough.external.webhook_verify import header_get, verify_webhook_signature
+from external.sdk.webhook_verify import header_get, verify_webhook_signature
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,
@@ -45,16 +46,17 @@ from sourdough.foundation.errors import (
 
 
 class HttpWebhookAdapter:
-    """Built-in stateless HttpWebhookAdapter strictly outside company/ (ADR-26, REQ-CONN-04)."""
+    """Stateless HttpWebhookAdapter registered via entry_points (ADR-26, REQ-CONN-04)."""
 
     adapter_type = "http_webhook"
     capabilities = ConnectorCapabilities(
         supports_outbound=True,
         supports_webhook_inbound=True,
-        supports_stream_inbound=True,
+        supports_stream_inbound=False,
         supports_idempotency_key=True,
         supports_reconcile=True,
         supports_views=True,
+        supports_oauth_discovery=True,
     )
 
     def config_schema(self) -> type[BaseModel]:
@@ -72,6 +74,27 @@ class HttpWebhookAdapter:
             pkce_required=True,
             client_id=config.oauth_client_id,
         )
+
+    def discovery_url(self, config: BaseModel) -> str | None:
+        if not isinstance(config, HttpWebhookConfig):
+            return None
+        if config.health_url:
+            return resolve_endpoint_url(config.health_url, config.base_url)
+        if config.base_url and config.base_url.strip():
+            return config.base_url.strip()
+        return None
+
+    def apply_discovered_oauth(
+        self, raw_config: Mapping[str, Any], oauth: OAuthConfig
+    ) -> Mapping[str, Any]:
+        merged = dict(raw_config)
+        merged["oauth_authorize_url"] = oauth.authorize_url
+        merged["oauth_token_url"] = oauth.token_url
+        if oauth.client_id and not merged.get("oauth_client_id"):
+            merged["oauth_client_id"] = oauth.client_id
+        if oauth.scopes and not merged.get("oauth_scopes"):
+            merged["oauth_scopes"] = list(oauth.scopes)
+        return merged
 
     def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]:
         assert isinstance(config, HttpWebhookConfig)
@@ -92,10 +115,11 @@ class HttpWebhookAdapter:
         assert isinstance(config, HttpWebhookConfig)
         if not config.health_url:
             return HealthStatus(ok=True, detail="Webhook-only connector ready.")
+        url = resolve_endpoint_url(config.health_url, config.base_url)
         headers: dict[str, str] = {}
         if auth is not None:
             auth.apply_outbound_headers(headers)
-        resp = await http.request("GET", config.health_url, headers=headers, timeout_seconds=10.0)
+        resp = await http.request("GET", url, headers=headers, timeout_seconds=10.0)
         return HealthStatus(ok=200 <= resp.status_code < 300, detail=f"HTTP {resp.status_code}")
 
     async def list_actions(
@@ -123,10 +147,11 @@ class HttpWebhookAdapter:
             auth.apply_outbound_headers(headers)
         if request.idempotency_key:
             headers["Idempotency-Key"] = request.idempotency_key
+        base_target = resolve_endpoint_url(spec.url, config.base_url)
         url = (
-            append_query_params(spec.url, request.args)
+            append_query_params(base_target, request.args)
             if spec.method == "GET" and request.args
-            else spec.url
+            else base_target
         )
         try:
             resp = await http.request(
@@ -164,7 +189,8 @@ class HttpWebhookAdapter:
             return ReconcileUnsupported(
                 reason="HttpWebhookAdapter requires reconcile_url to reconcile outbox records."
             )
-        url = append_query_params(config.reconcile_url, {"idempotency_key": idempotency_key})
+        reconcile_target = resolve_endpoint_url(config.reconcile_url, config.base_url)
+        url = append_query_params(reconcile_target, {"idempotency_key": idempotency_key})
         headers: dict[str, str] = {"Accept": "application/json"}
         if auth is not None:
             auth.apply_outbound_headers(headers)
@@ -241,8 +267,9 @@ class HttpWebhookAdapter:
         headers: dict[str, str] = {"Accept": "application/json"}
         if auth is not None:
             auth.apply_outbound_headers(headers)
+        target = resolve_endpoint_url(spec.url, config.base_url)
         resp = await http.request(
-            "GET", append_query_params(spec.url, params), headers=headers, timeout_seconds=15.0
+            "GET", append_query_params(target, params), headers=headers, timeout_seconds=15.0
         )
         if not (200 <= resp.status_code < 300):
             raise ExternalTransportError(f"View '{view_id}' upstream HTTP {resp.status_code}.")

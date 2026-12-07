@@ -11,21 +11,23 @@ from typing import Any
 
 import httpx
 import pytest
+from external.drivers.http_webhook import (
+    HttpWebhookAdapter,
+    HttpWebhookConfig,
+    OutboundJsonAction,
+)
+from external.drivers.mcp import (
+    McpConnectorAdapter,
+    McpConnectorConfig,
+    compute_tool_schema_hash,
+)
 
 from sourdough.company.connectors import (
     PinnedSsrfHttpClient,
     SecretStoreAuthContext,
     SsrfPolicy,
 )
-from sourdough.external import (
-    HttpWebhookAdapter,
-    HttpWebhookConfig,
-    McpConnectorAdapter,
-    McpConnectorConfig,
-    OutboundJsonAction,
-    compute_tool_schema_hash,
-    discover_connector_adapters,
-)
+from sourdough.company.connectors.plugin_loader import load_connector_plugins
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     InvokeSucceeded,
@@ -230,7 +232,7 @@ async def test_mcp_connector_adapter_sha256_schema_pinning_blocks_rug_pull() -> 
 
 
 def test_discover_connector_adapters_includes_builtins() -> None:
-    found = discover_connector_adapters()
+    found, _presets = load_connector_plugins()
     assert "http_webhook" in found
     assert "mcp" in found
 

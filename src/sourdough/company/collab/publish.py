@@ -30,6 +30,10 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
     VersionConflictError,
 )
+from sourdough.foundation.protected_paths import (
+    PROTECTED_PATHS_CONFIG_FILE,
+    enforce_protected_paths_on_merge,
+)
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.work_branches import normalize_work_branch, work_branch_aliases
 
@@ -224,6 +228,23 @@ class PublishCoordinator:
             associated=associated,
             admin_ids=cfg.company.admin_ids,
         )
+        if not is_board:
+            preview = self._repo.publish_change(
+                PublishRequest(
+                    mode="propose",
+                    branch=req.branch,
+                    actor_id=req.actor_id,
+                    dry_run=True,
+                    is_board_actor=False,
+                )
+            )
+            try:
+                raw_prot: bytes | None = self._repo.read_file(
+                    PROTECTED_PATHS_CONFIG_FILE, ref=cfg.repo.default_branch
+                )
+            except NotFoundError:
+                raw_prot = None
+            enforce_protected_paths_on_merge(preview.changed_files, raw_prot, is_board=False)
         return target, associated
 
     async def publish(self, req: PublishFlowInput) -> PublishResult:

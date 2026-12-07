@@ -10,6 +10,8 @@ from typing import Protocol
 
 AGENT_ID_PATTERN = r"[a-z][a-z0-9_-]{1,47}"
 AGENT_ID_RE = re.compile(rf"^{AGENT_ID_PATTERN}$")
+CONNECTOR_NAME_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
+CONNECTOR_NAME_RE = re.compile(rf"^{CONNECTOR_NAME_PATTERN}$")
 
 
 def normalize_agent_id(actor_or_agent: str) -> str:

@@ -1,13 +1,13 @@
 import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { Yogurt } from "@openboa/yogurt/yogurt";
-import { ViewBlockRenderer } from "../external/ViewBlockRenderer";
-import { WidgetGridRenderer } from "../external/WidgetGridRenderer";
-import { parseCompanyWidgetManifest } from "../external/repoWidgets";
+import { ViewBlockRenderer } from "../connectors/ViewBlockRenderer";
+import { WidgetGridRenderer } from "../connectors/WidgetGridRenderer";
+import { parseCompanyWidgetManifest } from "../connectors/repoWidgets";
 import {
   computeEffectiveConnectorAccess,
   resolvePermissionPresetsForConnector,
-} from "../external/connectorAccess";
+} from "../connectors/connectorAccess";
 import type {
   AgentItem,
   ConnectorItem,

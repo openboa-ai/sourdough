@@ -9,7 +9,7 @@ import socket
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
@@ -24,6 +24,8 @@ from sourdough.foundation.telemetry import current_trace_id
 
 DnsResolver = Callable[[str, int], Sequence[str]]
 
+_MAX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _BLOCKED_NETS = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -98,9 +100,16 @@ def _default_resolve(host: str, port: int) -> list[str]:
     return ips
 
 
-def is_blocked_ip(ip_str: str) -> bool:
-    """Return True if ip_str belongs to loopback, private, link-local, or metadata ranges."""
-    addr = ipaddress.ip_address(ip_str)
+def _is_blocked_addr(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_blocked_addr(addr.ipv4_mapped):
+            return True
+        if addr.sixtofour is not None and _is_blocked_addr(addr.sixtofour):
+            return True
+        if addr.teredo is not None and (
+            _is_blocked_addr(addr.teredo[0]) or _is_blocked_addr(addr.teredo[1])
+        ):
+            return True
     if (
         addr.is_private
         or addr.is_loopback
@@ -111,6 +120,11 @@ def is_blocked_ip(ip_str: str) -> bool:
     ):
         return True
     return any(addr in net for net in _BLOCKED_NETS)
+
+
+def is_blocked_ip(ip_str: str) -> bool:
+    """Return True if ip_str (or mapped IPv4) belongs to private, loopback, or metadata ranges."""
+    return _is_blocked_addr(ipaddress.ip_address(ip_str))
 
 
 def validate_and_pin_target(
@@ -169,6 +183,39 @@ async def _read_capped_stream(resp: httpx.Response, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
+def _strip_single_sse_space(value: str) -> str:
+    return value[1:] if value.startswith(" ") else value
+
+
+async def _iter_bounded_sse_lines(resp: httpx.Response, *, max_bytes: int) -> AsyncIterator[str]:
+    """Yield decoded SSE lines from raw byte chunks while enforcing a hard line byte cap."""
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        while True:
+            nl_idx = buf.find(b"\n")
+            if nl_idx == -1:
+                if len(buf) > max_bytes:
+                    raise ExternalTransportError(
+                        f"SSE line exceeded max_response_bytes ({max_bytes})."
+                    )
+                break
+            raw_line = bytes(buf[:nl_idx])
+            del buf[: nl_idx + 1]
+            if raw_line.endswith(b"\r"):
+                raw_line = raw_line[:-1]
+            if len(raw_line) > max_bytes:
+                raise ExternalTransportError(f"SSE line exceeded max_response_bytes ({max_bytes}).")
+            yield raw_line.decode("utf-8", errors="replace")
+    if buf:
+        if len(buf) > max_bytes:
+            raise ExternalTransportError(f"SSE line exceeded max_response_bytes ({max_bytes}).")
+        raw_tail = bytes(buf[:-1] if buf.endswith(b"\r") else buf)
+        yield raw_tail.decode("utf-8", errors="replace")
+
+
 async def _iter_sse_frames(
     resp: httpx.Response, *, max_bytes: int
 ) -> AsyncIterator[tuple[str | None, str, str]]:
@@ -176,8 +223,7 @@ async def _iter_sse_frames(
     ev_name = "message"
     data_lines: list[str] = []
     buf_size = 0
-    async for raw_line in resp.aiter_lines():
-        line = raw_line.rstrip("\r")
+    async for line in _iter_bounded_sse_lines(resp, max_bytes=max_bytes):
         if not line:
             if data_lines:
                 yield ev_id, ev_name, "\n".join(data_lines)
@@ -185,15 +231,19 @@ async def _iter_sse_frames(
             continue
         if line.startswith(":"):
             continue
-        if line.startswith("id:"):
-            ev_id = line[3:].strip()
-        elif line.startswith("event:"):
-            ev_name = line[6:].strip() or "message"
-        elif line.startswith("data:"):
-            chunk = line[5:].lstrip()
-            buf_size += len(chunk)
-            if buf_size <= max_bytes:
-                data_lines.append(chunk)
+        field, sep, raw_val = line.partition(":")
+        val = _strip_single_sse_space(raw_val) if sep else ""
+        if field == "id" and "\x00" not in val:
+            ev_id = val
+        elif field == "event":
+            ev_name = val or "message"
+        elif field == "data":
+            buf_size += len(val.encode("utf-8"))
+            if buf_size > max_bytes:
+                raise ExternalTransportError(
+                    f"SSE event exceeded max_response_bytes ({max_bytes})."
+                )
+            data_lines.append(val)
     if data_lines:
         yield ev_id, ev_name, "\n".join(data_lines)
 
@@ -206,13 +256,47 @@ def _pinned_request_target(
     path_q = parsed.path or "/"
     if parsed.query:
         path_q = f"{path_q}?{parsed.query}"
-    req_headers.setdefault("Host", parsed.netloc)
+    req_headers["Host"] = parsed.netloc
     extensions: dict[str, Any] = {"sni_hostname": host} if scheme == "https" else {}
     return f"{scheme}://{ip_host}:{port}{path_q}", extensions
 
 
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _advance_redirect(
+    cur_url: str,
+    cur_method: str,
+    status_code: int,
+    resp_headers: Mapping[str, str],
+    req_headers: dict[str, str],
+) -> tuple[str, str, bool]:
+    location = next((v for k, v in resp_headers.items() if k.lower() == "location"), "")
+    if not location:
+        raise PolicyDeniedError(f"HTTP redirect ({status_code}) missing Location header.")
+    next_url = urljoin(cur_url, location)
+    for k in [k for k in req_headers if k.lower() == "host"]:
+        req_headers.pop(k, None)
+    if _url_origin(cur_url) != _url_origin(next_url):
+        for k in [k for k in req_headers if k.lower() in {"authorization", "cookie"}]:
+            req_headers.pop(k, None)
+    drop_body = status_code == 303 or (
+        status_code in {301, 302} and cur_method.upper() not in {"GET", "HEAD"}
+    )
+    next_method = "GET" if drop_body else cur_method
+    if drop_body:
+        for k in [k for k in req_headers if k.lower() in {"content-length", "content-type"}]:
+            req_headers.pop(k, None)
+    return next_url, next_method, drop_body
+
+
 class PinnedSsrfHttpClient:
-    """HttpClient enforcing single-resolve IP pinning, disabled redirects & byte caps."""
+    """HttpClient enforcing single-resolve IP pinning, bounded redirect hops & byte caps."""
 
     def __init__(
         self,
@@ -233,25 +317,20 @@ class PinnedSsrfHttpClient:
     def resolver(self) -> DnsResolver:
         return self._resolver
 
-    async def request(
+    async def _send_single_hop(
         self,
         method: str,
         url: str,
+        req_headers: dict[str, str],
         *,
-        headers: Mapping[str, str] | None = None,
-        json_body: Any = None,
-        content: bytes | None = None,
-        timeout_seconds: float = 30.0,
-    ) -> HttpResponse:
+        json_body: Any,
+        content: bytes | None,
+        timeout_seconds: float,
+    ) -> tuple[int, dict[str, str], bytes]:
         scheme, host, port, pinned_ip = await asyncio.to_thread(
             validate_and_pin_target, url, self._policy, resolver=self._resolver
         )
-        req_headers = dict(headers or {})
-        trace_id = current_trace_id()
-        if trace_id and "traceparent" not in {k.lower() for k in req_headers}:
-            req_headers["traceparent"] = f"00-{trace_id}-0000000000000001-01"
-
-        # Pin connection directly to the validated resolved IP when using real network transport.
+        hop_headers = dict(req_headers)
         target_url = url
         extensions: dict[str, Any] = {}
         if self._transport is None:
@@ -261,9 +340,8 @@ class PinnedSsrfHttpClient:
                 host=host,
                 port=port,
                 pinned_ip=pinned_ip,
-                req_headers=req_headers,
+                req_headers=hop_headers,
             )
-
         try:
             async with (
                 httpx.AsyncClient(
@@ -274,7 +352,7 @@ class PinnedSsrfHttpClient:
                 client.stream(
                     method,
                     target_url,
-                    headers=req_headers,
+                    headers=hop_headers,
                     json=json_body,
                     content=content,
                     extensions=extensions or None,
@@ -286,12 +364,49 @@ class PinnedSsrfHttpClient:
                     raise PolicyDeniedError(
                         f"HTTP redirect ({status_code}) blocked by SSRF policy (REQ-CEXT-03)."
                     )
+                if status_code in _REDIRECT_STATUSES and self._policy.allow_redirects:
+                    return status_code, resp_headers, b""
                 body = await _read_capped_stream(resp, self._policy.max_response_bytes)
         except httpx.TimeoutException as exc:
             raise TimeoutError(f"Connector HTTP request timed out: {exc}") from exc
         except httpx.TransportError as exc:
             raise ExternalTransportError(f"Connector HTTP transport error: {exc}") from exc
-        return HttpResponse(status_code=status_code, headers=resp_headers, body=body)
+        return status_code, resp_headers, body
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        json_body: Any = None,
+        content: bytes | None = None,
+        timeout_seconds: float = 30.0,
+    ) -> HttpResponse:
+        req_headers = dict(headers or {})
+        trace_id = current_trace_id()
+        if trace_id and "traceparent" not in {k.lower() for k in req_headers}:
+            req_headers["traceparent"] = f"00-{trace_id}-0000000000000001-01"
+
+        cur_url, cur_method = url, method
+        cur_json, cur_content = json_body, content
+        for _ in range(_MAX_REDIRECTS + 1):
+            status_code, resp_headers, body = await self._send_single_hop(
+                cur_method,
+                cur_url,
+                req_headers,
+                json_body=cur_json,
+                content=cur_content,
+                timeout_seconds=timeout_seconds,
+            )
+            if status_code not in _REDIRECT_STATUSES or not self._policy.allow_redirects:
+                return HttpResponse(status_code=status_code, headers=resp_headers, body=body)
+            cur_url, cur_method, drop_body = _advance_redirect(
+                cur_url, cur_method, status_code, resp_headers, req_headers
+            )
+            if drop_body:
+                cur_json, cur_content = None, None
+        raise PolicyDeniedError(f"Exceeded max HTTP redirects ({_MAX_REDIRECTS}).")
 
     async def stream_sse(
         self,
@@ -299,6 +414,7 @@ class PinnedSsrfHttpClient:
         *,
         headers: Mapping[str, str] | None = None,
         timeout_seconds: float = 60.0,
+        on_connected: Callable[[], None] | None = None,
     ) -> AsyncIterator[tuple[str | None, str, str]]:
         """Stream bounded Server-Sent Events via SSRF-pinned GET -> (event_id, event_type, data)."""
         scheme, host, port, pinned_ip = await asyncio.to_thread(
@@ -318,15 +434,24 @@ class PinnedSsrfHttpClient:
             else (url, {})
         )
         timeout = httpx.Timeout(timeout_seconds, read=None)
-        async with (
-            httpx.AsyncClient(
-                transport=self._transport, follow_redirects=False, timeout=timeout
-            ) as client,
-            client.stream(
-                "GET", target_url, headers=req_headers, extensions=extensions or None
-            ) as resp,
-        ):
-            if not (200 <= resp.status_code < 300):
-                raise ExternalTransportError(f"SSE stream returned HTTP {resp.status_code}.")
-            async for frame in _iter_sse_frames(resp, max_bytes=self._policy.max_response_bytes):
-                yield frame
+        try:
+            async with (
+                httpx.AsyncClient(
+                    transport=self._transport, follow_redirects=False, timeout=timeout
+                ) as client,
+                client.stream(
+                    "GET", target_url, headers=req_headers, extensions=extensions or None
+                ) as resp,
+            ):
+                if not (200 <= resp.status_code < 300):
+                    raise ExternalTransportError(f"SSE stream returned HTTP {resp.status_code}.")
+                if on_connected is not None:
+                    on_connected()
+                async for frame in _iter_sse_frames(
+                    resp, max_bytes=self._policy.max_response_bytes
+                ):
+                    yield frame
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(f"SSE stream timed out: {exc}") from exc
+        except httpx.TransportError as exc:
+            raise ExternalTransportError(f"SSE transport error: {exc}") from exc

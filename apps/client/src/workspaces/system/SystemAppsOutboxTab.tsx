@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { Button, EmptyResult, Status } from "@openboa/yogurt";
+import { Button, Card, EmptyResult, Inline, Stack, Status, Text } from "@openboa/yogurt";
 import { openExternalUrl } from "../../api/desktopBridge";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
-import { humanActorName } from "../../state/format";
+import { humanActorName, isDesktopWebView } from "../../state/format";
 
 export function SystemAppsOutboxTab() {
   const {
+    connected,
+    baseUrl,
     client,
     data,
     openConnectApp,
@@ -18,11 +20,23 @@ export function SystemAppsOutboxTab() {
 
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
   const [pendingRemoveConnector, setPendingRemoveConnector] = useState<string | null>(null);
+  const [pendingPinReview, setPendingPinReview] = useState<{
+    connectorName: string;
+    pins: Array<{ name: string; summary?: string; sha256: string }>;
+  } | null>(null);
+  const [pendingOutboxResolution, setPendingOutboxResolution] = useState<{
+    outboxId: string;
+    actionName: string;
+    idempotencyKey: string;
+    outcome: "succeeded" | "failed";
+  } | null>(null);
+  const offline = !connected || !client;
 
   const handleStartOauth = async (name: string) => {
-    if (!client) return;
+    if (!client || !connected) return;
     try {
-      const redirectUri = `${window.location.origin}/oauth/callback?connector=${encodeURIComponent(name)}`;
+      const origin = isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
+      const redirectUri = `${origin}/oauth/callback`;
       const res = await client.startConnectorOauth(name, redirectUri);
       await openExternalUrl(res.authorize_url);
       pushToast(`Opened OAuth authorization for '${name}'.`);
@@ -32,12 +46,25 @@ export function SystemAppsOutboxTab() {
   };
 
   const handleConnectorOp = async (name: string, op: "test" | "sync" | "delete") => {
-    if (!client) return;
+    if (!client || !connected) return;
     try {
       if (op === "test") {
         const res = await client.testConnector(name);
         pushToast(`${name}: ${res.ok ? "Connected" : "Issue"} (${res.detail})`);
       } else if (op === "sync") {
+        const conn = data.connectors.find((c) => c.name === name);
+        const cat = conn
+          ? data.catalog.find((a) => a.adapter_type === conn.adapter_type)
+          : undefined;
+        if (cat?.capabilities.supports_pinning) {
+          const preview = await client.syncConnector(name, { preview: true });
+          const pins = preview.pending_pins ?? [];
+          if (pins.length > 0) {
+            setPendingPinReview({ connectorName: name, pins });
+            pushToast(`Previewed ${pins.length} tool(s) for '${name}' — review and approve pins.`);
+            return;
+          }
+        }
         const res = await client.syncConnector(name);
         pushToast(`Synced ${name}: ${res.actions.length} action(s) verified.`);
       } else {
@@ -50,8 +77,28 @@ export function SystemAppsOutboxTab() {
     }
   };
 
+  const handleApprovePins = async () => {
+    if (!client || !connected || !pendingPinReview) return;
+    try {
+      const expectedPins = Object.fromEntries(
+        pendingPinReview.pins.map((tool) => [tool.name, tool.sha256]),
+      );
+      const res = await client.syncConnector(pendingPinReview.connectorName, {
+        approve: true,
+        expected_pins: expectedPins,
+      });
+      pushToast(
+        `Approved and pinned ${res.actions.length} tool(s) for '${pendingPinReview.connectorName}'.`,
+      );
+      setPendingPinReview(null);
+      await refreshAll();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "Could not approve tool pins.");
+    }
+  };
+
   const handleReconcile = async (connectorId: string, idempotencyKey: string) => {
-    if (!client) return;
+    if (!client || !connected) return;
     const conn = data.connectors.find((c) => c.connector_id === connectorId);
     if (!conn) return;
     setReconcilingKey(idempotencyKey);
@@ -66,8 +113,9 @@ export function SystemAppsOutboxTab() {
     }
   };
 
-  const handleResolveOutbox = async (outboxId: string, outcome: "succeeded" | "failed") => {
-    if (!client) return;
+  const handleResolveOutboxConfirmed = async () => {
+    if (!client || !connected || !pendingOutboxResolution) return;
+    const { outboxId, outcome } = pendingOutboxResolution;
     setReconcilingKey(outboxId);
     try {
       await client.resolveOutbox(outboxId, outcome, "Resolved in System Outbox");
@@ -82,6 +130,47 @@ export function SystemAppsOutboxTab() {
 
   return (
     <div className="sd-system-wide">
+      {pendingPinReview && (
+        <Card
+          title={`Approve tool schema pins for "${pendingPinReview.connectorName}"`}
+          description="Verify SHA-256 digests before updating pinned remote tools."
+          headerAction={
+            <Inline gap={6}>
+              <Button
+                type="button"
+                emphasis="quiet"
+                size="compact"
+                onClick={() => setPendingPinReview(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                emphasis="filled"
+                tone="brand"
+                size="compact"
+                disabled={offline}
+                onClick={() => void handleApprovePins()}
+              >
+                Approve &amp; Pin ({pendingPinReview.pins.length})
+              </Button>
+            </Inline>
+          }
+        >
+          <Stack gap={6}>
+            {pendingPinReview.pins.map((tool) => (
+              <Inline key={tool.name} justify="between" gap={12} wrap>
+                <span className="sd-label sd-mono">
+                  {tool.name}
+                  {tool.summary ? ` — ${tool.summary}` : ""}
+                </span>
+                <Text variant="meta">{tool.sha256.slice(0, 16)}…</Text>
+              </Inline>
+            ))}
+          </Stack>
+        </Card>
+      )}
+
       <section>
         <div className="sd-section-head">
           <span className="sd-section-title">
@@ -164,6 +253,7 @@ export function SystemAppsOutboxTab() {
                               type="button"
                               emphasis="quiet"
                               size="compact"
+                              disabled={offline}
                               onClick={() => void handleStartOauth(c.name)}
                             >
                               Authorize
@@ -173,6 +263,7 @@ export function SystemAppsOutboxTab() {
                             type="button"
                             emphasis="quiet"
                             size="compact"
+                            disabled={offline}
                             onClick={() => void handleConnectorOp(c.name, "test")}
                           >
                             Test
@@ -181,6 +272,7 @@ export function SystemAppsOutboxTab() {
                             type="button"
                             emphasis="quiet"
                             size="compact"
+                            disabled={offline}
                             onClick={() => void handleConnectorOp(c.name, "sync")}
                           >
                             Sync
@@ -190,6 +282,7 @@ export function SystemAppsOutboxTab() {
                             emphasis="quiet"
                             tone="danger"
                             size="compact"
+                            disabled={offline}
                             onClick={() => setPendingRemoveConnector(c.name)}
                           >
                             Remove
@@ -254,7 +347,7 @@ export function SystemAppsOutboxTab() {
                             type="button"
                             emphasis="filled"
                             size="compact"
-                            disabled={reconcilingKey === o.idempotency_key}
+                            disabled={offline || reconcilingKey === o.idempotency_key}
                             onClick={() => void handleReconcile(o.connector_id, o.idempotency_key)}
                           >
                             Reconcile
@@ -263,8 +356,15 @@ export function SystemAppsOutboxTab() {
                             type="button"
                             emphasis="quiet"
                             size="compact"
-                            disabled={reconcilingKey === o.outbox_id}
-                            onClick={() => void handleResolveOutbox(o.outbox_id, "succeeded")}
+                            disabled={offline || reconcilingKey === o.outbox_id}
+                            onClick={() =>
+                              setPendingOutboxResolution({
+                                outboxId: o.outbox_id,
+                                actionName: o.action_name,
+                                idempotencyKey: o.idempotency_key,
+                                outcome: "succeeded",
+                              })
+                            }
                           >
                             Mark ok
                           </Button>
@@ -273,8 +373,15 @@ export function SystemAppsOutboxTab() {
                             emphasis="quiet"
                             tone="danger"
                             size="compact"
-                            disabled={reconcilingKey === o.outbox_id}
-                            onClick={() => void handleResolveOutbox(o.outbox_id, "failed")}
+                            disabled={offline || reconcilingKey === o.outbox_id}
+                            onClick={() =>
+                              setPendingOutboxResolution({
+                                outboxId: o.outbox_id,
+                                actionName: o.action_name,
+                                idempotencyKey: o.idempotency_key,
+                                outcome: "failed",
+                              })
+                            }
                           >
                             Mark failed
                           </Button>
@@ -301,6 +408,22 @@ export function SystemAppsOutboxTab() {
           confirmLabel="Remove connector"
           tone="danger"
           onConfirm={() => handleConnectorOp(pendingRemoveConnector, "delete")}
+        />
+      )}
+
+      {pendingOutboxResolution && (
+        <ConsequenceConfirmDialog
+          open={Boolean(pendingOutboxResolution)}
+          onOpenChange={(open) => {
+            if (!open) setPendingOutboxResolution(null);
+          }}
+          title={`Manually mark "${pendingOutboxResolution.actionName}" as ${pendingOutboxResolution.outcome}?`}
+          whatChanges={`Force-transitions outbox record '${pendingOutboxResolution.outboxId}' (${pendingOutboxResolution.idempotencyKey}) to '${pendingOutboxResolution.outcome}' without upstream confirmation.`}
+          whatStaysUntouched="Upstream remote state is NOT modified; audit logs record this manual Board override."
+          confirmLabel={`Mark ${pendingOutboxResolution.outcome}`}
+          tone="danger"
+          requireHold
+          onConfirm={handleResolveOutboxConfirmed}
         />
       )}
     </div>

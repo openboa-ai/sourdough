@@ -263,6 +263,7 @@ class PolicyService:
                     candidate_resource_scope=scope,
                     company_denied_actions=cfg.company.denied_actions,
                     now_ns=now_ns,
+                    target_binding_kind=req.binding_kind,
                 )
             binding = PolicyBindingRecord(
                 binding_id=self._ids.new_id("bnd"),

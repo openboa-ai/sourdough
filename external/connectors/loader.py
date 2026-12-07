@@ -1,22 +1,24 @@
-"""Prebuilt Connector Preset Catalog loader (Tier 1D external/, zero raw net imports)."""
+"""Declarative connector manifest auto-discovery loader for external/connectors/*/manifest.json."""
 
 from __future__ import annotations
 
 import functools
 import json
 import pathlib
+from collections.abc import Sequence
 from typing import Any
 
 from sourdough.foundation.contracts.connector import (
+    ConnectorAdapter,
     ConnectorPresetManifest,
     CredentialFieldSpec,
     PermissionPresetSpec,
 )
 
-_PRESETS_PATH = pathlib.Path(__file__).with_name("presets_data.json")
+_CONNECTORS_DIR = pathlib.Path(__file__).resolve().parent
 
 
-def _parse_preset(raw: dict[str, Any]) -> ConnectorPresetManifest:
+def _parse_manifest(raw: dict[str, Any]) -> tuple[int, ConnectorPresetManifest]:
     auth_fields = tuple(
         CredentialFieldSpec(
             field_id=str(f["field_id"]),
@@ -38,7 +40,8 @@ def _parse_preset(raw: dict[str, Any]) -> ConnectorPresetManifest:
         )
         for p in raw.get("permission_presets", ())
     )
-    return ConnectorPresetManifest(
+    sort_order = int(raw.get("sort_order", 100))
+    manifest = ConnectorPresetManifest(
         preset_id=str(raw["preset_id"]),
         adapter_type=str(raw["adapter_type"]),
         display_name=str(raw["display_name"]),
@@ -53,13 +56,29 @@ def _parse_preset(raw: dict[str, Any]) -> ConnectorPresetManifest:
         permission_presets=perm_presets,
         default_views_hint=tuple(str(v) for v in raw.get("default_views_hint", ())),
     )
+    return sort_order, manifest
 
 
 @functools.lru_cache(maxsize=1)
-def discover_connector_presets() -> tuple[ConnectorPresetManifest, ...]:
-    """Return built-in prebuilt connector presets for Board catalog discovery."""
-    raw_list: list[dict[str, Any]] = json.loads(_PRESETS_PATH.read_text(encoding="utf-8"))
-    return tuple(_parse_preset(item) for item in raw_list)
+def discover_declarative_presets() -> tuple[ConnectorPresetManifest, ...]:
+    """Scan external/connectors/*/manifest.json and return deterministically sorted manifests."""
+    loaded: list[tuple[int, str, ConnectorPresetManifest]] = []
+    for manifest_path in sorted(_CONNECTORS_DIR.glob("*/manifest.json")):
+        raw: dict[str, Any] = json.loads(manifest_path.read_text(encoding="utf-8"))
+        order, manifest = _parse_manifest(raw)
+        loaded.append((order, manifest.preset_id, manifest))
+    loaded.sort(key=lambda item: (item[0], item[1]))
+    return tuple(item[2] for item in loaded)
 
 
-__all__ = ["discover_connector_presets"]
+class DeclarativeManifestsPlugin:
+    """ConnectorPlugin exporting every declarative manifest under external/connectors/."""
+
+    def get_adapters(self) -> Sequence[ConnectorAdapter]:
+        return ()
+
+    def get_presets(self) -> Sequence[ConnectorPresetManifest]:
+        return discover_declarative_presets()
+
+
+__all__ = ["DeclarativeManifestsPlugin", "discover_declarative_presets"]

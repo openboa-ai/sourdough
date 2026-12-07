@@ -57,8 +57,8 @@ class EnvSecretStore:
         return MaskedSecret(value)
 
     def put_secret(self, key: str, secret: str) -> str:
-        if not secret:
-            raise ValidationFailedError("Secret value must be non-empty.")
+        if not secret.strip():
+            raise ValidationFailedError("Secret value must not be empty or whitespace-only.")
         clean = key.removeprefix("envref:")
         var = self._env_var(clean)
         self._env[var] = secret

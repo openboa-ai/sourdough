@@ -533,6 +533,9 @@ export interface ConnectorCatalogEntry {
     supports_idempotency_key: boolean;
     supports_reconcile: boolean;
     supports_views: boolean;
+    supports_pinning?: boolean;
+    requires_explicit_read_only_policy?: boolean;
+    supports_oauth_discovery?: boolean;
   };
   config_schema: Record<string, unknown>;
   oauth_config: {
@@ -551,6 +554,7 @@ export interface ConnectorItem {
   connector_id: string;
   name: string;
   adapter_type: string;
+  preset_id?: string | null;
   environment: "sandbox" | "test" | "live";
   auth_kind: string;
   inbound_mode: string;

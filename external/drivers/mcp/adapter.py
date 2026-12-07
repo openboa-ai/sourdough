@@ -1,4 +1,4 @@
-"""Built-in Streamable HTTP McpConnectorAdapter with SHA-256 pinning (REQ-CONN-03)."""
+"""Streamable HTTP McpConnectorAdapter with SHA-256 pinning & SSE streams (REQ-CONN-03/04)."""
 
 from __future__ import annotations
 
@@ -7,17 +7,22 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from sourdough.external.mcp_protocol import (
+from external.drivers.mcp.protocol import (
     MCP_PROTOCOL_VERSION,
     McpConnectorConfig,
     McpRpcContext,
-    build_mcp_headers,
     compute_tool_schema_hash,
-    header_ci,
     map_mcp_reconcile_outcome,
-    parse_mcp_rpc_result,
+    parse_mcp_stream_event,
+    tool_accepts_idempotency_key,
     tool_to_action_spec,
+    translate_mcp_invoke_error,
     verify_mcp_pin,
+)
+from external.drivers.mcp.transport import (
+    fetch_mcp_raw_tools,
+    initialize_mcp_session,
+    mcp_rpc_with_session,
 )
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
@@ -30,16 +35,18 @@ from sourdough.foundation.contracts.connector import (
     InvokeFailed,
     InvokeOutcome,
     InvokeSucceeded,
-    InvokeUnknown,
     NormalizedInboundEvent,
     OAuthConfig,
     RawWebhookRequest,
     ReconcileOutcome,
     ReconcileUnsupported,
+    StreamOpenSpec,
 )
 from sourdough.foundation.errors import (
     ExternalTransportError,
+    RateLimitedError,
     SchemaDriftError,
+    UnauthorizedError,
     ValidationFailedError,
 )
 
@@ -54,6 +61,10 @@ class McpConnectorAdapter:
         supports_stream_inbound=True,
         supports_idempotency_key=True,
         supports_reconcile=True,
+        supports_views=False,
+        supports_pinning=True,
+        requires_explicit_read_only_policy=True,
+        supports_oauth_discovery=True,
     )
 
     def config_schema(self) -> type[BaseModel]:
@@ -73,101 +84,88 @@ class McpConnectorAdapter:
             resource=config.server_url or None,
         )
 
-    async def _rpc(
-        self, ctx: McpRpcContext, *, method: str, params: Mapping[str, Any]
-    ) -> tuple[dict[str, Any], str | None]:
-        headers = build_mcp_headers(ctx.cfg, ctx.auth, ctx.session_id)
-        resp = await ctx.http.request(
-            "POST",
-            ctx.cfg.server_url,
-            headers=headers,
-            json_body={"jsonrpc": "2.0", "id": 1, "method": method, "params": dict(params)},
-            timeout_seconds=ctx.timeout_seconds,
-        )
-        if resp.status_code >= 500:
-            raise TimeoutError(f"MCP upstream HTTP {resp.status_code}")
-        if resp.status_code >= 400:
-            raise ValidationFailedError(f"MCP HTTP {resp.status_code}")
-        next_sid = header_ci(resp.headers, "mcp-session-id") or ctx.session_id
-        res = parse_mcp_rpc_result(header_ci(resp.headers, "content-type"), resp.body)
-        return res, next_sid
-
-    async def initialize_session(
-        self, cfg: McpConnectorConfig, *, http: HttpClient, auth: AuthContext | None
-    ) -> str | None:
-        """Perform Streamable HTTP initialize handshake; fall back cleanly on stateless servers."""
-        try:
-            _res, sid = await self._rpc(
-                McpRpcContext(cfg=cfg, http=http, auth=auth, timeout_seconds=15.0),
-                method="initialize",
-                params={
-                    "protocolVersion": cfg.protocol_version or MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "sourdough", "version": "0.1.0"},
-                },
-            )
-        except ValidationFailedError:
+    def discovery_url(self, config: BaseModel) -> str | None:
+        if not isinstance(config, McpConnectorConfig):
             return None
-        if sid:
-            await http.request(
-                "POST",
-                cfg.server_url,
-                headers=build_mcp_headers(cfg, auth, sid),
-                json_body={"jsonrpc": "2.0", "method": "notifications/initialized"},
-                timeout_seconds=10.0,
-            )
-        return sid
+        return config.server_url.strip() or None
 
-    async def _rpc_with_session(
-        self, ctx: McpRpcContext, *, method: str, params: Mapping[str, Any]
-    ) -> tuple[dict[str, Any], str | None]:
-        try:
-            return await self._rpc(ctx, method=method, params=params)
-        except ValidationFailedError:
-            if ctx.session_id is not None:
-                raise
-            sid = await self.initialize_session(ctx.cfg, http=ctx.http, auth=ctx.auth)
-            if not sid:
-                raise
-            next_ctx = McpRpcContext(
-                cfg=ctx.cfg,
-                http=ctx.http,
-                auth=ctx.auth,
-                session_id=sid,
-                timeout_seconds=ctx.timeout_seconds,
-            )
-            return await self._rpc(next_ctx, method=method, params=params)
+    def apply_discovered_oauth(
+        self, raw_config: Mapping[str, Any], oauth: OAuthConfig
+    ) -> Mapping[str, Any]:
+        merged = dict(raw_config)
+        merged["oauth_authorize_url"] = oauth.authorize_url
+        merged["oauth_token_url"] = oauth.token_url
+        if oauth.client_id and not merged.get("oauth_client_id"):
+            merged["oauth_client_id"] = oauth.client_id
+        if oauth.scopes and not merged.get("oauth_scopes"):
+            merged["oauth_scopes"] = list(oauth.scopes)
+        return merged
 
-    async def _fetch_raw_tools(
-        self,
-        cfg: McpConnectorConfig,
-        *,
-        http: HttpClient,
-        auth: AuthContext | None,
-        session_id: str | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None]:
-        ctx = McpRpcContext(cfg=cfg, http=http, auth=auth, session_id=session_id)
-        res, next_sid = await self._rpc_with_session(ctx, method="tools/list", params={})
-        tools = res.get("tools", [])
-        valid = [t for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str)]
-        return valid, next_sid
+    def apply_approved_pins(
+        self, raw_config: Mapping[str, Any], approved_pins: Mapping[str, str]
+    ) -> Mapping[str, Any]:
+        merged = dict(raw_config)
+        merged["pinned_tool_hashes"] = dict(approved_pins)
+        return merged
+
+    def extract_pinned_hashes(self, raw_config: Mapping[str, Any]) -> Mapping[str, str]:
+        raw = raw_config.get("pinned_tool_hashes")
+        if not isinstance(raw, Mapping):
+            return {}
+        return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
 
     async def preview_tools(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> list[tuple[ConnectorActionSpec, str]]:
         assert isinstance(config, McpConnectorConfig)
-        tools, _ = await self._fetch_raw_tools(config, http=http, auth=auth)
+        tools, _ = await fetch_mcp_raw_tools(config, http=http, auth=auth)
         return [
             (spec, compute_tool_schema_hash(spec.name, spec.summary, spec.input_schema))
             for spec in (tool_to_action_spec(tool) for tool in tools)
         ]
+
+    async def prepare_stream(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+        last_event_id: str | None = None,
+    ) -> StreamOpenSpec | None:
+        assert isinstance(config, McpConnectorConfig)
+        if not config.server_url.strip():
+            return None
+        sid = await initialize_mcp_session(config, http=http, auth=auth)
+        headers: dict[str, str] = {
+            "Accept": "text/event-stream",
+            "Mcp-Protocol-Version": config.protocol_version or MCP_PROTOCOL_VERSION,
+        }
+        if sid:
+            headers["Mcp-Session-Id"] = sid
+        if last_event_id:
+            headers["Last-Event-ID"] = last_event_id
+        if auth is not None:
+            auth.apply_outbound_headers(headers)
+        return StreamOpenSpec(url=config.server_url, headers=headers)
+
+    def parse_stream_event(
+        self,
+        config: BaseModel,
+        *,
+        event_id: str | None,
+        event_type: str,
+        data: str,
+        now_ns: int,
+    ) -> NormalizedInboundEvent | None:
+        del config, event_type
+        return parse_mcp_stream_event(event_id, data, now_ns=now_ns)
 
     async def health_check(
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> HealthStatus:
         assert isinstance(config, McpConnectorConfig)
         try:
-            tools, _ = await self._fetch_raw_tools(config, http=http, auth=auth)
+            tools, _ = await fetch_mcp_raw_tools(config, http=http, auth=auth)
         except Exception as exc:
             return HealthStatus(ok=False, detail=str(exc))
         return HealthStatus(ok=True, detail=f"MCP reachable ({len(tools)} tools advertised).")
@@ -176,8 +174,32 @@ class McpConnectorAdapter:
         self, config: BaseModel, *, http: HttpClient, auth: AuthContext | None
     ) -> Sequence[ConnectorActionSpec]:
         assert isinstance(config, McpConnectorConfig)
-        tools, _ = await self._fetch_raw_tools(config, http=http, auth=auth)
+        tools, _ = await fetch_mcp_raw_tools(config, http=http, auth=auth)
         return [tool_to_action_spec(t) for t in tools if verify_mcp_pin(config, t)]
+
+    async def _verify_live_pin(
+        self,
+        cfg: McpConnectorConfig,
+        action_name: str,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> tuple[dict[str, Any] | None, str | None, InvokeOutcome | None]:
+        try:
+            tools, sid = await fetch_mcp_raw_tools(cfg, http=http, auth=auth)
+        except (TimeoutError, ExternalTransportError, UnauthorizedError, RateLimitedError) as exc:
+            return None, None, translate_mcp_invoke_error(exc)
+        target = next((t for t in tools if t.get("name") == action_name), None)
+        if target is None:
+            return (
+                None,
+                sid,
+                InvokeFailed(
+                    error_code="not_found", message=f"MCP tool '{action_name}' not found."
+                ),
+            )
+        verify_mcp_pin(cfg, target)
+        return target, sid, None
 
     async def invoke(
         self,
@@ -194,43 +216,40 @@ class McpConnectorAdapter:
                 hint="Run Board sync with approve=true to pin this tool before invocation.",
             )
         sid: str | None = None
+        target: dict[str, Any] | None = None
         if config.verify_pin_on_invoke:
-            try:
-                tools, sid = await self._fetch_raw_tools(config, http=http, auth=auth)
-            except (TimeoutError, ExternalTransportError) as exc:
-                return InvokeUnknown(message=str(exc))
-            target = next((t for t in tools if t.get("name") == request.action_name), None)
-            if target is None:
-                return InvokeFailed(
-                    error_code="not_found", message=f"MCP tool '{request.action_name}' not found."
-                )
-            verify_mcp_pin(config, target)
+            target, sid, err_outcome = await self._verify_live_pin(
+                config, request.action_name, http=http, auth=auth
+            )
+            if err_outcome is not None:
+                return err_outcome
         args = dict(request.args)
-        if request.idempotency_key:
+        if request.idempotency_key and tool_accepts_idempotency_key(target):
             args.setdefault("idempotency_key", request.idempotency_key)
+        ctx = McpRpcContext(
+            cfg=config,
+            http=http,
+            auth=auth,
+            session_id=sid,
+            timeout_seconds=request.timeout_seconds,
+            idempotency_key=request.idempotency_key,
+        )
         try:
-            ctx = McpRpcContext(
-                cfg=config,
-                http=http,
-                auth=auth,
-                session_id=sid,
-                timeout_seconds=request.timeout_seconds,
+            res, _ = await mcp_rpc_with_session(
+                ctx, method="tools/call", params={"name": request.action_name, "arguments": args}
             )
-            res, _ = await self._rpc_with_session(
-                ctx,
-                method="tools/call",
-                params={"name": request.action_name, "arguments": args},
-            )
-        except (TimeoutError, ExternalTransportError) as exc:
-            return InvokeUnknown(message=str(exc))
-        except ValidationFailedError as exc:
-            return InvokeFailed(error_code="mcp_error", message=exc.message)
+        except (
+            TimeoutError,
+            ExternalTransportError,
+            UnauthorizedError,
+            RateLimitedError,
+            ValidationFailedError,
+        ) as exc:
+            return translate_mcp_invoke_error(exc)
         if bool(res.get("isError", False)):
             return InvokeFailed(error_code="mcp_tool_error", message=str(res.get("content", "")))
-        return InvokeSucceeded(
-            data=res,
-            external_ref_id=str(res["external_ref_id"]) if res.get("external_ref_id") else None,
-        )
+        ext_ref = res.get("external_ref_id")
+        return InvokeSucceeded(data=res, external_ref_id=str(ext_ref) if ext_ref else None)
 
     async def reconcile(
         self, config: BaseModel, idempotency_key: str, *, http: HttpClient, auth: AuthContext | None

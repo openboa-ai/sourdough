@@ -55,7 +55,6 @@ where = ["src"]
 sourdough = [
     "py.typed",
     "company/identity_catalog_data.json",
-    "external/presets_data.json",
     "foundation/storage/alembic/*.py",
     "foundation/storage/alembic/versions/*.py",
 ]
@@ -63,7 +62,7 @@ sourdough = [
 [tool.ruff]
 target-version = "py314"
 line-length = 100
-src = ["src", "tests"]
+src = ["src", "external", "tests"]
 
 [tool.ruff.lint]
 select = [

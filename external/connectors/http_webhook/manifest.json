@@ -1,0 +1,46 @@
+{
+  "sort_order": 40,
+  "preset_id": "http_webhook",
+  "adapter_type": "http_webhook",
+  "display_name": "HTTP & Webhook Service",
+  "category": "protocol",
+  "description": "Connect any JSON HTTP endpoint with signed webhooks and declarative read-through views.",
+  "default_environment": "sandbox",
+  "default_auth_kind": "none",
+  "default_inbound_mode": "webhook",
+  "default_config": { "webhook_preset": "standard_webhooks" },
+  "default_call_policy": {
+    "allowed_hosts": [],
+    "allow_http": false,
+    "allow_private_ips": false
+  },
+  "auth_fields": [
+    {
+      "field_id": "api_token",
+      "label": "Outbound API Token (optional)",
+      "kind": "token",
+      "required": false,
+      "description": "Bearer token or JSON secret object for outbound HTTP actions.",
+      "target": "secret_ref",
+      "suggested_key": "service_api_token"
+    },
+    {
+      "field_id": "webhook_secret",
+      "label": "Webhook Signing Secret (optional)",
+      "kind": "webhook_secret",
+      "required": false,
+      "description": "HMAC secret verifying inbound signed webhook deliveries.",
+      "target": "webhook_secret_ref",
+      "suggested_key": "service_webhook_secret"
+    }
+  ],
+  "permission_presets": [
+    {
+      "preset_id": "standard",
+      "label": "Configured service actions",
+      "description": "Call declared outbound actions on this HTTP connector.",
+      "action_patterns": ["connector.{name}.*"]
+    }
+  ],
+  "default_views_hint": []
+}

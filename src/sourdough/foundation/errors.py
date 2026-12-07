@@ -183,8 +183,21 @@ class SchemaDriftError(PreconditionFailedError):
 
 
 class OutcomeUnknownError(SourdoughError):
-    def __init__(self, message: str, *, hint: str = "") -> None:
-        super().__init__(ErrorCode.OUTCOME_UNKNOWN, message, hint=hint, retryable=False)
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str = "",
+        status_code: int | None = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(
+            ErrorCode.OUTCOME_UNKNOWN,
+            message,
+            hint=hint,
+            retryable=retryable,
+            status_code=status_code,
+        )
 
 
 class ExternalTransportError(OutcomeUnknownError):

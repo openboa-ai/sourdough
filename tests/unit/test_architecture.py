@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src" / "sourdough"
+EXTERNAL_ROOT = REPO_ROOT / "external"
+CLIENT_EXTERNAL_ROOT = REPO_ROOT / "apps" / "client" / "src" / "external"
 EVALS_ROOT = REPO_ROOT / "evals"
 
 STANDARD_MAX_LOC = 500
@@ -26,9 +28,14 @@ class ScopedLocException:
 
 
 SCOPED_LOC_EXCEPTIONS: dict[str, ScopedLocException] = {}
-TIER1_PACKAGES = frozenset({"runtime", "agent", "company", "external"})
+TIER1_PACKAGES = frozenset({"runtime", "agent", "company"})
 DB_MODULES = frozenset({"sqlite3", "sqlalchemy", "alembic"})
-RAW_NET_MODULES = frozenset({"httpx", "urllib", "socket"})
+RAW_NET_MODULES = frozenset({"httpx", "urllib", "socket", "http.client"})
+EXTERNAL_ALLOWED_SOURDOUGH_PREFIXES = (
+    "sourdough.foundation.contracts",
+    "sourdough.foundation.errors",
+    "sourdough.foundation.ids",
+)
 PURE_DECISION_PREFIXES = (
     "company/access/",
     "company/pause.py",
@@ -50,6 +57,9 @@ def _extract_imports(tree: ast.AST) -> list[tuple[int, str]]:
                 found.append((node.lineno, alias.name))
         elif isinstance(node, ast.ImportFrom) and node.module:
             found.append((node.lineno, node.module))
+            for alias in node.names:
+                if alias.name != "*":
+                    found.append((node.lineno, f"{node.module}.{alias.name}"))
     return found
 
 
@@ -469,8 +479,55 @@ def _check_storage_select_limits(rel: str, tree: ast.AST) -> list[str]:
     return violations
 
 
+def _check_external_import(rel: str, lineno: int, mod: str) -> str | None:
+    """Enforce strict one-way DIP on top-level external/: Tier-0 contracts/errors/ids only."""
+    if (
+        _matches(mod, "sourdough.foundation.contracts.secrets")
+        or mod == "sourdough.foundation.contracts.SecretStore"
+    ):
+        return (
+            f"{rel}:{lineno}: external/ MUST remain secret-less (cannot import '{mod}'). "
+            "Receive opaque AuthContext instead."
+        )
+    if any(_matches(mod, net) for net in RAW_NET_MODULES):
+        return (
+            f"{rel}:{lineno}: external/ MUST NOT open raw network sockets via '{mod}'. "
+            "Use the injected SSRF-enforcing HttpClient Protocol from foundation/contracts/."
+        )
+    if _matches(mod, "subprocess"):
+        return f"{rel}:{lineno}: external/ MUST NOT spawn subprocesses ('{mod}')."
+    if any(_matches(mod, db) for db in DB_MODULES):
+        return f"{rel}:{lineno}: external/ MUST NOT access databases directly ('{mod}')."
+    if _matches(mod, "external") or _matches(mod, "pydantic"):
+        return None
+    if any(_matches(mod, ok) for ok in EXTERNAL_ALLOWED_SOURDOUGH_PREFIXES):
+        return None
+    top = mod.split(".", 1)[0]
+    if top in sys.stdlib_module_names and top != "subprocess":
+        return None
+    return (
+        f"{rel}:{lineno}: Top-level external/ cannot import '{mod}'. "
+        "Allowed imports: stdlib (no raw net/subprocess/sqlite), pydantic, external.*, and "
+        "sourdough.foundation.{contracts (except secrets), errors, ids}."
+    )
+
+
+def check_external_violations(rel: str, source: str) -> list[str]:
+    """Validate one relative path under top-level external/ against all boundary & LOC rules."""
+    prefixed = rel if rel.startswith("external/") else f"external/{rel}"
+    violations = _check_loc_cap(prefixed, len(source.splitlines()), SCOPED_LOC_EXCEPTIONS)
+    tree = ast.parse(source, filename=prefixed)
+    for lineno, mod in _extract_imports(tree):
+        err = _check_external_import(prefixed, lineno, mod)
+        if err:
+            violations.append(err)
+    violations.extend(_check_no_broad_suppress(prefixed, tree))
+    return violations
+
+
 def _check_tier2_entrypoint(rel: str, lineno: int, mod: str) -> str | None:
-    if any(_matches(mod, b) for b in ("tests", "evals", "sourdough.sdk")):
+    forbidden = ("tests", "evals", "sourdough.sdk", "external", "sourdough.external")
+    if any(_matches(mod, b) for b in forbidden):
         return f"{rel}:{lineno}: Production entrypoint cannot import '{mod}'."
     if any(_matches(mod, db) for db in DB_MODULES):
         return (
@@ -541,6 +598,12 @@ def check_source_violations(
     tree = ast.parse(source, filename=rel)
     top = rel.split("/", 1)[0]
     for lineno, mod in _extract_imports(tree):
+        if _matches(mod, "external") or _matches(mod, "sourdough.external"):
+            violations.append(
+                f"{rel}:{lineno}: Core src/sourdough/ MUST NEVER import '{mod}'. "
+                "Discover external plugins strictly via entry_points(group='sourdough.connectors')."
+            )
+            continue
         err: str | None = None
         if top == "foundation":
             err = _check_foundation(rel, lineno, mod)
@@ -563,12 +626,29 @@ def check_source_violations(
 
 def test_src_architecture_boundaries() -> None:
     """Enforce 3-tier DIP, stdlib sdk, adapter isolation, LOC caps, and pure-core rules."""
+    assert not (SRC_ROOT / "external").exists(), "src/sourdough/external/ must be removed."
+    assert not CLIENT_EXTERNAL_ROOT.exists(), "apps/client/src/external/ must be removed."
     all_violations: list[str] = []
     for path in sorted(SRC_ROOT.rglob("*.py")):
         rel = path.relative_to(SRC_ROOT).as_posix()
         source = path.read_text(encoding="utf-8")
         all_violations.extend(check_source_violations(rel, source))
     assert not all_violations, "Architecture boundary violations:\n" + "\n".join(all_violations)
+
+
+def test_top_level_external_architecture_boundaries() -> None:
+    """Enforce one-way DIP, secret-less, zero-raw-net/subprocess, and <=300 LOC on external/."""
+    assert EXTERNAL_ROOT.is_dir(), "Top-level external/ package directory must exist."
+    py_files = sorted(EXTERNAL_ROOT.rglob("*.py"))
+    assert py_files, "Top-level external/ must contain connector driver modules."
+    all_violations: list[str] = []
+    for path in py_files:
+        rel = path.relative_to(EXTERNAL_ROOT).as_posix()
+        source = path.read_text(encoding="utf-8")
+        all_violations.extend(check_external_violations(rel, source))
+    assert not all_violations, "Top-level external/ boundary violations:\n" + "\n".join(
+        all_violations
+    )
 
 
 def test_evals_zero_src_imports() -> None:
@@ -633,8 +713,29 @@ def test_scoped_loc_exceptions_metadata_and_bounds() -> None:
 def test_guard_catches_cross_tier_and_sdk_and_pure_clock_violations() -> None:
     """Self-test ensuring the AST guard fails closed on representative forbidden patterns."""
     assert check_source_violations("company/gateway.py", "import sourdough.external.mcp\n")
-    assert check_source_violations("external/mcp.py", "import httpx\n")
-    assert check_source_violations("external/mcp.py", "import sourdough.company.gateway\n")
+    assert check_source_violations("server.py", "import external.drivers.mcp\n")
+    assert check_source_violations("company/connectors/service.py", "from external import sdk\n")
+    assert check_external_violations("drivers/mcp/adapter.py", "import httpx\n")
+    assert check_external_violations("drivers/mcp/adapter.py", "import subprocess\n")
+    assert check_external_violations("drivers/mcp/adapter.py", "import http.client\n")
+    assert check_external_violations("drivers/mcp/adapter.py", "from http import client\n")
+    assert check_external_violations("drivers/mcp/adapter.py", "from urllib import request\n")
+    assert check_external_violations("drivers/mcp/adapter.py", "import sourdough.company.gateway\n")
+    assert check_external_violations(
+        "drivers/mcp/adapter.py", "import sourdough.foundation.storage\n"
+    )
+    assert check_external_violations(
+        "drivers/mcp/adapter.py", "from sourdough.foundation.contracts.secrets import SecretStore\n"
+    )
+    assert check_external_violations(
+        "drivers/mcp/adapter.py", "from sourdough.foundation.contracts import secrets\n"
+    )
+    assert check_external_violations("drivers/mcp/huge.py", "\n" * (ADAPTER_MAX_LOC + 5))
+    assert not check_external_violations(
+        "drivers/mcp/ok.py",
+        "from sourdough.foundation.contracts.connector import HttpClient\n"
+        "from sourdough.foundation.errors import ValidationFailedError\n",
+    )
     assert check_source_violations("sdk/client.py", "import pydantic\n")
     assert check_source_violations("foundation/errors.py", "import sqlite3\n")
     assert check_source_violations("cli.py", "import sqlalchemy\n")

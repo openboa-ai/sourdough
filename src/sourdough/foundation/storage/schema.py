@@ -302,6 +302,7 @@ connectors_table = sa.Table(
     sa.Column("webhook_secret_ref", sa.Text, nullable=True),
     sa.Column("call_policy_json", sa.Text, nullable=False, server_default="{}"),
     sa.Column("cached_actions_json", sa.Text, nullable=False, server_default="[]"),
+    sa.Column("preset_id", sa.Text, nullable=True),
     sa.Column("status", sa.Text, nullable=False, server_default="active"),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("updated_at_ns", INT64, nullable=False),

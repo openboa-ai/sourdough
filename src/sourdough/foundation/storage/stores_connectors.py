@@ -18,6 +18,7 @@ from sourdough.foundation.storage.schema import connector_outbox_table, connecto
 
 
 def _row_to_connector(row: RowMapping) -> ConnectorRecord:
+    raw_preset = row.get("preset_id")
     return ConnectorRecord(
         connector_id=row["connector_id"],
         name=row["name"],
@@ -30,6 +31,7 @@ def _row_to_connector(row: RowMapping) -> ConnectorRecord:
         webhook_secret_ref=row["webhook_secret_ref"],
         call_policy_json=row["call_policy_json"],
         cached_actions_json=str(row.get("cached_actions_json") or "[]"),
+        preset_id=str(raw_preset) if isinstance(raw_preset, str) and raw_preset else None,
         status=row["status"],
         created_at_ns=int(row["created_at_ns"]),
         updated_at_ns=int(row["updated_at_ns"]),
@@ -79,6 +81,7 @@ class SqlConnectorStore:
                     webhook_secret_ref=record.webhook_secret_ref,
                     call_policy_json=record.call_policy_json,
                     cached_actions_json=record.cached_actions_json,
+                    preset_id=record.preset_id,
                     status=record.status,
                     created_at_ns=record.created_at_ns,
                     updated_at_ns=record.updated_at_ns,
@@ -98,6 +101,7 @@ class SqlConnectorStore:
                 webhook_secret_ref=record.webhook_secret_ref,
                 call_policy_json=record.call_policy_json,
                 cached_actions_json=record.cached_actions_json,
+                preset_id=record.preset_id,
                 status=record.status,
                 updated_at_ns=record.updated_at_ns,
             )

@@ -201,7 +201,8 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Connector OAuth callback not enabled."), request)
     try:
-        name = str(request.path_params["name"])
+        raw_name = request.path_params.get("name")
+        name: str | None = str(raw_name) if raw_name else None
         code = request.query_params.get("code", "")
         state = request.query_params.get("state", "")
         redirect_uri: str | None = request.query_params.get("redirect_uri") or None

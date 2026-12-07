@@ -12,8 +12,8 @@
   ],
   "policies": [
     {
-      "name": "founding-ceo-boundary",
-      "description": "Executive authority ceiling (strictly excludes ledger.post mutations, ADR-21).",
+      "name": "founding-ceo-policy",
+      "description": "Executive least-privilege default grant (connector.list only; Board grants external connector actions, ADR-21).",
       "statements": [
         {"effect": "allow", "action_pattern": "work.*"},
         {"effect": "allow", "action_pattern": "timer.*"},
@@ -28,6 +28,26 @@
         {"effect": "allow", "action_pattern": "outbox.list"},
         {"effect": "allow", "action_pattern": "audit.list"},
         {"effect": "allow", "action_pattern": "connector.list"},
+        {"effect": "deny", "action_pattern": "ledger.post"}
+      ]
+    },
+    {
+      "name": "founding-ceo-boundary",
+      "description": "Executive authority ceiling (strictly excludes ledger.post mutations; permits hiring specialists with connector.* boundaries and Board-granted connector actions, ADR-21, REQ-CONN-05).",
+      "statements": [
+        {"effect": "allow", "action_pattern": "work.*"},
+        {"effect": "allow", "action_pattern": "timer.*"},
+        {"effect": "allow", "action_pattern": "subscription.*"},
+        {"effect": "allow", "action_pattern": "agent.*"},
+        {"effect": "allow", "action_pattern": "policy.*"},
+        {"effect": "allow", "action_pattern": "company.*"},
+        {"effect": "allow", "action_pattern": "ledger.accounts"},
+        {"effect": "allow", "action_pattern": "ledger.transactions"},
+        {"effect": "allow", "action_pattern": "ledger.report"},
+        {"effect": "allow", "action_pattern": "usage.report"},
+        {"effect": "allow", "action_pattern": "outbox.list"},
+        {"effect": "allow", "action_pattern": "audit.list"},
+        {"effect": "allow", "action_pattern": "connector.*"},
         {"effect": "deny", "action_pattern": "ledger.post"}
       ]
     },
@@ -117,7 +137,7 @@
       "role": "Executive Lead",
       "execution_profile_ref": "default",
       "mission": "Deliver /repo/CHARTER.md: decompose objectives into shallow work_items (initiatives & works), hire and delegate specialists within boundary, triage exceptions, post status_update briefings, record outcomes, and spawn follow-ups.",
-      "grant_policies": ["founding-ceo-boundary"],
+      "grant_policies": ["founding-ceo-policy"],
       "boundary_policies": ["founding-ceo-boundary"],
       "subscriptions": [
         {"label": "sync-conflicts", "topic_pattern": "agent.sync_conflict", "resource_filter": "agent:ceo"},

@@ -1,4 +1,4 @@
-"""Pure Streamable HTTP MCP JSON-RPC / SSE parsing & SHA-256 pinning helpers (Tier 1D)."""
+"""Pure Streamable HTTP MCP JSON-RPC / SSE parsing & SHA-256 pinning helpers."""
 
 from __future__ import annotations
 
@@ -14,9 +14,11 @@ from sourdough.foundation.contracts.connector import (
     AuthContext,
     ConnectorActionSpec,
     HttpClient,
+    InvokeFailed,
     InvokeOutcome,
     InvokeSucceeded,
     InvokeUnknown,
+    NormalizedInboundEvent,
     ReconcileConfirmedFailed,
     ReconcileConfirmedSucceeded,
     ReconcileNotFound,
@@ -26,7 +28,9 @@ from sourdough.foundation.contracts.connector import (
 )
 from sourdough.foundation.errors import (
     ExternalTransportError,
+    RateLimitedError,
     SchemaDriftError,
+    UnauthorizedError,
     ValidationFailedError,
 )
 
@@ -49,6 +53,10 @@ class McpConnectorConfig(BaseModel):
     oauth_token_url: str | None = None
     oauth_client_id: str | None = None
     oauth_scopes: list[str] = Field(default_factory=list)
+
+
+class McpSessionExpiredError(ValidationFailedError):
+    """Internal signal that an existing Mcp-Session-Id expired (HTTP 404)."""
 
 
 def map_mcp_reconcile_outcome(outcome: InvokeOutcome) -> ReconcileOutcome:
@@ -89,6 +97,11 @@ def header_ci(headers: Mapping[str, str], name: str) -> str:
     return ""
 
 
+def _strip_single_sse_space(raw: str) -> str:
+    """Strip at most one leading ASCII space after an SSE field colon per WHATWG spec."""
+    return raw[1:] if raw.startswith(" ") else raw
+
+
 def parse_sse_json_frames(raw_body: bytes) -> list[dict[str, Any]]:
     """Extract JSON-RPC objects from text/event-stream response frames."""
     text = raw_body.decode("utf-8", errors="replace")
@@ -98,22 +111,23 @@ def parse_sse_json_frames(raw_body: bytes) -> list[dict[str, Any]]:
         line = raw_line.rstrip("\r")
         if not line:
             if data_lines:
-                payload = "\n".join(data_lines).strip()
+                payload = "\n".join(data_lines)
                 data_lines.clear()
                 _append_json_dict(frames, payload)
             continue
         if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
+            data_lines.append(_strip_single_sse_space(line[5:]))
     if data_lines:
-        _append_json_dict(frames, "\n".join(data_lines).strip())
+        _append_json_dict(frames, "\n".join(data_lines))
     return frames
 
 
 def _append_json_dict(target: list[dict[str, Any]], payload: str) -> None:
-    if not payload or payload == "[DONE]":
+    stripped = payload.strip()
+    if not stripped or stripped == "[DONE]":
         return
     try:
-        parsed: Any = json.loads(payload)
+        parsed: Any = json.loads(stripped)
     except json.JSONDecodeError:
         return
     if isinstance(parsed, dict):
@@ -144,6 +158,17 @@ def parse_mcp_rpc_result(content_type: str, raw_body: bytes) -> dict[str, Any]:
     return result if isinstance(result, dict) else {}
 
 
+def tool_accepts_idempotency_key(tool: Mapping[str, Any] | None) -> bool:
+    """Return True iff the MCP tool's inputSchema explicitly declares 'idempotency_key'."""
+    if not isinstance(tool, Mapping):
+        return False
+    schema = tool.get("inputSchema")
+    if not isinstance(schema, Mapping):
+        return False
+    props = schema.get("properties")
+    return isinstance(props, Mapping) and "idempotency_key" in props
+
+
 def tool_to_action_spec(tool: Mapping[str, Any]) -> ConnectorActionSpec:
     """Convert raw MCP tool dict into ConnectorActionSpec (hints stay advisory)."""
     raw_ann = tool.get("annotations")
@@ -160,6 +185,31 @@ def tool_to_action_spec(tool: Mapping[str, Any]) -> ConnectorActionSpec:
     )
 
 
+def parse_mcp_stream_event(
+    event_id: str | None, data_str: str, *, now_ns: int
+) -> NormalizedInboundEvent | None:
+    """Translate a server-initiated MCP JSON-RPC SSE notification frame."""
+    try:
+        msg: Any = json.loads(data_str)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(msg, dict):
+        return None
+    method = msg.get("method")
+    if not isinstance(method, str) or not method.strip():
+        return None
+    clean_method = method.strip().lower().replace("/", ".").replace(" ", "_")
+    dedupe = event_id or hashlib.sha256(data_str.encode("utf-8")).hexdigest()[:24]
+    params = msg.get("params")
+    return NormalizedInboundEvent(
+        event_type=f"mcp.{clean_method}",
+        dedupe_key=dedupe,
+        resource_ref=str(params.get("uri", "")) if isinstance(params, dict) else "",
+        payload=params if isinstance(params, dict) else {"raw": msg},
+        occurred_at_ns=now_ns,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class McpRpcContext:
     """Bundled transport context for Streamable HTTP MCP JSON-RPC calls."""
@@ -169,10 +219,15 @@ class McpRpcContext:
     auth: AuthContext | None
     session_id: str | None = None
     timeout_seconds: float = 30.0
+    idempotency_key: str | None = None
 
 
 def build_mcp_headers(
-    cfg: McpConnectorConfig, auth: AuthContext | None, session_id: str | None = None
+    cfg: McpConnectorConfig,
+    auth: AuthContext | None,
+    session_id: str | None = None,
+    *,
+    idempotency_key: str | None = None,
 ) -> dict[str, str]:
     headers: dict[str, str] = {
         "Content-Type": "application/json",
@@ -181,6 +236,8 @@ def build_mcp_headers(
     }
     if session_id:
         headers["Mcp-Session-Id"] = session_id
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
     if auth is not None:
         auth.apply_outbound_headers(headers)
     return headers
@@ -201,16 +258,33 @@ def verify_mcp_pin(cfg: McpConnectorConfig, tool: Mapping[str, Any]) -> str:
     return digest
 
 
+def translate_mcp_invoke_error(exc: Exception) -> InvokeOutcome:
+    """Map MCP transport, auth, rate-limit, and validation errors into InvokeOutcome."""
+    if isinstance(exc, (TimeoutError, ExternalTransportError)):
+        return InvokeUnknown(message=str(exc))
+    if isinstance(exc, UnauthorizedError):
+        return InvokeFailed(error_code="unauthorized", message=exc.message, retryable=False)
+    if isinstance(exc, RateLimitedError):
+        return InvokeFailed(error_code="rate_limited", message=exc.message, retryable=True)
+    if isinstance(exc, ValidationFailedError):
+        return InvokeFailed(error_code="mcp_error", message=exc.message)
+    raise exc
+
+
 __all__ = [
     "MCP_PROTOCOL_VERSION",
     "McpConnectorConfig",
     "McpRpcContext",
+    "McpSessionExpiredError",
     "build_mcp_headers",
     "compute_tool_schema_hash",
     "header_ci",
     "map_mcp_reconcile_outcome",
     "parse_mcp_rpc_result",
+    "parse_mcp_stream_event",
     "parse_sse_json_frames",
+    "tool_accepts_idempotency_key",
     "tool_to_action_spec",
+    "translate_mcp_invoke_error",
     "verify_mcp_pin",
 ]

@@ -9,6 +9,8 @@ from typing import Any
 
 import httpx
 import pytest
+from external.drivers.http_webhook import HttpWebhookAdapter
+from external.drivers.mcp import McpConnectorAdapter, compute_tool_schema_hash
 from pydantic import BaseModel
 from tests.fakes.events import FakeEventTransport
 
@@ -21,7 +23,6 @@ from sourdough.company import (
     RegisterConnectorInput,
     SsrfPolicy,
 )
-from sourdough.external import HttpWebhookAdapter, McpConnectorAdapter, compute_tool_schema_hash
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,

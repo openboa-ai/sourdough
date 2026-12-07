@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
+
+ViewLayout = Literal["metrics", "table", "series", "json", "markdown", "progress"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +19,9 @@ class ConnectorCapabilities:
     supports_idempotency_key: bool = False
     supports_reconcile: bool = False
     supports_views: bool = False
+    supports_pinning: bool = False
+    requires_explicit_read_only_policy: bool = False
+    supports_oauth_discovery: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,10 +242,19 @@ class ConnectorViewSpec:
 
     view_id: str
     title: str
-    layout: Literal["metrics", "table", "series", "json"]
+    layout: ViewLayout
     ttl_seconds: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class StreamOpenSpec:
+    """Adapter-prepared outbound stream connection specification (URL + headers)."""
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+@runtime_checkable
 class ConnectorAdapter(Protocol):
     """Unified stateless, secret-less adapter contract owned by Core (implemented in external/)."""
 
@@ -304,3 +318,77 @@ class ConnectorAdapter(Protocol):
         http: HttpClient,
         auth: AuthContext | None,
     ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class StaticActionAdapter(Protocol):
+    """Optional SPI Protocol for adapters whose actions can be derived statically from config."""
+
+    def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]: ...
+
+
+@runtime_checkable
+class PinnableConnectorAdapter(Protocol):
+    """Optional SPI Protocol for adapters supporting 2-step SHA-256 schema preview & pinning."""
+
+    async def preview_tools(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> Sequence[tuple[ConnectorActionSpec, str]]: ...
+
+    def apply_approved_pins(
+        self,
+        raw_config: Mapping[str, Any],
+        approved_pins: Mapping[str, str],
+    ) -> Mapping[str, Any]: ...
+
+    def extract_pinned_hashes(self, raw_config: Mapping[str, Any]) -> Mapping[str, str]: ...
+
+
+@runtime_checkable
+class StreamableConnectorAdapter(Protocol):
+    """Optional SPI Protocol for adapters supporting Plane 1 supervised SSE inbound streams."""
+
+    async def prepare_stream(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+        last_event_id: str | None = None,
+    ) -> StreamOpenSpec | None: ...
+
+    def parse_stream_event(
+        self,
+        config: BaseModel,
+        *,
+        event_id: str | None,
+        event_type: str,
+        data: str,
+        now_ns: int,
+    ) -> NormalizedInboundEvent | None: ...
+
+
+@runtime_checkable
+class OAuthDiscoverableAdapter(Protocol):
+    """Optional SPI Protocol for adapters supporting RFC 9728 OAuth 2.1 endpoint discovery."""
+
+    def discovery_url(self, config: BaseModel) -> str | None: ...
+
+    def apply_discovered_oauth(
+        self,
+        raw_config: Mapping[str, Any],
+        oauth: OAuthConfig,
+    ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class ConnectorPlugin(Protocol):
+    """Entry-point plugin contract registered under entry_points(group='sourdough.connectors')."""
+
+    def get_adapters(self) -> Sequence[ConnectorAdapter]: ...
+
+    def get_presets(self) -> Sequence[ConnectorPresetManifest]: ...

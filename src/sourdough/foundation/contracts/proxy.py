@@ -262,6 +262,7 @@ class ConnectorAdminHandler(Protocol):
         actor_id: str = "board:owner",
         preview: bool = False,
         approve: bool = False,
+        expected_pins: Mapping[str, str] | None = None,
     ) -> ConnectorSyncDto: ...
 
     async def test_connector(self, name: str) -> ConnectorTestDto: ...
@@ -398,7 +399,7 @@ class AdminProductionHandler(Protocol):
 
     async def callback_connector_oauth(
         self,
-        name: str,
+        name: str | None,
         *,
         code: str,
         state: str,

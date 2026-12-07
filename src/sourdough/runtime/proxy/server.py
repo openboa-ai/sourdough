@@ -164,6 +164,8 @@ _ADMIN_ROUTE_SPECS: tuple[tuple[str, _AdminHandlerFn, str], ...] = (
     ("/v1/admin/pause", handle_pause_engage, "POST"),
     ("/v1/admin/pause/{scope:path}", handle_pause_resume, "DELETE"),
     ("/v1/admin/connectors/catalog", handle_list_connector_catalog, "GET"),
+    ("/v1/admin/connectors/oauth/callback", handle_callback_connector_oauth, "GET"),
+    ("/v1/admin/connectors/oauth/callback", handle_callback_connector_oauth, "POST"),
     ("/v1/admin/connectors", handle_list_connectors, "GET"),
     ("/v1/admin/connectors", handle_register_connector, "POST"),
     ("/v1/admin/connectors/{name:str}/sync", handle_sync_connector, "POST"),

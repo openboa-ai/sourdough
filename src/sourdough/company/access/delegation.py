@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from sourdough.company.access.evaluator import ResolvedBinding
 from sourdough.company.access.matcher import action_matches, parse_condition_json
@@ -186,6 +186,7 @@ def verify_non_escalating_delegation(
     candidate_resource_scope: str,
     company_denied_actions: Sequence[str] = (),
     now_ns: int,
+    target_binding_kind: Literal["grant", "boundary"] = "grant",
 ) -> None:
     """Fail closed if any candidate allow statement exceeds delegator authority or boundary."""
     active = [
@@ -196,6 +197,7 @@ def verify_non_escalating_delegation(
     ]
     grants = [rb for rb in active if rb.binding.binding_kind == "grant"]
     boundaries = [rb for rb in active if rb.binding.binding_kind == "boundary"]
+    require_grant_coverage = target_binding_kind != "boundary" or not boundaries
 
     for stmt in candidate_statements:
         if stmt.effect != "allow":
@@ -222,7 +224,7 @@ def verify_non_escalating_delegation(
                 raise PolicyDeniedError(
                     f"Delegated statement '{stmt.action_pattern}' exceeds delegator boundary."
                 )
-        if not any(
+        if require_grant_coverage and not any(
             _statement_covered_by_binding(
                 child_action=stmt.action_pattern,
                 child_resource=c_res,

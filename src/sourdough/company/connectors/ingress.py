@@ -79,10 +79,10 @@ def is_read_only_action(
     *,
     connector_name: str,
     action_name: str,
-    adapter_type: str = "",
+    requires_explicit_read_only: bool = False,
     call_policy: ConnectorCallPolicyConfig | None = None,
 ) -> bool:
-    """Resolve OS-owned read-only classification, failing closed if unknown or unpinned MCP."""
+    """Resolve OS-owned read-only classification, failing closed if unknown or policy-required."""
     if spec is None:
         raise NotFoundError(
             f"Connector action 'connector.{connector_name}.{action_name}' is not registered.",
@@ -91,7 +91,11 @@ def is_read_only_action(
                 "or inspect available actions via 'sd actions'."
             ),
         )
-    return resolve_effective_read_only(spec, adapter_type=adapter_type, call_policy=call_policy)
+    return resolve_effective_read_only(
+        spec,
+        requires_explicit_read_only=requires_explicit_read_only,
+        call_policy=call_policy,
+    )
 
 
 async def invoke_read_only_action(

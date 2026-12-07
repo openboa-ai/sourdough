@@ -8,6 +8,15 @@ import type {
 
 const WIDGET_PREFIX = "company/widgets/";
 const ALLOWED_LAYOUTS = new Set(["metrics", "table", "series", "json", "markdown", "progress"]);
+export const MIN_WIDGET_REFRESH_SECONDS = 5;
+export const MAX_WIDGET_REFRESH_SECONDS = 3600;
+
+export function clampWidgetRefreshSeconds(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    return undefined;
+  }
+  return Math.min(MAX_WIDGET_REFRESH_SECONDS, Math.max(MIN_WIDGET_REFRESH_SECONDS, Math.round(raw)));
+}
 
 function titleFromPath(path: string): string {
   const base = path.slice(WIDGET_PREFIX.length).replace(/\.json$/i, "");
@@ -84,10 +93,7 @@ export function parseCompanyWidgetManifest(path: string, rawJson: string): Loade
     .filter((b): b is CompanyWidgetBlockSpec => b !== null);
   const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : fallbackTitle;
   const description = typeof obj.description === "string" ? obj.description.trim() : undefined;
-  const refreshSeconds =
-    typeof obj.refresh_seconds === "number" && Number.isFinite(obj.refresh_seconds) && obj.refresh_seconds >= 5
-      ? Math.round(obj.refresh_seconds)
-      : undefined;
+  const refreshSeconds = clampWidgetRefreshSeconds(obj.refresh_seconds);
   const manifest: CompanyWidgetManifest = {
     version: typeof obj.version === "number" ? obj.version : 1,
     id: typeof obj.id === "string" ? obj.id : undefined,

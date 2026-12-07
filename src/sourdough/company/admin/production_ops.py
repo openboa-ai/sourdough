@@ -153,7 +153,7 @@ class CompanyAdminProductionOps:
 
     async def callback_connector_oauth(
         self,
-        name: str,
+        name: str | None,
         *,
         code: str,
         state: str,

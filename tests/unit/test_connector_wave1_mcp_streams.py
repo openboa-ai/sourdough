@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 from alembic import command as alembic_cmd
 from alembic.config import Config as AlembicConfig
+from external.drivers.mcp import McpConnectorAdapter, McpConnectorConfig
 from sqlalchemy import create_engine, inspect
 from starlette.testclient import TestClient
 from tests.fakes.events import FakeEventTransport
@@ -28,7 +29,11 @@ from sourdough.company.connectors.ingress import (
     WebhookIngressDeps,
     publish_normalized_inbound_event,
 )
-from sourdough.company.connectors.stream_runner import StreamSessionDeps, run_mcp_sse_once
+from sourdough.company.connectors.stream_runner import (
+    StreamPassOptions,
+    StreamTarget,
+    run_connector_stream_once,
+)
 from sourdough.foundation.contracts.connector import NormalizedInboundEvent
 from sourdough.foundation.contracts.types import UuidIdGenerator
 from sourdough.server import build_control_plane
@@ -254,8 +259,10 @@ async def test_mcp_streamable_http_two_step_pin_offline_hydration_and_policy_ove
             assert rec is not None and not json.loads(rec.config_json).get("pinned_tool_hashes")
 
         # Step 2: Approve writes SHA-256 tool_pins + cached_actions_json and mounts action.
+        expected_pins = {p["name"]: p["sha256"] for p in prev_body["pending_pins"]}
         appr_body = admin.post(
-            "/v1/admin/connectors/nautilus_mcp/sync", json={"approve": True}
+            "/v1/admin/connectors/nautilus_mcp/sync",
+            json={"approve": True, "expected_pins": expected_pins},
         ).json()
         assert appr_body["approved"] is True
         assert "connector.nautilus_mcp.place_paper_order" in appr_body["actions"]
@@ -446,18 +453,17 @@ async def test_mcp_sse_inbound_stream_publishes_events_and_rewrites_sandbox_sett
                 conn_rec, ev, deps=wh_deps, fallback_ns=time.time_ns(), dedupe_prefix="stream"
             )
 
-        deps = StreamSessionDeps(
+        target = StreamTarget(
+            rec=rec,
+            adapter=McpConnectorAdapter(),
+            cfg=McpConnectorConfig(server_url=f"{base_url}/mcp/events"),
             http=PinnedSsrfHttpClient(policy),
-            secrets=rt.secrets,
-            on_event=_sink,
-            pause_guard=rt.pause,
+            auth=None,
         )
-        dispatched, next_cursor = await run_mcp_sse_once(
-            rec,
-            deps,
-            server_url=f"{base_url}/mcp/events",
-            headers={"Accept": "text/event-stream"},
-            last_event_id="cur-0",
+        dispatched, next_cursor = await run_connector_stream_once(
+            target,
+            on_event=_sink,
+            options=StreamPassOptions(pause_guard=rt.pause, last_event_id="cur-0"),
         )
         assert dispatched == 2
         assert next_cursor == "cur-2"

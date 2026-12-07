@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -13,10 +14,22 @@ from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
 
 
-def _secret_key_bytes(secret: str) -> bytes:
+def _secret_key_candidates(secret: str) -> tuple[bytes, ...]:
+    """Return candidate HMAC key bytes supporting Standard Webhooks base64 & raw UTF-8 whsec_."""
+    raw_bytes = secret.encode("utf-8")
     if secret.startswith("whsec_"):
-        return base64.b64decode(secret.removeprefix("whsec_"))
-    return secret.encode("utf-8")
+        suffix = secret.removeprefix("whsec_")
+        try:
+            decoded = base64.b64decode(suffix, validate=True)
+        except binascii.Error, ValueError:
+            return (raw_bytes,)
+        if decoded and decoded != raw_bytes:
+            return (decoded, raw_bytes)
+    return (raw_bytes,)
+
+
+def _secret_key_bytes(secret: str) -> bytes:
+    return _secret_key_candidates(secret)[0]
 
 
 def _extract_bearer_token(raw: str, *, is_oauth: bool) -> str:
@@ -116,13 +129,14 @@ class SecretStoreAuthContext:
         if not expected_hex_digest:
             return False
         for secret in self._resolve_ring():
-            digest = hmac.new(_secret_key_bytes(secret), payload, hashlib.sha256).digest()
-            hex_cand = digest.hex()
-            b64_cand = base64.b64encode(digest).decode("ascii")
-            if hmac.compare_digest(hex_cand, expected_hex_digest) or hmac.compare_digest(
-                b64_cand, expected_hex_digest
-            ):
-                return True
+            for key_bytes in _secret_key_candidates(secret):
+                digest = hmac.new(key_bytes, payload, hashlib.sha256).digest()
+                hex_cand = digest.hex()
+                b64_cand = base64.b64encode(digest).decode("ascii")
+                if hmac.compare_digest(hex_cand, expected_hex_digest) or hmac.compare_digest(
+                    b64_cand, expected_hex_digest
+                ):
+                    return True
         return False
 
     def sign_hmac_sha256(

@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from external.connectors.loader import discover_declarative_presets as discover_connector_presets
 from starlette.testclient import TestClient
 from tests.fakes.sandbox import FakeSandboxRuntime
 
@@ -24,7 +25,6 @@ from sourdough.company.connectors.oauth_tokens import (
     OAuthTokenManager,
     discover_oauth_metadata,
 )
-from sourdough.external.presets import discover_connector_presets
 from sourdough.foundation.contracts.connector import OAuthConfig
 from sourdough.runtime.secrets.file import FileSecretStore
 from sourdough.server import build_control_plane

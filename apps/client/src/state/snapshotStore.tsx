@@ -10,7 +10,7 @@ import {
 } from "react";
 import { AdminApiError, isAbortError, type SourdoughAdminClient } from "../api/client";
 import { notifyDesktopWatchTarget, reportDesktopOverview } from "../api/desktopBridge";
-import { discoverRepoWidgets } from "../external/repoWidgets";
+import { discoverRepoWidgets } from "../connectors/repoWidgets";
 import type {
   AdminOverview,
   AdminStatus,

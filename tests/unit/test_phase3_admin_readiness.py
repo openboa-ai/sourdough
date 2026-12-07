@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from typing import Any
 
 import pytest
+from external.sdk.webhook_verify import verify_webhook_signature
 from starlette.testclient import TestClient
 from tests.fakes.events import FakeEventTransport
 from tests.fakes.sandbox import FakeSandboxRuntime
@@ -21,7 +22,6 @@ from sourdough.cli import main as cli_main
 from sourdough.company.admin.connector_oauth import ConnectorOAuthService
 from sourdough.company.admin.events import AdminEventHub
 from sourdough.company.connectors.auth import SecretStoreAuthContext
-from sourdough.external.webhook_verify import verify_webhook_signature
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.admin import (
     ConfigPatchResponseDto,

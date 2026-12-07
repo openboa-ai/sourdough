@@ -8,7 +8,7 @@ This document maps [SPEC.md](../SPEC.md), [core-os-design.md](core-os-design.md)
 
 ## 1. Repository & Package Topology (Strict 3-Tier DIP)
 
-Every cross-layer Protocol lives under `src/sourdough/foundation/contracts/`. All four Tier 1 packages (`runtime/`, `agent/`, `company/`, `external/`) are **100% mutually disjoint**—zero imports between any two Tier 1 packages—and are wired strictly at the Tier 2 Composition Root (`server.py` / `cli.py`):
+Every cross-layer Protocol lives under `src/sourdough/foundation/contracts/`. All three Core Tier 1 packages (`runtime/`, `agent/`, `company/`) are **100% mutually disjoint**—zero imports between any two Tier 1 packages—and are wired strictly at the Tier 2 Composition Root (`server.py` / `cli.py`). All external connector drivers and declarative service manifests live completely outside Core in the independent top-level `external/` package (`sourdough-external-connectors`), loaded strictly via `importlib.metadata.entry_points(group="sourdough.connectors")`:
 
 ```text
 sourdough/
@@ -103,16 +103,17 @@ sourdough/
 │   │   ├── wake_context.py               # Bounded <= 12 KiB State-Carrying Wake Context & Company Actionable Radar builder
 │   │   ├── watchdog.py                   # Periodic $0 read-only HealthWatchdog emitting deduplicated company.health_alert events
 │   │   ├── collab/                       # Work-Centric Collaboration Layer (work_items, work_entries, work_relations, elicitation, outcomes, PublishCoordinator)
-│   │   ├── ledger/                       # Corporate General Ledger & AI Usage (ledger_accounts, ledger_transactions, ledger_entries, usage_records, settlement schema)
+│   │   ├── ledger/                       # Corporate General Ledger & AI Usage (ledger_accounts, ledger_transactions, ledger_entries, usage_records, settlement schema & guards)
 │   │   └── admin/                        # AdminHandler impl (RFC 9457, SSE stream, bootstrap/export, config.get/patch, Board action reuse, projections)
-│   ├── external/                         # Tier 1D: Strictly Outside company/: Stateless ConnectorAdapter Implementations
-│   │   ├── mcp.py                        # McpConnectorAdapter (optional mcp extra, SHA-256 schema pinning)
-│   │   ├── http_webhook.py               # Lean <= 150-LOC generic REST & signed webhook adapter
-│   │   ├── webhook_verify.py             # Shared raw-body HMAC & replay-window verification helpers
-│   │   └── registry.py                   # Built-in & entry_points("sourdough.connectors") adapter registry
-│   └── server.py / server_wiring.py / cli.py # Tier 2: Single Composition Root (server.py + server_wiring.py) & thin operator CLI (cli.py talking strictly to :8080 / control.sock)
+│   └── server.py / server_wiring.py / cli.py # Tier 2: Single Composition Root (server.py + server_wiring.py, loading plugins via entry_points) & thin operator CLI
+├── external/                             # Independent Top-Level Connector Package (sourdough-external-connectors; one-way DIP -> Tier 0 contracts/errors/ids ONLY)
+│   ├── pyproject.toml                    # Declares [project.entry-points."sourdough.connectors"] (http_webhook, mcp, manifests)
+│   ├── sdk/webhook_verify.py             # Shared raw-body HMAC & replay-window verification helpers (standard_webhooks, stripe_v1, github_sha256, hmac_sha256_header)
+│   ├── drivers/http_webhook/             # Lean protocol driver (models.py, adapter.py, plugin.py — <= 300 LOC each)
+│   ├── drivers/mcp/                      # Streamable HTTP MCP driver (protocol.py, transport.py, adapter.py, plugin.py — <= 300 LOC each)
+│   └── connectors/                       # Declarative per-service manifests (github, nautilus_trader, mcp, http_webhook/manifest.json + loader.py)
 ├── templates/founding/                   # External Role-Free Day-0 Starter Bundle (team.yaml + starter CHARTER/AGENTS/agents/{ceo,finance}; never duplicated in live /repo)
-├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; external widgets under src/external/)
+├── apps/client/                          # Optional Board Client SPA (Phase 3 UI; consumes :8080 Admin API & SSE; connector UI under src/connectors/ & components/SchemaFormFields.tsx)
 ├── apps/desktop/                         # Attach-First Native SDK Zig WebView host (app.zon, build.zig, src/main.zig, src/watcher.zig)
 ├── tests/
 │   ├── fakes/                            # Test-only doubles (FakeSandboxRuntime, FakeEventTransport, fake SDK clients — MUST NOT be imported by src/)
@@ -135,8 +136,8 @@ All package import boundaries below MUST be enforced automatically in CI (`tests
 | `runtime/` | `foundation/`, core ASGI/HTTP packages (`starlette`, `uvicorn`, `httpx`), lazy optional SDKs (`openshell`, `docker`, `githubkit`, `nats-py`) | `sdk/`, `agent/`, `company/`, `external/`, `server`, `cli`, `sqlite3`, `sqlalchemy`, raw secret persistence |
 | `agent/` | `foundation/` (excluding `foundation/storage/` and `foundation/contracts/secrets`) | `sdk/`, `runtime/`, `company/`, `external/`, `server`, `cli`, `sqlite3`, `sqlalchemy`, `SecretStore`, ambient host paths |
 | `company/` | `foundation/` (excluding `foundation/storage/`), `croniter` | `sdk/`, `runtime/`, `agent/`, **`external/` (100% prohibited)**, `server`, `cli`, `sqlite3`, `sqlalchemy`, hardcoded domain logic, direct sandbox/Git/MQ-broker/external-service SDK imports |
-| `external/` | `foundation/contracts/connector`, `foundation/errors`, `pydantic`, lazy optional protocol SDKs (e.g., `mcp` extra) | `sdk/`, `runtime/`, `agent/`, **`company/` (100% prohibited)**, `server`, `cli`, raw unguarded `httpx` outbound sockets (MUST use injected SSRF-enforcing `HttpClient`), `SecretStore`, `MaskedSecret`, `sqlite3`, `sqlalchemy` |
-| `server`, `cli` | `server.py`: all tiers + `importlib.metadata.entry_points("sourdough.connectors")`; `cli.py`: `:8080` Admin HTTP / `control.sock` client only (zero direct writable SQLite connections, `REQ-API-08`) | Business authorization decisions, hardcoded deployment-environment mode switches, ambient host directories, `evals/` |
+| `external/` (top-level package) | Python stdlib (no raw net/subprocess/sqlite), `pydantic`, `external.*`, `sourdough.foundation.{contracts (except secrets), errors, ids}` | `sdk/`, `runtime/`, `agent/`, **`company/` (100% prohibited)**, `foundation.storage`, `foundation.config`, `server`, `cli`, raw unguarded `httpx`/`urllib`/`socket`/`http.client` outbound sockets, `subprocess`, `SecretStore`, `MaskedSecret`, `sqlite3`, `sqlalchemy` |
+| `server`, `cli` | `server.py`: Core tiers + `company/connectors/plugin_loader.py` (`importlib.metadata.entry_points("sourdough.connectors")`, **ZERO direct `external` imports**); `cli.py`: `:8080` Admin HTTP / `control.sock` client only (zero direct writable SQLite connections, `REQ-API-08`) | Direct `external` imports, business authorization decisions, hardcoded deployment-environment mode switches, ambient host directories, `evals/` |
 | `evals/` | Python stdlib, HTTP/CLI test helpers, loopback service simulators (`evals/simulators/`) interacting strictly via public CLI / `:8080` Admin API / Git / read-only DB inspection (`REQ-EVAL-01`) | **Any `src/sourdough/` import (100% prohibited)**; conversely `src/sourdough/` MUST NEVER import `evals/` |
 
 ---
@@ -153,7 +154,7 @@ Sourdough targets **Python >= 3.14** and enforces hash-verified CI installation 
 | **Extra `openshell`** | `openshell>=0.1.11,<1` | Apache-2.0 | Default `SandboxRuntime` backend (gRPC `SandboxClient`, typed Protobuf `SandboxPolicy`, local Docker & Kubernetes drivers) |
 | **Extra `docker`** | `docker>=7.2.0,<8` | Apache-2.0 | Hardened OCI fallback `SandboxRuntime` backend (connects via restricted Docker socket proxy) |
 | **Extra `github`** | `githubkit>=0.17.1,<1` | MIT | Optional remote `RepoStore` backend (`AppInstallationAuthStrategy` / `TokenAuthStrategy`, REST & PR APIs; shares Plane 1 bare cache & native `pre-receive` gate) |
-| **Extra `mcp`** | `mcp>=2.3.0,<3` | MIT | Optional outbound Remote MCP client SDK strictly for `src/sourdough/external/mcp.py` (`McpConnectorAdapter`) |
+| **Extra `mcp`** | `mcp>=2.3.0,<3` | MIT | Optional MCP protocol helper extra (top-level `external/drivers/mcp/` uses Core's injected `HttpClient` with zero raw socket SDKs) |
 | **Extra `postgres`** | `psycopg[binary]>=3.2,<4` | LGPL-3.0 | PostgreSQL driver for `SQLAlchemy 2.0 Core` `StateStore` (AWS RDS/Aurora, local `--profile postgres`, Kubernetes) |
 | **Extra `nats`** | `nats-py>=2.9,<3` | Apache-2.0 | High-burst `NatsJetStreamTransport` backend for Port 5 `EventTransport` (`--profile nats` in Compose, standard on Kubernetes) |
 | **Extra `otel`** | `opentelemetry-sdk>=1.30,<2`, `opentelemetry-exporter-otlp-proto-http>=1.30,<2` | Apache-2.0 | Optional OTLP trace/metric exporter when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured (local zero-infra fallback uses `structlog` JSON + `AgentStateDir` JSONL) |

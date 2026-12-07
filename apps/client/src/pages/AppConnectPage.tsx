@@ -14,8 +14,10 @@ import {
 } from "@openboa/yogurt";
 import { openExternalUrl } from "../api/desktopBridge";
 import type { ConnectorPresetManifest } from "../api/types";
-import { SchemaFormFields } from "../external/SchemaFormFields";
+import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
+import { SchemaFormFields } from "../components/SchemaFormFields";
 import { useCompany } from "../state/companyStore";
+import { isDesktopWebView } from "../state/format";
 
 const ENV_OPTIONS = [
   { id: "sandbox", label: "Sandbox (isolated default)" },
@@ -37,7 +39,8 @@ const INBOUND_OPTIONS = [
 ];
 
 export function AppConnectPage() {
-  const { client, data, goBack, openAppView, refreshAll, pushToast } = useCompany();
+  const { connected, baseUrl, client, data, goBack, openAppView, refreshAll, pushToast } =
+    useCompany();
 
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const [connName, setConnName] = useState("");
@@ -56,11 +59,11 @@ export function AppConnectPage() {
   const [allowPrivateIps, setAllowPrivateIps] = useState(false);
   const [actionPolicies, setActionPolicies] = useState<Record<string, unknown>>({});
   const [configValues, setConfigValues] = useState<Record<string, unknown>>({});
-  const [liveConfirmed, setLiveConfirmed] = useState(false);
+  const [liveConfirmOpen, setLiveConfirmOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  // 2-step MCP SHA-256 tool pin preview state
-  const [pendingMcpApproval, setPendingMcpApproval] = useState<{
+  // 2-step SHA-256 tool pin preview state for pinnable adapters
+  const [pendingPinApproval, setPendingPinApproval] = useState<{
     name: string;
     pins: Array<{ name: string; summary?: string; sha256: string }>;
   } | null>(null);
@@ -75,6 +78,7 @@ export function AppConnectPage() {
     data.catalogPresets.find((p) => p.preset_id === selectedPresetId) ?? null;
   const selectedAdapter =
     data.catalog.find((c) => c.adapter_type === adapterType) ?? data.catalog[0] ?? null;
+  const offline = !connected || !client;
 
   const applyPreset = (preset: ConnectorPresetManifest) => {
     setSelectedPresetId(preset.preset_id);
@@ -102,33 +106,34 @@ export function AppConnectPage() {
     setWebhookSecretRef(whField?.suggested_key ?? "");
     setSecretValue("");
     setWebhookSecretValue("");
-    setPendingMcpApproval(null);
+    setPendingPinApproval(null);
   };
 
   const handleApprovePins = async () => {
-    if (!client || !pendingMcpApproval) return;
+    if (!client || !connected || !pendingPinApproval) return;
     setBusy(true);
     try {
-      const targetName = pendingMcpApproval.name;
-      const synced = await client.syncConnector(targetName, { approve: true });
-      pushToast(`Approved and pinned ${synced.actions.length} MCP tool(s) for '${targetName}'.`);
-      setPendingMcpApproval(null);
+      const targetName = pendingPinApproval.name;
+      const expectedPins = Object.fromEntries(
+        pendingPinApproval.pins.map((tool) => [tool.name, tool.sha256]),
+      );
+      const synced = await client.syncConnector(targetName, {
+        approve: true,
+        expected_pins: expectedPins,
+      });
+      pushToast(`Approved and pinned ${synced.actions.length} tool(s) for '${targetName}'.`);
+      setPendingPinApproval(null);
       await refreshAll();
       openAppView(targetName, "__summary__");
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : "Could not approve MCP tool pins.");
+      pushToast(err instanceof Error ? err.message : "Could not approve tool pins.");
     } finally {
       setBusy(false);
     }
   };
 
-  const handleRegister = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!client || !connName.trim() || !selectedAdapter) return;
-    if (env === "live" && !liveConfirmed) {
-      pushToast("Confirm live-environment safety before connecting.");
-      return;
-    }
+  const executeRegister = async () => {
+    if (!client || !connected || !connName.trim() || !selectedAdapter) return;
     setBusy(true);
     try {
       const targetName = connName.trim();
@@ -137,12 +142,14 @@ export function AppConnectPage() {
 
       if (authKind === "bearer" && secretValue.trim()) {
         if (!resolvedSecretRef) resolvedSecretRef = `${targetName}_token`;
-        await client.putSecret(resolvedSecretRef, secretValue.trim());
+        const stored = await client.putSecret(resolvedSecretRef, secretValue.trim());
+        resolvedSecretRef = stored?.secret_ref || resolvedSecretRef;
         setSecretValue("");
       }
       if (inboundMode === "webhook" && webhookSecretValue.trim()) {
         if (!resolvedWhSecretRef) resolvedWhSecretRef = `${targetName}_webhook_secret`;
-        await client.putSecret(resolvedWhSecretRef, webhookSecretValue.trim());
+        const storedWh = await client.putSecret(resolvedWhSecretRef, webhookSecretValue.trim());
+        resolvedWhSecretRef = storedWh?.secret_ref || resolvedWhSecretRef;
         setWebhookSecretValue("");
       }
 
@@ -152,15 +159,17 @@ export function AppConnectPage() {
       if (allowPrivateIps) callPolicy.allow_private_ips = true;
       if (Object.keys(actionPolicies).length > 0) callPolicy.action_policies = actionPolicies;
 
-      const isUnpinnedMcp =
-        selectedAdapter.adapter_type === "mcp" &&
-        (!configValues.pinned_tool_hashes ||
-          typeof configValues.pinned_tool_hashes !== "object" ||
-          Object.keys(configValues.pinned_tool_hashes as Record<string, unknown>).length === 0);
+      const supportsPinning = Boolean(selectedAdapter.capabilities.supports_pinning);
+      const hasPreconfiguredPins =
+        Boolean(configValues.pinned_tool_hashes) &&
+        typeof configValues.pinned_tool_hashes === "object" &&
+        Object.keys(configValues.pinned_tool_hashes as Record<string, unknown>).length > 0;
+      const needsPinReview = supportsPinning && !hasPreconfiguredPins;
 
       await client.registerConnector({
         name: targetName,
         adapter_type: selectedAdapter.adapter_type,
+        preset_id: selectedPresetId ?? undefined,
         environment: env,
         auth_kind: authKind,
         secret_ref: resolvedSecretRef || undefined,
@@ -169,11 +178,12 @@ export function AppConnectPage() {
           inboundMode === "webhook" && resolvedWhSecretRef ? resolvedWhSecretRef : undefined,
         call_policy: Object.keys(callPolicy).length > 0 ? callPolicy : undefined,
         config: configValues,
-        auto_sync: !isUnpinnedMcp && authKind !== "oauth2",
+        auto_sync: !needsPinReview && authKind !== "oauth2",
       });
 
       if (authKind === "oauth2") {
-        const redirectUri = `${window.location.origin}/oauth/callback?connector=${encodeURIComponent(targetName)}`;
+        const origin = isDesktopWebView() && baseUrl ? baseUrl.replace(/\/+$/, "") : window.location.origin;
+        const redirectUri = `${origin}/oauth/callback`;
         const started = await client.startConnectorOauth(targetName, redirectUri);
         await openExternalUrl(started.authorize_url);
         pushToast(`Registered '${targetName}' and opened OAuth 2.1 authorization.`);
@@ -182,13 +192,13 @@ export function AppConnectPage() {
         return;
       }
 
-      if (isUnpinnedMcp) {
+      if (needsPinReview) {
         try {
           const preview = await client.syncConnector(targetName, { preview: true });
           const pins = preview.pending_pins ?? [];
           if (pins.length > 0) {
-            setPendingMcpApproval({ name: targetName, pins });
-            pushToast(`Discovered ${pins.length} MCP tool(s) — review and approve pins.`);
+            setPendingPinApproval({ name: targetName, pins });
+            pushToast(`Discovered ${pins.length} tool(s) — review and approve SHA-256 pins.`);
             await refreshAll();
             return;
           }
@@ -218,6 +228,16 @@ export function AppConnectPage() {
     }
   };
 
+  const handleRegister = (e: FormEvent) => {
+    e.preventDefault();
+    if (offline || !connName.trim() || !selectedAdapter) return;
+    if (env === "live") {
+      setLiveConfirmOpen(true);
+      return;
+    }
+    void executeRegister();
+  };
+
   return (
     <div className="sd-stage-inner">
       <div>
@@ -229,25 +249,25 @@ export function AppConnectPage() {
         </p>
       </div>
 
-      {pendingMcpApproval && (
+      {pendingPinApproval && (
         <Card
-          title={`Approve MCP tool pins for "${pendingMcpApproval.name}"`}
-          description="Review SHA-256 schema digests before agents can invoke these remote tools."
+          title={`Approve tool pins for "${pendingPinApproval.name}"`}
+          description="Review SHA-256 schema digests before employees can invoke these remote tools."
           headerAction={
             <Button
               type="button"
               emphasis="filled"
               tone="brand"
               size="compact"
-              disabled={busy}
+              disabled={offline || busy}
               onClick={() => void handleApprovePins()}
             >
-              Approve &amp; Pin Tools ({pendingMcpApproval.pins.length})
+              Approve &amp; Pin Tools ({pendingPinApproval.pins.length})
             </Button>
           }
         >
           <Stack gap={6}>
-            {pendingMcpApproval.pins.map((tool) => (
+            {pendingPinApproval.pins.map((tool) => (
               <Inline key={tool.name} justify="between" gap={12} wrap>
                 <span className="sd-label sd-mono">
                   {tool.name}
@@ -388,7 +408,6 @@ export function AppConnectPage() {
             value={env}
             onValueChange={(next) => {
               setEnv(next as "sandbox" | "test" | "live");
-              setLiveConfirmed(false);
             }}
           />
           <Select
@@ -484,17 +503,9 @@ export function AppConnectPage() {
 
         {env === "live" && (
           <Notice tone="danger" title="Live environment safeguard">
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <span>
-                Live connectors stay denied to autonomous employees by default until explicit Board
-                policy allows them.
-              </span>
-              <Checkbox
-                label="I confirm this live production connector configuration."
-                checked={liveConfirmed}
-                onCheckedChange={(v) => setLiveConfirmed(v === true)}
-              />
-            </div>
+            Live connectors stay denied to autonomous employees by default until explicit Board
+            policy and company.allow_live_connectors allow them. You will be asked to confirm
+            before registering.
           </Notice>
         )}
 
@@ -506,9 +517,7 @@ export function AppConnectPage() {
             type="submit"
             emphasis="filled"
             size="compact"
-            disabled={
-              busy || !connName.trim() || !selectedAdapter || (env === "live" && !liveConfirmed)
-            }
+            disabled={offline || busy || !connName.trim() || !selectedAdapter}
           >
             {busy
               ? "Connecting…"
@@ -518,6 +527,18 @@ export function AppConnectPage() {
           </Button>
         </div>
       </form>
+
+      <ConsequenceConfirmDialog
+        open={liveConfirmOpen}
+        onOpenChange={setLiveConfirmOpen}
+        title={`Connect "${connName.trim()}" in live environment?`}
+        whatChanges={`Registers '${connName.trim()}' (${selectedAdapter?.adapter_type ?? ""}) with environment='live', enabling real external side effects and Corporate Ledger settlement eligibility once granted.`}
+        whatStaysUntouched="Existing connectors, employee policy grants, and company.allow_live_connectors remain unchanged."
+        confirmLabel="Connect live app"
+        tone="danger"
+        requireHold
+        onConfirm={executeRegister}
+      />
     </div>
   );
 }

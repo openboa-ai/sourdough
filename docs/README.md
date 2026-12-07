@@ -46,7 +46,7 @@ Sourdough
 │  ├─ Shift Orchestration (CompanyDispatcher + AgentRunner via foundation/contracts/execution.py)
 │  ├─ 5 Pluggable Infrastructure Ports: SandboxRuntime · RepoStore · StateStore · SecretStore · EventTransport
 │  ├─ Dual-Listener Control Plane Proxy (runtime/proxy/: :8000 sandbox_proxy | :8080 admin_ingress)
-│  └─ Strictly Isolated External Adapters (src/sourdough/external/: implements foundation/contracts/connector.py)
+│  └─ Strictly Isolated External Package (top-level external/, loaded solely via entry_points("sourdough.connectors"))
 ├─ Plane 2: Execution Plane (SandboxRuntime — OpenShell default | Docker OCI | Cloud Sandboxes; mounts single /repo, cwd=/repo/agents/<id>; pre-installed sd CLI & sourdough_client)
 ├─ Plane 3: Repository Plane (Single-Repo RepoStore — LocalGit /data/repo.git default | GitHub | GenericGit | Cloud Artifacts)
 └─ Optional Presentation Tier: Board Client SPA (`apps/client/`) & Native Desktop Host (`apps/desktop/`, `engineering/client-design.md`; decoupled Attach-First consumer of `:8080` Admin API & SSE)

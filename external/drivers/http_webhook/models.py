@@ -1,4 +1,4 @@
-"""Pydantic config models & pure query/reconcile helpers for HttpWebhookAdapter (Tier 1D)."""
+"""Pydantic config models & pure endpoint/query/reconcile helpers for HttpWebhookAdapter."""
 
 from __future__ import annotations
 
@@ -8,14 +8,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from sourdough.external.webhook_verify import WebhookPreset
+from external.sdk.webhook_verify import WebhookPreset
 from sourdough.foundation.contracts.connector import (
     ReconcileConfirmedFailed,
     ReconcileConfirmedSucceeded,
     ReconcileNotFound,
     ReconcileOutcome,
     ReconcileStillPending,
+    ViewLayout,
 )
+from sourdough.foundation.errors import ValidationFailedError
 
 _URL_SAFE_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~")
 _CONFIRMED_SUCCESS_STATES = frozenset({"succeeded", "completed", "filled"})
@@ -34,13 +36,14 @@ class OutboundJsonAction(BaseModel):
 class HttpViewConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str
-    layout: Literal["metrics", "table", "series", "json"] = "json"
+    layout: ViewLayout = "json"
     url: str
     ttl_seconds: int = Field(default=30, ge=1, le=300)
 
 
 class HttpWebhookConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    base_url: str | None = None
     webhook_preset: WebhookPreset = "standard_webhooks"
     signature_header: str = "x-signature-256"
     timestamp_header: str = "x-timestamp"
@@ -55,13 +58,33 @@ class HttpWebhookConfig(BaseModel):
     views: dict[str, HttpViewConfig] = Field(default_factory=dict)
 
 
+def resolve_endpoint_url(url: str, base_url: str | None) -> str:
+    """Resolve {base_url} template placeholders or leading-slash paths against base_url."""
+    clean_base = (base_url or "").strip().rstrip("/")
+    if "{base_url}" in url:
+        if not clean_base:
+            raise ValidationFailedError(
+                f"Endpoint '{url}' requires non-empty 'base_url' in connector config."
+            )
+        return url.replace("{base_url}", clean_base)
+    if url.startswith("/"):
+        if not clean_base:
+            raise ValidationFailedError(
+                f"Relative endpoint '{url}' requires non-empty 'base_url' in connector config."
+            )
+        return f"{clean_base}{url}"
+    return url
+
+
 def encode_query_value(value: str) -> str:
     return "".join(chr(b) if b in _URL_SAFE_BYTES else f"%{b:02X}" for b in value.encode("utf-8"))
 
 
 def append_query_params(url: str, params: Mapping[str, Any]) -> str:
     pairs = [
-        f"{encode_query_value(str(k))}={encode_query_value(str(v))}" for k, v in params.items()
+        f"{encode_query_value(str(k))}={encode_query_value(str(v))}"
+        for k, v in params.items()
+        if v is not None
     ]
     if not pairs:
         return url
@@ -101,4 +124,5 @@ __all__ = [
     "append_query_params",
     "encode_query_value",
     "parse_reconcile_body",
+    "resolve_endpoint_url",
 ]

@@ -11,14 +11,16 @@ import {
 } from "@openboa/yogurt";
 import type { ConnectorViewResponse } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
-import { CompanyWidgetView } from "../external/CompanyWidgetView";
-import { ConnectorAccessPanel } from "../external/ConnectorAccessPanel";
-import { WidgetGridRenderer, type WidgetGridItem } from "../external/WidgetGridRenderer";
+import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
+import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
+import { WidgetGridRenderer, type WidgetGridItem } from "../connectors/WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
 import { formatRelativeNs } from "../state/format";
 
 export function ExternalAppWorkspace() {
   const {
+    connected,
+    baseUrl,
     client,
     data,
     activeRoute,
@@ -34,7 +36,22 @@ export function ExternalAppWorkspace() {
   const [loadingKeys, setLoadingKeys] = useState<Record<string, boolean>>({});
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false);
+  const [pendingOutboxResolution, setPendingOutboxResolution] = useState<{
+    outboxId: string;
+    actionName: string;
+    idempotencyKey: string;
+    outcome: "succeeded" | "failed";
+  } | null>(null);
   const reqSeqRef = useRef(0);
+  const offline = !connected || !client;
+
+  // Reset cached connector view payloads when switching server/company instance.
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setPayloadsByKey({});
+    setErrorsByKey({});
+    setLoadingKeys({});
+  }, [baseUrl, data.status?.instance_id]);
 
   const isCompanyWidget = activeRoute.kind === "company_widget";
   const connector = !isCompanyWidget
@@ -101,14 +118,14 @@ export function ExternalAppWorkspace() {
     return () => {
       reqSeqRef.current += 1;
     };
-  }, [isCompanyWidget, connector?.name, loadAllViews]);
+  }, [isCompanyWidget, connector?.name, data.status?.instance_id, loadAllViews]);
 
   if (activeRoute.kind === "company_widget") {
     return <CompanyWidgetView widgetPath={activeRoute.widgetPath} />;
   }
 
   const handleReconcile = async (idempotencyKey: string) => {
-    if (!client || !connector) return;
+    if (!client || !connected || !connector) return;
     setReconcilingKey(idempotencyKey);
     try {
       const res = await client.reconcileConnector(connector.name, idempotencyKey);
@@ -121,8 +138,9 @@ export function ExternalAppWorkspace() {
     }
   };
 
-  const handleResolveOutbox = async (outboxId: string, outcome: "succeeded" | "failed") => {
-    if (!client) return;
+  const handleResolveOutboxConfirmed = async () => {
+    if (!client || !connected || !pendingOutboxResolution) return;
+    const { outboxId, outcome } = pendingOutboxResolution;
     setReconcilingKey(outboxId);
     try {
       await client.resolveOutbox(outboxId, outcome, "Resolved from External App view");
@@ -136,7 +154,7 @@ export function ExternalAppWorkspace() {
   };
 
   const handleToggleConnectorPause = async () => {
-    if (!client || !connector) return;
+    if (!client || !connected || !connector) return;
     try {
       if (isConnectorPaused) {
         await client.resumePause(connectorPauseScope);
@@ -188,6 +206,32 @@ export function ExternalAppWorkspace() {
     };
   });
 
+  // Keep header badge density <= 2 (environment badge + at most one prioritized operational badge).
+  const secondaryStatusBadge = isConnectorPaused ? (
+    <Badge tone="danger" dot={false}>
+      Paused
+    </Badge>
+  ) : connector.auth_kind !== "none" && !connector.secret_present ? (
+    <Badge tone="warning" dot={false}>
+      Secret missing
+    </Badge>
+  ) : connector.inbound_mode === "stream" ? (
+    <Badge tone={connector.stream_status === "connected" ? "success" : "warning"} dot>
+      Stream: {connector.stream_status ?? "starting"}
+    </Badge>
+  ) : null;
+
+  const metaParts: string[] = [
+    connector.adapter_type,
+    `${declaredViews.length} view${declaredViews.length === 1 ? "" : "s"}`,
+  ];
+  if (connector.auth_kind !== "none" && connector.secret_present) {
+    metaParts.push("secret stored");
+  }
+  if (latestCachedNs > 0) {
+    metaParts.push(`synced ${formatRelativeNs(latestCachedNs)}`);
+  }
+
   return (
     <div className="sd-stage-inner">
       <Stack gap={16}>
@@ -205,29 +249,8 @@ export function ExternalAppWorkspace() {
             >
               {connector.environment}
             </Badge>
-            {connector.inbound_mode === "stream" && (
-              <Badge
-                tone={connector.stream_status === "connected" ? "success" : "warning"}
-                dot
-              >
-                Stream: {connector.stream_status ?? "starting"}
-              </Badge>
-            )}
-            {connector.auth_kind !== "none" && (
-              <Badge tone={connector.secret_present ? "success" : "warning"} dot={false}>
-                {connector.secret_present ? "Secret stored" : "Secret missing"}
-              </Badge>
-            )}
-            {isConnectorPaused && (
-              <Badge tone="danger" dot={false}>
-                Paused
-              </Badge>
-            )}
-            <Text variant="help">
-              {connector.adapter_type} · {declaredViews.length} view
-              {declaredViews.length === 1 ? "" : "s"}
-              {latestCachedNs > 0 ? ` · Synced ${formatRelativeNs(latestCachedNs)}` : ""}
-            </Text>
+            {secondaryStatusBadge}
+            <Text variant="help">{metaParts.join(" · ")}</Text>
           </Inline>
 
           <Inline gap={8}>
@@ -242,6 +265,7 @@ export function ExternalAppWorkspace() {
               size="compact"
               emphasis={isConnectorPaused ? "filled" : "quiet"}
               tone={isConnectorPaused ? "brand" : "danger"}
+              disabled={offline}
               onClick={() => setPauseConfirmOpen(true)}
             >
               {isConnectorPaused ? "Resume connector" : "Pause connector"}
@@ -250,6 +274,7 @@ export function ExternalAppWorkspace() {
               <Button
                 size="compact"
                 emphasis="soft"
+                disabled={offline}
                 pending={anyLoading}
                 onClick={() => void loadAllViews(true)}
               >
@@ -269,16 +294,31 @@ export function ExternalAppWorkspace() {
                 <Button
                   size="compact"
                   emphasis="quiet"
-                  disabled={reconcilingKey === ob.outbox_id}
-                  onClick={() => void handleResolveOutbox(ob.outbox_id, "failed")}
+                  tone="danger"
+                  disabled={offline || reconcilingKey === ob.outbox_id}
+                  onClick={() =>
+                    setPendingOutboxResolution({
+                      outboxId: ob.outbox_id,
+                      actionName: ob.action_name,
+                      idempotencyKey: ob.idempotency_key,
+                      outcome: "failed",
+                    })
+                  }
                 >
                   Mark failed
                 </Button>
                 <Button
                   size="compact"
                   emphasis="soft"
-                  disabled={reconcilingKey === ob.outbox_id}
-                  onClick={() => void handleResolveOutbox(ob.outbox_id, "succeeded")}
+                  disabled={offline || reconcilingKey === ob.outbox_id}
+                  onClick={() =>
+                    setPendingOutboxResolution({
+                      outboxId: ob.outbox_id,
+                      actionName: ob.action_name,
+                      idempotencyKey: ob.idempotency_key,
+                      outcome: "succeeded",
+                    })
+                  }
                 >
                   Mark succeeded
                 </Button>
@@ -286,6 +326,7 @@ export function ExternalAppWorkspace() {
                   size="compact"
                   emphasis="filled"
                   tone="brand"
+                  disabled={offline}
                   pending={reconcilingKey === ob.idempotency_key}
                   onClick={() => void handleReconcile(ob.idempotency_key)}
                 >
@@ -326,6 +367,22 @@ export function ExternalAppWorkspace() {
         tone={isConnectorPaused ? "brand" : "danger"}
         onConfirm={handleToggleConnectorPause}
       />
+
+      {pendingOutboxResolution && (
+        <ConsequenceConfirmDialog
+          open={Boolean(pendingOutboxResolution)}
+          onOpenChange={(open) => {
+            if (!open) setPendingOutboxResolution(null);
+          }}
+          title={`Manually mark "${pendingOutboxResolution.actionName}" as ${pendingOutboxResolution.outcome}?`}
+          whatChanges={`Force-transitions outbox record '${pendingOutboxResolution.outboxId}' (${pendingOutboxResolution.idempotencyKey}) to '${pendingOutboxResolution.outcome}' without upstream confirmation.`}
+          whatStaysUntouched="Upstream remote state is NOT modified; audit logs record this manual Board override."
+          confirmLabel={`Mark ${pendingOutboxResolution.outcome}`}
+          tone="danger"
+          requireHold
+          onConfirm={handleResolveOutboxConfirmed}
+        />
+      )}
     </div>
   );
 }

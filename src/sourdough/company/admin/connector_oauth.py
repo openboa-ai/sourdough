@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from urllib.parse import urlencode
 
 from sourdough.company.audit import AuditEventInput, AuditService
@@ -78,20 +77,14 @@ class ConnectorOAuthService:
                 server_url, http=self._connectors.build_http_client(name)
             )
             if discovered is not None:
-                raw_cfg = json.loads(rec.config_json or "{}")
-                cfg_cid = raw_cfg.get("oauth_client_id") if isinstance(raw_cfg, dict) else None
-                cfg_scopes = raw_cfg.get("oauth_scopes") if isinstance(raw_cfg, dict) else None
-                cid = (
-                    str(cfg_cid).strip()
-                    if isinstance(cfg_cid, str) and cfg_cid.strip()
-                    else discovered.client_id
+                if hasattr(self._connectors, "persist_discovered_oauth"):
+                    self._connectors.persist_discovered_oauth(name, discovered)
+                persisted = (
+                    self._connectors.resolve_oauth_config(name)
+                    if hasattr(self._connectors, "resolve_oauth_config")
+                    else None
                 )
-                scopes = (
-                    tuple(str(s) for s in cfg_scopes)
-                    if isinstance(cfg_scopes, list) and cfg_scopes
-                    else discovered.scopes
-                )
-                return replace(discovered, client_id=cid, scopes=scopes)
+                return persisted or discovered
         raise ValidationFailedError(
             f"Connector '{name}' adapter '{rec.adapter_type}' does not have OAuth 2.1 configured.",
             hint="Configure oauth_authorize_url and oauth_token_url or enable RFC 9728 discovery.",
@@ -141,7 +134,7 @@ class ConnectorOAuthService:
 
     async def finish_callback(
         self,
-        name: str,
+        name: str | None,
         *,
         code: str,
         state_param: str,
@@ -153,35 +146,42 @@ class ConnectorOAuthService:
             raise ValidationFailedError("OAuth callback requires non-empty 'code' and 'state'.")
         state_key = state_param.strip()
         entry = self._oauth_states.get(state_key)
-        if entry is None or entry.connector_name != name:
+        if entry is None or (name is not None and entry.connector_name != name):
             raise ValidationFailedError("Invalid or expired OAuth state parameter.")
         self._oauth_states.pop(state_key, None)
+        target_name = entry.connector_name
         now_ns = self._clock.now_ns()
         if (now_ns - entry.created_at_ns) > OAUTH_STATE_TTL_NS:
             raise ValidationFailedError("Invalid or expired OAuth state parameter.")
-        rec = self._connectors.get_connector(name)
+        rec = self._connectors.get_connector(target_name)
         store = self._secrets or getattr(self._connectors, "secret_store", None)
         if not entry.oauth.token_url or not entry.oauth.client_id or store is None:
             raise PreconditionFailedError(
-                f"OAuth token exchange is not configured for connector '{name}'."
+                f"OAuth token exchange is not configured for connector '{target_name}'."
             )
         envelope = await exchange_oauth_code(
             entry.oauth,
             code=code.strip(),
             code_verifier=entry.verifier,
             redirect_uri=redirect_uri or entry.redirect_uri,
-            http=self._connectors.build_http_client(name),
+            http=self._connectors.build_http_client(target_name),
             now_ns=now_ns,
         )
         raw_key = (
             rec.secret_ref.split(":", 1)[1]
             if rec.secret_ref and ":" in rec.secret_ref
-            else (rec.secret_ref or f"connector_{name}_oauth")
+            else (rec.secret_ref or f"connector_{target_name}_oauth")
         )
         stored_ref = store.put_secret(raw_key, envelope.to_json())
+        if (
+            hasattr(self._connectors, "resolve_oauth_config")
+            and hasattr(self._connectors, "persist_discovered_oauth")
+            and self._connectors.resolve_oauth_config(target_name) is None
+        ):
+            self._connectors.persist_discovered_oauth(target_name, entry.oauth, actor_id=actor_id)
         if rec.secret_ref != stored_ref or rec.auth_kind != "oauth2":
             self._connectors.patch_connector(
-                name,
+                target_name,
                 {"auth_kind": "oauth2", "secret_ref": stored_ref},
                 actor_id=actor_id,
             )
@@ -190,7 +190,7 @@ class ConnectorOAuthService:
                 AuditEventInput(
                     actor_id=actor_id,
                     action="connector.oauth_callback",
-                    resource=f"connector:{name}",
+                    resource=f"connector:{target_name}",
                     outcome="allowed",
                     reason_code="oauth_token_stored",
                     metadata={
@@ -200,4 +200,4 @@ class ConnectorOAuthService:
                     },
                 )
             )
-        return OAuthCallbackDto(name=name, connected=True, adapter_type=rec.adapter_type)
+        return OAuthCallbackDto(name=target_name, connected=True, adapter_type=rec.adapter_type)

@@ -31,15 +31,51 @@ export interface ViewBlockRendererProps {
   onRefresh: () => void;
 }
 
+/**
+ * Normalize leading ASCII hyphen-minus on signed numeric values to typographic minus (U+2212).
+ */
+export function formatSignedMinus(raw: unknown): string {
+  if (raw === null || raw === undefined) return "—";
+  const str = String(raw);
+  return str.replace(/(^|\s)-(?=\d|\$)/g, "$1\u2212");
+}
+
+function classifyDeltaDirection(delta: string): "up" | "down" | "flat" {
+  const trimmed = delta.trim();
+  if (trimmed.startsWith("+") || trimmed.startsWith("▲")) return "up";
+  if (trimmed.startsWith("-") || trimmed.startsWith("\u2212") || trimmed.startsWith("▼")) {
+    return "down";
+  }
+  return "flat";
+}
+
 function asMetricsFacts(data: Record<string, unknown>): Fact[] {
   const items = Array.isArray(data.items) ? data.items : null;
   if (items) {
     return items.map((entry, idx) => {
       const obj = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+      const formattedVal = formatSignedMinus(obj.value ?? "—");
+      const rawDelta =
+        obj.delta !== undefined && obj.delta !== null && String(obj.delta).trim() !== ""
+          ? formatSignedMinus(obj.delta)
+          : null;
+      const valueNode = rawDelta ? (
+        <span className="sd-metric-value-group">
+          <span>{formattedVal}</span>
+          <span
+            className="sd-metric-delta"
+            data-direction={classifyDeltaDirection(rawDelta)}
+          >
+            {rawDelta}
+          </span>
+        </span>
+      ) : (
+        formattedVal
+      );
       return {
         id: String(obj.id ?? obj.label ?? idx),
         label: String(obj.label ?? `Metric ${idx + 1}`),
-        value: String(obj.value ?? "—"),
+        value: valueNode,
         unit: typeof obj.unit === "string" ? obj.unit : undefined,
       };
     });
@@ -47,7 +83,8 @@ function asMetricsFacts(data: Record<string, unknown>): Fact[] {
   return Object.entries(data).map(([key, val]) => ({
     id: key,
     label: key,
-    value: typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? "—"),
+    value:
+      typeof val === "object" && val !== null ? JSON.stringify(val) : formatSignedMinus(val ?? "—"),
   }));
 }
 
@@ -86,8 +123,14 @@ function asTable(data: Record<string, unknown>): { columns: DataColumn[]; rows: 
     const cells: Record<string, string> = {};
     for (const col of columns) {
       const val = obj[col.id];
+      const isSignedNumericStr =
+        typeof val === "string" && /^-\s*(?:\$|\d)/.test(val.trim());
       cells[col.id] =
-        typeof val === "object" && val !== null ? JSON.stringify(val) : String(val ?? "—");
+        typeof val === "object" && val !== null
+          ? JSON.stringify(val)
+          : col.numeric || typeof val === "number" || isSignedNumericStr
+            ? formatSignedMinus(val ?? "—")
+            : String(val ?? "—");
     }
     return { id: String(obj.id ?? idx), cells };
   });
@@ -144,7 +187,8 @@ function asSeries(data: Record<string, unknown>): {
     const parsedGroups = rawSeries.map((entry, sIdx) => {
       const label = String(entry.label ?? entry.name ?? entry.id ?? `Series ${sIdx + 1}`);
       const id = String(entry.id ?? entry.name ?? `series_${sIdx + 1}`);
-      const entryUnit = typeof entry.unit === "string" && entry.unit.trim() ? entry.unit.trim() : undefined;
+      const entryUnit =
+        typeof entry.unit === "string" && entry.unit.trim() ? entry.unit.trim() : undefined;
       const byX = new Map<string, number | null>();
       const rawPts = Array.isArray(entry.points) ? entry.points : [];
       rawPts.forEach((pt, pIdx) => {
@@ -188,9 +232,7 @@ function asSeries(data: Record<string, unknown>): {
     };
   }
 
-  const rawPoints = Array.isArray(data.points)
-    ? data.points
-    : rawSeries ?? [];
+  const rawPoints = Array.isArray(data.points) ? data.points : (rawSeries ?? []);
   const points: Reading[] = rawPoints.map((pt, idx) => {
     const parsed = parsePointTupleOrObject(pt, idx);
     return {
@@ -229,7 +271,10 @@ const VALID_PROGRESS_TONES = new Set([
   "danger",
 ]);
 
-function asProgress(data: Record<string, unknown>, fallbackTitle: string): {
+function asProgress(
+  data: Record<string, unknown>,
+  fallbackTitle: string,
+): {
   label: string;
   value?: number;
   max?: number;
@@ -316,48 +361,51 @@ export function ViewBlockRenderer({
           <RecordFacts facts={asMetricsFacts(view.data)} source={source} asOf={asOf} />
         )}
 
-        {view.layout === "table" && (() => {
-          const { columns, rows } = asTable(view.data);
-          if (!columns.length) {
-            return <Text variant="help">No tabular rows returned by connector view.</Text>;
-          }
-          return (
-            <div className="sd-table-scroll">
-              <DataTable caption={`${title} (${source})`} columns={columns} rows={rows} />
-            </div>
-          );
-        })()}
+        {view.layout === "table" &&
+          (() => {
+            const { columns, rows } = asTable(view.data);
+            if (!columns.length) {
+              return <Text variant="help">No tabular rows returned by connector view.</Text>;
+            }
+            return (
+              <div className="sd-table-scroll">
+                <DataTable caption={`${title} (${source})`} columns={columns} rows={rows} />
+              </div>
+            );
+          })()}
 
-        {view.layout === "series" && (() => {
-          const parsed = asSeries(view.data);
-          return (
-            <Chart
-              title={title}
-              series={parsed.series}
-              seriesList={parsed.seriesList}
-              unit={parsed.unit}
-              points={parsed.points}
-              source={source}
-              asOf={asOf}
-            />
-          );
-        })()}
+        {view.layout === "series" &&
+          (() => {
+            const parsed = asSeries(view.data);
+            return (
+              <Chart
+                title={title}
+                series={parsed.series}
+                seriesList={parsed.seriesList}
+                unit={parsed.unit}
+                points={parsed.points}
+                source={source}
+                asOf={asOf}
+              />
+            );
+          })()}
 
         {view.layout === "markdown" && <MarkdownView content={asMarkdown(view.data)} />}
 
-        {view.layout === "progress" && (() => {
-          const prog = asProgress(view.data, title);
-          return (
-            <Progress
-              label={prog.label}
-              value={prog.value}
-              max={prog.max}
-              presentation={prog.presentation}
-              items={prog.items}
-              valueLabel={prog.valueLabel}
-            />
-          );
-        })()}
+        {view.layout === "progress" &&
+          (() => {
+            const prog = asProgress(view.data, title);
+            return (
+              <Progress
+                label={prog.label}
+                value={prog.value}
+                max={prog.max}
+                presentation={prog.presentation}
+                items={prog.items}
+                valueLabel={prog.valueLabel}
+              />
+            );
+          })()}
 
         {view.layout === "json" && (
           <CodeBlock code={JSON.stringify(view.data, null, 2)} language="json" />
