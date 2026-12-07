@@ -478,9 +478,10 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
               </div>
             ) : (
               <DiffViewer
-                key={mode}
                 diff={diffText}
-                defaultMode={mode === "split" ? "split" : "unified"}
+                mode={mode === "split" ? "split" : "unified"}
+                onModeChange={(next) => setMode(next)}
+                hideToolbar
               />
             )}
           </div>

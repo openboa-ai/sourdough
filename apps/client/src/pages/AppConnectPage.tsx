@@ -126,13 +126,13 @@ export function AppConnectPage() {
                   <span className="sd-label sd-mono">{adapter.adapter_type}</span>
                   <div className="sd-file-chip-row">
                     {adapter.capabilities.supports_views && (
-                      <Badge tone="brand">
+                      <Badge tone="brand" dot={false}>
                         {adapter.views.length} live view{adapter.views.length === 1 ? "" : "s"}
                       </Badge>
                     )}
-                    {adapter.capabilities.supports_outbound && <Badge>Outbound</Badge>}
-                    {adapter.capabilities.supports_webhook_inbound && <Badge>Webhooks</Badge>}
-                    {adapter.capabilities.supports_reconcile && <Badge>Reconcile</Badge>}
+                    {adapter.capabilities.supports_outbound && <Badge dot={false}>Outbound</Badge>}
+                    {adapter.capabilities.supports_webhook_inbound && <Badge dot={false}>Webhooks</Badge>}
+                    {adapter.capabilities.supports_reconcile && <Badge dot={false}>Reconcile</Badge>}
                   </div>
                 </Button>
               );

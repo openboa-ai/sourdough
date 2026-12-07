@@ -107,11 +107,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .sd-board-signoff-arrow {
-    color: var(--yg-muted);
-    font-size: 11px;
-    flex: none;
-  }
 
   .sd-nav-signal-badge {
     display: inline-flex;
@@ -121,18 +116,6 @@
     font-family: var(--boa-font-mono);
     font-size: 11px;
     color: var(--yg-text);
-  }
-
-  .sd-signoff-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font: var(--yg-font-compact);
-    font-weight: 540;
-    color: var(--yg-text);
-  }
-  .sd-signoff-tag-detail {
-    color: var(--yg-muted);
   }
 
   .sd-rail-toggle {
@@ -212,12 +195,6 @@
     min-inline-size: 0;
     display: flex;
     flex-direction: column;
-  }
-
-  .sd-top-util[data-active="true"] {
-    color: var(--yg-text);
-    background: var(--yg-z-raised);
-    font-weight: 560;
   }
 
   .sd-kbd-pill {
@@ -336,7 +313,7 @@
     inset-block-end: 20px;
     inset-inline-start: 50%;
     transform: translateX(-50%);
-    z-index: 80;
+    z-index: var(--yg-layer-inline-overlay);
     display: inline-flex;
     align-items: center;
     gap: 10px;
@@ -389,59 +366,10 @@
     background: var(--yg-inverse);
   }
 
-  /* Responsive Breakpoints, Reduced Motion & High-Contrast Accessibility Guards */
-  @media (max-width: 960px) {
-    .sd-topbar {
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      padding-inline: 10px;
-    }
-    .sd-fleet-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .sd-desk-card[data-span="6"],
-    .sd-desk-card[data-span="3"],
-    .sd-desk-card[data-span="2"] {
-      grid-column: span 2;
-    }
-    .sd-semi-deck {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .sd-split-pane,
-    .sd-repo-layout,
-    .sd-record-layout,
-    .sd-diff-layout,
-    .sd-repo-doc-grid,
-    .sd-founding-pair {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .sd-settings-row {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .sd-briefing-telemetry,
-    .sd-dossier-telemetry {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @media (prefers-contrast: more) {
-    .sd-desk-card,
-    .sd-semi-deck,
-    .sd-card-block,
-    .sd-prop-list,
-    .sd-table-scroll,
-    .sd-finance-hero-cell,
-    .sd-settings-section,
-    .sd-studio-folio,
-    .sd-sticky-save-bar {
-      border: 1px solid var(--yg-border-chrome);
-    }
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .sd-board-signoff-pill,
     .sd-rail-toggle,
     .sd-brand-trigger,
-    .sd-top-util,
     .sd-kbd-pill {
       transition: none;
     }

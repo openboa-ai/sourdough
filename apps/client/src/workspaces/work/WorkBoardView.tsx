@@ -61,7 +61,7 @@ export function WorkBoardView({
                 <div className="sd-attention-top">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     {escalated && <span className="sd-signal-pip" aria-hidden="true" />}
-                    <Badge tone={item.priority === 1 ? "danger" : "neutral"}>
+                    <Badge tone={item.priority === 1 ? "danger" : "neutral"} dot={false}>
                       P{item.priority}
                     </Badge>
                   </span>

@@ -258,7 +258,7 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
             <div className="sd-agent-title-block">
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <span className="sd-label">{ceoName}</span>
-                {ceoAgent?.provider && <Badge>{ceoAgent.provider}</Badge>}
+                {ceoAgent?.provider && <Badge dot={false}>{ceoAgent.provider}</Badge>}
               </div>
               <Status
                 tone={companyPaused ? "danger" : ceoRunning ? "brand" : "success"}

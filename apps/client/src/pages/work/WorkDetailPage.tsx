@@ -218,7 +218,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
               ) : (
                 <Status tone={st.tone} label={st.label} />
               )}
-              <Badge tone={details.priority === 1 ? "danger" : "neutral"}>
+              <Badge tone={details.priority === 1 ? "danger" : "neutral"} dot={false}>
                 P{details.priority}
               </Badge>
               <span className="sd-muted-small">

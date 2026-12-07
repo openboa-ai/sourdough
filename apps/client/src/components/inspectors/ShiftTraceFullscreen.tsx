@@ -185,7 +185,7 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
             size={44}
             state={transcript.shift.status === "running" ? "working" : "ready"}
           />
-          <div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
             <div className="sd-section-actions">
               <h1 className="sd-page-headline" style={{ margin: 0 }}>
                 {actorName} · Flight Recorder
@@ -205,13 +205,13 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                 </Badge>
               )}
             </div>
-            <span className="sd-muted-small sd-tabular">
+            <div className="sd-muted-small sd-tabular">
               Started {formatNsDateTime(transcript.shift.started_at_ns)}
               {transcript.shift.finished_at_ns
                 ? ` · Finished ${formatNsDateTime(transcript.shift.finished_at_ns)}`
                 : " · In progress"}
               {receipt ? ` · ${receipt.session_scope}` : ""}
-            </span>
+            </div>
           </div>
         </div>
 

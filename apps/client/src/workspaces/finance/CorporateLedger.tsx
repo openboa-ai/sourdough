@@ -55,7 +55,7 @@ export function CorporateLedger({
                       <span className="sd-acct-subcode">{row.code}</span>
                     </td>
                     <td>
-                      <Badge>{row.account_type}</Badge>
+                      <Badge dot={false}>{row.account_type}</Badge>
                     </td>
                     <td className="sd-tabular" data-align="right">
                       {formatMinorAmount(row.posted_debit_minor, row.currency, 6)}

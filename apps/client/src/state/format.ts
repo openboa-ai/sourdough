@@ -177,7 +177,7 @@ export function findOperatingCashAccount(
       : undefined) ?? accounts.find(pred);
 
   return (
-    byPreferred((a) => a.code.startsWith("asset:cash")) ??
+    byPreferred((a) => typeof a.code === "string" && a.code.startsWith("asset:cash")) ??
     byPreferred(
       (a) =>
         a.account_type === "asset" && /\bcash\b|\btreasury\b|\bchecking\b/i.test(a.name),

@@ -272,7 +272,7 @@ export function EmployeeDeskPage({
                 <h1 className="sd-page-headline">{displayName}</h1>
                 <Status tone={summary.statusTone} label={summary.statusLabel} />
                 {badgeLabel && (
-                  <Badge>
+                  <Badge dot={false}>
                     {badgeLabel}
                     {modelProfile.billingMode === "subscription" ? " · SUB" : ""}
                   </Badge>

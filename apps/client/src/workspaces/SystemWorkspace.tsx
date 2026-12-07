@@ -54,7 +54,11 @@ export function SystemWorkspace({ initialSection = "settings" }: { initialSectio
                   onClick={() => setSection(opt.id)}
                 >
                   <span>{opt.label}</span>
-                  {opt.count !== undefined && <Badge tone="warning">{opt.count}</Badge>}
+                  {opt.count !== undefined && (
+                    <Badge tone="warning" dot={false}>
+                      {opt.count}
+                    </Badge>
+                  )}
                 </Button>
               ))}
             </ButtonGroup>

@@ -134,6 +134,17 @@
   }
 
   /* Telemetry ActivityIsland Inner Body */
+  .sd-pulse-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .sd-pulse-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
   .sd-pulse-stats {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -221,6 +232,10 @@
     overflow: auto;
   }
   .sd-diff-tree-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     font-family: var(--boa-font-mono);
     font-size: 11px;
     letter-spacing: 0.06em;
@@ -237,11 +252,6 @@
     overflow: auto;
     min-inline-size: 0;
   }
-  .sd-diff-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
   .sd-diff-stat {
     display: inline-flex;
     gap: 6px;
@@ -250,16 +260,6 @@
   }
   .sd-diff-stat-add { color: var(--yg-success); }
   .sd-diff-stat-del { color: var(--yg-danger); }
-  .sd-diff-rendered-banner {
-    padding: 8px 13px;
-    font: var(--yg-font-compact);
-    color: var(--yg-muted);
-  }
-  .sd-diff-rendered-pane {
-    padding: 14px 18px;
-    border-radius: var(--yg-radius-panel);
-    background: var(--yg-z-raised);
-  }
   .sd-armed-rail {
     display: flex;
     align-items: center;
@@ -285,12 +285,6 @@
     font-size: 17px;
     line-height: 22px;
     font-weight: 600;
-  }
-  .sd-md-h3 {
-    margin: 4px 0 0;
-    font-size: 15px;
-    line-height: 20px;
-    font-weight: 560;
   }
   .sd-md-para {
     margin: 0;

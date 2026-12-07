@@ -87,7 +87,7 @@ export function RepoReaderPane({
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span className="sd-label sd-mono">{fileContent.path}</span>
                   {fileLatestCommit && (
-                    <Badge>
+                    <Badge dot={false}>
                       {fileLatestCommit.sha.slice(0, 7)} · {fileLatestCommit.author_name}
                     </Badge>
                   )}

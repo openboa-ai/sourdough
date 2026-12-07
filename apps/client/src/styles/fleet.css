@@ -315,7 +315,7 @@
   }
   .sd-ledger-row {
     display: grid;
-    grid-template-columns: 36px minmax(0, 1fr) auto auto;
+    grid-template-columns: 40px minmax(0, 1fr) auto auto;
     align-items: baseline;
     gap: 8px;
     font-size: 11px;
@@ -851,7 +851,7 @@
   }
   .sd-floor-desk {
     position: absolute;
-    z-index: 2;
+    z-index: var(--yg-layer-sticky);
     transform: translate(-50%, -50%);
     inline-size: 224px;
     padding: 24px 13px 10px;

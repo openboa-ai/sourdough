@@ -111,7 +111,7 @@ export function SystemSettingsTab() {
           </p>
         </div>
         {data.configSnapshot?.base_hash && (
-          <Badge>CAS · {data.configSnapshot.base_hash.slice(0, 8)}</Badge>
+          <Badge dot={false}>CAS · {data.configSnapshot.base_hash.slice(0, 8)}</Badge>
         )}
       </div>
 

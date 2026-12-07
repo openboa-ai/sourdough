@@ -144,7 +144,9 @@ export function WorkListView({
               <Status tone={statusInfo.tone} />
             )}
 
-            <Badge tone={item.priority === 1 ? "danger" : "neutral"}>P{item.priority}</Badge>
+            <Badge tone={item.priority === 1 ? "danger" : "neutral"} dot={false}>
+              P{item.priority}
+            </Badge>
 
             <div className="sd-work-row-text">
               <span className="sd-work-row-title">{item.title}</span>
@@ -164,7 +166,7 @@ export function WorkListView({
                   </span>
                 )}
                 {(item.dependents?.length ?? 0) > 0 && (
-                  <Badge>unblocks {item.dependents!.length}</Badge>
+                  <Badge dot={false}>unblocks {item.dependents!.length}</Badge>
                 )}
                 {branch && !isBoardApproval && (
                   <span className="sd-muted-small"> · Changes staged</span>
