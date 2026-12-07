@@ -4,8 +4,17 @@ import { Yogurt } from "@openboa/yogurt/yogurt";
 import { ViewBlockRenderer } from "../external/ViewBlockRenderer";
 import { WidgetGridRenderer } from "../external/WidgetGridRenderer";
 import { parseCompanyWidgetManifest } from "../external/repoWidgets";
-import { computeEffectiveConnectorAccess } from "../external/connectorAccess";
-import type { AgentItem, ConnectorItem, PolicyBindingItem, PolicyItem } from "../api/types";
+import {
+  computeEffectiveConnectorAccess,
+  resolvePermissionPresetsForConnector,
+} from "../external/connectorAccess";
+import type {
+  AgentItem,
+  ConnectorItem,
+  ConnectorPresetManifest,
+  PolicyBindingItem,
+  PolicyItem,
+} from "../api/types";
 
 describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Effective Access", () => {
   it("renders metrics, table (with columns[].key labels), single/multi-series charts, markdown, progress, and json layouts", () => {
@@ -368,5 +377,45 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
       configSnapshot: null,
     });
     expect(liveRes.every((r) => r.status === "blocked_live_guardrail")).toBe(true);
+
+    // Backend catalog preset schema parity (preset_id + {name} template expansion)
+    const backendPreset: ConnectorPresetManifest = {
+      preset_id: "nautilus_trader",
+      display_name: "NautilusTrader",
+      category: "trading",
+      description: "Paper arena boundary",
+      adapter_type: "http_webhook",
+      default_environment: "sandbox",
+      default_auth_kind: "none",
+      default_inbound_mode: "webhook",
+      default_config: {},
+      default_call_policy: { allow_http: true, allow_private_ips: true },
+      auth_fields: [
+        {
+          field_id: "wh",
+          label: "Webhook Secret",
+          required: false,
+          target: "webhook_secret_ref",
+          suggested_key: "nautilus_webhook_secret",
+        },
+      ],
+      permission_presets: [
+        {
+          preset_id: "read_only",
+          label: "Read diagnostics only",
+          description: "Inspect diagnostics.",
+          action_patterns: ["connector.{name}.get_diagnostics"],
+        },
+        {
+          preset_id: "standard",
+          label: "Full paper arena",
+          description: "Deploy and evaluate paper strategies.",
+          action_patterns: ["connector.{name}.*"],
+        },
+      ],
+    };
+    const resolved = resolvePermissionPresetsForConnector(connector, [backendPreset]);
+    expect(resolved.map((p) => p.preset_id)).toEqual(["read_only", "standard"]);
+    expect(resolved[0].action_patterns).toEqual(["connector.nautilus_trader.get_diagnostics"]);
   });
 });

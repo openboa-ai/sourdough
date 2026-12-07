@@ -353,7 +353,9 @@ export function ViewBlockRenderer({
           <CodeBlock code={JSON.stringify(view.data, null, 2)} language="json" />
         )}
 
-        <Text variant="meta">Cached at {asOf}</Text>
+        {view.layout !== "metrics" && view.layout !== "series" && (
+          <Text variant="meta">Cached at {asOf}</Text>
+        )}
       </Stack>
     </Card>
   );

@@ -88,8 +88,9 @@
   .sd-radio-cards,
   .sd-catalog-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 8px;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    align-items: stretch;
   }
   .sd-catalog-card {
     display: flex;
@@ -97,13 +98,26 @@
     align-items: flex-start;
     justify-content: flex-start;
     block-size: auto;
+    min-block-size: 100%;
     gap: 6px;
-    padding: 13px 15px;
+    padding: 14px 16px;
     border-radius: var(--yg-radius-panel);
     background: var(--yg-z-raised);
     color: var(--yg-text);
     text-align: start;
+    white-space: normal;
     transition: background-color var(--yg-press) var(--yg-settle);
+  }
+  .sd-catalog-card .yg-button-label,
+  .sd-catalog-card .yg-button-content,
+  .sd-preset-card-body {
+    inline-size: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    text-align: start;
+    white-space: normal;
+    gap: 6px;
   }
   .sd-catalog-card:hover {
     background: var(--yg-z-thumb);
@@ -118,11 +132,16 @@
     display: grid;
     grid-template-columns: repeat(12, minmax(0, 1fr));
     gap: 14px;
-    align-items: start;
+    align-items: stretch;
   }
   .sd-widget-cell {
     grid-column: span 12;
     min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .sd-widget-cell > .yg-card {
+    flex: 1;
   }
   .sd-widget-cell[data-span="4"] {
     grid-column: span 4;

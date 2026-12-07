@@ -78,12 +78,12 @@ export function AppConnectPage() {
 
   const applyPreset = (preset: ConnectorPresetManifest) => {
     setSelectedPresetId(preset.preset_id);
-    setConnName(preset.default_name);
+    setConnName(preset.preset_id);
     setAdapterType(preset.adapter_type);
     setEnv(preset.default_environment);
     setAuthKind(preset.default_auth_kind);
-    setInboundMode(preset.inbound_mode);
-    setConfigValues({ ...preset.default_config });
+    setInboundMode(preset.default_inbound_mode);
+    setConfigValues({ ...(preset.default_config ?? {}) });
     const cp = preset.default_call_policy ?? {};
     setAllowedHosts(
       Array.isArray(cp.allowed_hosts) ? cp.allowed_hosts.map((h) => String(h)) : [],
@@ -95,10 +95,11 @@ export function AppConnectPage() {
         ? { ...(cp.action_policies as Record<string, unknown>) }
         : {},
     );
-    const primaryField = preset.credential_fields.find((f) => f.target === "secret_ref");
-    const whField = preset.credential_fields.find((f) => f.target === "webhook_secret_ref");
-    setSecretRef(primaryField?.default_secret_key ?? "");
-    setWebhookSecretRef(whField?.default_secret_key ?? "");
+    const fields = Array.isArray(preset.auth_fields) ? preset.auth_fields : [];
+    const primaryField = fields.find((f) => f.target === "secret_ref");
+    const whField = fields.find((f) => f.target === "webhook_secret_ref");
+    setSecretRef(primaryField?.suggested_key ?? "");
+    setWebhookSecretRef(whField?.suggested_key ?? "");
     setSecretValue("");
     setWebhookSecretValue("");
     setPendingMcpApproval(null);
@@ -279,21 +280,30 @@ export function AppConnectPage() {
                   aria-pressed={selected}
                   onClick={() => applyPreset(preset)}
                 >
-                  <Inline gap={6} align="center" wrap>
-                    <span className="sd-label">{preset.display_name}</span>
-                    <Badge tone="neutral" dot={false}>
-                      {preset.category}
-                    </Badge>
-                  </Inline>
-                  <Text variant="help">{preset.summary}</Text>
-                  <div className="sd-file-chip-row">
-                    <Badge tone="brand" dot={false}>
-                      {preset.adapter_type}
-                    </Badge>
-                    {preset.auth_kinds.includes("oauth2") && <Badge dot={false}>OAuth 2.1</Badge>}
-                    {preset.inbound_mode === "stream" && <Badge dot={false}>SSE Stream</Badge>}
-                    {preset.inbound_mode === "webhook" && <Badge dot={false}>Webhook</Badge>}
-                  </div>
+                  <Stack gap={6} className="sd-preset-card-body">
+                    <Inline gap={6} align="center" wrap>
+                      <span className="sd-label">{preset.display_name}</span>
+                      <Badge tone="neutral" dot={false}>
+                        {preset.category}
+                      </Badge>
+                    </Inline>
+                    <Text variant="help">{preset.description}</Text>
+                    <div className="sd-file-chip-row">
+                      <Badge tone="brand" dot={false}>
+                        {preset.adapter_type}
+                      </Badge>
+                      {(preset.default_auth_kind === "oauth2" ||
+                        Boolean(preset.default_config?.oauth_authorize_url)) && (
+                        <Badge dot={false}>OAuth 2.1</Badge>
+                      )}
+                      {preset.default_inbound_mode === "stream" && (
+                        <Badge dot={false}>SSE Stream</Badge>
+                      )}
+                      {preset.default_inbound_mode === "webhook" && (
+                        <Badge dot={false}>Webhook</Badge>
+                      )}
+                    </div>
+                  </Stack>
                 </Button>
               );
             })}
@@ -355,9 +365,9 @@ export function AppConnectPage() {
         style={{ maxInlineSize: 740, gap: 16 }}
         onSubmit={(e) => void handleRegister(e)}
       >
-        {selectedPreset?.setup_notes && (
-          <Notice tone="neutral" title={`${selectedPreset.display_name} setup guide`}>
-            {selectedPreset.setup_notes}
+        {selectedPreset?.description && (
+          <Notice tone="neutral" title={`${selectedPreset.display_name} preset`}>
+            {selectedPreset.description}
           </Notice>
         )}
 

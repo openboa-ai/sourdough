@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Badge, Button, Card, Inline, Notice, Select, Stack, Text } from "@openboa/yogurt";
 import type { ConnectorItem } from "../api/types";
 import {
@@ -15,8 +15,16 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
     () => resolvePermissionPresetsForConnector(connector, data.catalogPresets),
     [connector, data.catalogPresets],
   );
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(() => presets[0]?.id ?? "full");
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(
+    () => presets[0]?.preset_id ?? "full",
+  );
   const [busyAgentId, setBusyAgentId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!presets.some((p) => p.preset_id === selectedPresetId)) {
+      setSelectedPresetId(presets[0]?.preset_id ?? "full");
+    }
+  }, [presets, selectedPresetId]);
 
   const effectiveRows = useMemo(
     () =>
@@ -31,14 +39,14 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
   );
 
   const activePreset =
-    presets.find((p) => p.id === selectedPresetId) ?? presets[0] ?? null;
+    presets.find((p) => p.preset_id === selectedPresetId) ?? presets[0] ?? null;
 
   const handleGrant = async (row: EffectiveEmployeeAccess) => {
     if (!client || !activePreset) return;
     setBusyAgentId(row.agent.agent_id);
     try {
       const resourceScope = `connector:${connector.name}`;
-      const policyName = `connector-access-${connector.name}-${activePreset.id}`;
+      const policyName = `connector-access-${connector.name}-${activePreset.preset_id}`;
       const existing = data.policies.find((p) => p.name === policyName);
       const statements = activePreset.action_patterns.map((action_pattern) => ({
         effect: "allow" as const,
@@ -53,8 +61,8 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
         statements,
       });
 
-      // If any active boundary policy on this employee lacks a connector allowance, extend it cleanly
-      // so the Board's explicit Grant does not silently hit boundary_not_allowed.
+      // Extend any active boundary policy on this employee that lacks a connector allowance
+      // (scoped strictly to connector:<name> so Revoke can cleanly remove it).
       for (const boundary of row.restrictingBoundaryPolicies) {
         const currentStmts = (boundary.statements ?? []).map((st) => ({
           effect: st.effect,
@@ -107,16 +115,48 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
   };
 
   const handleRevoke = async (row: EffectiveEmployeeAccess) => {
-    if (!client || row.connectorGrantBindingIds.length === 0) return;
+    if (
+      !client ||
+      (row.connectorGrantBindingIds.length === 0 && row.extendedConnectorPolicies.length === 0)
+    ) {
+      return;
+    }
     setBusyAgentId(row.agent.agent_id);
     try {
+      const resourceScope = `connector:${connector.name}`;
       for (const bindingId of row.connectorGrantBindingIds) {
         await client.callAction("policy.binding", {
           mode: "revoke",
           binding_id: bindingId,
         });
       }
-      pushToast(`Revoked '${connector.name}' grant from ${agentDisplayName(row.agent)}.`);
+      // Cleanly remove any Board-appended scoped connector allowance on shared boundary/grant policies.
+      for (const pol of row.extendedConnectorPolicies) {
+        const remaining = (pol.statements ?? [])
+          .filter(
+            (st) =>
+              !(
+                st.effect === "allow" &&
+                st.action_pattern === `connector.${connector.name}.*` &&
+                st.resource_pattern === resourceScope
+              ),
+          )
+          .map((st) => ({
+            effect: st.effect,
+            action_pattern: st.action_pattern,
+            resource_pattern: st.resource_pattern,
+            condition: st.condition ?? {},
+          }));
+        if (remaining.length > 0 && remaining.length < (pol.statements ?? []).length) {
+          await client.callAction("policy.upsert", {
+            name: pol.name,
+            description: pol.description,
+            expected_version: pol.version,
+            statements: remaining,
+          });
+        }
+      }
+      pushToast(`Revoked '${connector.name}' access from ${agentDisplayName(row.agent)}.`);
       await refreshAll();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "Could not revoke connector access.");
@@ -136,8 +176,8 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
           <Select
             id={`conn-preset-${connector.name}`}
             label="Grant preset"
-            options={presets.map((p) => ({ id: p.id, label: p.label }))}
-            value={activePreset?.id ?? "full"}
+            options={presets.map((p) => ({ id: p.preset_id, label: p.label }))}
+            value={activePreset?.preset_id ?? "full"}
             onValueChange={setSelectedPresetId}
           />
         ) : undefined
@@ -158,6 +198,9 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
           <div>
             {effectiveRows.map((row) => {
               const busy = busyAgentId === row.agent.agent_id;
+              const canRevoke =
+                row.connectorGrantBindingIds.length > 0 ||
+                row.extendedConnectorPolicies.length > 0;
               const badgeTone =
                 row.status === "allowed"
                   ? "success"
@@ -188,7 +231,7 @@ export function ConnectorAccessPanel({ connector }: { connector: ConnectorItem }
                     )}
                   </Inline>
                   <Inline gap={6}>
-                    {row.connectorGrantBindingIds.length > 0 && (
+                    {canRevoke && (
                       <Button
                         type="button"
                         size="compact"

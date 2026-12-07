@@ -20,6 +20,7 @@ export interface EffectiveEmployeeAccess {
   grantedPatterns: string[];
   connectorGrantBindingIds: string[];
   restrictingBoundaryPolicies: PolicyItem[];
+  extendedConnectorPolicies: PolicyItem[];
 }
 
 function globMatches(pattern: string, value: string): boolean {
@@ -118,6 +119,24 @@ export function computeEffectiveConnectorAccess(params: {
         }
       }
 
+      // Track any shared employee policy that carries a Board-appended scoped connector allowance
+      // so Revoke cleanly strips it (important when a policy like founding-ceo-boundary is both grant + boundary).
+      const extendedMap = new Map<string, PolicyItem>();
+      for (const b of subjBindings) {
+        if (b.policy_name.startsWith(`connector-access-${connector.name}-`)) continue;
+        const pol = policyById.get(b.policy_id);
+        if (!pol) continue;
+        const hasScopedConnAllow = (pol.statements ?? []).some(
+          (s) =>
+            s.effect === "allow" &&
+            s.action_pattern === `connector.${connector.name}.*` &&
+            s.resource_pattern === resource,
+        );
+        if (hasScopedConnAllow) {
+          extendedMap.set(pol.policy_id, pol);
+        }
+      }
+
       let status: EffectiveEmployeeAccess["status"] = "none";
       if (hasExplicitDeny) {
         status = "denied";
@@ -136,6 +155,7 @@ export function computeEffectiveConnectorAccess(params: {
         grantedPatterns: Array.from(matchedPatterns),
         connectorGrantBindingIds,
         restrictingBoundaryPolicies,
+        extendedConnectorPolicies: Array.from(extendedMap.values()),
       };
     });
 }
@@ -144,24 +164,22 @@ export function resolvePermissionPresetsForConnector(
   connector: ConnectorItem,
   presets: readonly ConnectorPresetManifest[],
 ): PermissionPresetSpec[] {
-  const exact = presets.find(
-    (p) =>
-      p.default_name === connector.name ||
-      (p.adapter_type === connector.adapter_type && p.preset_id === connector.name),
-  );
+  const exact = presets.find((p) => p.preset_id === connector.name);
   const byAdapter = presets.find((p) => p.adapter_type === connector.adapter_type);
   const source = exact ?? byAdapter;
-  if (source && source.permission_presets.length > 0) {
+  if (source && Array.isArray(source.permission_presets) && source.permission_presets.length > 0) {
     return source.permission_presets.map((preset) => ({
       ...preset,
       action_patterns: preset.action_patterns.map((pat) =>
-        pat.replace(/^connector\.[^.]+\./, `connector.${connector.name}.`),
+        pat
+          .replace(/\{name\}/g, connector.name)
+          .replace(/^connector\.[^.]+\./, `connector.${connector.name}.`),
       ),
     }));
   }
   return [
     {
-      id: "full",
+      preset_id: "full",
       label: "All connector actions",
       description: `Allow all actions exposed by '${connector.name}'.`,
       action_patterns: [`connector.${connector.name}.*`],

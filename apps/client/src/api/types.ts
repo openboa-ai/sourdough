@@ -492,17 +492,17 @@ export interface ConnectorViewSpec {
 }
 
 export interface CredentialFieldSpec {
-  key: string;
+  field_id: string;
   label: string;
-  target: "secret_ref" | "webhook_secret_ref";
+  kind?: string;
   required: boolean;
-  default_secret_key: string;
-  placeholder: string;
-  help: string;
+  description?: string;
+  target: "secret_ref" | "webhook_secret_ref";
+  suggested_key: string;
 }
 
 export interface PermissionPresetSpec {
-  id: string;
+  preset_id: string;
   label: string;
   description: string;
   action_patterns: string[];
@@ -512,18 +512,16 @@ export interface ConnectorPresetManifest {
   preset_id: string;
   display_name: string;
   category: string;
-  summary: string;
+  description: string;
   adapter_type: string;
-  default_name: string;
   default_environment: "sandbox" | "test" | "live";
-  auth_kinds: Array<"none" | "bearer" | "oauth2">;
   default_auth_kind: "none" | "bearer" | "oauth2";
-  inbound_mode: "none" | "webhook" | "stream" | "transport";
+  default_inbound_mode: "none" | "webhook" | "stream" | "transport";
   default_config: Record<string, unknown>;
   default_call_policy: Record<string, unknown>;
-  credential_fields: CredentialFieldSpec[];
+  auth_fields: CredentialFieldSpec[];
   permission_presets: PermissionPresetSpec[];
-  setup_notes: string;
+  default_views_hint?: string[];
 }
 
 export interface ConnectorCatalogEntry {
