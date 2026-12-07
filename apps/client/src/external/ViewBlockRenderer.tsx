@@ -144,6 +144,7 @@ function asSeries(data: Record<string, unknown>): {
     const parsedGroups = rawSeries.map((entry, sIdx) => {
       const label = String(entry.label ?? entry.name ?? entry.id ?? `Series ${sIdx + 1}`);
       const id = String(entry.id ?? entry.name ?? `series_${sIdx + 1}`);
+      const entryUnit = typeof entry.unit === "string" && entry.unit.trim() ? entry.unit.trim() : undefined;
       const byX = new Map<string, number | null>();
       const rawPts = Array.isArray(entry.points) ? entry.points : [];
       rawPts.forEach((pt, pIdx) => {
@@ -154,12 +155,21 @@ function asSeries(data: Record<string, unknown>): {
         }
         byX.set(parsed.xLabel, parsed.value);
       });
-      return { id, label, byX };
+      return { id, label, entryUnit, byX };
     });
 
+    const allIsoDates =
+      unionXOrder.length > 1 &&
+      unionXOrder.every((x) => /^\d{4}-\d{2}-\d{2}/.test(x) && Number.isFinite(Date.parse(x)));
+    if (allIsoDates) {
+      unionXOrder.sort((a, b) => Date.parse(a) - Date.parse(b));
+    }
+
+    const fallbackUnit = unit || parsedGroups.find((g) => g.entryUnit)?.entryUnit || "";
     const seriesList: ChartSeries[] = parsedGroups.map((group) => ({
       id: group.id,
       label: group.label,
+      ...(group.entryUnit ?? fallbackUnit ? { unit: group.entryUnit ?? fallbackUnit } : {}),
       points: unionXOrder.map((xLabel, idx) => ({
         id: `${group.id}:${idx}`,
         label: xLabel,
@@ -172,7 +182,7 @@ function asSeries(data: Record<string, unknown>): {
         typeof data.series_name === "string"
           ? data.series_name
           : (seriesList[0]?.label ?? "Series"),
-      unit,
+      unit: fallbackUnit,
       points: seriesList[0]?.points ?? [],
       seriesList,
     };
