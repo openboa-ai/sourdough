@@ -60,9 +60,7 @@ class FileSecretStore:
 
     store_name = "file"
 
-    def __init__(
-        self, secrets_dir: pathlib.Path, *, write_dir: pathlib.Path | None = None
-    ) -> None:
+    def __init__(self, secrets_dir: pathlib.Path, *, write_dir: pathlib.Path | None = None) -> None:
         self._dir = secrets_dir
         self._write_dir = write_dir if write_dir != secrets_dir else None
 

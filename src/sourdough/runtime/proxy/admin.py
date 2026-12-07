@@ -69,11 +69,13 @@ async def handle_healthz(request: Request, deps: AdminIngressDeps) -> JSONRespon
     del request
     return dataclass_to_json_response(await deps.admin.health())
 
+
 async def handle_status(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:
         return dataclass_to_json_response(await deps.admin.status())
     except SourdoughError as exc:
         return problem_response(exc, request)
+
 
 async def handle_get_config(request: Request, deps: AdminIngressDeps) -> JSONResponse:
     try:

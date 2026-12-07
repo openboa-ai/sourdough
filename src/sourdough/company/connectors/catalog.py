@@ -38,10 +38,7 @@ def describe_adapter_views(
         specs = adapter.list_views(config)
     except TypeError:
         specs = adapter.list_views()
-    return [
-        {"view_id": spec.view_id, "title": spec.title, "layout": spec.layout}
-        for spec in specs
-    ]
+    return [{"view_id": spec.view_id, "title": spec.title, "layout": spec.layout} for spec in specs]
 
 
 def describe_adapter_catalog(adapters: Mapping[str, ConnectorAdapter]) -> list[dict[str, Any]]:
@@ -334,9 +331,7 @@ def resolve_connector_action_spec(
         return None
     pol = parse_call_policy(json.loads(rec.call_policy_json or "{}"))
     return (
-        connector_action_descriptor(
-            rec.name, spec, adapter_type=rec.adapter_type, call_policy=pol
-        ),
+        connector_action_descriptor(rec.name, spec, adapter_type=rec.adapter_type, call_policy=pol),
         f"connector:{rec.name}",
         {"env": rec.environment},
     )

@@ -104,9 +104,7 @@ def _parse_token_response(
     )
 
 
-async def discover_oauth_metadata(
-    server_url: str, *, http: HttpClient
-) -> OAuthConfig | None:
+async def discover_oauth_metadata(server_url: str, *, http: HttpClient) -> OAuthConfig | None:
     """Discover OAuth 2.1 endpoints via RFC 9728 WWW-Authenticate resource_metadata header."""
     resp = await http.request(
         "GET",
@@ -114,9 +112,7 @@ async def discover_oauth_metadata(
         headers={"Accept": "application/json, text/event-stream"},
         timeout_seconds=10.0,
     )
-    www_auth = next(
-        (v for k, v in resp.headers.items() if k.lower() == "www-authenticate"), ""
-    )
+    www_auth = next((v for k, v in resp.headers.items() if k.lower() == "www-authenticate"), "")
     meta_url = parse_www_authenticate_resource_metadata(www_auth)
     if not meta_url:
         parsed = urlparse(server_url)

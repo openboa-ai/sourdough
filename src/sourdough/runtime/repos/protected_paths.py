@@ -47,9 +47,7 @@ def matches_protected_paths(
     """Return changed files requiring Board-only merge approval (REQ-CONN-05)."""
     patterns = (PROTECTED_PATHS_CONFIG_FILE, *configured_globs)
     matched = [
-        p.lstrip("/")
-        for p in changed_files
-        if any(_glob_matches_path(p, pat) for pat in patterns)
+        p.lstrip("/") for p in changed_files if any(_glob_matches_path(p, pat) for pat in patterns)
     ]
     return tuple(dict.fromkeys(matched))
 

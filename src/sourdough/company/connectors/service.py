@@ -222,9 +222,7 @@ class ConnectorService:
             auth.apply_outbound_headers(headers)
         return headers
 
-    async def _publish_stream_event(
-        self, rec: ConnectorRecord, ev: NormalizedInboundEvent
-    ) -> bool:
+    async def _publish_stream_event(self, rec: ConnectorRecord, ev: NormalizedInboundEvent) -> bool:
         deps = WebhookIngressDeps(
             secrets=self._secrets,
             transport=self._transport,

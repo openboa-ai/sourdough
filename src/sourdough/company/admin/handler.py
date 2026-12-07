@@ -407,9 +407,7 @@ class CompanyAdminHandler:
             key=clean_key, secret_ref=secret_ref, stored=True, persistent=is_persistent
         )
 
-    async def delete_secret(
-        self, key: str, *, actor_id: str = "board:owner"
-    ) -> SecretDeleteDto:
+    async def delete_secret(self, key: str, *, actor_id: str = "board:owner") -> SecretDeleteDto:
         clean_key = key.strip()
         if not clean_key:
             raise ValidationFailedError("Secret key must be non-empty.")
