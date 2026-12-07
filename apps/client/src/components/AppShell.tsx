@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Button,
+  Icon,
   Notice,
   SidebarContent,
   SidebarFooter,
@@ -8,7 +9,7 @@ import {
   SidebarItem,
   SidebarLayout,
   Stack,
-  ToastStack,
+  type IconName,
 } from "@openboa/yogurt";
 import type { Route, WorkspaceId } from "../api/types";
 import { useCompany } from "../state/companyStore";
@@ -23,7 +24,6 @@ import {
 } from "../state/format";
 import { isFullscreenRoute } from "../state/uiStateStore";
 import { ConsequenceConfirmDialog } from "./ConsequenceConfirmDialog";
-import { NavGlyph, type NavGlyphKind } from "./shell/NavGlyph";
 import { ShellCommandPalette, type AppViewNavEntry } from "./shell/ShellCommandPalette";
 import { ShellTopbar } from "./shell/ShellTopbar";
 import { useShellShortcuts } from "./shell/useShellShortcuts";
@@ -131,7 +131,6 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     activeAppView,
     client,
     data,
-    toasts,
     goBack,
     goForward,
     setWorkspace,
@@ -148,7 +147,6 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     disconnect,
     refreshAll,
     pushToast,
-    dismissToast,
   } = useCompany();
 
   const [sidebarCollapsed, setSidebarCollapsedState] = useState<boolean>(() =>
@@ -297,14 +295,14 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   const primaryItems: Array<{
     id: WorkspaceId;
     label: string;
-    glyph: NavGlyphKind;
+    icon: IconName;
     count?: number;
   }> = [
-    { id: "company", label: "Desks", glyph: "desk" },
-    { id: "briefings", label: "Decisions", glyph: "decisions", count: decisionCount || undefined },
-    { id: "work", label: "Work", glyph: "work", count: activeWorkCount || undefined },
-    { id: "finance", label: "Finance", glyph: "finance" },
-    { id: "repository", label: "Repo", glyph: "repo" },
+    { id: "company", label: "Desks", icon: "home" },
+    { id: "briefings", label: "Decisions", icon: "inbox", count: decisionCount || undefined },
+    { id: "work", label: "Work", icon: "layers", count: activeWorkCount || undefined },
+    { id: "finance", label: "Finance", icon: "chart" },
+    { id: "repository", label: "Repo", icon: "git-branch" },
   ];
 
   const banners = (isPaused ||
@@ -411,7 +409,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
               <SidebarItem
                 key={item.id}
                 label={item.label}
-                icon={<NavGlyph kind={item.glyph} />}
+                icon={<Icon name={item.icon} size={16} />}
                 active={workspace === item.id}
                 badge={badge}
                 onSelect={() => setWorkspace(item.id)}
@@ -430,7 +428,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                 <SidebarItem
                   key={`${entry.connectorName}:${entry.viewId}`}
                   label={entry.title}
-                  icon={<NavGlyph kind="app" />}
+                  icon={<Icon name="puzzle" size={16} />}
                   active={isCurrent}
                   badge={
                     entry.hasUnknown ? (
@@ -448,7 +446,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
             {!sidebarCollapsed && (
               <SidebarItem
                 label="Connect app"
-                icon={<NavGlyph kind="plus" />}
+                icon={<Icon name="plus" size={16} />}
                 onSelect={() => openConnectApp()}
               />
             )}
@@ -461,13 +459,13 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <>
             <SidebarItem
               label="System"
-              icon={<NavGlyph kind="system" />}
+              icon={<Icon name="sliders" size={16} />}
               active={workspace === "system"}
               onSelect={() => setWorkspace("system")}
             />
             <SidebarItem
               label={`Switch to ${appearance === "light" ? "dark" : "light"} mode`}
-              icon={<NavGlyph kind={appearance === "light" ? "moon" : "sun"} />}
+              icon={<Icon name={appearance === "light" ? "moon" : "sun"} size={16} />}
               onSelect={toggleAppearance}
             />
           </>
@@ -476,13 +474,13 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         <div className="sd-sidebar-footer-stack">
           <SidebarItem
             label="System"
-            icon={<NavGlyph kind="system" />}
+            icon={<Icon name="sliders" size={16} />}
             active={workspace === "system"}
             onSelect={() => setWorkspace("system")}
           />
           <SidebarItem
             label={appearance === "light" ? "Dark mode" : "Light mode"}
-            icon={<NavGlyph kind={appearance === "light" ? "moon" : "sun"} />}
+            icon={<Icon name={appearance === "light" ? "moon" : "sun"} size={16} />}
             onSelect={toggleAppearance}
           />
         </div>
@@ -585,15 +583,6 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           <span className="sd-muted-small">
             d Desks · b Decisions · w Work · f Finance · r Repo · s System
           </span>
-        </div>
-      )}
-
-      {toasts.length > 0 && (
-        <div className="sd-toast-host">
-          <ToastStack
-            items={toasts.map((t) => ({ id: t.id, message: t.message }))}
-            onDismiss={dismissToast}
-          />
         </div>
       )}
     </div>

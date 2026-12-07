@@ -4,7 +4,7 @@
   "private": true,
   "description": "Attach-First native desktop shell for the Sourdough Board Client (Native SDK + system WebView).",
   "scripts": {
-    "sync-client": "node -e \"const fs=require('fs'); if(!fs.existsSync('../client/dist/index.html')){console.error('Run npm run build in apps/client first.'); process.exit(1);} fs.rmSync('dist',{recursive:true,force:true}); fs.cpSync('../client/dist','dist',{recursive:true});\"",
+    "sync-client": "node -e \"const fs=require('fs'); if(!fs.existsSync('../client/dist/index.html')){console.error('Run npm run build in apps/client first.'); process.exit(1);} fs.rmSync('dist',{recursive:true,force:true}); fs.cpSync('../client/dist','dist',{recursive:true}); const hdr='../client/node_modules/@openboa/yogurt/design/tokens/native/YogurtSurfaceTokens.h'; if(fs.existsSync(hdr)){fs.copyFileSync(hdr,'src/YogurtSurfaceTokens.h');}\"",
     "validate": "native validate app.zon",
     "check": "native check",
     "test": "native test",

@@ -1,5 +1,6 @@
 import type { FormEvent } from "react";
-import { Icon } from "@openboa/yogurt";
+import { Badge, Button, Icon, Notice, Status, TextField, Textarea } from "@openboa/yogurt";
+import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { AgentItem, OutboxItem, RepoTabMode, ShiftItem, WorkItem } from "../../api/types";
 import {
   cleanBriefingCopy,
@@ -11,8 +12,6 @@ import {
 import { deriveAvatarStateForAgent, deriveWorkRelaySteps } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
 import { AgentRelay } from "../../ui/AgentRelay";
-import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
-import { StatusDot } from "../../ui/StatusDot";
 import type { InboxEntry } from "./types";
 
 type ActionEntry = Exclude<InboxEntry, { kind: "briefing" }>;
@@ -90,24 +89,22 @@ export function DecisionDossier({
         <div className="sd-dossier-stack">
           <header className="sd-dossier-head">
             <div className="sd-dossier-kicker">
-              <span className="sd-signoff-tag sd-signoff-tag-detail">
-                <span className="sd-signal-pip" aria-hidden="true" />
-                <span>
-                  Board sign-off · Proposed by {owner} · v{work.version}
-                </span>
-              </span>
-              <button
+              <Badge tone="warning">
+                Board sign-off · Proposed by {owner} · v{work.version}
+              </Badge>
+              <Button
                 type="button"
-                className="sd-link-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => onOpenWorkDetail(work.work_id)}
               >
                 Open full work
-              </button>
+              </Button>
             </div>
             <h1 className="sd-dossier-title">{work.title}</h1>
           </header>
 
-          {work.description && <MarkdownRenderer content={work.description} />}
+          {work.description && <MarkdownView content={work.description} />}
 
           {/* Flush Agent Relay directly on +Z */}
           <div className="sd-dossier-relay">
@@ -194,71 +191,74 @@ export function DecisionDossier({
           {files.length > 0 && (
             <div className="sd-file-chip-row">
               {files.map((path) => (
-                <button
+                <Button
                   key={path}
                   type="button"
+                  emphasis="quiet"
+                  size="compact"
                   className="sd-file-chip"
                   onClick={() => onOpenRepoFile(path)}
                 >
-                  <Icon name="folder" />
+                  <Icon name="file" size={14} />
                   <span>{path}</span>
-                </button>
+                </Button>
               ))}
             </div>
           )}
 
           {conflictHint && (
-            <div className="sd-dossier-conflict" role="alert">
-              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                <span className="sd-dossier-conflict-title">Merge conflict on main</span>
-                <span className="sd-muted-small">{conflictHint}</span>
-              </div>
-              <button
-                type="button"
-                className="sd-mini-btn"
-                disabled={busy}
-                onClick={() =>
-                  onRequestChanges(
-                    work,
-                    `Rebase ${branch ?? "branch"} onto latest main before resubmitting.`,
-                  )
-                }
-              >
-                Send back to {owner} to rebase
-              </button>
-            </div>
+            <Notice
+              tone="danger"
+              title="Merge conflict on main"
+              action={
+                <Button
+                  type="button"
+                  emphasis="quiet"
+                  size="compact"
+                  disabled={busy}
+                  onClick={() =>
+                    onRequestChanges(
+                      work,
+                      `Rebase ${branch ?? "branch"} onto latest main before resubmitting.`,
+                    )
+                  }
+                >
+                  Send back to {owner} to rebase
+                </Button>
+              }
+            >
+              {conflictHint}
+            </Notice>
           )}
 
           {feedbackOpen && (
             <div className="sd-dossier-reply-box">
-              <label className="sd-label" htmlFor="briefing-feedback-input">
-                Revision feedback
-              </label>
-              <textarea
+              <Textarea
                 id="briefing-feedback-input"
-                className="sd-native-textarea"
+                label="Revision feedback"
                 rows={3}
                 placeholder="Describe what needs to change before approval…"
                 value={feedbackDraft}
                 onChange={(e) => onFeedbackDraftChange(e.target.value)}
               />
               <div className="sd-section-actions">
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
+                  emphasis="quiet"
+                  size="compact"
                   onClick={() => onFeedbackOpenChange(false)}
                 >
                   Cancel
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
-                  className="sd-mini-btn"
-                  data-tone="inverse"
+                  emphasis="filled"
+                  size="compact"
                   disabled={busy || !feedbackDraft.trim()}
                   onClick={() => onRequestChanges(work)}
                 >
                   Send feedback
-                </button>
+                </Button>
               </div>
             </div>
           )}
@@ -266,17 +266,19 @@ export function DecisionDossier({
           <div className="sd-dossier-actions">
             <div className="sd-section-actions">
               {branch && (
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
+                  emphasis="quiet"
+                  size="compact"
                   onClick={() => onOpenDiffReview(work.work_id)}
                 >
                   Review full diff
-                </button>
+                </Button>
               )}
-              <button
+              <Button
                 type="button"
-                className="sd-link-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() =>
                   onOpenDirectCeo({
                     contextLabel: work.title,
@@ -285,26 +287,27 @@ export function DecisionDossier({
                 }
               >
                 Discuss with CEO
-              </button>
+              </Button>
             </div>
             <div className="sd-section-actions">
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
+                emphasis="quiet"
+                size="compact"
                 disabled={busy}
                 onClick={() => onFeedbackOpenChange(!feedbackOpen)}
               >
                 Request changes (r)
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="sd-mini-btn"
-                data-tone="inverse"
+                emphasis="filled"
+                size="compact"
                 disabled={busy}
                 onClick={() => onRequestApprove(work)}
               >
                 {branch ? "Merge & Approve (a)" : "Approve (a)"}
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -321,22 +324,20 @@ export function DecisionDossier({
           <div className="sd-dossier-stack">
             <header className="sd-dossier-head">
               <div className="sd-dossier-kicker">
-                <span className="sd-signoff-tag sd-signoff-tag-detail">
-                  <span className="sd-signal-pip" aria-hidden="true" />
-                  <span>Question awaiting input · Asked by {author}</span>
-                </span>
-                <button
+                <Badge tone="warning">Question awaiting input · Asked by {author}</Badge>
+                <Button
                   type="button"
-                  className="sd-link-btn"
+                  emphasis="quiet"
+                  size="compact"
                   onClick={() => onOpenWorkDetail(entry.work.work_id)}
                 >
                   Open full work
-                </button>
+                </Button>
               </div>
               <h1 className="sd-dossier-title">{entry.work.title}</h1>
             </header>
 
-            <MarkdownRenderer content={cleanBriefingCopy(entry.entry.body)} />
+            <MarkdownView content={cleanBriefingCopy(entry.entry.body)} />
 
             <div className="sd-dossier-telemetry" data-cols="3" aria-label="Question context telemetry">
               <div className="sd-dossier-telemetry-cell">
@@ -382,22 +383,22 @@ export function DecisionDossier({
           }
         >
           <div className="sd-attention-reply-row">
-            <input
-              type="text"
-              className="sd-native-input"
-              aria-label="Answer question to resume work"
+            <TextField
+              label="Answer question to resume work"
+              hiddenLabel
+              size="compact"
               placeholder={`Answer ${author} to resume work…`}
               value={replyDraft}
               onChange={(e) => onReplyDraftChange(e.target.value)}
             />
-            <button
+            <Button
               type="submit"
-              className="sd-mini-btn"
-              data-tone="inverse"
+              emphasis="filled"
+              size="compact"
               disabled={busy || !replyDraft.trim()}
             >
               Answer &amp; resume
-            </button>
+            </Button>
           </div>
         </form>
       </>
@@ -409,39 +410,41 @@ export function DecisionDossier({
       <div className="sd-split-detail-scroll">
         <div className="sd-dossier-stack">
           <header className="sd-dossier-head">
-            <StatusDot tone="danger" label="External action hold · outcome unknown" />
+            <Status tone="danger" label="External action hold · outcome unknown" />
             <h1 className="sd-dossier-title">{entry.outbox.action_name}</h1>
           </header>
           <p className="sd-muted-small">
             Idempotency key: <span className="sd-mono">{entry.outbox.idempotency_key}</span>
           </p>
           <div className="sd-section-actions">
-            <button
+            <Button
               type="button"
-              className="sd-mini-btn"
-              data-tone="inverse"
+              emphasis="filled"
+              size="compact"
               disabled={busy}
               onClick={() => onReconcileOutbox(entry.outbox)}
             >
               Reconcile with connector
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="sd-mini-btn"
+              emphasis="quiet"
+              size="compact"
               disabled={busy}
               onClick={() => onResolveOutbox(entry.outbox, "succeeded")}
             >
               Mark succeeded
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="sd-mini-btn"
-              data-tone="danger"
+              emphasis="quiet"
+              tone="danger"
+              size="compact"
               disabled={busy}
               onClick={() => onResolveOutbox(entry.outbox, "failed")}
             >
               Mark failed
-            </button>
+            </Button>
           </div>
         </div>
       </div>
@@ -452,19 +455,19 @@ export function DecisionDossier({
     <div className="sd-split-detail-scroll">
       <div className="sd-dossier-stack">
         <header className="sd-dossier-head">
-          <StatusDot tone="danger" label={`Escalation branch · ${entry.branch.kind}`} />
+          <Status tone="danger" label={`Escalation branch · ${entry.branch.kind}`} />
           <h1 className="sd-dossier-title sd-mono">{entry.branch.name}</h1>
         </header>
         <p className="sd-md-para">{entry.branch.subject}</p>
         <div className="sd-section-actions">
-          <button
+          <Button
             type="button"
-            className="sd-mini-btn"
-            data-tone="inverse"
+            emphasis="filled"
+            size="compact"
             onClick={() => onOpenRepoFile("CHARTER.md", "branches")}
           >
             Inspect branch in Repository
-          </button>
+          </Button>
         </div>
       </div>
     </div>

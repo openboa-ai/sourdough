@@ -1,9 +1,14 @@
 import { useState, type FormEvent } from "react";
-import { AgentAvatar } from "@openboa/yogurt/agent-avatar";
-import { IconButton } from "@openboa/yogurt/icon-button";
-import { Notice } from "@openboa/yogurt/notice";
-import { ProjectMark } from "@openboa/yogurt/project-mark";
-import { Switch } from "@openboa/yogurt/switch";
+import {
+  Button,
+  IconButton,
+  Notice,
+  ProjectMark,
+  Switch,
+  Textarea,
+  TextField,
+} from "@openboa/yogurt";
+import { AgentAvatar } from "@openboa/yogurt/agent-kit";
 import { useCompany } from "../state/companyStore";
 import { encodeUtf8Base64, isDesktopWebView } from "../state/format";
 
@@ -129,10 +134,6 @@ Operate an autonomous, auditable organization that delivers measurable outcomes 
 3. Escalate policy boundary changes, live external connectors, and unresolved outbox states to the Board.
 `;
 
-/**
- * Day-0 Founding Studio Folio: single +Z plane directly on Z=0 ground,
- * carved -Z charter editor & side-by-side founding leadership pair preview.
- */
 export function FoundingWizard() {
   const { client, baseUrl, appearance, toggleAppearance, disconnect, refreshAll, pushToast } =
     useCompany();
@@ -182,9 +183,9 @@ export function FoundingWizard() {
             </div>
           </div>
           <div className="sd-section-actions">
-            <button type="button" className="sd-link-btn" onClick={disconnect}>
+            <Button size="compact" emphasis="quiet" onClick={disconnect}>
               Switch server
-            </button>
+            </Button>
             <IconButton
               icon={appearance === "dark" ? "sun" : "moon"}
               label={appearance === "dark" ? "Switch to light mode" : "Switch to dark mode"}
@@ -212,21 +213,14 @@ export function FoundingWizard() {
             </Notice>
           )}
 
-          <div className="sd-studio-field">
-            <label className="sd-label" htmlFor="sd-founding-charter">
-              Company Charter
-            </label>
-            <textarea
-              id="sd-founding-charter"
-              className="sd-native-textarea sd-mono"
-              rows={7}
-              value={charter}
-              onChange={(e) => setCharter(e.target.value)}
-            />
-            <span className="sd-muted-small">
-              Becomes the authoritative mission document read by every autonomous employee.
-            </span>
-          </div>
+          <Textarea
+            id="sd-founding-charter"
+            label="Company Charter"
+            help="Becomes the authoritative mission document read by every autonomous employee."
+            rows={7}
+            value={charter}
+            onChange={(e) => setCharter(e.target.value)}
+          />
 
           <div className="sd-studio-field">
             <span className="sd-coord-cap">Founding Pair · Separation of Duties</span>
@@ -260,28 +254,24 @@ export function FoundingWizard() {
           />
 
           {startKickoff && (
-            <div className="sd-studio-field">
-              <label className="sd-label" htmlFor="sd-founding-kickoff">
-                Kickoff message
-              </label>
-              <input
-                id="sd-founding-kickoff"
-                type="text"
-                className="sd-native-input"
-                value={kickoffMessage}
-                onChange={(e) => setKickoffMessage(e.target.value)}
-              />
-            </div>
+            <TextField
+              id="sd-founding-kickoff"
+              label="Kickoff message"
+              value={kickoffMessage}
+              onChange={(e) => setKickoffMessage(e.target.value)}
+            />
           )}
 
           <div className="sd-studio-actions">
-            <button
+            <Button
               type="submit"
-              className="sd-z-btn sd-z-btn-primary"
+              emphasis="filled"
+              tone="brand"
+              pending={submitting}
               disabled={submitting}
             >
               {submitting ? "Founding company…" : "Found company"}
-            </button>
+            </Button>
           </div>
         </form>
       </section>

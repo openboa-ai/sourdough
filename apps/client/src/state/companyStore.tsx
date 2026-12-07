@@ -1,4 +1,5 @@
 import { useCallback, useMemo, type ReactNode } from "react";
+import type { createToaster } from "@openboa/yogurt";
 import type { SourdoughAdminClient } from "../api/client";
 import type { SseConnectionState } from "../api/sse";
 import type {
@@ -47,6 +48,7 @@ interface CompanyContextValue {
   client: SourdoughAdminClient | null;
   data: CompanyDataState;
   loadingData: boolean;
+  toaster: ReturnType<typeof createToaster>;
   toasts: ToastNotice[];
   directCeoPrefill: DirectCeoPrefill | null;
   inspectedAgentId: string | null;
@@ -135,6 +137,7 @@ export function useCompany(): CompanyContextValue {
       client: conn.client,
       data: snap.data,
       loadingData: snap.loadingData,
+      toaster: ui.toaster,
       toasts: ui.toasts,
       directCeoPrefill: ui.directCeoPrefill,
       inspectedAgentId: ui.inspectedAgentId,

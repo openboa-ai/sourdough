@@ -1,8 +1,33 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Checkbox, Notice } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Notice,
+  Select,
+  TextField,
+  TokenInput,
+} from "@openboa/yogurt";
 import { SchemaFormFields } from "../external/SchemaFormFields";
 import { useCompany } from "../state/companyStore";
-import { StringListInput } from "../ui/StringListInput";
+
+const ENV_OPTIONS = [
+  { id: "sandbox", label: "Sandbox (isolated default)" },
+  { id: "test", label: "Test / staging" },
+  { id: "live", label: "Live production (Board confirmation required)" },
+];
+
+const AUTH_OPTIONS = [
+  { id: "none", label: "No outbound credential" },
+  { id: "bearer", label: "Stored secret / bearer token (incl. HMAC JSON)" },
+  { id: "oauth2", label: "OAuth 2.0" },
+];
+
+const INBOUND_OPTIONS = [
+  { id: "none", label: "Outbound / read-through only" },
+  { id: "webhook", label: "Signed inbound webhook" },
+  { id: "transport", label: "Managed event transport" },
+];
 
 export function AppConnectPage() {
   const { client, data, goBack, openAppView, refreshAll, pushToast } = useCompany();
@@ -86,11 +111,13 @@ export function AppConnectPage() {
             {data.catalog.map((adapter) => {
               const selected = adapter.adapter_type === selectedAdapter?.adapter_type;
               return (
-                <button
+                <Button
                   key={adapter.adapter_type}
                   type="button"
+                  emphasis="quiet"
                   className="sd-catalog-card"
                   data-selected={selected ? "true" : "false"}
+                  aria-pressed={selected}
                   onClick={() => {
                     setAdapterType(adapter.adapter_type);
                     setConfigValues({});
@@ -99,21 +126,15 @@ export function AppConnectPage() {
                   <span className="sd-label sd-mono">{adapter.adapter_type}</span>
                   <div className="sd-file-chip-row">
                     {adapter.capabilities.supports_views && (
-                      <span className="sd-type-tag" data-type="asset">
+                      <Badge tone="brand">
                         {adapter.views.length} live view{adapter.views.length === 1 ? "" : "s"}
-                      </span>
+                      </Badge>
                     )}
-                    {adapter.capabilities.supports_outbound && (
-                      <span className="sd-type-tag">Outbound</span>
-                    )}
-                    {adapter.capabilities.supports_webhook_inbound && (
-                      <span className="sd-type-tag">Webhooks</span>
-                    )}
-                    {adapter.capabilities.supports_reconcile && (
-                      <span className="sd-type-tag">Reconcile</span>
-                    )}
+                    {adapter.capabilities.supports_outbound && <Badge>Outbound</Badge>}
+                    {adapter.capabilities.supports_webhook_inbound && <Badge>Webhooks</Badge>}
+                    {adapter.capabilities.supports_reconcile && <Badge>Reconcile</Badge>}
                   </div>
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -125,123 +146,70 @@ export function AppConnectPage() {
         style={{ maxInlineSize: 740, gap: 16 }}
         onSubmit={(e) => void handleRegister(e)}
       >
-        <div>
-          <label className="sd-settings-label" htmlFor="app-conn-name">
-            App name
-          </label>
-          <input
-            id="app-conn-name"
-            type="text"
-            className="sd-native-input"
-            placeholder="e.g. billing, deploy, or crm"
-            value={connName}
-            onChange={(e) => setConnName(e.target.value)}
-            required
-            style={{ marginBlockStart: 6 }}
+        <TextField
+          id="app-conn-name"
+          label="App name"
+          placeholder="e.g. billing, deploy, or crm"
+          value={connName}
+          onChange={(e) => setConnName(e.target.value)}
+          required
+        />
+
+        <div className="sd-radio-cards">
+          <Select
+            id="app-conn-env"
+            label="Environment"
+            options={ENV_OPTIONS}
+            value={env}
+            onValueChange={(next) => {
+              setEnv(next as "sandbox" | "test" | "live");
+              setLiveConfirmed(false);
+            }}
+          />
+          <Select
+            id="app-conn-auth"
+            label="Authentication"
+            options={AUTH_OPTIONS}
+            value={authKind}
+            onValueChange={(next) => setAuthKind(next as "none" | "bearer" | "oauth2")}
           />
         </div>
 
-        <div className="sd-radio-cards">
-          <div>
-            <label className="sd-settings-label" htmlFor="app-conn-env">
-              Environment
-            </label>
-            <select
-              id="app-conn-env"
-              className="sd-native-select"
-              value={env}
-              onChange={(e) => {
-                setEnv(e.target.value as "sandbox" | "test" | "live");
-                setLiveConfirmed(false);
-              }}
-              style={{ marginBlockStart: 6 }}
-            >
-              <option value="sandbox">Sandbox (isolated default)</option>
-              <option value="test">Test / staging</option>
-              <option value="live">Live production (Board confirmation required)</option>
-            </select>
-          </div>
-          <div>
-            <label className="sd-settings-label" htmlFor="app-conn-auth">
-              Authentication
-            </label>
-            <select
-              id="app-conn-auth"
-              className="sd-native-select"
-              value={authKind}
-              onChange={(e) => setAuthKind(e.target.value as "none" | "bearer" | "oauth2")}
-              style={{ marginBlockStart: 6 }}
-            >
-              <option value="none">No outbound credential</option>
-              <option value="bearer">Stored secret / bearer token (incl. HMAC JSON)</option>
-              <option value="oauth2">OAuth 2.0</option>
-            </select>
-          </div>
-        </div>
-
         {authKind !== "none" && (
-          <div>
-            <label className="sd-settings-label" htmlFor="app-conn-secret">
-              Secret key name
-            </label>
-            <input
-              id="app-conn-secret"
-              type="text"
-              className="sd-native-input"
-              placeholder="e.g. billing_api_key"
-              value={secretRef}
-              onChange={(e) => setSecretRef(e.target.value)}
-              style={{ marginBlockStart: 6 }}
-            />
-          </div>
+          <TextField
+            id="app-conn-secret"
+            label="Secret key name"
+            placeholder="e.g. billing_api_key"
+            value={secretRef}
+            onChange={(e) => setSecretRef(e.target.value)}
+          />
         )}
 
         <div className="sd-radio-cards">
-          <div>
-            <label className="sd-settings-label" htmlFor="app-conn-inbound">
-              Inbound events
-            </label>
-            <select
-              id="app-conn-inbound"
-              className="sd-native-select"
-              value={inboundMode}
-              onChange={(e) => setInboundMode(e.target.value as "none" | "webhook" | "transport")}
-              style={{ marginBlockStart: 6 }}
-            >
-              <option value="none">Outbound / read-through only</option>
-              <option value="webhook">Signed inbound webhook</option>
-              <option value="transport">Managed event transport</option>
-            </select>
-          </div>
+          <Select
+            id="app-conn-inbound"
+            label="Inbound events"
+            options={INBOUND_OPTIONS}
+            value={inboundMode}
+            onValueChange={(next) => setInboundMode(next as "none" | "webhook" | "transport")}
+          />
           {inboundMode === "webhook" && (
-            <div>
-              <label className="sd-settings-label" htmlFor="app-conn-wh-secret">
-                Webhook signing secret name
-              </label>
-              <input
-                id="app-conn-wh-secret"
-                type="text"
-                className="sd-native-input"
-                placeholder="e.g. billing_webhook_secret"
-                value={webhookSecretRef}
-                onChange={(e) => setWebhookSecretRef(e.target.value)}
-                style={{ marginBlockStart: 6 }}
-              />
-            </div>
+            <TextField
+              id="app-conn-wh-secret"
+              label="Webhook signing secret name"
+              placeholder="e.g. billing_webhook_secret"
+              value={webhookSecretRef}
+              onChange={(e) => setWebhookSecretRef(e.target.value)}
+            />
           )}
         </div>
 
-        <div>
-          <span className="sd-settings-label">Allowed outbound hosts (optional)</span>
-          <div style={{ marginBlockStart: 6 }}>
-            <StringListInput
-              label="Allowed outbound hosts"
-              values={allowedHosts}
-              placeholder="e.g. api.example.com"
-              onChange={setAllowedHosts}
-            />
-          </div>
-        </div>
+        <TokenInput
+          label="Allowed outbound hosts (optional)"
+          values={allowedHosts}
+          placeholder="e.g. api.example.com"
+          onValuesChange={setAllowedHosts}
+        />
 
         {selectedAdapter && (
           <SchemaFormFields
@@ -268,17 +236,17 @@ export function AppConnectPage() {
         )}
 
         <div className="sd-attention-foot">
-          <button type="button" className="sd-mini-btn" onClick={goBack}>
+          <Button type="button" emphasis="quiet" size="compact" onClick={goBack}>
             Cancel
-          </button>
-          <button
+          </Button>
+          <Button
             type="submit"
-            className="sd-mini-btn"
-            data-tone="brand"
+            emphasis="filled"
+            size="compact"
             disabled={busy || !connName.trim() || !selectedAdapter || (env === "live" && !liveConfirmed)}
           >
             {busy ? "Connecting…" : "Connect app"}
-          </button>
+          </Button>
         </div>
       </form>
     </div>

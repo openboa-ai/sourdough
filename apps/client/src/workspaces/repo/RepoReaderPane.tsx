@@ -1,5 +1,17 @@
 import { useMemo, useState } from "react";
-import { EmptyResult, Icon } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  CodeBlock,
+  EmptyResult,
+  Icon,
+  SegmentedControl,
+} from "@openboa/yogurt";
+import {
+  DiffViewer,
+  extractMarkdownToc,
+  MarkdownView,
+} from "@openboa/yogurt/agent-kit";
 import type {
   RepoBranchItem,
   RepoCommitItem,
@@ -7,8 +19,11 @@ import type {
   RepoTabMode,
 } from "../../api/types";
 import { formatNsDateTime, formatRelativeNs } from "../../state/format";
-import { DiffViewer, type DiffDisplayMode } from "../../ui/DiffViewer";
-import { extractMarkdownToc, MarkdownRenderer } from "../../ui/MarkdownRenderer";
+
+const DOC_MODE_OPTIONS = [
+  { id: "rendered", label: "Rendered" },
+  { id: "raw", label: "Raw" },
+];
 
 export interface RepoReaderPaneProps {
   tab: RepoTabMode;
@@ -41,7 +56,6 @@ export function RepoReaderPane({
 }: RepoReaderPaneProps) {
   const [rawMode, setRawMode] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
-  const [diffMode, setDiffMode] = useState<DiffDisplayMode>("unified");
 
   const isMarkdown = Boolean(selectedPath && /\.(?:md|markdown)$/i.test(selectedPath));
   const toc = useMemo(
@@ -73,9 +87,9 @@ export function RepoReaderPane({
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span className="sd-label sd-mono">{fileContent.path}</span>
                   {fileLatestCommit && (
-                    <span className="sd-runtime-chip">
+                    <Badge>
                       {fileLatestCommit.sha.slice(0, 7)} · {fileLatestCommit.author_name}
-                    </span>
+                    </Badge>
                   )}
                 </div>
                 <span className="sd-muted-small sd-tabular" style={{ display: "block" }}>
@@ -87,45 +101,34 @@ export function RepoReaderPane({
               </div>
               <div className="sd-section-actions">
                 {fileLatestCommit?.shift_id && (
-                  <button
+                  <Button
                     type="button"
-                    className="sd-mini-btn"
+                    emphasis="quiet"
+                    size="compact"
                     onClick={() => onOpenShiftTrace(fileLatestCommit.shift_id!)}
                   >
                     Origin trace
-                  </button>
+                  </Button>
                 )}
                 {isMarkdown && (
-                  <div className="sd-seg-group" role="tablist" aria-label="Document view mode">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={!rawMode}
-                      className="sd-seg-btn"
-                      onClick={() => setRawMode(false)}
-                    >
-                      Rendered
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={rawMode}
-                      className="sd-seg-btn"
-                      onClick={() => setRawMode(true)}
-                    >
-                      Raw
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    label="Document view mode"
+                    size="compact"
+                    options={DOC_MODE_OPTIONS}
+                    value={rawMode ? "raw" : "rendered"}
+                    onValueChange={(next) => setRawMode(next === "raw")}
+                  />
                 )}
-                <button type="button" className="sd-mini-btn" onClick={handleCopyPath}>
-                  <Icon name={copiedPath ? "check" : "copy"} />
+                <Button type="button" emphasis="quiet" size="compact" onClick={handleCopyPath}>
+                  <Icon name={copiedPath ? "check" : "copy"} size={14} />
                   <span>{copiedPath ? "Copied" : "Copy path"}</span>
-                </button>
+                </Button>
                 {selectedPathAgentId && latestRepoCommitSha && (
-                  <button
+                  <Button
                     type="button"
-                    className="sd-mini-btn"
-                    data-tone="danger"
+                    emphasis="quiet"
+                    tone="danger"
+                    size="compact"
                     onClick={() =>
                       onRequestRollback({
                         agentId: selectedPathAgentId,
@@ -134,14 +137,14 @@ export function RepoReaderPane({
                     }
                   >
                     Restore workspace
-                  </button>
+                  </Button>
                 )}
               </div>
             </header>
 
             {isMarkdown && !rawMode ? (
               <div className="sd-repo-doc-grid" data-toc={toc.length > 1 ? "true" : "false"}>
-                <MarkdownRenderer content={fileContent.content} />
+                <MarkdownView content={fileContent.content} />
                 {toc.length > 1 && (
                   <nav className="sd-doc-toc" aria-label="Document outline">
                     <span className="sd-doc-toc-title">Outline</span>
@@ -159,9 +162,7 @@ export function RepoReaderPane({
                 )}
               </div>
             ) : (
-              <div className="sd-code-card">
-                <pre className="sd-code-pre">{fileContent.content}</pre>
-              </div>
+              <CodeBlock code={fileContent.content} language={isMarkdown ? "markdown" : "text"} />
             )}
           </>
         ) : (
@@ -177,29 +178,11 @@ export function RepoReaderPane({
                   {selectedBranch.subject} · {selectedBranch.sha.slice(0, 8)}
                 </span>
               </div>
-              <div className="sd-pill-switch">
-                <button
-                  type="button"
-                  className="sd-pill-switch-btn"
-                  data-active={diffMode === "unified" ? "true" : "false"}
-                  onClick={() => setDiffMode("unified")}
-                >
-                  Unified
-                </button>
-                <button
-                  type="button"
-                  className="sd-pill-switch-btn"
-                  data-active={diffMode === "split" ? "true" : "false"}
-                  onClick={() => setDiffMode("split")}
-                >
-                  Split
-                </button>
-              </div>
             </header>
             {branchDiff === null ? (
               <span className="sd-muted-small">Loading branch diff…</span>
             ) : (
-              <DiffViewer diff={branchDiff} mode={diffMode} />
+              <DiffViewer diff={branchDiff} defaultMode="unified" />
             )}
           </div>
         ) : (
@@ -217,40 +200,22 @@ export function RepoReaderPane({
               </span>
             </div>
             <div className="sd-section-actions">
-              <div className="sd-seg-group" role="tablist" aria-label="Commit diff mode">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={diffMode === "unified"}
-                  className="sd-seg-btn"
-                  onClick={() => setDiffMode("unified")}
-                >
-                  Unified
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={diffMode === "split"}
-                  className="sd-seg-btn"
-                  onClick={() => setDiffMode("split")}
-                >
-                  Split
-                </button>
-              </div>
               {selectedCommit.shift_id && (
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
+                  emphasis="quiet"
+                  size="compact"
                   onClick={() => onOpenShiftTrace(selectedCommit.shift_id!)}
                 >
                   Cycle trace
-                </button>
+                </Button>
               )}
               {selectedCommit.agent_id && (
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
-                  data-tone="danger"
+                  emphasis="quiet"
+                  tone="danger"
+                  size="compact"
                   onClick={() =>
                     onRequestRollback({
                       agentId: selectedCommit.agent_id!,
@@ -259,14 +224,14 @@ export function RepoReaderPane({
                   }
                 >
                   Restore employee workspace
-                </button>
+                </Button>
               )}
             </div>
           </header>
           {commitDiff === null ? (
             <span className="sd-muted-small">Loading commit diff…</span>
           ) : (
-            <DiffViewer diff={commitDiff} mode={diffMode} />
+            <DiffViewer diff={commitDiff} defaultMode="unified" />
           )}
         </div>
       ) : (

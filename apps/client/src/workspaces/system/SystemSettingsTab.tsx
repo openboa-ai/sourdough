@@ -1,10 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { CodeBlock, DisclosureRow, Notice } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  CodeBlock,
+  DisclosureRow,
+  Notice,
+  Status,
+  Textarea,
+} from "@openboa/yogurt";
 import { AdminApiError } from "../../api/client";
 import type { BackendHealthEntry } from "../../api/types";
 import { SchemaFormFields } from "../../external/SchemaFormFields";
 import { useCompany } from "../../state/companyStore";
-import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemSettingsTab() {
   const { client, data, refreshAll, pushToast } = useCompany();
@@ -104,9 +111,7 @@ export function SystemSettingsTab() {
           </p>
         </div>
         {data.configSnapshot?.base_hash && (
-          <span className="sd-runtime-chip">
-            CAS · {data.configSnapshot.base_hash.slice(0, 8)}
-          </span>
+          <Badge>CAS · {data.configSnapshot.base_hash.slice(0, 8)}</Badge>
         )}
       </div>
 
@@ -117,7 +122,7 @@ export function SystemSettingsTab() {
             <div key={name} className="sd-diag-tile">
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                 <span className="sd-coord-cap">{name.replace(/_/g, " ")}</span>
-                <StatusDot tone={info.ok ? "success" : "danger"} pulse={info.ok} />
+                <Status tone={info.ok ? "success" : "danger"} />
               </div>
               <span className="sd-telemetry-val">{info.backend}</span>
               {!info.ok && info.detail && (
@@ -136,22 +141,23 @@ export function SystemSettingsTab() {
           title="Settings changed while editing (409 CAS protection)"
           action={
             <div className="sd-section-actions">
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={handleReloadLatestConfig}
               >
                 Reload latest
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
-                className="sd-mini-btn"
-                data-tone="brand"
+                emphasis="filled"
+                size="compact"
                 disabled={savingConfig}
                 onClick={() => void handleSaveConfig(true)}
               >
                 Apply my edits to latest
-              </button>
+              </Button>
             </div>
           }
         >
@@ -205,9 +211,10 @@ export function SystemSettingsTab() {
 
       <DisclosureRow label="Advanced JSON configuration">
         <div style={{ paddingBlockStart: 10 }}>
-          <textarea
-            aria-label="Raw configuration JSON"
-            className="sd-native-textarea sd-mono"
+          <Textarea
+            label="Raw configuration JSON"
+            hiddenLabel
+            className="sd-mono"
             rows={12}
             value={configDraft}
             onChange={(e) => {
@@ -226,24 +233,25 @@ export function SystemSettingsTab() {
       {/* Sticky Dirty Save Bar */}
       {isDirty && (
         <div className="sd-sticky-save-bar" role="region" aria-label="Unsaved settings actions">
-          <StatusDot tone="warning" label="You have unsaved configuration changes" />
+          <Status tone="warning" label="You have unsaved configuration changes" />
           <div className="sd-section-actions">
-            <button
+            <Button
               type="button"
-              className="sd-mini-btn"
+              emphasis="quiet"
+              size="compact"
               onClick={handleReloadLatestConfig}
             >
               Discard changes
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="sd-mini-btn"
-              data-tone="brand"
+              emphasis="filled"
+              size="compact"
               disabled={savingConfig}
               onClick={() => void handleSaveConfig(false)}
             >
               {savingConfig ? "Saving…" : "Save settings"}
-            </button>
+            </Button>
           </div>
         </div>
       )}

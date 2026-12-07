@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Icon, Progress } from "@openboa/yogurt";
+import { Badge, Button, Icon, IconButton, Progress, Status } from "@openboa/yogurt";
 import type { AgentItem, ShiftItem, WorkItem } from "../../api/types";
 import {
   extractWorkBranch,
@@ -15,7 +15,6 @@ import {
 } from "../../state/format";
 import { deriveAvatarStateForAgent } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface WorkGroup {
   id: string;
@@ -116,11 +115,17 @@ export function WorkListView({
         >
           <div className="sd-work-row-left">
             {hasKids ? (
-              <button
-                type="button"
+              <IconButton
+                icon={isExpanded ? "down" : "next"}
+                size="compact"
+                emphasis="quiet"
                 className="sd-work-expand-btn"
                 aria-expanded={isExpanded}
-                aria-label={isExpanded ? `Collapse sub-items of ${item.title}` : `Expand sub-items of ${item.title}`}
+                label={
+                  isExpanded
+                    ? `Collapse sub-items of ${item.title}`
+                    : `Expand sub-items of ${item.title}`
+                }
                 onClick={(e) => {
                   e.stopPropagation();
                   setCollapsedParents((prev) => ({
@@ -128,9 +133,7 @@ export function WorkListView({
                     [item.work_id]: isExpanded,
                   }));
                 }}
-              >
-                {isExpanded ? "▾" : "▸"}
-              </button>
+              />
             ) : (
               <span className="sd-work-expand-spacer" aria-hidden="true" />
             )}
@@ -138,12 +141,10 @@ export function WorkListView({
             {isBoardApproval || hasBoardOpenElicitation(item) ? (
               <span className="sd-signal-pip" aria-hidden="true" />
             ) : (
-              <StatusDot tone={statusInfo.tone} />
+              <Status tone={statusInfo.tone} />
             )}
 
-            <span className="sd-prio-tag" data-p={item.priority}>
-              P{item.priority}
-            </span>
+            <Badge tone={item.priority === 1 ? "danger" : "neutral"}>P{item.priority}</Badge>
 
             <div className="sd-work-row-text">
               <span className="sd-work-row-title">{item.title}</span>
@@ -159,14 +160,11 @@ export function WorkListView({
                 {blockedCount > 0 && (
                   <span>
                     {" "}
-                    · <StatusDot tone="danger" label={`Blocked by ${blockedCount}`} />
+                    · <Status tone="danger" label={`Blocked by ${blockedCount}`} />
                   </span>
                 )}
                 {(item.dependents?.length ?? 0) > 0 && (
-                  <span>
-                    {" "}
-                    <span className="sd-runtime-chip">unblocks {item.dependents!.length}</span>
-                  </span>
+                  <Badge>unblocks {item.dependents!.length}</Badge>
                 )}
                 {branch && !isBoardApproval && (
                   <span className="sd-muted-small"> · Changes staged</span>
@@ -201,15 +199,16 @@ export function WorkListView({
                 </span>
               </div>
             )}
-            {healthInfo && <StatusDot tone={healthInfo.tone} label={healthInfo.label} />}
-            {outcomeInfo && <StatusDot tone={outcomeInfo.tone} label={outcomeInfo.label} />}
+            {healthInfo && <Status tone={healthInfo.tone} label={healthInfo.label} />}
+            {outcomeInfo && <Status tone={outcomeInfo.tone} label={outcomeInfo.label} />}
             {totalTokens > 0 && (
               <span className="sd-muted-small sd-tabular">{formatCompactTokens(totalTokens)} tok</span>
             )}
             {ownerId && (
-              <button
+              <Button
                 type="button"
-                className="sd-link-btn"
+                emphasis="quiet"
+                size="compact"
                 title={`Open ${ownerName}'s desk`}
                 onClick={() => onOpenEmployeeDesk(ownerId)}
               >
@@ -217,53 +216,55 @@ export function WorkListView({
                   agentId={ownerId}
                   agents={agents}
                   state={deriveAvatarStateForAgent(ownerId, allWork, shifts, activePauses, agents)}
-                  size={22}
+                  size={20}
                   showOrbit={false}
                 />
                 <span>{ownerName}</span>
-              </button>
+              </Button>
             )}
             {item.status === "triage" && (
               <>
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
-                  data-tone="inverse"
+                  emphasis="filled"
+                  size="compact"
                   disabled={updatingId === item.work_id}
                   onClick={() => onTriageDecision(item, "open")}
                 >
                   Accept
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
-                  className="sd-mini-btn"
+                  emphasis="quiet"
+                  size="compact"
                   disabled={updatingId === item.work_id}
                   onClick={() => onTriageDecision(item, "cancelled")}
                 >
                   Decline
-                </button>
+                </Button>
               </>
             )}
             {isBoardApproval && (
               <>
                 {branch && (
-                  <button
+                  <Button
                     type="button"
-                    className="sd-mini-btn"
+                    emphasis="quiet"
+                    size="compact"
                     onClick={() => onOpenDiffReview(item.work_id)}
                   >
                     Review diff
-                  </button>
+                  </Button>
                 )}
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
-                  data-tone="inverse"
+                  emphasis="filled"
+                  size="compact"
                   disabled={updatingId === item.work_id}
                   onClick={() => onRequestApprove(item)}
                 >
                   {branch ? "Merge & Approve" : "Approve"}
-                </button>
+                </Button>
               </>
             )}
           </div>
@@ -289,8 +290,10 @@ export function WorkListView({
         const visited = new Set<string>();
         return (
           <section key={group.id} className="sd-work-group">
-            <button
+            <Button
               type="button"
+              emphasis="quiet"
+              size="compact"
               className="sd-work-group-head"
               aria-expanded={!isCollapsed}
               onClick={() =>
@@ -298,25 +301,25 @@ export function WorkListView({
               }
             >
               <span className="sd-work-group-title">
-                <Icon name={isCollapsed ? "next" : "down"} />
+                <Icon name={isCollapsed ? "next" : "down"} size={14} />
                 {group.id === "decision" ? (
                   <span className="sd-signal-pip" aria-hidden="true" />
                 ) : (
-                  <StatusDot tone={group.tone} />
+                  <Status tone={group.tone} />
                 )}
                 <span>{group.label}</span>
                 <span className="sd-utab-count sd-tabular">{group.items.length}</span>
               </span>
-            </button>
+            </Button>
             {!isCollapsed && roots.map((item) => renderRowAndChildren(item, 0, visited, groupIds))}
           </section>
         );
       })}
       {hasMore && (
         <div style={{ padding: "12px 6px" }}>
-          <button type="button" className="sd-mini-btn" onClick={onLoadMore}>
+          <Button type="button" emphasis="quiet" size="compact" onClick={onLoadMore}>
             Load more work
-          </button>
+          </Button>
         </div>
       )}
     </>

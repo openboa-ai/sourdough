@@ -1,8 +1,7 @@
 import { Fragment, useState } from "react";
-import { EmptyResult } from "@openboa/yogurt";
+import { Badge, Button, EmptyResult } from "@openboa/yogurt";
 import type { AgentItem, LedgerTxItem, TrialBalanceReport } from "../../api/types";
 import { formatMinorAmount, formatNsDateTime, humanActorName } from "../../state/format";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface CorporateLedgerProps {
   trialBalance: TrialBalanceReport | null;
@@ -29,12 +28,9 @@ export function CorporateLedger({
         <div className="sd-section-head">
           <span className="sd-section-title">Trial balance</span>
           {trialBalance && (
-            <span className="sd-seal" data-balanced={trialBalance.balanced ? "true" : "false"}>
-              <StatusDot tone={trialBalance.balanced ? "success" : "danger"} />
-              <span>
-                {trialBalance.balanced ? "BALANCED · DR == CR" : "OUT OF BALANCE"}
-              </span>
-            </span>
+            <Badge tone={trialBalance.balanced ? "success" : "danger"}>
+              {trialBalance.balanced ? "BALANCED · DR == CR" : "OUT OF BALANCE"}
+            </Badge>
           )}
         </div>
 
@@ -59,9 +55,7 @@ export function CorporateLedger({
                       <span className="sd-acct-subcode">{row.code}</span>
                     </td>
                     <td>
-                      <span className="sd-type-tag" data-type={row.account_type}>
-                        {row.account_type}
-                      </span>
+                      <Badge>{row.account_type}</Badge>
                     </td>
                     <td className="sd-tabular" data-align="right">
                       {formatMinorAmount(row.posted_debit_minor, row.currency, 6)}
@@ -131,13 +125,14 @@ export function CorporateLedger({
                         <td>{humanActorName(tx.actor_id, agents)}</td>
                         <td data-align="right" onClick={(e) => e.stopPropagation()}>
                           {tx.shift_id ? (
-                            <button
+                            <Button
                               type="button"
-                              className="sd-mini-btn"
+                              emphasis="quiet"
+                              size="compact"
                               onClick={() => onOpenShiftTrace(tx.shift_id!)}
                             >
                               Trace
-                            </button>
+                            </Button>
                           ) : (
                             <span className="sd-muted-small">{tx.status}</span>
                           )}

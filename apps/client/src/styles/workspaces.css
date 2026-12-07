@@ -1,9 +1,9 @@
 /*
  * Sourdough Board Client — Dedicated Workspaces (Decisions, Work, Finance, Repo, System & Onboarding)
- * Built strictly on @openboa/yogurt SSOT tokens inside @layer yg.patterns.
+ * Built strictly on @openboa/yogurt (1.0.0) SSOT tokens inside @layer components.yg-patterns.
  */
 
-@layer yg.patterns {
+@layer components.yg-patterns {
   /* Shared Workspace Toolbar */
   .sd-toolbar {
     display: flex;
@@ -69,23 +69,33 @@
   .sd-queue-group-cap {
     padding: 8px 6px 3px;
     font-family: var(--boa-font-mono);
-    font-size: 9.5px;
-    letter-spacing: 0.07em;
+    font-size: 11px;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--yg-text-subtle);
   }
   .sd-inbox-item {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    inline-size: 100%;
+    block-size: auto;
     gap: 3px;
     padding: 8px 10px;
-    border: 0;
     border-radius: var(--yg-radius-small);
     background: transparent;
     color: var(--yg-text);
     text-align: start;
-    cursor: pointer;
     transition: background-color var(--yg-press) var(--yg-settle);
+  }
+  .sd-inbox-item > .yg-button-label {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 3px;
+    inline-size: 100%;
+    min-inline-size: 0;
   }
   .sd-inbox-item:hover {
     background: var(--yg-z-ground);
@@ -205,22 +215,6 @@
     margin: 0;
     color: var(--yg-text);
   }
-  .sd-dossier-conflict {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 11px 13px;
-    border-radius: var(--yg-radius-small);
-    background: var(--yg-danger-soft);
-    color: var(--yg-text);
-  }
-  .sd-dossier-conflict-title {
-    font: var(--yg-font-action);
-    font-weight: 560;
-    color: var(--yg-danger);
-  }
   .sd-dossier-actions {
     display: flex;
     align-items: center;
@@ -272,6 +266,10 @@
     align-items: center;
     gap: 8px;
   }
+  .sd-attention-reply-row > .yg-field {
+    flex: 1;
+    min-inline-size: 0;
+  }
   .sd-feed-list {
     display: flex;
     flex-direction: column;
@@ -288,7 +286,6 @@
     background: transparent;
     color: var(--yg-text);
     text-align: start;
-    cursor: pointer;
     transition: background-color var(--yg-press) var(--yg-settle);
   }
   .sd-feed-row:hover {
@@ -324,18 +321,8 @@
     margin-block-end: 14px;
   }
   .sd-work-group-head {
-    display: flex;
-    align-items: center;
-    padding: 6px 8px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: transparent;
-    color: var(--yg-text);
-    cursor: pointer;
-    text-align: start;
-  }
-  .sd-work-group-head:hover {
-    background: var(--yg-z-raised);
+    justify-content: flex-start;
+    inline-size: 100%;
   }
   .sd-work-group-title {
     display: inline-flex;
@@ -353,10 +340,15 @@
     border-radius: var(--yg-radius-small);
     background: var(--yg-z-raised);
     margin-block-end: 2px;
+    cursor: pointer;
     transition: background-color var(--yg-press) var(--yg-settle);
   }
   .sd-work-row:hover {
     background: var(--yg-z-thumb);
+  }
+  .sd-work-row:focus-visible {
+    outline: 2px solid var(--yg-focus-ring);
+    outline-offset: 2px;
   }
   .sd-work-row[data-depth="1"] {
     margin-inline-start: 22px;
@@ -368,27 +360,11 @@
     margin-inline-start: 66px;
   }
   .sd-work-expand-btn {
-    display: inline-grid;
-    place-items: center;
-    inline-size: 20px;
-    block-size: 20px;
-    padding: 0;
-    border: 0;
-    border-radius: var(--yg-radius-inset);
-    background: transparent;
-    color: var(--yg-muted);
-    font-family: var(--boa-font-mono);
-    font-size: 11px;
-    cursor: pointer;
     flex: none;
-  }
-  .sd-work-expand-btn:hover {
-    background: var(--yg-z-recessed);
-    color: var(--yg-text);
   }
   .sd-work-expand-spacer {
     display: inline-block;
-    inline-size: 20px;
+    inline-size: 24px;
     flex: none;
   }
   .sd-work-row-left {
@@ -405,17 +381,10 @@
     min-inline-size: 0;
   }
   .sd-work-row-title {
-    border: 0;
-    padding: 0;
-    background: transparent;
     color: var(--yg-text);
     font: var(--yg-font-action);
     font-weight: 540;
     text-align: start;
-    cursor: pointer;
-  }
-  .sd-work-row-title:hover {
-    text-decoration: underline;
   }
   .sd-work-row-sub {
     font: var(--yg-font-help);
@@ -454,15 +423,24 @@
   .sd-kanban-card {
     display: flex;
     flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    inline-size: 100%;
+    block-size: auto;
     gap: 6px;
     padding: 10px 11px;
-    border: 0;
     border-radius: var(--yg-radius-small);
     background: var(--yg-z-raised);
     color: var(--yg-text);
     text-align: start;
-    cursor: pointer;
     transition: background-color var(--yg-press) var(--yg-settle);
+  }
+  .sd-kanban-card > .yg-button-label {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    inline-size: 100%;
   }
   .sd-kanban-card:hover {
     background: var(--yg-z-thumb);
@@ -490,7 +468,7 @@
   }
 
   /* ========================================================================
-   * Finance Workspace (Pure Monochrome Seal, +Z Tiles, Carved -Z Bars)
+   * Finance Workspace (+Z Tiles, Yogurt MetricValue & Progress)
    * ===================================================================== */
   .sd-finance-hero {
     display: grid;
@@ -518,8 +496,8 @@
   }
   .sd-kpi-label {
     font-family: var(--boa-font-mono);
-    font-size: 10px;
-    letter-spacing: 0.06em;
+    font-size: 11px;
+    letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--yg-text-subtle);
     white-space: nowrap;
@@ -541,7 +519,7 @@
     margin-inline-end: 4px;
   }
   .sd-currency-frac {
-    font-size: 13.5px;
+    font-size: 14px;
     color: var(--yg-text-subtle);
   }
   .sd-model-cell {
@@ -571,63 +549,6 @@
     font-size: 11px;
     color: var(--yg-text);
   }
-  .sd-roll-num {
-    font-variant-numeric: tabular-nums;
-  }
-  /* Pure Monochrome Ledger Seal (Danger ONLY when unbalanced) */
-  .sd-seal {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 9px;
-    border-radius: var(--yg-radius-small);
-    background: var(--yg-z-recessed);
-    color: var(--yg-text);
-    font-family: var(--boa-font-mono);
-    font-size: 10px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-  .sd-seal[data-balanced="false"] {
-    background: var(--yg-danger-soft);
-    color: var(--yg-danger);
-  }
-  .sd-cmp-bar-wrap,
-  .sd-share-bar-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .sd-cmp-track,
-  .sd-share-track {
-    display: flex;
-    block-size: 4px;
-    border-radius: var(--boa-radius-round);
-    background: var(--yg-z-groove);
-    overflow: hidden;
-  }
-  .sd-cmp-seg[data-tone="success"],
-  .sd-share-fill {
-    background: var(--yg-text);
-    block-size: 100%;
-  }
-  .sd-cmp-seg[data-tone="warning"] {
-    background: var(--yg-text-subtle);
-    block-size: 100%;
-  }
-  .sd-cmp-legend {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    font-family: var(--boa-font-mono);
-    font-size: 10px;
-    color: var(--yg-muted);
-  }
-  .sd-share-label {
-    font-family: var(--boa-font-mono);
-    font-size: 10.5px;
-    color: var(--yg-muted);
-  }
   .sd-sparkline-svg {
     display: block;
     color: var(--yg-text);
@@ -653,7 +574,7 @@
   }
 
   /* ========================================================================
-   * Repository Workspace (-Z Rail | +Z Editorial Reader)
+   * Repository Workspace (-Z Rail w/ Yogurt Tree | +Z Editorial Reader)
    * ===================================================================== */
   .sd-repo-layout {
     display: grid;
@@ -690,40 +611,11 @@
   }
   .sd-tree-section-label {
     font-family: var(--boa-font-mono);
-    font-size: 9.5px;
-    letter-spacing: 0.07em;
+    font-size: 11px;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--yg-text-subtle);
     padding: 8px 8px 3px;
-  }
-  .sd-tree-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    inline-size: 100%;
-    min-block-size: 27px;
-    padding: 3px 8px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: transparent;
-    color: var(--yg-muted);
-    font: var(--yg-font-compact);
-    text-align: start;
-    cursor: pointer;
-  }
-  .sd-tree-row:hover {
-    background: var(--yg-z-ground);
-    color: var(--yg-text);
-  }
-  .sd-tree-row[data-active="true"] {
-    background: var(--yg-z-raised);
-    color: var(--yg-text);
-    font-weight: 560;
-  }
-  .sd-tree-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .sd-repo-reader {
     flex: 1;
@@ -755,8 +647,8 @@
   }
   .sd-doc-toc-title {
     font-family: var(--boa-font-mono);
-    font-size: 9.5px;
-    letter-spacing: 0.07em;
+    font-size: 11px;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--yg-text-subtle);
   }
@@ -767,6 +659,7 @@
     color: var(--yg-muted);
     font: var(--yg-font-help);
     text-align: start;
+    text-decoration: none;
     cursor: pointer;
   }
   .sd-doc-toc-link:hover {
@@ -827,13 +720,7 @@
     background: var(--yg-z-raised);
   }
   .sd-settings-section .yg-input,
-  .sd-settings-section .yg-select,
-  .sd-settings-section .sd-native-input,
-  .sd-settings-section .sd-native-textarea,
-  .sd-settings-section .sd-native-select,
-  .sd-card-block .sd-native-input,
-  .sd-card-block .sd-native-textarea,
-  .sd-card-block .sd-native-select {
+  .sd-settings-section .yg-select {
     background: var(--yg-z-recessed);
   }
   .sd-settings-section-head {
@@ -876,9 +763,7 @@
     align-items: stretch;
   }
   .sd-settings-control .yg-input,
-  .sd-settings-control .yg-select,
-  .sd-settings-control .sd-native-input,
-  .sd-settings-control .sd-native-select {
+  .sd-settings-control .yg-select {
     inline-size: 100%;
     max-inline-size: none;
   }
@@ -897,36 +782,6 @@
     background: var(--yg-popover);
     box-shadow: var(--yg-float-shadow);
   }
-  .sd-chip-input-box {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .sd-chip-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-  .sd-chip-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: var(--yg-radius-small);
-    background: var(--yg-z-recessed);
-    font: var(--yg-font-compact);
-  }
-  .sd-chip-remove {
-    border: 0;
-    padding: 0 2px;
-    background: transparent;
-    color: var(--yg-muted);
-    cursor: pointer;
-  }
-  .sd-chip-add-row {
-    display: flex;
-    gap: 6px;
-  }
   .sd-policy-rule-row {
     display: flex;
     align-items: center;
@@ -934,19 +789,6 @@
     padding: 9px 13px;
     border-radius: var(--yg-radius-panel);
     background: var(--yg-z-raised);
-  }
-  .sd-effect-pill {
-    padding: 2px 7px;
-    border-radius: var(--yg-radius-inset);
-    font-family: var(--boa-font-mono);
-    font-size: 10px;
-    text-transform: uppercase;
-    background: var(--yg-z-recessed);
-    color: var(--yg-text);
-  }
-  .sd-effect-pill[data-effect="deny"] {
-    background: var(--yg-danger-soft);
-    color: var(--yg-danger);
   }
 
   /* ========================================================================
@@ -1008,5 +850,14 @@
     flex-direction: column;
     gap: 1px;
     min-inline-size: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sd-inbox-item,
+    .sd-feed-row,
+    .sd-work-row,
+    .sd-kanban-card {
+      transition: none;
+    }
   }
 }

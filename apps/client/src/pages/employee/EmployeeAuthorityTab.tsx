@@ -1,5 +1,5 @@
+import { Badge, Button, Progress } from "@openboa/yogurt";
 import type { AgentItem, PolicyBindingItem } from "../../api/types";
-import { ShareBar } from "../../ui/MiniBar";
 
 export interface EmployeeAuthorityTabProps {
   agent: AgentItem;
@@ -24,7 +24,7 @@ export function EmployeeAuthorityTab({
     <>
       <section className="sd-card-block">
         <span className="sd-section-title">Observed token share</span>
-        <ShareBar pct={tokenSharePct} tone="brand" label={`${tokenSharePct}% of company`} />
+        <Progress label={`${tokenSharePct}% of company`} value={tokenSharePct} max={100} />
       </section>
 
       <section className="sd-card-block">
@@ -54,9 +54,7 @@ export function EmployeeAuthorityTab({
                     className="sd-carved-well"
                     style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}
                   >
-                    <span className="sd-effect-pill" data-effect={st.effect}>
-                      {st.effect}
-                    </span>
+                    <Badge tone={st.effect === "allow" ? "success" : "danger"}>{st.effect}</Badge>
                     <span className="sd-mono">{st.action_pattern}</span>
                     <span className="sd-muted-small">on</span>
                     <span className="sd-mono">{st.resource_pattern}</span>
@@ -72,22 +70,24 @@ export function EmployeeAuthorityTab({
         <section className="sd-card-block">
           <span className="sd-section-title">Lifecycle governance</span>
           <div className="sd-section-actions">
-            <button
+            <Button
               type="button"
-              className="sd-mini-btn"
+              emphasis="quiet"
+              size="compact"
               onClick={() => onRequestGovernance("pause")}
             >
               {agentPaused ? `Resume ${displayName}` : `Pause ${displayName}`}
-            </button>
+            </Button>
             {!isCeo && (
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
-                data-tone="danger"
+                emphasis="quiet"
+                tone="danger"
+                size="compact"
                 onClick={() => onRequestGovernance("retire")}
               >
                 Retire {displayName}
-              </button>
+              </Button>
             )}
           </div>
         </section>

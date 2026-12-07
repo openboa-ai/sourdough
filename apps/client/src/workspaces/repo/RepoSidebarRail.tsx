@@ -1,9 +1,17 @@
-import { useState } from "react";
-import { EmptyResult, Icon } from "@openboa/yogurt";
+import { useMemo } from "react";
+import {
+  Button,
+  EmptyResult,
+  List,
+  ListRow,
+  SearchField,
+  Status,
+  Tabs,
+  Tree,
+  type TreeNode as YogurtTreeNode,
+} from "@openboa/yogurt";
 import type { RepoBranchItem, RepoCommitItem, RepoTabMode } from "../../api/types";
 import { formatRelativeNs } from "../../state/format";
-import { SegmentedTabs } from "../../ui/SegmentedTabs";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface TreeNode {
   name: string;
@@ -40,6 +48,26 @@ export interface RepoSidebarRailProps {
   onSelectCommit: (c: RepoCommitItem) => void;
 }
 
+function toYogurtNodes(nodes: readonly TreeNode[], dirIds: string[]): YogurtTreeNode[] {
+  return nodes.map((node) => {
+    if (node.isDir) {
+      const id = `dir:${node.path}`;
+      dirIds.push(id);
+      return {
+        id,
+        label: node.name,
+        icon: "folder",
+        children: toYogurtNodes(node.children, dirIds),
+      };
+    }
+    return {
+      id: node.path,
+      label: node.name,
+      icon: node.name.endsWith(".md") ? "file" : "file-code",
+    };
+  });
+}
+
 export function RepoSidebarRail({
   tab,
   onTabChange,
@@ -60,94 +88,89 @@ export function RepoSidebarRail({
   selectedCommit,
   onSelectCommit,
 }: RepoSidebarRailProps) {
-  const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const { treeItems, defaultExpanded, filePathSet } = useMemo(() => {
+    const dirIds: string[] = [];
+    const items: YogurtTreeNode[] = [];
+    const paths = new Set<string>();
 
-  const renderTreeNodes = (nodes: TreeNode[], depth = 0) =>
-    nodes.map((node) => {
-      if (node.isDir) {
-        const isClosed = collapsedDirs[node.path] ?? false;
-        return (
-          <div key={node.path}>
-            <button
-              type="button"
-              className="sd-tree-row"
-              style={{ paddingInlineStart: 8 + depth * 14 }}
-              onClick={() =>
-                setCollapsedDirs((prev) => ({ ...prev, [node.path]: !isClosed }))
-              }
-            >
-              <Icon name={isClosed ? "next" : "down"} />
-              <Icon name="folder" />
-              <span className="sd-tree-name">{node.name}</span>
-            </button>
-            {!isClosed && renderTreeNodes(node.children, depth + 1)}
-          </div>
-        );
+    const collectFiles = (nodes: readonly TreeNode[]) => {
+      for (const n of nodes) {
+        if (n.isDir) collectFiles(n.children);
+        else paths.add(n.path);
       }
-      return (
-        <button
-          key={node.path}
-          type="button"
-          className="sd-tree-row"
-          data-active={selectedPath === node.path ? "true" : "false"}
-          style={{ paddingInlineStart: 22 + depth * 14 }}
-          onClick={() => onSelectPath(node.path)}
-        >
-          <span className="sd-tree-name">{node.name}</span>
-        </button>
-      );
-    });
+    };
+
+    if (companyTree.length > 0) {
+      collectFiles(companyTree);
+      dirIds.push("group:company");
+      items.push({
+        id: "group:company",
+        label: "Company",
+        icon: "folder",
+        children: toYogurtNodes(companyTree, dirIds),
+      });
+    }
+
+    for (const emp of employeeTrees) {
+      collectFiles(emp.tree);
+      const groupId = `group:emp:${emp.agentId}`;
+      dirIds.push(groupId);
+      items.push({
+        id: groupId,
+        label: emp.label,
+        icon: "folder",
+        badge: <span className="sd-muted-small sd-tabular">{emp.count}</span>,
+        children: toYogurtNodes(emp.tree, dirIds),
+      });
+    }
+
+    return { treeItems: items, defaultExpanded: dirIds, filePathSet: paths };
+  }, [companyTree, employeeTrees]);
 
   return (
     <aside className="sd-repo-rail" aria-label="Repository explorer">
       <div className="sd-repo-rail-head">
-        <SegmentedTabs
+        <Tabs
           label="Repository views"
-          size="compact"
+          presentation="pill"
           value={tab}
-          onChange={onTabChange}
-          options={[
-            { value: "files", label: "Files", count: visibleFileCount },
-            { value: "branches", label: "Branches", count: branches.length },
-            { value: "history", label: "History", count: commits.length },
+          onValueChange={(next) => onTabChange(next as RepoTabMode)}
+          items={[
+            { id: "files", label: "Files", count: visibleFileCount },
+            { id: "branches", label: "Branches", count: branches.length },
+            { id: "history", label: "History", count: commits.length },
           ]}
         />
 
         {tab === "files" && (
-          <label
-            className="sd-search-inline"
-            style={{ inlineSize: "100%", minInlineSize: 0, background: "var(--yg-z-ground)" }}
-          >
-            <Icon name="search" />
-            <input
-              type="search"
-              aria-label="Filter repository files"
-              placeholder="Filter files…"
-              value={filterQuery}
-              onChange={(e) => onFilterQueryChange(e.target.value)}
-            />
-          </label>
+          <SearchField
+            label="Filter repository files"
+            hiddenLabel
+            size="compact"
+            placeholder="Filter files…"
+            value={filterQuery}
+            onValueChange={onFilterQueryChange}
+          />
         )}
       </div>
 
       {tab === "files" && (
         <>
           <div className="sd-repo-tree-scroll">
-            {companyTree.length > 0 && (
-              <>
-                <div className="sd-tree-section-label">Company</div>
-                {renderTreeNodes(companyTree)}
-              </>
-            )}
-            {employeeTrees.map((emp) => (
-              <div key={emp.agentId}>
-                <div className="sd-tree-section-label">
-                  {emp.label} ({emp.count})
-                </div>
-                {renderTreeNodes(emp.tree)}
-              </div>
-            ))}
-            {visibleFileCount === 0 && (
+            {visibleFileCount > 0 ? (
+              <Tree
+                key={defaultExpanded.join("|")}
+                label="Repository files"
+                items={treeItems}
+                value={selectedPath}
+                defaultExpanded={defaultExpanded}
+                onValueChange={(next) => {
+                  if (next && filePathSet.has(next)) {
+                    onSelectPath(next);
+                  }
+                }}
+              />
+            ) : (
               <span className="sd-muted-small" style={{ display: "block", padding: 12 }}>
                 No matching files.
               </span>
@@ -155,19 +178,11 @@ export function RepoSidebarRail({
           </div>
 
           {hiddenCount > 0 && (
-            <div
-              className="sd-repo-rail-foot"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
+            <div className="sd-repo-rail-foot">
               <span className="sd-muted-small">{hiddenCount} hidden</span>
-              <button type="button" className="sd-link-btn" onClick={onToggleHidden}>
+              <Button size="compact" emphasis="quiet" onClick={onToggleHidden}>
                 {showHidden ? "Hide .gitkeep" : "Show hidden"}
-              </button>
+              </Button>
             </div>
           )}
         </>
@@ -180,31 +195,31 @@ export function RepoSidebarRail({
               <EmptyResult empty="No pending work or escalation branches." />
             </div>
           ) : (
-            branches.map((br) => (
-              <button
-                key={br.name}
-                type="button"
-                className="sd-inbox-item"
-                data-selected={selectedBranch?.name === br.name ? "true" : "false"}
-                onClick={() => onSelectBranch(br)}
-              >
-                <div className="sd-inbox-item-top">
-                  <StatusDot
-                    tone={
-                      br.kind === "conflict"
-                        ? "danger"
-                        : br.kind === "consolidation"
-                          ? "warning"
-                          : "brand"
-                    }
-                    label={br.kind}
-                  />
-                  <span className="sd-mono sd-muted-small">{br.sha.slice(0, 7)}</span>
-                </div>
-                <span className="sd-inbox-item-title sd-mono">{br.name}</span>
-                <span className="sd-inbox-item-sub">{br.subject}</span>
-              </button>
-            ))
+            <List label="Repository branches">
+              {branches.map((br) => (
+                <ListRow
+                  key={br.name}
+                  title={br.name}
+                  description={br.subject}
+                  current={selectedBranch?.name === br.name}
+                  leading={
+                    <Status
+                      tone={
+                        br.kind === "conflict"
+                          ? "danger"
+                          : br.kind === "consolidation"
+                            ? "warning"
+                            : "brand"
+                      }
+                      dotOnly
+                      label={br.kind}
+                    />
+                  }
+                  trailing={<span className="sd-mono sd-muted-small">{br.sha.slice(0, 7)}</span>}
+                  onActivate={() => onSelectBranch(br)}
+                />
+              ))}
+            </List>
           )}
         </div>
       )}
@@ -216,24 +231,22 @@ export function RepoSidebarRail({
               <EmptyResult empty="No commits recorded yet." />
             </div>
           ) : (
-            commits.map((c) => (
-              <button
-                key={c.sha}
-                type="button"
-                className="sd-inbox-item"
-                data-selected={selectedCommit?.sha === c.sha ? "true" : "false"}
-                onClick={() => onSelectCommit(c)}
-              >
-                <div className="sd-inbox-item-top">
-                  <span className="sd-mono sd-muted-small">{c.sha.slice(0, 7)}</span>
-                  <span className="sd-tabular sd-muted-small">
-                    {formatRelativeNs(c.timestamp_ns)}
-                  </span>
-                </div>
-                <span className="sd-inbox-item-title">{c.subject}</span>
-                <span className="sd-inbox-item-sub">{c.author_name}</span>
-              </button>
-            ))
+            <List label="Commit history">
+              {commits.map((c) => (
+                <ListRow
+                  key={c.sha}
+                  title={c.subject}
+                  description={`${c.author_name} · ${c.sha.slice(0, 7)}`}
+                  current={selectedCommit?.sha === c.sha}
+                  trailing={
+                    <span className="sd-tabular sd-muted-small">
+                      {formatRelativeNs(c.timestamp_ns)}
+                    </span>
+                  }
+                  onActivate={() => onSelectCommit(c)}
+                />
+              ))}
+            </List>
           )}
         </div>
       )}

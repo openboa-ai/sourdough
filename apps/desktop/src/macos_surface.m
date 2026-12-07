@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <objc/message.h>
+#include "YogurtSurfaceTokens.h"
 
 static NSString *const kSourdoughAppearanceDefaultsKey = @"ai.openboa.sourdough.appearance";
 
@@ -65,10 +66,16 @@ static void applyWindowColors(NSWindow *win, int mode) {
 
     [NSApp setAppearance:targetAppearance];
     [win setAppearance:targetAppearance];
-    // Match calibrated --yg-z-ground (#1A1A1D Dark / #F4F4F6 Light) so resize/first-paint never flashes.
+    // Match calibrated Yogurt 1.0 --yg-z-ground (#1A1A1F Dark / #F3F3F6 Light) via YogurtSurfaceTokens.h so resize/first-paint never flashes.
     win.backgroundColor = isDark
-        ? [NSColor colorWithSRGBRed:0.1020 green:0.1020 blue:0.1137 alpha:1.0]
-        : [NSColor colorWithSRGBRed:0.9569 green:0.9569 blue:0.9647 alpha:1.0];
+        ? [NSColor colorWithSRGBRed:YOGURT_NEUTRAL_Z_GROUND_DARK_R
+                              green:YOGURT_NEUTRAL_Z_GROUND_DARK_G
+                               blue:YOGURT_NEUTRAL_Z_GROUND_DARK_B
+                              alpha:1.0]
+        : [NSColor colorWithSRGBRed:YOGURT_NEUTRAL_Z_GROUND_LIGHT_R
+                              green:YOGURT_NEUTRAL_Z_GROUND_LIGHT_G
+                               blue:YOGURT_NEUTRAL_Z_GROUND_LIGHT_B
+                              alpha:1.0];
 }
 
 static NSString *buildChromeMetricsJS(NSWindow *win) {
@@ -163,7 +170,10 @@ static void applySourdoughAppIcon(void) {
         // Native macOS rounded squircle tile with studio warm-paper surface
         NSRect tile = NSMakeRect(42.0, 42.0, 428.0, 428.0);
         NSBezierPath *squircle = [NSBezierPath bezierPathWithRoundedRect:tile xRadius:96.0 yRadius:96.0];
-        [[NSColor colorWithSRGBRed:0.9804 green:0.9725 blue:0.9569 alpha:1.0] setFill];
+        [[NSColor colorWithSRGBRed:YOGURT_PAPER_Z_RAISED_LIGHT_R
+                             green:YOGURT_PAPER_Z_RAISED_LIGHT_G
+                              blue:YOGURT_PAPER_Z_RAISED_LIGHT_B
+                             alpha:1.0] setFill];
         [squircle fill];
         [[NSColor colorWithSRGBRed:0.0392 green:0.0392 blue:0.0510 alpha:0.08] setStroke];
         [squircle setLineWidth:3.0];

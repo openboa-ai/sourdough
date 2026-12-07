@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Button, ButtonGroup, Dialog, DisclosureRow, Stack, Text } from "@openboa/yogurt";
-import { HoldToCommitButton } from "../ui/HoldToCommitButton";
+import { ConfirmDialog, DisclosureRow, Stack, Text } from "@openboa/yogurt";
+import { HoldButton } from "@openboa/yogurt/agent-kit";
 
 interface ConsequenceConfirmProps {
   open: boolean;
@@ -45,8 +45,33 @@ export function ConsequenceConfirmDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} title={title} description={description}>
-      <Stack gap={16}>
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      pending={submitting}
+      autoClose={false}
+      decision={{
+        id: title,
+        revision: `${tone}:${confirmLabel}`,
+        title,
+        consequence: description ?? "",
+        confirmLabel,
+        available: !submitting,
+        destructive: tone === "danger",
+      }}
+      onConfirm={() => void handleConfirm()}
+      confirmAction={
+        useHoldInterlock ? (
+          <HoldButton
+            label={confirmLabel}
+            tone={tone === "danger" ? "danger" : "brand"}
+            disabled={submitting}
+            onConfirm={handleConfirm}
+          />
+        ) : undefined
+      }
+    >
+      <Stack gap={12}>
         <dl className="sd-impact-dl">
           <dt>What changes</dt>
           <dd>{whatChanges}</dd>
@@ -68,30 +93,7 @@ export function ConsequenceConfirmDialog({
             </dl>
           </DisclosureRow>
         )}
-
-        <ButtonGroup label="Confirmation actions" justify="end">
-          <Button emphasis="quiet" disabled={submitting} onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          {useHoldInterlock ? (
-            <HoldToCommitButton
-              label={confirmLabel}
-              tone={tone === "danger" ? "danger" : "brand"}
-              disabled={submitting}
-              onCommit={handleConfirm}
-            />
-          ) : (
-            <Button
-              emphasis="filled"
-              tone={tone === "danger" ? "danger" : "brand"}
-              pending={submitting}
-              onClick={() => void handleConfirm()}
-            >
-              {confirmLabel}
-            </Button>
-          )}
-        </ButtonGroup>
       </Stack>
-    </Dialog>
+    </ConfirmDialog>
   );
 }

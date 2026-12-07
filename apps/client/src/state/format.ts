@@ -1,4 +1,10 @@
-import type { AgentColor, AgentVariant } from "@openboa/yogurt";
+import {
+  formatCurrencyParts,
+  formatNumber,
+  type AgentColor,
+  type AgentVariant,
+  type ParsedDiffFile,
+} from "@openboa/yogurt";
 import { getAgentFamily } from "@openboa/yogurt/agent-avatar";
 import type {
   AgentItem,
@@ -606,10 +612,12 @@ export function formatMinorAmount(
   minor: number,
   currency = "USD",
   minorExponent = 6,
+  locale?: string,
 ): string {
   const scale = 10 ** Math.max(0, Math.min(9, minorExponent));
   const major = minor / scale;
-  const formatted = major.toLocaleString(undefined, {
+  const formatted = formatNumber(major, {
+    locale,
     minimumFractionDigits: 2,
     maximumFractionDigits: Math.min(4, Math.max(2, minorExponent)),
   });
@@ -620,26 +628,38 @@ export function splitMinorAmount(
   minor: number,
   currency = "USD",
   minorExponent = 6,
+  locale?: string,
 ): { currency: string; whole: string; decimals: string } {
   const scale = 10 ** Math.max(0, Math.min(9, minorExponent));
   const major = minor / scale;
-  const formatted = major.toLocaleString("en-US", {
+  const parts = formatCurrencyParts(major, currency, {
+    locale,
     minimumFractionDigits: 2,
     maximumFractionDigits: Math.min(4, Math.max(2, minorExponent)),
   });
-  const dotIdx = formatted.indexOf(".");
-  if (dotIdx === -1) {
-    return { currency, whole: formatted, decimals: ".00" };
-  }
   return {
     currency,
-    whole: formatted.slice(0, dotIdx),
-    decimals: formatted.slice(dotIdx),
+    whole: `${parts.sign}${parts.integer}`,
+    decimals: parts.fraction ? `${parts.decimal}${parts.fraction}` : ".00",
   };
 }
 
-export function formatTokenCount(count: number): string {
-  return count.toLocaleString();
+export function formatTokenCount(count: number, locale?: string): string {
+  return formatNumber(count, { locale });
+}
+
+export function summarizeDiff(files: readonly ParsedDiffFile[]): {
+  fileCount: number;
+  added: number;
+  removed: number;
+} {
+  let added = 0;
+  let removed = 0;
+  for (const f of files) {
+    added += f.added;
+    removed += f.removed;
+  }
+  return { fileCount: files.length, added, removed };
 }
 
 export function formatCompactTokens(count: number): string {

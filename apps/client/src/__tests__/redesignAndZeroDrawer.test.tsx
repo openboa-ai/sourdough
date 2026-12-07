@@ -1,20 +1,25 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { MetricValue, TokenInput } from "@openboa/yogurt";
+import {
+  extractMarkdownToc,
+  HoldButton,
+  MarkdownView,
+  parseUnifiedDiff,
+} from "@openboa/yogurt/agent-kit";
 import type { AgentItem, LedgerAccountItem, WorkItem } from "../api/types";
 import {
   deriveEmployeeSummary,
   findOperatingCashAccount,
+  formatMinorAmount,
   humanConfigHeading,
   humanCron,
   resolveAgentModelProfile,
+  splitMinorAmount,
+  summarizeDiff,
 } from "../state/format";
-import { parseUnifiedDiff, summarizeDiff } from "../ui/DiffViewer";
 import { AgentGlyph } from "../ui/AgentGlyph";
 import { AgentRelay } from "../ui/AgentRelay";
-import { HoldToCommitButton } from "../ui/HoldToCommitButton";
-import { extractMarkdownToc, MarkdownRenderer } from "../ui/MarkdownRenderer";
-import { RollingNumber } from "../ui/RollingNumber";
-import { StringListInput } from "../ui/StringListInput";
 import { WorkFlowGraph } from "../ui/WorkFlowGraph";
 import {
   buildCausalTrajectoryLayout,
@@ -189,7 +194,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(files[0].lines[2]).toMatchObject({ kind: "add", oldNum: null, newNum: 4 });
     expect(files[1].displayPath).toBe("docs/plan.md");
     expect(files[1].status).toBe("added");
-    expect(summarizeDiff(raw)).toEqual({ files: 2, added: 4, removed: 0 });
+    expect(summarizeDiff(files)).toEqual({ fileCount: 2, added: 4, removed: 0 });
   });
 
   it("renders GFM ordered lists, tables, task lists, and extracts TOC headings", () => {
@@ -207,7 +212,7 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     const toc = extractMarkdownToc(md);
     expect(toc.map((h) => h.text)).toEqual(["Company Charter", "Priorities"]);
 
-    const { container } = render(<MarkdownRenderer content={md} />);
+    const { container } = render(<MarkdownView content={md} />);
     expect(container.querySelectorAll("ol li")).toHaveLength(2);
     expect(container.querySelector("table")).not.toBeNull();
     expect(screen.getByText("USD 267,080")).toBeInTheDocument();
@@ -234,23 +239,40 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(findOperatingCashAccount(numericCash)?.account_id).toBe("a1");
   });
 
-  it("adds and removes chips interactively in StringListInput", () => {
+  it("adds and removes chips interactively in Yogurt TokenInput", () => {
     const onChange = vi.fn();
-    render(
-      <StringListInput
+    let current = ["board:owner"];
+    const { container, rerender } = render(
+      <TokenInput
         label="Admin Ids"
-        values={["board:owner"]}
-        onChange={onChange}
+        values={current}
+        onValuesChange={(next) => {
+          current = next;
+          onChange(next);
+        }}
       />,
     );
 
-    const input = screen.getByLabelText("Admin Ids");
-    fireEvent.change(input, { target: { value: "board:audit" } });
-    fireEvent.keyDown(input, { key: "Enter" });
+    const editor = screen.getByLabelText("Admin Ids");
+    editor.append(document.createTextNode("board:audit,"));
+    fireEvent.input(editor);
     expect(onChange).toHaveBeenCalledWith(["board:owner", "board:audit"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Remove board:owner" }));
-    expect(onChange).toHaveBeenCalledWith([]);
+    rerender(
+      <TokenInput
+        label="Admin Ids"
+        values={current}
+        onValuesChange={(next) => {
+          current = next;
+          onChange(next);
+        }}
+      />,
+    );
+
+    const removeBtn = container.querySelector('[aria-label="Remove board:owner"]');
+    expect(removeBtn).not.toBeNull();
+    fireEvent.click(removeBtn!);
+    expect(onChange).toHaveBeenCalledWith(["board:audit"]);
   });
 
   it("enforces async-aware hold interlock and resets cleanly on server error", async () => {
@@ -264,38 +286,38 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     });
 
     try {
-      const onCommit = vi.fn().mockRejectedValueOnce(new Error("409 merge conflict"));
+      const onConfirm = vi.fn().mockRejectedValueOnce(new Error("409 merge conflict"));
       render(
-        <HoldToCommitButton
+        <HoldButton
           label="Pause company"
           tone="danger"
           durationMs={1200}
-          onCommit={onCommit}
+          onConfirm={onConfirm}
         />,
       );
 
       const btn = screen.getByRole("button", { name: "Pause company" });
 
-      // Early release (< 1200ms) must NOT trigger onCommit
-      fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      // Early release (< 1200ms) must NOT trigger onConfirm
+      fireEvent.pointerDown(btn, { button: 0, pointerId: 1, pointerType: "mouse" });
       now = 400;
       act(() => {
         rafQueue.shift()?.(now);
       });
-      fireEvent.pointerUp(btn);
-      expect(onCommit).not.toHaveBeenCalled();
+      fireEvent.pointerUp(btn, { pointerId: 1 });
+      expect(onConfirm).not.toHaveBeenCalled();
       expect(screen.getByText("Hold 1.2s to confirm")).toBeInTheDocument();
 
-      // Full 1200ms hold triggers onCommit and surfaces rejection instead of false success
-      fireEvent.pointerDown(btn, { button: 0, pointerType: "mouse" });
+      // Full 1200ms hold triggers onConfirm and surfaces rejection instead of false success
+      fireEvent.pointerDown(btn, { button: 0, pointerId: 1, pointerType: "mouse" });
       now = 1700;
       await act(async () => {
         rafQueue.shift()?.(now);
         await Promise.resolve();
       });
-      expect(onCommit).toHaveBeenCalledTimes(1);
+      expect(onConfirm).toHaveBeenCalledTimes(1);
       expect(screen.getByText("409 merge conflict")).toBeInTheDocument();
-      expect(btn).toHaveAttribute("data-state", "error");
+      expect(btn).toHaveAttribute("data-phase", "error");
     } finally {
       rafSpy.mockRestore();
       nowSpy.mockRestore();
@@ -352,9 +374,9 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
       <WorkFlowGraph items={graphItems} agents={SAMPLE_AGENTS} onOpenWork={onOpenWork} />,
     );
 
-    expect(container.querySelectorAll(".sd-flow-edge")).toHaveLength(1);
-    const childNode = screen.getByText("Compute Allocation").closest(".sd-flow-node")!;
-    const unlinkedNode = screen.getByText("Standalone Audit").closest(".sd-flow-node")!;
+    expect(container.querySelectorAll(".yg-trajectory-edge")).toHaveLength(1);
+    const childNode = screen.getByText("Compute Allocation").closest(".yg-trajectory-node")!;
+    const unlinkedNode = screen.getByText("Standalone Audit").closest(".yg-trajectory-node")!;
 
     fireEvent.click(childNode);
     expect(childNode).toHaveAttribute("data-selected", "true");
@@ -364,10 +386,19 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(onOpenWork).toHaveBeenCalled();
   });
 
-  it("splits fractional currency decimals in RollingNumber", () => {
-    const { container } = render(<RollingNumber value="$267,080.00" splitDecimals />);
+  it("splits fractional currency decimals in Yogurt MetricValue and uses typographic minus U+2212", () => {
+    const { container } = render(
+      <MetricValue value={267080} currency="USD" splitDecimals />,
+    );
     expect(container.textContent).toBe("$267,080.00");
-    expect(container.querySelector(".sd-currency-frac")?.textContent).toBe(".00");
+    expect(container.querySelector(".yg-metric-fraction")?.textContent).toBe(".00");
+
+    expect(formatMinorAmount(-42500000, "USD", 6)).toBe("USD −42.50");
+    expect(splitMinorAmount(-42500000, "USD", 6)).toEqual({
+      currency: "USD",
+      whole: "−42",
+      decimals: ".50",
+    });
   });
 
   it("derives typed AgentMesh connections across authority, peer_review, delegation, blocker, and escalation", () => {

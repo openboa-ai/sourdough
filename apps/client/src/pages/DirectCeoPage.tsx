@@ -1,5 +1,15 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Notice } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  List,
+  ListRow,
+  Notice,
+  RadioGroup,
+  Status,
+  TextField,
+  Textarea,
+} from "@openboa/yogurt";
 import type { DirectCeoPrefill } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
@@ -9,7 +19,6 @@ import {
   normalizeAgentId,
 } from "../state/format";
 import { AgentGlyph } from "../ui/AgentGlyph";
-import { StatusDot } from "../ui/StatusDot";
 
 export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }) {
   const { client, data, goBack, openWorkDetail, refreshAll, pushToast } = useCompany();
@@ -145,102 +154,84 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
           </Notice>
         )}
 
-        <div className="sd-radio-cards">
-          <button
-            type="button"
-            className="sd-radio-card"
-            data-selected={!createGoal ? "true" : "false"}
-            onClick={() => setCreateGoal(false)}
-          >
-            <span className="sd-label">Executive directive</span>
-            <span className="sd-muted-small">
-              Priority guidance delivered straight to {ceoName}&apos;s inbox.
-            </span>
-          </button>
-          <button
-            type="button"
-            className="sd-radio-card"
-            data-selected={createGoal && !urgentInterrupt ? "true" : "false"}
-            onClick={() => {
+        <RadioGroup
+          label="Directive type"
+          presentation="cards"
+          value={createGoal && !urgentInterrupt ? "initiative" : "directive"}
+          onValueChange={(next) => {
+            if (next === "initiative") {
               setCreateGoal(true);
               setUrgentInterrupt(false);
-            }}
-          >
-            <span className="sd-label">Track as Company Initiative</span>
-            <span className="sd-muted-small">
-              Creates a durable Work initiative so sub-tasks and deliverables link back.
-            </span>
-          </button>
-        </div>
+            } else {
+              setCreateGoal(false);
+            }
+          }}
+          options={[
+            {
+              id: "directive",
+              label: "Executive directive",
+              description: `Priority guidance delivered straight to ${ceoName}'s inbox.`,
+            },
+            {
+              id: "initiative",
+              label: "Track as Company Initiative",
+              description:
+                "Creates a durable Work initiative so sub-tasks and deliverables link back.",
+            },
+          ]}
+        />
 
         {createGoal && !urgentInterrupt && (
-          <div>
-            <label className="sd-settings-label" htmlFor="direct-goal-title">
-              Initiative title
-            </label>
-            <input
-              id="direct-goal-title"
-              type="text"
-              className="sd-native-input"
-              placeholder="e.g. Deliver Q2 enterprise onboarding playbook"
-              value={goalTitle}
-              onChange={(e) => setGoalTitle(e.target.value)}
-              style={{ marginBlockStart: 6 }}
-            />
-          </div>
+          <TextField
+            id="direct-goal-title"
+            label="Initiative title"
+            placeholder="e.g. Deliver Q2 enterprise onboarding playbook"
+            value={goalTitle}
+            onChange={(e) => setGoalTitle(e.target.value)}
+          />
         )}
 
-        <div>
-          <label className="sd-settings-label" htmlFor="direct-message">
-            Directive or outcome
-          </label>
-          <textarea
-            id="direct-message"
-            className="sd-native-textarea"
-            rows={6}
-            placeholder="Describe the strategic outcome, constraints, or decision context…"
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            required
-            style={{ marginBlockStart: 6 }}
-          />
-        </div>
+        <Textarea
+          id="direct-message"
+          label="Directive or outcome"
+          rows={6}
+          placeholder="Describe the strategic outcome, constraints, or decision context…"
+          value={message}
+          onChange={(e) => setMessage(e.target.value)}
+          required
+        />
 
         {!createGoal && (
-          <div className="sd-radio-cards">
-            <button
-              type="button"
-              className="sd-radio-card"
-              data-selected={!urgentInterrupt ? "true" : "false"}
-              onClick={() => setUrgentInterrupt(false)}
-            >
-              <span className="sd-label">Queue for next cycle</span>
-              <span className="sd-muted-small">
-                Cleanly prioritizes at the start of the next run without interrupting current work.
-              </span>
-            </button>
-            <button
-              type="button"
-              className="sd-radio-card"
-              data-selected={urgentInterrupt ? "true" : "false"}
-              onClick={() => setUrgentInterrupt(true)}
-            >
-              <span className="sd-label">Interrupt &amp; redirect</span>
-              <span className="sd-muted-small">
-                Revokes any running cycle immediately and pivots {ceoName} onto this directive.
-              </span>
-            </button>
-          </div>
+          <RadioGroup
+            label="Delivery timing"
+            presentation="cards"
+            value={urgentInterrupt ? "interrupt" : "queue"}
+            onValueChange={(next) => setUrgentInterrupt(next === "interrupt")}
+            options={[
+              {
+                id: "queue",
+                label: "Queue for next cycle",
+                description:
+                  "Cleanly prioritizes at the start of the next run without interrupting current work.",
+              },
+              {
+                id: "interrupt",
+                label: "Interrupt & redirect",
+                description: `Revokes any running cycle immediately and pivots ${ceoName} onto this directive.`,
+              },
+            ]}
+          />
         )}
 
         <div className="sd-attention-foot">
-          <button type="button" className="sd-mini-btn" onClick={goBack}>
+          <Button type="button" emphasis="quiet" size="compact" onClick={goBack}>
             Cancel
-          </button>
-          <button
+          </Button>
+          <Button
             type="submit"
-            className="sd-mini-btn"
-            data-tone="brand"
+            emphasis="filled"
+            tone={urgentInterrupt ? "danger" : "brand"}
+            size="compact"
             disabled={sending || !message.trim()}
           >
             {sending
@@ -250,7 +241,7 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
                 : urgentInterrupt
                   ? `Interrupt & redirect ${ceoName}`
                   : `Send directive to ${ceoName}`}
-          </button>
+          </Button>
         </div>
       </form>
 
@@ -267,14 +258,11 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
             <div className="sd-agent-title-block">
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <span className="sd-label">{ceoName}</span>
-                {ceoAgent?.provider && (
-                  <span className="sd-runtime-chip">{ceoAgent.provider}</span>
-                )}
+                {ceoAgent?.provider && <Badge>{ceoAgent.provider}</Badge>}
               </div>
-              <StatusDot
+              <Status
                 tone={companyPaused ? "danger" : ceoRunning ? "brand" : "success"}
                 label={companyPaused ? "Paused" : ceoRunning ? "Working" : "Ready"}
-                pulse={ceoRunning && !companyPaused}
               />
             </div>
           </div>
@@ -292,7 +280,7 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
                 const st = statusForInbox(item.state);
                 return (
                   <div key={item.item_id} className="sd-feed-row" style={{ cursor: "default" }}>
-                    <StatusDot tone={st.tone} label={st.label} />
+                    <Status tone={st.tone} label={st.label} />
                     <span className="sd-muted-small sd-tabular">
                       {formatRelativeNs(item.created_at_ns)}
                     </span>
@@ -310,19 +298,16 @@ export function DirectCeoPage({ prefill }: { prefill?: DirectCeoPrefill | null }
               No active items assigned.
             </p>
           ) : (
-            <div className="sd-feed-list" style={{ marginTop: 8 }}>
-              {ceoInitiatives.map((w) => (
-                <button
-                  key={w.work_id}
-                  type="button"
-                  className="sd-feed-row"
-                  onClick={() => openWorkDetail(w.work_id)}
-                >
-                  <span className="sd-feed-summary" style={{ color: "var(--yg-text)" }}>
-                    {w.title}
-                  </span>
-                </button>
-              ))}
+            <div style={{ marginTop: 8 }}>
+              <List label={`Active ${ceoName} work`}>
+                {ceoInitiatives.map((w) => (
+                  <ListRow
+                    key={w.work_id}
+                    title={w.title}
+                    onActivate={() => openWorkDetail(w.work_id)}
+                  />
+                ))}
+              </List>
             </div>
           )}
         </div>

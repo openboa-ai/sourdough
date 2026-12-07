@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { EmptyResult, TrajectoryGraph, type TrajectoryNode } from "@openboa/yogurt";
+import { Button, EmptyResult, SegmentedControl } from "@openboa/yogurt";
+import { TrajectoryGraph, type TrajectoryNode } from "@openboa/yogurt/agent-kit";
 import type { AgentItem, ShiftItem, WorkItem } from "../api/types";
 import {
   avatarPropsForAgent,
@@ -15,7 +16,6 @@ import {
   computeCausalLineage,
   deriveAvatarStateForAgent,
 } from "../state/graph";
-import { SegmentedTabs } from "./SegmentedTabs";
 
 export interface WorkFlowGraphProps {
   items: readonly WorkItem[];
@@ -106,22 +106,18 @@ export function WorkFlowGraph({
 
         <div className="sd-section-actions">
           {selectedId && (
-            <button
-              type="button"
-              className="sd-link-btn"
-              onClick={() => setSelectedId(null)}
-            >
+            <Button size="compact" emphasis="quiet" onClick={() => setSelectedId(null)}>
               Clear lineage
-            </button>
+            </Button>
           )}
-          <SegmentedTabs
+          <SegmentedControl
             label="Trajectory presentation"
             size="compact"
             value={viewMode}
-            onChange={setViewMode}
+            onValueChange={(next) => setViewMode(next as "graph" | "spine")}
             options={[
-              { value: "graph", label: "Graph" },
-              { value: "spine", label: "Causal Spine" },
+              { id: "graph", label: "Graph" },
+              { id: "spine", label: "Causal Spine" },
             ]}
           />
         </div>

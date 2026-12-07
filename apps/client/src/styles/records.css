@@ -1,9 +1,9 @@
 /*
  * Sourdough Board Client — Full-Screen 2-Column Record Pages & Creation Flows
- * Built strictly on @openboa/yogurt SSOT tokens inside @layer yg.patterns.
+ * Built strictly on @openboa/yogurt (1.0.0) SSOT tokens inside @layer components.yg-patterns.
  */
 
-@layer yg.patterns {
+@layer components.yg-patterns {
   .sd-record-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 292px;
@@ -84,37 +84,38 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Radio Cards & Catalog Grid (AppConnect, DirectCeo, WorkNew) */
+  /* 2-Column Form Row & Adapter Catalog Grid (AppConnect, DirectCeo, WorkNew) */
   .sd-radio-cards,
   .sd-catalog-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
     gap: 8px;
   }
-  .sd-radio-card,
   .sd-catalog-card {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    align-items: flex-start;
+    justify-content: flex-start;
+    block-size: auto;
+    gap: 6px;
     padding: 13px 15px;
-    border: 0;
     border-radius: var(--yg-radius-panel);
     background: var(--yg-z-raised);
     color: var(--yg-text);
     text-align: start;
-    cursor: pointer;
     transition: background-color var(--yg-press) var(--yg-settle);
   }
-  .sd-radio-card:hover,
   .sd-catalog-card:hover {
     background: var(--yg-z-thumb);
   }
-  .sd-radio-card[data-selected="true"] {
-    background: var(--yg-inverse);
-    color: var(--yg-on-inverse);
+  .sd-catalog-card[data-selected="true"] {
+    background: var(--yg-z-thumb);
+    box-shadow: inset 0 0 0 1.5px var(--yg-action);
   }
-  .sd-radio-card[data-selected="true"] .sd-muted-small {
-    color: var(--yg-on-inverse);
-    opacity: 0.76;
+
+  @media (prefers-reduced-motion: reduce) {
+    .sd-catalog-card {
+      transition: none;
+    }
   }
 }

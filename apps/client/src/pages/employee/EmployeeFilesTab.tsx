@@ -1,6 +1,6 @@
-import { EmptyResult, Icon } from "@openboa/yogurt";
+import { Button, CodeBlock, EmptyResult, Icon, List, ListRow } from "@openboa/yogurt";
+import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { RepoFileContent, RepoFileEntry } from "../../api/types";
-import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
 
 export interface EmployeeFilesTabProps {
   agentId: string;
@@ -41,35 +41,35 @@ export function EmployeeFilesTab({
           padding: 8,
           display: "flex",
           flexDirection: "column",
-          gap: 2,
+          gap: 4,
         }}
       >
-        {visibleAgentFiles.map((f) => {
-          const short = f.path.replace(`agents/${agentId}/`, "");
-          return (
-            <button
-              key={f.path}
-              type="button"
-              className="sd-tree-row"
-              data-active={selectedFile?.path === f.path ? "true" : "false"}
-              onClick={() => onSelectFile(f.path)}
-            >
-              <Icon name="folder" />
-              <span className="sd-tree-name">{short}</span>
-            </button>
-          );
-        })}
+        <List label="Employee desk files">
+          {visibleAgentFiles.map((f) => {
+            const short = f.path.replace(`agents/${agentId}/`, "");
+            return (
+              <ListRow
+                key={f.path}
+                title={short}
+                leading={<Icon name="file" size={14} />}
+                current={selectedFile?.path === f.path}
+                onActivate={() => onSelectFile(f.path)}
+              />
+            );
+          })}
+        </List>
         {allAgentFiles.length > visibleAgentFiles.length && (
-          <button
+          <Button
             type="button"
-            className="sd-link-btn"
-            style={{ marginBlockStart: 6, paddingInline: 8 }}
+            emphasis="quiet"
+            size="compact"
+            style={{ marginBlockStart: 4, alignSelf: "flex-start" }}
             onClick={onToggleHidden}
           >
             {showHidden
               ? "Hide .gitkeep"
               : `Show hidden (${allAgentFiles.length - visibleAgentFiles.length})`}
-          </button>
+          </Button>
         )}
       </div>
 
@@ -81,24 +81,23 @@ export function EmployeeFilesTab({
             <div className="sd-section-head">
               <span className="sd-mono sd-muted-small">{selectedFile.path}</span>
               <div className="sd-section-actions">
-                <button type="button" className="sd-mini-btn" onClick={onToggleRaw}>
+                <Button type="button" emphasis="quiet" size="compact" onClick={onToggleRaw}>
                   {rawMarkdown ? "Rendered" : "Raw"}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
-                  className="sd-link-btn"
+                  emphasis="quiet"
+                  size="compact"
                   onClick={() => onOpenRepoFile(selectedFile.path)}
                 >
                   Open in Repository
-                </button>
+                </Button>
               </div>
             </div>
             {rawMarkdown ? (
-              <div className="sd-code-card">
-                <pre className="sd-code-pre">{selectedFile.content}</pre>
-              </div>
+              <CodeBlock code={selectedFile.content} language="markdown" />
             ) : (
-              <MarkdownRenderer content={selectedFile.content} />
+              <MarkdownView content={selectedFile.content} />
             )}
           </>
         ) : (

@@ -716,8 +716,11 @@ describe("Sourdough Board Client v3 production workflows", () => {
     ).length;
     expect(initialReads).toBe(1);
 
-    // Selecting a second file sticks and does not get overridden by the consumed deep link
-    fireEvent.click(screen.getByRole("button", { name: /AGENTS\.md/i }));
+    // Selecting a second file in the Yogurt WAI-ARIA Tree sticks and does not get overridden by the consumed deep link
+    const repoTree = screen.getByRole("tree", { name: "Repository files" });
+    expect(repoTree).toBeInTheDocument();
+    const agentsItem = screen.getByRole("treeitem", { name: /AGENTS\.md/i });
+    fireEvent.click(agentsItem);
     await waitFor(() => {
       expect(screen.getByText("Contents of agents/ceo/AGENTS.md")).toBeInTheDocument();
     });

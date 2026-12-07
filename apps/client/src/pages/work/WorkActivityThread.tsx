@@ -1,5 +1,6 @@
 import type { FormEvent } from "react";
-import { AgentAvatar } from "@openboa/yogurt";
+import { AgentAvatar, Button, TextField } from "@openboa/yogurt";
+import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { AgentItem, WorkEntryItem } from "../../api/types";
 import {
   avatarPropsForAgent,
@@ -7,7 +8,6 @@ import {
   humanActorName,
   normalizeAgentId,
 } from "../../state/format";
-import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
 
 export interface WorkActivityThreadProps {
   entries: WorkEntryItem[];
@@ -58,7 +58,7 @@ export function WorkActivityThread({
                       {formatRelativeNs(entry.created_at_ns)}
                     </span>
                   </div>
-                  <MarkdownRenderer content={entry.body} compact />
+                  <MarkdownView content={entry.body} compact />
                 </div>
               </div>
             );
@@ -67,10 +67,10 @@ export function WorkActivityThread({
       )}
 
       <form className="sd-attention-reply-row" onSubmit={onSubmitComment}>
-        <input
-          type="text"
-          className="sd-native-input"
-          aria-label={hasOpenBoardElicit ? "Answer open question" : "Post work comment"}
+        <TextField
+          label={hasOpenBoardElicit ? "Answer open question" : "Post work comment"}
+          hiddenLabel
+          size="compact"
           placeholder={
             hasOpenBoardElicit
               ? "Answer open question to resume work…"
@@ -79,14 +79,14 @@ export function WorkActivityThread({
           value={commentBody}
           onChange={(e) => onCommentBodyChange(e.target.value)}
         />
-        <button
+        <Button
           type="submit"
-          className="sd-mini-btn"
-          data-tone="inverse"
+          emphasis="filled"
+          size="compact"
           disabled={posting || !commentBody.trim()}
         >
           {hasOpenBoardElicit ? "Answer & resume" : "Post"}
-        </button>
+        </Button>
       </form>
     </section>
   );

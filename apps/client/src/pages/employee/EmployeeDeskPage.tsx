@@ -1,5 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
-import { DisclosureRow, EmptyResult, Notice, Progress } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  DisclosureRow,
+  EmptyResult,
+  Notice,
+  Progress,
+  Select,
+  Status,
+  Tabs,
+  Textarea,
+} from "@openboa/yogurt";
 import type { EmployeeDeskTab, RepoFileContent } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
@@ -14,13 +25,21 @@ import {
   resolveAgentModelProfile,
 } from "../../state/format";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { SegmentedTabs } from "../../ui/SegmentedTabs";
-import { StatusDot } from "../../ui/StatusDot";
 import { ShiftRhythmStrip } from "../../workspaces/company/DeskMiniVisual";
 import { EmployeeAuthorityTab } from "./EmployeeAuthorityTab";
 import { EmployeeCyclesTab } from "./EmployeeCyclesTab";
 import { EmployeeFilesTab } from "./EmployeeFilesTab";
 import { EmployeeOverviewTab } from "./EmployeeOverviewTab";
+
+const STEER_MODE_OPTIONS = [
+  { id: "follow_up", label: "Queue for next cycle" },
+  { id: "interrupt_redirect", label: "Interrupt & redirect" },
+];
+
+const OVERRIDE_MODE_OPTIONS = [
+  { id: "follow_up", label: "Queue for next cycle" },
+  { id: "interrupt_redirect", label: "Interrupt active work" },
+];
 
 function build24hBuckets(shifts: ReadonlyArray<{ started_at_ns: number; status: string }>): number[] {
   const buckets = new Array<number>(20).fill(0);
@@ -251,16 +270,12 @@ export function EmployeeDeskPage({
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
               <div className="sd-section-actions">
                 <h1 className="sd-page-headline">{displayName}</h1>
-                <StatusDot
-                  tone={summary.statusTone}
-                  label={summary.statusLabel}
-                  pulse={summary.statusTone === "brand" || summary.statusTone === "warning"}
-                />
+                <Status tone={summary.statusTone} label={summary.statusLabel} />
                 {badgeLabel && (
-                  <span className="sd-runtime-chip">
+                  <Badge>
                     {badgeLabel}
                     {modelProfile.billingMode === "subscription" ? " · SUB" : ""}
-                  </span>
+                  </Badge>
                 )}
               </div>
               <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
@@ -274,21 +289,22 @@ export function EmployeeDeskPage({
           </div>
 
           <div className="sd-section-actions">
-            <button
+            <Button
               type="button"
-              className="sd-mini-btn"
+              emphasis="quiet"
+              size="compact"
               onClick={() => openCharterAuthority(agent.agent_id)}
             >
               Authority matrix
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="sd-mini-btn"
-              data-tone="inverse"
+              emphasis="filled"
+              size="compact"
               onClick={() => (isCeo ? openDirectCeo() : setTab("direct"))}
             >
               Direct {displayName}
-            </button>
+            </Button>
           </div>
         </div>
 
@@ -327,16 +343,17 @@ export function EmployeeDeskPage({
           </div>
         </div>
 
-        <SegmentedTabs
+        <Tabs
           label="Employee desk sections"
+          presentation="pill"
           value={tab}
-          onChange={setTab}
-          options={[
-            { value: "overview", label: "Overview" },
-            { value: "cycles", label: "Cycles & Traces", count: agentShifts.length },
-            { value: "files", label: "Desk Files", count: visibleAgentFiles.length },
-            { value: "authority", label: "Authority & Spend", count: agentBindings.length },
-            { value: "direct", label: "Direct" },
+          onValueChange={(next) => setTab(next as EmployeeDeskTab)}
+          items={[
+            { id: "overview", label: "Overview" },
+            { id: "cycles", label: "Cycles & Traces", count: agentShifts.length },
+            { id: "files", label: "Desk Files", count: visibleAgentFiles.length },
+            { id: "authority", label: "Authority & Spend", count: agentBindings.length },
+            { id: "direct", label: "Direct" },
           ]}
         />
 
@@ -394,10 +411,10 @@ export function EmployeeDeskPage({
                   tone="neutral"
                   title="Delegate through your Executive Lead"
                   action={
-                    <button
+                    <Button
                       type="button"
-                      className="sd-mini-btn"
-                      data-tone="inverse"
+                      emphasis="filled"
+                      size="compact"
                       onClick={() =>
                         openDirectCeo({
                           contextLabel: `Regarding ${displayName}`,
@@ -406,7 +423,7 @@ export function EmployeeDeskPage({
                       }
                     >
                       Direct Executive Lead
-                    </button>
+                    </Button>
                   }
                 >
                   Normal board direction flows through your Executive Lead so company plans and
@@ -414,34 +431,35 @@ export function EmployeeDeskPage({
                 </Notice>
                 <DisclosureRow label={`Emergency Board override: steer ${displayName} directly`}>
                   <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 10 }}>
-                    <textarea
-                      className="sd-native-textarea"
+                    <Textarea
+                      label={`Direct override instruction for ${displayName}`}
+                      hiddenLabel
                       rows={3}
                       placeholder={`Direct override instruction for ${displayName}…`}
                       value={steerMsg}
                       onChange={(e) => setSteerMsg(e.target.value)}
                     />
                     <div className="sd-section-actions">
-                      <select
-                        aria-label="Delivery mode"
-                        className="sd-filter-select"
+                      <Select
+                        label="Delivery mode"
+                        hiddenLabel
+                        size="compact"
+                        options={OVERRIDE_MODE_OPTIONS}
                         value={steerMode}
-                        onChange={(e) =>
-                          setSteerMode(e.target.value as "follow_up" | "interrupt_redirect")
+                        onValueChange={(next) =>
+                          setSteerMode(next as "follow_up" | "interrupt_redirect")
                         }
-                      >
-                        <option value="follow_up">Queue for next cycle</option>
-                        <option value="interrupt_redirect">Interrupt active work</option>
-                      </select>
-                      <button
+                      />
+                      <Button
                         type="button"
-                        className="sd-mini-btn"
-                        data-tone="danger"
+                        emphasis="filled"
+                        tone="danger"
+                        size="compact"
                         disabled={steering || !steerMsg.trim()}
                         onClick={() => void handleSteer()}
                       >
                         Send override
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 </DisclosureRow>
@@ -449,34 +467,34 @@ export function EmployeeDeskPage({
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <span className="sd-section-title">Direct {displayName}</span>
-                <textarea
-                  className="sd-native-textarea"
+                <Textarea
+                  label={`Directive for ${displayName}`}
+                  hiddenLabel
                   rows={4}
                   placeholder={`Send a priority update or instruction to ${displayName}…`}
                   value={steerMsg}
                   onChange={(e) => setSteerMsg(e.target.value)}
                 />
                 <div className="sd-attention-foot">
-                  <select
-                    aria-label="Delivery mode"
-                    className="sd-filter-select"
+                  <Select
+                    label="Delivery mode"
+                    hiddenLabel
+                    size="compact"
+                    options={STEER_MODE_OPTIONS}
                     value={steerMode}
-                    onChange={(e) =>
-                      setSteerMode(e.target.value as "follow_up" | "interrupt_redirect")
+                    onValueChange={(next) =>
+                      setSteerMode(next as "follow_up" | "interrupt_redirect")
                     }
-                  >
-                    <option value="follow_up">Queue for next cycle</option>
-                    <option value="interrupt_redirect">Interrupt &amp; redirect</option>
-                  </select>
-                  <button
+                  />
+                  <Button
                     type="button"
-                    className="sd-mini-btn"
-                    data-tone="inverse"
+                    emphasis="filled"
+                    size="compact"
                     disabled={steering || !steerMsg.trim()}
                     onClick={() => void handleSteer()}
                   >
                     Send directive
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
@@ -493,7 +511,7 @@ export function EmployeeDeskPage({
           <div className="sd-prop-row">
             <dt>Status</dt>
             <dd>
-              <StatusDot tone={summary.statusTone} label={summary.statusLabel} />
+              <Status tone={summary.statusTone} label={summary.statusLabel} />
             </dd>
           </div>
           <div className="sd-prop-row">

@@ -1,4 +1,4 @@
-import { Yogurt } from "@openboa/yogurt";
+import { Button, ToastViewport, Yogurt } from "@openboa/yogurt";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
 import { FoundingWizard } from "./components/FoundingWizard";
@@ -26,6 +26,7 @@ function RoutedClient() {
     connected,
     activeRoute,
     data,
+    toaster,
     openDirectCeo,
     openWorkNew,
     openConnectApp,
@@ -46,18 +47,18 @@ function RoutedClient() {
       content = <BriefingsWorkspace />;
       fillHeight = true;
       topbarAction = (
-        <button type="button" className="sd-z-chip-btn" onClick={() => openDirectCeo()}>
+        <Button size="compact" emphasis="soft" onClick={() => openDirectCeo()}>
           Direct CEO
-        </button>
+        </Button>
       );
       break;
     case "work":
       content = <WorkWorkspace />;
       fillHeight = true;
       topbarAction = (
-        <button type="button" className="sd-z-chip-btn" onClick={() => openWorkNew()}>
+        <Button size="compact" emphasis="soft" onClick={() => openWorkNew()}>
           New Initiative
-        </button>
+        </Button>
       );
       break;
     case "work_detail":
@@ -88,9 +89,9 @@ function RoutedClient() {
     case "app_view":
       content = <ExternalAppWorkspace />;
       topbarAction = (
-        <button type="button" className="sd-z-chip-btn" onClick={openConnectApp}>
+        <Button size="compact" emphasis="soft" onClick={openConnectApp}>
           Connect app
-        </button>
+        </Button>
       );
       break;
     case "app_connect":
@@ -113,7 +114,7 @@ function RoutedClient() {
   }
 
   return (
-    <Yogurt appearance={appearance} material="neutral">
+    <Yogurt appearance={appearance} material="neutral" density="compact">
       {!connected ? (
         <ConnectionScreen />
       ) : needsFounding ? (
@@ -123,6 +124,7 @@ function RoutedClient() {
           {content}
         </AppShell>
       )}
+      <ToastViewport toaster={toaster} label="Notifications" />
     </Yogurt>
   );
 }

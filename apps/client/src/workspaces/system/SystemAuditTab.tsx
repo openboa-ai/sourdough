@@ -1,9 +1,13 @@
 import { Fragment, useMemo, useState } from "react";
-import { EmptyResult, Icon } from "@openboa/yogurt";
+import {
+  Button,
+  EmptyResult,
+  SearchField,
+  SegmentedControl,
+  Status,
+} from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
-import { SegmentedTabs } from "../../ui/SegmentedTabs";
-import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemAuditTab() {
   const { data, loadMoreAudit, openShiftTrace } = useCompany();
@@ -28,28 +32,28 @@ export function SystemAuditTab() {
   return (
     <div className="sd-system-wide">
       <div className="sd-section-head">
-        <SegmentedTabs
+        <SegmentedControl
           label="Outcome filter"
           size="compact"
           value={auditOutcome}
-          onChange={setAuditOutcome}
+          onValueChange={(next) =>
+            setAuditOutcome(next as "all" | "denied" | "allowed" | "error")
+          }
           options={[
-            { value: "all", label: "All", count: data.auditEntries.length },
-            { value: "denied", label: "Denied" },
-            { value: "allowed", label: "Allowed" },
-            { value: "error", label: "Error" },
+            { id: "all", label: "All", count: data.auditEntries.length },
+            { id: "denied", label: "Denied" },
+            { id: "allowed", label: "Allowed" },
+            { id: "error", label: "Error" },
           ]}
         />
-        <label className="sd-search-inline">
-          <Icon name="search" />
-          <input
-            type="search"
-            aria-label="Search audit log"
-            placeholder="Filter actor, action, resource…"
-            value={auditQuery}
-            onChange={(e) => setAuditQuery(e.target.value)}
-          />
-        </label>
+        <SearchField
+          label="Search audit log"
+          hiddenLabel
+          size="compact"
+          placeholder="Filter actor, action, resource…"
+          value={auditQuery}
+          onValueChange={setAuditQuery}
+        />
       </div>
 
       {filteredAudit.length === 0 ? (
@@ -81,7 +85,7 @@ export function SystemAuditTab() {
                         <td className="sd-mono">{e.action}</td>
                         <td className="sd-mono sd-muted-small">{e.resource}</td>
                         <td data-align="right">
-                          <StatusDot
+                          <Status
                             tone={
                               e.outcome === "allowed"
                                 ? "success"
@@ -113,20 +117,22 @@ export function SystemAuditTab() {
                                 <>
                                   <dt>Work cycle</dt>
                                   <dd>
-                                    <button
+                                    <Button
                                       type="button"
-                                      className="sd-link-btn sd-mono"
+                                      emphasis="quiet"
+                                      size="compact"
+                                      className="sd-mono"
                                       onClick={() => openShiftTrace(String(e.metadata!.shift_id))}
                                     >
                                       {String(e.metadata.shift_id)} →
-                                    </button>
+                                    </Button>
                                   </dd>
                                 </>
                               )}
                               {e.metadata && Object.keys(e.metadata).length > 0 && (
                                 <>
                                   <dt>Metadata</dt>
-                                  <dd className="sd-mono" style={{ whiteSpace: "pre-wrap", fontSize: 11.5 }}>
+                                  <dd className="sd-mono" style={{ whiteSpace: "pre-wrap", fontSize: 12 }}>
                                     {JSON.stringify(e.metadata, null, 2)}
                                   </dd>
                                 </>
@@ -143,13 +149,14 @@ export function SystemAuditTab() {
           </div>
           {data.auditNextCursor && (
             <div>
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => void loadMoreAudit()}
               >
                 Load older audit records
-              </button>
+              </Button>
             </div>
           )}
         </>

@@ -1,8 +1,20 @@
 import { useMemo, useState } from "react";
-import { EmptyResult } from "@openboa/yogurt";
+import {
+  Button,
+  EmptyResult,
+  Select,
+  Status,
+  TextField,
+  Textarea,
+} from "@openboa/yogurt";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
 import { useCompany } from "../state/companyStore";
-import { StatusDot } from "../ui/StatusDot";
+
+const EDIT_ENV_OPTIONS = [
+  { id: "sandbox", label: "Sandbox" },
+  { id: "test", label: "Test / staging" },
+  { id: "live", label: "Live production" },
+];
 
 export function AppSettingsPage({ connectorName }: { connectorName: string }) {
   const { client, data, goBack, refreshAll, pushToast } = useCompany();
@@ -102,88 +114,68 @@ export function AppSettingsPage({ connectorName }: { connectorName: string }) {
           </span>
         </div>
         <div className="sd-section-actions">
-          <StatusDot
+          <Status
             tone={connector.status === "active" ? "success" : "warning"}
             label={connector.status}
           />
-          <button type="button" className="sd-mini-btn" onClick={() => void handleTest()}>
+          <Button type="button" emphasis="quiet" size="compact" onClick={() => void handleTest()}>
             Test
-          </button>
-          <button type="button" className="sd-mini-btn" onClick={() => void handleSync()}>
+          </Button>
+          <Button type="button" emphasis="quiet" size="compact" onClick={() => void handleSync()}>
             Sync
-          </button>
+          </Button>
         </div>
       </div>
 
       <section className="sd-card-block" style={{ gap: 16 }}>
-        <div>
-          <label className="sd-settings-label" htmlFor="edit-conn-env">
-            Environment
-          </label>
-          <select
-            id="edit-conn-env"
-            className="sd-native-select"
-            value={env}
-            onChange={(e) => setEnv(e.target.value as "sandbox" | "test" | "live")}
-            style={{ marginBlockStart: 6 }}
-          >
-            <option value="sandbox">Sandbox</option>
-            <option value="test">Test / staging</option>
-            <option value="live">Live production</option>
-          </select>
-        </div>
+        <Select
+          id="edit-conn-env"
+          label="Environment"
+          options={EDIT_ENV_OPTIONS}
+          value={env}
+          onValueChange={(next) => setEnv(next as "sandbox" | "test" | "live")}
+        />
 
-        <div>
-          <label className="sd-settings-label" htmlFor="edit-conn-secret">
-            Rotate secret key reference (optional)
-          </label>
-          <input
-            id="edit-conn-secret"
-            type="text"
-            className="sd-native-input"
-            placeholder="Leave empty to keep existing secret reference"
-            value={secretRef}
-            onChange={(e) => setSecretRef(e.target.value)}
-            style={{ marginBlockStart: 6 }}
-          />
-        </div>
+        <TextField
+          id="edit-conn-secret"
+          label="Rotate secret key reference (optional)"
+          placeholder="Leave empty to keep existing secret reference"
+          value={secretRef}
+          onChange={(e) => setSecretRef(e.target.value)}
+        />
 
-        <div>
-          <label className="sd-settings-label" htmlFor="edit-conn-json">
-            Configuration patch (JSON)
-          </label>
-          <textarea
-            id="edit-conn-json"
-            className="sd-native-textarea sd-mono"
-            rows={5}
-            value={configJson}
-            onChange={(e) => setConfigJson(e.target.value)}
-            style={{ marginBlockStart: 6 }}
-          />
-        </div>
+        <Textarea
+          id="edit-conn-json"
+          label="Configuration patch (JSON)"
+          className="sd-mono"
+          rows={5}
+          value={configJson}
+          onChange={(e) => setConfigJson(e.target.value)}
+        />
 
         <div className="sd-attention-foot">
-          <button
+          <Button
             type="button"
-            className="sd-mini-btn"
-            data-tone="danger"
+            emphasis="quiet"
+            tone="danger"
+            size="compact"
             onClick={() => setConfirmDelete(true)}
           >
             Remove connector
-          </button>
+          </Button>
           <div className="sd-section-actions">
-            <button type="button" className="sd-mini-btn" onClick={goBack}>
+            <Button type="button" emphasis="quiet" size="compact" onClick={goBack}>
               Cancel
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className="sd-mini-btn"
-              data-tone="brand"
+              emphasis="filled"
+              size="compact"
               disabled={saving}
               onClick={() => void handleSave()}
             >
               {saving ? "Saving…" : "Save changes"}
-            </button>
+            </Button>
           </div>
         </div>
       </section>
