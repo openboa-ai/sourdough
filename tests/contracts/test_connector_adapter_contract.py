@@ -36,6 +36,7 @@ from sourdough.foundation.contracts.connector import (
     ReconcileNotFound,
     ReconcileStillPending,
     ReconcileUnsupported,
+    WebhookParseResult,
 )
 from sourdough.foundation.errors import PreconditionFailedError, UnauthorizedError
 from sourdough.runtime.secrets import EnvSecretStore
@@ -88,6 +89,7 @@ async def test_http_webhook_adapter_presets_key_rotation_replay_and_outbound() -
         ),
         webhook_auth=auth,
     )
+    assert not isinstance(events, WebhookParseResult)
     assert len(events) == 1
     assert events[0].dedupe_key == "msg_123"
     assert events[0].event_type == "financial.settled"
@@ -143,6 +145,7 @@ async def test_http_webhook_adapter_presets_key_rotation_replay_and_outbound() -
         ),
         webhook_auth=plain_auth,
     )
+    assert not isinstance(gh_evs, WebhookParseResult)
     assert gh_evs[0].dedupe_key == "deliv-9"
 
     # Outbound POST propagates Idempotency-Key and maps 503 -> InvokeUnknown.

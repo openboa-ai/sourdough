@@ -67,7 +67,7 @@ class _ReconcilableAdapter:
     def config_schema(self) -> type[BaseModel]:
         return _DummyCfg
 
-    def oauth_config(self) -> OAuthConfig | None:
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None:
         return None
 
     def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]:
@@ -130,7 +130,7 @@ class _ReconcilableAdapter:
         del config, raw_request, webhook_auth
         return ()
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]:
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
         return (ConnectorViewSpec(view_id="summary", title="Job Summary", layout="metrics"),)
 
     async def fetch_view(

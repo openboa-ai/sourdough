@@ -21,8 +21,8 @@ from tests.fakes.events import FakeEventTransport
 from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.company.connectors.http_client import (
-    ConnectorCallPolicyConfig,
     PinnedSsrfHttpClient,
+    SsrfPolicy,
 )
 from sourdough.company.connectors.ingress import (
     WebhookIngressDeps,
@@ -435,7 +435,7 @@ async def test_mcp_sse_inbound_stream_publishes_events_and_rewrites_sandbox_sett
             ids=UuidIdGenerator(),
             pause_guard=rt.pause,
         )
-        policy = ConnectorCallPolicyConfig(
+        policy = SsrfPolicy(
             allowed_hosts=("127.0.0.1",),
             allow_http=True,
             allow_private_ips=True,

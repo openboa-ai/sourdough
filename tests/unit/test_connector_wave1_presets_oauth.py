@@ -17,8 +17,8 @@ from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.company.connectors.auth import SecretStoreAuthContext
 from sourdough.company.connectors.http_client import (
-    ConnectorCallPolicyConfig,
     PinnedSsrfHttpClient,
+    SsrfPolicy,
 )
 from sourdough.company.connectors.oauth_tokens import (
     OAuthTokenManager,
@@ -44,7 +44,9 @@ def _start_mock_oauth_server(state: _MockOAuthState) -> tuple[HTTPServer, str]:
             return
 
         def do_GET(self) -> None:
-            base = f"http://127.0.0.1:{self.server.server_address[1]}"  # type: ignore[attr-defined]
+            addr = self.server.server_address
+            port = int(addr[1]) if isinstance(addr, tuple) else 0
+            base = f"http://127.0.0.1:{port}"
             if self.path == "/mcp/":
                 self.send_response(401)
                 self.send_header(
@@ -254,9 +256,7 @@ async def test_oauth_discovery_and_single_flight_refresh(tmp_path: pathlib.Path)
     srv, base_url = _start_mock_oauth_server(mock_state)
     try:
         http = PinnedSsrfHttpClient(
-            ConnectorCallPolicyConfig(
-                allowed_hosts=("127.0.0.1",), allow_http=True, allow_private_ips=True
-            )
+            SsrfPolicy(allowed_hosts=("127.0.0.1",), allow_http=True, allow_private_ips=True)
         )
         discovered = await discover_oauth_metadata(f"{base_url}/mcp/", http=http)
         assert discovered is not None

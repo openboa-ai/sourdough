@@ -18,11 +18,10 @@ from sourdough.company.handlers.work_models import WorkRecordOutcomeArgs
 from sourdough.company.ledger.service import LedgerLegInput, ManualTransactionInput
 from sourdough.foundation.contracts.execution import (
     ConsolidationFeedbackInput,
-    RepoMountSpec,
-    SandboxPolicy,
     ShiftExecutionInput,
 )
 from sourdough.foundation.contracts.repos import PublishRequest
+from sourdough.foundation.contracts.sandbox import RepoMountSpec, SandboxPolicy
 from sourdough.foundation.errors import PolicyDeniedError, ValidationFailedError
 from sourdough.runtime.repos.local_git import LocalGitRepoStore
 from sourdough.server import build_control_plane

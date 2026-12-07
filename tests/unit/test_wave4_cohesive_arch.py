@@ -187,7 +187,7 @@ class _DummyConnectorAdapter:
     def config_schema(self) -> type[BaseModel]:
         return _DummyAdapterConfig
 
-    def oauth_config(self) -> OAuthConfig:
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig:
         return OAuthConfig(
             authorize_url="https://auth.example.test/authorize",
             token_url="https://auth.example.test/token",
@@ -253,7 +253,7 @@ class _DummyConnectorAdapter:
         del config, raw_request, webhook_auth
         return ()
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]:
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
         return ()
 
     async def fetch_view(

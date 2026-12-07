@@ -228,7 +228,7 @@ class _DemoViewAdapter:
     def config_schema(self) -> type[BaseModel]:
         return _DemoCfg
 
-    def oauth_config(self) -> OAuthConfig | None:
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None:
         return None
 
     async def health_check(
@@ -261,7 +261,7 @@ class _DemoViewAdapter:
     ) -> Sequence[NormalizedInboundEvent]:
         return ()
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]:
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
         return (ConnectorViewSpec(view_id="summary", title="Summary", layout="metrics"),)
 
     async def fetch_view(

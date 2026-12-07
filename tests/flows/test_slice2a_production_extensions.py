@@ -49,7 +49,7 @@ class _DemoOAuthAdapter:
     def config_schema(self) -> type[BaseModel]:
         return _OAuthCfg
 
-    def oauth_config(self) -> OAuthConfig:
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig:
         return OAuthConfig(
             authorize_url="https://auth.example.test/authorize",
             token_url="https://auth.example.test/token",
@@ -84,7 +84,7 @@ class _DemoOAuthAdapter:
         del config, raw_request, webhook_auth
         return ()
 
-    def list_views(self) -> Sequence[Any]:
+    def list_views(self, config: BaseModel | None = None) -> Sequence[Any]:
         return ()
 
     async def fetch_view(
