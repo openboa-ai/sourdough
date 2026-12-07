@@ -13,10 +13,12 @@
     .sd-fleet-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-    .sd-desk-card[data-span="6"],
+    .sd-desk-card[data-span="6"] {
+      grid-column: span 2;
+    }
     .sd-desk-card[data-span="3"],
     .sd-desk-card[data-span="2"] {
-      grid-column: span 2;
+      grid-column: span 1;
     }
     .sd-semi-deck {
       grid-template-columns: minmax(0, 1fr);
@@ -34,6 +36,15 @@
     }
     .sd-dossier-telemetry {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 640px) {
+    .sd-fleet-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .sd-desk-card[data-span="6"] {
+      grid-column: span 1;
     }
   }
 
