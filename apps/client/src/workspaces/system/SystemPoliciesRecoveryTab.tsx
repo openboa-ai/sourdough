@@ -1,8 +1,7 @@
 import { useState } from "react";
-import { EmptyResult } from "@openboa/yogurt";
+import { Badge, Button, EmptyResult, Status } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import { formatNsDateTime, humanActorName } from "../../state/format";
-import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemPoliciesRecoveryTab() {
   const { client, data, refreshAll, pushToast } = useCompany();
@@ -59,9 +58,9 @@ export function SystemPoliciesRecoveryTab() {
                 ) : (
                   (p.statements ?? []).map((st) => (
                     <div key={st.statement_id} className="sd-policy-rule-row">
-                      <span className="sd-effect-pill" data-effect={st.effect}>
+                      <Badge tone={st.effect === "allow" ? "success" : "danger"}>
                         {st.effect}
-                      </span>
+                      </Badge>
                       <span className="sd-mono">{st.action_pattern}</span>
                       <span className="sd-muted-small">on</span>
                       <span className="sd-mono">{st.resource_pattern}</span>
@@ -110,7 +109,7 @@ export function SystemPoliciesRecoveryTab() {
                     <td className="sd-tabular">{it.attempt_count}</td>
                     <td className="sd-tabular">{formatNsDateTime(it.updated_at_ns)}</td>
                     <td>
-                      <StatusDot
+                      <Status
                         tone={
                           it.state === "dead_letter"
                             ? "danger"
@@ -126,23 +125,25 @@ export function SystemPoliciesRecoveryTab() {
                     <td data-align="right">
                       {(it.state === "dead_letter" || it.state === "queued") && (
                         <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
-                          <button
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
+                            emphasis="quiet"
+                            size="compact"
                             disabled={busyInboxId === it.item_id}
                             onClick={() => void handleInboxOp(it.item_id, "retry")}
                           >
                             Retry
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
-                            data-tone="danger"
+                            emphasis="quiet"
+                            tone="danger"
+                            size="compact"
                             disabled={busyInboxId === it.item_id}
                             onClick={() => void handleInboxOp(it.item_id, "cancel")}
                           >
                             Cancel
-                          </button>
+                          </Button>
                         </div>
                       )}
                     </td>

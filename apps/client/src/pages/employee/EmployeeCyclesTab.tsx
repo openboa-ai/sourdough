@@ -1,7 +1,6 @@
-import { EmptyResult } from "@openboa/yogurt";
+import { EmptyResult, Status } from "@openboa/yogurt";
 import type { ShiftItem, UsageRecordItem } from "../../api/types";
 import { formatCompactTokens, formatNsDateTime, humanShiftStatus } from "../../state/format";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface EmployeeCyclesTabProps {
   agentId: string;
@@ -58,7 +57,7 @@ export function EmployeeCyclesTab({
                   {totalTok > 0 ? formatCompactTokens(totalTok) : "—"}
                 </td>
                 <td data-align="right">
-                  <StatusDot tone={st.tone} label={st.label} />
+                  <Status tone={st.tone} label={st.label} />
                 </td>
               </tr>
             );

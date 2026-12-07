@@ -1,9 +1,18 @@
 import { useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { Badge, Button, Divider, Icon, Popover, ProjectMark, Stack, Text } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  Divider,
+  Icon,
+  IconButton,
+  Popover,
+  ProjectMark,
+  Stack,
+  Text,
+} from "@openboa/yogurt";
 import { startDesktopWindowDrag } from "../../api/desktopBridge";
 import type { SavedCompanyEntry, WorkspaceId } from "../../api/types";
-import { LivePulseIsland } from "../../ui/LivePulseIsland";
-import { NavGlyph } from "./NavGlyph";
+import { ShellTelemetryIsland } from "./ShellTelemetryIsland";
 
 interface ShellTopbarProps {
   isDesktop: boolean;
@@ -76,20 +85,26 @@ export function ShellTopbar({
       <div className="sd-topbar-left">
         {isFullscreen ? (
           <nav className="sd-breadcrumb-nav" aria-label="Breadcrumb">
-            <button
-              type="button"
+            <Button
+              size="compact"
+              emphasis="quiet"
               className="sd-back-btn"
               onClick={onGoBack}
               aria-label="Go back"
             >
-              <Icon name="back" />
+              <Icon name="back" size={14} />
               <span>Back</span>
-            </button>
+            </Button>
             <ol className="sd-breadcrumb-list">
               <li>
-                <button type="button" className="sd-breadcrumb-parent" onClick={onGoBack}>
+                <Button
+                  size="compact"
+                  emphasis="quiet"
+                  className="sd-breadcrumb-parent"
+                  onClick={onGoBack}
+                >
                   {parentBreadcrumbLabel}
-                </button>
+                </Button>
               </li>
               <li aria-hidden="true" className="sd-breadcrumb-sep">
                 /
@@ -101,16 +116,16 @@ export function ShellTopbar({
           </nav>
         ) : (
           <>
-            <button
-              type="button"
+            <IconButton
+              icon="panel"
+              size="compact"
+              emphasis="quiet"
               className="sd-rail-toggle"
-              aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+              label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
               aria-expanded={!sidebarCollapsed}
               title={sidebarCollapsed ? "Expand sidebar (⌘\\)" : "Collapse sidebar (⌘\\)"}
               onClick={onToggleSidebar}
-            >
-              <NavGlyph kind="sidebar" />
-            </button>
+            />
 
             <Popover
               label="Sourdough workspace"
@@ -119,10 +134,15 @@ export function ShellTopbar({
               open={companySwitcherOpen}
               onOpenChange={setCompanySwitcherOpen}
               trigger={
-                <button type="button" className="sd-brand-trigger" aria-label="Sourdough">
+                <Button
+                  size="compact"
+                  emphasis="quiet"
+                  className="sd-brand-trigger"
+                  aria-label="Sourdough"
+                >
                   <ProjectMark project="sourdough" size={18} label="" />
                   <span className="sd-brand-name">Sourdough</span>
-                </button>
+                </Button>
               }
             >
               <div className="sd-popover-body">
@@ -196,8 +216,9 @@ export function ShellTopbar({
 
       <div className="sd-topbar-right">
         {!isFullscreen && decisionCount > 0 && workspace !== "briefings" && (
-          <button
-            type="button"
+          <Button
+            size="compact"
+            emphasis="soft"
             className="sd-board-signoff-pill"
             aria-label={`Board sign-off: ${topBoardDecisionLabel ?? `${decisionCount} pending`}`}
             onClick={onOpenDecisions}
@@ -208,31 +229,29 @@ export function ShellTopbar({
                 ? topBoardDecisionLabel
                 : `${decisionCount} Board sign-offs`}
             </span>
-            <span className="sd-board-signoff-arrow" aria-hidden="true">
-              ↗
-            </span>
-          </button>
+            <Icon name="arrow-up-right" size={14} />
+          </Button>
         )}
         {topbarAction}
-        {!isFullscreen && <LivePulseIsland />}
-        <button
-          type="button"
-          className="sd-top-util"
-          data-danger={!isPaused ? "true" : "false"}
-          data-active={isPaused ? "true" : "false"}
+        {!isFullscreen && <ShellTelemetryIsland />}
+        <Button
+          size="compact"
+          emphasis={isPaused ? "filled" : "quiet"}
+          tone={isPaused ? "brand" : "danger"}
           disabled={isOffline}
           onClick={onOpenPauseDialog}
         >
           {isPaused ? "Resume" : "Pause"}
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button
+          size="compact"
+          emphasis="soft"
           className="sd-kbd-pill"
           aria-label="Open command palette"
           onClick={onOpenPalette}
         >
           <span>⌘K</span>
-        </button>
+        </Button>
       </div>
     </header>
   );

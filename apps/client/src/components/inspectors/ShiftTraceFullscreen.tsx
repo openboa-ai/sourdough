@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
-import { EmptyResult, Notice, Progress } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  CodeBlock,
+  EmptyResult,
+  List,
+  ListRow,
+  Notice,
+  Progress,
+  Status,
+  Tabs,
+} from "@openboa/yogurt";
+import { DiffViewer } from "@openboa/yogurt/agent-kit";
 import type { ShiftTranscript } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
@@ -11,10 +23,7 @@ import {
   humanShiftStatus,
   normalizeAgentId,
 } from "../../state/format";
-import { DiffViewer } from "../../ui/DiffViewer";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { SegmentedTabs } from "../../ui/SegmentedTabs";
-import { StatusDot } from "../../ui/StatusDot";
 
 interface SpanRow {
   id: string;
@@ -104,7 +113,6 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
         });
       });
     }
-    // Always include session_entries so timestamped runtime events are never discarded
     transcript.session_entries.forEach((s, idx) => {
       const flagged = s.kind.includes("fail") || s.kind.includes("error");
       list.push({
@@ -177,47 +185,47 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
             size={44}
             state={transcript.shift.status === "running" ? "working" : "ready"}
           />
-          <div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
             <div className="sd-section-actions">
-              <h1 className="sd-md-h1" style={{ margin: 0 }}>
+              <h1 className="sd-page-headline" style={{ margin: 0 }}>
                 {actorName} · Flight Recorder
               </h1>
-              <StatusDot
-                tone={st.tone}
-                label={st.label}
-                pulse={transcript.shift.status === "running"}
-              />
-              {receipt?.no_op && <span className="sd-runtime-chip">NO_OP</span>}
+              <Status tone={st.tone} pulse={transcript.shift.status === "running"}>
+                {st.label}
+              </Status>
+              {receipt?.no_op && (
+                <Badge tone="neutral" dot={false}>
+                  NO_OP
+                </Badge>
+              )}
               {transcript.shift.repo_before_sha && transcript.shift.repo_after_sha && (
-                <span className="sd-runtime-chip">
+                <Badge tone="neutral" dot={false}>
                   {transcript.shift.repo_before_sha.slice(0, 7)} →{" "}
                   {transcript.shift.repo_after_sha.slice(0, 7)}
-                </span>
+                </Badge>
               )}
             </div>
-            <span className="sd-muted-small sd-tabular">
+            <div className="sd-muted-small sd-tabular">
               Started {formatNsDateTime(transcript.shift.started_at_ns)}
               {transcript.shift.finished_at_ns
                 ? ` · Finished ${formatNsDateTime(transcript.shift.finished_at_ns)}`
                 : " · In progress"}
               {receipt ? ` · ${receipt.session_scope}` : ""}
-            </span>
+            </div>
           </div>
         </div>
 
-        <button
-          type="button"
-          className="sd-mini-btn"
-          onClick={() => openEmployeeDesk(agentId)}
-        >
+        <Button size="compact" emphasis="soft" onClick={() => openEmployeeDesk(agentId)}>
           Open {actorName}&apos;s desk
-        </button>
+        </Button>
       </div>
 
       {receipt?.outcome_summary && (
         <div className="sd-card-block" style={{ padding: "12px 16px" }}>
           <span className="sd-section-title">Cycle outcome summary</span>
-          <p className="sd-md-para">{receipt.outcome_summary}</p>
+          <p className="sd-muted-small" style={{ margin: "6px 0 0", color: "var(--yg-text)" }}>
+            {receipt.outcome_summary}
+          </p>
         </div>
       )}
 
@@ -261,23 +269,22 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
         </div>
       </div>
 
-      {/* 2-Column Borderless Trace Explorer (-Z Span List | +Z Inspector) */}
       <section style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <div>
-          <SegmentedTabs
+          <Tabs
             label="Span filter"
-            size="compact"
+            presentation="pill"
             value={spanFilter}
-            onChange={setSpanFilter}
-            options={[
-              { value: "all", label: "All steps", count: spans.length },
+            onValueChange={(next) => setSpanFilter(next as "all" | "mutating" | "flagged")}
+            items={[
+              { id: "all", label: "All steps", count: spans.length },
               {
-                value: "mutating",
+                id: "mutating",
                 label: "Mutating",
                 count: spans.filter((s) => s.mutating).length,
               },
               {
-                value: "flagged",
+                id: "flagged",
                 label: "Flagged",
                 count: spans.filter((s) => s.flagged).length,
               },
@@ -298,30 +305,27 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                 padding: 8,
                 maxBlockSize: 380,
                 overflowY: "auto",
-                display: "flex",
-                flexDirection: "column",
-                gap: 2,
               }}
             >
-              {filteredSpans.map((sp) => (
-                <button
-                  key={sp.id}
-                  type="button"
-                  className="sd-inbox-item"
-                  data-selected={activeSpan?.id === sp.id ? "true" : "false"}
-                  onClick={() => setSelectedSpanId(sp.id)}
-                >
-                  <div className="sd-inbox-item-top">
-                    <StatusDot
-                      tone={sp.flagged ? "danger" : sp.mutating ? "brand" : "success"}
-                      label={sp.outcome}
-                    />
-                    <span className="sd-mono sd-muted-small">{sp.time}</span>
-                  </div>
-                  <span className="sd-inbox-item-title sd-mono">{sp.title}</span>
-                  <span className="sd-inbox-item-sub sd-mono">{sp.resource}</span>
-                </button>
-              ))}
+              <List label="Execution spans">
+                {filteredSpans.map((sp) => (
+                  <ListRow
+                    key={sp.id}
+                    title={sp.title}
+                    description={sp.resource}
+                    current={activeSpan?.id === sp.id}
+                    leading={
+                      <Status
+                        tone={sp.flagged ? "danger" : sp.mutating ? "brand" : "success"}
+                        dotOnly
+                        label={sp.outcome}
+                      />
+                    }
+                    trailing={<span className="sd-mono sd-muted-small">{sp.time}</span>}
+                    onActivate={() => setSelectedSpanId(sp.id)}
+                  />
+                ))}
+              </List>
             </div>
 
             <div className="sd-card-block" style={{ minWidth: 0 }}>
@@ -329,10 +333,9 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div className="sd-attention-top">
                     <span className="sd-label sd-mono">{activeSpan.title}</span>
-                    <StatusDot
-                      tone={activeSpan.flagged ? "danger" : "success"}
-                      label={activeSpan.outcome}
-                    />
+                    <Status tone={activeSpan.flagged ? "danger" : "success"}>
+                      {activeSpan.outcome}
+                    </Status>
                   </div>
                   <dl className="sd-impact-dl">
                     <dt>Resource</dt>
@@ -340,11 +343,10 @@ export function ShiftTraceFullscreen({ shiftId }: { shiftId: string }) {
                     <dt>Mutating</dt>
                     <dd>{activeSpan.mutating ? "Yes" : "Read-only"}</dd>
                   </dl>
-                  <div className="sd-code-card">
-                    <pre className="sd-code-pre">
-                      {JSON.stringify(activeSpan.payload, null, 2)}
-                    </pre>
-                  </div>
+                  <CodeBlock
+                    language="json"
+                    code={JSON.stringify(activeSpan.payload, null, 2)}
+                  />
                 </div>
               ) : null}
             </div>

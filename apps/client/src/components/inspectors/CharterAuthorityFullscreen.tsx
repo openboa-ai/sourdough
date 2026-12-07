@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { AgentAvatar, EmptyResult } from "@openboa/yogurt";
+import { Button, EmptyResult, Progress, Status, Tabs } from "@openboa/yogurt";
+import { AgentAvatar, extractMarkdownToc, MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { RepoFileContent } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import {
@@ -11,10 +12,6 @@ import {
   formatMinorAmount,
   normalizeAgentId,
 } from "../../state/format";
-import { extractMarkdownToc, MarkdownRenderer } from "../../ui/MarkdownRenderer";
-import { ShareBar } from "../../ui/MiniBar";
-import { SegmentedTabs } from "../../ui/SegmentedTabs";
-import { StatusDot } from "../../ui/StatusDot";
 
 export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?: string }) {
   const { client, data, openDirectCeo, openEmployeeDesk } = useCompany();
@@ -53,29 +50,26 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
   return (
     <div className="sd-stage-inner">
       <div className="sd-section-head">
-        <SegmentedTabs
+        <Tabs
           label="Charter and authority views"
+          presentation="pill"
           value={tab}
-          onChange={setTab}
-          options={[
-            { value: "charter", label: "Company Charter" },
-            { value: "matrix", label: "Authority Matrix", count: activeAgents.length },
+          onValueChange={(next) => setTab(next as "charter" | "matrix")}
+          items={[
+            { id: "charter", label: "Company Charter" },
+            { id: "matrix", label: "Authority Matrix", count: activeAgents.length },
           ]}
         />
         <div className="sd-section-actions">
           {tab === "charter" && charter && (
-            <button
-              type="button"
-              className="sd-mini-btn"
-              onClick={() => setCharterRaw((v) => !v)}
-            >
+            <Button size="compact" emphasis="soft" onClick={() => setCharterRaw((v) => !v)}>
               {charterRaw ? "Rendered" : "Raw"}
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
-            className="sd-mini-btn"
-            data-tone="brand"
+          <Button
+            size="compact"
+            emphasis="filled"
+            tone="brand"
             onClick={() =>
               openDirectCeo({
                 contextLabel: "Charter Amendment Proposal",
@@ -86,7 +80,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
             }
           >
             Propose Charter amendment
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -96,7 +90,7 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
             <pre className="sd-code-pre">{charter.content}</pre>
           ) : (
             <div className="sd-repo-doc-grid" data-toc={toc.length > 1 ? "true" : "false"}>
-              <MarkdownRenderer content={charter.content} />
+              <MarkdownView content={charter.content} />
               {toc.length > 1 && (
                 <nav className="sd-doc-toc" aria-label="Charter outline">
                   <span className="sd-doc-toc-title">On this page</span>
@@ -169,17 +163,14 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                         </div>
                       </td>
                       <td>
-                        <StatusDot
-                          tone={
-                            ag.status === "retired" || paused ? "neutral" : "success"
-                          }
-                          label={ag.status === "retired" ? "Retired" : paused ? "Paused" : "Active"}
-                        />
+                        <Status tone={ag.status === "retired" || paused ? "neutral" : "success"}>
+                          {ag.status === "retired" ? "Retired" : paused ? "Paused" : "Active"}
+                        </Status>
                       </td>
                       <td className="sd-tabular">{bindings.length} policy binding(s)</td>
                       <td className="sd-tabular">{formatCompactTokens(tokens)}</td>
                       <td>
-                        <ShareBar pct={pct} tone="brand" label={`${pct}%`} />
+                        <Progress label={`${agentDisplayName(ag)} token share`} value={pct} max={100} />
                       </td>
                       <td className="sd-tabular" data-align="right">
                         {formatMinorAmount(spendMinor, "USD", 6)}
@@ -192,13 +183,13 @@ export function CharterAuthorityFullscreen({ initialAgentId }: { initialAgentId?
                             <span className="sd-section-title">
                               Effective policy statements for {agentDisplayName(ag)}
                             </span>
-                            <button
-                              type="button"
-                              className="sd-mini-btn"
+                            <Button
+                              size="compact"
+                              emphasis="soft"
                               onClick={() => openEmployeeDesk(ag.agent_id, "authority")}
                             >
                               Open Employee Desk
-                            </button>
+                            </Button>
                           </div>
                           {bindings.length === 0 ? (
                             <span className="sd-muted-small">

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Button, Checkbox, TextField } from "@openboa/yogurt";
 import type { RepoFileContent, ShiftTranscript } from "../../api/types";
 import { useCompany } from "../../state/companyStore";
 import { extractWorkBranch, formatRelativeNs } from "../../state/format";
@@ -249,10 +250,11 @@ export function SemiDetailDock({
             const isPeer = peerSet.has(vp.agentId);
             const relation = isSelected ? "selected" : isPeer ? "peer" : "dimmed";
             return (
-              <button
+              <Button
                 key={vp.agentId}
                 type="button"
                 role="tab"
+                emphasis="quiet"
                 aria-selected={isSelected}
                 className="sd-peer-chip"
                 data-relation={relation}
@@ -272,7 +274,7 @@ export function SemiDetailDock({
                     {vp.statusBadge}
                   </span>
                 </div>
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -310,15 +312,17 @@ export function SemiDetailDock({
                 const shortName = f.path.replace(`agents/${selected.agentId}/`, "");
                 const active = selectedFilePath === f.path;
                 return (
-                  <button
+                  <Button
                     key={f.path}
                     type="button"
+                    emphasis="quiet"
+                    size="compact"
                     className="sd-semi-file-pill"
                     data-active={active ? "true" : "false"}
                     onClick={() => setSelectedFilePath(active ? null : f.path)}
                   >
                     <span className="sd-mono">{shortName}</span>
-                  </button>
+                  </Button>
                 );
               })}
               {selected.deskFiles.length === 0 && (
@@ -330,13 +334,14 @@ export function SemiDetailDock({
               <div className="sd-carved-well sd-file-preview-well">
                 <div className="sd-file-preview-head">
                   <span className="sd-mono">{selectedFilePath}</span>
-                  <button
+                  <Button
                     type="button"
-                    className="sd-link-btn"
+                    emphasis="quiet"
+                    size="compact"
                     onClick={() => openRepoFile(selectedFilePath)}
                   >
                     Open in Repo ↗
-                  </button>
+                  </Button>
                 </div>
                 <pre className="sd-file-preview-code sd-mono">
                   {loadingFile
@@ -355,14 +360,16 @@ export function SemiDetailDock({
           <div className="sd-semi-zone-head">
             <span className="sd-vis-subcap">ACTIVE WORK</span>
             {selected.escalatedToBoard && (
-              <button
+              <Button
                 type="button"
+                emphasis="quiet"
+                size="compact"
                 className="sd-signal-link"
                 onClick={onOpenBoardSignOff}
               >
                 <span className="sd-signal-pip" aria-hidden="true" />
                 <span>Board sign-off ↗</span>
-              </button>
+              </Button>
             )}
           </div>
 
@@ -398,22 +405,24 @@ export function SemiDetailDock({
 
           <div className="sd-semi-work-actions">
             {selected.activeWork && (
-              <button
+              <Button
                 type="button"
-                className="sd-z-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => openWorkDetail(selected.activeWork!.work_id)}
               >
                 Open work
-              </button>
+              </Button>
             )}
             {selected.activeWork && workBranch && (
-              <button
+              <Button
                 type="button"
-                className="sd-z-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => openDiffReview(selected.activeWork!.work_id)}
               >
                 Review diff
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -433,15 +442,17 @@ export function SemiDetailDock({
               <div className="sd-semi-id-role">{selected.role}</div>
               <div className="sd-mono sd-semi-id-model">{selected.modelFull}</div>
             </div>
-            <button
+            <Button
               type="button"
+              emphasis="quiet"
+              size="compact"
               className="sd-semi-close"
               aria-label="Close semi-detail"
               title="Close (Esc)"
               onClick={() => onSelect(null)}
             >
               Esc
-            </button>
+            </Button>
           </div>
 
           {selected.relayPeers.length > 0 && (
@@ -449,16 +460,18 @@ export function SemiDetailDock({
               <span className="sd-vis-subcap">LINKED PEERS</span>
               <div className="sd-semi-peer-pills">
                 {selected.relayPeers.map((p) => (
-                  <button
+                  <Button
                     key={p.id}
                     type="button"
+                    emphasis="quiet"
+                    size="compact"
                     className="sd-semi-file-pill"
                     onClick={() => onSelect(p.id)}
                   >
                     <span>
                       {p.direction === "out" ? "→" : p.direction === "in" ? "←" : "↔"} {p.name}
                     </span>
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>
@@ -467,20 +480,17 @@ export function SemiDetailDock({
           {/* Governance-safe direct steer */}
           <form className="sd-semi-steer" onSubmit={(e) => void handleSteerSubmit(e)}>
             {!selected.isCeo && (
-              <label className="sd-override-toggle">
-                <input
-                  type="checkbox"
-                  checked={overrideUnlocked}
-                  onChange={(e) => setOverrideUnlocked(e.target.checked)}
-                />
-                <span>Emergency Board override (bypass CEO chain)</span>
-              </label>
+              <Checkbox
+                label="Emergency Board override (bypass CEO chain)"
+                checked={overrideUnlocked}
+                onCheckedChange={(v) => setOverrideUnlocked(v === true)}
+              />
             )}
             <div className="sd-semi-steer-row">
-              <input
-                type="text"
-                className="sd-recessed-input"
-                aria-label={`Queue follow-up for ${selected.name}`}
+              <TextField
+                label={`Queue follow-up for ${selected.name}`}
+                hiddenLabel
+                size="compact"
                 placeholder={
                   selected.isCeo || overrideUnlocked
                     ? `Send follow-up to ${selected.name}…`
@@ -490,9 +500,10 @@ export function SemiDetailDock({
                 value={steerDraft}
                 onChange={(e) => setSteerDraft(e.target.value)}
               />
-              <button
+              <Button
                 type="submit"
-                className="sd-z-btn"
+                emphasis="quiet"
+                size="compact"
                 disabled={
                   sendingSteer ||
                   !steerDraft.trim() ||
@@ -500,18 +511,19 @@ export function SemiDetailDock({
                 }
               >
                 Send
-              </button>
+              </Button>
             </div>
           </form>
 
           <div className="sd-semi-id-foot">
-            <button
+            <Button
               type="button"
-              className="sd-z-btn sd-z-btn-primary"
+              emphasis="filled"
+              size="compact"
               onClick={() => onOpenDesk(selected.agentId)}
             >
               Open Desk ↗
-            </button>
+            </Button>
           </div>
         </div>
       </section>

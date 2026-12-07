@@ -1,7 +1,5 @@
-import { Progress } from "@openboa/yogurt";
-import { formatCompactTokens, formatMinorAmount, splitMinorAmount } from "../../state/format";
-import { ComparisonBar } from "../../ui/MiniBar";
-import { RollingNumber } from "../../ui/RollingNumber";
+import { MetricValue, Progress } from "@openboa/yogurt";
+import { formatCompactTokens, formatMinorAmount } from "../../state/format";
 
 function HeroAmount({
   minor,
@@ -12,11 +10,17 @@ function HeroAmount({
   currency?: string;
   exponent?: number;
 }) {
-  const parts = splitMinorAmount(minor, currency, exponent);
+  const scale = 10 ** Math.max(0, Math.min(9, exponent));
+  const major = minor / scale;
   return (
     <div className="sd-hero-amount">
-      <span className="sd-amount-currency">{parts.currency}</span>
-      <RollingNumber value={`${parts.whole}${parts.decimals}`} splitDecimals />
+      <MetricValue
+        value={major}
+        currency={currency}
+        splitDecimals
+        minimumFractionDigits={2}
+        maximumFractionDigits={Math.min(4, Math.max(2, exponent))}
+      />
     </div>
   );
 }
@@ -121,11 +125,23 @@ export function FinanceHeroRow({
         {primaryPnl ? (
           <>
             <HeroAmount minor={primaryPnl.net_income_minor} currency={primaryPnl.currency} />
-            <ComparisonBar
-              positiveMinor={primaryPnl.revenue_minor}
-              negativeMinor={primaryPnl.expense_minor}
-              positiveLabel={`Rev ${formatMinorAmount(primaryPnl.revenue_minor, primaryPnl.currency, 6)}`}
-              negativeLabel={`Exp ${formatMinorAmount(primaryPnl.expense_minor, primaryPnl.currency, 6)}`}
+            <Progress
+              label="Revenue vs expense"
+              presentation="comparison"
+              items={[
+                {
+                  id: "rev",
+                  label: `Rev ${formatMinorAmount(primaryPnl.revenue_minor, primaryPnl.currency, 6)}`,
+                  value: Math.max(0, primaryPnl.revenue_minor),
+                  tone: "success",
+                },
+                {
+                  id: "exp",
+                  label: `Exp ${formatMinorAmount(primaryPnl.expense_minor, primaryPnl.currency, 6)}`,
+                  value: Math.max(0, primaryPnl.expense_minor),
+                  tone: "warning",
+                },
+              ]}
             />
           </>
         ) : (
@@ -151,7 +167,7 @@ export function FinanceHeroRow({
       <div className="sd-finance-hero-cell">
         <span className="sd-kpi-label">Cache Efficiency &amp; Peak Context</span>
         <span className="sd-hero-amount sd-tabular">
-          <RollingNumber value={`${cacheHitPct}%`} />
+          <MetricValue value={`${cacheHitPct}%`} />
         </span>
         <div className="sd-seg-compact" style={{ marginBlock: 2 }}>
           <Progress
@@ -163,8 +179,7 @@ export function FinanceHeroRow({
           />
         </div>
         <span className="sd-muted-small sd-tabular">
-          {formatCompactTokens(totalCachedTokens)} cached · peak{" "}
-          {formatCompactTokens(maxPeakContext)} tok
+          {formatCompactTokens(totalCachedTokens)} cached · peak {formatCompactTokens(maxPeakContext)}
         </span>
       </div>
     </section>

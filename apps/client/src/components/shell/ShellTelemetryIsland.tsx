@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useCompany } from "../state/companyStore";
+import { useEffect, useMemo, useState } from "react";
+import { Button, List, ListRow, Status } from "@openboa/yogurt";
+import { ActivityIsland } from "@openboa/yogurt/agent-kit";
+import { useCompany } from "../../state/companyStore";
 import {
   formatNsTime,
   formatRelativeNs,
   humanActorName,
   normalizeAgentId,
-} from "../state/format";
-import { deriveAvatarStateForAgent } from "../state/graph";
-import { AgentGlyph } from "./AgentGlyph";
-import { StatusDot } from "./StatusDot";
+} from "../../state/format";
+import { deriveAvatarStateForAgent } from "../../state/graph";
+import { AgentGlyph } from "../../ui/AgentGlyph";
 
 interface UnifiedPulseItem {
   id: string;
@@ -31,7 +32,7 @@ function formatTMinus(targetNs: number | null | undefined, nowMs: number): strin
   const m = Math.floor((diffSec % 3600) / 60);
   const s = diffSec % 60;
   const pad = (n: number) => String(n).padStart(2, "0");
-  return h > 0 ? `T-${pad(h)}:${pad(m)}:${pad(s)}` : `T-${pad(m)}:${pad(s)}`;
+  return h > 0 ? `T−${pad(h)}:${pad(m)}:${pad(s)}` : `T−${pad(m)}:${pad(s)}`;
 }
 
 function humanizeTopic(topic: string, payload: Record<string, unknown>): string {
@@ -67,7 +68,7 @@ function humanizeTopic(topic: string, payload: Record<string, unknown>): string 
   }
 }
 
-export function LivePulseIsland() {
+export function ShellTelemetryIsland() {
   const {
     data,
     sseState,
@@ -80,7 +81,6 @@ export function LivePulseIsland() {
   const isPaused = (data.status?.active_pauses ?? []).includes("company:all");
   const [open, setOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const containerRef = useRef<HTMLDivElement>(null);
 
   const nextWakeNs = data.overview?.next_scheduled_wake_ns ?? null;
   const activeShifts = data.overview?.active_shifts ?? 0;
@@ -91,24 +91,6 @@ export function LivePulseIsland() {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [nextWakeNs]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open]);
 
   const streamItems = useMemo<UnifiedPulseItem[]>(() => {
     const out: UnifiedPulseItem[] = [];
@@ -206,6 +188,8 @@ export function LivePulseIsland() {
         ? "LIVE"
         : sseState.toUpperCase();
 
+  const summaryText = countdown && !isPaused ? countdown : "Synced";
+
   const handleRowClick = (item: UnifiedPulseItem) => {
     setOpen(false);
     if (item.shiftId) {
@@ -220,82 +204,62 @@ export function LivePulseIsland() {
   };
 
   return (
-    <div ref={containerRef} className="sd-pulse-anchor">
-      <button
-        type="button"
-        className="sd-pulse-island"
-        data-tone={pillTone}
-        aria-expanded={open}
-        aria-label="Live autonomy telemetry"
-        onClick={() => setOpen((v) => !v)}
-      >
-        <StatusDot
-          tone={pillTone}
-          pulse={!isPaused && (activeShifts > 0 || sseState === "live")}
-        />
-        <span className="sd-coord-cap sd-pulse-status">{primaryStatus}</span>
-        {countdown && !isPaused && (
-          <>
-            <span className="sd-pulse-sep" aria-hidden="true">
-              ·
-            </span>
-            <span className="sd-mono sd-tabular sd-pulse-countdown">
-              {countdown}
-            </span>
-          </>
-        )}
-      </button>
+    <ActivityIsland
+      compact
+      label={primaryStatus}
+      summary={summaryText}
+      tone={pillTone}
+      pulse={!isPaused && (activeShifts > 0 || sseState === "live")}
+      open={open}
+      onOpenChange={setOpen}
+      align="end"
+    >
+      <div className="sd-pulse-panel">
+        <div className="sd-pulse-head">
+          <Status tone={pillTone} pulse={!isPaused && sseState === "live"}>
+            Telemetry stream
+          </Status>
+          <span className="sd-mono sd-muted-small">
+            {data.pulseEvents.length > 0 ? `${data.pulseEvents.length} live` : "Synced"}
+          </span>
+        </div>
 
-      {open && (
-        <div className="sd-pulse-popover" role="region" aria-label="Live telemetry feed">
-          <div className="sd-pulse-head">
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <StatusDot tone={pillTone} pulse={!isPaused && sseState === "live"} />
-              <span className="sd-coord-cap">TELEMETRY STREAM</span>
-            </div>
-            <span className="sd-mono sd-muted-small">
-              {data.pulseEvents.length > 0 ? `${data.pulseEvents.length} live` : "Synced"}
-            </span>
+        <div className="sd-pulse-stats">
+          <div>
+            <div className="sd-coord-cap">ACTIVE</div>
+            <div className="sd-telemetry-val">{activeShifts}</div>
           </div>
-
-          <div className="sd-pulse-stats">
-            <div>
-              <div className="sd-coord-cap">ACTIVE</div>
-              <div className="sd-telemetry-val">{activeShifts}</div>
-            </div>
-            <div>
-              <div className="sd-coord-cap">EXCEPTIONS</div>
-              <div className="sd-telemetry-val" data-danger={exceptions > 0 ? "true" : "false"}>
-                {exceptions}
-              </div>
-            </div>
-            <div>
-              <div className="sd-coord-cap">NEXT WAKE</div>
-              <div className="sd-telemetry-val">
-                {nextWakeNs ? formatNsTime(nextWakeNs) : "—"}
-              </div>
+          <div>
+            <div className="sd-coord-cap">EXCEPTIONS</div>
+            <div className="sd-telemetry-val" data-danger={exceptions > 0 ? "true" : "false"}>
+              {exceptions}
             </div>
           </div>
+          <div>
+            <div className="sd-coord-cap">NEXT WAKE</div>
+            <div className="sd-telemetry-val">
+              {nextWakeNs ? formatNsTime(nextWakeNs) : "—"}
+            </div>
+          </div>
+        </div>
 
-          <div className="sd-pulse-list">
-            {streamItems.length === 0 ? (
-              <span className="sd-muted-small" style={{ padding: "8px 4px" }}>
-                Awaiting first autonomous event.
-              </span>
-            ) : (
-              streamItems.map((item) => {
+        <div className="sd-pulse-list">
+          {streamItems.length === 0 ? (
+            <span className="sd-muted-small">Awaiting first autonomous event.</span>
+          ) : (
+            <List label="Recent telemetry events">
+              {streamItems.map((item) => {
                 const isKnownAgent = Boolean(
-                  item.agentId && data.agents.some((a) => normalizeAgentId(a.agent_id) === item.agentId),
+                  item.agentId &&
+                    data.agents.some((a) => normalizeAgentId(a.agent_id) === item.agentId),
                 );
                 return (
-                  <button
+                  <ListRow
                     key={item.id}
-                    type="button"
-                    className="sd-pulse-row"
-                    onClick={() => handleRowClick(item)}
-                  >
-                    <div className="sd-pulse-row-left">
-                      {isKnownAgent && item.agentId ? (
+                    title={item.title}
+                    description={`${item.actor} · ${item.source === "live" ? "SSE" : item.source}`}
+                    leading={
+                      isKnownAgent && item.agentId ? (
                         <AgentGlyph
                           agentId={item.agentId}
                           agents={data.agents}
@@ -310,50 +274,45 @@ export function LivePulseIsland() {
                           showOrbit={false}
                         />
                       ) : (
-                        <span style={{ marginTop: 4 }}>
-                          <StatusDot tone={item.tone} />
-                        </span>
-                      )}
-                      <div className="sd-pulse-row-body">
-                        <span className="sd-pulse-row-title">{item.title}</span>
-                        <span className="sd-muted-small">
-                          {item.actor} · {item.source === "live" ? "SSE" : item.source}
-                        </span>
-                      </div>
-                    </div>
-                    <span className="sd-mono sd-muted-small sd-pulse-row-time">
-                      {formatRelativeNs(item.tsNs)}
-                    </span>
-                  </button>
+                        <Status tone={item.tone} dotOnly label={item.source} />
+                      )
+                    }
+                    trailing={
+                      <span className="sd-mono sd-muted-small">
+                        {formatRelativeNs(item.tsNs)}
+                      </span>
+                    }
+                    onActivate={() => handleRowClick(item)}
+                  />
                 );
-              })
-            )}
-          </div>
-
-          <div className="sd-pulse-foot">
-            <button
-              type="button"
-              className="sd-link-btn"
-              onClick={() => {
-                setOpen(false);
-                void refreshAll();
-              }}
-            >
-              Refresh
-            </button>
-            <button
-              type="button"
-              className="sd-link-btn"
-              onClick={() => {
-                setOpen(false);
-                setWorkspace("system");
-              }}
-            >
-              System audit →
-            </button>
-          </div>
+              })}
+            </List>
+          )}
         </div>
-      )}
-    </div>
+
+        <div className="sd-pulse-foot">
+          <Button
+            size="compact"
+            emphasis="quiet"
+            onClick={() => {
+              setOpen(false);
+              void refreshAll();
+            }}
+          >
+            Refresh
+          </Button>
+          <Button
+            size="compact"
+            emphasis="quiet"
+            onClick={() => {
+              setOpen(false);
+              setWorkspace("system");
+            }}
+          >
+            System audit →
+          </Button>
+        </div>
+      </div>
+    </ActivityIsland>
   );
 }

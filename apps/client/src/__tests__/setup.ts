@@ -52,6 +52,34 @@ if (typeof HTMLDialogElement !== "undefined") {
   }
 }
 
+if (typeof HTMLElement !== "undefined") {
+  if (!HTMLElement.prototype.showPopover) {
+    HTMLElement.prototype.showPopover = function showPopover() {
+      this.setAttribute("data-popover-open", "");
+    };
+  }
+  if (!HTMLElement.prototype.hidePopover) {
+    HTMLElement.prototype.hidePopover = function hidePopover() {
+      this.removeAttribute("data-popover-open");
+    };
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.PointerEvent === "undefined") {
+  class PolyfillPointerEvent extends MouseEvent {
+    readonly pointerId: number;
+    readonly pointerType: string;
+    readonly isPrimary: boolean;
+    constructor(type: string, init: PointerEventInit = {}) {
+      super(type, init);
+      this.pointerId = init.pointerId ?? 1;
+      this.pointerType = init.pointerType ?? "mouse";
+      this.isPrimary = init.isPrimary ?? true;
+    }
+  }
+  window.PointerEvent = PolyfillPointerEvent as unknown as typeof PointerEvent;
+}
+
 afterEach(() => {
   cleanup();
   window.localStorage.clear();

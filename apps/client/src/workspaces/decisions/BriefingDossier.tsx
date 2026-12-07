@@ -1,5 +1,6 @@
 import type { FormEvent } from "react";
-import { Icon } from "@openboa/yogurt";
+import { Button, Icon, TextField } from "@openboa/yogurt";
+import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { AgentItem, BriefingItem, ShiftItem, WorkItem } from "../../api/types";
 import {
   cleanBriefingCopy,
@@ -10,7 +11,6 @@ import {
 } from "../../state/format";
 import { deriveAvatarStateForAgent } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
 
 export interface BriefingDossierProps {
   briefing: BriefingItem;
@@ -74,31 +74,34 @@ export function BriefingDossier({
                   </span>
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
-                className="sd-link-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => onOpenWorkDetail(briefing.work_id)}
               >
                 Open work
-              </button>
+              </Button>
             </div>
             <h1 className="sd-dossier-title">{briefing.work_title}</h1>
           </header>
 
-          <MarkdownRenderer content={cleanBriefingCopy(briefing.body)} />
+          <MarkdownView content={cleanBriefingCopy(briefing.body)} />
 
           {repoPaths.length > 0 && (
             <div className="sd-file-chip-row">
               {repoPaths.map((path) => (
-                <button
+                <Button
                   key={path}
                   type="button"
+                  emphasis="quiet"
+                  size="compact"
                   className="sd-file-chip"
                   onClick={() => onOpenRepoFile(path)}
                 >
-                  <Icon name="folder" />
+                  <Icon name="file" size={14} />
                   <span>{path}</span>
-                </button>
+                </Button>
               ))}
             </div>
           )}
@@ -114,7 +117,7 @@ export function BriefingDossier({
                       {formatRelativeNs(rep.created_at_ns)}
                     </span>
                   </div>
-                  <MarkdownRenderer content={rep.body} compact />
+                  <MarkdownView content={rep.body} compact />
                 </div>
               ))}
             </div>
@@ -134,22 +137,22 @@ export function BriefingDossier({
         }
       >
         <div className="sd-attention-reply-row">
-          <input
-            type="text"
-            className="sd-native-input"
-            aria-label="Reply on briefing"
+          <TextField
+            label="Reply on briefing"
+            hiddenLabel
+            size="compact"
             placeholder="Reply in thread (queues cleanly for next cycle)…"
             value={replyDraft}
             onChange={(e) => onReplyDraftChange(e.target.value)}
           />
-          <button
+          <Button
             type="submit"
-            className="sd-mini-btn"
-            data-tone="inverse"
+            emphasis="filled"
+            size="compact"
             disabled={busy || !replyDraft.trim()}
           >
             Reply
-          </button>
+          </Button>
         </div>
       </form>
     </>

@@ -1,4 +1,4 @@
-import { EmptyResult } from "@openboa/yogurt";
+import { Badge, Button, EmptyResult, Status, Tabs } from "@openboa/yogurt";
 import type { AgentItem, DecisionsMode } from "../../api/types";
 import {
   cleanBriefingCopy,
@@ -8,7 +8,6 @@ import {
   humanOutcomeStatus,
   humanWorkHealth,
 } from "../../state/format";
-import { StatusDot } from "../../ui/StatusDot";
 import type { InboxEntry } from "./types";
 
 export interface DecisionQueueProps {
@@ -49,33 +48,16 @@ export function DecisionQueue({
           </span>
         </div>
 
-        <div className="sd-seg-track" role="tablist" aria-label="Decisions inbox mode">
-          <button
-            type="button"
-            role="tab"
-            className="sd-seg-thumb"
-            aria-selected={mode === "action"}
-            data-active={mode === "action" ? "true" : "false"}
-            onClick={() => onModeChange("action")}
-            style={{ flex: 1, justifyContent: "center" }}
-          >
-            {actionCount > 0 && <span className="sd-signal-pip" aria-hidden="true" />}
-            <span>Action Required</span>
-            <span className="sd-utab-count sd-tabular">{actionCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className="sd-seg-thumb"
-            aria-selected={mode === "updates"}
-            data-active={mode === "updates" ? "true" : "false"}
-            onClick={() => onModeChange("updates")}
-            style={{ flex: 1, justifyContent: "center" }}
-          >
-            <span>Updates</span>
-            <span className="sd-utab-count sd-tabular">{updatesCount}</span>
-          </button>
-        </div>
+        <Tabs
+          label="Decisions inbox mode"
+          presentation="pill"
+          value={mode}
+          onValueChange={(next) => onModeChange(next as DecisionsMode)}
+          items={[
+            { id: "action", label: "Action Required", count: actionCount },
+            { id: "updates", label: "Updates", count: updatesCount },
+          ]}
+        />
       </div>
 
       <div className="sd-split-list-scroll">
@@ -96,89 +78,91 @@ export function DecisionQueue({
               const owner = humanActorName(entry.work.assignee_id, agents);
               const branch = extractWorkBranch(entry.work);
               return (
-                <button
+                <Button
                   key={entry.id}
                   type="button"
+                  emphasis="quiet"
                   className="sd-inbox-item"
                   data-selected={selected ? "true" : "false"}
+                  aria-current={selected ? "true" : undefined}
                   onClick={() => onSelect(entry.id)}
                 >
                   <div className="sd-inbox-item-top">
-                    <span className="sd-signoff-tag">
-                      <span className="sd-signal-pip" aria-hidden="true" />
-                      <span>Sign-off</span>
-                    </span>
+                    <Badge tone="warning">Sign-off</Badge>
                     <span className="sd-muted-small">{owner}</span>
                   </div>
                   <span className="sd-inbox-item-title">{entry.work.title}</span>
                   <span className="sd-inbox-item-sub">
                     {branch ? branch : `v${entry.work.version} · Ready for review`}
                   </span>
-                </button>
+                </Button>
               );
             }
             if (entry.kind === "elicitation") {
               const author = humanActorName(entry.entry.author_id, agents);
               return (
-                <button
+                <Button
                   key={entry.id}
                   type="button"
+                  emphasis="quiet"
                   className="sd-inbox-item"
                   data-selected={selected ? "true" : "false"}
+                  aria-current={selected ? "true" : undefined}
                   onClick={() => onSelect(entry.id)}
                 >
                   <div className="sd-inbox-item-top">
-                    <span className="sd-signoff-tag">
-                      <span className="sd-signal-pip" aria-hidden="true" />
-                      <span>Question</span>
-                    </span>
+                    <Badge tone="warning">Question</Badge>
                     <span className="sd-muted-small">{author}</span>
                   </div>
                   <span className="sd-inbox-item-title">{entry.work.title}</span>
                   <span className="sd-inbox-item-sub">
                     {cleanBriefingCopy(entry.entry.body)}
                   </span>
-                </button>
+                </Button>
               );
             }
             if (entry.kind === "outbox") {
               return (
-                <button
+                <Button
                   key={entry.id}
                   type="button"
+                  emphasis="quiet"
                   className="sd-inbox-item"
                   data-selected={selected ? "true" : "false"}
+                  aria-current={selected ? "true" : undefined}
                   onClick={() => onSelect(entry.id)}
                 >
                   <div className="sd-inbox-item-top">
-                    <StatusDot tone="danger" label="External hold" />
+                    <Status tone="danger" label="External hold" />
                     <span className="sd-muted-small sd-tabular">
                       {formatRelativeNs(entry.atNs)}
                     </span>
                   </div>
                   <span className="sd-inbox-item-title">{entry.outbox.action_name}</span>
                   <span className="sd-inbox-item-sub">Outcome unknown — reconcile required</span>
-                </button>
+                </Button>
               );
             }
             if (entry.kind === "branch") {
               return (
-                <button
+                <Button
                   key={entry.id}
                   type="button"
+                  emphasis="quiet"
                   className="sd-inbox-item"
                   data-selected={selected ? "true" : "false"}
+                  aria-current={selected ? "true" : undefined}
                   onClick={() => onSelect(entry.id)}
                 >
                   <div className="sd-inbox-item-top">
-                    <StatusDot tone="danger" label="Branch conflict" />
+                    <Status tone="danger" label="Branch conflict" />
                     <span className="sd-muted-small sd-tabular">
                       {formatRelativeNs(entry.atNs)}
                     </span>
                   </div>
                   <span className="sd-inbox-item-title sd-mono">{entry.branch.name}</span>
                   <span className="sd-inbox-item-sub">{entry.branch.subject}</span>
-                </button>
+                </Button>
               );
             }
             const b = entry.briefing;
@@ -187,15 +171,17 @@ export function DecisionQueue({
             const outcome =
               b.entry_kind === "outcome" ? humanOutcomeStatus(b.outcome_status) : null;
             return (
-              <button
+              <Button
                 key={entry.id}
                 type="button"
+                emphasis="quiet"
                 className="sd-inbox-item"
                 data-selected={selected ? "true" : "false"}
+                aria-current={selected ? "true" : undefined}
                 onClick={() => onSelect(entry.id)}
               >
                 <div className="sd-inbox-item-top">
-                  <StatusDot
+                  <Status
                     tone={outcome?.tone ?? health?.tone ?? "neutral"}
                     label={outcome?.label ?? health?.label ?? "Briefing"}
                   />
@@ -207,16 +193,16 @@ export function DecisionQueue({
                 <span className="sd-inbox-item-sub">
                   {author} · {cleanBriefingCopy(b.body)}
                 </span>
-              </button>
+              </Button>
             );
           })
         )}
 
         {mode === "updates" && hasMoreBriefings && (
           <div style={{ padding: "8px 6px" }}>
-            <button type="button" className="sd-z-btn" onClick={onLoadMoreBriefings}>
+            <Button type="button" emphasis="quiet" size="compact" onClick={onLoadMoreBriefings}>
               Load older updates
-            </button>
+            </Button>
           </div>
         )}
       </div>

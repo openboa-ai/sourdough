@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { SegmentedControl } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import {
   findOperatingCashAccount,
@@ -239,19 +240,16 @@ export function FinanceWorkspace() {
         </div>
 
         {currencies.length > 1 && (
-          <div className="sd-pill-switch">
-            {["ALL", ...currencies].map((cur) => (
-              <button
-                key={cur}
-                type="button"
-                className="sd-pill-switch-btn"
-                data-active={selectedCurrency === cur ? "true" : "false"}
-                onClick={() => setSelectedCurrency(cur)}
-              >
-                {cur === "ALL" ? "All currencies" : cur}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            label="Filter ledger by currency"
+            size="compact"
+            value={selectedCurrency}
+            onValueChange={setSelectedCurrency}
+            options={["ALL", ...currencies].map((cur) => ({
+              id: cur,
+              label: cur === "ALL" ? "All currencies" : cur,
+            }))}
+          />
         )}
       </div>
 

@@ -1,10 +1,9 @@
 import { useState } from "react";
-import { EmptyResult } from "@openboa/yogurt";
+import { Button, EmptyResult, Status } from "@openboa/yogurt";
 import { openExternalUrl } from "../../api/desktopBridge";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { useCompany } from "../../state/companyStore";
 import { humanActorName } from "../../state/format";
-import { StatusDot } from "../../ui/StatusDot";
 
 export function SystemAppsOutboxTab() {
   const {
@@ -87,14 +86,14 @@ export function SystemAppsOutboxTab() {
           <span className="sd-section-title">
             Connected external apps ({data.connectors.length})
           </span>
-          <button
+          <Button
             type="button"
-            className="sd-mini-btn"
-            data-tone="brand"
+            emphasis="filled"
+            size="compact"
             onClick={openConnectApp}
           >
             Connect app
-          </button>
+          </Button>
         </div>
 
         {data.connectors.length === 0 ? (
@@ -122,7 +121,7 @@ export function SystemAppsOutboxTab() {
                         </span>
                       </td>
                       <td>
-                        <StatusDot
+                        <Status
                           tone={
                             c.environment === "live"
                               ? "danger"
@@ -134,7 +133,7 @@ export function SystemAppsOutboxTab() {
                         />
                       </td>
                       <td>
-                        <StatusDot
+                        <Status
                           tone={c.status === "active" ? "success" : "neutral"}
                           label={c.status}
                         />
@@ -142,52 +141,58 @@ export function SystemAppsOutboxTab() {
                       <td data-align="right">
                         <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
                           {c.views.length > 0 && (
-                            <button
+                            <Button
                               type="button"
-                              className="sd-mini-btn"
+                              emphasis="quiet"
+                              size="compact"
                               onClick={() => openAppView(c.name, c.views[0].view_id)}
                             >
                               Open
-                            </button>
+                            </Button>
                           )}
-                          <button
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
+                            emphasis="quiet"
+                            size="compact"
                             onClick={() => openAppSettings(c.name)}
                           >
                             Configure
-                          </button>
+                          </Button>
                           {cat?.oauth_config && (
-                            <button
+                            <Button
                               type="button"
-                              className="sd-mini-btn"
+                              emphasis="quiet"
+                              size="compact"
                               onClick={() => void handleStartOauth(c.name)}
                             >
                               Authorize
-                            </button>
+                            </Button>
                           )}
-                          <button
+                          <Button
                             type="button"
-                            className="sd-link-btn"
+                            emphasis="quiet"
+                            size="compact"
                             onClick={() => void handleConnectorOp(c.name, "test")}
                           >
                             Test
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="sd-link-btn"
+                            emphasis="quiet"
+                            size="compact"
                             onClick={() => void handleConnectorOp(c.name, "sync")}
                           >
                             Sync
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
-                            data-tone="danger"
+                            emphasis="quiet"
+                            tone="danger"
+                            size="compact"
                             onClick={() => setPendingRemoveConnector(c.name)}
                           >
                             Remove
-                          </button>
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -228,7 +233,7 @@ export function SystemAppsOutboxTab() {
                     </td>
                     <td>{humanActorName(o.actor_id, data.agents)}</td>
                     <td>
-                      <StatusDot
+                      <Status
                         tone={
                           o.state === "succeeded"
                             ? "success"
@@ -244,32 +249,34 @@ export function SystemAppsOutboxTab() {
                     <td data-align="right">
                       {o.state === "outcome_unknown" && (
                         <div className="sd-section-actions" style={{ justifyContent: "flex-end" }}>
-                          <button
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
-                            data-tone="brand"
+                            emphasis="filled"
+                            size="compact"
                             disabled={reconcilingKey === o.idempotency_key}
                             onClick={() => void handleReconcile(o.connector_id, o.idempotency_key)}
                           >
                             Reconcile
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
+                            emphasis="quiet"
+                            size="compact"
                             disabled={reconcilingKey === o.outbox_id}
                             onClick={() => void handleResolveOutbox(o.outbox_id, "succeeded")}
                           >
                             Mark ok
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
-                            className="sd-mini-btn"
-                            data-tone="danger"
+                            emphasis="quiet"
+                            tone="danger"
+                            size="compact"
                             disabled={reconcilingKey === o.outbox_id}
                             onClick={() => void handleResolveOutbox(o.outbox_id, "failed")}
                           >
                             Mark failed
-                          </button>
+                          </Button>
                         </div>
                       )}
                     </td>

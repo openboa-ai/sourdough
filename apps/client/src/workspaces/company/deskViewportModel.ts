@@ -218,7 +218,7 @@ function extractLedgerRows(
       col1: parts.main,
       col1Frac: parts.frac,
       col2: pending !== 0 ? shortMoney(pending, acc.currency, exp) : acc.account_type.slice(0, 5),
-      col3: pending !== 0 ? "pend" : acc.currency,
+      col3: pending !== 0 ? "pend" : acc.account_type.toUpperCase(),
       highlight: pending !== 0,
     });
   }

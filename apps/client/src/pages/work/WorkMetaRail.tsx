@@ -1,4 +1,4 @@
-import { Icon } from "@openboa/yogurt";
+import { Button, Icon, Status } from "@openboa/yogurt";
 import type { AgentItem, WorkItem } from "../../api/types";
 import {
   formatCompactTokens,
@@ -6,7 +6,6 @@ import {
   formatNsDateTime,
   humanActorName,
 } from "../../state/format";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface WorkMetaRailProps {
   details: WorkItem;
@@ -50,20 +49,21 @@ export function WorkMetaRail({
         <div className="sd-prop-row">
           <dt>Status</dt>
           <dd>
-            <StatusDot tone={statusTone} label={statusLabel} />
+            <Status tone={statusTone} label={statusLabel} />
           </dd>
         </div>
         <div className="sd-prop-row">
           <dt>Owner</dt>
           <dd>
             {ownerId ? (
-              <button
+              <Button
                 type="button"
-                className="sd-link-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => onOpenEmployeeDesk(ownerId)}
               >
                 {humanActorName(details.assignee_id, agents)}
-              </button>
+              </Button>
             ) : (
               "Unassigned"
             )}
@@ -77,13 +77,14 @@ export function WorkMetaRail({
           <div className="sd-prop-row">
             <dt>Parent</dt>
             <dd>
-              <button
+              <Button
                 type="button"
-                className="sd-link-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => onOpenWorkDetail(details.parent_id!)}
               >
                 {details.parent_title ?? lookupTitle(details.parent_id)}
-              </button>
+              </Button>
             </dd>
           </div>
         )}
@@ -100,24 +101,29 @@ export function WorkMetaRail({
           <span className="sd-coord-cap">Deliverables</span>
           <div className="sd-file-chip-row">
             {branch && (
-              <button
+              <Button
                 type="button"
+                emphasis="quiet"
+                size="compact"
                 className="sd-file-chip"
                 onClick={() => onOpenDiffReview(details.work_id)}
               >
+                <Icon name="git-branch" size={14} />
                 <span>{branch}</span>
-              </button>
+              </Button>
             )}
             {files.map((p) => (
-              <button
+              <Button
                 key={p}
                 type="button"
+                emphasis="quiet"
+                size="compact"
                 className="sd-file-chip"
                 onClick={() => onOpenRepoFile(p)}
               >
-                <Icon name="folder" />
+                <Icon name="file" size={14} />
                 <span>{p}</span>
-              </button>
+              </Button>
             ))}
           </div>
         </div>
@@ -150,13 +156,14 @@ export function WorkMetaRail({
           </div>
           {stats.last_shift_id && (
             <div style={{ marginBlockStart: 4 }}>
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => onOpenShiftTrace(stats.last_shift_id!, ownerId ?? undefined)}
               >
                 Inspect last cycle trace
-              </button>
+              </Button>
             </div>
           )}
         </dl>

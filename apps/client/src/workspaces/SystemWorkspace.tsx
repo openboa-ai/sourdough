@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
+import { Badge, Button, ButtonGroup } from "@openboa/yogurt";
 import type { SystemSectionId } from "../api/types";
 import { useCompany } from "../state/companyStore";
-import { SegmentedTabs } from "../ui/SegmentedTabs";
 import { SystemAppsOutboxTab } from "./system/SystemAppsOutboxTab";
 import { SystemAuditTab } from "./system/SystemAuditTab";
 import { SystemBackupTab } from "./system/SystemBackupTab";
@@ -9,8 +9,8 @@ import { SystemPoliciesRecoveryTab } from "./system/SystemPoliciesRecoveryTab";
 import { SystemSettingsTab } from "./system/SystemSettingsTab";
 
 /**
- * Single-column borderless System gallery with top soft-square section switcher
- * (eliminating the redundant inner 210px sub-rail).
+ * Single-column borderless System gallery with top section switcher
+ * using Yogurt ButtonGroup (preserves semantic button role for section navigation).
  */
 export function SystemWorkspace({ initialSection = "settings" }: { initialSection?: SystemSectionId }) {
   const { data } = useCompany();
@@ -23,6 +23,14 @@ export function SystemWorkspace({ initialSection = "settings" }: { initialSectio
   const unknownOutboxCount = data.outbox.filter((o) => o.state === "outcome_unknown").length;
   const deadLetterCount = data.inboxItems.filter((i) => i.state === "dead_letter").length;
 
+  const sections: Array<{ id: SystemSectionId; label: string; count?: number }> = [
+    { id: "settings", label: "General & Runtime" },
+    { id: "apps", label: "Apps & Outbox", count: unknownOutboxCount || undefined },
+    { id: "policies", label: "Policies & Recovery", count: deadLetterCount || undefined },
+    { id: "audit", label: "Audit Log" },
+    { id: "backup", label: "Backup & Export" },
+  ];
+
   return (
     <div className="sd-system-shell">
       <div className="sd-system-inner">
@@ -34,19 +42,27 @@ export function SystemWorkspace({ initialSection = "settings" }: { initialSectio
             </span>
           </div>
 
-          <SegmentedTabs
-            label="System settings sections"
-            roleMode="button"
-            value={section}
-            onChange={setSection}
-            options={[
-              { value: "settings", label: "General & Runtime" },
-              { value: "apps", label: "Apps & Outbox", count: unknownOutboxCount || undefined },
-              { value: "policies", label: "Policies & Recovery", count: deadLetterCount || undefined },
-              { value: "audit", label: "Audit Log" },
-              { value: "backup", label: "Backup & Export" },
-            ]}
-          />
+          <nav aria-label="System settings sections">
+            <ButtonGroup label="System settings sections">
+              {sections.map((opt) => (
+                <Button
+                  key={opt.id}
+                  type="button"
+                  size="compact"
+                  emphasis={section === opt.id ? "soft" : "quiet"}
+                  aria-pressed={section === opt.id}
+                  onClick={() => setSection(opt.id)}
+                >
+                  <span>{opt.label}</span>
+                  {opt.count !== undefined && (
+                    <Badge tone="warning" dot={false}>
+                      {opt.count}
+                    </Badge>
+                  )}
+                </Button>
+              ))}
+            </ButtonGroup>
+          </nav>
         </header>
 
         <section className="sd-system-content" aria-label="System settings content">

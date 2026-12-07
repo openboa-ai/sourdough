@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { DisclosureRow } from "@openboa/yogurt";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { Button, DisclosureRow, Tabs } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 import {
   activeAgentsOnly,
@@ -10,33 +10,24 @@ import {
 } from "../../state/format";
 import { deriveAgentConnections } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { CommandDock } from "../../ui/CommandDock";
 import { DeskMiniVisual, ShiftRhythmStrip } from "./DeskMiniVisual";
+import { ExecutiveCommandBar } from "./ExecutiveCommandBar";
 import { SemiDetailDock } from "./SemiDetailDock";
 import { buildAgentDeskViewport, type AgentDeskViewport } from "./deskViewportModel";
 
 type FleetViewMode = "grid" | "floor";
 type FleetFilter = "all" | "active" | "signoff" | "standby";
 
-/**
- * Computes balanced 6-column bento spans for any fleet size (2, 3, 4, 5, 6, 7+)
- * with zero orphan gaps or fake Board filler tiles.
- */
-function bentoSpanFor(index: number, count: number): 2 | 3 | 6 {
+export function bentoSpanFor(index: number, count: number): 2 | 3 | 6 {
   if (count <= 1) return 6;
   if (count === 2) return 3;
   if (count === 3) return 2;
   if (count === 4) return 3;
   if (count === 5) return index < 2 ? 3 : 2;
   if (count === 6) return 2;
-  // 7+: top 2 executive/lead desks span 3, remaining span 2
   return index < 2 ? 3 : 2;
 }
 
-/**
- * Pure Employee Organic Spatial Floor coordinates (normalized 1000x520 stage).
- * Strictly Employees ONLY — Board Governance lives in its separated workspace.
- */
 function computeFloorPositions(
   viewports: readonly AgentDeskViewport[],
 ): Map<string, { x: number; y: number }> {
@@ -53,7 +44,6 @@ function computeFloorPositions(
     return map;
   }
 
-  // Place CEO/lead softly centered near upper-center; specialists arc organically below/around
   const ceo = viewports[0];
   map.set(ceo.agentId, { x: 500, y: 126 });
 
@@ -65,13 +55,20 @@ function computeFloorPositions(
     const col = idx % cols;
     const xStep = inRow === 1 ? 0 : 720 / (inRow - 1);
     const startX = inRow === 1 ? 500 : 140;
-    // Slight organic arc offset so peers don't sit on a sterile mechanical ruler
     const arcDip = inRow >= 3 && (col === 0 || col === inRow - 1) ? -18 : 16;
     const x = Math.round(startX + col * xStep);
     const y = Math.round(350 + row * 155 + arcDip);
     map.set(vp.agentId, { x, y });
   });
   return map;
+}
+
+function handleCardActivateKey(e: KeyboardEvent<HTMLElement>, onActivate: () => void) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    onActivate();
+  }
 }
 
 export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: FleetViewMode }) {
@@ -195,7 +192,6 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
     return Math.max(520, maxY + 115);
   }, [floorPositions]);
 
-  // Employee-to-employee links only for Spatial Floor (Board strictly excluded!)
   const employeeEdges = useMemo(
     () =>
       connectionGraph.edges.filter(
@@ -214,7 +210,6 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
     <div className="sd-fleet-shell">
       <div className="sd-fleet-scroll">
         <section className="sd-fleet-inner" aria-label="Living organization">
-          {/* Compact Z=0 Header Ribbon */}
           <header className="sd-fleet-head">
             <div className="sd-fleet-head-left">
               <h1 className="sd-fleet-title">{companyName}</h1>
@@ -239,68 +234,43 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                   </>
                 )}
                 {showAckButton && (
-                  <button
-                    type="button"
-                    className="sd-z-chip-btn"
+                  <Button
+                    size="compact"
+                    emphasis="soft"
                     disabled={ackingDigest}
                     onClick={() => void handleAcknowledge()}
                   >
                     Acknowledge
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
 
             <div className="sd-fleet-head-right">
-              {/* Carved -Z Recessed Track + Raised +Z Thumb */}
-              <div className="sd-seg-track" role="tablist" aria-label="Fleet layout mode">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "grid"}
-                  className="sd-seg-thumb"
-                  data-active={viewMode === "grid" ? "true" : "false"}
-                  onClick={() => {
-                    setViewMode("grid");
-                    setSelectedAgentId(null);
-                  }}
-                >
-                  Grid
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={viewMode === "floor"}
-                  className="sd-seg-thumb"
-                  data-active={viewMode === "floor" ? "true" : "false"}
-                  onClick={() => {
-                    setViewMode("floor");
-                    setSelectedAgentId(null);
-                  }}
-                >
-                  Floor
-                </button>
-              </div>
+              <Tabs
+                label="Fleet layout mode"
+                presentation="pill"
+                value={viewMode}
+                onValueChange={(next) => {
+                  setViewMode(next as FleetViewMode);
+                  setSelectedAgentId(null);
+                }}
+                items={[
+                  { id: "grid", label: "Grid" },
+                  { id: "floor", label: "Floor" },
+                ]}
+              />
 
-              <button
-                type="button"
-                className="sd-z-chip-btn"
-                onClick={() => openCharterAuthority()}
-              >
+              <Button size="compact" emphasis="soft" onClick={() => openCharterAuthority()}>
                 Charter &amp; Boundaries
-              </button>
+              </Button>
 
-              <button
-                type="button"
-                className="sd-z-chip-btn"
-                onClick={handleHireSpecialist}
-              >
+              <Button size="compact" emphasis="soft" onClick={handleHireSpecialist}>
                 + Hire
-              </button>
+              </Button>
             </div>
           </header>
 
-          {/* Main Stage: Semi-Detail OR Day-1 Solo Sanctuary OR Pure Employee Bento Grid OR Organic Spatial Floor */}
           {selectedAgentId ? (
             <SemiDetailDock
               viewports={allViewports}
@@ -350,20 +320,16 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                   </div>
 
                   <div className="sd-solo-actions" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="sd-z-btn sd-z-btn-primary"
+                    <Button
+                      size="compact"
+                      emphasis="filled"
                       onClick={() => openEmployeeDesk(vp.agentId)}
                     >
                       Open Desk ↗
-                    </button>
-                    <button
-                      type="button"
-                      className="sd-z-btn"
-                      onClick={handleHireSpecialist}
-                    >
+                    </Button>
+                    <Button size="compact" emphasis="soft" onClick={handleHireSpecialist}>
                       + Hire first specialist
-                    </button>
+                    </Button>
                   </div>
                 </article>
               ))}
@@ -374,15 +340,17 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                 const span = bentoSpanFor(idx, filteredViewports.length);
                 const wide = span >= 3;
                 return (
-                  <button
+                  <div
                     key={vp.agentId}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     className="sd-desk-card"
                     data-agent-id={vp.agentId}
                     data-span={span}
                     data-active={vp.isActive ? "true" : "false"}
                     aria-label={`${vp.name} — ${vp.role}`}
                     onClick={() => setSelectedAgentId(vp.agentId)}
+                    onKeyDown={(e) => handleCardActivateKey(e, () => setSelectedAgentId(vp.agentId))}
                   >
                     <div className="sd-desk-head">
                       <AgentGlyph
@@ -420,25 +388,20 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                       </span>
                       <ShiftRhythmStrip buckets={vp.shiftRhythm} />
                     </div>
-                  </button>
+                  </div>
                 );
               })}
 
               {filteredViewports.length === 0 && (
                 <div className="sd-fleet-empty">
                   <span>No employee desks match this filter.</span>
-                  <button
-                    type="button"
-                    className="sd-z-chip-btn"
-                    onClick={() => setFilter("all")}
-                  >
+                  <Button size="compact" emphasis="soft" onClick={() => setFilter("all")}>
                     Show all desks
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>
           ) : (
-            /* Pure Employee Organic Spatial Floor (Zero dot-grid, Zero fake Board box) */
             <div
               className="sd-floor-canvas"
               aria-label="Spatial organization floor"
@@ -473,9 +436,10 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
               {filteredViewports.map((vp) => {
                 const pos = floorPositions.get(vp.agentId) ?? { x: 500, y: 260 };
                 return (
-                  <button
+                  <div
                     key={vp.agentId}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     className="sd-floor-desk"
                     data-agent-id={vp.agentId}
                     aria-label={`${vp.name} — ${vp.role}`}
@@ -485,6 +449,7 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                     }}
                     onClick={() => setSelectedAgentId(vp.agentId)}
                     onDoubleClick={() => openEmployeeDesk(vp.agentId)}
+                    onKeyDown={(e) => handleCardActivateKey(e, () => setSelectedAgentId(vp.agentId))}
                   >
                     <div className="sd-floor-avatar-perch">
                       <AgentGlyph
@@ -508,7 +473,7 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
                       <span className="sd-mono">{vp.modelCompact}</span>
                       <ShiftRhythmStrip buckets={vp.shiftRhythm.slice(-10)} />
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -519,15 +484,16 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
               <DisclosureRow label={`Retired employees (${retiredAgents.length})`}>
                 <div className="sd-org-chip-grid">
                   {retiredAgents.map((agent) => (
-                    <button
+                    <Button
                       key={agent.agent_id}
-                      type="button"
+                      size="compact"
+                      emphasis="soft"
                       className="sd-org-chip"
                       onClick={() => openEmployeeDesk(agent.agent_id)}
                     >
                       <span className="sd-label">{agentDisplayName(agent)}</span>
                       <span className="sd-muted-small">{agentRoleLabel(agent)} · Retired</span>
-                    </button>
+                    </Button>
                   ))}
                 </div>
               </DisclosureRow>
@@ -536,37 +502,26 @@ export function LivingFleetWorkspace({ initialMode = "grid" }: { initialMode?: F
         </section>
       </div>
 
-      {/* Bottom Filter Strip + Executive CommandDock */}
       <footer className="sd-fleet-footer">
         <div className="sd-fleet-footer-inner">
           {!selectedAgentId && allViewports.length > 1 && (
             <div className="sd-fleet-filter-row">
-              <div className="sd-seg-track" role="tablist" aria-label="Filter employee desks">
-                {(
-                  [
-                    { id: "all", label: `All (${allViewports.length})` },
-                    { id: "active", label: `Active (${runningCount})` },
-                    ...(signOffCount > 0 ? [{ id: "signoff", label: `Sign-off (${signOffCount})` }] : []),
-                    { id: "standby", label: "Standby" },
-                  ] as Array<{ id: FleetFilter; label: string }>
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={filter === tab.id}
-                    className="sd-seg-thumb"
-                    data-active={filter === tab.id ? "true" : "false"}
-                    onClick={() => setFilter(tab.id)}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
+              <Tabs
+                label="Filter employee desks"
+                presentation="pill"
+                value={filter}
+                onValueChange={(next) => setFilter(next as FleetFilter)}
+                items={[
+                  { id: "all", label: "All", count: allViewports.length },
+                  { id: "active", label: "Active", count: runningCount },
+                  ...(signOffCount > 0 ? [{ id: "signoff", label: "Sign-off", count: signOffCount }] : []),
+                  { id: "standby", label: "Standby" },
+                ]}
+              />
               <span className="sd-fleet-hint">Click any desk for Semi-Detail · ⌘K palette</span>
             </div>
           )}
-          <CommandDock onOpenPalette={openCommandPalette} />
+          <ExecutiveCommandBar onOpenPalette={openCommandPalette} />
         </div>
       </footer>
     </div>

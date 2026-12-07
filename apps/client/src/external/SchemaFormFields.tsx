@@ -1,8 +1,13 @@
-import { DisclosureRow } from "@openboa/yogurt/disclosure-row";
-import { Switch } from "@openboa/yogurt/switch";
+import {
+  Badge,
+  DisclosureRow,
+  Select,
+  Switch,
+  Textarea,
+  TextField,
+  TokenInput,
+} from "@openboa/yogurt";
 import { humanConfigHeading } from "../state/format";
-import { SettingsRow } from "../ui/SettingsRow";
-import { StringListInput } from "../ui/StringListInput";
 
 interface SchemaProperty {
   $ref?: string;
@@ -126,6 +131,30 @@ export function SchemaFormFields({
     }
   }
 
+  const renderFieldRow = (
+    key: string,
+    title: string,
+    description: string | undefined,
+    lockedByEnv: boolean,
+    control: React.ReactNode,
+    stacked = false,
+  ) => (
+    <div key={key} className="sd-settings-row" data-stacked={stacked ? "true" : "false"}>
+      <div className="sd-settings-meta">
+        <div className="sd-settings-title-line">
+          <span className="sd-settings-label">{title}</span>
+          {lockedByEnv && (
+            <Badge tone="neutral" dot={false}>
+              Locked by env
+            </Badge>
+          )}
+        </div>
+        {description && <p className="sd-settings-desc">{description}</p>}
+      </div>
+      <div className="sd-settings-control">{control}</div>
+    </div>
+  );
+
   const renderScalarRow = (key: string, prop: SchemaProperty) => {
     const dotPath = pathPrefix ? `${pathPrefix}.${key}` : key;
     const envLockedBy = envOverrides?.[dotPath];
@@ -135,98 +164,79 @@ export function SchemaFormFields({
     const disabled = Boolean(envLockedBy);
 
     if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-      return (
-        <SettingsRow
-          key={key}
-          title={title}
-          description={prop.description}
-          lockedByEnv={disabled}
-          control={
-            <select
-              aria-label={title}
-              className="sd-native-select"
-              disabled={disabled}
-              value={String(current ?? prop.enum[0])}
-              onChange={(e) => updateKey(key, e.target.value)}
-            >
-              {prop.enum.map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
-          }
-        />
+      return renderFieldRow(
+        key,
+        title,
+        prop.description,
+        disabled,
+        <Select
+          label={title}
+          hiddenLabel
+          size="compact"
+          disabled={disabled}
+          value={String(current ?? prop.enum[0])}
+          options={prop.enum.map((opt) => ({ id: opt, label: opt }))}
+          onValueChange={(next) => updateKey(key, next)}
+        />,
       );
     }
 
     if (kind === "boolean") {
-      return (
-        <SettingsRow
-          key={key}
-          title={title}
-          description={prop.description}
-          lockedByEnv={disabled}
-          control={
-            <Switch
-              label=""
-              aria-label={title}
-              disabled={disabled}
-              checked={Boolean(current)}
-              onCheckedChange={(checked) => updateKey(key, checked)}
-            />
-          }
-        />
+      return renderFieldRow(
+        key,
+        title,
+        prop.description,
+        disabled,
+        <Switch
+          label=""
+          aria-label={title}
+          disabled={disabled}
+          checked={Boolean(current)}
+          onCheckedChange={(checked) => updateKey(key, checked)}
+        />,
       );
     }
 
     if (kind === "integer" || kind === "number") {
-      return (
-        <SettingsRow
-          key={key}
-          title={title}
-          description={prop.description}
-          lockedByEnv={disabled}
-          control={
-            <input
-              type="number"
-              aria-label={title}
-              className="sd-native-input sd-tabular"
-              style={{ maxInlineSize: 112, textAlign: "end" }}
-              disabled={disabled}
-              value={current === undefined || current === null ? "" : String(current)}
-              onChange={(e) => {
-                const n = Number(e.target.value);
-                updateKey(
-                  key,
-                  e.target.value === "" ? undefined : Number.isFinite(n) ? n : undefined,
-                );
-              }}
-            />
-          }
-        />
+      return renderFieldRow(
+        key,
+        title,
+        prop.description,
+        disabled,
+        <TextField
+          label={title}
+          hiddenLabel
+          size="compact"
+          type="number"
+          disabled={disabled}
+          value={current === undefined || current === null ? "" : String(current)}
+          onChange={(e) => {
+            const n = Number(e.target.value);
+            updateKey(
+              key,
+              e.target.value === "" ? undefined : Number.isFinite(n) ? n : undefined,
+            );
+          }}
+        />,
       );
     }
 
     if (kind === "array" && isStringArrayProp(prop, defs)) {
       const listVal = Array.isArray(current) ? current.map((x) => String(x)) : [];
-      return (
-        <SettingsRow
-          key={key}
-          title={title}
-          description={prop.description}
-          lockedByEnv={disabled}
-          stacked
-          control={
-            <StringListInput
-              label={title}
-              values={listVal}
-              disabled={disabled}
-              placeholder={`Add ${title.toLowerCase()} entry…`}
-              onChange={(nextList) => updateKey(key, nextList, true)}
-            />
-          }
-        />
+      return renderFieldRow(
+        key,
+        title,
+        prop.description,
+        disabled,
+        <TokenInput
+          label={title}
+          hiddenLabel
+          values={listVal}
+          disabled={disabled}
+          placeholder={`Add ${title.toLowerCase()} entry…`}
+          onValuesChange={(nextList) => updateKey(key, nextList, true)}
+        />,
+        true,
       );
     }
 
@@ -241,9 +251,9 @@ export function SchemaFormFields({
         <div key={key} style={{ padding: "10px 18px", borderBlockEnd: "1px solid var(--yg-border-subtle)" }}>
           <DisclosureRow label={`${title} (Advanced JSON)`} initiallyOpen={false}>
             <div style={{ paddingBlockStart: 8 }}>
-              <textarea
-                aria-label={`${title} (JSON)`}
-                className="sd-native-textarea sd-mono"
+              <Textarea
+                label={`${title} (JSON)`}
+                hiddenLabel
                 disabled={disabled}
                 rows={4}
                 value={textVal}
@@ -266,23 +276,20 @@ export function SchemaFormFields({
       );
     }
 
-    return (
-      <SettingsRow
-        key={key}
-        title={title}
-        description={prop.description}
-        lockedByEnv={disabled}
-        control={
-          <input
-            type="text"
-            aria-label={title}
-            className="sd-native-input"
-            disabled={disabled}
-            value={current === undefined || current === null ? "" : String(current)}
-            onChange={(e) => updateKey(key, e.target.value)}
-          />
-        }
-      />
+    return renderFieldRow(
+      key,
+      title,
+      prop.description,
+      disabled,
+      <TextField
+        label={title}
+        hiddenLabel
+        size="compact"
+        type="text"
+        disabled={disabled}
+        value={current === undefined || current === null ? "" : String(current)}
+        onChange={(e) => updateKey(key, e.target.value)}
+      />,
     );
   };
 

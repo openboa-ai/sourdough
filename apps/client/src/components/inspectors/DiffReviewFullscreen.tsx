@@ -1,18 +1,24 @@
 import { useEffect, useMemo, useState } from "react";
-import { EmptyResult, Notice, Progress } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  EmptyResult,
+  List,
+  ListRow,
+  Notice,
+  Progress,
+  Status,
+  Tabs,
+  Textarea,
+} from "@openboa/yogurt";
+import { DiffViewer, MarkdownView, parseUnifiedDiff } from "@openboa/yogurt/agent-kit";
 import { AdminApiError } from "../../api/client";
 import type { WorkItem } from "../../api/types";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
-import { extractWorkBranch, humanActorName } from "../../state/format";
-import {
-  DiffViewer,
-  parseUnifiedDiff,
-  summarizeDiff,
-  type DiffDisplayMode,
-} from "../../ui/DiffViewer";
-import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
-import { StatusDot } from "../../ui/StatusDot";
+import { extractWorkBranch, humanActorName, summarizeDiff } from "../../state/format";
 import { ConsequenceConfirmDialog } from "../ConsequenceConfirmDialog";
+
+type DiffDisplayMode = "unified" | "split" | "rendered";
 
 export function DiffReviewFullscreen({ workId }: { workId: string }) {
   const {
@@ -86,7 +92,6 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
           if (!cancelled) {
             setDiffText(diffStr);
             const parsed = parseUnifiedDiff(diffStr);
-            // Best-effort fetch of updated markdown files for Rendered Diff mode
             const mdFiles = parsed
               .filter((f) => f.status !== "deleted" && /\.(?:md|markdown)$/i.test(f.displayPath))
               .slice(0, 6);
@@ -127,7 +132,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
   }, [client, data.repoBranches, pushToast, workId]);
 
   const parsedFiles = useMemo(() => parseUnifiedDiff(diffText ?? ""), [diffText]);
-  const stats = useMemo(() => summarizeDiff(diffText ?? ""), [diffText]);
+  const stats = useMemo(() => summarizeDiff(parsedFiles), [parsedFiles]);
   const ownerName = humanActorName(item?.assignee_id, data.agents);
   const dependents = (item?.dependents ?? []).map((depId) => ({
     id: depId,
@@ -141,14 +146,6 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
       else next.add(path);
       return next;
     });
-  };
-
-  const handleJumpToFile = (path: string) => {
-    setActiveFilePath(path);
-    const el = document.getElementById(`diff-file-${encodeURIComponent(path)}`);
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
   };
 
   const handleApproveConfirmed = async () => {
@@ -207,13 +204,12 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
 
   return (
     <div className="sd-diff-layout">
-      {/* Left 264px Changed Files Tree */}
       <aside className="sd-diff-tree-col" aria-label="Changed files">
         <div className="sd-diff-tree-head">
           <span>Changed files ({parsedFiles.length})</span>
           <span className="sd-diff-stat sd-tabular">
             <span className="sd-diff-stat-add">+{stats.added}</span>
-            <span className="sd-diff-stat-del">-{stats.removed}</span>
+            <span className="sd-diff-stat-del">−{stats.removed}</span>
           </span>
         </div>
         <div className="sd-diff-tree-list">
@@ -222,56 +218,72 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
               {loading ? "Loading files…" : "No file changes"}
             </span>
           ) : (
-            parsedFiles.map((file) => {
-              const isViewed = viewedFiles.has(file.displayPath);
-              return (
-                <button
-                  key={file.id}
-                  type="button"
-                  className="sd-diff-tree-item"
-                  data-active={activeFilePath === file.displayPath ? "true" : "false"}
-                  onClick={() => handleJumpToFile(file.displayPath)}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <span className="sd-diff-status-tag" data-status={file.status}>
-                      {isViewed
-                        ? "✓"
-                        : file.status === "added"
-                          ? "A"
-                          : file.status === "deleted"
-                            ? "D"
-                            : "M"}
-                    </span>
-                    <span className="sd-tree-name sd-mono">{file.displayPath}</span>
-                  </span>
-                  <span className="sd-diff-stat sd-tabular">
-                    {file.added > 0 && <span className="sd-diff-stat-add">+{file.added}</span>}
-                    {file.removed > 0 && <span className="sd-diff-stat-del">-{file.removed}</span>}
-                  </span>
-                </button>
-              );
-            })
+            <List label="Changed files list">
+              {parsedFiles.map((file) => {
+                const isViewed = viewedFiles.has(file.displayPath);
+                return (
+                  <ListRow
+                    key={file.id}
+                    title={file.displayPath}
+                    current={activeFilePath === file.displayPath}
+                    leading={
+                      <Badge
+                        tone={
+                          isViewed
+                            ? "success"
+                            : file.status === "deleted"
+                              ? "danger"
+                              : file.status === "added"
+                                ? "success"
+                                : "neutral"
+                        }
+                        dot={false}
+                      >
+                        {isViewed
+                          ? "✓"
+                          : file.status === "added"
+                            ? "A"
+                            : file.status === "deleted"
+                              ? "D"
+                              : "M"}
+                      </Badge>
+                    }
+                    trailing={
+                      <span className="sd-diff-stat sd-tabular">
+                        {file.added > 0 && <span className="sd-diff-stat-add">+{file.added}</span>}
+                        {file.removed > 0 && (
+                          <span className="sd-diff-stat-del">−{file.removed}</span>
+                        )}
+                      </span>
+                    }
+                    onActivate={() => {
+                      setActiveFilePath(file.displayPath);
+                      handleToggleViewed(file.displayPath);
+                    }}
+                  />
+                );
+              })}
+            </List>
           )}
         </div>
       </aside>
 
-      {/* Right Diff Review Stage */}
       <section className="sd-diff-stage" aria-label="Proposal diff review">
         <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingBottom: 16 }}>
           <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
               <div className="sd-section-actions">
-                <StatusDot tone="warning" label="Board approval review" />
+                <Status tone="warning">Board approval review</Status>
               </div>
-              <h1 className="sd-md-h1" style={{ margin: 0 }}>
+              <h1 className="sd-page-headline" style={{ margin: 0 }}>
                 {item?.title ?? "Loading proposal…"}
               </h1>
             </div>
 
             <div className="sd-section-actions" style={{ flexShrink: 0 }}>
-              <button
-                type="button"
-                className="sd-link-btn"
+              <Button
+                size="compact"
+                emphasis="quiet"
                 onClick={() =>
                   openDirectCeo({
                     contextLabel: `Review: ${item?.title ?? workId}`,
@@ -280,34 +292,38 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
                 }
               >
                 Discuss with CEO
-              </button>
-              <button
-                type="button"
-                className="sd-mini-btn"
+              </Button>
+              <Button
+                size="compact"
+                emphasis="soft"
                 disabled={!item || busy}
                 onClick={() => setFeedbackOpen((v) => !v)}
               >
                 Request changes
-              </button>
-              <button
-                type="button"
-                className="sd-mini-btn"
-                data-tone="brand"
+              </Button>
+              <Button
+                size="compact"
+                emphasis="filled"
+                tone="brand"
                 disabled={!item || loading || busy}
                 onClick={() => setConfirmApproveOpen(true)}
               >
                 {branchName ? "Merge & Approve" : "Approve"}
-              </button>
+              </Button>
             </div>
           </div>
 
           <div className="sd-section-actions" style={{ gap: 10, flexWrap: "wrap" }}>
-            {branchName && <span className="sd-file-chip sd-mono">{branchName}</span>}
+            {branchName && (
+              <Badge tone="neutral" dot={false}>
+                {branchName}
+              </Badge>
+            )}
             <span className="sd-muted-small sd-tabular">
               Proposed by {ownerName}
               {item?.version ? ` · v${item.version}` : ""}
-              {stats.files > 0
-                ? ` · ${stats.files} file${stats.files === 1 ? "" : "s"}, +${stats.added} / -${stats.removed} lines`
+              {stats.fileCount > 0
+                ? ` · ${stats.fileCount} file${stats.fileCount === 1 ? "" : "s"}, +${stats.added} / −${stats.removed} lines`
                 : ""}
             </span>
           </div>
@@ -318,10 +334,10 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
             tone="danger"
             title="Merge conflict with main"
             action={
-              <button
-                type="button"
-                className="sd-mini-btn"
-                data-tone="danger"
+              <Button
+                size="compact"
+                emphasis="filled"
+                tone="danger"
                 disabled={busy}
                 onClick={() =>
                   void handleRequestChanges(
@@ -330,7 +346,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
                 }
               >
                 Send back to {ownerName} to rebase
-              </button>
+              </Button>
             }
           >
             {conflictHint}
@@ -339,34 +355,27 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
 
         {feedbackOpen && (
           <div className="sd-card-block">
-            <label className="sd-settings-label" htmlFor="diff-feedback-input">
-              Request revisions from {ownerName}
-            </label>
-            <textarea
+            <Textarea
               id="diff-feedback-input"
-              className="sd-native-textarea"
+              label={`Request revisions from ${ownerName}`}
               rows={3}
               placeholder="Explain specifically what needs to be revised before merging…"
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}
             />
             <div className="sd-section-actions">
-              <button
-                type="button"
-                className="sd-mini-btn"
-                onClick={() => setFeedbackOpen(false)}
-              >
+              <Button size="compact" emphasis="quiet" onClick={() => setFeedbackOpen(false)}>
                 Cancel
-              </button>
-              <button
-                type="button"
-                className="sd-mini-btn"
-                data-tone="brand"
+              </Button>
+              <Button
+                size="compact"
+                emphasis="filled"
+                tone="brand"
                 disabled={busy || !feedback.trim()}
                 onClick={() => void handleRequestChanges()}
               >
                 Send revision feedback
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -374,11 +383,11 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
         {(item?.description || item?.expected_outcome) && (
           <div className="sd-card-block" style={{ padding: "12px 16px" }}>
             <span className="sd-section-title">Proposal summary</span>
-            {item?.description && <MarkdownRenderer content={item.description} compact />}
+            {item?.description && <MarkdownView content={item.description} compact />}
             {item?.expected_outcome && (
               <div style={{ marginTop: 12, paddingTop: 10 }}>
                 <span className="sd-coord-cap">EXPECTED OUTCOME</span>
-                <p style={{ margin: "4px 0 0", fontSize: 13, color: "var(--yg-text)" }}>
+                <p style={{ margin: "4px 0 0", color: "var(--yg-text)" }}>
                   {item.expected_outcome}
                 </p>
               </div>
@@ -393,20 +402,19 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
             </span>
             <div className="sd-file-chip-row">
               {dependents.map((d) => (
-                <button
+                <Button
                   key={d.id}
-                  type="button"
-                  className="sd-file-chip"
+                  size="compact"
+                  emphasis="soft"
                   onClick={() => openWorkDetail(d.id)}
                 >
                   {d.title}
-                </button>
+                </Button>
               ))}
             </div>
           </div>
         )}
 
-        {/* Diff Toolbar */}
         <div className="sd-section-head" style={{ marginBlockEnd: 0, flexWrap: "wrap", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
             <span className="sd-section-title">
@@ -429,51 +437,54 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
               </div>
             )}
           </div>
-          <div className="sd-seg-group" role="tablist" aria-label="Diff view mode">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "unified"}
-              className="sd-seg-btn"
-              onClick={() => setMode("unified")}
-            >
-              Unified
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "split"}
-              className="sd-seg-btn"
-              onClick={() => setMode("split")}
-            >
-              Split
-            </button>
-            {hasMarkdownChanges && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "rendered"}
-                className="sd-seg-btn"
-                onClick={() => setMode("rendered")}
-              >
-                Rendered
-              </button>
-            )}
-          </div>
+          <Tabs
+            label="Diff view mode"
+            presentation="pill"
+            value={mode}
+            onValueChange={(next) => setMode(next as DiffDisplayMode)}
+            items={[
+              { id: "unified", label: "Unified" },
+              { id: "split", label: "Split" },
+              ...(hasMarkdownChanges ? [{ id: "rendered", label: "Rendered" }] : []),
+            ]}
+          />
         </div>
 
         {loading ? (
           <span className="sd-muted-small">Loading diff from repository…</span>
         ) : diffText ? (
-          <DiffViewer
-            diff={diffText}
-            mode={mode}
-            activeFilePath={activeFilePath}
-            viewedFiles={viewedFiles}
-            onToggleViewed={handleToggleViewed}
-            onOpenFile={(p) => openRepoFile(p)}
-            renderedPreviewMap={renderedMap}
-          />
+          <div role="region" aria-label="Git diff">
+            {mode === "rendered" ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {parsedFiles.map((file) => (
+                  <div key={file.id} className="sd-card-block" style={{ padding: "12px 16px" }}>
+                    <div className="sd-section-head">
+                      <span className="sd-label sd-mono">{file.displayPath}</span>
+                      <Button
+                        size="compact"
+                        emphasis="quiet"
+                        onClick={() => openRepoFile(file.displayPath)}
+                      >
+                        Open in Repo
+                      </Button>
+                    </div>
+                    {renderedMap[file.displayPath] ? (
+                      <MarkdownView content={renderedMap[file.displayPath]} />
+                    ) : (
+                      <DiffViewer diff={diffText} hideToolbar />
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <DiffViewer
+                diff={diffText}
+                mode={mode === "split" ? "split" : "unified"}
+                onModeChange={(next) => setMode(next)}
+                hideToolbar
+              />
+            )}
+          </div>
         ) : (
           <EmptyResult empty="This deliverable has no linked feature branch; approving marks it complete and unblocks dependents." />
         )}
@@ -484,31 +495,33 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
               <span className="sd-coord-cap">VERIFICATION BENCH</span>
               <span className="sd-mono sd-muted-small">
                 {parsedFiles.length > 0
-                  ? `${viewedFiles.size}/${parsedFiles.length} reviewed · +${stats.added} / -${stats.removed}`
+                  ? `${viewedFiles.size}/${parsedFiles.length} reviewed · +${stats.added} / −${stats.removed}`
                   : "No branch diff"}
               </span>
               {dependents.length > 0 && (
-                <span className="sd-runtime-chip">unblocks {dependents.length}</span>
+                <Badge tone="neutral" dot={false}>
+                  unblocks {dependents.length}
+                </Badge>
               )}
             </div>
             <div className="sd-section-actions">
-              <button
-                type="button"
-                className="sd-mini-btn"
+              <Button
+                size="compact"
+                emphasis="soft"
                 disabled={busy}
                 onClick={() => setFeedbackOpen((v) => !v)}
               >
                 Request changes
-              </button>
-              <button
-                type="button"
-                className="sd-mini-btn"
-                data-tone="inverse"
+              </Button>
+              <Button
+                size="compact"
+                emphasis="filled"
+                tone="brand"
                 disabled={busy}
                 onClick={() => setConfirmApproveOpen(true)}
               >
                 {branchName ? "Merge & Approve" : "Approve"}
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -521,7 +534,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
           title={branchName ? `Merge & approve "${item.title}"?` : `Approve "${item.title}"?`}
           whatChanges={
             branchName
-              ? `Atomically merges ${branchName} (${stats.files} file(s), +${stats.added}/-${stats.removed}) into main and marks work complete.`
+              ? `Atomically merges ${branchName} (${stats.fileCount} file(s), +${stats.added}/−${stats.removed}) into main and marks work complete.`
               : `Marks "${item.title}" complete and unblocks dependent items.`
           }
           whatStaysUntouched="Unrelated branches, company charter policies, and financial ledger entries remain untouched."

@@ -1,4 +1,4 @@
-import { EmptyResult } from "@openboa/yogurt";
+import { EmptyResult, Status } from "@openboa/yogurt";
 import type { AgentItem, ShiftItem, TimerItem, WorkItem } from "../../api/types";
 import {
   formatFutureRelativeNs,
@@ -9,7 +9,6 @@ import {
 } from "../../state/format";
 import { deriveAvatarStateForAgent } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface WorkRoutinesViewProps {
   timers: TimerItem[];
@@ -88,7 +87,7 @@ export function WorkRoutinesView({
                   {rel && <span className="sd-muted-small"> · {rel}</span>}
                 </td>
                 <td>
-                  <StatusDot
+                  <Status
                     tone={t.status === "active" ? "success" : "neutral"}
                     label={t.status === "active" ? "Active" : t.status}
                   />

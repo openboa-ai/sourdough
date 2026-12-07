@@ -1,11 +1,11 @@
 /*
  * Sourdough Board Client — Shell, Topbar, Rail, Breadcrumbs & Responsive Guards
- * Built strictly on @openboa/yogurt SSOT tokens inside @layer yg.patterns.
+ * Built strictly on @openboa/yogurt (1.0.0) SSOT tokens inside @layer components.yg-patterns.
  * Z=0 Ground: --yg-z-ground | +Z Raised: --yg-z-raised | -Z Recessed: --yg-z-recessed
  * +Z Thumb: --yg-z-thumb | -Z Groove: --yg-z-groove | Rare Signal: --yg-signal-brand
  */
 
-@layer yg.patterns {
+@layer components.yg-patterns {
   html,
   body,
   #root {
@@ -81,11 +81,11 @@
     min-inline-size: 0;
   }
 
-  /* Rare Identical Brand Signal Dot (#175174 in BOTH Light & Dark) */
+  /* Rare Identical Brand Signal Dot */
   .sd-signal-pip {
     display: inline-block;
-    inline-size: 5.5px;
-    block-size: 5.5px;
+    inline-size: 6px;
+    block-size: 6px;
     border-radius: var(--boa-radius-round);
     background: var(--yg-signal-brand);
     flex: none;
@@ -93,21 +93,11 @@
 
   /* Separated Board Sign-off Topbar Capsule (+Z Raised, Zero Border) */
   .sd-board-signoff-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    block-size: 26px;
     max-inline-size: 260px;
-    padding: 0 9px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
+    overflow: hidden;
     background: var(--yg-z-raised);
     color: var(--yg-text);
-    font: var(--yg-font-compact);
-    font-weight: 540;
-    cursor: pointer;
     white-space: nowrap;
-    transition: background-color var(--yg-press) var(--yg-settle);
   }
   .sd-board-signoff-pill:hover {
     background: var(--yg-z-thumb);
@@ -117,11 +107,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .sd-board-signoff-arrow {
-    color: var(--yg-muted);
-    font-size: 11px;
-    flex: none;
-  }
 
   .sd-nav-signal-badge {
     display: inline-flex;
@@ -129,60 +114,18 @@
     gap: 4px;
     margin-inline-start: auto;
     font-family: var(--boa-font-mono);
-    font-size: 10px;
+    font-size: 11px;
     color: var(--yg-text);
-  }
-
-  .sd-signoff-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font: var(--yg-font-compact);
-    font-weight: 540;
-    color: var(--yg-text);
-  }
-  .sd-signoff-tag-detail {
-    color: var(--yg-muted);
   }
 
   .sd-rail-toggle {
-    display: inline-grid;
-    place-items: center;
-    inline-size: 26px;
-    block-size: 26px;
-    padding: 0;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: transparent;
-    color: var(--yg-muted);
-    cursor: pointer;
     flex: none;
-    transition: background-color var(--yg-press) var(--yg-settle), color var(--yg-press) var(--yg-settle);
-  }
-  .sd-rail-toggle:hover {
-    background: var(--yg-z-raised);
-    color: var(--yg-text);
   }
 
   .sd-brand-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    min-block-size: 26px;
-    padding: 2px 7px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: transparent;
-    color: var(--yg-text);
-    font: var(--yg-font-action);
+    min-inline-size: 0;
     font-weight: 560;
     letter-spacing: -0.015em;
-    cursor: pointer;
-    min-inline-size: 0;
-    transition: background-color var(--yg-press) var(--yg-settle);
-  }
-  .sd-brand-trigger:hover {
-    background: var(--yg-z-raised);
   }
   .sd-brand-name {
     overflow: hidden;
@@ -235,8 +178,8 @@
   .sd-nav-count {
     margin-inline-start: auto;
     font-family: var(--boa-font-mono);
-    font-size: 10px;
-    line-height: 14px;
+    font-size: 11px;
+    line-height: 15px;
     padding: 1px 5px;
     border-radius: var(--yg-radius-inset);
     background: var(--yg-z-recessed);
@@ -254,57 +197,9 @@
     flex-direction: column;
   }
 
-  .sd-top-util {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    block-size: 26px;
-    padding: 0 8px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: transparent;
-    color: var(--yg-muted);
-    font: var(--yg-font-compact);
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background-color var(--yg-press) var(--yg-settle), color var(--yg-press) var(--yg-settle);
-  }
-  .sd-top-util:hover:not(:disabled) {
-    color: var(--yg-text);
-    background: var(--yg-z-raised);
-  }
-  .sd-top-util[data-active="true"] {
-    color: var(--yg-text);
-    background: var(--yg-z-raised);
-    font-weight: 560;
-  }
-  .sd-top-util[data-danger="true"]:hover:not(:disabled) {
-    color: var(--yg-danger);
-    background: var(--yg-danger-soft);
-  }
-  .sd-top-util:disabled {
-    color: var(--yg-text-disabled);
-    cursor: default;
-  }
-
   .sd-kbd-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    block-size: 26px;
-    padding: 0 7px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: var(--yg-z-raised);
-    color: var(--yg-muted);
     font-family: var(--boa-font-mono);
-    font-size: 10.5px;
-    cursor: pointer;
-    transition: background-color var(--yg-press) var(--yg-settle), color var(--yg-press) var(--yg-settle);
-  }
-  .sd-kbd-pill:hover {
-    background: var(--yg-z-thumb);
-    color: var(--yg-text);
+    font-size: 11px;
   }
 
   .sd-env-dot {
@@ -323,23 +218,6 @@
     gap: 10px;
     min-inline-size: 0;
   }
-  .sd-back-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    min-block-size: 26px;
-    padding: 2px 9px 2px 7px;
-    border: 0;
-    border-radius: var(--yg-radius-small);
-    background: var(--yg-z-raised);
-    color: var(--yg-text);
-    font: var(--yg-font-compact);
-    cursor: pointer;
-    transition: background-color var(--yg-press) var(--yg-settle);
-  }
-  .sd-back-btn:hover {
-    background: var(--yg-z-thumb);
-  }
   .sd-breadcrumb-list {
     display: inline-flex;
     align-items: center;
@@ -348,17 +226,6 @@
     margin: 0;
     padding: 0;
     min-inline-size: 0;
-  }
-  .sd-breadcrumb-parent {
-    border: 0;
-    padding: 0;
-    background: transparent;
-    color: var(--yg-muted);
-    font: var(--yg-font-body);
-    cursor: pointer;
-  }
-  .sd-breadcrumb-parent:hover {
-    color: var(--yg-text);
   }
   .sd-breadcrumb-sep {
     color: var(--yg-text-subtle);
@@ -440,13 +307,13 @@
     inline-size: 100%;
   }
 
-  /* Keyboard HUD, Legend, Toast Host & Scan Rail */
+  /* Keyboard HUD, Legend & Scan Rail */
   .sd-chord-hud {
     position: fixed;
     inset-block-end: 20px;
     inset-inline-start: 50%;
     transform: translateX(-50%);
-    z-index: 80;
+    z-index: var(--yg-layer-inline-overlay);
     display: inline-flex;
     align-items: center;
     gap: 10px;
@@ -483,15 +350,7 @@
     background: var(--yg-z-recessed);
     color: var(--yg-text);
     font-family: var(--boa-font-mono);
-    font-size: 10.5px;
-  }
-
-  .sd-toast-host {
-    position: fixed;
-    inset-block-end: 20px;
-    inset-inline-end: 20px;
-    z-index: 90;
-    max-inline-size: min(380px, calc(100vw - 32px));
+    font-size: 11px;
   }
 
   .sd-scan-rail {
@@ -507,56 +366,12 @@
     background: var(--yg-inverse);
   }
 
-  /* Responsive Breakpoints & High-Contrast Accessibility Guards */
-  @media (max-width: 960px) {
-    .sd-topbar {
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      padding-inline: 10px;
-    }
-    .sd-fleet-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-    .sd-desk-card[data-span="6"],
-    .sd-desk-card[data-span="3"],
-    .sd-desk-card[data-span="2"] {
-      grid-column: span 2;
-    }
-    .sd-semi-deck {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .sd-split-pane,
-    .sd-repo-layout,
-    .sd-record-layout,
-    .sd-diff-layout,
-    .sd-repo-doc-grid,
-    .sd-founding-pair {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .sd-settings-row {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .sd-briefing-telemetry,
-    .sd-dossier-telemetry {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @media (prefers-contrast: more) {
-    .sd-desk-card,
-    .sd-semi-deck,
-    .sd-cmd-well,
-    .sd-card-block,
-    .sd-prop-list,
-    .sd-table-scroll,
-    .sd-finance-hero-cell,
-    .sd-settings-section,
-    .sd-studio-folio,
-    .sd-native-input,
-    .sd-native-textarea,
-    .sd-native-select,
-    .sd-pulse-popover,
-    .sd-sticky-save-bar {
-      border: 1px solid var(--yg-border-chrome);
+  @media (prefers-reduced-motion: reduce) {
+    .sd-board-signoff-pill,
+    .sd-rail-toggle,
+    .sd-brand-trigger,
+    .sd-kbd-pill {
+      transition: none;
     }
   }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { EmptyResult, Icon } from "@openboa/yogurt";
+import { EmptyResult, SearchField, Select, Tabs } from "@openboa/yogurt";
 import type { WorkItem, WorkViewMode } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
@@ -12,11 +12,17 @@ import {
   isInternalPeerReview,
   normalizeAgentId,
 } from "../../state/format";
-import { SegmentedTabs } from "../../ui/SegmentedTabs";
 import { WorkFlowGraph } from "../../ui/WorkFlowGraph";
 import { WorkBoardView } from "./WorkBoardView";
 import { WorkListView } from "./WorkListView";
 import { WorkRoutinesView } from "./WorkRoutinesView";
+
+const HEALTH_FILTER_OPTIONS = [
+  { id: "all", label: "All health" },
+  { id: "on_track", label: "On track" },
+  { id: "at_risk", label: "At risk" },
+  { id: "off_track", label: "Off track" },
+];
 
 /**
  * Consolidated Work OS Surface:
@@ -200,55 +206,51 @@ export function WorkWorkspace() {
   return (
     <>
       <div className="sd-toolbar">
-        <SegmentedTabs
+        <Tabs
           label="Work view mode"
-          size="compact"
+          presentation="pill"
           value={view}
-          onChange={setView}
-          options={[
-            { value: "list", label: "List", count: filteredItems.length },
-            { value: "board", label: "Board" },
-            { value: "dag", label: "DAG" },
-            { value: "routines", label: "Routines", count: data.timers.length },
+          onValueChange={(next) => setView(next as WorkViewMode)}
+          items={[
+            { id: "list", label: "List", count: filteredItems.length },
+            { id: "board", label: "Board" },
+            { id: "dag", label: "DAG" },
+            { id: "routines", label: "Routines", count: data.timers.length },
           ]}
         />
 
         {view !== "routines" && (
           <div className="sd-toolbar-filters">
-            <label className="sd-search-inline">
-              <Icon name="search" />
-              <input
-                type="search"
-                aria-label="Filter work items"
-                placeholder="Filter work…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </label>
-            <select
-              aria-label="Filter by owner"
-              className="sd-filter-select"
+            <SearchField
+              label="Filter work items"
+              hiddenLabel
+              size="compact"
+              placeholder="Filter work…"
+              value={query}
+              onValueChange={setQuery}
+            />
+            <Select
+              label="Filter by owner"
+              hiddenLabel
+              size="compact"
+              options={[
+                { id: "all", label: "All owners" },
+                ...activeAgents.map((a) => ({
+                  id: a.agent_id,
+                  label: agentDisplayName(a),
+                })),
+              ]}
               value={ownerFilter}
-              onChange={(e) => setOwnerFilter(e.target.value)}
-            >
-              <option value="all">All owners</option>
-              {activeAgents.map((a) => (
-                <option key={a.agent_id} value={a.agent_id}>
-                  {agentDisplayName(a)}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Filter by health"
-              className="sd-filter-select"
+              onValueChange={setOwnerFilter}
+            />
+            <Select
+              label="Filter by health"
+              hiddenLabel
+              size="compact"
+              options={HEALTH_FILTER_OPTIONS}
               value={healthFilter}
-              onChange={(e) => setHealthFilter(e.target.value)}
-            >
-              <option value="all">All health</option>
-              <option value="on_track">On track</option>
-              <option value="at_risk">At risk</option>
-              <option value="off_track">Off track</option>
-            </select>
+              onValueChange={setHealthFilter}
+            />
           </div>
         )}
       </div>

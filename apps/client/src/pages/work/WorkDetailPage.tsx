@@ -1,5 +1,18 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { EmptyResult, Icon } from "@openboa/yogurt";
+import {
+  Badge,
+  Button,
+  EmptyResult,
+  Icon,
+  List,
+  ListRow,
+  Progress,
+  Select,
+  Status,
+  TextField,
+  Textarea,
+} from "@openboa/yogurt";
+import { MarkdownView } from "@openboa/yogurt/agent-kit";
 import type { WorkItem } from "../../api/types";
 import { ConsequenceConfirmDialog } from "../../components/ConsequenceConfirmDialog";
 import { approveWorkProposal, useCompany } from "../../state/companyStore";
@@ -17,11 +30,15 @@ import {
 } from "../../state/format";
 import { deriveWorkRelaySteps } from "../../state/graph";
 import { AgentRelay } from "../../ui/AgentRelay";
-import { MarkdownRenderer } from "../../ui/MarkdownRenderer";
-import { ShareBar } from "../../ui/MiniBar";
-import { StatusDot } from "../../ui/StatusDot";
 import { WorkActivityThread } from "./WorkActivityThread";
 import { WorkMetaRail } from "./WorkMetaRail";
+
+const VERDICT_OPTIONS = [
+  { id: "exceeded", label: "Exceeded target" },
+  { id: "met", label: "Met target" },
+  { id: "mixed", label: "Mixed results" },
+  { id: "missed", label: "Missed target" },
+];
 
 export function WorkDetailPage({ workId }: { workId: string }) {
   const {
@@ -197,44 +214,42 @@ export function WorkDetailPage({ workId }: { workId: string }) {
           <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, flex: 1 }}>
             <div className="sd-section-actions">
               {isBoardApproval || hasOpenBoardElicit ? (
-                <span className="sd-signoff-tag">
-                  <span className="sd-signal-pip" aria-hidden="true" />
-                  <span>{st.label}</span>
-                </span>
+                <Badge tone="warning">{st.label}</Badge>
               ) : (
-                <StatusDot tone={st.tone} label={st.label} />
+                <Status tone={st.tone} label={st.label} />
               )}
-              <span className="sd-prio-tag" data-p={details.priority}>
+              <Badge tone={details.priority === 1 ? "danger" : "neutral"} dot={false}>
                 P{details.priority}
-              </span>
+              </Badge>
               <span className="sd-muted-small">
                 {details.kind === "initiative" ? "Initiative" : "Work"} · v{details.version}
               </span>
-              {health && <StatusDot tone={health.tone} label={health.label} />}
-              {outcome && <StatusDot tone={outcome.tone} label={outcome.label} />}
+              {health && <Status tone={health.tone} label={health.label} />}
+              {outcome && <Status tone={outcome.tone} label={outcome.label} />}
             </div>
             <h1 className="sd-dossier-title">{details.title}</h1>
           </div>
 
           <div className="sd-section-actions">
             {branch && (
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => openDiffReview(details.work_id)}
               >
                 Review diff
-              </button>
+              </Button>
             )}
             {isBoardApproval && (
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
-                data-tone="inverse"
+                emphasis="filled"
+                size="compact"
                 onClick={() => setConfirmApproveOpen(true)}
               >
                 {branch ? "Merge & Approve" : "Approve"}
-              </button>
+              </Button>
             )}
           </div>
         </div>
@@ -253,7 +268,7 @@ export function WorkDetailPage({ workId }: { workId: string }) {
             size="sm"
             onSelectAgent={(aid) => openEmployeeDesk(aid)}
           />
-          {details.description && <MarkdownRenderer content={details.description} />}
+          {details.description && <MarkdownView content={details.description} />}
         </section>
 
         {(details.expected_outcome || details.outcome_summary || canRecordOutcome) && (
@@ -261,13 +276,14 @@ export function WorkDetailPage({ workId }: { workId: string }) {
             <div className="sd-section-head" style={{ marginBlockEnd: 0 }}>
               <span className="sd-section-title">Expected &amp; observed outcome</span>
               {canRecordOutcome && (
-                <button
+                <Button
                   type="button"
-                  className="sd-mini-btn"
+                  emphasis="quiet"
+                  size="compact"
                   onClick={() => setOutcomeOpen((v) => !v)}
                 >
                   {outcomeOpen ? "Close" : "Record outcome"}
-                </button>
+                </Button>
               )}
             </div>
             {details.expected_outcome && (
@@ -291,45 +307,40 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                 onSubmit={(e) => void handleRecordOutcome(e)}
                 style={{ display: "flex", flexDirection: "column", gap: 8 }}
               >
-                <select
-                  aria-label="Observed verdict"
-                  className="sd-native-select"
+                <Select
+                  label="Observed verdict"
+                  hiddenLabel
+                  options={VERDICT_OPTIONS}
                   value={verdict}
-                  onChange={(e) =>
-                    setVerdict(e.target.value as "exceeded" | "met" | "missed" | "mixed")
+                  onValueChange={(next) =>
+                    setVerdict(next as "exceeded" | "met" | "missed" | "mixed")
                   }
-                >
-                  <option value="exceeded">Exceeded target</option>
-                  <option value="met">Met target</option>
-                  <option value="mixed">Mixed results</option>
-                  <option value="missed">Missed target</option>
-                </select>
-                <textarea
-                  className="sd-native-textarea"
-                  aria-label="Observed business outcome"
+                />
+                <Textarea
+                  label="Observed business outcome"
+                  hiddenLabel
                   rows={3}
                   placeholder="Summarize the actual measured result…"
                   value={summary}
                   onChange={(e) => setSummary(e.target.value)}
                   required
                 />
-                <input
-                  type="text"
-                  className="sd-native-input"
-                  aria-label="Optional follow-up title"
+                <TextField
+                  label="Optional follow-up title"
+                  hiddenLabel
                   placeholder="Optional follow-up work title…"
                   value={followUpTitle}
                   onChange={(e) => setFollowUpTitle(e.target.value)}
                 />
                 <div className="sd-section-actions">
-                  <button
+                  <Button
                     type="submit"
-                    className="sd-mini-btn"
-                    data-tone="inverse"
+                    emphasis="filled"
+                    size="compact"
                     disabled={recordingOutcome || !summary.trim()}
                   >
                     Save outcome
-                  </button>
+                  </Button>
                 </div>
               </form>
             )}
@@ -341,23 +352,30 @@ export function WorkDetailPage({ workId }: { workId: string }) {
             <span className="sd-section-title">Sub-items ({children.length})</span>
             <div className="sd-section-actions">
               {children.length > 0 && (
-                <ShareBar pct={childPct} tone="brand" label={`${doneChildren}/${children.length}`} />
+                <div style={{ minInlineSize: 120 }}>
+                  <Progress
+                    label={`${doneChildren}/${children.length}`}
+                    value={childPct}
+                    max={100}
+                  />
+                </div>
               )}
-              <button
+              <Button
                 type="button"
-                className="sd-mini-btn"
+                emphasis="quiet"
+                size="compact"
                 onClick={() => openWorkNew(details.work_id)}
               >
-                <Icon name="plus" />
+                <Icon name="plus" size={14} />
                 <span>Add sub-item</span>
-              </button>
+              </Button>
             </div>
           </div>
 
           {children.length === 0 ? (
             <span className="sd-muted-small">No child work items linked under this item.</span>
           ) : (
-            <div className="sd-feed-list">
+            <List label="Sub-items">
               {children.map((child) => {
                 const fullChild = data.workItems.find((w) => w.work_id === child.work_id);
                 const cst =
@@ -365,26 +383,16 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                     ? { label: "Peer review", tone: "neutral" as const }
                     : humanWorkStatus(child.status);
                 return (
-                  <button
+                  <ListRow
                     key={child.work_id}
-                    type="button"
-                    className="sd-feed-row"
-                    onClick={() => openWorkDetail(child.work_id)}
-                  >
-                    <div className="sd-feed-row-main">
-                      <StatusDot tone={cst.tone} />
-                      <span className="sd-label">{child.title}</span>
-                    </div>
-                    <div className="sd-section-actions">
-                      <span className="sd-muted-small">
-                        {humanActorName(child.assignee_id, data.agents)}
-                      </span>
-                      <StatusDot tone={cst.tone} label={cst.label} />
-                    </div>
-                  </button>
+                    title={child.title}
+                    description={humanActorName(child.assignee_id, data.agents)}
+                    onActivate={() => openWorkDetail(child.work_id)}
+                    trailing={<Status tone={cst.tone} label={cst.label} />}
+                  />
                 );
               })}
-            </div>
+            </List>
           )}
         </section>
 
@@ -397,14 +405,16 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                   <span className="sd-coord-cap">Blocked by</span>
                   <div className="sd-file-chip-row" style={{ marginBlockStart: 4 }}>
                     {blockedBy.map((id) => (
-                      <button
+                      <Button
                         key={id}
                         type="button"
+                        emphasis="quiet"
+                        size="compact"
                         className="sd-file-chip"
                         onClick={() => openWorkDetail(id)}
                       >
                         {lookupTitle(id)}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>
@@ -414,14 +424,16 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                   <span className="sd-coord-cap">Unblocks on completion</span>
                   <div className="sd-file-chip-row" style={{ marginBlockStart: 4 }}>
                     {dependents.map((id) => (
-                      <button
+                      <Button
                         key={id}
                         type="button"
+                        emphasis="quiet"
+                        size="compact"
                         className="sd-file-chip"
                         onClick={() => openWorkDetail(id)}
                       >
                         {lookupTitle(id)}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>
@@ -431,14 +443,16 @@ export function WorkDetailPage({ workId }: { workId: string }) {
                   <span className="sd-coord-cap">Follows up</span>
                   <div className="sd-file-chip-row" style={{ marginBlockStart: 4 }}>
                     {followsUp.map((id) => (
-                      <button
+                      <Button
                         key={id}
                         type="button"
+                        emphasis="quiet"
+                        size="compact"
                         className="sd-file-chip"
                         onClick={() => openWorkDetail(id)}
                       >
                         {lookupTitle(id)}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </div>

@@ -8,6 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { createToaster } from "@openboa/yogurt";
 import { syncDesktopAppearance } from "../api/desktopBridge";
 import { loadAppearance, saveAppearance } from "../api/connection";
 import type {
@@ -158,6 +159,7 @@ interface UiStateContextValue {
   workspace: WorkspaceId;
   activeAppView: ActiveAppView | null;
   fullscreenInspector: FullscreenInspector | null;
+  toaster: ReturnType<typeof createToaster>;
   toasts: ToastNotice[];
   directCeoPrefill: DirectCeoPrefill | null;
   inspectedAgentId: string | null;
@@ -197,6 +199,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   }));
   const routeStack = navHistory.stack;
   const forwardStack = navHistory.forward;
+  const [toaster] = useState(() => createToaster<unknown>());
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [inspectedRepoPath, setInspectedRepoPath] = useState<string | null>(null);
 
@@ -212,12 +215,13 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const timers = toastTimersRef.current;
     return () => {
+      toaster.dismiss();
       for (const timerId of timers.values()) {
         window.clearTimeout(timerId);
       }
       timers.clear();
     };
-  }, []);
+  }, [toaster]);
 
   const activeRoute = routeStack[routeStack.length - 1] ?? { kind: "company" };
   const workspace = useMemo(
@@ -420,18 +424,19 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       window.clearTimeout(existing);
       toastTimersRef.current.delete(id);
     }
+    toaster.dismiss(id);
     setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  }, [toaster]);
 
   const pushToast = useCallback((message: string) => {
-    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const id = toaster(message, { duration: 4500 });
     setToasts((prev) => [...prev.slice(-3), { id, message }]);
     const timerId = window.setTimeout(() => {
       toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 4500);
     toastTimersRef.current.set(id, timerId);
-  }, []);
+  }, [toaster]);
 
   const toggleAppearance = useCallback(() => {
     setAppearance((prev) => {
@@ -451,6 +456,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       workspace,
       activeAppView,
       fullscreenInspector,
+      toaster,
       toasts,
       directCeoPrefill,
       inspectedAgentId,
@@ -487,6 +493,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       workspace,
       activeAppView,
       fullscreenInspector,
+      toaster,
       toasts,
       directCeoPrefill,
       inspectedAgentId,

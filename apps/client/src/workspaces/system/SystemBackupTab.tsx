@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CodeBlock } from "@openboa/yogurt";
+import { Button, CodeBlock } from "@openboa/yogurt";
 import { useCompany } from "../../state/companyStore";
 
 export function SystemBackupTab() {
@@ -45,23 +45,24 @@ export function SystemBackupTab() {
         </div>
         <div className="sd-section-actions">
           {exportPreview && (
-            <button
+            <Button
               type="button"
-              className="sd-mini-btn"
+              emphasis="quiet"
+              size="compact"
               onClick={handleDownloadExport}
             >
               Download .json
-            </button>
+            </Button>
           )}
-          <button
+          <Button
             type="button"
-            className="sd-mini-btn"
-            data-tone="brand"
+            emphasis="filled"
+            size="compact"
             disabled={exporting}
             onClick={() => void handleExport()}
           >
             {exporting ? "Generating…" : "Generate backup"}
-          </button>
+          </Button>
         </div>
       </div>
 

@@ -1,3 +1,4 @@
+import { Badge, Button, Status } from "@openboa/yogurt";
 import type { AgentItem, ShiftItem, WorkItem } from "../../api/types";
 import {
   hasBoardOpenElicitation,
@@ -8,7 +9,6 @@ import {
 } from "../../state/format";
 import { deriveAvatarStateForAgent } from "../../state/graph";
 import { AgentGlyph } from "../../ui/AgentGlyph";
-import { StatusDot } from "../../ui/StatusDot";
 
 export interface KanbanColumn {
   id: string;
@@ -51,20 +51,21 @@ export function WorkBoardView({
             const health = humanWorkHealth(item.health);
             const escalated = isBoardEscalatedWork(item, agents) || hasBoardOpenElicitation(item);
             return (
-              <button
+              <Button
                 key={item.work_id}
                 type="button"
+                emphasis="quiet"
                 className="sd-kanban-card"
                 onClick={() => onOpenWorkDetail(item.work_id)}
               >
                 <div className="sd-attention-top">
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                     {escalated && <span className="sd-signal-pip" aria-hidden="true" />}
-                    <span className="sd-prio-tag" data-p={item.priority}>
+                    <Badge tone={item.priority === 1 ? "danger" : "neutral"} dot={false}>
                       P{item.priority}
-                    </span>
+                    </Badge>
                   </span>
-                  {health && <StatusDot tone={health.tone} label={health.label} />}
+                  {health && <Status tone={health.tone} label={health.label} />}
                 </div>
                 <span className="sd-label">{item.title}</span>
                 <div className="sd-attention-top">
@@ -87,7 +88,7 @@ export function WorkBoardView({
                     />
                   )}
                 </div>
-              </button>
+              </Button>
             );
           })}
         </section>
