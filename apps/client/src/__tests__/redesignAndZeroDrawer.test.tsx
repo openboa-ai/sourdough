@@ -27,6 +27,7 @@ import {
   deriveWorkRelaySteps,
 } from "../state/graph";
 import { buildAgentDeskViewport } from "../workspaces/company/deskViewportModel";
+import { bentoSpanFor } from "../workspaces/company/LivingFleetWorkspace";
 import type { CompanyDataState } from "../state/snapshotStore";
 
 const SAMPLE_AGENTS: AgentItem[] = [
@@ -653,5 +654,34 @@ describe("Zero-Drawer custom UI primitives & forensic bug regressions", () => {
     expect(finVp.mode).toBe("ledger");
     expect(finVp.financeKpis[0].label).toBe("Operating cash");
     expect(finVp.ledgerRows.length).toBeGreaterThan(0);
+  });
+
+  it("keeps Desks bento spans balanced across counts 1..7 and locks 960px/640px responsive grid overrides", async () => {
+    expect([0].map((i) => bentoSpanFor(i, 1))).toEqual([6]);
+    expect([0, 1].map((i) => bentoSpanFor(i, 2))).toEqual([3, 3]);
+    expect([0, 1, 2].map((i) => bentoSpanFor(i, 3))).toEqual([2, 2, 2]);
+    expect([0, 1, 2, 3, 4].map((i) => bentoSpanFor(i, 5))).toEqual([3, 3, 2, 2, 2]);
+    expect([0, 1, 2, 3, 4, 5].map((i) => bentoSpanFor(i, 6))).toEqual([2, 2, 2, 2, 2, 2]);
+    expect([0, 1, 2, 3, 4, 5, 6].map((i) => bentoSpanFor(i, 7))).toEqual([3, 3, 2, 2, 2, 2, 2]);
+
+    const fsMod = (await import(/* @vite-ignore */ `${"node"}:fs`)) as {
+      readFileSync: (path: string, encoding: "utf8") => string;
+    };
+    const appCss = fsMod.readFileSync("src/styles/app.css", "utf8");
+    const responsiveCss = fsMod.readFileSync("src/styles/responsive.css", "utf8");
+
+    expect(appCss.indexOf("./fleet.css")).toBeGreaterThanOrEqual(0);
+    expect(appCss.indexOf("./responsive.css")).toBeGreaterThan(appCss.indexOf("./fleet.css"));
+
+    const bp960 = responsiveCss.match(/@media\s*\(max-width:\s*960px\)\s*\{([\s\S]*?)@media\s*\(max-width:\s*640px\)/);
+    expect(bp960).not.toBeNull();
+    expect(bp960![1]).toMatch(/\.sd-fleet-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+    expect(bp960![1]).toMatch(/\.sd-desk-card\[data-span="6"\]\s*\{[^}]*grid-column:\s*span 2/);
+    expect(bp960![1]).toMatch(/\.sd-desk-card\[data-span="3"\],\s*\.sd-desk-card\[data-span="2"\]\s*\{[^}]*grid-column:\s*span 1/);
+
+    const bp640 = responsiveCss.match(/@media\s*\(max-width:\s*640px\)\s*\{([\s\S]*?)@media\s*\(prefers-contrast:\s*more\)/);
+    expect(bp640).not.toBeNull();
+    expect(bp640![1]).toMatch(/\.sd-fleet-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+    expect(bp640![1]).toMatch(/\.sd-desk-card\[data-span="6"\]\s*\{[^}]*grid-column:\s*span 1/);
   });
 });

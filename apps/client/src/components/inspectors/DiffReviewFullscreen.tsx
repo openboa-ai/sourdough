@@ -471,7 +471,7 @@ export function DiffReviewFullscreen({ workId }: { workId: string }) {
                     {renderedMap[file.displayPath] ? (
                       <MarkdownView content={renderedMap[file.displayPath]} />
                     ) : (
-                      <DiffViewer diff={diffText} />
+                      <DiffViewer diff={diffText} hideToolbar />
                     )}
                   </div>
                 ))}

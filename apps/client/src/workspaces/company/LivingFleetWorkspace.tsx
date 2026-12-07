@@ -18,7 +18,7 @@ import { buildAgentDeskViewport, type AgentDeskViewport } from "./deskViewportMo
 type FleetViewMode = "grid" | "floor";
 type FleetFilter = "all" | "active" | "signoff" | "standby";
 
-function bentoSpanFor(index: number, count: number): 2 | 3 | 6 {
+export function bentoSpanFor(index: number, count: number): 2 | 3 | 6 {
   if (count <= 1) return 6;
   if (count === 2) return 3;
   if (count === 3) return 2;
