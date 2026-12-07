@@ -6,6 +6,7 @@ import type {
   ConfigSnapshot,
   ConnectorCatalogEntry,
   ConnectorItem,
+  ConnectorPresetManifest,
   ConnectorViewResponse,
   InboxItem,
   RepoBranchItem,
@@ -500,7 +501,9 @@ export class SourdoughAdminClient {
     });
   }
 
-  listConnectorCatalog(opts?: RequestOptions): Promise<{ adapters: ConnectorCatalogEntry[] }> {
+  listConnectorCatalog(
+    opts?: RequestOptions,
+  ): Promise<{ adapters: ConnectorCatalogEntry[]; presets?: ConnectorPresetManifest[] }> {
     return this.request("/v1/admin/connectors/catalog", undefined, opts);
   }
 
@@ -527,7 +530,28 @@ export class SourdoughAdminClient {
     });
   }
 
-  startConnectorOauth(name: string): Promise<{
+  putSecret(
+    key: string,
+    value: string,
+    allowEphemeral = false,
+  ): Promise<{ key: string; secret_ref?: string; stored: boolean; persistent?: boolean }> {
+    return this.request(`/v1/admin/secrets/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value, allow_ephemeral: allowEphemeral }),
+    });
+  }
+
+  deleteSecret(key: string): Promise<{ key: string; deleted: boolean }> {
+    return this.request(`/v1/admin/secrets/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    });
+  }
+
+  startConnectorOauth(
+    name: string,
+    redirectUri?: string,
+  ): Promise<{
     name: string;
     state: string;
     authorize_url: string;
@@ -537,12 +561,56 @@ export class SourdoughAdminClient {
   }> {
     return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/oauth/start`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(redirectUri ? { redirect_uri: redirectUri } : {}),
     });
   }
 
-  syncConnector(name: string): Promise<{ name: string; actions: string[] }> {
+  callbackConnectorOauth(
+    name: string,
+    payload: { code: string; state: string; redirect_uri?: string },
+  ): Promise<{ name: string; connected: boolean; adapter_type?: string }> {
+    return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/oauth/callback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  callbackConnectorOauthByState(payload: {
+    code: string;
+    state: string;
+    redirect_uri?: string;
+  }): Promise<{ name: string; connected: boolean; adapter_type?: string }> {
+    return this.request("/v1/admin/connectors/oauth/callback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  syncConnector(
+    name: string,
+    opts?: { preview?: boolean; approve?: boolean; expected_pins?: Record<string, string> },
+  ): Promise<{
+    name: string;
+    actions: string[];
+    pending_pins?: Array<{
+      name: string;
+      summary?: string;
+      sha256: string;
+      input_schema?: Record<string, unknown>;
+    }>;
+    approved?: boolean;
+  }> {
     return this.request(`/v1/admin/connectors/${encodeURIComponent(name)}/sync`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        preview: opts?.preview ?? false,
+        approve: opts?.approve ?? false,
+        ...(opts?.expected_pins !== undefined ? { expected_pins: opts.expected_pins } : {}),
+      }),
     });
   }
 

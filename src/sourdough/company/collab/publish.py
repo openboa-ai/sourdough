@@ -30,6 +30,10 @@ from sourdough.foundation.errors import (
     ValidationFailedError,
     VersionConflictError,
 )
+from sourdough.foundation.protected_paths import (
+    PROTECTED_PATHS_CONFIG_FILE,
+    enforce_protected_paths_on_merge,
+)
 from sourdough.foundation.telemetry import get_logger
 from sourdough.foundation.work_branches import normalize_work_branch, work_branch_aliases
 
@@ -224,11 +228,29 @@ class PublishCoordinator:
             associated=associated,
             admin_ids=cfg.company.admin_ids,
         )
+        if not is_board:
+            preview = self._repo.publish_change(
+                PublishRequest(
+                    mode="propose",
+                    branch=req.branch,
+                    actor_id=req.actor_id,
+                    dry_run=True,
+                    is_board_actor=False,
+                )
+            )
+            try:
+                raw_prot: bytes | None = self._repo.read_file(
+                    PROTECTED_PATHS_CONFIG_FILE, ref=cfg.repo.default_branch
+                )
+            except NotFoundError:
+                raw_prot = None
+            enforce_protected_paths_on_merge(preview.changed_files, raw_prot, is_board=False)
         return target, associated
 
     async def publish(self, req: PublishFlowInput) -> PublishResult:
         """Validate SoD & work links, run RepoStore.publish_change, and transition linked work."""
         target_work: WorkItemRecord | None = None
+        is_board = is_board_actor(req.actor_id, self._config_provider())
         if req.mode == "merge":
             target_work, _ = self._validate_merge_preconditions(req)
 
@@ -243,6 +265,7 @@ class PublishCoordinator:
                 dry_run=req.dry_run,
                 complete_work=req.complete_work,
                 expected_work_version=req.expected_work_version,
+                is_board_actor=is_board,
             )
         )
         work_id: str | None = None

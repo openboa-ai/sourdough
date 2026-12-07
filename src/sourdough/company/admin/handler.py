@@ -30,6 +30,8 @@ from sourdough.foundation.contracts.admin import (
     HealthStatusDto,
     PauseEngageDto,
     PauseResumeDto,
+    SecretDeleteDto,
+    SecretPutDto,
     SystemStatusDto,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
@@ -42,10 +44,67 @@ from sourdough.foundation.contracts.state_models import (
     ConnectorInboundMode,
 )
 from sourdough.foundation.contracts.types import Clock, IdGenerator, SystemClock, UuidIdGenerator
-from sourdough.foundation.errors import ValidationFailedError
+from sourdough.foundation.errors import PreconditionFailedError, ValidationFailedError
 from sourdough.foundation.telemetry import get_logger
 
 _log = get_logger("sourdough.admin.handler")
+
+
+def _parse_register_payload(
+    payload: Mapping[str, Any], *, supports_pinning: Callable[[str], bool]
+) -> tuple[RegisterConnectorInput, bool]:
+    name = str(payload.get("name") or "").strip()
+    adapter_type = str(payload.get("adapter_type") or "").strip()
+    if not name or not adapter_type:
+        raise ValidationFailedError("Connector registration requires 'name' and 'adapter_type'.")
+    env_raw = str(payload.get("environment") or "sandbox").strip()
+    if env_raw not in {"sandbox", "test", "live"}:
+        raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
+    auth_raw = str(payload.get("auth_kind") or "none").strip()
+    if auth_raw not in {"none", "bearer", "oauth2"}:
+        raise ValidationFailedError(
+            f"Invalid connector auth_kind '{auth_raw}'.",
+            hint="Use 'none', 'bearer', or 'oauth2' (store HMAC keys in a 'bearer' JSON secret).",
+        )
+    in_raw = str(payload.get("inbound_mode") or "none").strip()
+    if in_raw not in {"none", "webhook", "transport", "stream"}:
+        raise ValidationFailedError(
+            f"Invalid connector inbound_mode '{in_raw}'.",
+            hint="Use 'none', 'webhook', 'transport', or 'stream'.",
+        )
+    raw_cfg = payload.get("config")
+    raw_pol = payload.get("call_policy")
+    if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+        raise ValidationFailedError("Field 'config' must be a JSON object.")
+    if raw_pol is not None and not isinstance(raw_pol, Mapping):
+        raise ValidationFailedError("Field 'call_policy' must be a JSON object.")
+    raw_preset = payload.get("preset_id")
+    if raw_preset is not None and not isinstance(raw_preset, str):
+        raise ValidationFailedError("Field 'preset_id' must be a string or null.")
+    if "auto_sync" in payload:
+        auto_sync = payload["auto_sync"]
+        if not isinstance(auto_sync, bool):
+            raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
+    else:
+        auto_sync = not supports_pinning(adapter_type)
+    env: ConnectorEnv = env_raw  # type: ignore[assignment]
+    auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
+    inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
+    req = RegisterConnectorInput(
+        name=name,
+        adapter_type=adapter_type,
+        environment=env,
+        config=dict(raw_cfg) if raw_cfg is not None else {},
+        auth_kind=auth_kind,
+        inbound_mode=inbound_mode,
+        secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,
+        webhook_secret_ref=(
+            str(payload["webhook_secret_ref"]) if payload.get("webhook_secret_ref") else None
+        ),
+        call_policy=dict(raw_pol) if raw_pol is not None else {},
+        preset_id=raw_preset.strip() or None if isinstance(raw_preset, str) else None,
+    )
+    return req, auto_sync
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +275,7 @@ class CompanyAdminHandler:
         self, scope: str, *, reason: str, actor_id: str = "board:owner"
     ) -> PauseEngageDto:
         st, revoked = self._deps.pause.engage(scope, reason=reason, actor_id=actor_id)
+        self._deps.connectors.stream_manager.reconcile()
         await self._publish_admin_event(
             topic="company.paused",
             actor_id=actor_id,
@@ -228,6 +288,7 @@ class CompanyAdminHandler:
         self, scope: str, *, reason: str = "", actor_id: str = "board:owner"
     ) -> PauseResumeDto:
         resumed = self._deps.pause.resume(scope, reason=reason, actor_id=actor_id)
+        self._deps.connectors.stream_manager.reconcile()
         await self._publish_admin_event(
             topic="company.resumed",
             actor_id=actor_id,
@@ -249,11 +310,16 @@ class CompanyAdminHandler:
         )
 
     async def list_connector_catalog(self) -> ConnectorCatalogDto:
-        return ConnectorCatalogDto(adapters=tuple(self._deps.connectors.list_catalog()))
+        return ConnectorCatalogDto(
+            adapters=tuple(self._deps.connectors.list_catalog()),
+            presets=tuple(self._deps.connectors.list_presets()),
+        )
 
     async def list_connectors(self) -> ConnectorListDto:
-        return ConnectorListDto(
-            connectors=tuple(
+        items: list[ConnectorSummaryDto] = []
+        for c in self._deps.connectors.list_connectors():
+            sec_ok, wh_ok = self._deps.connectors.secret_presence(c)
+            items.append(
                 ConnectorSummaryDto(
                     connector_id=c.connector_id,
                     name=c.name,
@@ -266,68 +332,23 @@ class CompanyAdminHandler:
                     call_policy=json.loads(c.call_policy_json or "{}"),
                     secret_ref=c.secret_ref,
                     webhook_secret_ref=c.webhook_secret_ref,
-                    views=tuple(self._deps.connectors.list_connector_views(c.adapter_type)),
+                    views=tuple(self._deps.connectors.list_connector_views(c)),
+                    secret_present=sec_ok,
+                    webhook_secret_present=wh_ok,
+                    stream_status=self._deps.connectors.stream_status(c.name),
+                    actions=self._deps.connectors.list_action_names(c),
+                    preset_id=c.preset_id,
                 )
-                for c in self._deps.connectors.list_connectors()
             )
-        )
+        return ConnectorListDto(connectors=tuple(items))
 
     async def register_connector(
         self, payload: Mapping[str, Any], *, actor_id: str = "board:owner"
     ) -> ConnectorRegistrationDto:
-        name = str(payload.get("name") or "").strip()
-        adapter_type = str(payload.get("adapter_type") or "").strip()
-        env_raw = str(payload.get("environment") or "sandbox").strip()
-        if not name or not adapter_type:
-            raise ValidationFailedError(
-                "Connector registration requires 'name' and 'adapter_type'."
-            )
-        if env_raw not in {"sandbox", "test", "live"}:
-            raise ValidationFailedError(f"Invalid connector environment '{env_raw}'.")
-        auth_raw = str(payload.get("auth_kind") or "none").strip()
-        if auth_raw not in {"none", "bearer", "oauth2"}:
-            raise ValidationFailedError(
-                f"Invalid connector auth_kind '{auth_raw}'.",
-                hint=(
-                    "Use 'none', 'bearer', or 'oauth2' "
-                    "(store HMAC signing keys in a 'bearer' JSON secret)."
-                ),
-            )
-        in_raw = str(payload.get("inbound_mode") or "none").strip()
-        if in_raw not in {"none", "webhook", "transport"}:
-            raise ValidationFailedError(
-                f"Invalid connector inbound_mode '{in_raw}'.",
-                hint="Use 'none', 'webhook', or 'transport'.",
-            )
-        raw_cfg = payload.get("config")
-        if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
-            raise ValidationFailedError("Field 'config' must be a JSON object.")
-        raw_pol = payload.get("call_policy")
-        if raw_pol is not None and not isinstance(raw_pol, Mapping):
-            raise ValidationFailedError("Field 'call_policy' must be a JSON object.")
-        auto_sync = payload.get("auto_sync", True)
-        if not isinstance(auto_sync, bool):
-            raise ValidationFailedError("Field 'auto_sync' must be a boolean.")
-        env: ConnectorEnv = env_raw  # type: ignore[assignment]
-        auth_kind: ConnectorAuthKind = auth_raw  # type: ignore[assignment]
-        inbound_mode: ConnectorInboundMode = in_raw  # type: ignore[assignment]
-        rec = self._deps.connectors.register_connector(
-            RegisterConnectorInput(
-                name=name,
-                adapter_type=adapter_type,
-                environment=env,
-                config=dict(raw_cfg) if raw_cfg is not None else {},
-                auth_kind=auth_kind,
-                inbound_mode=inbound_mode,
-                secret_ref=str(payload["secret_ref"]) if payload.get("secret_ref") else None,
-                webhook_secret_ref=(
-                    str(payload["webhook_secret_ref"])
-                    if payload.get("webhook_secret_ref")
-                    else None
-                ),
-                call_policy=dict(raw_pol) if raw_pol is not None else {},
-            )
+        req, auto_sync = _parse_register_payload(
+            payload, supports_pinning=self._deps.connectors.adapter_supports_pinning
         )
+        rec = self._deps.connectors.register_connector(req)
         synced: list[str] = []
         if auto_sync:
             specs = await self._deps.connectors.sync_actions(rec.name, actor_id=actor_id)
@@ -339,13 +360,89 @@ class CompanyAdminHandler:
             environment=rec.environment,
             status=rec.status,
             actions=tuple(synced),
+            preset_id=rec.preset_id,
         )
 
-    async def sync_connector(self, name: str, *, actor_id: str = "board:owner") -> ConnectorSyncDto:
-        specs = await self._deps.connectors.sync_actions(name, actor_id=actor_id)
-        return ConnectorSyncDto(
-            name=name, actions=tuple(f"connector.{name}.{s.name}" for s in specs)
+    async def sync_connector(
+        self,
+        name: str,
+        *,
+        actor_id: str = "board:owner",
+        preview: bool = False,
+        approve: bool = False,
+        expected_pins: Mapping[str, str] | None = None,
+    ) -> ConnectorSyncDto:
+        res = await self._deps.connectors.sync_actions_with_pins(
+            name,
+            actor_id=actor_id,
+            preview=preview,
+            approve=approve,
+            expected_pins=expected_pins,
         )
+        return ConnectorSyncDto(
+            name=name,
+            actions=tuple(f"connector.{name}.{s.name}" for s in res.actions),
+            pending_pins=tuple(res.pending_pins),
+            approved=res.approved,
+        )
+
+    async def put_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        allow_ephemeral: bool = False,
+        actor_id: str = "board:owner",
+    ) -> SecretPutDto:
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValidationFailedError("Secret key must be non-empty.")
+        if not value.strip():
+            raise ValidationFailedError("Secret value must not be empty or whitespace-only.")
+        store = self._deps.connectors.secret_store
+        is_persistent = store.store_name != "env"
+        if not is_persistent and not allow_ephemeral:
+            raise PreconditionFailedError(
+                "Configured SecretStore backend ('env') is ephemeral and resets on restart.",
+                hint=(
+                    "Switch secrets.backend to 'file' or 'keychain' for persistent Board storage, "
+                    "or pass allow_ephemeral=true explicitly."
+                ),
+            )
+        secret_ref = store.put_secret(clean_key, value)
+        audit = self._deps.audit or self._deps.bootstrap_deps.audit
+        if audit is not None:
+            audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="secret.put",
+                    resource=f"secret:{clean_key}",
+                    outcome="allowed",
+                    reason_code="secret_stored",
+                    metadata={"secret_ref": secret_ref, "persistent": is_persistent},
+                )
+            )
+        return SecretPutDto(
+            key=clean_key, secret_ref=secret_ref, stored=True, persistent=is_persistent
+        )
+
+    async def delete_secret(self, key: str, *, actor_id: str = "board:owner") -> SecretDeleteDto:
+        clean_key = key.strip()
+        if not clean_key:
+            raise ValidationFailedError("Secret key must be non-empty.")
+        deleted = self._deps.connectors.secret_store.delete_secret(clean_key)
+        audit = self._deps.audit or self._deps.bootstrap_deps.audit
+        if audit is not None:
+            audit.record(
+                AuditEventInput(
+                    actor_id=actor_id,
+                    action="secret.delete",
+                    resource=f"secret:{clean_key}",
+                    outcome="allowed",
+                    reason_code="secret_deleted" if deleted else "secret_not_found",
+                )
+            )
+        return SecretDeleteDto(key=clean_key, deleted=deleted)
 
     async def test_connector(self, name: str) -> ConnectorTestDto:
         status = await self._deps.connectors.test_connector(name)

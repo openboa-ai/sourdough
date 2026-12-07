@@ -32,7 +32,7 @@ WorkEntryKind = Literal[
 WorkRelationKind = Literal["blocks", "follows_up", "relates_to", "duplicates"]
 ConnectorEnv = Literal["sandbox", "test", "live"]
 ConnectorAuthKind = Literal["none", "bearer", "oauth2"]
-ConnectorInboundMode = Literal["none", "webhook", "transport"]
+ConnectorInboundMode = Literal["none", "webhook", "transport", "stream"]
 ConnectorStatus = Literal["active", "disabled"]
 OutboxState = Literal["pending", "dispatching", "outcome_unknown", "succeeded", "failed"]
 AuditOutcome = Literal["allowed", "denied", "error"]
@@ -243,6 +243,8 @@ class ConnectorRecord:
     updated_at_ns: int
     secret_ref: str | None = None
     webhook_secret_ref: str | None = None
+    cached_actions_json: str = "[]"
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

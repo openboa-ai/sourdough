@@ -11,21 +11,23 @@ from typing import Any
 
 import httpx
 import pytest
+from external.drivers.http_webhook import (
+    HttpWebhookAdapter,
+    HttpWebhookConfig,
+    OutboundJsonAction,
+)
+from external.drivers.mcp import (
+    McpConnectorAdapter,
+    McpConnectorConfig,
+    compute_tool_schema_hash,
+)
 
 from sourdough.company.connectors import (
     PinnedSsrfHttpClient,
     SecretStoreAuthContext,
     SsrfPolicy,
 )
-from sourdough.external import (
-    HttpWebhookAdapter,
-    HttpWebhookConfig,
-    McpConnectorAdapter,
-    McpConnectorConfig,
-    OutboundJsonAction,
-    compute_tool_schema_hash,
-    discover_connector_adapters,
-)
+from sourdough.company.connectors.plugin_loader import load_connector_plugins
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     InvokeSucceeded,
@@ -36,6 +38,7 @@ from sourdough.foundation.contracts.connector import (
     ReconcileNotFound,
     ReconcileStillPending,
     ReconcileUnsupported,
+    WebhookParseResult,
 )
 from sourdough.foundation.errors import PreconditionFailedError, UnauthorizedError
 from sourdough.runtime.secrets import EnvSecretStore
@@ -88,6 +91,7 @@ async def test_http_webhook_adapter_presets_key_rotation_replay_and_outbound() -
         ),
         webhook_auth=auth,
     )
+    assert not isinstance(events, WebhookParseResult)
     assert len(events) == 1
     assert events[0].dedupe_key == "msg_123"
     assert events[0].event_type == "financial.settled"
@@ -143,6 +147,7 @@ async def test_http_webhook_adapter_presets_key_rotation_replay_and_outbound() -
         ),
         webhook_auth=plain_auth,
     )
+    assert not isinstance(gh_evs, WebhookParseResult)
     assert gh_evs[0].dedupe_key == "deliv-9"
 
     # Outbound POST propagates Idempotency-Key and maps 503 -> InvokeUnknown.
@@ -227,7 +232,7 @@ async def test_mcp_connector_adapter_sha256_schema_pinning_blocks_rug_pull() -> 
 
 
 def test_discover_connector_adapters_includes_builtins() -> None:
-    found = discover_connector_adapters()
+    found, _presets = load_connector_plugins()
     assert "http_webhook" in found
     assert "mcp" in found
 

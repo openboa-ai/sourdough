@@ -33,6 +33,7 @@ export type Route =
   | { kind: "shift_trace"; shiftId: string; agentId?: string }
   | { kind: "charter"; agentId?: string }
   | { kind: "app_view"; connectorName: string; viewId: string }
+  | { kind: "company_widget"; widgetPath: string }
   | { kind: "app_connect" }
   | { kind: "app_settings"; connectorName: string }
   | { kind: "finance" }
@@ -483,10 +484,44 @@ export interface TimerItem {
   status: string;
 }
 
-interface ConnectorViewSpec {
+export interface ConnectorViewSpec {
   view_id: string;
   title: string;
-  layout: "metrics" | "table" | "series" | "json";
+  layout: "metrics" | "table" | "series" | "json" | "markdown" | "progress";
+  ttl_seconds?: number;
+}
+
+export interface CredentialFieldSpec {
+  field_id: string;
+  label: string;
+  kind?: string;
+  required: boolean;
+  description?: string;
+  target: "secret_ref" | "webhook_secret_ref";
+  suggested_key: string;
+}
+
+export interface PermissionPresetSpec {
+  preset_id: string;
+  label: string;
+  description: string;
+  action_patterns: string[];
+}
+
+export interface ConnectorPresetManifest {
+  preset_id: string;
+  display_name: string;
+  category: string;
+  description: string;
+  adapter_type: string;
+  default_environment: "sandbox" | "test" | "live";
+  default_auth_kind: "none" | "bearer" | "oauth2";
+  default_inbound_mode: "none" | "webhook" | "stream" | "transport";
+  default_config: Record<string, unknown>;
+  default_call_policy: Record<string, unknown>;
+  auth_fields: CredentialFieldSpec[];
+  permission_presets: PermissionPresetSpec[];
+  default_views_hint?: string[];
 }
 
 export interface ConnectorCatalogEntry {
@@ -494,9 +529,13 @@ export interface ConnectorCatalogEntry {
   capabilities: {
     supports_outbound: boolean;
     supports_webhook_inbound: boolean;
+    supports_stream_inbound?: boolean;
     supports_idempotency_key: boolean;
     supports_reconcile: boolean;
     supports_views: boolean;
+    supports_pinning?: boolean;
+    requires_explicit_read_only_policy?: boolean;
+    supports_oauth_discovery?: boolean;
   };
   config_schema: Record<string, unknown>;
   oauth_config: {
@@ -504,6 +543,9 @@ export interface ConnectorCatalogEntry {
     token_url: string;
     scopes: string[];
     pkce_required: boolean;
+    client_id?: string | null;
+    resource?: string | null;
+    discovery_url?: string | null;
   } | null;
   views: ConnectorViewSpec[];
 }
@@ -512,6 +554,7 @@ export interface ConnectorItem {
   connector_id: string;
   name: string;
   adapter_type: string;
+  preset_id?: string | null;
   environment: "sandbox" | "test" | "live";
   auth_kind: string;
   inbound_mode: string;
@@ -520,7 +563,38 @@ export interface ConnectorItem {
   call_policy?: Record<string, unknown>;
   secret_ref?: string | null;
   webhook_secret_ref?: string | null;
+  secret_present?: boolean;
+  webhook_secret_present?: boolean;
+  stream_status?: string | null;
+  actions?: string[];
   views: ConnectorViewSpec[];
+}
+
+export interface CompanyWidgetBlockSpec {
+  id: string;
+  title: string;
+  layout: "metrics" | "table" | "series" | "json" | "markdown" | "progress";
+  span?: number;
+  source:
+    | { kind: "connector_view"; connector: string; view_id: string }
+    | { kind: "repo_file"; path: string; format?: "json" | "markdown" };
+}
+
+export interface CompanyWidgetManifest {
+  version?: number;
+  id?: string;
+  title: string;
+  description?: string;
+  refresh_seconds?: number;
+  blocks: CompanyWidgetBlockSpec[];
+}
+
+export interface LoadedRepoWidget {
+  path: string;
+  title: string;
+  description?: string;
+  manifest: CompanyWidgetManifest | null;
+  parseError?: string;
 }
 
 export interface OutboxItem {
@@ -563,7 +637,7 @@ export interface ConfigSnapshot {
 export interface ConnectorViewResponse {
   connector: string;
   view_id: string;
-  layout: "metrics" | "table" | "series" | "json";
+  layout: "metrics" | "table" | "series" | "json" | "markdown" | "progress";
   cached_at_ns: number;
   stale: boolean;
   error_hint?: string | null;

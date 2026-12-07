@@ -62,6 +62,7 @@ class PauseResumeDto:
 @dataclass(frozen=True, slots=True)
 class ConnectorCatalogDto:
     adapters: tuple[Mapping[str, Any], ...]
+    presets: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,11 @@ class ConnectorSummaryDto:
     secret_ref: str | None
     webhook_secret_ref: str | None
     views: tuple[Mapping[str, str], ...]
+    secret_present: bool = False
+    webhook_secret_present: bool = False
+    stream_status: str | None = None
+    actions: tuple[str, ...] = ()
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,12 +99,29 @@ class ConnectorRegistrationDto:
     environment: str
     status: str
     actions: tuple[str, ...]
+    preset_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ConnectorSyncDto:
     name: str
     actions: tuple[str, ...]
+    pending_pins: tuple[Mapping[str, Any], ...] = ()
+    approved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SecretPutDto:
+    key: str
+    secret_ref: str
+    stored: bool
+    persistent: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SecretDeleteDto:
+    key: str
+    deleted: bool
 
 
 @dataclass(frozen=True, slots=True)

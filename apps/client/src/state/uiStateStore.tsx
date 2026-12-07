@@ -46,6 +46,7 @@ function routeToParentWorkspace(route: Route, stack: readonly Route[]): Workspac
     case "work_new":
       return "work";
     case "app_view":
+    case "company_widget":
     case "app_connect":
       return "app";
     case "app_settings":
@@ -139,6 +140,14 @@ function initialRouteStack(): Route[] {
   if (params.get("route") === "work_new") return [{ kind: "work" }, { kind: "work_new" }];
   if (params.get("route") === "app_connect") return [root, { kind: "app_connect" }];
   if (params.get("route") === "charter") return [root, { kind: "charter" }];
+  const widgetPath = params.get("widget");
+  if (widgetPath) return [{ kind: "company_widget", widgetPath }];
+  const appConnector = params.get("app");
+  if (appConnector) {
+    return [
+      { kind: "app_view", connectorName: appConnector, viewId: params.get("view") ?? "__summary__" },
+    ];
+  }
   return [root];
 }
 
@@ -170,6 +179,7 @@ interface UiStateContextValue {
   goForward: () => void;
   setWorkspace: (ws: WorkspaceId) => void;
   openAppView: (connectorName: string, viewId: string) => void;
+  openCompanyWidget: (widgetPath: string) => void;
   openDirectCeo: (prefill?: DirectCeoPrefill) => void;
   openConnectApp: () => void;
   openAppSettings: (connectorName: string) => void;
@@ -333,6 +343,14 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const openCompanyWidget = useCallback((widgetPath: string) => {
+    triggerStackRef.current = [];
+    setNavHistory({
+      stack: [{ kind: "company_widget", widgetPath }],
+      forward: [],
+    });
+  }, []);
+
   const openDirectCeo = useCallback(
     (prefill?: DirectCeoPrefill) => {
       pushRoute({ kind: "direct_ceo", prefill });
@@ -467,6 +485,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       goForward,
       setWorkspace,
       openAppView,
+      openCompanyWidget,
       openDirectCeo,
       openConnectApp,
       openAppSettings,
@@ -504,6 +523,7 @@ export function UiStateProvider({ children }: { children: ReactNode }) {
       goForward,
       setWorkspace,
       openAppView,
+      openCompanyWidget,
       openDirectCeo,
       openConnectApp,
       openAppSettings,

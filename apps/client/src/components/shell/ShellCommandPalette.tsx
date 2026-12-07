@@ -34,6 +34,7 @@ interface ShellCommandPaletteProps {
   onOpenWork: (workId: string) => void;
   onOpenFile: (path: string) => void;
   onOpenAppView: (connectorName: string, viewId: string) => void;
+  onOpenCompanyWidget: (widgetPath: string) => void;
 }
 
 export function ShellCommandPalette({
@@ -58,6 +59,7 @@ export function ShellCommandPalette({
   onOpenWork,
   onOpenFile,
   onOpenAppView,
+  onOpenCompanyWidget,
 }: ShellCommandPaletteProps) {
   const commandItems = useMemo(() => {
     const base = [
@@ -102,8 +104,23 @@ export function ShellCommandPalette({
       hint: `${entry.environment} app`,
       icon: "puzzle" as IconName,
     }));
-    return [...base, ...empItems, ...workCmds, ...fileCmds, ...appItems];
-  }, [appearance, isPaused, sidebarCollapsed, data.agents, data.workItems, data.repoFiles, appViewEntries]);
+    const widgetItems = data.repoWidgets.map((w) => ({
+      id: `widget:${w.path}`,
+      label: w.title,
+      hint: `Company widget · ${w.path}`,
+      icon: "chart" as IconName,
+    }));
+    return [...base, ...empItems, ...workCmds, ...fileCmds, ...appItems, ...widgetItems];
+  }, [
+    appearance,
+    isPaused,
+    sidebarCollapsed,
+    data.agents,
+    data.workItems,
+    data.repoFiles,
+    data.repoWidgets,
+    appViewEntries,
+  ]);
 
   const handleSelect = (id: string) => {
     onPaletteOpenChange(false);
@@ -121,6 +138,8 @@ export function ShellCommandPalette({
     else if (id.startsWith("app:")) {
       const [, connectorName, viewId] = id.split(":");
       if (connectorName && viewId) onOpenAppView(connectorName, viewId);
+    } else if (id.startsWith("widget:")) {
+      onOpenCompanyWidget(id.slice(7));
     }
   };
 

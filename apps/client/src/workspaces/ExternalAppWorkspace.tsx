@@ -7,33 +7,58 @@ import {
   Inline,
   Notice,
   Stack,
-  Surface,
   Text,
 } from "@openboa/yogurt";
 import type { ConnectorViewResponse } from "../api/types";
 import { ConsequenceConfirmDialog } from "../components/ConsequenceConfirmDialog";
-import { ViewBlockRenderer } from "../external/ViewBlockRenderer";
+import { CompanyWidgetView } from "../connectors/CompanyWidgetView";
+import { ConnectorAccessPanel } from "../connectors/ConnectorAccessPanel";
+import { WidgetGridRenderer, type WidgetGridItem } from "../connectors/WidgetGridRenderer";
 import { useCompany } from "../state/companyStore";
-import { formatRelativeNs, humanActorName } from "../state/format";
+import { formatRelativeNs } from "../state/format";
 
 export function ExternalAppWorkspace() {
-  const { client, data, activeAppView, openConnectApp, refreshAll, pushToast } = useCompany();
+  const {
+    connected,
+    baseUrl,
+    client,
+    data,
+    activeRoute,
+    activeAppView,
+    openConnectApp,
+    openAppSettings,
+    refreshAll,
+    pushToast,
+  } = useCompany();
 
   const [payloadsByKey, setPayloadsByKey] = useState<Record<string, ConnectorViewResponse>>({});
-  const [loadingKey, setLoadingKey] = useState<string | null>(null);
+  const [errorsByKey, setErrorsByKey] = useState<Record<string, string>>({});
+  const [loadingKeys, setLoadingKeys] = useState<Record<string, boolean>>({});
   const [reconcilingKey, setReconcilingKey] = useState<string | null>(null);
   const [pauseConfirmOpen, setPauseConfirmOpen] = useState(false);
+  const [pendingOutboxResolution, setPendingOutboxResolution] = useState<{
+    outboxId: string;
+    actionName: string;
+    idempotencyKey: string;
+    outcome: "succeeded" | "failed";
+  } | null>(null);
   const reqSeqRef = useRef(0);
+  const offline = !connected || !client;
 
-  const connector = data.connectors.find((c) => c.name === activeAppView?.connectorName) ?? null;
-  const viewSpec =
-    connector?.views.find((v) => v.view_id === activeAppView?.viewId) ??
-    connector?.views[0] ??
-    null;
+  // Reset cached connector view payloads when switching server/company instance.
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setPayloadsByKey({});
+    setErrorsByKey({});
+    setLoadingKeys({});
+  }, [baseUrl, data.status?.instance_id]);
 
-  const activeKey = connector && viewSpec ? `${connector.name}:${viewSpec.view_id}` : null;
-  const viewPayload = activeKey ? payloadsByKey[activeKey] ?? null : null;
-  const loading = activeKey !== null && loadingKey === activeKey;
+  const isCompanyWidget = activeRoute.kind === "company_widget";
+  const connector = !isCompanyWidget
+    ? (data.connectors.find((c) => c.name === activeAppView?.connectorName) ?? null)
+    : null;
+
+  const declaredViews = useMemo(() => connector?.views ?? [], [connector]);
 
   const connectorPauseScope = connector ? `connector:${connector.name}` : "";
   const isConnectorPaused = Boolean(
@@ -46,63 +71,61 @@ export function ExternalAppWorkspace() {
       )
     : [];
 
-  // Employee access policy badges referencing this connector
-  const grantedEmployees = useMemo(() => {
-    if (!connector) return [];
-    const prefix = `connector.${connector.name}`;
-    const subjects = new Set<string>();
-    for (const b of data.policyBindings) {
-      if (b.binding_kind !== "grant") continue;
-      if (
-        b.statements.some(
-          (s) =>
-            s.effect === "allow" &&
-            (s.action_pattern === "*" ||
-              s.action_pattern === "connector.*" ||
-              s.action_pattern.startsWith(prefix)),
-        )
-      ) {
-        subjects.add(b.subject_id);
-      }
-    }
-    return Array.from(subjects);
-  }, [connector, data.policyBindings]);
-
-  const loadView = useCallback(
-    async (refresh = false) => {
-      if (!client || !connector || !viewSpec || !activeKey) {
-        return;
-      }
-      const seq = ++reqSeqRef.current;
-      const targetConnectorName = connector.name;
-      const targetViewId = viewSpec.view_id;
-      const targetKey = activeKey;
-      setLoadingKey(targetKey);
+  const loadSingleView = useCallback(
+    async (connectorName: string, viewId: string, refresh = false) => {
+      if (!client) return;
+      const key = `${connectorName}:${viewId}`;
+      const seq = reqSeqRef.current;
+      setLoadingKeys((prev) => ({ ...prev, [key]: true }));
+      setErrorsByKey((prev) => {
+        if (!(key in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
       try {
-        const res = await client.fetchConnectorView(targetConnectorName, targetViewId, refresh);
+        const res = await client.fetchConnectorView(connectorName, viewId, refresh);
         if (reqSeqRef.current !== seq) return;
-        setPayloadsByKey((prev) => ({ ...prev, [targetKey]: res }));
+        setPayloadsByKey((prev) => ({ ...prev, [key]: res }));
       } catch (err) {
         if (reqSeqRef.current !== seq) return;
-        pushToast(err instanceof Error ? err.message : "Could not load external view.");
+        const msg = err instanceof Error ? err.message : "Could not load external view.";
+        setErrorsByKey((prev) => ({ ...prev, [key]: msg }));
+        if (refresh) pushToast(msg);
       } finally {
         if (reqSeqRef.current === seq) {
-          setLoadingKey(null);
+          setLoadingKeys((prev) => ({ ...prev, [key]: false }));
         }
       }
     },
-    [client, connector, viewSpec, activeKey, pushToast],
+    [client, pushToast],
+  );
+
+  const loadAllViews = useCallback(
+    async (refresh = false) => {
+      if (!connector || declaredViews.length === 0) return;
+      await Promise.all(
+        declaredViews.map((v) => loadSingleView(connector.name, v.view_id, refresh)),
+      );
+    },
+    [connector, declaredViews, loadSingleView],
   );
 
   useEffect(() => {
-    void loadView(false);
+    if (isCompanyWidget) return;
+    reqSeqRef.current += 1;
+    void loadAllViews(false);
     return () => {
       reqSeqRef.current += 1;
     };
-  }, [loadView]);
+  }, [isCompanyWidget, connector?.name, data.status?.instance_id, loadAllViews]);
+
+  if (activeRoute.kind === "company_widget") {
+    return <CompanyWidgetView widgetPath={activeRoute.widgetPath} />;
+  }
 
   const handleReconcile = async (idempotencyKey: string) => {
-    if (!client || !connector) return;
+    if (!client || !connected || !connector) return;
     setReconcilingKey(idempotencyKey);
     try {
       const res = await client.reconcileConnector(connector.name, idempotencyKey);
@@ -115,8 +138,9 @@ export function ExternalAppWorkspace() {
     }
   };
 
-  const handleResolveOutbox = async (outboxId: string, outcome: "succeeded" | "failed") => {
-    if (!client) return;
+  const handleResolveOutboxConfirmed = async () => {
+    if (!client || !connected || !pendingOutboxResolution) return;
+    const { outboxId, outcome } = pendingOutboxResolution;
     setReconcilingKey(outboxId);
     try {
       await client.resolveOutbox(outboxId, outcome, "Resolved from External App view");
@@ -130,14 +154,14 @@ export function ExternalAppWorkspace() {
   };
 
   const handleToggleConnectorPause = async () => {
-    if (!client || !connector) return;
+    if (!client || !connected || !connector) return;
     try {
       if (isConnectorPaused) {
         await client.resumePause(connectorPauseScope);
-        pushToast(`Resumed outbound actions for '${connector.name}'.`);
+        pushToast(`Resumed actions & streams for '${connector.name}'.`);
       } else {
         await client.engagePause(connectorPauseScope, "Board paused connector");
-        pushToast(`Paused '${connector.name}' outbound actions.`);
+        pushToast(`Paused '${connector.name}' actions & streams.`);
       }
       await refreshAll();
     } catch (err) {
@@ -162,6 +186,52 @@ export function ExternalAppWorkspace() {
     );
   }
 
+  const anyLoading = declaredViews.some((v) => loadingKeys[`${connector.name}:${v.view_id}`]);
+  const latestCachedNs = declaredViews.reduce((acc, v) => {
+    const p = payloadsByKey[`${connector.name}:${v.view_id}`];
+    return p && p.cached_at_ns > acc ? p.cached_at_ns : acc;
+  }, 0);
+
+  const gridItems: WidgetGridItem[] = declaredViews.map((v) => {
+    const key = `${connector.name}:${v.view_id}`;
+    return {
+      id: key,
+      title: v.title,
+      layout: v.layout,
+      connectorName: connector.name,
+      view: payloadsByKey[key] ?? null,
+      loading: Boolean(loadingKeys[key]),
+      error: errorsByKey[key] ?? null,
+      onRefresh: () => void loadSingleView(connector.name, v.view_id, true),
+    };
+  });
+
+  // Keep header badge density <= 2 (environment badge + at most one prioritized operational badge).
+  const secondaryStatusBadge = isConnectorPaused ? (
+    <Badge tone="danger" dot={false}>
+      Paused
+    </Badge>
+  ) : connector.auth_kind !== "none" && !connector.secret_present ? (
+    <Badge tone="warning" dot={false}>
+      Secret missing
+    </Badge>
+  ) : connector.inbound_mode === "stream" ? (
+    <Badge tone={connector.stream_status === "connected" ? "success" : "warning"} dot>
+      Stream: {connector.stream_status ?? "starting"}
+    </Badge>
+  ) : null;
+
+  const metaParts: string[] = [
+    connector.adapter_type,
+    `${declaredViews.length} view${declaredViews.length === 1 ? "" : "s"}`,
+  ];
+  if (connector.auth_kind !== "none" && connector.secret_present) {
+    metaParts.push("secret stored");
+  }
+  if (latestCachedNs > 0) {
+    metaParts.push(`synced ${formatRelativeNs(latestCachedNs)}`);
+  }
+
   return (
     <div className="sd-stage-inner">
       <Stack gap={16}>
@@ -179,55 +249,40 @@ export function ExternalAppWorkspace() {
             >
               {connector.environment}
             </Badge>
-            {isConnectorPaused && (
-              <Badge tone="danger" dot={false}>
-                Paused
-              </Badge>
-            )}
-            <Text variant="help">
-              {connector.adapter_type} ·{" "}
-              {viewPayload
-                ? `Synced ${formatRelativeNs(viewPayload.cached_at_ns)}`
-                : "Read-through surface"}
-            </Text>
+            {secondaryStatusBadge}
+            <Text variant="help">{metaParts.join(" · ")}</Text>
           </Inline>
 
           <Inline gap={8}>
             <Button
               size="compact"
+              emphasis="quiet"
+              onClick={() => openAppSettings(connector.name)}
+            >
+              Settings
+            </Button>
+            <Button
+              size="compact"
               emphasis={isConnectorPaused ? "filled" : "quiet"}
               tone={isConnectorPaused ? "brand" : "danger"}
+              disabled={offline}
               onClick={() => setPauseConfirmOpen(true)}
             >
               {isConnectorPaused ? "Resume connector" : "Pause connector"}
             </Button>
-            {viewSpec && (
+            {declaredViews.length > 0 && (
               <Button
                 size="compact"
                 emphasis="soft"
-                pending={loading}
-                onClick={() => void loadView(true)}
+                disabled={offline}
+                pending={anyLoading}
+                onClick={() => void loadAllViews(true)}
               >
-                Refresh view
+                Refresh views
               </Button>
             )}
           </Inline>
         </Inline>
-
-        <Surface variant="surface" density="compact">
-          <Inline gap={8} align="center" wrap>
-            <Text variant="cap">Employee Access Policy</Text>
-            {grantedEmployees.length === 0 ? (
-              <Text variant="help">Board only — no employees currently granted outbound actions.</Text>
-            ) : (
-              grantedEmployees.map((subj) => (
-                <Badge key={subj} tone="neutral" dot={false}>
-                  {humanActorName(subj, data.agents)}
-                </Badge>
-              ))
-            )}
-          </Inline>
-        </Surface>
 
         {unknownOutbox.map((ob) => (
           <Notice
@@ -239,16 +294,31 @@ export function ExternalAppWorkspace() {
                 <Button
                   size="compact"
                   emphasis="quiet"
-                  disabled={reconcilingKey === ob.outbox_id}
-                  onClick={() => void handleResolveOutbox(ob.outbox_id, "failed")}
+                  tone="danger"
+                  disabled={offline || reconcilingKey === ob.outbox_id}
+                  onClick={() =>
+                    setPendingOutboxResolution({
+                      outboxId: ob.outbox_id,
+                      actionName: ob.action_name,
+                      idempotencyKey: ob.idempotency_key,
+                      outcome: "failed",
+                    })
+                  }
                 >
                   Mark failed
                 </Button>
                 <Button
                   size="compact"
                   emphasis="soft"
-                  disabled={reconcilingKey === ob.outbox_id}
-                  onClick={() => void handleResolveOutbox(ob.outbox_id, "succeeded")}
+                  disabled={offline || reconcilingKey === ob.outbox_id}
+                  onClick={() =>
+                    setPendingOutboxResolution({
+                      outboxId: ob.outbox_id,
+                      actionName: ob.action_name,
+                      idempotencyKey: ob.idempotency_key,
+                      outcome: "succeeded",
+                    })
+                  }
                 >
                   Mark succeeded
                 </Button>
@@ -256,35 +326,31 @@ export function ExternalAppWorkspace() {
                   size="compact"
                   emphasis="filled"
                   tone="brand"
+                  disabled={offline}
                   pending={reconcilingKey === ob.idempotency_key}
                   onClick={() => void handleReconcile(ob.idempotency_key)}
                 >
-                  Reconcile status
+                  Reconcile
                 </Button>
               </Inline>
             }
           >
-            Reconciling checks the original request safely so the external action cannot run twice. If this service has no lookup API, record its verified outcome manually.
+            Outbox record {ob.outbox_id} ({ob.idempotency_key}) timed out before confirmation.
           </Notice>
         ))}
 
-        {!viewSpec ? (
-          <Card title={connector.name} description={`Adapter: ${connector.adapter_type}`}>
-            <EmptyResult empty="This connected app exposes actions only and does not declare read-through views." />
-          </Card>
-        ) : viewPayload ? (
-          <ViewBlockRenderer
-            title={viewSpec.title}
-            connectorName={connector.name}
-            view={viewPayload}
-            refreshing={loading}
-            onRefresh={() => void loadView(true)}
-          />
+        {gridItems.length > 0 ? (
+          <WidgetGridRenderer items={gridItems} />
         ) : (
-          <Card title={viewSpec.title}>
-            <Text variant="help">{loading ? "Loading live data..." : "No data returned yet."}</Text>
+          <Card title={connector.name} description="Connector active">
+            <Text variant="help">
+              This connector exposes {(connector.actions ?? []).length} governed action(s) and
+              declares no read-through dashboard views.
+            </Text>
           </Card>
         )}
+
+        <ConnectorAccessPanel connector={connector} />
       </Stack>
 
       <ConsequenceConfirmDialog
@@ -293,14 +359,30 @@ export function ExternalAppWorkspace() {
         title={isConnectorPaused ? `Resume "${connector.name}"?` : `Pause "${connector.name}"?`}
         whatChanges={
           isConnectorPaused
-            ? `Allows authorized employees to resume calling actions on "${connector.name}".`
-            : `Immediately blocks all autonomous outbound calls to "${connector.name}" without pausing the rest of the company.`
+            ? `Restores outbound actions and inbound event streams for '${connector.name}'.`
+            : `Immediately blocks outbound actions and inbound webhooks/streams on '${connector.name}'.`
         }
-        whatStaysUntouched="Read-through Board views, other connected apps, and autonomous internal work continue uninterrupted."
+        whatStaysUntouched="All other connectors, /repo history, and Corporate Finance ledger entries remain untouched."
         confirmLabel={isConnectorPaused ? "Resume connector" : "Pause connector"}
         tone={isConnectorPaused ? "brand" : "danger"}
         onConfirm={handleToggleConnectorPause}
       />
+
+      {pendingOutboxResolution && (
+        <ConsequenceConfirmDialog
+          open={Boolean(pendingOutboxResolution)}
+          onOpenChange={(open) => {
+            if (!open) setPendingOutboxResolution(null);
+          }}
+          title={`Manually mark "${pendingOutboxResolution.actionName}" as ${pendingOutboxResolution.outcome}?`}
+          whatChanges={`Force-transitions outbox record '${pendingOutboxResolution.outboxId}' (${pendingOutboxResolution.idempotencyKey}) to '${pendingOutboxResolution.outcome}' without upstream confirmation.`}
+          whatStaysUntouched="Upstream remote state is NOT modified; audit logs record this manual Board override."
+          confirmLabel={`Mark ${pendingOutboxResolution.outcome}`}
+          tone="danger"
+          requireHold
+          onConfirm={handleResolveOutboxConfirmed}
+        />
+      )}
     </div>
   );
 }

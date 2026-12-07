@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from typing import Any
 
 import pytest
+from external.sdk.webhook_verify import verify_webhook_signature
 from starlette.testclient import TestClient
 from tests.fakes.events import FakeEventTransport
 from tests.fakes.sandbox import FakeSandboxRuntime
@@ -21,7 +22,6 @@ from sourdough.cli import main as cli_main
 from sourdough.company.admin.connector_oauth import ConnectorOAuthService
 from sourdough.company.admin.events import AdminEventHub
 from sourdough.company.connectors.auth import SecretStoreAuthContext
-from sourdough.external.webhook_verify import verify_webhook_signature
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.admin import (
     ConfigPatchResponseDto,
@@ -526,7 +526,8 @@ def test_wave2_admin_token_secret_error_fails_closed(monkeypatch: pytest.MonkeyP
         validate_admin_actor("board:owner", empty_sec)
 
 
-def test_wave2_oauth_state_ttl_expires_after_600s() -> None:
+@pytest.mark.asyncio
+async def test_wave2_oauth_state_ttl_expires_after_600s() -> None:
     """REQ-REF-08: OAuth state past 600s TTL is rejected with ValidationFailedError (422)."""
 
     class _Clk:
@@ -556,15 +557,15 @@ def test_wave2_oauth_state_ttl_expires_after_600s() -> None:
     clk = _Clk(1_000_000_000_000)
     fake_conn: Any = _OAuthConnectors()
     oauth = ConnectorOAuthService(connectors=fake_conn, clock=clk)
-    started = oauth.start_oauth("crm")
+    started = await oauth.start_oauth("crm")
     # Wrong connector name MUST NOT consume the valid connector's pending state token.
     with pytest.raises(ValidationFailedError):
-        oauth.finish_callback("other", code="abc", state_param=started.state)
+        await oauth.finish_callback("other", code="abc", state_param=started.state)
     assert started.state in oauth._oauth_states
 
     clk.t += 601 * 1_000_000_000
     with pytest.raises(ValidationFailedError, match="expired"):
-        oauth.finish_callback("crm", code="abc", state_param=started.state)
+        await oauth.finish_callback("crm", code="abc", state_param=started.state)
 
 
 def test_wave2_live_admin_ids_reload_strict_ingress_booleans_and_cli_flag(

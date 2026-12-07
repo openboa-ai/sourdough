@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Button, ToastViewport, Yogurt } from "@openboa/yogurt";
 import { AppShell } from "./components/AppShell";
 import { ConnectionScreen } from "./components/ConnectionScreen";
@@ -24,13 +25,59 @@ function RoutedClient() {
   const {
     appearance,
     connected,
+    client,
     activeRoute,
     data,
     toaster,
     openDirectCeo,
     openWorkNew,
     openConnectApp,
+    openAppView,
+    refreshAll,
+    pushToast,
   } = useCompany();
+
+  const oauthHandledRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!connected || !client || typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const isCallbackPath = url.pathname.replace(/\/+$/, "").endsWith("/oauth/callback");
+    const connector = url.searchParams.get("connector") || url.searchParams.get("oauth_connector");
+    const code = url.searchParams.get("code");
+    const state = url.searchParams.get("state");
+    if (!code || !state || (!isCallbackPath && !connector)) {
+      return;
+    }
+    const fingerprint = `${connector ?? "__state__"}:${state}`;
+    if (oauthHandledRef.current === fingerprint) return;
+    oauthHandledRef.current = fingerprint;
+    const fixedRedirectUri = `${url.origin}${url.pathname}`;
+    const call = connector
+      ? client.callbackConnectorOauth(connector, {
+          code,
+          state,
+          redirect_uri: `${fixedRedirectUri}?connector=${encodeURIComponent(connector)}`,
+        })
+      : client.callbackConnectorOauthByState({
+          code,
+          state,
+          redirect_uri: fixedRedirectUri,
+        });
+    void call
+      .then(async (res) => {
+        const resolvedName = res.name || connector || "";
+        pushToast(`Authorized OAuth connection for '${resolvedName}'.`);
+        window.history.replaceState({}, "", "/");
+        await refreshAll();
+        if (resolvedName) {
+          openAppView(resolvedName, "__summary__");
+        }
+      })
+      .catch((err: unknown) => {
+        pushToast(err instanceof Error ? err.message : "OAuth callback failed.");
+        window.history.replaceState({}, "", "/");
+      });
+  }, [connected, client, pushToast, refreshAll, openAppView]);
 
   const needsFounding = connected && data.status !== null && data.status.agent_count === 0;
 
@@ -87,6 +134,7 @@ function RoutedClient() {
       content = <CharterAuthorityFullscreen initialAgentId={activeRoute.agentId} />;
       break;
     case "app_view":
+    case "company_widget":
       content = <ExternalAppWorkspace />;
       topbarAction = (
         <Button size="compact" emphasis="soft" onClick={openConnectApp}>
@@ -98,7 +146,9 @@ function RoutedClient() {
       content = <AppConnectPage />;
       break;
     case "app_settings":
-      content = <AppSettingsPage connectorName={activeRoute.connectorName} />;
+      content = (
+        <AppSettingsPage key={activeRoute.connectorName} connectorName={activeRoute.connectorName} />
+      );
       break;
     case "finance":
       content = <FinanceWorkspace />;

@@ -17,11 +17,11 @@ from typing import Any
 
 import pytest
 from evals.simulators.paper_broker import PaperBrokerState, build_paper_broker_server
+from external.drivers.mcp import compute_tool_schema_hash
 from starlette.testclient import TestClient
 from tests.fakes.sandbox import FakeSandboxRuntime
 
 from sourdough.company import BootstrapDeps, BootstrapRequest, load_template_bundle, run_bootstrap
-from sourdough.external.mcp import compute_tool_schema_hash
 from sourdough.foundation.contracts.proxy import ActionCallRequest, ShiftPrincipal
 from sourdough.foundation.contracts.state_models import ShiftRecord
 from sourdough.server import ControlPlaneRuntime, build_control_plane
@@ -91,15 +91,15 @@ def _grant_broad_connector_access(admin: TestClient) -> None:
     pols = admin.post("/v1/admin/actions/call", json={"action": "policy.list", "args": {}}).json()[
         "data"
     ]["policies"]
-    ceo_boundary = next(p for p in pols if p["name"] == "founding-ceo-boundary")
+    ceo_grant = next(p for p in pols if p["name"] == "founding-ceo-policy")
     resp = admin.post(
         "/v1/admin/actions/call",
         json={
             "action": "policy.upsert",
             "args": {
-                "name": "founding-ceo-boundary",
-                "description": ceo_boundary["description"],
-                "expected_version": ceo_boundary["version"],
+                "name": "founding-ceo-policy",
+                "description": ceo_grant["description"],
+                "expected_version": ceo_grant["version"],
                 "statements": [
                     {"effect": "allow", "action_pattern": "collab.*"},
                     {"effect": "allow", "action_pattern": "work.*"},

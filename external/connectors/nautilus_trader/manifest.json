@@ -1,0 +1,253 @@
+{
+  "sort_order": 20,
+  "preset_id": "nautilus_trader",
+  "adapter_type": "http_webhook",
+  "display_name": "NautilusTrader",
+  "category": "trading",
+  "description": "NautilusTrader paper/backtest arena and live-promotion boundary with 5 read-through views and milestone webhooks.",
+  "default_environment": "sandbox",
+  "default_auth_kind": "none",
+  "default_inbound_mode": "webhook",
+  "default_config": {
+    "base_url": "http://127.0.0.1:8090",
+    "webhook_preset": "standard_webhooks",
+    "health_url": "{base_url}/healthz",
+    "reconcile_url": "{base_url}/v1/jobs/reconcile",
+    "outbound_actions": {
+      "submit_batch_backtest": {
+        "url": "{base_url}/v1/backtests/batch",
+        "method": "POST",
+        "summary": "Submit async walk-forward/CPCV backtest batch (202 Accepted) under engine-enforced gates.",
+        "read_only": false,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["candidates"],
+          "properties": {
+            "candidates": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["strategy_id", "name"],
+                "properties": {
+                  "strategy_id": { "type": "string", "minLength": 2, "maxLength": 80 },
+                  "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+                  "kind": { "type": "string", "enum": ["parametric", "python_signal"], "default": "parametric" },
+                  "template": { "type": "string", "default": "ema_cross_perp" },
+                  "params": { "type": "object" },
+                  "source_code": { "type": ["string", "null"] },
+                  "symbols": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string" }
+                  },
+                  "timeframe": { "type": "string", "default": "1h" },
+                  "parent_strategy_id": { "type": ["string", "null"] },
+                  "hypothesis": { "type": "string" },
+                  "author_agent_id": { "type": "string" }
+                }
+              }
+            },
+            "lookback_bars": { "type": "integer", "minimum": 80, "maximum": 4000, "default": 360 },
+            "data_source": {
+              "type": "string",
+              "enum": ["auto", "synthetic", "public_binance"],
+              "default": "auto"
+            },
+            "synthetic_seed": { "type": "integer", "default": 42 }
+          }
+        }
+      },
+      "get_diagnostics": {
+        "url": "{base_url}/v1/diagnostics",
+        "method": "GET",
+        "summary": "Fetch strategy diagnostics, regime attribution, and DSR/SPRT metrics.",
+        "read_only": true,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strategy_id": { "type": "string", "minLength": 2, "maxLength": 80 },
+            "job_id": { "type": "string", "minLength": 1, "maxLength": 120 }
+          }
+        }
+      },
+      "deploy_paper": {
+        "url": "{base_url}/v1/arena/deploy",
+        "method": "POST",
+        "summary": "Deploy a Stage-1-qualified strategy to an isolated paper challenger portfolio.",
+        "read_only": false,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategy_id"],
+          "properties": {
+            "strategy_id": { "type": "string", "minLength": 2, "maxLength": 80 },
+            "role": { "type": "string", "enum": ["challenger"], "default": "challenger" },
+            "candidate": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["strategy_id", "name"],
+              "properties": {
+                "strategy_id": { "type": "string", "minLength": 2, "maxLength": 80 },
+                "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+                "kind": { "type": "string", "enum": ["parametric", "python_signal"], "default": "parametric" },
+                "template": { "type": "string", "default": "ema_cross_perp" },
+                "params": { "type": "object" },
+                "source_code": { "type": ["string", "null"] },
+                "symbols": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "type": "string" }
+                },
+                "timeframe": { "type": "string", "default": "1h" },
+                "parent_strategy_id": { "type": ["string", "null"] },
+                "hypothesis": { "type": "string" },
+                "author_agent_id": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "retire_paper": {
+        "url": "{base_url}/v1/arena/retire",
+        "method": "POST",
+        "summary": "Retire an active paper challenger portfolio.",
+        "read_only": false,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategy_id"],
+          "properties": {
+            "strategy_id": { "type": "string", "minLength": 2, "maxLength": 80 },
+            "reason": { "type": "string", "default": "retired_by_researcher" }
+          }
+        }
+      },
+      "promote_champion": {
+        "url": "{base_url}/v1/arena/promote",
+        "method": "POST",
+        "summary": "Promote a Stage-2-verified paper challenger to Champion.",
+        "read_only": false,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategy_id"],
+          "properties": {
+            "strategy_id": { "type": "string", "minLength": 2, "maxLength": 80 },
+            "rationale": { "type": "string", "default": "" }
+          }
+        }
+      },
+      "get_job_status": {
+        "url": "{base_url}/v1/jobs/status",
+        "method": "GET",
+        "summary": "Inspect status of an async backtest or evaluation job.",
+        "read_only": true,
+        "input_schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "job_id": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 160 }
+          }
+        }
+      }
+    },
+    "views": {
+      "arena_kpis": {
+        "title": "Arena KPIs",
+        "layout": "metrics",
+        "url": "{base_url}/v1/views/arena_kpis",
+        "ttl_seconds": 15
+      },
+      "equity_curves": {
+        "title": "Cumulative Net Return (%)",
+        "layout": "series",
+        "url": "{base_url}/v1/views/equity_curves",
+        "ttl_seconds": 15
+      },
+      "strategy_leaderboard": {
+        "title": "Strategy Leaderboard",
+        "layout": "table",
+        "url": "{base_url}/v1/views/strategy_leaderboard",
+        "ttl_seconds": 15
+      },
+      "live_positions_fills": {
+        "title": "Live Positions & Fills",
+        "layout": "table",
+        "url": "{base_url}/v1/views/live_positions_fills",
+        "ttl_seconds": 10
+      },
+      "hillclimb_lineage": {
+        "title": "Hill-Climbing Lineage",
+        "layout": "table",
+        "url": "{base_url}/v1/views/hillclimb_lineage",
+        "ttl_seconds": 30
+      }
+    }
+  },
+  "default_call_policy": {
+    "allowed_hosts": ["127.0.0.1", "localhost", "paper-arena", "nautilus-arena"],
+    "allow_http": true,
+    "allow_private_ips": true,
+    "action_policies": {
+      "get_diagnostics": { "read_only": true, "outbox_required": false },
+      "get_job_status": { "read_only": true, "outbox_required": false },
+      "submit_batch_backtest": { "read_only": false, "outbox_required": true },
+      "deploy_paper": { "read_only": false, "outbox_required": true },
+      "retire_paper": { "read_only": false, "outbox_required": true },
+      "promote_champion": { "read_only": false, "outbox_required": true }
+    }
+  },
+  "auth_fields": [
+    {
+      "field_id": "arena_webhook_secret",
+      "label": "Webhook Signing Secret (whsec_...)",
+      "kind": "webhook_secret",
+      "required": false,
+      "description": "Shared signing secret for milestone webhooks into Sourdough.",
+      "target": "webhook_secret_ref",
+      "suggested_key": "nautilus_webhook_secret"
+    }
+  ],
+  "permission_presets": [
+    {
+      "preset_id": "read_only",
+      "label": "Read diagnostics only",
+      "description": "Inspect job status and diagnostics without mutating arena portfolios.",
+      "action_patterns": [
+        "connector.{name}.get_diagnostics",
+        "connector.{name}.get_job_status"
+      ]
+    },
+    {
+      "preset_id": "researcher",
+      "label": "Quant researcher (backtest & deploy)",
+      "description": "Submit backtest batches, inspect diagnostics, and deploy challengers.",
+      "action_patterns": [
+        "connector.{name}.submit_batch_backtest",
+        "connector.{name}.get_diagnostics",
+        "connector.{name}.get_job_status",
+        "connector.{name}.deploy_paper",
+        "connector.{name}.retire_paper"
+      ]
+    },
+    {
+      "preset_id": "standard",
+      "label": "Full sandbox arena access",
+      "description": "All actions on this sandbox NautilusTrader instance.",
+      "action_patterns": ["connector.{name}.*"]
+    }
+  ],
+  "default_views_hint": [
+    "arena_kpis",
+    "equity_curves",
+    "strategy_leaderboard",
+    "live_positions_fills",
+    "hillclimb_lineage"
+  ]
+}

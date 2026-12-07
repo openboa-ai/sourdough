@@ -301,13 +301,16 @@ connectors_table = sa.Table(
     sa.Column("inbound_mode", sa.Text, nullable=False, server_default="none"),
     sa.Column("webhook_secret_ref", sa.Text, nullable=True),
     sa.Column("call_policy_json", sa.Text, nullable=False, server_default="{}"),
+    sa.Column("cached_actions_json", sa.Text, nullable=False, server_default="[]"),
+    sa.Column("preset_id", sa.Text, nullable=True),
     sa.Column("status", sa.Text, nullable=False, server_default="active"),
     sa.Column("created_at_ns", INT64, nullable=False),
     sa.Column("updated_at_ns", INT64, nullable=False),
     sa.CheckConstraint("environment IN ('sandbox', 'test', 'live')", name="ck_connectors_env"),
     sa.CheckConstraint("auth_kind IN ('none', 'bearer', 'oauth2')", name="ck_connectors_auth"),
     sa.CheckConstraint(
-        "inbound_mode IN ('none', 'webhook', 'transport')", name="ck_connectors_inbound"
+        "inbound_mode IN ('none', 'webhook', 'transport', 'stream')",
+        name="ck_connectors_inbound",
     ),
     sa.CheckConstraint("status IN ('active', 'disabled')", name="ck_connectors_status"),
     sqlite_strict=True,

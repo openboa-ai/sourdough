@@ -110,7 +110,7 @@ def _start_live_dual_server(
     raise RuntimeError("DualListenerServer failed to start in time.")
 
 
-def _assert_publish_sod(proxy_port: int, ceo_tok: str, fin_tok: str) -> None:
+def _assert_publish_sod(proxy_port: int, ceo_tok: str, fin_tok: str, branch: str) -> None:
     url = f"http://127.0.0.1:{proxy_port}/v1/actions/call"
     ceo_hdr = {"Authorization": f"Bearer {ceo_tok}"}
     fin_hdr = {"Authorization": f"Bearer {fin_tok}"}
@@ -120,7 +120,7 @@ def _assert_publish_sod(proxy_port: int, ceo_tok: str, fin_tok: str) -> None:
         headers=ceo_hdr,
         json={
             "action": "company.publish",
-            "args": {"mode": "propose", "branch": "work/ceo/charter-v2"},
+            "args": {"mode": "propose", "branch": branch},
         },
     )
     assert prop.status_code == 200 and prop.json()["data"]["status"] == "proposed"
@@ -130,7 +130,7 @@ def _assert_publish_sod(proxy_port: int, ceo_tok: str, fin_tok: str) -> None:
         headers=ceo_hdr,
         json={
             "action": "company.publish",
-            "args": {"mode": "merge", "branch": "work/ceo/charter-v2"},
+            "args": {"mode": "merge", "branch": branch},
         },
     )
     assert self_merge.status_code == 403
@@ -140,10 +140,44 @@ def _assert_publish_sod(proxy_port: int, ceo_tok: str, fin_tok: str) -> None:
         headers=fin_hdr,
         json={
             "action": "company.publish",
-            "args": {"mode": "merge", "branch": "work/ceo/charter-v2"},
+            "args": {"mode": "merge", "branch": branch},
         },
     )
     assert peer_merge.status_code == 200 and peer_merge.json()["data"]["status"] == "merged"
+
+
+def _assert_board_only_charter_merge(
+    wt: pathlib.Path,
+    proxy_port: int,
+    admin_port: int,
+    ceo_tok: str,
+    fin_tok: str,
+) -> None:
+    """Verify Board-only default protected CHARTER.md blocks peer merge and allows Board merge."""
+    assert _git(["checkout", "main"], cwd=wt).returncode == 0
+    assert _git(["pull", "--rebase", "origin", "main"], cwd=wt, token=ceo_tok).returncode == 0
+    (wt / "CHARTER.md").write_text("# Updated Charter v2\n", encoding="utf-8")
+    assert _git(["add", "CHARTER.md"], cwd=wt).returncode == 0
+    assert _git(["commit", "-m", "feat(charter): propose v2"], cwd=wt).returncode == 0
+    assert _git(["checkout", "-b", "work/ceo/charter-v2"], cwd=wt).returncode == 0
+    assert _git(["push", "origin", "work/ceo/charter-v2"], cwd=wt, token=ceo_tok).returncode == 0
+    peer_charter = httpx.post(
+        f"http://127.0.0.1:{proxy_port}/v1/actions/call",
+        headers={"Authorization": f"Bearer {fin_tok}"},
+        json={
+            "action": "company.publish",
+            "args": {"mode": "merge", "branch": "work/ceo/charter-v2"},
+        },
+    )
+    assert peer_charter.status_code == 403
+    board_charter = httpx.post(
+        f"http://127.0.0.1:{admin_port}/v1/admin/actions/call",
+        json={
+            "action": "company.publish",
+            "args": {"mode": "merge", "branch": "work/ceo/charter-v2"},
+        },
+    )
+    assert board_charter.status_code == 200
 
 
 def test_live_git_smart_http_proxy_isolation_and_tier3_peer_merge(tmp_path: pathlib.Path) -> None:
@@ -174,18 +208,20 @@ def test_live_git_smart_http_proxy_isolation_and_tier3_peer_merge(tmp_path: path
         assert denied_sib.returncode != 0 and b"403" in denied_sib.stderr
         assert _git(["reset", "--hard", "HEAD~1"], cwd=wt).returncode == 0
 
-        # 3. Tier 3 CHARTER.md direct push -> REJECTED; branch work/ceo/charter-v2 -> ALLOWED!
-        (wt / "CHARTER.md").write_text("# Updated Charter v2\n", encoding="utf-8")
-        assert _git(["add", "CHARTER.md"], cwd=wt).returncode == 0
-        assert _git(["commit", "-m", "feat(charter): propose v2"], cwd=wt).returncode == 0
+        # 3. Tier 3 AGENTS.md direct push -> REJECTED; branch work/ceo/agents-v2 -> ALLOWED!
+        (wt / "AGENTS.md").write_text("# Updated Shared Rules v2\n", encoding="utf-8")
+        assert _git(["add", "AGENTS.md"], cwd=wt).returncode == 0
+        assert _git(["commit", "-m", "feat(agents): propose v2"], cwd=wt).returncode == 0
         assert _git(["push", "origin", "main"], cwd=wt, token=ceo_tok).returncode != 0
-        assert _git(["checkout", "-b", "work/ceo/charter-v2"], cwd=wt).returncode == 0
-        assert (
-            _git(["push", "origin", "work/ceo/charter-v2"], cwd=wt, token=ceo_tok).returncode == 0
-        )
+        assert _git(["checkout", "-b", "work/ceo/agents-v2"], cwd=wt).returncode == 0
+        assert _git(["push", "origin", "work/ceo/agents-v2"], cwd=wt, token=ceo_tok).returncode == 0
 
         # 4. company.publish: propose OK, ceo self-merge DENIED (403), finance peer merge OK!
-        _assert_publish_sod(proxy_port, ceo_tok, fin_tok)
+        _assert_publish_sod(proxy_port, ceo_tok, fin_tok, "work/ceo/agents-v2")
+        assert rt.repo.read_file("AGENTS.md") == b"# Updated Shared Rules v2\n"
+
+        # 5. Board-only default protected CHARTER.md blocks peer merge and allows Board merge!
+        _assert_board_only_charter_merge(wt, proxy_port, admin_port, ceo_tok, fin_tok)
         assert rt.repo.read_file("CHARTER.md") == b"# Updated Charter v2\n"
     finally:
         rt.server.shutdown()

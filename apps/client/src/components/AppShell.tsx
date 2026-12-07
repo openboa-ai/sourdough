@@ -60,6 +60,7 @@ function labelForRoute(
   ctx: {
     agents: ReturnType<typeof useCompany>["data"]["agents"];
     workItems: ReturnType<typeof useCompany>["data"]["workItems"];
+    repoWidgets: ReturnType<typeof useCompany>["data"]["repoWidgets"];
     appTitle: (connectorName: string, viewId: string) => string;
   },
 ): string {
@@ -96,6 +97,10 @@ function labelForRoute(
       return "Charter & Authority";
     case "app_view":
       return ctx.appTitle(route.connectorName, route.viewId);
+    case "company_widget": {
+      const w = ctx.repoWidgets.find((item) => item.path === route.widgetPath);
+      return w?.title ?? route.widgetPath;
+    }
     case "app_connect":
       return "Connect App";
     case "app_settings":
@@ -135,6 +140,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     goForward,
     setWorkspace,
     openAppView,
+    openCompanyWidget,
     openDirectCeo,
     openConnectApp,
     openEmployeeDesk,
@@ -278,6 +284,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
   const activeTitle = labelForRoute(activeRoute, {
     agents: data.agents,
     workItems: data.workItems,
+    repoWidgets: data.repoWidgets,
     appTitle: resolveAppTitle,
   });
 
@@ -287,9 +294,10 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
     return labelForRoute(parent, {
       agents: data.agents,
       workItems: data.workItems,
+      repoWidgets: data.repoWidgets,
       appTitle: resolveAppTitle,
     });
-  }, [data.agents, data.workItems, routeStack, workspace]);
+  }, [data.agents, data.workItems, data.repoWidgets, routeStack, workspace]);
 
   // 5-Surface Core IA (Flow merged cleanly into Desks->Floor and Work->DAG)
   const primaryItems: Array<{
@@ -418,7 +426,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
           })}
         </SidebarGroup>
 
-        {(appViewEntries.length > 0 || !sidebarCollapsed) && (
+        {(appViewEntries.length > 0 || data.repoWidgets.length > 0 || !sidebarCollapsed) && (
           <SidebarGroup label="Apps">
             {appViewEntries.map((entry) => {
               const isCurrent =
@@ -440,6 +448,19 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
                     ) : undefined
                   }
                   onSelect={() => openAppView(entry.connectorName, entry.viewId)}
+                />
+              );
+            })}
+            {data.repoWidgets.map((widget) => {
+              const isCurrent =
+                activeRoute.kind === "company_widget" && activeRoute.widgetPath === widget.path;
+              return (
+                <SidebarItem
+                  key={widget.path}
+                  label={widget.title}
+                  icon={<Icon name="chart" size={16} />}
+                  active={isCurrent}
+                  onSelect={() => openCompanyWidget(widget.path)}
                 />
               );
             })}
@@ -559,6 +580,7 @@ export function AppShell({ children, topbarAction, fillHeight = false }: AppShel
         onOpenWork={(id) => openWorkDetail(id)}
         onOpenFile={(path) => openRepoFile(path)}
         onOpenAppView={openAppView}
+        onOpenCompanyWidget={openCompanyWidget}
       />
 
       <ConsequenceConfirmDialog

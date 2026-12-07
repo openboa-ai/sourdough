@@ -25,7 +25,11 @@ from sourdough.foundation.inbox_payload import unwrap_inbox_data
 
 
 def load_agent_consolidation_feedback(
-    state: StateStore, agent_id: str, *, after_entry_id: int
+    state: StateStore,
+    agent_id: str,
+    *,
+    after_entry_id: int,
+    after_audit_denied_ns: int = 0,
 ) -> tuple[ConsolidationFeedbackInput, ...]:
     """Load contrastive critiques, escalations, failed verifications & denied audits (ADR-48)."""
     clean = normalize_agent_id(agent_id)
@@ -50,6 +54,8 @@ def load_agent_consolidation_feedback(
             )
         )
     for rec in denied:
+        if rec.occurred_at_ns <= after_audit_denied_ns:
+            continue
         out.append(
             ConsolidationFeedbackInput(
                 entry_id=0,
@@ -117,7 +123,10 @@ def plan_agent_consolidation(
         state, agent_id, after_entry_id=consolidation.read_outcome_cursor(agent_id)
     )
     feedback = load_agent_consolidation_feedback(
-        state, agent_id, after_entry_id=consolidation.read_feedback_cursor(agent_id)
+        state,
+        agent_id,
+        after_entry_id=consolidation.read_feedback_cursor(agent_id),
+        after_audit_denied_ns=consolidation.read_audit_denied_cursor(agent_id),
     )
     return consolidation.plan(
         agent_id,
@@ -156,6 +165,7 @@ def finalize_consolidation_outcome(
             cons_plan.newest_shift_id
             or cons_plan.newest_outcome_entry_id is not None
             or cons_plan.newest_feedback_entry_id is not None
+            or cons_plan.newest_audit_denied_ns is not None
         )
         and result.status == "succeeded"
         and consolidation is not None
@@ -166,5 +176,6 @@ def finalize_consolidation_outcome(
             updated_at_ns=finished_ns,
             outcome_entry_id=cons_plan.newest_outcome_entry_id,
             feedback_entry_id=cons_plan.newest_feedback_entry_id,
+            audit_denied_ns=cons_plan.newest_audit_denied_ns,
         )
     return None

@@ -241,6 +241,8 @@ async def handle_webhook(request: Request, deps: AdminIngressDeps) -> JSONRespon
             raw_body=raw_body,
             received_at_ns=deps.clock.now_ns(),
         )
+        if res.challenge_response is not None:
+            return JSONResponse(dict(res.challenge_response), status_code=200)
         return JSONResponse(
             {"accepted": res.accepted_events, "deduplicated": res.deduplicated_events},
             status_code=202,
@@ -279,10 +281,10 @@ async def handle_pause_engage(request: Request, deps: AdminIngressDeps) -> JSONR
         if not isinstance(body.get("scope"), str):
             raise ValidationFailedError("POST /v1/admin/pause requires string 'scope'.")
         actor = extract_admin_actor(request, deps)
-        res = await deps.admin_ops.engage_pause(
-            body["scope"], reason=str(body.get("reason", "")), actor_id=actor
+        reason = str(body.get("reason", ""))
+        return dataclass_to_json_response(
+            await deps.admin_ops.engage_pause(body["scope"], reason=reason, actor_id=actor)
         )
-        return dataclass_to_json_response(res)
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -293,7 +295,6 @@ async def handle_pause_resume(request: Request, deps: AdminIngressDeps) -> JSONR
     try:
         scope = str(request.path_params["scope"])
         actor = extract_admin_actor(request, deps)
-        res = await deps.admin_ops.resume_pause(scope, actor_id=actor)
-        return dataclass_to_json_response(res)
+        return dataclass_to_json_response(await deps.admin_ops.resume_pause(scope, actor_id=actor))
     except SourdoughError as exc:
         return problem_response(exc, request)

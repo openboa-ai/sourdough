@@ -132,6 +132,10 @@ class ConsolidationPlanner:
         val = self._read_cursor_doc(agent_id).get("last_consolidated_feedback_id")
         return int(val) if isinstance(val, int) else 0
 
+    def read_audit_denied_cursor(self, agent_id: str) -> int:
+        val = self._read_cursor_doc(agent_id).get("last_consolidated_audit_denied_ns")
+        return int(val) if isinstance(val, int) else 0
+
     def advance_cursor(
         self,
         agent_id: str,
@@ -140,6 +144,7 @@ class ConsolidationPlanner:
         updated_at_ns: int,
         outcome_entry_id: int | None = None,
         feedback_entry_id: int | None = None,
+        audit_denied_ns: int | None = None,
     ) -> None:
         """Advance cursors atomically STRICTLY after Git push succeeds; clears diversion hold."""
         prev = self._read_cursor_doc(agent_id)
@@ -156,12 +161,18 @@ class ConsolidationPlanner:
             if feedback_entry_id is not None
             else (int(prev_fb) if isinstance(prev_fb, int) else 0)
         )
+        prev_audit = prev.get("last_consolidated_audit_denied_ns")
+        prev_audit_int = int(prev_audit) if isinstance(prev_audit, int) else 0
+        next_audit = (
+            max(prev_audit_int, audit_denied_ns) if audit_denied_ns is not None else prev_audit_int
+        )
         self._write_cursor_doc(
             agent_id,
             {
                 "last_consolidated_shift_id": next_shift,
                 "last_consolidated_entry_id": next_entry,
                 "last_consolidated_feedback_id": next_fb,
+                "last_consolidated_audit_denied_ns": next_audit,
                 "updated_at_ns": updated_at_ns,
             },
         )
@@ -238,11 +249,17 @@ class ConsolidationPlanner:
 
     def _build_feedback_digest(
         self, agent_id: str, recent_feedback: Sequence[ConsolidationFeedbackInput]
-    ) -> tuple[int | None, int, bytes]:
+    ) -> tuple[int | None, int | None, int, bytes]:
         after_id = self.read_feedback_cursor(agent_id)
-        fresh = [f for f in recent_feedback if f.entry_id == 0 or f.entry_id > after_id]
+        after_audit_ns = self.read_audit_denied_cursor(agent_id)
+        fresh = [
+            f
+            for f in recent_feedback
+            if (f.source_kind == "audit_denied" and f.created_at_ns > after_audit_ns)
+            or (f.source_kind != "audit_denied" and f.entry_id > after_id)
+        ]
         if not fresh:
-            return None, 0, b""
+            return None, None, 0, b""
         lines = [
             json.dumps(
                 {
@@ -260,8 +277,10 @@ class ConsolidationPlanner:
         ]
         positive_ids = [f.entry_id for f in fresh if f.entry_id > 0]
         newest_id = max(positive_ids) if positive_ids else None
+        audit_times = [f.created_at_ns for f in fresh if f.source_kind == "audit_denied"]
+        newest_audit_ns = max(audit_times) if audit_times else None
         packed = _pack_jsonl_lines_tail(lines, MAX_FEEDBACK_DIGEST_BYTES)
-        return newest_id, len(fresh), packed
+        return newest_id, newest_audit_ns, len(fresh), packed
 
     def plan(
         self,
@@ -277,7 +296,7 @@ class ConsolidationPlanner:
         newest_entry, outcome_count, outcome_bytes = self._build_outcome_digest(
             agent_id, recent_outcomes
         )
-        newest_fb, feedback_count, feedback_bytes = self._build_feedback_digest(
+        newest_fb, newest_audit_ns, feedback_count, feedback_bytes = self._build_feedback_digest(
             agent_id, recent_feedback
         )
         newest_shift = active_shifts[-1] if active_shifts else None
@@ -311,6 +330,7 @@ class ConsolidationPlanner:
             outcome_digest_bytes=outcome_bytes,
             outcome_count=outcome_count,
             newest_feedback_entry_id=newest_fb,
+            newest_audit_denied_ns=newest_audit_ns,
             feedback_digest_bytes=feedback_bytes,
             feedback_count=feedback_count,
         )

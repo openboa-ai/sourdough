@@ -4,18 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel
+
+ViewLayout = Literal["metrics", "table", "series", "json", "markdown", "progress"]
 
 
 @dataclass(frozen=True, slots=True)
 class ConnectorCapabilities:
     supports_outbound: bool = True
     supports_webhook_inbound: bool = False
+    supports_stream_inbound: bool = False
     supports_idempotency_key: bool = False
     supports_reconcile: bool = False
     supports_views: bool = False
+    supports_pinning: bool = False
+    requires_explicit_read_only_policy: bool = False
+    supports_oauth_discovery: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +32,51 @@ class OAuthConfig:
     token_url: str
     scopes: tuple[str, ...] = ()
     pkce_required: bool = True
+    client_id: str | None = None
+    resource: str | None = None
+    discovery_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialFieldSpec:
+    """Declarative write-only credential slot exposed by a prebuilt connector preset."""
+
+    field_id: str
+    label: str
+    kind: Literal["token", "json_secret", "oauth2", "webhook_secret"]
+    required: bool = False
+    description: str = ""
+    target: Literal["secret_ref", "webhook_secret_ref"] = "secret_ref"
+    suggested_key: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PermissionPresetSpec:
+    """Named least-privilege employee access template for one connector preset."""
+
+    preset_id: str
+    label: str
+    description: str
+    action_patterns: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorPresetManifest:
+    """Static prebuilt connector manifest rendered by Board Client with zero code execution."""
+
+    preset_id: str
+    adapter_type: str
+    display_name: str
+    category: str
+    description: str
+    default_environment: Literal["sandbox", "test", "live"] = "sandbox"
+    default_auth_kind: Literal["none", "bearer", "oauth2"] = "none"
+    default_inbound_mode: Literal["none", "webhook", "transport", "stream"] = "none"
+    default_config: Mapping[str, Any] = field(default_factory=dict)
+    default_call_policy: Mapping[str, Any] = field(default_factory=dict)
+    auth_fields: tuple[CredentialFieldSpec, ...] = ()
+    permission_presets: tuple[PermissionPresetSpec, ...] = ()
+    default_views_hint: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,14 +229,32 @@ class NormalizedInboundEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class WebhookParseResult:
+    """Parsed webhook result allowing verified challenge handshakes (e.g. url_verification)."""
+
+    events: Sequence[NormalizedInboundEvent] = ()
+    challenge_response: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectorViewSpec:
     """Optional read-through dashboard view declaration (zero Core DB tables)."""
 
     view_id: str
     title: str
-    layout: Literal["metrics", "table", "series", "json"]
+    layout: ViewLayout
+    ttl_seconds: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class StreamOpenSpec:
+    """Adapter-prepared outbound stream connection specification (URL + headers)."""
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+
+@runtime_checkable
 class ConnectorAdapter(Protocol):
     """Unified stateless, secret-less adapter contract owned by Core (implemented in external/)."""
 
@@ -194,7 +263,7 @@ class ConnectorAdapter(Protocol):
 
     def config_schema(self) -> type[BaseModel]: ...
 
-    def oauth_config(self) -> OAuthConfig | None: ...
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None: ...
 
     async def health_check(
         self,
@@ -236,9 +305,9 @@ class ConnectorAdapter(Protocol):
         raw_request: RawWebhookRequest,
         *,
         webhook_auth: AuthContext | None,
-    ) -> Sequence[NormalizedInboundEvent]: ...
+    ) -> Sequence[NormalizedInboundEvent] | WebhookParseResult: ...
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]: ...
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]: ...
 
     async def fetch_view(
         self,
@@ -249,3 +318,77 @@ class ConnectorAdapter(Protocol):
         http: HttpClient,
         auth: AuthContext | None,
     ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class StaticActionAdapter(Protocol):
+    """Optional SPI Protocol for adapters whose actions can be derived statically from config."""
+
+    def static_actions(self, config: BaseModel) -> Sequence[ConnectorActionSpec]: ...
+
+
+@runtime_checkable
+class PinnableConnectorAdapter(Protocol):
+    """Optional SPI Protocol for adapters supporting 2-step SHA-256 schema preview & pinning."""
+
+    async def preview_tools(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+    ) -> Sequence[tuple[ConnectorActionSpec, str]]: ...
+
+    def apply_approved_pins(
+        self,
+        raw_config: Mapping[str, Any],
+        approved_pins: Mapping[str, str],
+    ) -> Mapping[str, Any]: ...
+
+    def extract_pinned_hashes(self, raw_config: Mapping[str, Any]) -> Mapping[str, str]: ...
+
+
+@runtime_checkable
+class StreamableConnectorAdapter(Protocol):
+    """Optional SPI Protocol for adapters supporting Plane 1 supervised SSE inbound streams."""
+
+    async def prepare_stream(
+        self,
+        config: BaseModel,
+        *,
+        http: HttpClient,
+        auth: AuthContext | None,
+        last_event_id: str | None = None,
+    ) -> StreamOpenSpec | None: ...
+
+    def parse_stream_event(
+        self,
+        config: BaseModel,
+        *,
+        event_id: str | None,
+        event_type: str,
+        data: str,
+        now_ns: int,
+    ) -> NormalizedInboundEvent | None: ...
+
+
+@runtime_checkable
+class OAuthDiscoverableAdapter(Protocol):
+    """Optional SPI Protocol for adapters supporting RFC 9728 OAuth 2.1 endpoint discovery."""
+
+    def discovery_url(self, config: BaseModel) -> str | None: ...
+
+    def apply_discovered_oauth(
+        self,
+        raw_config: Mapping[str, Any],
+        oauth: OAuthConfig,
+    ) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class ConnectorPlugin(Protocol):
+    """Entry-point plugin contract registered under entry_points(group='sourdough.connectors')."""
+
+    def get_adapters(self) -> Sequence[ConnectorAdapter]: ...
+
+    def get_presets(self) -> Sequence[ConnectorPresetManifest]: ...

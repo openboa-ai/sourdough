@@ -102,6 +102,7 @@
                     "http://127.0.0.1:18080/*",
                     "https://openboa.ai/*",
                     "https://github.com/openboa-ai/*",
+                    "https://github.com/login/oauth/*",
                 },
             },
         },

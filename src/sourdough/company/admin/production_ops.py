@@ -146,13 +146,23 @@ class CompanyAdminProductionOps:
     ) -> ConnectorPatchDto:
         return await self._recovery.patch_connector(name, payload, actor_id=actor_id)
 
-    async def start_connector_oauth(self, name: str) -> OAuthStartDto:
-        return self._oauth.start_oauth(name)
+    async def start_connector_oauth(
+        self, name: str, *, redirect_uri: str | None = None
+    ) -> OAuthStartDto:
+        return await self._oauth.start_oauth(name, redirect_uri=redirect_uri)
 
     async def callback_connector_oauth(
-        self, name: str, *, code: str, state: str, actor_id: str = "board:owner"
+        self,
+        name: str | None,
+        *,
+        code: str,
+        state: str,
+        redirect_uri: str | None = None,
+        actor_id: str = "board:owner",
     ) -> OAuthCallbackDto:
-        return self._oauth.finish_callback(name, code=code, state_param=state, actor_id=actor_id)
+        return await self._oauth.finish_callback(
+            name, code=code, state_param=state, redirect_uri=redirect_uri, actor_id=actor_id
+        )
 
 
 __all__ = [

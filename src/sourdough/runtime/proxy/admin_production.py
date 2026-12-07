@@ -186,7 +186,13 @@ async def handle_start_connector_oauth(request: Request, deps: AdminIngressDeps)
         return problem_response(NotFoundError("Connector OAuth endpoint not enabled."), request)
     try:
         name = str(request.path_params["name"])
-        return dataclass_to_json_response(await deps.admin_prod.start_connector_oauth(name))
+        body = await read_json_object(request, allow_empty=True, label="OAuth start body")
+        redirect_uri = body.get("redirect_uri")
+        if redirect_uri is not None and not isinstance(redirect_uri, str):
+            raise ValidationFailedError("OAuth 'redirect_uri' must be a string.")
+        return dataclass_to_json_response(
+            await deps.admin_prod.start_connector_oauth(name, redirect_uri=redirect_uri)
+        )
     except SourdoughError as exc:
         return problem_response(exc, request)
 
@@ -195,17 +201,23 @@ async def handle_callback_connector_oauth(request: Request, deps: AdminIngressDe
     if deps.admin_prod is None:
         return problem_response(NotFoundError("Connector OAuth callback not enabled."), request)
     try:
-        name = str(request.path_params["name"])
+        raw_name = request.path_params.get("name")
+        name: str | None = str(raw_name) if raw_name else None
         code = request.query_params.get("code", "")
         state = request.query_params.get("state", "")
-        if not code and request.method == "POST":
+        redirect_uri: str | None = request.query_params.get("redirect_uri") or None
+        if request.method == "POST":
             body = await read_json_object(request, allow_empty=True, label="OAuth callback body")
-            code = str(body.get("code", ""))
-            state = str(body.get("state", ""))
+            if not code:
+                code = str(body.get("code", ""))
+            if not state:
+                state = str(body.get("state", ""))
+            if redirect_uri is None and isinstance(body.get("redirect_uri"), str):
+                redirect_uri = body["redirect_uri"]
         actor = extract_admin_actor(request, deps)
         return dataclass_to_json_response(
             await deps.admin_prod.callback_connector_oauth(
-                name, code=code, state=state, actor_id=actor
+                name, code=code, state=state, redirect_uri=redirect_uri, actor_id=actor
             )
         )
     except SourdoughError as exc:

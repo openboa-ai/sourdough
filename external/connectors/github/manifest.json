@@ -1,0 +1,48 @@
+{
+  "sort_order": 10,
+  "preset_id": "github",
+  "adapter_type": "mcp",
+  "display_name": "GitHub",
+  "category": "engineering",
+  "description": "Connect GitHub Remote MCP with PAT Bearer or OAuth 2.1 PKCE.",
+  "default_environment": "sandbox",
+  "default_auth_kind": "bearer",
+  "default_inbound_mode": "none",
+  "default_config": {
+    "server_url": "https://api.githubcopilot.com/mcp/",
+    "oauth_authorize_url": "https://github.com/login/oauth/authorize",
+    "oauth_token_url": "https://github.com/login/oauth/access_token",
+    "oauth_scopes": ["repo", "read:org"]
+  },
+  "default_call_policy": {
+    "allowed_hosts": ["api.githubcopilot.com", "github.com", "api.github.com"],
+    "allow_http": false,
+    "allow_private_ips": false
+  },
+  "auth_fields": [
+    {
+      "field_id": "pat_or_oauth",
+      "label": "GitHub PAT or OAuth Token",
+      "kind": "token",
+      "required": true,
+      "description": "Personal Access Token (fine-grained) or completed OAuth 2.1 token.",
+      "target": "secret_ref",
+      "suggested_key": "github_token"
+    }
+  ],
+  "permission_presets": [
+    {
+      "preset_id": "read_only",
+      "label": "Read-only inspection",
+      "description": "Inspect repositories, issues, and pull requests without mutations.",
+      "action_patterns": ["connector.{name}.get_*", "connector.{name}.list_*"]
+    },
+    {
+      "preset_id": "standard",
+      "label": "Standard contributor",
+      "description": "Call all approved pinned GitHub actions on this connector.",
+      "action_patterns": ["connector.{name}.*"]
+    }
+  ],
+  "default_views_hint": []
+}

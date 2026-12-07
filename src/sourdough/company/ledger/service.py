@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from sourdough.company.handlers.common import paginate_items
+from sourdough.company.ledger.guards import assert_live_connector_for_ledger
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.proxy import UsageRecordInput
 from sourdough.foundation.contracts.state import StateStore
@@ -171,6 +172,12 @@ class LedgerService:
             for leg in req.entries
         ]
         with self._state.begin_write() as uow:
+            assert_live_connector_for_ledger(
+                uow,
+                outbox_id=req.outbox_id,
+                source_ref=req.source_ref,
+                idempotency_key=req.idempotency_key,
+            )
             saved = uow.ledger.post_transaction(
                 LedgerTransactionRecord(
                     tx_id=tx_id,
@@ -397,6 +404,12 @@ class LedgerService:
         }
         debit_code, credit_code = acct_map[event.kind]
         with self._state.begin_write() as uow:
+            assert_live_connector_for_ledger(
+                uow,
+                source_ref=f"{connector_name}:{event.external_ref}",
+                idempotency_key=idem_key,
+                connector_name=connector_name,
+            )
             d_acct = uow.ledger.get_account_by_code(debit_code)
             c_acct = uow.ledger.get_account_by_code(credit_code)
             if d_acct is None or c_acct is None:

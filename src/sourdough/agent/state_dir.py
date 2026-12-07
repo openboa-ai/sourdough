@@ -64,8 +64,8 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
         '- `work.comment`: `{work_id, body, kind?: "comment|elicitation|status_update|'
         'verification", target_id?, reply_to_entry_id?, await_input?, health?, audience?, '
         "idempotency_key?}`\n"
-        '- `work.record_outcome`: `{work_id, outcome_status: "exceeded|met|missed|mixed", '
-        "outcome_summary, follow_ups?}`\n"
+        '- `work.record_outcome`: `{work_id, verdict: "exceeded|met|missed|mixed", '
+        "summary, details?, metrics?, follow_ups?}`\n"
         '- `company.publish`: `{mode: "propose|merge", branch, work_id?, complete_work?, '
         'expected_work_version?}` (reviewers approve & merge via `mode="merge", '
         "complete_work=true`; there is no separate `work.review` action)\n\n"

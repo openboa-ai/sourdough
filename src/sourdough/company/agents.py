@@ -252,13 +252,18 @@ class AgentService:
         grant_ids: tuple[str, ...],
     ) -> None:
         delegator = load_resolved_bindings(uow, req.actor_id, now_ns=now_ns)
-        for pid in (*boundary_ids, *grant_ids):
+        for pid, kind in (
+            *((p, "boundary") for p in boundary_ids),
+            *((p, "grant") for p in grant_ids),
+        ):
+            k: Literal["boundary", "grant"] = "boundary" if kind == "boundary" else "grant"
             verify_non_escalating_delegation(
                 delegator_bindings=delegator,
                 candidate_statements=uow.policies.list_statements(pid),
                 candidate_resource_scope=req.resource_scope,
                 company_denied_actions=cfg.company.denied_actions,
                 now_ns=now_ns,
+                target_binding_kind=k,
             )
 
     def _bind_hire_policies(
@@ -380,16 +385,12 @@ class AgentService:
             uow.commit()
 
         if self._repo is not None:
-            self._ensure_agent_dir_scaffold(agent)
-        return agent
-
-    def _ensure_agent_dir_scaffold(self, agent: AgentRecord) -> None:
-        assert self._repo is not None
-        self._repo.ensure_repo(
-            initial_files=_default_agent_scaffold(
-                agent.agent_id, agent.name, agent.role, agent.mission
+            self._repo.ensure_repo(
+                initial_files=_default_agent_scaffold(
+                    agent.agent_id, agent.name, agent.role, agent.mission
+                )
             )
-        )
+        return agent
 
     def update(
         self,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -13,10 +14,45 @@ from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.errors import UnauthorizedError, ValidationFailedError
 
 
-def _secret_key_bytes(secret: str) -> bytes:
+def _secret_key_candidates(secret: str) -> tuple[bytes, ...]:
+    """Return candidate HMAC key bytes supporting Standard Webhooks base64 & raw UTF-8 whsec_."""
+    raw_bytes = secret.encode("utf-8")
     if secret.startswith("whsec_"):
-        return base64.b64decode(secret.removeprefix("whsec_"))
-    return secret.encode("utf-8")
+        suffix = secret.removeprefix("whsec_")
+        try:
+            decoded = base64.b64decode(suffix, validate=True)
+        except binascii.Error, ValueError:
+            return (raw_bytes,)
+        if decoded and decoded != raw_bytes:
+            return (decoded, raw_bytes)
+    return (raw_bytes,)
+
+
+def _secret_key_bytes(secret: str) -> bytes:
+    return _secret_key_candidates(secret)[0]
+
+
+def _extract_bearer_token(raw: str, *, is_oauth: bool) -> str:
+    """Extract only access_token from structured OAuth JSON envelopes; never leak refresh_token."""
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            if is_oauth:
+                raise ValidationFailedError(
+                    "OAuth2 connector secret is malformed JSON; re-authorize connector."
+                ) from None
+            return raw
+        if isinstance(parsed, dict):
+            access = parsed.get("access_token")
+            if isinstance(access, str) and access.strip():
+                return access.strip()
+            if is_oauth or "refresh_token" in parsed:
+                raise ValidationFailedError(
+                    "OAuth2 secret envelope missing required 'access_token'."
+                )
+    return raw
 
 
 class SecretStoreAuthContext:
@@ -84,7 +120,8 @@ class SecretStoreAuthContext:
                 headers[header_name] = val
             return
         if self.auth_kind in {"bearer", "oauth2"}:
-            token = self._secrets.resolve_secret(self._secret_ref).reveal()
+            raw = self._secrets.resolve_secret(self._secret_ref).reveal()
+            token = _extract_bearer_token(raw, is_oauth=(self.auth_kind == "oauth2"))
             headers["Authorization"] = f"Bearer {token}"
 
     def verify_hmac_sha256(self, payload: bytes, expected_hex_digest: str) -> bool:
@@ -92,13 +129,14 @@ class SecretStoreAuthContext:
         if not expected_hex_digest:
             return False
         for secret in self._resolve_ring():
-            digest = hmac.new(_secret_key_bytes(secret), payload, hashlib.sha256).digest()
-            hex_cand = digest.hex()
-            b64_cand = base64.b64encode(digest).decode("ascii")
-            if hmac.compare_digest(hex_cand, expected_hex_digest) or hmac.compare_digest(
-                b64_cand, expected_hex_digest
-            ):
-                return True
+            for key_bytes in _secret_key_candidates(secret):
+                digest = hmac.new(key_bytes, payload, hashlib.sha256).digest()
+                hex_cand = digest.hex()
+                b64_cand = base64.b64encode(digest).decode("ascii")
+                if hmac.compare_digest(hex_cand, expected_hex_digest) or hmac.compare_digest(
+                    b64_cand, expected_hex_digest
+                ):
+                    return True
         return False
 
     def sign_hmac_sha256(

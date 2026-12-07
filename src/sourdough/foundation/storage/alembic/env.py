@@ -18,23 +18,62 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def _sqlite_disable_fk(connection: sa.Connection) -> bool:
+    if connection.dialect.name != "sqlite":
+        return False
+    if connection.in_transaction():
+        connection.commit()
+    row = connection.exec_driver_sql("PRAGMA foreign_keys").fetchone()
+    if not (row and row[0]):
+        return False
+    connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
+    return True
+
+
+def _sqlite_restore_fk(connection: sa.Connection, *, succeeded: bool) -> None:
+    if connection.in_transaction():
+        if succeeded:
+            connection.commit()
+        else:
+            connection.rollback()
+    connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+
+
+def _run_online_with_connection(connection: sa.Connection) -> None:
+    is_sqlite = connection.dialect.name == "sqlite"
+    fk_was_on = _sqlite_disable_fk(connection)
+    succeeded = False
+    try:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+        if is_sqlite:
+            if connection.in_transaction():
+                connection.commit()
+            violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(f"SQLite foreign_key_check failed after migration: {violations}")
+        succeeded = True
+    finally:
+        if fk_was_on:
+            _sqlite_restore_fk(connection, succeeded=succeeded)
+
+
 def run_migrations_online() -> None:
     existing = config.attributes.get("connection")
     if existing is not None:
-        context.configure(connection=existing, target_metadata=target_metadata)
-        with context.begin_transaction():
-            context.run_migrations()
+        _run_online_with_connection(existing)
         return
 
     url = config.get_main_option("sqlalchemy.url")
     if not url:
         raise RuntimeError("Alembic sqlalchemy.url is required for online migrations.")
     connectable = sa.create_engine(url, poolclass=sa.pool.NullPool)
-    with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
-        with context.begin_transaction():
-            context.run_migrations()
-    connectable.dispose()
+    try:
+        with connectable.connect() as connection:
+            _run_online_with_connection(connection)
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():

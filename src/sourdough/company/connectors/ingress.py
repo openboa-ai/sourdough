@@ -1,4 +1,4 @@
-"""Cohesive connector ingress, read-only action dispatch & view-fetch helpers (REQ-REF-16)."""
+"""Cohesive connector ingress, read-only action dispatch, stream sink & view helpers."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from typing import Any
 from pydantic import BaseModel
 
 from sourdough.company.connectors.auth import SecretStoreAuthContext
+from sourdough.company.connectors.catalog import resolve_effective_read_only
+from sourdough.company.connectors.http_client import ConnectorCallPolicyConfig
 from sourdough.company.connectors.outbox import frame_untrusted_result
 from sourdough.company.connectors.view_cache import BoundedViewCache
 from sourdough.foundation.contracts.connector import (
@@ -19,16 +21,23 @@ from sourdough.foundation.contracts.connector import (
     HttpClient,
     InvokeSucceeded,
     InvokeUnknown,
+    NormalizedInboundEvent,
     RawWebhookRequest,
+    WebhookParseResult,
 )
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
-from sourdough.foundation.contracts.proxy import ActionCallRequest, WebhookDispatchResult
+from sourdough.foundation.contracts.proxy import (
+    ActionCallRequest,
+    PauseGuard,
+    WebhookDispatchResult,
+)
 from sourdough.foundation.contracts.secrets import SecretStore
 from sourdough.foundation.contracts.state_models import ConnectorRecord
 from sourdough.foundation.contracts.types import IdGenerator
 from sourdough.foundation.errors import (
     NotFoundError,
     OutcomeUnknownError,
+    PausedError,
     PreconditionFailedError,
     SchemaDriftError,
 )
@@ -57,11 +66,12 @@ class ConnectorWebhookTarget:
 
 @dataclass(frozen=True, slots=True)
 class WebhookIngressDeps:
-    """Collaborators required to verify and publish inbound connector webhook events."""
+    """Collaborators required to verify and publish inbound connector webhook/stream events."""
 
     secrets: SecretStore
     transport: EventTransport
     ids: IdGenerator
+    pause_guard: PauseGuard | None = None
 
 
 def is_read_only_action(
@@ -69,8 +79,10 @@ def is_read_only_action(
     *,
     connector_name: str,
     action_name: str,
+    requires_explicit_read_only: bool = False,
+    call_policy: ConnectorCallPolicyConfig | None = None,
 ) -> bool:
-    """Resolve read-only classification for a connector action, failing closed if unknown."""
+    """Resolve OS-owned read-only classification, failing closed if unknown or policy-required."""
     if spec is None:
         raise NotFoundError(
             f"Connector action 'connector.{connector_name}.{action_name}' is not registered.",
@@ -79,7 +91,11 @@ def is_read_only_action(
                 "or inspect available actions via 'sd actions'."
             ),
         )
-    return bool(spec.read_only_hint)
+    return resolve_effective_read_only(
+        spec,
+        requires_explicit_read_only=requires_explicit_read_only,
+        call_policy=call_policy,
+    )
 
 
 async def invoke_read_only_action(
@@ -107,16 +123,61 @@ async def invoke_read_only_action(
     raise PreconditionFailedError(f"{outcome.error_code}: {outcome.message}")
 
 
+async def publish_normalized_inbound_event(
+    rec: ConnectorRecord,
+    ev: NormalizedInboundEvent,
+    *,
+    deps: WebhookIngressDeps,
+    fallback_ns: int,
+    dedupe_prefix: str = "wh",
+) -> bool:
+    """Publish one inbound event with PauseGuard, environment stamping & non-live finance guard."""
+    if rec.status != "active":
+        raise PreconditionFailedError(f"Connector '{rec.name}' is disabled.")
+    if deps.pause_guard is not None and deps.pause_guard.is_paused(connector_name=rec.name):
+        raise PausedError(
+            f"Connector '{rec.name}' is paused; inbound events are blocked.",
+            hint="Resume the connector pause scope before delivering inbound events.",
+        )
+    ev_type = ev.event_type
+    # Layer 1 Paper/Sandbox vs Live Finance isolation: never wake finance on non-live settlements.
+    if rec.environment != "live" and ev_type == "financial.settled":
+        ev_type = "sandbox_settlement"
+    receipt = await deps.transport.publish(
+        EventEnvelope(
+            event_id=deps.ids.new_id("ev"),
+            topic=f"connector.{rec.name}.{ev_type}",
+            source=f"connector.{rec.name}",
+            actor_id="system",
+            resource_ref=ev.resource_ref or f"connector:{rec.name}",
+            dedupe_key=f"{dedupe_prefix}:{rec.name}:{ev.dedupe_key}",
+            occurred_at_ns=ev.occurred_at_ns or fallback_ns,
+            payload={
+                "trust": "untrusted_external",
+                "source": f"connector:{rec.name}",
+                "environment": rec.environment,
+                "data": scrub_value(dict(ev.payload)),
+            },
+        )
+    )
+    return not receipt.duplicate
+
+
 async def dispatch_webhook_ingress(
     target: ConnectorWebhookTarget,
     *,
     deps: WebhookIngressDeps,
     raw: RawWebhookRequest,
 ) -> WebhookDispatchResult:
-    """Verify inbound webhook raw bytes & publish scrubbed untrusted events -> fast 202."""
+    """Verify inbound webhook raw bytes, handle verified challenges & publish scrubbed events."""
     rec = target.rec
     if rec.status != "active":
         raise PreconditionFailedError(f"Connector '{rec.name}' is disabled.")
+    if deps.pause_guard is not None and deps.pause_guard.is_paused(connector_name=rec.name):
+        raise PausedError(
+            f"Connector '{rec.name}' is paused; inbound webhooks are blocked.",
+            hint="Resume the connector pause scope before delivering webhooks.",
+        )
     wh_auth = (
         SecretStoreAuthContext(
             auth_kind="hmac", secret_store=deps.secrets, secret_ref=rec.webhook_secret_ref
@@ -124,31 +185,28 @@ async def dispatch_webhook_ingress(
         if rec.webhook_secret_ref
         else None
     )
-    events = await target.adapter.parse_webhook(target.cfg, raw, webhook_auth=wh_auth)
+    parsed = await target.adapter.parse_webhook(target.cfg, raw, webhook_auth=wh_auth)
+    if isinstance(parsed, WebhookParseResult):
+        events = parsed.events
+        challenge = parsed.challenge_response
+    else:
+        events = parsed
+        challenge = None
     accepted = 0
     deduped = 0
     for ev in events:
-        receipt = await deps.transport.publish(
-            EventEnvelope(
-                event_id=deps.ids.new_id("ev"),
-                topic=f"connector.{rec.name}.{ev.event_type}",
-                source=f"connector.{rec.name}",
-                actor_id="system",
-                resource_ref=ev.resource_ref or f"connector:{rec.name}",
-                dedupe_key=f"wh:{rec.name}:{ev.dedupe_key}",
-                occurred_at_ns=ev.occurred_at_ns or raw.received_at_ns,
-                payload={
-                    "trust": "untrusted_external",
-                    "source": f"connector:{rec.name}",
-                    "data": scrub_value(dict(ev.payload)),
-                },
-            )
+        is_new = await publish_normalized_inbound_event(
+            rec, ev, deps=deps, fallback_ns=raw.received_at_ns, dedupe_prefix="wh"
         )
-        if receipt.duplicate:
-            deduped += 1
-        else:
+        if is_new:
             accepted += 1
-    return WebhookDispatchResult(accepted_events=accepted, deduplicated_events=deduped)
+        else:
+            deduped += 1
+    return WebhookDispatchResult(
+        accepted_events=accepted,
+        deduplicated_events=deduped,
+        challenge_response=challenge,
+    )
 
 
 async def fetch_connector_view(
@@ -159,8 +217,12 @@ async def fetch_connector_view(
     refresh: bool,
     view_cache: BoundedViewCache,
 ) -> Mapping[str, Any]:
-    """Validate view_id against adapter contract and serve via BoundedViewCache."""
-    spec = next((v for v in target.adapter.list_views() if v.view_id == view_id), None)
+    """Validate view_id against instance-aware adapter contract and serve via BoundedViewCache."""
+    try:
+        views = target.adapter.list_views(target.cfg)
+    except TypeError:
+        views = target.adapter.list_views()
+    spec = next((v for v in views if v.view_id == view_id), None)
     if spec is None:
         raise NotFoundError(f"View '{view_id}' not found on connector '{target.rec.name}'.")
 
@@ -169,11 +231,11 @@ async def fetch_connector_view(
             target.cfg, view_id, params, http=target.http, auth=target.auth
         )
 
-    return await view_cache.get_or_fetch(
+    return await view_cache.get_or_fetch_with_ttl(
         connector_name=target.rec.name,
         view_id=view_id,
         layout=spec.layout,
         params=params,
         fetcher=_fetch,
-        refresh=refresh,
+        opts=(refresh, spec.ttl_seconds),
     )

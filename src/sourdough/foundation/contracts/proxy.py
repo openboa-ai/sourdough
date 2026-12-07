@@ -36,6 +36,8 @@ from sourdough.foundation.contracts.admin import (
     RepoFilesDto,
     RepoLogDto,
     RepoRollbackDto,
+    SecretDeleteDto,
+    SecretPutDto,
     ShiftListDto,
     ShiftTranscriptDto,
     SystemStatusDto,
@@ -167,6 +169,7 @@ class WebhookDispatchResult:
 
     accepted_events: int
     deduplicated_events: int = 0
+    challenge_response: Mapping[str, Any] | None = None
 
 
 class WebhookIngress(Protocol):
@@ -253,7 +256,13 @@ class ConnectorAdminHandler(Protocol):
     ) -> ConnectorRegistrationDto: ...
 
     async def sync_connector(
-        self, name: str, *, actor_id: str = "board:owner"
+        self,
+        name: str,
+        *,
+        actor_id: str = "board:owner",
+        preview: bool = False,
+        approve: bool = False,
+        expected_pins: Mapping[str, str] | None = None,
     ) -> ConnectorSyncDto: ...
 
     async def test_connector(self, name: str) -> ConnectorTestDto: ...
@@ -263,6 +272,19 @@ class ConnectorAdminHandler(Protocol):
     async def reconcile_connector(
         self, name: str, *, idempotency_key: str, actor_id: str = "board:owner"
     ) -> ConnectorReconcileDto: ...
+
+    async def put_secret(
+        self,
+        key: str,
+        value: str,
+        *,
+        allow_ephemeral: bool = False,
+        actor_id: str = "board:owner",
+    ) -> SecretPutDto: ...
+
+    async def delete_secret(
+        self, key: str, *, actor_id: str = "board:owner"
+    ) -> SecretDeleteDto: ...
 
 
 class AdminAuditHandler(Protocol):
@@ -371,8 +393,16 @@ class AdminProductionHandler(Protocol):
         actor_id: str = "board:owner",
     ) -> ConnectorPatchDto: ...
 
-    async def start_connector_oauth(self, name: str) -> OAuthStartDto: ...
+    async def start_connector_oauth(
+        self, name: str, *, redirect_uri: str | None = None
+    ) -> OAuthStartDto: ...
 
     async def callback_connector_oauth(
-        self, name: str, *, code: str, state: str, actor_id: str = "board:owner"
+        self,
+        name: str | None,
+        *,
+        code: str,
+        state: str,
+        redirect_uri: str | None = None,
+        actor_id: str = "board:owner",
     ) -> OAuthCallbackDto: ...

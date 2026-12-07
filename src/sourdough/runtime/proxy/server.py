@@ -51,8 +51,10 @@ from sourdough.runtime.proxy.admin_audit import (
 )
 from sourdough.runtime.proxy.admin_connectors import (
     handle_delete_connector,
+    handle_delete_secret,
     handle_list_connector_catalog,
     handle_list_connectors,
+    handle_put_secret,
     handle_reconcile_connector,
     handle_register_connector,
     handle_sync_connector,
@@ -162,6 +164,8 @@ _ADMIN_ROUTE_SPECS: tuple[tuple[str, _AdminHandlerFn, str], ...] = (
     ("/v1/admin/pause", handle_pause_engage, "POST"),
     ("/v1/admin/pause/{scope:path}", handle_pause_resume, "DELETE"),
     ("/v1/admin/connectors/catalog", handle_list_connector_catalog, "GET"),
+    ("/v1/admin/connectors/oauth/callback", handle_callback_connector_oauth, "GET"),
+    ("/v1/admin/connectors/oauth/callback", handle_callback_connector_oauth, "POST"),
     ("/v1/admin/connectors", handle_list_connectors, "GET"),
     ("/v1/admin/connectors", handle_register_connector, "POST"),
     ("/v1/admin/connectors/{name:str}/sync", handle_sync_connector, "POST"),
@@ -172,6 +176,8 @@ _ADMIN_ROUTE_SPECS: tuple[tuple[str, _AdminHandlerFn, str], ...] = (
     ("/v1/admin/connectors/{name:str}/oauth/callback", handle_callback_connector_oauth, "POST"),
     ("/v1/admin/connectors/{name:str}", handle_patch_connector, "PATCH"),
     ("/v1/admin/connectors/{name:str}", handle_delete_connector, "DELETE"),
+    ("/v1/admin/secrets/{key:str}", handle_put_secret, "PUT"),
+    ("/v1/admin/secrets/{key:str}", handle_delete_secret, "DELETE"),
     ("/v1/admin/repos/files", handle_repo_files, "GET"),
     ("/v1/admin/repos/file", handle_repo_file, "GET"),
     ("/v1/admin/repos/log", handle_repo_log, "GET"),

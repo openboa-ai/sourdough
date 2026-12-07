@@ -20,12 +20,15 @@ from sourdough.foundation.contracts.repos import (
 )
 from sourdough.foundation.errors import (
     NotFoundError,
-    PolicyDeniedError,
     PreconditionFailedError,
     ValidationFailedError,
 )
 from sourdough.runtime.repos.branches import list_git_branches
-from sourdough.runtime.repos.pre_receive import install_pre_receive_hook, touches_tier3_paths
+from sourdough.runtime.repos.pre_receive import install_pre_receive_hook
+from sourdough.runtime.repos.protected_paths import (
+    PROTECTED_PATHS_CONFIG_FILE,
+    check_local_merge_guards,
+)
 
 
 class LocalGitRepoStore:
@@ -167,17 +170,9 @@ class LocalGitRepoStore:
             return ()
         commits: list[RepoCommit] = []
         for line in res.stdout.decode("utf-8").splitlines():
-            parts = line.split("\x1f")
-            if len(parts) == 5:
-                commits.append(
-                    RepoCommit(
-                        sha=parts[0],
-                        author_name=parts[1],
-                        author_email=parts[2],
-                        timestamp_ns=int(parts[3]) * 1_000_000_000,
-                        subject=parts[4],
-                    )
-                )
+            p = line.split("\x1f")
+            if len(p) == 5:
+                commits.append(RepoCommit(p[0], p[1], p[2], int(p[3]) * 1_000_000_000, p[4]))
         return commits
 
     def diff(self, base_ref: str, head_ref: str, *, path: str = "") -> str:
@@ -224,36 +219,37 @@ class LocalGitRepoStore:
                 allow_empty=True,
             )
 
+    def _branch_changed_files(self, branch: str) -> tuple[str, ...]:
+        rev = self._git(["rev-parse", "--verify", f"refs/heads/{branch}"], check=False)
+        if rev.returncode != 0:
+            raise NotFoundError(f"Feature branch '{branch}' does not exist.")
+        diff_cmd = ["-c", "core.quotepath=false", "diff", "--no-renames", "--name-only"]
+        diff_res = self._git([*diff_cmd, f"{self.default_branch}...{branch}"], check=False)
+        if diff_res.returncode != 0:
+            raise PreconditionFailedError(
+                f"Could not compute diff for branch '{branch}' against '{self.default_branch}'."
+            )
+        raw = diff_res.stdout.decode("utf-8")
+        changed = tuple(p for p in raw.splitlines() if p)
+        if not changed:
+            raise PreconditionFailedError(f"Branch '{branch}' has no diff against main.")
+        return changed
+
+    def _check_merge_guards(self, request: PublishRequest, changed_files: tuple[str, ...]) -> None:
+        prot = self._git(
+            ["show", f"{self.default_branch}:{PROTECTED_PATHS_CONFIG_FILE}"], check=False
+        )
+        check_local_merge_guards(
+            request, changed_files, prot.stdout if prot.returncode == 0 else None
+        )
+
     def publish_change(self, request: PublishRequest) -> PublishResult:
         if not request.branch.startswith("work/"):
             raise ValidationFailedError(f"Branch '{request.branch}' must start with 'work/<id>/'.")
-        if (
-            self._git(
-                ["rev-parse", "--verify", f"refs/heads/{request.branch}"], check=False
-            ).returncode
-            != 0
-        ):
-            raise NotFoundError(f"Feature branch '{request.branch}' does not exist.")
-
-        changed_raw = self._git(
-            ["diff", "--name-only", f"{self.default_branch}..{request.branch}"]
-        ).stdout.decode("utf-8")
-        changed_files = tuple(p for p in changed_raw.splitlines() if p)
-        if not changed_files:
-            raise PreconditionFailedError(f"Branch '{request.branch}' has no diff against main.")
-
-        parts = request.branch.split("/")
-        branch_owner = f"agent:{parts[1]}" if len(parts) >= 2 else ""
-        if (
-            request.mode == "merge"
-            and touches_tier3_paths(changed_files)
-            and request.actor_id == branch_owner
-        ):
-            raise PolicyDeniedError(
-                "Self-merge is prohibited on Tier 3 files (CHARTER.md, AGENTS.md, skills).",
-                hint="Request an independent reviewer or Board to run company.publish.",
-            )
         if request.dry_run or request.mode == "propose":
+            changed_files = self._branch_changed_files(request.branch)
+            if request.mode == "merge":
+                self._check_merge_guards(request, changed_files)
             return PublishResult(
                 status="dry_run" if request.dry_run else "proposed",
                 branch=request.branch,
@@ -262,6 +258,8 @@ class LocalGitRepoStore:
             )
 
         with self.repo_write_lock, tempfile.TemporaryDirectory() as tmp:
+            changed_files = self._branch_changed_files(request.branch)
+            self._check_merge_guards(request, changed_files)
             wt = pathlib.Path(tmp) / "merge"
             self._git(
                 ["clone", "--branch", self.default_branch, str(self.bare_repo_path), str(wt)],

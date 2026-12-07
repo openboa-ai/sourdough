@@ -9,6 +9,8 @@ from typing import Any
 
 import httpx
 import pytest
+from external.drivers.http_webhook import HttpWebhookAdapter
+from external.drivers.mcp import McpConnectorAdapter, compute_tool_schema_hash
 from pydantic import BaseModel
 from tests.fakes.events import FakeEventTransport
 
@@ -21,7 +23,6 @@ from sourdough.company import (
     RegisterConnectorInput,
     SsrfPolicy,
 )
-from sourdough.external import HttpWebhookAdapter, McpConnectorAdapter, compute_tool_schema_hash
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,
@@ -228,7 +229,7 @@ class _DemoViewAdapter:
     def config_schema(self) -> type[BaseModel]:
         return _DemoCfg
 
-    def oauth_config(self) -> OAuthConfig | None:
+    def oauth_config(self, config: BaseModel | None = None) -> OAuthConfig | None:
         return None
 
     async def health_check(
@@ -261,7 +262,7 @@ class _DemoViewAdapter:
     ) -> Sequence[NormalizedInboundEvent]:
         return ()
 
-    def list_views(self) -> Sequence[ConnectorViewSpec]:
+    def list_views(self, config: BaseModel | None = None) -> Sequence[ConnectorViewSpec]:
         return (ConnectorViewSpec(view_id="summary", title="Summary", layout="metrics"),)
 
     async def fetch_view(

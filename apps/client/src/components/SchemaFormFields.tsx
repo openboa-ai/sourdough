@@ -248,7 +248,7 @@ export function SchemaFormFields({
             ? ""
             : JSON.stringify(current, null, 2);
       return (
-        <div key={key} style={{ padding: "10px 18px", borderBlockEnd: "1px solid var(--yg-border-subtle)" }}>
+        <div key={key} className="sd-settings-disclosure-row">
           <DisclosureRow label={`${title} (Advanced JSON)`} initiallyOpen={false}>
             <div style={{ paddingBlockStart: 8 }}>
               <Textarea

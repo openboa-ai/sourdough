@@ -12,6 +12,11 @@ from typing import Any, ClassVar
 
 import httpx
 import pytest
+from external.drivers.mcp import (
+    McpConnectorAdapter,
+    McpConnectorConfig,
+    compute_tool_schema_hash,
+)
 from starlette.testclient import TestClient
 from tests.fakes.events import FakeEventTransport
 from tests.fakes.sandbox import FakeSandboxRuntime
@@ -23,11 +28,6 @@ from sourdough.company.connectors.service import (
     ConnectorService,
     ConnectorServiceHooks,
     RegisterConnectorInput,
-)
-from sourdough.external.mcp import (
-    McpConnectorAdapter,
-    McpConnectorConfig,
-    compute_tool_schema_hash,
 )
 from sourdough.foundation.contracts.connector import ConnectorAdapter
 from sourdough.foundation.contracts.execution import (
