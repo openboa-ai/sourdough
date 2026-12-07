@@ -11,7 +11,7 @@
     "check:yogurt": "npx --no-install yogurt check"
   },
   "dependencies": {
-    "@openboa/yogurt": "file:vendor/openboa-yogurt-1.0.0.tgz",
+    "@openboa/yogurt": "https://codeload.github.com/openboa-ai/yogurt/tar.gz/da1b837d2aa8a9c29fa8c64536bb6f839b938a90",
     "react": "19.2.0",
     "react-dom": "19.2.0"
   },
