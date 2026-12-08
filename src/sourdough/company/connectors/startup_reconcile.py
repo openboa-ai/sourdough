@@ -376,10 +376,23 @@ async def reconcile_due_outbox_batch(deps: StartupReconcileDeps, *, limit: int =
     """Reconcile due outcome_unknown outbox rows scheduled via next_reconcile_at_ns."""
     now_ns = deps.clock.now_ns()
     with deps.state.begin_read() as ro:
-        due = list(ro.connectors.list_due_outbox_reconciles(now_ns, limit=limit))
-        if not due:
-            return 0
-        by_id = {c.connector_id: c for c in ro.connectors.list_connectors()}
+        connectors = list(ro.connectors.list_connectors())
+        by_id = {c.connector_id: c for c in connectors}
+        ineligible_ids = [
+            c.connector_id
+            for c in connectors
+            if c.status != "active"
+            or (deps.pause_guard is not None and deps.pause_guard.is_paused(connector_name=c.name))
+        ]
+        due = list(
+            ro.connectors.list_due_outbox_reconciles(
+                now_ns,
+                limit=limit,
+                exclude_connector_ids=ineligible_ids or None,
+            )
+        )
+    if not due:
+        return 0
     processed = 0
     for ob in due:
         processed += await _reconcile_one_due(deps, ob, by_id.get(ob.connector_id))

@@ -86,6 +86,7 @@ from sourdough.foundation.contracts.connector import (
     WebhookParseResult,
 )
 from sourdough.foundation.contracts.execution import (
+    SessionRecord,
     ShiftExecutionInput,
     ShiftExecutionResult,
     ShiftReceipt,
@@ -1638,3 +1639,236 @@ async def test_work_non_transition_update_and_pkce_symlink_dir(tmp_path: pathlib
             await oauth.start_oauth("sym_oauth", redirect_uri="http://127.0.0.1/cb")
     finally:
         state.close()
+
+
+@pytest.mark.asyncio
+async def test_paused_connector_outbox_rows_do_not_starve_active_connectors(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Earliest due rows on a paused connector must not starve later rows on active connectors."""
+    clock = _FakeClock()
+    state = SqlStateStore.from_data_dir(tmp_path / "state")
+    transport = FakeEventTransport()
+    pause = OperationalPauseService(hooks=PauseHooks(clock=clock))
+
+    class _ConfirmAdapter(_ConfigurableReconcileAdapter):
+        adapter_type = "stub_confirm_reconcile"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.reconciled_keys: list[str] = []
+
+        async def reconcile(
+            self,
+            config: BaseModel,
+            idempotency_key: str,
+            *,
+            http: HttpClient,
+            auth: AuthContext | None,
+        ) -> ReconcileOutcome:
+            del config, http, auth
+            self.reconciled_keys.append(idempotency_key)
+            return ReconcileConfirmedSucceeded(external_ref_id=f"ext-{idempotency_key}", data={})
+
+    adapter = _ConfirmAdapter()
+    try:
+        svc = ConnectorService(
+            state=state,
+            adapters={adapter.adapter_type: adapter},
+            secrets=EnvSecretStore(environ={}),
+            transport=transport,
+            hooks=ConnectorServiceHooks(clock=clock, pause_guard=pause),
+        )
+        paused_conn = svc.register_connector(
+            RegisterConnectorInput(
+                name="paused_api",
+                adapter_type=adapter.adapter_type,
+                environment="sandbox",
+                config={"mode": "ok"},
+            )
+        )
+        healthy_conn = svc.register_connector(
+            RegisterConnectorInput(
+                name="healthy_api",
+                adapter_type=adapter.adapter_type,
+                environment="sandbox",
+                config={"mode": "ok"},
+            )
+        )
+        pause.engage(scope="connector:paused_api", reason="maintenance", actor_id="board:owner")
+        now = clock.now_ns()
+        with state.begin_write() as uow:
+            for idx in range(25):
+                uow.connectors.prepare_outbox(
+                    ConnectorOutboxRecord(
+                        f"ob-paused-{idx}",
+                        f"k-paused-{idx}",
+                        f"hp-{idx}",
+                        paused_conn.connector_id,
+                        "submit",
+                        "agent:a",
+                        "outcome_unknown",
+                        1,
+                        "{}",
+                        now - 5_000_000_000,
+                        now - 5_000_000_000,
+                        next_reconcile_at_ns=now - (30 - idx) * 1_000_000_000,
+                    )
+                )
+            uow.connectors.prepare_outbox(
+                ConnectorOutboxRecord(
+                    "ob-healthy",
+                    "k-healthy",
+                    "hh",
+                    healthy_conn.connector_id,
+                    "submit",
+                    "agent:a",
+                    "outcome_unknown",
+                    1,
+                    "{}",
+                    now - 1_000_000_000,
+                    now - 1_000_000_000,
+                    next_reconcile_at_ns=now - 1_000_000_000,
+                )
+            )
+            uow.commit()
+
+        processed = await svc.reconcile_due_outbox(limit=20)
+        assert processed == 1
+        assert adapter.reconciled_keys == ["k-healthy"]
+        with state.begin_read() as ro:
+            healthy = ro.connectors.get_outbox("ob-healthy")
+            paused_row = ro.connectors.get_outbox("ob-paused-0")
+        assert healthy is not None and healthy.state == "succeeded"
+        assert paused_row is not None and paused_row.state == "outcome_unknown"
+    finally:
+        state.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_idle_dirty_cursor_flushes_after_debounce_interval(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A dirty SSE cursor observed within the debounce window flushes once idle past interval."""
+    clock = _FakeClock()
+    adapter = _FakeStreamAdapter()
+    state, svc = _setup_stream_feed(tmp_path, clock, adapter)
+    try:
+        flushes: list[str] = []
+
+        def _persist(name: str, cursor: str, ts_ns: int) -> None:
+            flushes.append(cursor)
+            with state.begin_write() as uow:
+                uow.connectors.update_stream_cursor(name, stream_cursor=cursor, updated_at_ns=ts_ns)
+                uow.commit()
+
+        class _IdleAfterTwoHttp:
+            async def stream_sse(
+                self,
+                url: str,
+                *,
+                headers: Mapping[str, str] | None = None,
+                on_connected: Any = None,
+            ) -> AsyncIterator[tuple[str | None, str | None, str]]:
+                del url, headers
+                if on_connected is not None:
+                    on_connected()
+                yield ("c-1", "msg", "p1")
+                yield ("c-2", "msg", "p2")
+                await asyncio.sleep(5.0)
+
+        async def _on_event(rec: ConnectorRecord, ev: NormalizedInboundEvent) -> bool:
+            del rec, ev
+            return True
+
+        async def _resolve(rec: ConnectorRecord) -> StreamTarget:
+            return StreamTarget(
+                rec=rec,
+                adapter=adapter,
+                cfg=_StreamCfg(),
+                http=_IdleAfterTwoHttp(),  # type: ignore[arg-type]
+            )
+
+        mgr = ConnectorStreamManager(
+            StreamManagerDeps(
+                list_connectors=lambda: list(svc.list_connectors()),
+                resolve_stream_target=_resolve,
+                on_event=_on_event,
+                persist_cursor=_persist,
+                clock=clock,
+                cursor_flush_interval_seconds=0.05,
+                cursor_flush_event_threshold=10,
+                eof_backoff_seconds=5.0,
+            )
+        )
+        await mgr.start()
+        try:
+            for _ in range(40):
+                if "c-2" in flushes:
+                    break
+                await asyncio.sleep(0.01)
+            assert flushes == ["c-1", "c-2"]
+            assert svc.get_connector("feed").stream_cursor == "c-2"
+        finally:
+            await mgr.stop()
+    finally:
+        state.close()
+
+
+def test_context_vm_legacy_jsonl_migration_preserves_other_tainted_scopes(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Migrating to scope_state.json on work-a must also preserve tainted work-b from JSONL."""
+
+    class _LegacySessionStore:
+        def __init__(self, records: Sequence[SessionRecord]) -> None:
+            self._records = list(records)
+
+        def append(self, agent_id: str, record: SessionRecord) -> None:
+            del agent_id
+            self._records.append(record)
+
+        def read_shift(self, agent_id: str, shift_id: str) -> Sequence[SessionRecord]:
+            del agent_id
+            return [r for r in self._records if r.shift_id == shift_id]
+
+        def read_recent(self, agent_id: str, *, limit: int = 50) -> Sequence[SessionRecord]:
+            del agent_id
+            return self._records[-limit:]
+
+    legacy = _LegacySessionStore(
+        [
+            SessionRecord(
+                shift_id="sh-a",
+                agent_id="ceo",
+                occurred_at_ns=1,
+                kind="shift_end",
+                data={"status": "failed", "receipt": {"session_scope": "work-work-a"}},
+            ),
+            SessionRecord(
+                shift_id="sh-b",
+                agent_id="ceo",
+                occurred_at_ns=2,
+                kind="shift_end",
+                data={"status": "failed", "receipt": {"session_scope": "work-work-b"}},
+            ),
+        ]
+    )
+    profile = ExecutionProfileConfig()
+    data_dir = tmp_path / "data"
+    vm1 = SessionLifecycleTracker(sessions=legacy, data_dir=data_dir)
+    item_a = _inbox("ib-a", "ceo", "work.assigned", '{"work_id": "work-a"}', 1)
+    item_b = _inbox("ib-b", "ceo", "work.assigned", '{"work_id": "work-b"}', 2)
+    dec_a = vm1.decide(
+        "ceo", [item_a], is_consolidation=False, profile=profile, agent_dir="agents/ceo"
+    )
+    assert dec_a.reset_session is True
+    assert dec_a.reset_reason == "tainted"
+
+    # Both same-process and post-restart decisions for work-b must preserve legacy taint.
+    vm2 = SessionLifecycleTracker(sessions=legacy, data_dir=data_dir)
+    dec_b = vm2.decide(
+        "ceo", [item_b], is_consolidation=False, profile=profile, agent_dir="agents/ceo"
+    )
+    assert dec_b.reset_session is True
+    assert dec_b.reset_reason == "tainted"

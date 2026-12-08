@@ -146,22 +146,27 @@ class GitHubRepoStore:
             for idx, (k, v) in enumerate(items):
                 env[f"GIT_CONFIG_KEY_{idx}"] = "http.extraHeader"
                 env[f"GIT_CONFIG_VALUE_{idx}"] = f"{k}: {v}"
-        res = subprocess.run(
-            ["git", "push", auth.remote_url, f"refs/heads/{branch}:refs/heads/{branch}"],
-            cwd=self.bare_repo_path,
-            env=env,
-            capture_output=True,
-            check=False,
-            timeout=60.0,
-        )
-        if res.returncode != 0:
+        detail: str | None = None
+        try:
+            res = subprocess.run(
+                ["git", "push", auth.remote_url, f"refs/heads/{branch}:refs/heads/{branch}"],
+                cwd=self.bare_repo_path,
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=60.0,
+            )
+            if res.returncode != 0:
+                detail = scrub_text(res.stderr.decode("utf-8", errors="replace").strip()[:300])
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            detail = scrub_text(str(exc)[:300])
+        if detail is not None:
             if rollback_on_fail:
                 self._restore_mirror_ref(branch, rollback_sha)
-            detail = scrub_text(res.stderr.decode("utf-8", errors="replace").strip()[:300])
             raise PreconditionFailedError(
                 f"GitHub RepoStore upstream push failed for branch '{branch}': {detail}",
                 hint="Verify upstream connectivity, branch protection, and GitHub token scopes.",
-            )
+            ) from None
 
     def _create_pull_request(self, request: PublishRequest, *, token: str) -> str:
         url = f"{self._api_base_url}/repos/{self._org}/{self._repo}/pulls"

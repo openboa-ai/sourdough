@@ -280,16 +280,22 @@ class SqlConnectorStore:
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]
 
     def list_due_outbox_reconciles(
-        self, now_ns: int, *, limit: int = 20
+        self,
+        now_ns: int,
+        *,
+        limit: int = 20,
+        exclude_connector_ids: Sequence[str] | None = None,
     ) -> Sequence[ConnectorOutboxRecord]:
-        stmt = (
-            sa.select(connector_outbox_table)
-            .where(
-                connector_outbox_table.c.state == "outcome_unknown",
-                connector_outbox_table.c.next_reconcile_at_ns.is_not(None),
-                connector_outbox_table.c.next_reconcile_at_ns <= now_ns,
+        stmt = sa.select(connector_outbox_table).where(
+            connector_outbox_table.c.state == "outcome_unknown",
+            connector_outbox_table.c.next_reconcile_at_ns.is_not(None),
+            connector_outbox_table.c.next_reconcile_at_ns <= now_ns,
+        )
+        if exclude_connector_ids:
+            stmt = stmt.where(
+                connector_outbox_table.c.connector_id.notin_(list(exclude_connector_ids))
             )
-            .order_by(connector_outbox_table.c.next_reconcile_at_ns.asc())
-            .limit(max(1, min(limit, MAX_STORAGE_ROWS)))
+        stmt = stmt.order_by(connector_outbox_table.c.next_reconcile_at_ns.asc()).limit(
+            max(1, min(limit, MAX_STORAGE_ROWS))
         )
         return [_row_to_outbox(r) for r in self._conn.execute(stmt).mappings()]

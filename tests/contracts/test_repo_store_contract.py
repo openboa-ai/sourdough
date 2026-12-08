@@ -605,3 +605,43 @@ def test_github_repo_store_rollback_on_push_failure(tmp_path: pathlib.Path) -> N
         assert _git_run(upstream_bare, "rev-parse", "refs/heads/main").stdout.strip() == rb_sha
     finally:
         http_client.close()
+
+
+def test_github_repo_store_push_timeout_rolls_back_mirror_for_retry(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TimeoutExpired during git push rolls back local mirror ref so retry still pushes upstream."""
+    store, upstream_bare, _secrets, _ref = _setup_github_store_with_upstream(tmp_path)
+    before_sha = _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip()
+    real_run = subprocess.run
+    timed_out_once = {"done": False}
+
+    def _timeout_first_push(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        cmd = args[0] if args else kwargs.get("args")
+        if (
+            not timed_out_once["done"]
+            and isinstance(cmd, list)
+            and len(cmd) >= 3
+            and cmd[0] == "git"
+            and cmd[1] == "push"
+            and cmd[2] == str(upstream_bare)
+        ):
+            timed_out_once["done"] = True
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60.0)
+        return real_run(*args, **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr("sourdough.runtime.repos.github.subprocess.run", _timeout_first_push)
+    with pytest.raises(PreconditionFailedError, match="upstream push failed"):
+        store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Retried\n"))
+
+    # Local mirror MUST be rolled back to before_sha so a retry does not silently no-op.
+    assert (
+        _git_run(store.bare_repo_path, "rev-parse", "refs/heads/main").stdout.strip() == before_sha
+    )
+    assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Init\n"
+
+    # Retrying the identical write_file now commits and pushes cleanly to upstream.
+    retried = store.write_file(RepoWriteRequest(path="CHARTER.md", content=b"# Retried\n"))
+    assert retried.commit_sha != before_sha
+    assert _git_run(upstream_bare, "show", "main:CHARTER.md").stdout == "# Retried\n"

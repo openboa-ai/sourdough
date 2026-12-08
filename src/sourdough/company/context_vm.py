@@ -168,6 +168,7 @@ class SessionLifecycleTracker:
         self._last_reset_at_ns: BoundedLru[tuple[str, str], int] = BoundedLru(self._max_scopes)
         self._loaded_agents: set[str] = set()
         self._file_backed_agents: set[str] = set()
+        self._jsonl_migrated_agents: set[str] = set()
 
     def _ensure_agent_file_loaded(self, agent_id: str) -> bool:
         """Load `<data_dir>/state/agents/<id>/scope_state.json` once outside self._lock."""
@@ -241,19 +242,19 @@ class SessionLifecycleTracker:
             except OSError as exc:
                 _log.warning("scope_state_write_failed", agent_id=agent_id, error=str(exc))
 
-    def _apply_hydrated_records(
+    def _hydrate_all_legacy_scopes_locked(
         self,
-        key: tuple[str, str],
+        agent_id: str,
         recent: Sequence[SessionRecord],
         *,
         profile: ExecutionProfileConfig,
         agent_dir: str,
     ) -> None:
-        """Fallback hydration from JSONL when no scope_state.json exists yet."""
-        if key in self._hydrated:
+        """Hydrate all legacy JSONL scopes before scope_state.json becomes authoritative."""
+        if agent_id in self._jsonl_migrated_agents or agent_id in self._file_backed_agents:
             return
-        self._hydrated.put(key, None)
-        scope = key[1]
+        self._jsonl_migrated_agents.add(agent_id)
+        seen_in_scan: set[str] = set()
         for rec in reversed(recent):
             if rec.kind != "shift_end":
                 continue
@@ -263,22 +264,27 @@ class SessionLifecycleTracker:
                 if isinstance(receipt, dict)
                 else rec.data.get("session_scope")
             )
-            if rec_scope != scope:
+            if not isinstance(rec_scope, str) or not rec_scope or rec_scope in seen_in_scan:
                 continue
-            self._seen_scopes.put(key, None)
+            seen_in_scan.add(rec_scope)
+            s_key = (agent_id, rec_scope)
+            if s_key in self._hydrated:
+                continue
+            self._hydrated.put(s_key, None)
+            self._seen_scopes.put(s_key, None)
             status = str(rec.data.get("status") or "")
             if status in _ABNORMAL_STATUSES or rec.data.get("session_tainted") is True:
-                self._tainted.put(key, None)
-                return
+                self._tainted.put(s_key, None)
+                continue
             if isinstance(receipt, dict) and profile.session_rollover_ratio > 0:
                 peak_raw = receipt.get("peak_context_tokens", 0)
                 peak = int(peak_raw) if isinstance(peak_raw, int) else 0
                 threshold = int(profile.context_window_tokens * profile.session_rollover_ratio)
                 if peak > threshold:
                     self._rollover_pending.put(
-                        key,
+                        s_key,
                         build_rollover_handoff_md(
-                            session_scope=scope,
+                            session_scope=rec_scope,
                             prior_shift_id=rec.shift_id,
                             peak_context_tokens=peak,
                             threshold_tokens=threshold,
@@ -286,7 +292,26 @@ class SessionLifecycleTracker:
                             agent_dir=agent_dir,
                         ),
                     )
+
+    def _ensure_legacy_jsonl_hydrated(
+        self,
+        agent_id: str,
+        *,
+        file_loaded: bool,
+        profile: ExecutionProfileConfig,
+        agent_dir: str,
+    ) -> None:
+        """Migrate all legacy JSONL scopes once when scope_state.json does not exist yet."""
+        if file_loaded or self._sessions is None:
             return
+        with self._lock:
+            if agent_id in self._jsonl_migrated_agents or agent_id in self._file_backed_agents:
+                return
+        recent = self._sessions.read_recent(agent_id, limit=25)
+        with self._lock:
+            self._hydrate_all_legacy_scopes_locked(
+                agent_id, recent, profile=profile, agent_dir=agent_dir
+            )
 
     def _evaluate_locked(
         self,
@@ -333,17 +358,12 @@ class SessionLifecycleTracker:
                 session_scope=scope, reset_session=True, reset_reason="consolidation"
             )
         file_loaded = self._ensure_agent_file_loaded(agent_id)
+        self._ensure_legacy_jsonl_hydrated(
+            agent_id, file_loaded=file_loaded, profile=profile, agent_dir=agent_dir
+        )
         key = (agent_id, scope)
         with self._lock:
-            needs_hydrate = (
-                not file_loaded and self._sessions is not None and key not in self._hydrated
-            )
-        recent: Sequence[SessionRecord] = ()
-        if needs_hydrate and self._sessions is not None:
-            recent = self._sessions.read_recent(agent_id, limit=25)
-        with self._lock:
-            if needs_hydrate:
-                self._apply_hydrated_records(key, recent, profile=profile, agent_dir=agent_dir)
+            self._hydrated.put(key, None)
             decision, dirty = self._evaluate_locked(key, work_completed_at_ns=work_completed_at_ns)
         if dirty:
             self._persist_agent(agent_id)
@@ -359,7 +379,10 @@ class SessionLifecycleTracker:
         agent_dir: str,
     ) -> None:
         """Update and persist taint or rollover state after a shift finishes."""
-        self._ensure_agent_file_loaded(agent_id)
+        file_loaded = self._ensure_agent_file_loaded(agent_id)
+        self._ensure_legacy_jsonl_hydrated(
+            agent_id, file_loaded=file_loaded, profile=profile, agent_dir=agent_dir
+        )
         key = (agent_id, session_scope)
         with self._lock:
             self._hydrated.put(key, None)

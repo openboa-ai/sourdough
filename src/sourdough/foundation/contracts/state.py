@@ -312,7 +312,11 @@ class ConnectorStore(Protocol):
         self, *, states: Sequence[OutboxState] | None = None, limit: int = 50
     ) -> Sequence[ConnectorOutboxRecord]: ...
     def list_due_outbox_reconciles(
-        self, now_ns: int, *, limit: int = 20
+        self,
+        now_ns: int,
+        *,
+        limit: int = 20,
+        exclude_connector_ids: Sequence[str] | None = None,
     ) -> Sequence[ConnectorOutboxRecord]: ...
 
 
