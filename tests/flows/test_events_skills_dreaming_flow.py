@@ -33,12 +33,12 @@ from sourdough.company import (
     load_template_bundle,
     run_bootstrap,
 )
-from sourdough.company.collab import AddWorkEntryInput, RecordOutcomeInput
-from sourdough.company.dispatch_consolidation import (
+from sourdough.company.dispatch.consolidation import (
     load_agent_consolidation_feedback,
     load_agent_consolidation_outcomes,
 )
 from sourdough.company.watchdog import WatchdogConfig
+from sourdough.company.work import AddWorkEntryInput, RecordOutcomeInput
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.execution import SessionRecord

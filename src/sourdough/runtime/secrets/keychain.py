@@ -13,7 +13,7 @@ _VALID_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
 
 class KeychainSecretStore:
-    """Port 4 macOS Keychain adapter strictly scoped by per-instance service_name (REQ-SEC-01)."""
+    """Port 4 macOS Keychain adapter strictly scoped by per-instance service_name."""
 
     store_name = "keychain"
 

@@ -4,8 +4,8 @@ description: Decision protocol for periodic `work-checkin` wakes and self-direct
 status: active
 version: "1.0.0"
 source_refs:
-  - ADR-46
-  - ADR-47
+  - docs/platform/agent-harness.md
+  - docs/capabilities/missions-and-validation.md
 negative_triggers:
   - Do not duplicate work already in progress or interrupt colleagues who are actively executing.
   - Do not send repetitive reminders to the Board for items already awaiting Board input or approval.

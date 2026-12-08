@@ -1,4 +1,4 @@
-"""Admin Ingress (:8080) production oversight & recovery routes (Slice 2A)."""
+"""Admin Ingress (:8080) production oversight & recovery routes."""
 
 from __future__ import annotations
 

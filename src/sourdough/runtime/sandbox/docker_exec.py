@@ -136,7 +136,7 @@ class DockerExecHandle:
             self._done.set()
 
     def kill(self) -> None:
-        """Terminate the running process group inside the container (REQ-SBX-05)."""
+        """Terminate the running process group inside the container."""
         self._cancelled.set()
         try:
             inspect = self._client.api.exec_inspect(self.exec_id)

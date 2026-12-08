@@ -15,6 +15,7 @@ from sourdough.agent.runner import AgentShiftRunner, ShiftRunnerHooks
 from sourdough.agent.sessions import JsonlSessionStore
 from sourdough.company import (
     ActionGateway,
+    ActionGatewayHooks,
     AdminEventHub,
     AgentService,
     AgentServiceHooks,
@@ -36,16 +37,32 @@ from sourdough.company import (
     PolicyService,
     PolicyServiceHooks,
     PublishCoordinator,
+    SessionLifecycleTracker,
     TimerScheduler,
     WatchdogConfig,
     WorkBoardHooks,
     WorkBoardService,
     build_core_action_catalog,
+    import_legacy_board_ack,
 )
-from sourdough.company.admin.board_overview import import_legacy_board_ack
 from sourdough.company.connectors.plugin_loader import (
     discover_connector_plugins,
     resolve_manifest_dirs,
+)
+from sourdough.composition import (
+    AdminStackInput,
+    LlmProxyBuildInput,
+    RuntimeGuardsInput,
+    build_active_alerts_provider,
+    build_admin_stack,
+    build_llm_proxy,
+    build_runtime_guards,
+    git_pull_adapter,
+    git_push_adapter,
+    init_ports,
+    make_shift_action_observer,
+    make_turn_usage_observer,
+    resolve_admin_security,
 )
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.admin import BackendPortHealthDto
@@ -61,20 +78,9 @@ from sourdough.runtime.proxy import (
     GitPushTracker,
     SandboxProxyDeps,
     ShiftTokenRegistry,
+    ShiftUsageTracker,
     create_admin_ingress_app,
     create_sandbox_proxy_app,
-)
-from sourdough.server_wiring import (
-    AdminStackInput,
-    Wave3GuardsInput,
-    build_active_alerts_provider,
-    build_admin_stack,
-    build_llm_proxy,
-    git_pull_adapter,
-    git_push_adapter,
-    init_ports,
-    resolve_admin_security,
-    wire_wave3_runtime_guards,
 )
 
 
@@ -144,7 +150,8 @@ def build_control_plane(
     sandbox_override: SandboxRuntime | None = None,
     require_sandbox_available: bool = True,
 ) -> ControlPlaneRuntime:
-    """Assemble the complete Sourdough Control Plane strictly inside data_dir."""
+    """Assemble the complete Sourdough Control Plane via staged constructor injection."""
+    # Stage 1: Ports, telemetry, event hub, sessions, context VM, pause, audit & policies.
     config_mgr, state, secrets, repo, sandbox, events = init_ports(
         data_dir,
         sandbox_override=sandbox_override,
@@ -152,8 +159,12 @@ def build_control_plane(
     )
     import_legacy_board_ack(state, data_dir)
     cfg = config_mgr.current_config()
+    _cfg_provider = config_mgr.current_config
     tokens = ShiftTokenRegistry()
     audit = AuditService(state)
+    event_hub = AdminEventHub(events)
+    sessions = JsonlSessionStore(data_dir)
+    context_vm = SessionLifecycleTracker(sessions=sessions, data_dir=data_dir)
     pause = OperationalPauseService(
         state_path=data_dir / "state" / "pause_state.json",
         hooks=PauseHooks(
@@ -162,11 +173,43 @@ def build_control_plane(
             audit=audit,
         ),
     )
-    _cfg_provider = config_mgr.current_config
-
     policies = PolicyService(
         state=state, config_provider=_cfg_provider, hooks=PolicyServiceHooks(audit=audit)
     )
+
+    # Stage 2: Usage tracker, runtime guards (budget + branch verifier), ledger & LLM proxy.
+    usage_tracker = ShiftUsageTracker(on_turn_usage=make_turn_usage_observer(event_hub))
+    budget_guard, branch_verifier = build_runtime_guards(
+        RuntimeGuardsInput(
+            state=state,
+            config_mgr=config_mgr,
+            pause=pause,
+            events=events,
+            audit=audit,
+            sandbox=sandbox,
+            tokens=tokens,
+            usage_tracker=usage_tracker,
+        )
+    )
+    ledger = LedgerService(
+        state=state,
+        config_provider=_cfg_provider,
+        on_usage_recorded=lambda aid, usd, tok, ts: budget_guard.record_settled_usage(
+            aid, usd_micro=usd, tokens=tok, recorded_at_ns=ts
+        ),
+    )
+    llm_proxy, llm_credentials = build_llm_proxy(
+        LlmProxyBuildInput(
+            secrets=secrets,
+            events=events,
+            ledger=ledger,
+            cfg_provider=_cfg_provider,
+            usage_tracker=usage_tracker,
+            budget_guard=budget_guard,
+        )
+    )
+
+    # Stage 3: Domain services wired with complete immutable dependencies (zero setters).
     destroy_fn = getattr(sandbox, "destroy_agent_sandbox", None)
     agents = AgentService(
         state=state,
@@ -180,6 +223,7 @@ def build_control_plane(
                 else None
             ),
             audit=audit,
+            budget_guard=budget_guard,
         ),
     )
     event_router = EventRouter(
@@ -190,7 +234,12 @@ def build_control_plane(
     work_board = WorkBoardService(
         state=state,
         transport=events,
-        hooks=WorkBoardHooks(config_provider=_cfg_provider, repo=repo, audit=audit),
+        hooks=WorkBoardHooks(
+            config_provider=_cfg_provider,
+            repo=repo,
+            audit=audit,
+            on_work_closed=context_vm.mark_work_closed,
+        ),
     )
     publish_coordinator = PublishCoordinator(
         state=state,
@@ -198,8 +247,8 @@ def build_control_plane(
         repo=repo,
         work_board=work_board,
         transport=events,
+        branch_verifier=branch_verifier,
     )
-    ledger = LedgerService(state=state, config_provider=_cfg_provider)
     connectors, plugin_health = _build_connectors_service(
         data_dir,
         state,
@@ -229,26 +278,14 @@ def build_control_plane(
         pause=pause,
         connector_bridge=connectors,
         fencing_validator=inbox_coordinator.assert_current_fencing,
+        hooks=ActionGatewayHooks(
+            audit=audit,
+            on_shift_action=make_shift_action_observer(event_hub),
+        ),
     )
-    sessions = JsonlSessionStore(data_dir)
+
+    # Stage 4: Shift runner, dispatcher, orchestrator, admin stacks & dual-listener server.
     git_push_tracker = GitPushTracker()
-    llm_proxy, llm_credentials = build_llm_proxy(secrets, events, ledger, _cfg_provider)
-    budget_guard = wire_wave3_runtime_guards(
-        Wave3GuardsInput(
-            state,
-            config_mgr,
-            pause,
-            events,
-            audit,
-            gateway,
-            agents,
-            publish_coordinator,
-            sandbox,
-            tokens,
-            llm_proxy,
-            ledger,
-        )
-    )
     runner = AgentShiftRunner(
         sandbox=sandbox,
         adapter=AcpAdapter(),
@@ -274,6 +311,7 @@ def build_control_plane(
         config_provider=_cfg_provider,
         runner=runner,
         tokens=tokens,
+        context_vm=context_vm,
         hooks=DispatcherHooks(
             pause_guard=pause,
             transport=events,
@@ -287,7 +325,6 @@ def build_control_plane(
             data_dir=data_dir,
         ),
     )
-    work_board.set_on_work_closed(company_dispatcher.mark_work_closed)
     watchdog = HealthWatchdog(
         state=state,
         transport=events,
@@ -311,7 +348,7 @@ def build_control_plane(
         )
     )
     write_lock = getattr(repo, "repo_write_lock", None) or threading.Lock()
-    event_hub, admin_handler, admin_audit, admin_prod = build_admin_stack(
+    admin_handler, admin_audit, admin_prod = build_admin_stack(
         AdminStackInput(
             cfg=cfg,
             config_mgr=config_mgr,
@@ -319,6 +356,7 @@ def build_control_plane(
             repo=repo,
             sandbox=sandbox,
             events=events,
+            event_hub=event_hub,
             tokens=tokens,
             audit=audit,
             pause=pause,
@@ -330,8 +368,6 @@ def build_control_plane(
             connectors=connectors,
             sessions=sessions,
             interrupt_shift=runner.interrupt_shift,
-            gateway=gateway,
-            llm_proxy=llm_proxy,
             plugin_health=plugin_health,
             on_secret_mutated=llm_credentials.invalidate,
             has_secret_fn=secrets.has_secret,

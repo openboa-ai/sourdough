@@ -1,4 +1,4 @@
-"""Add peak_context_tokens column to usage_records (ADR-36, ADR-37).
+"""Add peak_context_tokens column to usage_records.
 
 Revision ID: 0002_usage_peak_context
 Revises: 0001_core_20_tables

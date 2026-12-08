@@ -1,4 +1,4 @@
-"""Boundary-parsed ShiftReceipt builder & ACP NDJSON parser (ADR-36, REQ-SYS-04)."""
+"""Boundary-parsed ShiftReceipt builder & ACP NDJSON parser."""
 
 from __future__ import annotations
 

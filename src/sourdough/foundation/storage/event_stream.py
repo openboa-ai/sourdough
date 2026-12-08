@@ -1,7 +1,7 @@
 """Transport-private SQLAlchemy 2.0 Core event stream & outbox tables (Port 5 helper).
 
 These tables are strictly transport-private adapter state for runtime/events/ and are
-intentionally separate from the 20 normalized Core Company OS Alembic tables (ADR-11).
+intentionally separate from the 20 normalized Core Company OS Alembic tables.
 """
 
 from __future__ import annotations

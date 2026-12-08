@@ -15,7 +15,7 @@
 
 ## 2. Loop 1 Test Layers (`tests/`)
 
-1. **Architecture Fitness (`tests/unit/test_architecture.py`):** AST-verified 3-tier DIP, pure-core guards, `subprocess` timeouts, bounded SQL queries, `contextlib.suppress` ban, and domain-neutrality guards.
+1. **Architecture Fitness (`tests/unit/test_architecture.py`):** AST-verified 3-tier DIP & acyclic `composition.py`, calibrated cohesion LOC caps (`<= 700` / `<= 450`), pure-core & `.role`-free policy guards, wall-clock ban outside `Clock`, `CoverageAccumulator` observation on bounded scorecard/intelligence queries, ban on default `completeness=True`, `subprocess` timeouts, bounded SQL queries, `contextlib.suppress` ban, zero bare `tempfile.mkdtemp` in `tests/`, zero embedded historical requirement/ADR tags in `src/`, `external/`, & `templates/founding/`, and domain-neutrality guards across code, client, docs, tests, and evals.
 2. **Backend-Agnostic Port Contracts (`tests/contracts/`):** Every implementation of the 5 Pluggable Ports (`SandboxRuntime`, `RepoStore`, `StateStore`, `SecretStore`, `EventTransport`) and `ConnectorAdapter` MUST pass the exact same contract suite.
 3. **Stateful Property Invariants (`Hypothesis` `RuleBasedStateMachine`):**
    - Double-entry General Ledger conservation & immutability;

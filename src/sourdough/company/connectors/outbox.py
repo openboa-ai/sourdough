@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.company.governance import AuditEventInput, AuditService
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,
     AuthContext,
@@ -53,7 +53,7 @@ def next_outbox_reconcile_delay_ns(attempt_count: int) -> int:
 
 
 def compute_request_hash(connector_id: str, action_name: str, args: Mapping[str, Any]) -> str:
-    """Canonical SHA-256 fingerprint for connector_outbox.request_hash (REQ-CEXT-04)."""
+    """Canonical SHA-256 fingerprint for connector_outbox.request_hash."""
     canonical = json.dumps(
         {"connector_id": connector_id, "action_name": action_name, "args": dict(args)},
         sort_keys=True,
@@ -69,7 +69,7 @@ def frame_untrusted_result(
     *,
     max_bytes: int = MAX_CONNECTOR_RESPONSE_BYTES,
 ) -> dict[str, Any]:
-    """Wrap external connector result with untrusted_external framing & byte cap (REQ-CEXT-05)."""
+    """Wrap external connector result with untrusted_external framing & byte cap."""
     safe = scrub_value(dict(payload))
     encoded = json.dumps(safe, sort_keys=True, ensure_ascii=False).encode("utf-8")
     truncated = len(encoded) > max_bytes
@@ -112,7 +112,7 @@ async def invoke_via_outbox(
     target: OutboxCallTarget,
     request: ActionCallRequest,
 ) -> Mapping[str, Any]:
-    """Transactional Outbox: Prepare (request_hash) -> Dispatch -> Finalize (REQ-CEXT-04)."""
+    """Transactional Outbox: Prepare (request_hash) -> Dispatch -> Finalize."""
     rec = target.rec
     act_name = target.act_name
     idem = request.idempotency_key or deps.ids.new_id("idem")
@@ -386,7 +386,7 @@ async def reconcile_outbox_record(
     actor_id: str,
     audit: AuditService | None = None,
 ) -> dict[str, Any]:
-    """Query-first reconcile() transitioning an outcome_unknown outbox row (ADR-34)."""
+    """Query-first reconcile() transitioning an outcome_unknown outbox row."""
     rec = target.rec
     with state.begin_read() as ro:
         ob = ro.connectors.get_outbox_by_key(idempotency_key)

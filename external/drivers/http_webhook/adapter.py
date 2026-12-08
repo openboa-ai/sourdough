@@ -47,7 +47,7 @@ from sourdough.foundation.errors import (
 
 
 class HttpWebhookAdapter:
-    """Stateless HttpWebhookAdapter registered via entry_points (ADR-26, REQ-CONN-04)."""
+    """Stateless HttpWebhookAdapter registered via entry_points."""
 
     adapter_type = "http_webhook"
     capabilities = ConnectorCapabilities(

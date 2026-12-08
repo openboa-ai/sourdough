@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from sourdough.company.access import PolicyService
-from sourdough.company.agents import AgentService
-from sourdough.company.collab import PublishCoordinator, WorkBoardService
+from sourdough.company.governance import (
+    AgentService,
+    OperationalPauseService,
+    PolicyService,
+)
 from sourdough.company.handlers.common import ActionSpec, paginate_items
 from sourdough.company.handlers.company import build_company_actions
 from sourdough.company.handlers.finance import build_finance_and_oversight_actions
@@ -15,8 +17,8 @@ from sourdough.company.handlers.governance import build_governance_actions
 from sourdough.company.handlers.scheduling import build_scheduling_actions
 from sourdough.company.handlers.work import build_work_actions
 from sourdough.company.ledger import LedgerService
-from sourdough.company.pause import OperationalPauseService
 from sourdough.company.scheduler import TimerScheduler
+from sourdough.company.work import PublishCoordinator, WorkBoardService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventTransport
 from sourdough.foundation.contracts.repos import RepoStore
@@ -44,7 +46,7 @@ class CoreCatalogDeps:
 
 
 def build_core_action_catalog(deps: CoreCatalogDeps) -> dict[str, ActionSpec]:
-    """Assemble the exact 25 workflow-consolidated Core actions (ADR-24, ADR-41)."""
+    """Assemble the exact 25 workflow-consolidated Core actions."""
     specs: list[ActionSpec] = [
         *build_work_actions(deps.work_board),
         *build_scheduling_actions(

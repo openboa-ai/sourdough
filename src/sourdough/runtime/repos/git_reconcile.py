@@ -1,4 +1,4 @@
-"""Plane 3-authoritative non-destructive sandbox git reconciliation (ADR-35, REQ-SYS-03)."""
+"""Plane 3-authoritative non-destructive sandbox git reconciliation."""
 
 from __future__ import annotations
 

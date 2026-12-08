@@ -39,14 +39,14 @@ from sourdough.company import (
     WorkBoardHooks,
     WorkBoardService,
 )
-from sourdough.company.collab import (
+from sourdough.company.handlers.company import build_company_actions
+from sourdough.company.handlers.work import build_work_actions
+from sourdough.company.work import (
     AddWorkEntryInput,
     CreateWorkInput,
     PublishCoordinator,
     UpdateWorkInput,
 )
-from sourdough.company.handlers.company import build_company_actions
-from sourdough.company.handlers.work import build_work_actions
 from sourdough.foundation.config import CompanyConfig, ConfigManager, ExecutionProfileConfig
 from sourdough.foundation.contracts.events import EventEnvelope
 from sourdough.foundation.contracts.execution import ShiftExecutionInput, ShiftExecutionResult

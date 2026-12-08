@@ -385,7 +385,7 @@ sa.Index("idx_audit_trace", audit_log_table.c.trace_id)
     usage_records_table,
 ) = build_ledger_tables(CORE_METADATA, int64_type=INT64)
 
-# 8. Durable Board Oversight State (1 table -> 19 Core tables total, REQ-REF-15)
+# 8. Durable Board Oversight State (1 table -> 19 Core tables total)
 board_state_table = sa.Table(
     "board_state",
     CORE_METADATA,

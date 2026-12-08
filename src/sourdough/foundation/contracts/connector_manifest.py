@@ -1,4 +1,4 @@
-"""Shared Tier-0 declarative connector manifest schema & plugin diagnostics (REQ-CW1-02)."""
+"""Shared Tier-0 declarative connector manifest schema & plugin diagnostics."""
 
 from __future__ import annotations
 

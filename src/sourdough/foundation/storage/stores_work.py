@@ -307,7 +307,7 @@ def query_recent_work_entries(
     *,
     limit: int = 8,
 ) -> Sequence[WorkEntryRecord]:
-    """Return latest `limit` entries (ORDER BY entry_id DESC), reversed chronologically (ADR-49)."""
+    """Return latest `limit` entries (ORDER BY entry_id DESC), reversed chronologically."""
     stmt = (
         sa.select(work_entries_table)
         .where(work_entries_table.c.work_id == work_id)

@@ -1,4 +1,4 @@
-"""Port 5 default adapter: SqlEventTransport (zero Company OS logic, REQ-EVT-02)."""
+"""Port 5 default adapter: SqlEventTransport (zero Company OS logic)."""
 
 from __future__ import annotations
 

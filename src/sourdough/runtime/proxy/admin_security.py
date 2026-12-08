@@ -40,7 +40,7 @@ DEFAULT_CORS_ALLOW_HEADERS = (
 
 @dataclass(frozen=True, slots=True)
 class AdminSecurityConfig:
-    """Security & delivery policy for :8080 admin_ingress (ADR-32)."""
+    """Security & delivery policy for :8080 admin_ingress."""
 
     admin_token: str | None = None
     cors_origins: tuple[str, ...] = ()

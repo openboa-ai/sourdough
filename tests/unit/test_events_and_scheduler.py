@@ -551,7 +551,7 @@ async def test_admin_event_hub_shift_progress_streaming_and_scrubbing(
 ) -> None:
     """shift.progress streams scrubbed live action & LLM turns without bloating durable storage."""
     from sourdough.company import AdminEventHub
-    from sourdough.company.admin.events import ShiftProgressUpdate
+    from sourdough.company.admin.overview import ShiftProgressUpdate
     from sourdough.runtime.proxy.llm_codec import ProviderEndpoint
     from sourdough.runtime.proxy.llm_usage import ShiftUsageTracker
 

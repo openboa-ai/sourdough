@@ -1,4 +1,4 @@
-"""Streamable HTTP McpConnectorAdapter with SHA-256 pinning & SSE streams (REQ-CONN-03/04)."""
+"""Streamable HTTP McpConnectorAdapter with SHA-256 pinning & SSE streams."""
 
 from __future__ import annotations
 

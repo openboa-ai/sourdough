@@ -145,7 +145,7 @@ class SecretStoreAuthContext:
         *,
         secret_field: str | None = None,
     ) -> str:
-        """Compute lowercase hex HMAC-SHA256 opaquely inside Plane 1 (ADR-34)."""
+        """Compute lowercase hex HMAC-SHA256 opaquely inside Plane 1."""
         if not self._secret_ref:
             raise UnauthorizedError("Connector secret_ref is not configured for HMAC signing.")
         if secret_field is not None:

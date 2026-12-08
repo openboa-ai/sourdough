@@ -153,7 +153,7 @@ class PauseState:
 
 @dataclass(frozen=True, slots=True)
 class BudgetCheckDecision:
-    """Pre-turn daily USD + token budget evaluation decision (REQ-CW3-04)."""
+    """Pre-turn daily USD + token budget evaluation decision."""
 
     allowed: bool
     scope: str = ""
@@ -162,7 +162,7 @@ class BudgetCheckDecision:
 
 
 class BudgetGuard(Protocol):
-    """DIP Port evaluating daily USD + token ceilings before an LLM proxy turn (REQ-CW3-04)."""
+    """DIP Port evaluating daily USD + token ceilings before an LLM proxy turn."""
 
     async def check_turn(
         self,

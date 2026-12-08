@@ -1,4 +1,4 @@
-"""Axis 2 Multi-Domain Cold-Start Scenario: Software Engineering Code Forge (REQ-CW4-02).
+"""Axis 2 Multi-Domain Cold-Start Scenario: Software Engineering Code Forge.
 
 Proves the identical blank templates/founding/ company adapts autonomously to a Software
 Engineering domain with zero Core domain logic:

@@ -20,7 +20,7 @@ from sourdough.foundation.errors import DomainRefused, ValidationFailedError
 
 
 def build_openshell_policy_dict(policy: SandboxPolicy) -> dict[str, Any]:
-    """Translate Sourdough SandboxPolicy into OpenShell typed policy payload (REQ-SBX-03)."""
+    """Translate Sourdough SandboxPolicy into OpenShell typed policy payload."""
     return {
         "filesystem": {
             "read_only_root": policy.read_only_root,
@@ -88,7 +88,7 @@ class _OpenShellExecHandle:
 
 
 class OpenShellSandboxRuntime:
-    """Port 1 default kernel-isolated OpenShell runtime (REQ-SBX-03)."""
+    """Port 1 default kernel-isolated OpenShell runtime."""
 
     runtime_name = "openshell"
 

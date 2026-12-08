@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import httpx
@@ -59,6 +59,7 @@ from sourdough.foundation.scrubbing import REDACTED_SENTINEL
 from sourdough.foundation.storage import SqlStateStore
 from sourdough.foundation.storage.migrations import build_alembic_config
 from sourdough.runtime.proxy import (
+    LlmProxyOptions,
     LlmProxyService,
     ProviderEndpoint,
     SandboxProxyDeps,
@@ -212,6 +213,8 @@ def _grant_usage_report(state: SqlStateStore) -> None:
 
 def _build_llm_test_harness(
     tmp_path: pathlib.Path,
+    *,
+    max_requests_per_shift: int | Callable[[], int] = 0,
 ) -> tuple[
     SqlStateStore, LlmProxyService, ShiftTokenRegistry, ActionGateway, TestClient, list[int]
 ]:
@@ -268,6 +271,7 @@ def _build_llm_test_harness(
         secret_store=secrets,
         usage_sink=ledger,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_upstream)),
+        options=LlmProxyOptions(max_requests_per_shift=max_requests_per_shift),
     )
     tokens = ShiftTokenRegistry()
     repo = LocalGitRepoStore(data_dir / "repo.git")
@@ -568,8 +572,10 @@ async def test_llm_proxy_turn_ceiling_peak_context_and_usage_report(
     tmp_path: pathlib.Path,
 ) -> None:
     """REQ-SYS-05 & REQ-SYS-07: Peak context, cache ratio in usage.report, and 429 turn ceiling."""
-    state, llm, tokens, gateway, client, hits = _build_llm_test_harness(tmp_path)
-    llm.set_max_requests_per_shift(2)
+    limit_box = [2]
+    state, llm, tokens, gateway, client, hits = _build_llm_test_harness(
+        tmp_path, max_requests_per_shift=lambda: limit_box[0]
+    )
     tok = tokens.mint(
         ShiftPrincipal("inst-a", "ceo", "sh-turns", 1, expires_at_ns=10**20, agent_dir="agents/ceo")
     )
@@ -591,7 +597,7 @@ async def test_llm_proxy_turn_ceiling_peak_context_and_usage_report(
     assert len(snap) == 1 and snap[0].peak_context_tokens == 60_000
     llm.flush_shift_usage("sh-turns")
 
-    llm.set_max_requests_per_shift(0)
+    limit_box[0] = 0
     tok2 = tokens.mint(
         ShiftPrincipal("inst-a", "ceo", "sh-unlim", 2, expires_at_ns=10**20, agent_dir="agents/ceo")
     )

@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TB
-  T2["Tier 2 · Composition & Entrypoints\nserver.py · server_wiring.py · cli.py"]
+  T2["Tier 2 · Composition & Entrypoints\nserver.py · composition.py · cli.py"]
   subgraph T1["Tier 1 · Mutually Disjoint Domain & Adapter Packages (Zero Cross-Imports)"]
     COMP["company/\nCompany OS Kernel"]
     AGT["agent/\nHarness, Receipts, Dreaming"]
@@ -27,25 +27,26 @@ flowchart TB
 
 ### Mechanically Enforced Boundary Rules
 1. **Tier 0 (`foundation/`):** Stdlib + `pydantic` + `structlog` + `opentelemetry-api`. Database drivers (`sqlalchemy`/`alembic`) are allowed **strictly inside `foundation/storage/`**; OTLP SDK exporters lazily inside `foundation/telemetry.py`.
-2. **Tier 1 (`runtime/`, `agent/`, `company/`, `external/`):** **100% mutually disjoint**—zero imports between any two Tier 1 packages. `external/` may import ONLY `foundation/contracts/` and `pydantic` (never `httpx`, `urllib`, `socket`, or `SecretStore`).
-3. **Tier 2 (`server.py`, `server_wiring.py`, `cli.py`):** Single Composition Root (`server.py` + `server_wiring.py`) wiring all Tier 1 packages and `entry_points("sourdough.connectors")`. Operator `cli.py` talks strictly over `:8080` and never imports `server.py` or DB drivers.
+2. **Tier 1 (`runtime/`, `agent/`, `company/`, `external/`):** **100% mutually disjoint**—zero imports between any two Tier 1 packages. `external/` may import ONLY `foundation/contracts/` (except `secrets`), `foundation/errors.py`, and `pydantic` (never `httpx`, `urllib`, `socket`, `subprocess`, or `SecretStore`).
+3. **Tier 2 (`server.py`, `composition.py`, `cli.py`):** Single Composition Root (`server.py` + `composition.py`) wiring all Tier 1 packages and `entry_points("sourdough.connectors")` via staged constructor injection (zero post-construction `set_*` mutation hooks; `composition.py` stays strictly acyclic). Operator `cli.py` talks strictly over `:8080` and never imports `server.py`, `composition.py`, or DB drivers.
 4. **Independent `sdk/` (`src/sourdough/sdk/`):** 100% Python stdlib, zero Plane 1 imports, packaged cleanly into Plane 2 sandboxes.
 5. **Zero-Backdoor `evals/`:** Zero imports from `src/sourdough/` anywhere in `evals/`.
 
 ---
 
-## 2. Clean-Slate Module Consolidation Target ([RFC 01](rfcs/01-core-hardening-and-clean-naming.md))
+## 2. Cohesive Bounded-Context Package Layout
 
-To eliminate historical shard files (`*_ops.py`, `*_inputs.py`, `server_wiring.py`), post-construction `set_*` hooks, and milestone test names (`test_wave*`/`test_phase*`), Sourdough is consolidating toward cohesive bounded-context packages that mirror this Wiki 1:1:
+Every module is organized by bounded context under cohesion-preserving size ceilings (`<= 700` LOC standard / `<= 450` LOC thin adapter, zero `*_ops.py` or `*_inputs.py` shard files, zero post-construction `set_*` wiring hooks):
 
-| Current Package / Shards | Target Cohesive Package | Owned Bounded Context |
+| Cohesive Package | Modules | Owned Bounded Context |
 |---|---|---|
-| `company/collab/` (9 files) | `company/work/` (4 files) | Work Graph, CAS, 5-kind Validation, Information Wall, Plane 1 Merge Gate |
-| `company/connectors/` (14 files) | `company/connectors/` (6 files) | SSRF Pool, OAuth, Outbox + Pace Caps, Ingress, `AppViewRegistry`, Facade |
-| `company/admin/` (10 files) | `company/admin/` (4 files) | Bootstrap/Export, Overview, Ops, Handler + SSE Hub |
-| `company/dispatcher*` + `context_vm` + `wake_context` | `company/dispatch/` (2 files) | Shift FSM + Shift-Sticky Router, Durable ContextVM + Wake Context |
-| `company/access/` + `agents` + `pause` + `audit` | `company/governance/` (4 files) | 6-Step `require_approval` Policy Engine, Agents, Pause, Audit |
-| `company/scorecard.py` | `company/intelligence/` (3 files) | Company Readiness, Effectiveness v2, Qualitative Signals RSI |
-| `server.py` + `server_wiring.py` | `server.py` + `composition.py` | Immutable staged builders (zero post-construction setters, zero milestone names) |
-| `runtime/sandbox/docker*` | `runtime/sandbox/docker.py` + `docker_exec.py` | Single `HttpDockerClient` path over restricted `socket_proxy_url` |
-| `runtime/proxy/` (16 files) | `runtime/proxy/` (8 files) | `:8000` thin Starlette + `:8080` FastAPI OpenAPI |
+| **`company/work/`** | `models.py`, `transitions.py`, `events.py`, `board.py`, `entries.py`, `outcomes.py`, `publish.py` | Work Graph, CAS, 5-kind entries & outcomes, Plane 1 Merge Gate & branch verification |
+| **`company/admin/`** | `bootstrap.py`, `overview.py`, `operations.py`, `recovery.py`, `oauth.py`, `handler.py` | Bootstrap & portable export, board overview & SSE hub, audit/production operations, recovery/repo views, OAuth PKCE, admin facade |
+| **`company/dispatch/`** | `dispatcher.py`, `consolidation.py`, `context_vm.py`, `wake_context.py` | Shift FSM & settlement, consolidation & shift input builders, durable Context VM, bounded Wake Context |
+| **`company/governance/`** | `policy.py`, `policy_service.py`, `agents.py`, `identity.py`, `pause.py`, `audit.py` | Pure clock-free/role-free Policy Engine & delegation, policy service, agent lifecycle & executive charter, identity catalog, external Operational Pause, immutable audit log |
+| **`company/connectors/`** | `auth.py`, `catalog.py`, `discovery.py`, `http_client.py`, `ingress.py`, `oauth_tokens.py`, `outbox.py`, `plugin_loader.py`, `service.py`, `startup_reconcile.py`, `stream_runner.py`, `sync.py`, `view_cache.py` | SSRF client, transactional outbox, signed webhook ingress, sync/pinning, durable SSE cursors, view cache, plugin discovery |
+| **`company/scorecard.py`** | `scorecard.py` | Coverage-tracked execution scorecard (planned expansion into `company/intelligence/` in [RFC 04](rfcs/04-validation-governance-readiness-and-signals.md)) |
+| **`server.py` + `composition.py`** | `server.py`, `composition.py` | Staged immutable Composition Root builders (zero post-construction setters) |
+| **`runtime/sandbox/`** | `docker.py`, `docker_exec.py`, `docker_http.py`, `openshell.py`, `registry.py` | `HttpDockerClient` over restricted `socket_proxy_url` and OpenShell driver |
+| **`runtime/repos/`** | `local_git.py`, `github.py`, `pre_receive.py`, `protected_paths.py`, `skill_gate.py`, `verify_branch.py`, `git_sync.py`, `git_reconcile.py`, `direct_write.py`, `branches.py`, `registry.py` | Local bare Git store, `httpx`-backed `GitHubRepoStore`, and native `pre-receive` gate |
+| **`runtime/proxy/`** | `server.py`, `actions.py`, `llm.py`, `llm_usage.py`, `llm_auth.py`, `llm_codec.py`, `llm_refreshers.py`, `admin.py`, `admin_audit.py`, `admin_connectors.py`, `admin_production.py`, `admin_security.py`, `body.py`, `git.py`, `tokens.py` | `:8000` `sandbox_proxy` + `:8080` `admin_ingress` (FastAPI OpenAPI upgrade planned in [RFC 03](rfcs/03-fastapi-admin-and-typed-client.md)) |

@@ -1,4 +1,4 @@
-"""Pure Tier-2 & Tier-3 Skill Hygiene & Redaction Gate for `.agents/skills/**` (REQ-CW3-03)."""
+"""Pure Tier-2 & Tier-3 Skill Hygiene & Redaction Gate for `.agents/skills/**`."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def _check_skill_frontmatter(clean: str, text: str) -> PreReceiveDecision | None
             allowed=False,
             reason=(
                 f"403: Skill '{clean}' MUST declare YAML frontmatter with non-empty "
-                "'name' and 'negative_triggers' (REQ-CW3-03)."
+                "'name' and 'negative_triggers'."
             ),
             hint=(
                 "Add YAML frontmatter (`---\\nname: <slug>\\nnegative_triggers:\\n  - ...\\n---`) "

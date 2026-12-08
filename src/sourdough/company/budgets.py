@@ -11,11 +11,14 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from sourdough.company.access.service import is_board_actor
-from sourdough.company.audit import AuditEventInput, AuditService
-from sourdough.company.executive import resolve_executive_id
+from sourdough.company.governance import (
+    AuditEventInput,
+    AuditService,
+    OperationalPauseService,
+    is_board_actor,
+    resolve_executive_id,
+)
 from sourdough.company.ledger.service import compute_api_cost_minor
-from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.config import AgentBudgetOverride, ConfigManager, RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import BudgetCheckDecision, UsageRecordInput

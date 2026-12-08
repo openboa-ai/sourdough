@@ -17,14 +17,6 @@ from tests.fakes.events import FakeEventTransport
 from sourdough.agent.receipt import ParsedAgentOutput, ReceiptBuildInput, build_shift_receipt
 from sourdough.agent.state_dir import render_layer1_system_md
 from sourdough.company import scorecard as scorecard_mod
-from sourdough.company.access.evaluator import (
-    ActionCandidate,
-    ResolvedBinding,
-    can_action_possibly_be_allowed,
-)
-from sourdough.company.access.service import BindPolicyInput, PolicyService, PolicyServiceHooks
-from sourdough.company.agents import AgentService, HireAgentInput
-from sourdough.company.collab import CreateWorkInput, WorkBoardService
 from sourdough.company.connectors.discovery import (
     ConnectorDiscoveryDeps,
     build_connector_list_payload,
@@ -34,10 +26,22 @@ from sourdough.company.connectors.service import (
     ConnectorServiceHooks,
     RegisterConnectorInput,
 )
+from sourdough.company.dispatch.wake_context import build_wake_context_md
 from sourdough.company.gateway import ActionGateway
+from sourdough.company.governance.agents import AgentService, HireAgentInput
+from sourdough.company.governance.pause import OperationalPauseService
+from sourdough.company.governance.policy import (
+    ActionCandidate,
+    ResolvedBinding,
+    can_action_possibly_be_allowed,
+)
+from sourdough.company.governance.policy_service import (
+    BindPolicyInput,
+    PolicyService,
+    PolicyServiceHooks,
+)
 from sourdough.company.handlers.common import ActionSpec
-from sourdough.company.pause import OperationalPauseService
-from sourdough.company.wake_context import build_wake_context_md
+from sourdough.company.work import CreateWorkInput, WorkBoardService
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.connector import (
     ActionInvokeRequest,

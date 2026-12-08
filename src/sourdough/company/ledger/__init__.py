@@ -1,4 +1,4 @@
-"""Company OS Corporate General Ledger & AI Usage Service (ADR-15, ADR-27)."""
+"""Company OS Corporate General Ledger & AI Usage Service."""
 
 from sourdough.company.ledger.service import (
     FinancialSettledEvent,

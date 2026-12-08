@@ -4,10 +4,8 @@ description: Domain-agnostic executive protocol for discovering connected tools 
 status: active
 version: "1.0.0"
 source_refs:
-  - REQ-CW2-01
-  - REQ-CW2-02
-  - REQ-CW2-05
-  - REQ-CW3-03
+  - docs/security/governance-and-policy.md
+  - docs/capabilities/missions-and-validation.md
 negative_triggers:
   - Do not hire a specialist for a trivial one-off task you can complete faster directly.
   - Do not grant broad wildcard or live-environment connector access to specialists (live access requires explicit Board approval).

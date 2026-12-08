@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproducible live Docker/Colima co-located two-instance isolation canary (Phase 2).
+# Reproducible live Docker/Colima co-located two-instance isolation canary.
 # Proves: co-located startup + independent init, Plane 2 -> :8000 allowed (401 auth),
 # Plane 2 -> :8080 TCP ConnectionRefusedError, docker-proxy NXDOMAIN, 1.1.1.1 unreachable.
 set -euo pipefail

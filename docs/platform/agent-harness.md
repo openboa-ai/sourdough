@@ -13,13 +13,13 @@ Employee context is split across two physically separated layers so Plane 1 syst
 
 ---
 
-## 2. Transactional Shift State Machine (`agent/runner.py`, `company/dispatcher.py`)
+## 2. Transactional Shift State Machine (`agent/runner.py`, `company/dispatch/dispatcher.py`)
 
 Every employee activation runs as a bounded **Shift** with at most one active shift per employee:
 
 1. **Claim & Fence:** `ShiftDispatcher` atomically claims due `inbox` items for one `session_scope`, inserts a `shifts` row with monotonic `fencing_token++` and an immutable `ExecutionProfile` snapshot, and issues an in-memory 256-bit `ShiftToken`.
-2. **Context VM Decision (`company/context_vm.py`):** Decides whether to resume a warm sandbox session (`resume -> load -> fresh`) or trigger a clean session rollover (when peak context ratio crosses `session_rollover_ratio`, scope changes, work closes into `done` or `cancelled` with `completed_at_ns > entry.last_reset_at_ns`, or a prior shift tainted the session). Scope state persists atomically in `<data_dir>/state/agents/<agent_id>/scope_state.json` so restarts, cancellations, reopens, and independent assignee/reviewer resets remain durable.
-3. **Wake Context Hydration (`company/wake_context.py`):** Builds a bounded (`<= 32 KiB`) self-contained `shift_prompt.md` with charter excerpt, claimed events, active work/review context, explicit `(+N omitted)` counts via `BoundedList`, optional handoff summary, and untrusted-data framing for external payloads.
+2. **Context VM Decision (`company/dispatch/context_vm.py`):** Decides whether to resume a warm sandbox session (`resume -> load -> fresh`) or trigger a clean session rollover (when peak context ratio crosses `session_rollover_ratio`, scope changes, work closes into `done` or `cancelled` with `completed_at_ns > entry.last_reset_at_ns`, or a prior shift tainted the session). Scope state persists atomically in `<data_dir>/state/agents/<agent_id>/scope_state.json` so restarts, cancellations, reopens, and independent assignee/reviewer resets remain durable.
+3. **Wake Context Hydration (`company/dispatch/wake_context.py`):** Builds a bounded (`<= 32 KiB`) self-contained `shift_prompt.md` with charter excerpt, claimed events, active work/review context, explicit `(+N omitted)` counts via `BoundedList`, optional handoff summary, and untrusted-data framing for external payloads.
 4. **Provision & Sync Sandbox:** Acquires a warm or fresh Plane 2 sandbox via `SandboxRuntime`, injects strictly non-secret `SOURDOUGH_PROXY_URL` (`:8000`) + `SOURDOUGH_SHIFT_TOKEN`, syncs `/repo` via `/v1/git/repo.git`, and runs the ACP adapter.
 5. **Unified ACP Execution (`agent/adapters/acp.py`):** Invokes `acpx --ttl 2 --format json --max-turns <N>` with explicit-`argv` `no-stdin` execution and zero `--mcp-config`. `--ttl 2` guarantees no immortal background queue daemons survive holding revoked tokens while preserving short warm-session reuse.
 6. **Three-Mode Steer (`POST /v1/admin/agents/{id}/steer`):**

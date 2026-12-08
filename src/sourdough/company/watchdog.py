@@ -1,4 +1,4 @@
-"""Gray-Failure Health Watchdog (ADR-36.4, REQ-SYS-17): $0 periodic silent-failure detector."""
+"""Gray-Failure Health Watchdog: $0 periodic silent-failure detector."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sourdough.company.executive import resolve_executive_from_provider
+from sourdough.company.governance import resolve_executive_from_provider
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.repos import RepoStore

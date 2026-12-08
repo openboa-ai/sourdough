@@ -4,9 +4,8 @@ description: Quantitative retrospective protocol using company.scorecard to diag
 status: active
 version: "1.0.0"
 source_refs:
-  - REQ-CW3-01
-  - REQ-CW3-03
-  - REQ-CW3-04
+  - docs/capabilities/effectiveness-and-signals.md
+  - docs/capabilities/economics-and-budgets.md
 negative_triggers:
   - Do not run a company-wide retrospective when fewer than 5 shifts or 1 completed work item occurred in the lookback window.
   - Do not blame or retire an employee based on a single transient upstream LLM or network timeout.

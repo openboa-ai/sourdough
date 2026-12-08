@@ -1,17 +1,5 @@
 """Sourdough Company OS domain package (Tier 1, strict DIP over foundation/contracts/)."""
 
-from sourdough.company.access import (
-    AccessDecision,
-    AccessRequest,
-    ActionCandidate,
-    BindPolicyInput,
-    PolicyService,
-    PolicyServiceHooks,
-    ResolvedBinding,
-    can_action_possibly_be_allowed,
-    evaluate_access,
-    verify_non_escalating_delegation,
-)
 from sourdough.company.admin import (
     AdminAuditDeps,
     AdminEventHub,
@@ -22,21 +10,88 @@ from sourdough.company.admin import (
     CompanyAdminAuditOps,
     CompanyAdminHandler,
     CompanyAdminProductionOps,
+    ShiftProgressUpdate,
     build_portable_export,
+    import_legacy_board_ack,
     is_board_escalated_work,
     load_template_bundle,
     run_bootstrap,
     write_export_bundle,
 )
-from sourdough.company.agents import AgentService, AgentServiceHooks, HireAgentInput
-from sourdough.company.audit import AuditEventInput, AuditService
 from sourdough.company.budgets import (
     BudgetGuardDeps,
     BudgetOverrideRequest,
     CompanyBudgetGuard,
     utc_day_window_ns,
 )
-from sourdough.company.collab import (
+from sourdough.company.connectors import (
+    BoundedViewCache,
+    ConnectorService,
+    ConnectorServiceHooks,
+    PinnedSsrfHttpClient,
+    RegisterConnectorInput,
+    SecretStoreAuthContext,
+    SsrfPolicy,
+    compute_request_hash,
+)
+from sourdough.company.dispatch import (
+    CompanyDispatcher,
+    DispatcherHooks,
+    DispatchOutcome,
+    SessionDecision,
+    SessionLifecycleTracker,
+    resolve_session_scope,
+    work_scope_name,
+)
+from sourdough.company.events import (
+    EventRouter,
+    EventRouterHooks,
+    RouteStats,
+    SourceRateLimit,
+    resolve_recipients,
+)
+from sourdough.company.gateway import ActionGateway, ActionGatewayHooks, DynamicConnectorBridge
+from sourdough.company.governance import (
+    AccessDecision,
+    AccessRequest,
+    ActionCandidate,
+    AgentService,
+    AgentServiceHooks,
+    AllocatedIdentity,
+    AuditEventInput,
+    AuditService,
+    BindPolicyInput,
+    HireAgentInput,
+    IdentityCatalogEntry,
+    OperationalPauseService,
+    PauseHooks,
+    PolicyService,
+    PolicyServiceHooks,
+    ResolvedBinding,
+    allocate_avatar,
+    can_action_possibly_be_allowed,
+    evaluate_access,
+    load_identity_catalog,
+    validate_or_allocate_identity,
+    verify_non_escalating_delegation,
+)
+from sourdough.company.handlers import ActionSpec, CoreCatalogDeps, build_core_action_catalog
+from sourdough.company.ledger import (
+    FinancialSettledEvent,
+    LedgerService,
+    compute_api_cost_minor,
+    deterministic_external_idempotency_key,
+)
+from sourdough.company.loop import ControlPlaneOrchestrator, OrchestratorDeps
+from sourdough.company.scheduler import (
+    ClaimedShiftBatch,
+    InboxCoordinator,
+    ScheduleTimerInput,
+    TimerScheduler,
+)
+from sourdough.company.scorecard import compute_scorecard, format_scorecard_pulse
+from sourdough.company.watchdog import HealthAlert, HealthWatchdog, WatchdogConfig
+from sourdough.company.work import (
     AddWorkEntryInput,
     CreateWorkInput,
     FollowUpWorkSpec,
@@ -50,61 +105,13 @@ from sourdough.company.collab import (
     WorkEntryResult,
     WorkItemDetails,
 )
-from sourdough.company.connectors import (
-    BoundedViewCache,
-    ConnectorService,
-    ConnectorServiceHooks,
-    PinnedSsrfHttpClient,
-    RegisterConnectorInput,
-    SecretStoreAuthContext,
-    SsrfPolicy,
-    compute_request_hash,
-)
-from sourdough.company.context_vm import (
-    SessionDecision,
-    SessionLifecycleTracker,
-    resolve_session_scope,
-    work_scope_name,
-)
-from sourdough.company.dispatcher import CompanyDispatcher, DispatcherHooks, DispatchOutcome
-from sourdough.company.events import (
-    EventRouter,
-    EventRouterHooks,
-    RouteStats,
-    SourceRateLimit,
-    resolve_recipients,
-)
-from sourdough.company.gateway import ActionGateway, DynamicConnectorBridge
-from sourdough.company.handlers import ActionSpec, CoreCatalogDeps, build_core_action_catalog
-from sourdough.company.identity_catalog import (
-    AllocatedIdentity,
-    IdentityCatalogEntry,
-    allocate_avatar,
-    load_identity_catalog,
-    validate_or_allocate_identity,
-)
-from sourdough.company.ledger import (
-    FinancialSettledEvent,
-    LedgerService,
-    compute_api_cost_minor,
-    deterministic_external_idempotency_key,
-)
-from sourdough.company.loop import ControlPlaneOrchestrator, OrchestratorDeps
-from sourdough.company.pause import OperationalPauseService, PauseHooks
-from sourdough.company.scheduler import (
-    ClaimedShiftBatch,
-    InboxCoordinator,
-    ScheduleTimerInput,
-    TimerScheduler,
-)
-from sourdough.company.scorecard import compute_scorecard, format_scorecard_pulse
-from sourdough.company.watchdog import HealthAlert, HealthWatchdog, WatchdogConfig
 
 __all__ = [
     "AccessDecision",
     "AccessRequest",
     "ActionCandidate",
     "ActionGateway",
+    "ActionGatewayHooks",
     "ActionSpec",
     "AddWorkEntryInput",
     "AdminAuditDeps",
@@ -163,6 +170,7 @@ __all__ = [
     "SecretStoreAuthContext",
     "SessionDecision",
     "SessionLifecycleTracker",
+    "ShiftProgressUpdate",
     "SourceRateLimit",
     "SsrfPolicy",
     "TimerScheduler",
@@ -182,6 +190,7 @@ __all__ = [
     "deterministic_external_idempotency_key",
     "evaluate_access",
     "format_scorecard_pulse",
+    "import_legacy_board_ack",
     "is_board_escalated_work",
     "load_identity_catalog",
     "load_template_bundle",

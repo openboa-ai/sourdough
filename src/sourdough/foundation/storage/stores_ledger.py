@@ -98,7 +98,7 @@ def _row_to_usage(row: RowMapping) -> UsageRecord:
 
 
 class SqlLedgerStore:
-    """Immutable double-entry Corporate General Ledger & shift usage store (REQ-FIN-01..03)."""
+    """Immutable double-entry Corporate General Ledger & shift usage store."""
 
     def __init__(self, conn: Connection) -> None:
         self._conn = conn
@@ -244,7 +244,7 @@ class SqlLedgerStore:
             if outbox_state == "outcome_unknown":
                 raise PreconditionFailedError(
                     "Cannot void pending ledger hold linked to an outcome_unknown outbox row "
-                    "(REQ-FIN-02); reconcile external outcome first."
+                    "; reconcile external outcome first."
                 )
         updates: dict[str, object] = {"status": new_status}
         if new_status == "posted":

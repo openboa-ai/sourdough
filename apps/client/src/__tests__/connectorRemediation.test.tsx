@@ -236,7 +236,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
 
   it("ConnectorAccessPanel upserts dedicated conn-grant, revokes stale grant, and NEVER mutates shared boundary", async () => {
     const conn = makeBaseConnector({ name: "nt_paper", preset_id: "demo_service" });
-    const quant = makeAgent("quant", "Quant Researcher");
+    const analyst = makeAgent("analyst", "Operations Analyst");
     const sharedStmts = [
       {
         statement_id: "st-shared",
@@ -272,7 +272,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
     const bindings: PolicyBindingItem[] = [
       {
         binding_id: "bind-stale",
-        subject_id: "agent:quant",
+        subject_id: "agent:analyst",
         policy_id: "pol-stale",
         policy_name: "connector-access-nt_paper-old",
         binding_kind: "grant",
@@ -284,7 +284,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
       },
       {
         binding_id: "bind-shared-boundary",
-        subject_id: "agent:quant",
+        subject_id: "agent:analyst",
         policy_id: "pol-shared-boundary",
         policy_name: "specialist-contributor-boundary",
         binding_kind: "boundary",
@@ -297,10 +297,10 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
     ];
 
     const callAction = vi.fn(async (action: string, args: Record<string, unknown>) => {
-      if (action === "policy.upsert" && args.name === "conn-grant-nt_paper-quant") {
+      if (action === "policy.upsert" && args.name === "conn-grant-nt_paper-analyst") {
         return { policy_id: "pol-conn-grant" };
       }
-      if (action === "policy.upsert" && args.name === "agent-boundary-quant") {
+      if (action === "policy.upsert" && args.name === "agent-boundary-analyst") {
         return { policy_id: "pol-dedicated-boundary" };
       }
       return {};
@@ -309,7 +309,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
       client: { ...makeCompanyCtx().client, callAction },
       data: {
         ...makeCompanyCtx().data,
-        agents: [quant],
+        agents: [analyst],
         policies: [sharedBoundary, staleGrant],
         policyBindings: bindings,
       },
@@ -324,12 +324,12 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
 
     expect(screen.getByText("Blocked (boundary)")).toBeInTheDocument();
 
-    // 1. Update grant: creates conn-grant-nt_paper-quant, binds it, revokes stale binding, NEVER touches shared boundary!
+    // 1. Update grant: creates conn-grant-nt_paper-analyst, binds it, revokes stale binding, NEVER touches shared boundary!
     fireEvent.click(screen.getByRole("button", { name: "Update grant" }));
     await waitFor(() => {
       expect(callAction).toHaveBeenCalledWith(
         "policy.upsert",
-        expect.objectContaining({ name: "conn-grant-nt_paper-quant" }),
+        expect.objectContaining({ name: "conn-grant-nt_paper-analyst" }),
       );
       expect(callAction).toHaveBeenCalledWith(
         "policy.binding",
@@ -376,7 +376,7 @@ describe("P0-3: ConnectorAccess logic & zero shared-boundary mutation", () => {
     await waitFor(() => {
       expect(callAction).toHaveBeenCalledWith(
         "policy.upsert",
-        expect.objectContaining({ name: "agent-boundary-quant" }),
+        expect.objectContaining({ name: "agent-boundary-analyst" }),
       );
     });
     const order = callAction.mock.calls.map(([a, args]) => `${a}:${String(args.mode ?? args.name)}`);
@@ -615,23 +615,23 @@ describe("P1-6 & P2: Widget refresh clamp/TTL, instance cache reset, 2-step sync
     });
   });
 
-  it("ViewBlockRenderer renders ADR-28 metrics delta and U+2212 minus in metrics and numeric table cells", () => {
+  it("ViewBlockRenderer renders metrics delta and U+2212 minus in metrics and numeric table cells", () => {
     const onRefresh = vi.fn();
     const { container, rerender } = render(
       <Yogurt appearance="light">
         <ViewBlockRenderer
-          title="Portfolio KPIs"
+          title="Service KPIs"
           onRefresh={onRefresh}
           view={{
-            connector: "nt",
+            connector: "demo",
             view_id: "kpis",
             layout: "metrics",
             cached_at_ns: 1_700_000_000_000_000_000,
             stale: false,
             data: {
               items: [
-                { label: "Max Drawdown", value: "-3.4%", delta: "-0.8%" },
-                { label: "Sharpe Ratio", value: "1.92", delta: "+0.14" },
+                { label: "Error Rate", value: "-3.4%", delta: "-0.8%" },
+                { label: "Throughput Score", value: "1.92", delta: "+0.14" },
               ],
             },
           }}

@@ -1,4 +1,4 @@
-"""Durable board_state table migration (18 -> 19 Core tables, REQ-REF-15).
+"""Durable board_state table migration (18 -> 19 Core tables).
 
 Revision ID: 0005_board_ack
 Revises: 0004_work_centric_os

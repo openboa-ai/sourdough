@@ -1,4 +1,4 @@
-"""Canonical Tier 0 work/* branch-link & alias normalization helpers (REQ-REF-13)."""
+"""Canonical Tier 0 work/* branch-link & alias normalization helpers."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Per-shift LLM usage accumulator, peak context tracker & turn ceiling (ADR-36, ADR-37)."""
+"""Per-shift LLM usage accumulator, peak context tracker & turn ceiling."""
 
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ def llm_transport_error_response(*, status_code: int, code: str, message: str) -
 
 
 def budget_exceeded_response(decision: BudgetCheckDecision) -> JSONResponse:
-    """Return provider-compatible HTTP 429 budget_exceeded response (REQ-CW3-04)."""
+    """Return provider-compatible HTTP 429 budget_exceeded response."""
     return JSONResponse(
         {
             "ok": False,
@@ -146,7 +146,7 @@ def budget_exceeded_response(decision: BudgetCheckDecision) -> JSONResponse:
 
 
 def shift_turn_limit_response(*, shift_id: str, limit: int) -> JSONResponse:
-    """Return provider-compatible HTTP 429 shift_turn_limit response (ADR-37, REQ-SYS-07)."""
+    """Return provider-compatible HTTP 429 shift_turn_limit response."""
     return JSONResponse(
         {
             "ok": False,
@@ -182,12 +182,6 @@ class ShiftUsageTracker:
         self._totals: dict[tuple[str, str, str, BillingMode], _UsageTotals] = {}
         self._daily_totals: dict[tuple[str, str, str, BillingMode, int], _UsageTotals] = {}
         self._request_counts: dict[str, int] = {}
-
-    def set_on_turn_usage(
-        self, callback: Callable[[str, str, str, int, int], object] | None
-    ) -> None:
-        """Attach an optional live progress observer fired after each recorded LLM turn."""
-        self._on_turn_usage = callback
 
     def acquire_turn(self, shift_id: str, *, max_requests: int) -> bool:
         """Increment per-shift request count; return False when operational ceiling is exceeded."""
@@ -265,7 +259,9 @@ class ShiftUsageTracker:
         with self._lock:
             return tuple(t.to_input() for t in self._daily_totals.values())
 
-    def flush_shift(self, shift_id: str) -> list[UsageRecordInput]:
+    def flush_shift(
+        self, shift_id: str, *, usage_sink: UsageSink | None = None
+    ) -> list[UsageRecordInput]:
         """Flush accumulated token totals for one settled shift into UsageSink."""
         with self._lock:
             self._request_counts.pop(shift_id, None)
@@ -273,7 +269,8 @@ class ShiftUsageTracker:
             flushed = [self._totals.pop(k).to_input() for k in keys]
             for dk in [k for k in self._daily_totals if k[0] == shift_id]:
                 self._daily_totals.pop(dk, None)
-        if self._usage_sink is not None:
+        sink = usage_sink if usage_sink is not None else self._usage_sink
+        if sink is not None:
             for rec in flushed:
-                self._usage_sink.record_shift_usage(rec)
+                sink.record_shift_usage(rec)
         return flushed

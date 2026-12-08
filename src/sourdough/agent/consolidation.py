@@ -93,7 +93,7 @@ def _compact_shift_entry(recs: Sequence[SessionRecord]) -> dict[str, Any]:
 
 
 class ConsolidationPlanner:
-    """Manages per-agent Dreaming cursors strictly in Plane 1 AgentStateDir (ADR-19/43/48)."""
+    """Manages per-agent Dreaming cursors strictly in Plane 1 AgentStateDir."""
 
     def __init__(self, data_dir: pathlib.Path) -> None:
         self._data_dir = data_dir

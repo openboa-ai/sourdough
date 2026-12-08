@@ -12,10 +12,14 @@ from typing import Any, Protocol
 
 import structlog
 
-from sourdough.company.access import ActionCandidate, PolicyService
-from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.company.governance import (
+    ActionCandidate,
+    AuditEventInput,
+    AuditService,
+    OperationalPauseService,
+    PolicyService,
+)
 from sourdough.company.handlers import ActionSpec
-from sourdough.company.pause import OperationalPauseService
 from sourdough.foundation.contracts.execution import ShiftActionSummary, ShiftActionTrace
 from sourdough.foundation.contracts.proxy import (
     ActionCallRequest,
@@ -53,7 +57,7 @@ class DynamicConnectorBridge(Protocol):
 
 
 class _ToolRepeatGuard:
-    """Per-shift consecutive identical (action, canonical_args) loop detector (ADR-20)."""
+    """Per-shift consecutive identical (action, canonical_args) loop detector."""
 
     def __init__(self, threshold: int = DEFAULT_REPEAT_THRESHOLD) -> None:
         self._threshold = threshold
@@ -142,7 +146,7 @@ def _extract_agent_id(actor_id: str) -> str | None:
 def _is_board_read_only_call(
     request: ActionCallRequest, spec: ActionSpec | None, *, is_board: bool
 ) -> bool:
-    """Permit non-mutating Core reads for Board actors during Operational Pause (REQ-UI-01)."""
+    """Permit non-mutating Core reads for Board actors during Operational Pause."""
     if not is_board or spec is None:
         return False
     if not spec.descriptor.mutating:
@@ -162,6 +166,14 @@ def _extract_connector_name(action: str, args: Mapping[str, Any] | None = None) 
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class ActionGatewayHooks:
+    """Optional audit & live action observer hooks injected at construction."""
+
+    audit: AuditService | None = None
+    on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = None
+
+
 class ActionGateway:
     """Unified ActionDispatcher serving :8000 sandbox_proxy and :8080 admin_ingress."""
 
@@ -174,7 +186,9 @@ class ActionGateway:
         connector_bridge: DynamicConnectorBridge | None = None,
         fencing_validator: Callable[[str, int], None] | None = None,
         repeat_threshold: int = DEFAULT_REPEAT_THRESHOLD,
+        hooks: ActionGatewayHooks | None = None,
     ) -> None:
+        h = hooks or ActionGatewayHooks()
         self._catalog = dict(catalog)
         self._policies = policies
         self._pause = pause
@@ -182,18 +196,10 @@ class ActionGateway:
         self._fencing_validator = fencing_validator
         self._repeat_guard = _ToolRepeatGuard(threshold=repeat_threshold)
         self._action_recorder = _ShiftActionRecorder()
-        self._on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = None
-        self._audit: AuditService | None = None
-
-    def set_audit_service(self, audit: AuditService | None) -> None:
-        """Attach optional AuditService for recording ThrashingDetectedError denials."""
-        self._audit = audit
-
-    def set_on_shift_action(
-        self, callback: Callable[[str, str, ShiftActionTrace], object] | None
-    ) -> None:
-        """Attach an optional live progress observer for recorded shift actions."""
-        self._on_shift_action = callback
+        self._on_shift_action: Callable[[str, str, ShiftActionTrace], object] | None = (
+            h.on_shift_action
+        )
+        self._audit: AuditService | None = h.audit
 
     def _record_shift_action(self, request: ActionCallRequest, trace: ShiftActionTrace) -> None:
         self._action_recorder.record(request.shift_id, trace)
@@ -246,7 +252,7 @@ class ActionGateway:
             return NotFoundError(
                 f"Unknown action '{action}'.",
                 hint=(
-                    f"Action '{action}' was removed in the Work-Centric OS (ADR-41); "
+                    f"Action '{action}' was removed in the Work-Centric OS; "
                     "use 'work.comment' on a work_id (run 'sd describe work.comment')."
                 ),
             )

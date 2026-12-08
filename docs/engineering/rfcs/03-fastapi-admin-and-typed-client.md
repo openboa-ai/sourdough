@@ -1,7 +1,7 @@
 # RFC 03: FastAPI `:8080` Admin API, Generated Typed Client & 6-Workspace Company Factory IA
 
 - **Status:** Proposed
-- **Target Schema Impact:** **0 new Core tables** (consumes schemas from RFC 01, RFC 02, RFC 04).
+- **Target Schema Impact:** **0 new Core tables** (consumes live 19-table Core schema plus RFC 02 and RFC 04).
 - **Owning Wiki Pages (on merge):** `platform/board-client.md`, `reference/control-plane-api.md`, `decisions/D-12-optional-board-client-host.md`.
 
 ---

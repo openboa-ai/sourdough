@@ -253,7 +253,7 @@ class TimerScheduler:
         return published
 
     def cancel_timer(self, timer_id: str) -> None:
-        """Cancel an active timer cleanly inside a write transaction (REQ-REF-14)."""
+        """Cancel an active timer cleanly inside a write transaction."""
         now_ns = self._clock.now_ns()
         with self._state.begin_write() as uow:
             existing = uow.scheduler.get_timer(timer_id)
@@ -276,7 +276,7 @@ class TimerScheduler:
         enabled: bool = True,
         resource_filter: str | None = None,
     ) -> EventSubscriptionRecord:
-        """Validate topic_pattern and persist an agent event subscription (REQ-REF-14)."""
+        """Validate topic_pattern and persist an agent event subscription."""
         pattern = validate_topic_filter(topic_pattern, allow_catch_all=False)
         now_ns = self._clock.now_ns()
         sub = EventSubscriptionRecord(
@@ -296,7 +296,7 @@ class TimerScheduler:
         return sub
 
     def delete_subscription(self, agent_id: str, label: str) -> bool:
-        """Delete an agent's event subscription by label (REQ-REF-14)."""
+        """Delete an agent's event subscription by label."""
         with self._state.begin_write() as uow:
             deleted = uow.scheduler.delete_subscription(agent_id, label)
             uow.commit()

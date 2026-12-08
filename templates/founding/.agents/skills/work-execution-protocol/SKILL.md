@@ -4,10 +4,8 @@ description: End-to-end execution workflow on Sourdough's Work OS: shallow DAGs,
 status: active
 version: "1.0.0"
 source_refs:
-  - ADR-39
-  - ADR-41
-  - ADR-42
-  - ADR-43
+  - docs/capabilities/missions-and-validation.md
+  - docs/platform/custody-and-state.md
 negative_triggers:
   - Do not use for personal Desk-only notes inside `/repo/agents/<id>/` (commit and push directly to `main`).
   - Do not over-split sequential work that one employee can complete cleanly in a single work item.

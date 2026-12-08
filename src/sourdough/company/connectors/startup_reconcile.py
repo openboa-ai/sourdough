@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from sourdough.company.audit import AuditService
 from sourdough.company.connectors.outbox import (
     INITIAL_OUTBOX_RECONCILE_DELAY_NS,
     MAX_OUTBOX_RECONCILE_ATTEMPTS,
@@ -13,6 +12,7 @@ from sourdough.company.connectors.outbox import (
     next_outbox_reconcile_delay_ns,
     reconcile_outbox_record,
 )
+from sourdough.company.governance import AuditService
 from sourdough.foundation.contracts.events import EventEnvelope, EventTransport
 from sourdough.foundation.contracts.proxy import PauseGuard
 from sourdough.foundation.contracts.state import StateStore

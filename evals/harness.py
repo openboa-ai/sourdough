@@ -1,4 +1,4 @@
-"""100% Black-Box Eval Harness (ZERO imports from src/sourdough/, REQ-EVAL-01..05)."""
+"""100% Black-Box Eval Harness (ZERO imports from src/sourdough/)."""
 
 from __future__ import annotations
 

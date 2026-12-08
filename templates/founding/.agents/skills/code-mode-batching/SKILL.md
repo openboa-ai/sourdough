@@ -4,8 +4,8 @@ description: Batch 2+ Company OS queries, work updates, or ledger/usage reconcil
 status: active
 version: "1.0.0"
 source_refs:
-  - ADR-23
-  - ADR-47
+  - docs/platform/tools-and-gateway.md
+  - docs/reference/cli-and-actions.md
 negative_triggers:
   - Do not use for a single simple action call where one `sd call` is already sufficient.
   - Do not bypass `--dry-run` or deterministic `--idempotency-key` rules on mutating financial or external actions.

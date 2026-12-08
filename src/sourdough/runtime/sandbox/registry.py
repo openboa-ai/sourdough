@@ -14,7 +14,7 @@ SandboxFactory = Callable[[SandboxConfig], SandboxRuntime]
 
 
 class SandboxRuntimeRegistry:
-    """Registry strictly rejecting unisolated host backends and failing closed (REQ-SBX-01)."""
+    """Registry strictly rejecting unisolated host backends and failing closed."""
 
     def __init__(self) -> None:
         self._factories: dict[str, SandboxFactory] = {
@@ -40,9 +40,7 @@ class SandboxRuntimeRegistry:
         if not runtime.capabilities().kernel_isolated:
             raise DomainRefused(
                 f"Sandbox runtime '{runtime.runtime_name}' does not enforce kernel isolation.",
-                hint=(
-                    "Unisolated host execution backends are prohibited in production (REQ-SBX-01)."
-                ),
+                hint=("Unisolated host execution backends are prohibited in production."),
             )
         if require_available:
             ok, reason = runtime.is_available()

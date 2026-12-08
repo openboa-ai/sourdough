@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from sourdough.company.dispatcher import CompanyDispatcher, DispatchOutcome
+from sourdough.company.dispatch import CompanyDispatcher, DispatchOutcome
 from sourdough.company.events import EventRouter
 from sourdough.company.gateway import ActionGateway
 from sourdough.company.scheduler import TimerScheduler

@@ -34,7 +34,7 @@ function fnmatchCase(pattern: string, value: string): boolean {
 }
 
 /**
- * Mirror of sourdough.company.access.matcher.action_matches.
+ * Mirror of sourdough.company.governance.policy.action_matches.
  */
 export function actionMatches(pattern: string, action: string): boolean {
   if (pattern === "*" || pattern === ">") return true;
@@ -46,7 +46,7 @@ export function actionMatches(pattern: string, action: string): boolean {
 }
 
 /**
- * Mirror of sourdough.company.access.matcher.resource_matches.
+ * Mirror of sourdough.company.governance.policy.resource_matches.
  */
 export function resourceMatches(pattern: string, resource: string): boolean {
   if (!pattern || pattern === "*") return true;

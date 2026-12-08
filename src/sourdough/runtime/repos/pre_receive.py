@@ -1,4 +1,4 @@
-"""Pure Functional Core native Git pre-receive policy gate (ADR-19, ADR-22, REQ-REPO-06)."""
+"""Pure Functional Core native Git pre-receive policy gate."""
 
 from __future__ import annotations
 
@@ -146,7 +146,7 @@ def _check_feature_branch_policy(req: PushEvaluationInput) -> PreReceiveDecision
 
 
 def evaluate_push_policy(req: PushEvaluationInput) -> PreReceiveDecision:
-    """Evaluate Plane 1 native Git pre-receive rules deterministically (ADR-22, ADR-39)."""
+    """Evaluate Plane 1 native Git pre-receive rules deterministically."""
     if req.access != "rw":
         return PreReceiveDecision(
             allowed=False,

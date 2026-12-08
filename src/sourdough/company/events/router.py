@@ -1,4 +1,4 @@
-"""Transport-agnostic EventRouter (above Port 5 EventTransport, REQ-EVT-01..05, ADR-38)."""
+"""Transport-agnostic EventRouter (above Port 5 EventTransport)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,11 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from sourdough.company.audit import AuditEventInput, AuditService
-from sourdough.company.executive import resolve_executive_from_provider
+from sourdough.company.governance import (
+    AuditEventInput,
+    AuditService,
+    resolve_executive_from_provider,
+)
 from sourdough.foundation.config import RuntimeConfig
 from sourdough.foundation.contracts.events import ConsumerHandle, EventEnvelope, EventTransport
 from sourdough.foundation.contracts.state import StateStore
@@ -32,7 +35,7 @@ _MAX_TRACKED_SOURCES = 1024
 
 @dataclass(frozen=True, slots=True)
 class SourceRateLimit:
-    """Sliding-window rate-limit / coalescing config for noisy external sources (REQ-EVT-05)."""
+    """Sliding-window rate-limit / coalescing config for noisy external sources."""
 
     max_events_per_window: int = 30
     window_ns: int = 10_000_000_000  # 10 seconds
@@ -51,7 +54,7 @@ class RouteStats:
 
 @dataclass(frozen=True, slots=True)
 class EventRouterHooks:
-    """Optional config, transport, and audit hooks for EventRouter (ADR-38)."""
+    """Optional config, transport, and audit hooks for EventRouter."""
 
     config_provider: Callable[[], RuntimeConfig] | None = None
     max_loop_depth: int | None = None

@@ -1,4 +1,4 @@
-"""Canonical Tier 0 inbox payload codec & work-scope bucket classifier (REQ-REF-13)."""
+"""Canonical Tier 0 inbox payload codec & work-scope bucket classifier."""
 
 from __future__ import annotations
 

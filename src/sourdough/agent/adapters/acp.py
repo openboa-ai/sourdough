@@ -1,4 +1,4 @@
-"""Unified AcpAdapter driving codex, claude, and gemini via `acpx --ttl 2` (ADR-17, 18, 45)."""
+"""Unified AcpAdapter driving codex, claude, and gemini via `acpx --ttl 2`."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ def _render_codex_config_toml(shift: ShiftExecutionInput) -> bytes:
 
 
 class AcpAdapter:
-    """Single Phase 1 ACP harness adapter (`acpx --ttl 2 --format json`, zero Plane 2 MCP)."""
+    """Unified ACP harness adapter (`acpx --ttl 2 --format json`, zero Plane 2 MCP)."""
 
     adapter_name = "acp"
 
@@ -83,7 +83,7 @@ class AcpAdapter:
         return target
 
     def layer1_files(self, shift: ShiftExecutionInput) -> Mapping[str, bytes]:
-        """Return Layer 1 read-only files staged strictly OUTSIDE /repo (REQ-AGT-01, REQ-AGT-07)."""
+        """Return Layer 1 read-only files staged strictly OUTSIDE /repo."""
         system_md = render_layer1_system_md(shift)
         playbooks = build_layer1_playbooks()
         files: dict[str, bytes] = {}
@@ -251,5 +251,5 @@ class AcpAdapter:
         )
 
     def parse_output(self, stdout: bytes, stderr: bytes = b"") -> ParsedAgentOutput:
-        """Parse ACP NDJSON stream once at adapter boundary into scrubbed text/errors (ADR-36)."""
+        """Parse ACP NDJSON stream once at adapter boundary into scrubbed text/errors."""
         return parse_acp_ndjson(stdout, stderr)

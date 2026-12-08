@@ -9,7 +9,6 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from sourdough.company.access import ActionCandidate, PolicyService
 from sourdough.company.connectors.catalog import (
     connector_action_descriptor,
     connector_list_descriptor,
@@ -22,6 +21,7 @@ from sourdough.company.connectors.outbox import (
     MAX_CONNECTOR_RESPONSE_BYTES,
     frame_untrusted_result,
 )
+from sourdough.company.governance import ActionCandidate, PolicyService
 from sourdough.foundation.contracts.connector import (
     MAX_AGENT_GUIDE_BYTES,
     ConnectorActionSpec,

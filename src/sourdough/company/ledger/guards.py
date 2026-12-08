@@ -1,4 +1,4 @@
-"""Ledger governance guards (REQ-CONN-05: Paper / Sandbox vs Corporate Finance isolation)."""
+"""Ledger governance guards (Paper / Sandbox vs Corporate Finance isolation)."""
 
 from __future__ import annotations
 

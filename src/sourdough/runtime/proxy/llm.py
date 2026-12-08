@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
 
 import httpx
 from starlette.requests import Request
@@ -45,6 +46,16 @@ _BoundedUsageCapture = BoundedUsageCapture
 _StreamRequest = StreamRequest
 
 
+@dataclass(frozen=True, slots=True)
+class LlmProxyOptions:
+    """Optional turn-limit, budget-guard, usage-tracker & observer hooks for LlmProxyService."""
+
+    max_requests_per_shift: int | Callable[[], int] = 0
+    budget_guard: BudgetGuard | None = None
+    on_turn_usage: Callable[[str, str, str, int, int], object] | None = None
+    usage_tracker: ShiftUsageTracker | None = None
+
+
 class LlmProxyService:
     """Transparent Plane 1 LLM Proxy normalizing auth headers and serializing OAuth refreshes."""
 
@@ -57,11 +68,14 @@ class LlmProxyService:
         http_client: httpx.AsyncClient | None = None,
         oauth_refresher: Callable[[str], Awaitable[str]] | LlmCredentialManager | None = None,
         endpoint_resolver: Callable[..., ProviderEndpoint | None] | None = None,
+        options: LlmProxyOptions | None = None,
     ) -> None:
+        opts = options or LlmProxyOptions()
         self._endpoints = dict(endpoints)
         self._endpoint_resolver = endpoint_resolver
         self._resolver_has_profile = resolver_accepts_profile(endpoint_resolver)
         self._secrets = secret_store
+        self._usage_sink = usage_sink
         self._http = http_client
         if isinstance(oauth_refresher, LlmCredentialManager):
             self._cred_mgr: LlmCredentialManager | None = oauth_refresher
@@ -71,26 +85,14 @@ class LlmProxyService:
             )
         else:
             self._cred_mgr = None
-        self._max_requests_per_shift: int | Callable[[], int] = 0
-        self._tracker = ShiftUsageTracker(usage_sink=usage_sink)
-        self._budget_guard: BudgetGuard | None = None
-
-    def set_budget_guard(self, guard: BudgetGuard | None) -> None:
-        self._budget_guard = guard
+        self._max_requests_per_shift: int | Callable[[], int] = opts.max_requests_per_shift
+        self._tracker = opts.usage_tracker or ShiftUsageTracker(
+            usage_sink=usage_sink, on_turn_usage=opts.on_turn_usage
+        )
+        self._budget_guard: BudgetGuard | None = opts.budget_guard
 
     def snapshot_all_usage(self) -> tuple[UsageRecordInput, ...]:
         return self._tracker.snapshot_all()
-
-    def set_credential_manager(self, manager: LlmCredentialManager | None) -> None:
-        self._cred_mgr = manager
-
-    def set_max_requests_per_shift(self, limit: int | Callable[[], int]) -> None:
-        self._max_requests_per_shift = limit
-
-    def set_on_turn_usage(
-        self, callback: Callable[[str, str, str, int, int], object] | None
-    ) -> None:
-        self._tracker.set_on_turn_usage(callback)
 
     def _effective_turn_limit(self, principal: ShiftPrincipal) -> int:
         raw = (
@@ -129,7 +131,7 @@ class LlmProxyService:
         return self._tracker.snapshot_shift(shift_id)
 
     def flush_shift_usage(self, shift_id: str) -> list[UsageRecordInput]:
-        return self._tracker.flush_shift(shift_id)
+        return self._tracker.flush_shift(shift_id, usage_sink=self._usage_sink)
 
     async def _open_stream(
         self, client: httpx.AsyncClient, req_spec: _StreamRequest
@@ -285,4 +287,4 @@ class LlmProxyService:
         )
 
 
-__all__ = ["LlmProxyService", "ProviderEndpoint"]
+__all__ = ["LlmProxyOptions", "LlmProxyService", "ProviderEndpoint"]

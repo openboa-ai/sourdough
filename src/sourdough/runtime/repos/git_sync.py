@@ -52,7 +52,7 @@ def sync_repo_in_sandbox(
     shift_token: str,
     ctx: GitSyncContext | None = None,
 ) -> str:
-    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy (ADR-35)."""
+    """Clone or fast-forward pull /repo inside Plane 2 via Plane 1 Git Proxy."""
     env = build_git_auth_env(mount.proxy_url, shift_token)
     check_rc, _, _ = exec_git(
         runtime,

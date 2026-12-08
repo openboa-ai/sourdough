@@ -1,4 +1,4 @@
-"""Shared ActionSpec, typed Pydantic v2 action wrapper & cursor pagination (REQ-REF-06)."""
+"""Shared ActionSpec, typed Pydantic v2 action wrapper & cursor pagination."""
 
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def paginate_items[T](
     cursor: str | None = None,
     limit: int | None = None,
 ) -> tuple[list[T], str | None]:
-    """Slice items using opaque cursor pagination (default 20, hard max 100, REQ-API-05)."""
+    """Slice items using opaque cursor pagination (default 20, hard max 100)."""
     offset = decode_cursor(cursor)
     page_size = DEFAULT_PAGE_LIMIT if limit is None else max(1, min(int(limit), MAX_PAGE_LIMIT))
     page = list(items[offset : offset + page_size])

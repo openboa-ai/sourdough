@@ -365,7 +365,7 @@ class LedgerStore(Protocol):
 
 
 class BoardStateStore(Protocol):
-    """Durable Board oversight state store (REQ-REF-15)."""
+    """Durable Board oversight state store."""
 
     def get_board_ack(self, scope: str = "board") -> BoardAckRecord | None: ...
     def upsert_board_ack(self, record: BoardAckRecord) -> BoardAckRecord: ...

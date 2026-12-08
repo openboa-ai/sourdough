@@ -1,4 +1,4 @@
-"""Add no_op boolean column to shifts table for quantitative scorecard observability (REQ-CW3-01).
+"""Add no_op boolean column to shifts table for quantitative scorecard observability.
 
 Revision ID: 0007_shift_no_op
 Revises: 0006_connector_actions_and_stream

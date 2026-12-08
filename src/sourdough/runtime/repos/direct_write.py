@@ -1,4 +1,4 @@
-"""Direct Plane 1 bare-repo file writes (CAS), blob SHA lookup & rollback helpers (REQ-CW2-03)."""
+"""Direct Plane 1 bare-repo file writes (CAS), blob SHA lookup & rollback helpers."""
 
 from __future__ import annotations
 

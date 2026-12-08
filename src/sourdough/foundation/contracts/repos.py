@@ -135,7 +135,7 @@ class BranchVerificationReport:
 
 
 class BranchVerifier(Protocol):
-    """DIP Port verifying a candidate branch commit inside an isolated ro sandbox (REQ-CW3-02)."""
+    """DIP Port verifying a candidate branch commit inside an isolated ro sandbox."""
 
     def verify_branch(
         self,

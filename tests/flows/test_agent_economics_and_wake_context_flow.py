@@ -10,19 +10,19 @@ from tests.fakes.events import FakeEventTransport
 
 from sourdough.agent.adapters.acp import AcpAdapter
 from sourdough.agent.state_dir import render_layer1_system_md
-from sourdough.company.agents import AgentService, AgentServiceHooks, HireAgentInput
-from sourdough.company.collab.work_board import (
+from sourdough.company.dispatch import (
+    resolve_execution_profile,
+    resolve_shift_max_turns,
+)
+from sourdough.company.dispatch.dispatcher import CompanyDispatcher, DispatcherHooks
+from sourdough.company.dispatch.wake_context import WakeContextOptions, build_wake_context_md
+from sourdough.company.governance.agents import AgentService, AgentServiceHooks, HireAgentInput
+from sourdough.company.work.board import (
     CreateWorkInput,
     UpdateWorkInput,
     WorkBoardService,
 )
-from sourdough.company.collab.work_entries_ops import AddWorkEntryInput
-from sourdough.company.dispatch_inputs import (
-    resolve_execution_profile,
-    resolve_shift_max_turns,
-)
-from sourdough.company.dispatcher import CompanyDispatcher, DispatcherHooks
-from sourdough.company.wake_context import WakeContextOptions, build_wake_context_md
+from sourdough.company.work.entries import AddWorkEntryInput
 from sourdough.foundation.config import (
     ConfigManager,
     ExecutionProfileConfig,

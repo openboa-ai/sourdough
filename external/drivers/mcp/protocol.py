@@ -88,7 +88,7 @@ def map_mcp_reconcile_outcome(outcome: InvokeOutcome) -> ReconcileOutcome:
 
 
 def compute_tool_schema_hash(name: str, description: str, input_schema: Mapping[str, Any]) -> str:
-    """Compute canonical SHA-256 digest of (name, description, inputSchema) (REQ-CEXT-01)."""
+    """Compute canonical SHA-256 digest of (name, description, inputSchema)."""
     canonical = json.dumps(
         {"name": name, "description": description, "inputSchema": dict(input_schema)},
         sort_keys=True,

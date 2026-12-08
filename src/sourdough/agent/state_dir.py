@@ -90,7 +90,7 @@ def render_layer1_system_md(shift: ShiftExecutionInput) -> bytes:
 
 
 def build_layer1_playbooks() -> dict[str, bytes]:
-    """Return the 4 compact Layer 1 OS SKILL.md playbooks (~320 index tokens total, ADR-23)."""
+    """Return the 4 compact Layer 1 OS SKILL.md playbooks (~320 index tokens total)."""
     return {
         "sourdough-core/SKILL.md": (
             b"---\nname: sourdough-core\n"

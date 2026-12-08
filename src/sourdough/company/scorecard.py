@@ -1,4 +1,4 @@
-"""Quantitative per-agent and company scorecard derived from Core SQL tables (REQ-CW3-01)."""
+"""Quantitative per-agent and company scorecard derived from Core SQL tables."""
 
 from __future__ import annotations
 

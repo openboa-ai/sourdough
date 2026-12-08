@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# North-Star Live Autonomy & Economics Rehearsal (REQ-SYS-18, gpt-6-luna via Plane 1 Proxy)
+# North-Star Live Autonomy & Economics Rehearsal (gpt-6-luna via Plane 1 Proxy)
 # Proves end-to-end unattended execution from ONE concise 1-sentence Board mandate:
 #   1. Founding bootstrap with 4-field canonical identity, staggered consolidation timers & presets
 #   2. Single 1-sentence Board mandate -> CEO autonomous decomposition & specialist hiring

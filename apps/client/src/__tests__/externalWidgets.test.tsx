@@ -115,7 +115,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     rerender(
       <Yogurt appearance="light">
         <ViewBlockRenderer
-          title="Quant Research Notes"
+          title="Analyst Research Notes"
           sourceLabel="repo:company/notes/daily.md"
           view={{
             connector: "repo",
@@ -123,7 +123,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
             layout: "markdown",
             cached_at_ns: 1_700_000_000_000_000_000,
             stale: false,
-            data: { markdown: "## Today\nSharpe improved to **1.84**." },
+            data: { markdown: "## Today\nEfficiency improved to **1.84**." },
           }}
           onRefresh={onRefresh}
         />
@@ -135,20 +135,20 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     rerender(
       <Yogurt appearance="light">
         <ViewBlockRenderer
-          title="Risk Utilization"
+          title="Quota Utilization"
           view={{
             connector: "demo_service",
-            view_id: "risk",
+            view_id: "quota",
             layout: "progress",
             cached_at_ns: 1_700_000_000_000_000_000,
             stale: false,
-            data: { label: "Drawdown budget used", value: 32, max: 100, value_label: "32%" },
+            data: { label: "Capacity budget used", value: 32, max: 100, value_label: "32%" },
           }}
           onRefresh={onRefresh}
         />
       </Yogurt>,
     );
-    expect(screen.getByText("Drawdown budget used")).toBeInTheDocument();
+    expect(screen.getByText("Capacity budget used")).toBeInTheDocument();
 
     rerender(
       <Yogurt appearance="light">
@@ -247,15 +247,15 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
       auth_kind: "bearer",
       inbound_mode: "webhook",
       status: "active",
-      actions: ["connector.demo_service.get_portfolio"],
+      actions: ["connector.demo_service.get_overview"],
       views: [],
     };
     const agents: AgentItem[] = [
       {
-        agent_id: "quant",
+        agent_id: "analyst",
         name: "Mina",
-        role: "Quant",
-        agent_dir: "agents/quant",
+        role: "Analyst",
+        agent_dir: "agents/analyst",
         mission: "Research",
         adapter: "acp",
         provider: "codex",
@@ -297,7 +297,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     const bindings: PolicyBindingItem[] = [
       {
         binding_id: "b1",
-        subject_id: "agent:quant",
+        subject_id: "agent:analyst",
         policy_id: "p-bound-open",
         policy_name: "spec-boundary",
         binding_kind: "boundary",
@@ -309,9 +309,9 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
       },
       {
         binding_id: "b2",
-        subject_id: "agent:quant",
+        subject_id: "agent:analyst",
         policy_id: "p-grant",
-        policy_name: "connector-access-demo_service-paper",
+        policy_name: "connector-access-demo_service-sandbox",
         binding_kind: "grant",
         resource_scope: "connector:demo_service",
         granted_by: "board:owner",
@@ -342,7 +342,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
         binding_id: "b4",
         subject_id: "agent:ceo",
         policy_id: "p-grant",
-        policy_name: "connector-access-demo_service-paper",
+        policy_name: "connector-access-demo_service-sandbox",
         binding_kind: "grant",
         resource_scope: "connector:demo_service",
         granted_by: "board:owner",
@@ -366,7 +366,7 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
       bindings,
       configSnapshot: null,
     });
-    expect(res.find((r) => r.agent.agent_id === "quant")?.status).toBe("allowed");
+    expect(res.find((r) => r.agent.agent_id === "analyst")?.status).toBe("allowed");
     expect(res.find((r) => r.agent.agent_id === "ceo")?.status).toBe("blocked_boundary");
 
     const liveRes = computeEffectiveConnectorAccess({
@@ -382,8 +382,8 @@ describe("REQ-UI-09 & REQ-CONN-06 Declarative Widgets, Multi-Series Charts & Eff
     const backendPreset: ConnectorPresetManifest = {
       preset_id: "demo_service",
       display_name: "Demo Service",
-      category: "trading",
-      description: "Paper arena boundary",
+      category: "operations",
+      description: "Sandbox service boundary",
       adapter_type: "http_webhook",
       default_environment: "sandbox",
       default_auth_kind: "none",

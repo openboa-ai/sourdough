@@ -8,14 +8,21 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sourdough.company.admin.bootstrap import BootstrapDeps, BootstrapRequest, run_bootstrap
-from sourdough.company.admin.events import AdminEventHub
-from sourdough.company.admin.export import build_portable_export
-from sourdough.company.audit import AuditEventInput, AuditService
+from sourdough.company.admin.bootstrap import (
+    BootstrapDeps,
+    BootstrapRequest,
+    build_portable_export,
+    run_bootstrap,
+)
+from sourdough.company.admin.overview import AdminEventHub
 from sourdough.company.connectors import ConnectorService
-from sourdough.company.connectors.sync_ops import parse_register_connector_payload
-from sourdough.company.executive import resolve_active_executive_targets
-from sourdough.company.pause import OperationalPauseService
+from sourdough.company.connectors.sync import parse_register_connector_payload
+from sourdough.company.governance import (
+    AuditEventInput,
+    AuditService,
+    OperationalPauseService,
+    resolve_active_executive_targets,
+)
 from sourdough.foundation.config import ConfigManager
 from sourdough.foundation.contracts.admin import (
     BackendPortHealthDto,
