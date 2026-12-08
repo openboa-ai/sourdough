@@ -1,0 +1,6588 @@
+{
+  "components": {
+    "schemas": {
+      "ActionMetaResponse": {
+        "description": "Trace correlation metadata attached to Board action envelopes.",
+        "properties": {
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trace_id"
+        ],
+        "title": "ActionMetaResponse",
+        "type": "object"
+      },
+      "ActiveAlertResponse": {
+        "additionalProperties": true,
+        "description": "Active operational alert surfaced on the Board overview.",
+        "properties": {
+          "details": {
+            "additionalProperties": true,
+            "title": "Details",
+            "type": "object"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "resource_ref": {
+            "title": "Resource Ref",
+            "type": "string"
+          },
+          "severity": {
+            "default": "warning",
+            "title": "Severity",
+            "type": "string"
+          },
+          "summary": {
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "resource_ref",
+          "summary"
+        ],
+        "title": "ActiveAlertResponse",
+        "type": "object"
+      },
+      "AdminActionCallRequest": {
+        "description": "Board ActionGateway invocation request body for POST /v1/admin/actions/call.",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "args": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Args"
+          },
+          "dry_run": {
+            "default": false,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "AdminActionCallRequest",
+        "type": "object"
+      },
+      "AdminActionCallResponse": {
+        "description": "Structured response envelope returned by POST /v1/admin/actions/call.",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ActionMetaResponse"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "action",
+          "data",
+          "meta"
+        ],
+        "title": "AdminActionCallResponse",
+        "type": "object"
+      },
+      "AgentSteerRequest": {
+        "description": "Operator steer payload for POST /v1/admin/agents/{agent_id}/steer.",
+        "properties": {
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "follow_up",
+              "interrupt_redirect"
+            ],
+            "title": "Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "message"
+        ],
+        "title": "AgentSteerRequest",
+        "type": "object"
+      },
+      "AgentSteerResponse": {
+        "description": "Operator steer receipt.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "inbox_item_id": {
+            "title": "Inbox Item Id",
+            "type": "string"
+          },
+          "interrupted": {
+            "title": "Interrupted",
+            "type": "boolean"
+          },
+          "interrupted_shift_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Interrupted Shift Id"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "pause_scope": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Scope"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "agent_id",
+          "mode",
+          "inbox_item_id",
+          "interrupted",
+          "paused"
+        ],
+        "title": "AgentSteerResponse",
+        "type": "object"
+      },
+      "AppViewListResponse": {
+        "description": "Company App Views discovered on default_branch (GET /v1/admin/views).",
+        "properties": {
+          "branch": {
+            "title": "Branch",
+            "type": "string"
+          },
+          "views": {
+            "items": {
+              "$ref": "#/components/schemas/AppViewSummaryResponse"
+            },
+            "title": "Views",
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch",
+          "views"
+        ],
+        "title": "AppViewListResponse",
+        "type": "object"
+      },
+      "AppViewRenderResponse": {
+        "description": "Rendered Plane 1 Company App View payload (GET /v1/admin/views/{view_id}/render).",
+        "properties": {
+          "blocks": {
+            "items": {
+              "$ref": "#/components/schemas/AppViewRenderedBlockResponse"
+            },
+            "title": "Blocks",
+            "type": "array"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "parse_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parse Error"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "refresh_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refresh Seconds"
+          },
+          "rendered_at_ns": {
+            "title": "Rendered At Ns",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "title",
+          "rendered_at_ns"
+        ],
+        "title": "AppViewRenderResponse",
+        "type": "object"
+      },
+      "AppViewRenderedBlockResponse": {
+        "description": "One rendered block inside a Plane 1 Company App View.",
+        "properties": {
+          "cached_at_ns": {
+            "title": "Cached At Ns",
+            "type": "integer"
+          },
+          "connector": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connector"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Hint"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "layout": {
+            "title": "Layout",
+            "type": "string"
+          },
+          "source_kind": {
+            "title": "Source Kind",
+            "type": "string"
+          },
+          "source_label": {
+            "title": "Source Label",
+            "type": "string"
+          },
+          "span": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Span"
+          },
+          "stale": {
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "view_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "View Id"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "layout",
+          "source_kind",
+          "source_label",
+          "cached_at_ns",
+          "stale"
+        ],
+        "title": "AppViewRenderedBlockResponse",
+        "type": "object"
+      },
+      "AppViewSummaryResponse": {
+        "description": "Plane 1 parsed metadata for one Company App View manifest.",
+        "properties": {
+          "blocks": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Blocks",
+            "type": "array"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "parse_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parse Error"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "refresh_seconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refresh Seconds"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "title"
+        ],
+        "title": "AppViewSummaryResponse",
+        "type": "object"
+      },
+      "AuditEntryResponse": {
+        "description": "Append-only audit log entry associated with a shift.",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "actor_id": {
+            "title": "Actor Id",
+            "type": "string"
+          },
+          "audit_id": {
+            "title": "Audit Id",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "occurred_at_ns": {
+            "title": "Occurred At Ns",
+            "type": "integer"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason_code": {
+            "title": "Reason Code",
+            "type": "string"
+          },
+          "resource": {
+            "title": "Resource",
+            "type": "string"
+          },
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "audit_id",
+          "occurred_at_ns",
+          "actor_id",
+          "action",
+          "resource",
+          "outcome",
+          "reason_code",
+          "trace_id"
+        ],
+        "title": "AuditEntryResponse",
+        "type": "object"
+      },
+      "BackendPortHealthResponse": {
+        "description": "Health report for one injected Control Plane storage or runtime backend.",
+        "properties": {
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "backend",
+          "ok"
+        ],
+        "title": "BackendPortHealthResponse",
+        "type": "object"
+      },
+      "BoardAckRequest": {
+        "description": "Optional timestamp override for POST /v1/admin/board/ack.",
+        "properties": {
+          "ack_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ack At Ns"
+          }
+        },
+        "title": "BoardAckRequest",
+        "type": "object"
+      },
+      "BoardAckResponse": {
+        "description": "Persisted Board acknowledgement receipt (POST /v1/admin/board/ack).",
+        "properties": {
+          "ack_at_ns": {
+            "title": "Ack At Ns",
+            "type": "integer"
+          },
+          "actor_id": {
+            "title": "Actor Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ack_at_ns",
+          "actor_id"
+        ],
+        "title": "BoardAckResponse",
+        "type": "object"
+      },
+      "BoardDigestResponse": {
+        "description": "Executive delta digest since last Board acknowledgement (GET /v1/admin/digest).",
+        "properties": {
+          "ack_actor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ack Actor Id"
+          },
+          "ack_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ack At Ns"
+          },
+          "api_cost_delta_minor": {
+            "title": "Api Cost Delta Minor",
+            "type": "integer"
+          },
+          "commits_count": {
+            "title": "Commits Count",
+            "type": "integer"
+          },
+          "decisions_pending": {
+            "title": "Decisions Pending",
+            "type": "integer"
+          },
+          "exceptions_count": {
+            "title": "Exceptions Count",
+            "type": "integer"
+          },
+          "highlights": {
+            "items": {
+              "$ref": "#/components/schemas/DigestHighlightResponse"
+            },
+            "title": "Highlights",
+            "type": "array"
+          },
+          "last_run_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Run At Ns"
+          },
+          "next_wake_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Wake At Ns"
+          },
+          "now_ns": {
+            "title": "Now Ns",
+            "type": "integer"
+          },
+          "shifts_completed": {
+            "title": "Shifts Completed",
+            "type": "integer"
+          },
+          "shifts_failed": {
+            "title": "Shifts Failed",
+            "type": "integer"
+          },
+          "since_ns": {
+            "title": "Since Ns",
+            "type": "integer"
+          },
+          "tokens_delta": {
+            "title": "Tokens Delta",
+            "type": "integer"
+          },
+          "work_completed": {
+            "title": "Work Completed",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "since_ns",
+          "now_ns",
+          "shifts_completed",
+          "shifts_failed",
+          "work_completed",
+          "decisions_pending",
+          "exceptions_count",
+          "commits_count",
+          "api_cost_delta_minor",
+          "tokens_delta",
+          "highlights"
+        ],
+        "title": "BoardDigestResponse",
+        "type": "object"
+      },
+      "BoardOverviewResponse": {
+        "description": "Board supervision tower overview projection (GET /v1/admin/overview).",
+        "properties": {
+          "active_alerts": {
+            "items": {
+              "$ref": "#/components/schemas/ActiveAlertResponse"
+            },
+            "title": "Active Alerts",
+            "type": "array"
+          },
+          "active_pauses": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Active Pauses",
+            "type": "array"
+          },
+          "active_shifts": {
+            "title": "Active Shifts",
+            "type": "integer"
+          },
+          "agent_count": {
+            "title": "Agent Count",
+            "type": "integer"
+          },
+          "board_ack_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Board Ack At Ns"
+          },
+          "board_decision_count": {
+            "title": "Board Decision Count",
+            "type": "integer"
+          },
+          "board_elicitation_count": {
+            "title": "Board Elicitation Count",
+            "type": "integer"
+          },
+          "budget_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BudgetStatusResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "company_name": {
+            "title": "Company Name",
+            "type": "string"
+          },
+          "dead_letter_count": {
+            "title": "Dead Letter Count",
+            "type": "integer"
+          },
+          "exception_count": {
+            "title": "Exception Count",
+            "type": "integer"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "next_scheduled_wake_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Scheduled Wake Ns"
+          },
+          "outcome_unknown_count": {
+            "title": "Outcome Unknown Count",
+            "type": "integer"
+          },
+          "pending_branch_count": {
+            "title": "Pending Branch Count",
+            "type": "integer"
+          },
+          "pending_outcomes_count": {
+            "title": "Pending Outcomes Count",
+            "type": "integer"
+          },
+          "retired_agent_count": {
+            "title": "Retired Agent Count",
+            "type": "integer"
+          },
+          "triage_count": {
+            "title": "Triage Count",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance_id",
+          "company_name",
+          "agent_count",
+          "retired_agent_count",
+          "active_pauses",
+          "active_shifts",
+          "board_decision_count",
+          "board_elicitation_count",
+          "triage_count",
+          "pending_outcomes_count",
+          "exception_count",
+          "outcome_unknown_count",
+          "dead_letter_count",
+          "pending_branch_count"
+        ],
+        "title": "BoardOverviewResponse",
+        "type": "object"
+      },
+      "BootstrapRequestBody": {
+        "additionalProperties": true,
+        "description": "Idempotent Day-0 company bootstrap payload for POST /v1/admin/bootstrap.",
+        "properties": {
+          "kickoff_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kickoff Message"
+          },
+          "repo_files_b64": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Files B64"
+          },
+          "start": {
+            "default": false,
+            "title": "Start",
+            "type": "boolean"
+          },
+          "team": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team"
+          }
+        },
+        "title": "BootstrapRequestBody",
+        "type": "object"
+      },
+      "BootstrapResponse": {
+        "additionalProperties": true,
+        "description": "Summary returned by idempotent Day-0 bootstrap (POST /v1/admin/bootstrap).",
+        "properties": {
+          "accounts_created": {
+            "default": 0,
+            "title": "Accounts Created",
+            "type": "integer"
+          },
+          "agents": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Agents",
+            "type": "array"
+          },
+          "agents_created": {
+            "default": 0,
+            "title": "Agents Created",
+            "type": "integer"
+          },
+          "kickoff_work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kickoff Work Id"
+          },
+          "ok": {
+            "default": true,
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "policies_count": {
+            "default": 0,
+            "title": "Policies Count",
+            "type": "integer"
+          },
+          "repo_sha": {
+            "default": "",
+            "title": "Repo Sha",
+            "type": "string"
+          }
+        },
+        "title": "BootstrapResponse",
+        "type": "object"
+      },
+      "BriefingItemResponse": {
+        "additionalProperties": true,
+        "description": "Single Board executive briefing projected from work_entries.",
+        "properties": {
+          "author_id": {
+            "title": "Author Id",
+            "type": "string"
+          },
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "created_at_ns": {
+            "title": "Created At Ns",
+            "type": "integer"
+          },
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "integer"
+          },
+          "entry_kind": {
+            "title": "Entry Kind",
+            "type": "string"
+          },
+          "health": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Health"
+          },
+          "links": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Links",
+            "type": "array"
+          },
+          "meta": {
+            "additionalProperties": true,
+            "title": "Meta",
+            "type": "object"
+          },
+          "outcome_status": {
+            "title": "Outcome Status",
+            "type": "string"
+          },
+          "replies": {
+            "items": {
+              "$ref": "#/components/schemas/BriefingReplyResponse"
+            },
+            "title": "Replies",
+            "type": "array"
+          },
+          "reply_count": {
+            "title": "Reply Count",
+            "type": "integer"
+          },
+          "work_id": {
+            "title": "Work Id",
+            "type": "string"
+          },
+          "work_kind": {
+            "title": "Work Kind",
+            "type": "string"
+          },
+          "work_status": {
+            "title": "Work Status",
+            "type": "string"
+          },
+          "work_title": {
+            "title": "Work Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "work_id",
+          "work_title",
+          "work_kind",
+          "work_status",
+          "outcome_status",
+          "entry_kind",
+          "author_id",
+          "body",
+          "created_at_ns",
+          "reply_count"
+        ],
+        "title": "BriefingItemResponse",
+        "type": "object"
+      },
+      "BriefingListResponse": {
+        "description": "Paginated executive briefings list (GET /v1/admin/briefings).",
+        "properties": {
+          "briefings": {
+            "items": {
+              "$ref": "#/components/schemas/BriefingItemResponse"
+            },
+            "title": "Briefings",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "briefings"
+        ],
+        "title": "BriefingListResponse",
+        "type": "object"
+      },
+      "BriefingReplyResponse": {
+        "description": "One threaded reply attached to an executive briefing.",
+        "properties": {
+          "author_id": {
+            "title": "Author Id",
+            "type": "string"
+          },
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "created_at_ns": {
+            "title": "Created At Ns",
+            "type": "integer"
+          },
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "entry_id",
+          "author_id",
+          "body",
+          "created_at_ns"
+        ],
+        "title": "BriefingReplyResponse",
+        "type": "object"
+      },
+      "BudgetAgentStatusResponse": {
+        "description": "Daily budget consumption and active override status for one employee.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "has_override": {
+            "title": "Has Override",
+            "type": "boolean"
+          },
+          "override_by": {
+            "title": "Override By",
+            "type": "string"
+          },
+          "override_reason": {
+            "title": "Override Reason",
+            "type": "string"
+          },
+          "override_work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Work Id"
+          },
+          "paused_until_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Paused Until Ns"
+          },
+          "tokens_limit": {
+            "title": "Tokens Limit",
+            "type": "integer"
+          },
+          "tokens_used": {
+            "title": "Tokens Used",
+            "type": "integer"
+          },
+          "usd_limit_minor": {
+            "title": "Usd Limit Minor",
+            "type": "integer"
+          },
+          "usd_used_minor": {
+            "title": "Usd Used Minor",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "usd_used_minor",
+          "usd_limit_minor",
+          "tokens_used",
+          "tokens_limit",
+          "has_override",
+          "override_reason",
+          "override_by"
+        ],
+        "title": "BudgetAgentStatusResponse",
+        "type": "object"
+      },
+      "BudgetDefaultsResponse": {
+        "description": "Default per-agent daily budget limits.",
+        "properties": {
+          "agent_daily_tokens": {
+            "title": "Agent Daily Tokens",
+            "type": "integer"
+          },
+          "agent_daily_usd_minor": {
+            "title": "Agent Daily Usd Minor",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_daily_usd_minor",
+          "agent_daily_tokens"
+        ],
+        "title": "BudgetDefaultsResponse",
+        "type": "object"
+      },
+      "BudgetStatusResponse": {
+        "additionalProperties": true,
+        "description": "Authoritative daily budget status snapshot returned inside GET /v1/admin/overview.",
+        "properties": {
+          "by_agent": {
+            "items": {
+              "$ref": "#/components/schemas/BudgetAgentStatusResponse"
+            },
+            "title": "By Agent",
+            "type": "array"
+          },
+          "company": {
+            "$ref": "#/components/schemas/BudgetTotalsResponse"
+          },
+          "day_start_ns": {
+            "title": "Day Start Ns",
+            "type": "integer"
+          },
+          "defaults": {
+            "$ref": "#/components/schemas/BudgetDefaultsResponse"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "resets_at_ns": {
+            "title": "Resets At Ns",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "day_start_ns",
+          "resets_at_ns",
+          "company",
+          "defaults"
+        ],
+        "title": "BudgetStatusResponse",
+        "type": "object"
+      },
+      "BudgetTotalsResponse": {
+        "description": "Company-wide daily USD and token utilization vs configured ceilings.",
+        "properties": {
+          "tokens_limit": {
+            "title": "Tokens Limit",
+            "type": "integer"
+          },
+          "tokens_used": {
+            "title": "Tokens Used",
+            "type": "integer"
+          },
+          "usd_limit_minor": {
+            "title": "Usd Limit Minor",
+            "type": "integer"
+          },
+          "usd_used_minor": {
+            "title": "Usd Used Minor",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "usd_used_minor",
+          "usd_limit_minor",
+          "tokens_used",
+          "tokens_limit"
+        ],
+        "title": "BudgetTotalsResponse",
+        "type": "object"
+      },
+      "ConfigPatchRequest": {
+        "description": "CAS-guarded RFC 7396 Merge Patch request for PATCH /v1/admin/config.",
+        "properties": {
+          "base_hash": {
+            "title": "Base Hash",
+            "type": "string"
+          },
+          "patch": {
+            "additionalProperties": true,
+            "title": "Patch",
+            "type": "object"
+          },
+          "replace_paths": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replace Paths"
+          }
+        },
+        "required": [
+          "base_hash",
+          "patch"
+        ],
+        "title": "ConfigPatchRequest",
+        "type": "object"
+      },
+      "ConfigPatchResponse": {
+        "description": "Updated redacted RuntimeConfig snapshot after PATCH /v1/admin/config.",
+        "properties": {
+          "base_hash": {
+            "title": "Base Hash",
+            "type": "string"
+          },
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "env_overrides": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Env Overrides",
+            "type": "object"
+          }
+        },
+        "required": [
+          "config",
+          "base_hash",
+          "env_overrides"
+        ],
+        "title": "ConfigPatchResponse",
+        "type": "object"
+      },
+      "ConfigResponse": {
+        "description": "Redacted RuntimeConfig snapshot, CAS base_hash, JSON schema & backend health.",
+        "properties": {
+          "backend_health": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/BackendPortHealthResponse"
+            },
+            "title": "Backend Health",
+            "type": "object"
+          },
+          "base_hash": {
+            "title": "Base Hash",
+            "type": "string"
+          },
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "env_overrides": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Env Overrides",
+            "type": "object"
+          },
+          "json_schema": {
+            "additionalProperties": true,
+            "title": "Json Schema",
+            "type": "object"
+          },
+          "secret_presence": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "title": "Secret Presence",
+            "type": "object"
+          }
+        },
+        "required": [
+          "config",
+          "base_hash",
+          "json_schema",
+          "env_overrides",
+          "backend_health"
+        ],
+        "title": "ConfigResponse",
+        "type": "object"
+      },
+      "ConnectorCapabilitiesResponse": {
+        "additionalProperties": true,
+        "description": "Feature capability flags declared by an installed connector adapter.",
+        "properties": {
+          "agent_guide": {
+            "default": "",
+            "title": "Agent Guide",
+            "type": "string"
+          },
+          "event_topics": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Event Topics",
+            "type": "array"
+          },
+          "requires_explicit_read_only_policy": {
+            "default": false,
+            "title": "Requires Explicit Read Only Policy",
+            "type": "boolean"
+          },
+          "supports_idempotency_key": {
+            "default": false,
+            "title": "Supports Idempotency Key",
+            "type": "boolean"
+          },
+          "supports_oauth_discovery": {
+            "default": false,
+            "title": "Supports Oauth Discovery",
+            "type": "boolean"
+          },
+          "supports_outbound": {
+            "default": true,
+            "title": "Supports Outbound",
+            "type": "boolean"
+          },
+          "supports_pinning": {
+            "default": false,
+            "title": "Supports Pinning",
+            "type": "boolean"
+          },
+          "supports_reconcile": {
+            "default": false,
+            "title": "Supports Reconcile",
+            "type": "boolean"
+          },
+          "supports_stream_inbound": {
+            "default": false,
+            "title": "Supports Stream Inbound",
+            "type": "boolean"
+          },
+          "supports_views": {
+            "default": false,
+            "title": "Supports Views",
+            "type": "boolean"
+          },
+          "supports_webhook_inbound": {
+            "default": false,
+            "title": "Supports Webhook Inbound",
+            "type": "boolean"
+          }
+        },
+        "title": "ConnectorCapabilitiesResponse",
+        "type": "object"
+      },
+      "ConnectorCatalogEntryResponse": {
+        "description": "Discovery descriptor for one installed connector adapter.",
+        "properties": {
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/ConnectorCapabilitiesResponse"
+          },
+          "config_schema": {
+            "additionalProperties": true,
+            "title": "Config Schema",
+            "type": "object"
+          },
+          "oauth_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ConnectorOAuthConfigResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "views": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorViewSpecResponse"
+            },
+            "title": "Views",
+            "type": "array"
+          }
+        },
+        "required": [
+          "adapter_type",
+          "capabilities",
+          "config_schema"
+        ],
+        "title": "ConnectorCatalogEntryResponse",
+        "type": "object"
+      },
+      "ConnectorCatalogResponse": {
+        "description": "Installed connector adapters and declarative presets (GET /v1/admin/connectors/catalog).",
+        "properties": {
+          "adapters": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorCatalogEntryResponse"
+            },
+            "title": "Adapters",
+            "type": "array"
+          },
+          "presets": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorPresetManifestResponse"
+            },
+            "title": "Presets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "adapters"
+        ],
+        "title": "ConnectorCatalogResponse",
+        "type": "object"
+      },
+      "ConnectorDeleteResponse": {
+        "description": "Connector deletion confirmation (DELETE /v1/admin/connectors/{name}).",
+        "properties": {
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "deleted"
+        ],
+        "title": "ConnectorDeleteResponse",
+        "type": "object"
+      },
+      "ConnectorListResponse": {
+        "description": "Registered company connectors list (GET /v1/admin/connectors).",
+        "properties": {
+          "connectors": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorSummaryResponse"
+            },
+            "title": "Connectors",
+            "type": "array"
+          }
+        },
+        "required": [
+          "connectors"
+        ],
+        "title": "ConnectorListResponse",
+        "type": "object"
+      },
+      "ConnectorOAuthConfigResponse": {
+        "description": "OAuth 2.1 PKCE metadata advertised by a connector adapter.",
+        "properties": {
+          "authorize_url": {
+            "title": "Authorize Url",
+            "type": "string"
+          },
+          "client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Id"
+          },
+          "discovery_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Discovery Url"
+          },
+          "pkce_required": {
+            "default": true,
+            "title": "Pkce Required",
+            "type": "boolean"
+          },
+          "resource": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "token_url": {
+            "title": "Token Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "authorize_url",
+          "token_url"
+        ],
+        "title": "ConnectorOAuthConfigResponse",
+        "type": "object"
+      },
+      "ConnectorPatchRequest": {
+        "additionalProperties": false,
+        "description": "Partial deep-merge update body for PATCH /v1/admin/connectors/{name}.",
+        "properties": {
+          "auth_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "bearer",
+                  "oauth2"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Kind"
+          },
+          "call_policy": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Policy"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config"
+          },
+          "environment": {
+            "anyOf": [
+              {
+                "enum": [
+                  "sandbox",
+                  "test",
+                  "live"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Environment"
+          },
+          "inbound_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "none",
+                  "webhook",
+                  "transport",
+                  "stream"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inbound Mode"
+          },
+          "preset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Id"
+          },
+          "secret_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Ref"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "disabled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status"
+          },
+          "webhook_secret_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Secret Ref"
+          }
+        },
+        "title": "ConnectorPatchRequest",
+        "type": "object"
+      },
+      "ConnectorPatchResponse": {
+        "description": "Updated connector metadata returned by PATCH /v1/admin/connectors/{name}.",
+        "properties": {
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "auth_kind": {
+            "title": "Auth Kind",
+            "type": "string"
+          },
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "environment": {
+            "title": "Environment",
+            "type": "string"
+          },
+          "inbound_mode": {
+            "title": "Inbound Mode",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector_id",
+          "name",
+          "adapter_type",
+          "environment",
+          "auth_kind",
+          "inbound_mode",
+          "status"
+        ],
+        "title": "ConnectorPatchResponse",
+        "type": "object"
+      },
+      "ConnectorPresetManifestResponse": {
+        "additionalProperties": true,
+        "description": "Declarative connector preset manifest surfaced in the catalog.",
+        "properties": {
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "agent_guide": {
+            "default": "",
+            "title": "Agent Guide",
+            "type": "string"
+          },
+          "auth_fields": {
+            "items": {
+              "$ref": "#/components/schemas/CredentialFieldSpecResponse"
+            },
+            "title": "Auth Fields",
+            "type": "array"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "default_auth_kind": {
+            "default": "none",
+            "enum": [
+              "none",
+              "bearer",
+              "oauth2"
+            ],
+            "title": "Default Auth Kind",
+            "type": "string"
+          },
+          "default_call_policy": {
+            "additionalProperties": true,
+            "title": "Default Call Policy",
+            "type": "object"
+          },
+          "default_config": {
+            "additionalProperties": true,
+            "title": "Default Config",
+            "type": "object"
+          },
+          "default_environment": {
+            "default": "sandbox",
+            "enum": [
+              "sandbox",
+              "test",
+              "live"
+            ],
+            "title": "Default Environment",
+            "type": "string"
+          },
+          "default_inbound_mode": {
+            "default": "none",
+            "enum": [
+              "none",
+              "webhook",
+              "transport",
+              "stream"
+            ],
+            "title": "Default Inbound Mode",
+            "type": "string"
+          },
+          "default_views_hint": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Default Views Hint",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "event_topics": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Event Topics",
+            "type": "array"
+          },
+          "permission_presets": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionPresetSpecResponse"
+            },
+            "title": "Permission Presets",
+            "type": "array"
+          },
+          "preset_id": {
+            "title": "Preset Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset_id",
+          "adapter_type",
+          "display_name",
+          "category",
+          "description"
+        ],
+        "title": "ConnectorPresetManifestResponse",
+        "type": "object"
+      },
+      "ConnectorReconcileRequest": {
+        "description": "Request body for POST /v1/admin/connectors/{name}/reconcile.",
+        "properties": {
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "idempotency_key"
+        ],
+        "title": "ConnectorReconcileRequest",
+        "type": "object"
+      },
+      "ConnectorReconcileResponse": {
+        "description": "Outcome of reconciling an outcome_unknown connector outbox entry.",
+        "properties": {
+          "connector": {
+            "title": "Connector",
+            "type": "string"
+          },
+          "detail": {
+            "default": "",
+            "title": "Detail",
+            "type": "string"
+          },
+          "external_ref_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Ref Id"
+          },
+          "idempotency_key": {
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "outbox_id": {
+            "title": "Outbox Id",
+            "type": "string"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outbox_id",
+          "connector",
+          "idempotency_key",
+          "outcome",
+          "state"
+        ],
+        "title": "ConnectorReconcileResponse",
+        "type": "object"
+      },
+      "ConnectorRegistrationResponse": {
+        "description": "201 Created response for POST /v1/admin/connectors.",
+        "properties": {
+          "actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "environment": {
+            "title": "Environment",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Id"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "connector_id",
+          "name",
+          "adapter_type",
+          "environment",
+          "status",
+          "actions"
+        ],
+        "title": "ConnectorRegistrationResponse",
+        "type": "object"
+      },
+      "ConnectorSummaryResponse": {
+        "description": "Registered company connector summary returned by GET /v1/admin/connectors.",
+        "properties": {
+          "actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "auth_kind": {
+            "title": "Auth Kind",
+            "type": "string"
+          },
+          "call_policy": {
+            "additionalProperties": true,
+            "title": "Call Policy",
+            "type": "object"
+          },
+          "config": {
+            "additionalProperties": true,
+            "title": "Config",
+            "type": "object"
+          },
+          "connector_id": {
+            "title": "Connector Id",
+            "type": "string"
+          },
+          "environment": {
+            "title": "Environment",
+            "type": "string"
+          },
+          "inbound_mode": {
+            "title": "Inbound Mode",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Id"
+          },
+          "secret_present": {
+            "default": false,
+            "title": "Secret Present",
+            "type": "boolean"
+          },
+          "secret_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Ref"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "stream_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stream Status"
+          },
+          "views": {
+            "items": {
+              "$ref": "#/components/schemas/ConnectorViewSpecResponse"
+            },
+            "title": "Views",
+            "type": "array"
+          },
+          "webhook_secret_present": {
+            "default": false,
+            "title": "Webhook Secret Present",
+            "type": "boolean"
+          },
+          "webhook_secret_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Secret Ref"
+          }
+        },
+        "required": [
+          "connector_id",
+          "name",
+          "adapter_type",
+          "environment",
+          "auth_kind",
+          "inbound_mode",
+          "status",
+          "config",
+          "call_policy"
+        ],
+        "title": "ConnectorSummaryResponse",
+        "type": "object"
+      },
+      "ConnectorSyncRequest": {
+        "description": "Optional JSON body for POST /v1/admin/connectors/{name}/sync.",
+        "properties": {
+          "approve": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approve"
+          },
+          "expected_pins": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Pins"
+          },
+          "preview": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preview"
+          }
+        },
+        "title": "ConnectorSyncRequest",
+        "type": "object"
+      },
+      "ConnectorSyncResponse": {
+        "description": "Schema sync and pin-approval summary for POST /v1/admin/connectors/{name}/sync.",
+        "properties": {
+          "actions": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "approved": {
+            "default": false,
+            "title": "Approved",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "pending_pins": {
+            "items": {
+              "$ref": "#/components/schemas/PendingPinResponse"
+            },
+            "title": "Pending Pins",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "actions"
+        ],
+        "title": "ConnectorSyncResponse",
+        "type": "object"
+      },
+      "ConnectorTestResponse": {
+        "description": "Connector health probe result (POST /v1/admin/connectors/{name}/test).",
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "ok",
+          "detail"
+        ],
+        "title": "ConnectorTestResponse",
+        "type": "object"
+      },
+      "ConnectorViewResponse": {
+        "additionalProperties": true,
+        "description": "Cached read-through connector view snapshot (GET /v1/connectors/{name}/views/{view_id}).",
+        "properties": {
+          "cached_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cached At Ns"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "error_hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Hint"
+          },
+          "layout": {
+            "title": "Layout",
+            "type": "string"
+          },
+          "stale": {
+            "default": false,
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "view_id": {
+            "default": "",
+            "title": "View Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "layout",
+          "data"
+        ],
+        "title": "ConnectorViewResponse",
+        "type": "object"
+      },
+      "ConnectorViewSpecResponse": {
+        "description": "Declared read-through view metadata exposed by a connector adapter.",
+        "properties": {
+          "layout": {
+            "title": "Layout",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "view_id": {
+            "title": "View Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "view_id",
+          "title",
+          "layout"
+        ],
+        "title": "ConnectorViewSpecResponse",
+        "type": "object"
+      },
+      "CredentialFieldSpecResponse": {
+        "description": "Write-only credential field specification declared by a connector preset.",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "field_id": {
+            "title": "Field Id",
+            "type": "string"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "required": {
+            "default": false,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "suggested_key": {
+            "default": "",
+            "title": "Suggested Key",
+            "type": "string"
+          },
+          "target": {
+            "default": "secret_ref",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field_id",
+          "label",
+          "kind"
+        ],
+        "title": "CredentialFieldSpecResponse",
+        "type": "object"
+      },
+      "DigestHighlightResponse": {
+        "description": "One highlighted item inside GET /v1/admin/digest.",
+        "properties": {
+          "at_ns": {
+            "title": "At Ns",
+            "type": "integer"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "title",
+          "ref",
+          "at_ns"
+        ],
+        "title": "DigestHighlightResponse",
+        "type": "object"
+      },
+      "ExportBundleResponse": {
+        "additionalProperties": true,
+        "description": "Secret-free portable company bundle returned by POST /v1/admin/export.",
+        "properties": {
+          "repo_files_b64": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Repo Files B64",
+            "type": "object"
+          },
+          "team": {
+            "additionalProperties": true,
+            "title": "Team",
+            "type": "object"
+          }
+        },
+        "required": [
+          "team",
+          "repo_files_b64"
+        ],
+        "title": "ExportBundleResponse",
+        "type": "object"
+      },
+      "HealthStatusResponse": {
+        "description": "Control Plane liveness probe response (GET /healthz).",
+        "properties": {
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "service": {
+            "title": "Service",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "service"
+        ],
+        "title": "HealthStatusResponse",
+        "type": "object"
+      },
+      "InboxActionResponse": {
+        "description": "Confirmation returned by POST /v1/admin/inbox/{item_id}/{retry,cancel}.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "agent_id",
+          "state"
+        ],
+        "title": "InboxActionResponse",
+        "type": "object"
+      },
+      "InboxItemResponse": {
+        "description": "Single durable agent inbox work-wake item.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "attempt_count": {
+            "title": "Attempt Count",
+            "type": "integer"
+          },
+          "created_at_ns": {
+            "title": "Created At Ns",
+            "type": "integer"
+          },
+          "event_id": {
+            "title": "Event Id",
+            "type": "string"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "next_attempt_at_ns": {
+            "title": "Next Attempt At Ns",
+            "type": "integer"
+          },
+          "priority": {
+            "title": "Priority",
+            "type": "integer"
+          },
+          "shift_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shift Id"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "topic": {
+            "title": "Topic",
+            "type": "string"
+          },
+          "updated_at_ns": {
+            "title": "Updated At Ns",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_id",
+          "agent_id",
+          "event_id",
+          "topic",
+          "priority",
+          "state",
+          "attempt_count",
+          "next_attempt_at_ns",
+          "created_at_ns",
+          "updated_at_ns"
+        ],
+        "title": "InboxItemResponse",
+        "type": "object"
+      },
+      "InboxListResponse": {
+        "description": "Filtered inbox queue list (GET /v1/admin/inbox).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InboxItemResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "InboxListResponse",
+        "type": "object"
+      },
+      "OAuthCallbackRequest": {
+        "description": "JSON body accepted by POST OAuth callback endpoints.",
+        "properties": {
+          "code": {
+            "default": "",
+            "title": "Code",
+            "type": "string"
+          },
+          "redirect_uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Redirect Uri"
+          },
+          "state": {
+            "default": "",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "title": "OAuthCallbackRequest",
+        "type": "object"
+      },
+      "OAuthCallbackResponse": {
+        "description": "Completion receipt returned by OAuth callback endpoints.",
+        "properties": {
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "connected": {
+            "title": "Connected",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "connected",
+          "adapter_type"
+        ],
+        "title": "OAuthCallbackResponse",
+        "type": "object"
+      },
+      "OAuthStartRequest": {
+        "description": "Optional request body for POST /v1/admin/connectors/{name}/oauth/start.",
+        "properties": {
+          "redirect_uri": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Redirect Uri"
+          }
+        },
+        "title": "OAuthStartRequest",
+        "type": "object"
+      },
+      "OAuthStartResponse": {
+        "description": "PKCE S256 authorization URL and one-time state returned by oauth/start.",
+        "properties": {
+          "authorize_url": {
+            "title": "Authorize Url",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "pkce_required": {
+            "title": "Pkce Required",
+            "type": "boolean"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "token_url": {
+            "title": "Token Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "state",
+          "authorize_url",
+          "token_url",
+          "scopes",
+          "pkce_required"
+        ],
+        "title": "OAuthStartResponse",
+        "type": "object"
+      },
+      "OutboxResolveRequest": {
+        "description": "Manual resolution body for POST /v1/admin/outbox/{outbox_id}/resolve.",
+        "properties": {
+          "outcome": {
+            "enum": [
+              "succeeded",
+              "failed"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "",
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "title": "OutboxResolveRequest",
+        "type": "object"
+      },
+      "OutboxResolveResponse": {
+        "description": "Manual outbox resolution receipt.",
+        "properties": {
+          "outbox_id": {
+            "title": "Outbox Id",
+            "type": "string"
+          },
+          "resolved_by": {
+            "title": "Resolved By",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outbox_id",
+          "state",
+          "resolved_by"
+        ],
+        "title": "OutboxResolveResponse",
+        "type": "object"
+      },
+      "PauseEngageRequest": {
+        "description": "Operational Pause (Kill Switch) request body for POST /v1/admin/pause.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "",
+            "title": "Reason"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "title": "PauseEngageRequest",
+        "type": "object"
+      },
+      "PauseEngageResponse": {
+        "description": "Confirmation returned after engaging an Operational Pause scope.",
+        "properties": {
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "revoked_tokens": {
+            "title": "Revoked Tokens",
+            "type": "integer"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "reason",
+          "revoked_tokens"
+        ],
+        "title": "PauseEngageResponse",
+        "type": "object"
+      },
+      "PauseResumeResponse": {
+        "description": "Confirmation returned after resuming an Operational Pause scope.",
+        "properties": {
+          "resumed": {
+            "title": "Resumed",
+            "type": "boolean"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "resumed"
+        ],
+        "title": "PauseResumeResponse",
+        "type": "object"
+      },
+      "PendingPinResponse": {
+        "additionalProperties": true,
+        "description": "Discovered connector tool schema awaiting SHA-256 pin approval.",
+        "properties": {
+          "input_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Input Schema"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sha256": {
+            "title": "Sha256",
+            "type": "string"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "sha256"
+        ],
+        "title": "PendingPinResponse",
+        "type": "object"
+      },
+      "PermissionPresetSpecResponse": {
+        "description": "Least-privilege employee action pattern preset for a connector.",
+        "properties": {
+          "action_patterns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Action Patterns",
+            "type": "array"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "preset_id": {
+            "title": "Preset Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "preset_id",
+          "label",
+          "description",
+          "action_patterns"
+        ],
+        "title": "PermissionPresetSpecResponse",
+        "type": "object"
+      },
+      "ProblemDetailsResponse": {
+        "description": "RFC 9457 application/problem+json error envelope returned across :8080 routes.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "details": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Details"
+          },
+          "hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint"
+          },
+          "instance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instance"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provenance"
+          },
+          "recovery": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery"
+          },
+          "retry_class": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry Class"
+          },
+          "retryable": {
+            "title": "Retryable",
+            "type": "boolean"
+          },
+          "status": {
+            "title": "Status",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "trace_id": {
+            "title": "Trace Id",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code",
+          "retryable",
+          "trace_id"
+        ],
+        "title": "ProblemDetailsResponse",
+        "type": "object"
+      },
+      "RegisterConnectorRequest": {
+        "description": "Request body for registering a connector instance (POST /v1/admin/connectors).",
+        "properties": {
+          "adapter_type": {
+            "title": "Adapter Type",
+            "type": "string"
+          },
+          "auth_kind": {
+            "default": "none",
+            "enum": [
+              "none",
+              "bearer",
+              "oauth2"
+            ],
+            "title": "Auth Kind",
+            "type": "string"
+          },
+          "auto_sync": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Sync"
+          },
+          "call_policy": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Policy"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config"
+          },
+          "environment": {
+            "default": "sandbox",
+            "enum": [
+              "sandbox",
+              "test",
+              "live"
+            ],
+            "title": "Environment",
+            "type": "string"
+          },
+          "inbound_mode": {
+            "default": "none",
+            "enum": [
+              "none",
+              "webhook",
+              "transport",
+              "stream"
+            ],
+            "title": "Inbound Mode",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "preset_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset Id"
+          },
+          "secret_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Secret Ref"
+          },
+          "webhook_secret_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Secret Ref"
+          }
+        },
+        "required": [
+          "name",
+          "adapter_type"
+        ],
+        "title": "RegisterConnectorRequest",
+        "type": "object"
+      },
+      "RepoBranchResponse": {
+        "description": "Single branch summary inside /repo.",
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "merged": {
+            "title": "Merged",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sha": {
+            "title": "Sha",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "timestamp_ns": {
+            "title": "Timestamp Ns",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "sha",
+          "timestamp_ns",
+          "subject",
+          "kind",
+          "merged"
+        ],
+        "title": "RepoBranchResponse",
+        "type": "object"
+      },
+      "RepoBranchesResponse": {
+        "description": "Branch list returned by GET /v1/admin/repos/branches.",
+        "properties": {
+          "branches": {
+            "items": {
+              "$ref": "#/components/schemas/RepoBranchResponse"
+            },
+            "title": "Branches",
+            "type": "array"
+          },
+          "prefix": {
+            "title": "Prefix",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefix",
+          "branches"
+        ],
+        "title": "RepoBranchesResponse",
+        "type": "object"
+      },
+      "RepoCommitEntryResponse": {
+        "description": "Single Git commit entry in /repo history.",
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "author_email": {
+            "title": "Author Email",
+            "type": "string"
+          },
+          "author_name": {
+            "title": "Author Name",
+            "type": "string"
+          },
+          "sha": {
+            "title": "Sha",
+            "type": "string"
+          },
+          "shift_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shift Id"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "timestamp_ns": {
+            "title": "Timestamp Ns",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sha",
+          "author_name",
+          "author_email",
+          "timestamp_ns",
+          "subject"
+        ],
+        "title": "RepoCommitEntryResponse",
+        "type": "object"
+      },
+      "RepoDiffResponse": {
+        "description": "Unified Git diff returned by GET /v1/admin/repos/diff.",
+        "properties": {
+          "base": {
+            "title": "Base",
+            "type": "string"
+          },
+          "diff": {
+            "title": "Diff",
+            "type": "string"
+          },
+          "head": {
+            "title": "Head",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "base",
+          "head",
+          "path",
+          "diff",
+          "truncated"
+        ],
+        "title": "RepoDiffResponse",
+        "type": "object"
+      },
+      "RepoFileContentResponse": {
+        "description": "Text file snapshot read from /repo (GET /v1/admin/repos/file).",
+        "properties": {
+          "blob_sha": {
+            "default": "",
+            "title": "Blob Sha",
+            "type": "string"
+          },
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "ref",
+          "content",
+          "size_bytes",
+          "truncated"
+        ],
+        "title": "RepoFileContentResponse",
+        "type": "object"
+      },
+      "RepoFileEntryResponse": {
+        "description": "Single file or directory entry inside /repo.",
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "kind",
+          "size_bytes"
+        ],
+        "title": "RepoFileEntryResponse",
+        "type": "object"
+      },
+      "RepoFileWriteRequest": {
+        "description": "Direct Board file write payload for PUT /v1/admin/repos/file.",
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "expected_blob_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Blob Sha"
+          },
+          "message": {
+            "default": "",
+            "title": "Message",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "title": "RepoFileWriteRequest",
+        "type": "object"
+      },
+      "RepoFileWriteResponse": {
+        "description": "Commit receipt returned after PUT /v1/admin/repos/file.",
+        "properties": {
+          "blob_sha": {
+            "title": "Blob Sha",
+            "type": "string"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "ref",
+          "commit_sha",
+          "blob_sha",
+          "size_bytes"
+        ],
+        "title": "RepoFileWriteResponse",
+        "type": "object"
+      },
+      "RepoFilesResponse": {
+        "description": "Repository tree listing (GET /v1/admin/repos/files).",
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/RepoFileEntryResponse"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "prefix": {
+            "title": "Prefix",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "prefix",
+          "files"
+        ],
+        "title": "RepoFilesResponse",
+        "type": "object"
+      },
+      "RepoLogResponse": {
+        "description": "Git commit log returned by GET /v1/admin/repos/log.",
+        "properties": {
+          "commits": {
+            "items": {
+              "$ref": "#/components/schemas/RepoCommitEntryResponse"
+            },
+            "title": "Commits",
+            "type": "array"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "ref": {
+            "title": "Ref",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "path",
+          "commits"
+        ],
+        "title": "RepoLogResponse",
+        "type": "object"
+      },
+      "RepoRollbackRequest": {
+        "description": "Desk rollback request body for POST /v1/admin/repos/agents/{agent_id}/rollback.",
+        "properties": {
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "",
+            "title": "Reason"
+          },
+          "target_sha": {
+            "title": "Target Sha",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_sha"
+        ],
+        "title": "RepoRollbackRequest",
+        "type": "object"
+      },
+      "RepoRollbackResponse": {
+        "description": "Desk rollback commit receipt.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "commit_sha": {
+            "title": "Commit Sha",
+            "type": "string"
+          },
+          "path_prefix": {
+            "title": "Path Prefix",
+            "type": "string"
+          },
+          "target_sha": {
+            "title": "Target Sha",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent_id",
+          "path_prefix",
+          "commit_sha",
+          "target_sha"
+        ],
+        "title": "RepoRollbackResponse",
+        "type": "object"
+      },
+      "SecretDeleteResponse": {
+        "description": "Secret deletion confirmation (DELETE /v1/admin/secrets/{key}).",
+        "properties": {
+          "deleted": {
+            "title": "Deleted",
+            "type": "boolean"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "deleted"
+        ],
+        "title": "SecretDeleteResponse",
+        "type": "object"
+      },
+      "SecretPutRequest": {
+        "description": "Write-only secret storage payload for PUT /v1/admin/secrets/{key}.",
+        "properties": {
+          "allow_ephemeral": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": false,
+            "title": "Allow Ephemeral"
+          },
+          "value": {
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "title": "SecretPutRequest",
+        "type": "object"
+      },
+      "SecretPutResponse": {
+        "description": "Secret storage confirmation (never echoes secret material).",
+        "properties": {
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "persistent": {
+            "title": "Persistent",
+            "type": "boolean"
+          },
+          "secret_ref": {
+            "title": "Secret Ref",
+            "type": "string"
+          },
+          "stored": {
+            "title": "Stored",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "key",
+          "secret_ref",
+          "stored",
+          "persistent"
+        ],
+        "title": "SecretPutResponse",
+        "type": "object"
+      },
+      "SessionEntryResponse": {
+        "description": "Single scrubbed session transcript record for one shift.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "data": {
+            "additionalProperties": true,
+            "title": "Data",
+            "type": "object"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "occurred_at_ns": {
+            "title": "Occurred At Ns",
+            "type": "integer"
+          },
+          "shift_id": {
+            "title": "Shift Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "shift_id",
+          "agent_id",
+          "occurred_at_ns",
+          "kind",
+          "data"
+        ],
+        "title": "SessionEntryResponse",
+        "type": "object"
+      },
+      "ShiftActionTraceResponse": {
+        "description": "Single action execution trace recorded inside a shift receipt.",
+        "properties": {
+          "action": {
+            "title": "Action",
+            "type": "string"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "mutating": {
+            "title": "Mutating",
+            "type": "boolean"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "resource": {
+            "default": "",
+            "title": "Resource",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "mutating",
+          "outcome"
+        ],
+        "title": "ShiftActionTraceResponse",
+        "type": "object"
+      },
+      "ShiftItemResponse": {
+        "additionalProperties": true,
+        "description": "Shift execution record returned by GET /v1/admin/shifts.",
+        "properties": {
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "fencing_token": {
+            "title": "Fencing Token",
+            "type": "integer"
+          },
+          "finished_at_ns": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At Ns"
+          },
+          "no_op": {
+            "default": false,
+            "title": "No Op",
+            "type": "boolean"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShiftReceiptResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "repo_after_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo After Sha"
+          },
+          "repo_before_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Before Sha"
+          },
+          "sandbox_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sandbox Id"
+          },
+          "session_scope": {
+            "default": "",
+            "title": "Session Scope",
+            "type": "string"
+          },
+          "shift_id": {
+            "title": "Shift Id",
+            "type": "string"
+          },
+          "started_at_ns": {
+            "title": "Started At Ns",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "work_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Id"
+          }
+        },
+        "required": [
+          "shift_id",
+          "agent_id",
+          "fencing_token",
+          "status",
+          "started_at_ns"
+        ],
+        "title": "ShiftItemResponse",
+        "type": "object"
+      },
+      "ShiftListResponse": {
+        "description": "Paginated shift list (GET /v1/admin/shifts).",
+        "properties": {
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "shifts": {
+            "items": {
+              "$ref": "#/components/schemas/ShiftItemResponse"
+            },
+            "title": "Shifts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "shifts"
+        ],
+        "title": "ShiftListResponse",
+        "type": "object"
+      },
+      "ShiftReceiptResponse": {
+        "additionalProperties": true,
+        "description": "Scrubbed shift execution receipt summary.",
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/ShiftActionTraceResponse"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "agent_id": {
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "branches_pushed": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Branches Pushed",
+            "type": "array"
+          },
+          "cached_tokens": {
+            "default": 0,
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "changed_files": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed Files",
+            "type": "array"
+          },
+          "denied_actions": {
+            "default": 0,
+            "title": "Denied Actions",
+            "type": "integer"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "input_tokens": {
+            "default": 0,
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "llm_requests": {
+            "default": 0,
+            "title": "Llm Requests",
+            "type": "integer"
+          },
+          "mutating_action_count": {
+            "default": 0,
+            "title": "Mutating Action Count",
+            "type": "integer"
+          },
+          "no_op": {
+            "default": false,
+            "title": "No Op",
+            "type": "boolean"
+          },
+          "omitted_actions": {
+            "default": 0,
+            "title": "Omitted Actions",
+            "type": "integer"
+          },
+          "outcome_summary": {
+            "default": "",
+            "title": "Outcome Summary",
+            "type": "string"
+          },
+          "output_tokens": {
+            "default": 0,
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "peak_context_tokens": {
+            "default": 0,
+            "title": "Peak Context Tokens",
+            "type": "integer"
+          },
+          "reasoning_tokens": {
+            "default": 0,
+            "title": "Reasoning Tokens",
+            "type": "integer"
+          },
+          "session_scope": {
+            "default": "",
+            "title": "Session Scope",
+            "type": "string"
+          },
+          "shift_id": {
+            "title": "Shift Id",
+            "type": "string"
+          },
+          "shift_kind": {
+            "default": "standard",
+            "title": "Shift Kind",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "total_actions": {
+            "default": 0,
+            "title": "Total Actions",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "shift_id",
+          "agent_id",
+          "status"
+        ],
+        "title": "ShiftReceiptResponse",
+        "type": "object"
+      },
+      "ShiftTranscriptResponse": {
+        "description": "Full scrubbed transcript bundle (GET /v1/admin/shifts/{shift_id}/transcript).",
+        "properties": {
+          "audit_entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntryResponse"
+            },
+            "title": "Audit Entries",
+            "type": "array"
+          },
+          "receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ShiftReceiptResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "session_entries": {
+            "items": {
+              "$ref": "#/components/schemas/SessionEntryResponse"
+            },
+            "title": "Session Entries",
+            "type": "array"
+          },
+          "shift": {
+            "$ref": "#/components/schemas/ShiftItemResponse"
+          },
+          "usage": {
+            "items": {
+              "$ref": "#/components/schemas/UsageRecordResponse"
+            },
+            "title": "Usage",
+            "type": "array"
+          }
+        },
+        "required": [
+          "shift",
+          "session_entries",
+          "audit_entries",
+          "usage"
+        ],
+        "title": "ShiftTranscriptResponse",
+        "type": "object"
+      },
+      "SystemStatusResponse": {
+        "description": "Control Plane operational status summary (GET /v1/admin/status).",
+        "properties": {
+          "active_pauses": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Active Pauses",
+            "type": "array"
+          },
+          "agent_count": {
+            "title": "Agent Count",
+            "type": "integer"
+          },
+          "instance_id": {
+            "title": "Instance Id",
+            "type": "string"
+          },
+          "repo_available": {
+            "title": "Repo Available",
+            "type": "boolean"
+          },
+          "repo_backend": {
+            "title": "Repo Backend",
+            "type": "string"
+          },
+          "repo_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Error"
+          }
+        },
+        "required": [
+          "instance_id",
+          "agent_count",
+          "active_pauses",
+          "repo_backend",
+          "repo_available"
+        ],
+        "title": "SystemStatusResponse",
+        "type": "object"
+      },
+      "UsageRecordResponse": {
+        "additionalProperties": true,
+        "description": "Metered LLM usage summary associated with a shift.",
+        "properties": {
+          "billing_mode": {
+            "title": "Billing Mode",
+            "type": "string"
+          },
+          "cached_tokens": {
+            "default": 0,
+            "title": "Cached Tokens",
+            "type": "integer"
+          },
+          "cost_minor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Minor"
+          },
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Currency"
+          },
+          "input_tokens": {
+            "title": "Input Tokens",
+            "type": "integer"
+          },
+          "minor_exponent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minor Exponent"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "output_tokens": {
+            "title": "Output Tokens",
+            "type": "integer"
+          },
+          "peak_context_tokens": {
+            "default": 0,
+            "title": "Peak Context Tokens",
+            "type": "integer"
+          },
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "reasoning_tokens": {
+            "default": 0,
+            "title": "Reasoning Tokens",
+            "type": "integer"
+          },
+          "request_count": {
+            "default": 0,
+            "title": "Request Count",
+            "type": "integer"
+          },
+          "usage_id": {
+            "title": "Usage Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "usage_id",
+          "provider",
+          "model",
+          "billing_mode",
+          "input_tokens",
+          "output_tokens"
+        ],
+        "title": "UsageRecordResponse",
+        "type": "object"
+      },
+      "WebhookAcceptedResponse": {
+        "description": "202 Accepted acknowledgement returned by POST /v1/webhooks/{name}.",
+        "properties": {
+          "accepted": {
+            "title": "Accepted",
+            "type": "integer"
+          },
+          "deduplicated": {
+            "title": "Deduplicated",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accepted",
+          "deduplicated"
+        ],
+        "title": "WebhookAcceptedResponse",
+        "type": "object"
+      },
+      "WorkApprovalResponse": {
+        "description": "Work sign-off and branch merge result.",
+        "properties": {
+          "changed_files": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Changed Files",
+            "type": "array"
+          },
+          "commit_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Commit Sha"
+          },
+          "merged_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Merged Branch"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "unblocked_work_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unblocked Work Ids",
+            "type": "array"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          },
+          "work_id": {
+            "title": "Work Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "work_id",
+          "status",
+          "version",
+          "changed_files",
+          "unblocked_work_ids"
+        ],
+        "title": "WorkApprovalResponse",
+        "type": "object"
+      },
+      "WorkApproveRequest": {
+        "description": "CAS-guarded Board approval payload for POST /v1/admin/work/{work_id}/approve.",
+        "properties": {
+          "expected_version": {
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "",
+            "title": "Title"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "WorkApproveRequest",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "Sourdough Control Plane Admin API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "get_healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Healthz",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/v1/admin/actions/call": {
+      "post": {
+        "operationId": "call_admin_action",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdminActionCallRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminActionCallResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Call Admin Action",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/agents/{agent_id}/steer": {
+      "post": {
+        "operationId": "steer_agent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentSteerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSteerResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Steer Agent",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/board/ack": {
+      "post": {
+        "operationId": "ack_board_visit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BoardAckRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardAckResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Ack Board Visit",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/bootstrap": {
+      "post": {
+        "operationId": "bootstrap_company",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BootstrapRequestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BootstrapResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Bootstrap Company",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/briefings": {
+      "get": {
+        "operationId": "list_briefings",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since_ns",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since Ns"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BriefingListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Briefings",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/config": {
+      "get": {
+        "operationId": "get_admin_config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Admin Config",
+        "tags": [
+          "company"
+        ]
+      },
+      "patch": {
+        "operationId": "patch_admin_config",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigPatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigPatchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Patch Admin Config",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/connectors": {
+      "get": {
+        "operationId": "list_connectors",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Connectors",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "post": {
+        "operationId": "register_connector",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegisterConnectorRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorRegistrationResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Register Connector",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/catalog": {
+      "get": {
+        "operationId": "list_connector_catalog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorCatalogResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Connector Catalog",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/oauth/callback": {
+      "get": {
+        "operationId": "callback_connector_oauth_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Code",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "State",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "redirect_uri",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Redirect Uri"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthCallbackResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Callback Connector Oauth Get",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "post": {
+        "operationId": "callback_connector_oauth_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Code",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "State",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "redirect_uri",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Redirect Uri"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthCallbackRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthCallbackResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Callback Connector Oauth Post",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/{name}": {
+      "delete": {
+        "operationId": "delete_connector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Delete Connector",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "patch": {
+        "operationId": "patch_connector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPatchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Patch Connector",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/{name}/oauth/callback": {
+      "get": {
+        "operationId": "callback_named_connector_oauth_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Code",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "State",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "redirect_uri",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Redirect Uri"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthCallbackResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Callback Named Connector Oauth Get",
+        "tags": [
+          "connectors"
+        ]
+      },
+      "post": {
+        "operationId": "callback_named_connector_oauth_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Code",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "State",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "redirect_uri",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Redirect Uri"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthCallbackRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthCallbackResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Callback Named Connector Oauth Post",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/{name}/oauth/start": {
+      "post": {
+        "operationId": "start_connector_oauth",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/OAuthStartRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthStartResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Start Connector Oauth",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/{name}/reconcile": {
+      "post": {
+        "operationId": "reconcile_connector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorReconcileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorReconcileResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Reconcile Connector",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/{name}/sync": {
+      "post": {
+        "operationId": "sync_connector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "preview",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Preview",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "approve",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Approve",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ConnectorSyncRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorSyncResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Sync Connector",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/connectors/{name}/test": {
+      "post": {
+        "operationId": "test_connector",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Test Connector",
+        "tags": [
+          "connectors"
+        ]
+      }
+    },
+    "/v1/admin/digest": {
+      "get": {
+        "operationId": "get_admin_digest",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "since_ns",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since Ns"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardDigestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Admin Digest",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/events/stream": {
+      "get": {
+        "operationId": "stream_admin_events",
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Server-Sent Events stream with 15s heartbeats."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Stream Admin Events",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/export": {
+      "post": {
+        "operationId": "export_company_bundle",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportBundleResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Export Company Bundle",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/inbox": {
+      "get": {
+        "operationId": "list_inbox",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "State"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Inbox",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/inbox/{item_id}/cancel": {
+      "post": {
+        "operationId": "cancel_inbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Cancel Inbox",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/inbox/{item_id}/retry": {
+      "post": {
+        "operationId": "retry_inbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxActionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Retry Inbox",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/outbox/{outbox_id}/resolve": {
+      "post": {
+        "operationId": "resolve_outbox",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "outbox_id",
+            "required": true,
+            "schema": {
+              "title": "Outbox Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutboxResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutboxResolveResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Resolve Outbox",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/overview": {
+      "get": {
+        "operationId": "get_admin_overview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BoardOverviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Admin Overview",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/pause": {
+      "post": {
+        "operationId": "engage_pause",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PauseEngageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseEngageResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Engage Pause",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/pause/{scope}": {
+      "delete": {
+        "operationId": "resume_pause",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "title": "Scope",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseResumeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Resume Pause",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/repos/agents/{agent_id}/rollback": {
+      "post": {
+        "operationId": "rollback_agent_repo",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "title": "Agent Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoRollbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoRollbackResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Rollback Agent Repo",
+        "tags": [
+          "repo"
+        ]
+      }
+    },
+    "/v1/admin/repos/branches": {
+      "get": {
+        "operationId": "list_repo_branches",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Prefix",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoBranchesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Repo Branches",
+        "tags": [
+          "repo"
+        ]
+      }
+    },
+    "/v1/admin/repos/diff": {
+      "get": {
+        "operationId": "diff_repo",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "base",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Base",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "head",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Head",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Path",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoDiffResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Diff Repo",
+        "tags": [
+          "repo"
+        ]
+      }
+    },
+    "/v1/admin/repos/file": {
+      "get": {
+        "operationId": "read_repo_file",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "default": "main",
+              "title": "Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoFileContentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Read Repo File",
+        "tags": [
+          "repo"
+        ]
+      },
+      "put": {
+        "operationId": "write_repo_file",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RepoFileWriteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoFileWriteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Write Repo File",
+        "tags": [
+          "repo"
+        ]
+      }
+    },
+    "/v1/admin/repos/files": {
+      "get": {
+        "operationId": "list_repo_files",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "default": "main",
+              "title": "Ref",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "prefix",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Prefix",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoFilesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Repo Files",
+        "tags": [
+          "repo"
+        ]
+      }
+    },
+    "/v1/admin/repos/log": {
+      "get": {
+        "operationId": "list_repo_log",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "default": "main",
+              "title": "Ref",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepoLogResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Repo Log",
+        "tags": [
+          "repo"
+        ]
+      }
+    },
+    "/v1/admin/secrets/{key}": {
+      "delete": {
+        "operationId": "delete_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "title": "Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Delete Secret",
+        "tags": [
+          "secrets"
+        ]
+      },
+      "put": {
+        "operationId": "put_secret",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "key",
+            "required": true,
+            "schema": {
+              "title": "Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SecretPutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretPutResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Put Secret",
+        "tags": [
+          "secrets"
+        ]
+      }
+    },
+    "/v1/admin/shifts": {
+      "get": {
+        "operationId": "list_shifts",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List Shifts",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/shifts/{shift_id}/transcript": {
+      "get": {
+        "operationId": "get_shift_transcript",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "shift_id",
+            "required": true,
+            "schema": {
+              "title": "Shift Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShiftTranscriptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Shift Transcript",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/admin/status": {
+      "get": {
+        "operationId": "get_admin_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Admin Status",
+        "tags": [
+          "company"
+        ]
+      }
+    },
+    "/v1/admin/views": {
+      "get": {
+        "operationId": "list_app_views",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppViewListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "List App Views",
+        "tags": [
+          "views"
+        ]
+      }
+    },
+    "/v1/admin/views/{view_id}/render": {
+      "get": {
+        "operationId": "render_app_view",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "view_id",
+            "required": true,
+            "schema": {
+              "title": "View Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppViewRenderResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Render App View",
+        "tags": [
+          "views"
+        ]
+      }
+    },
+    "/v1/admin/work/{work_id}/approve": {
+      "post": {
+        "operationId": "approve_work",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_id",
+            "required": true,
+            "schema": {
+              "title": "Work Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkApproveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkApprovalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Approve Work",
+        "tags": [
+          "operations"
+        ]
+      }
+    },
+    "/v1/connectors/{name}/views/{view_id}": {
+      "get": {
+        "operationId": "get_connector_view",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "view_id",
+            "required": true,
+            "schema": {
+              "title": "View Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorViewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Get Connector View",
+        "tags": [
+          "views"
+        ]
+      }
+    },
+    "/v1/webhooks/{name}": {
+      "post": {
+        "operationId": "receive_webhook",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response 200 Receive Webhook",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Signed webhook URL verification challenge response."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookAcceptedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsResponse"
+                }
+              }
+            },
+            "description": "RFC 9457 Validation Error"
+          }
+        },
+        "summary": "Receive Webhook",
+        "tags": [
+          "webhooks"
+        ]
+      }
+    }
+  }
+}

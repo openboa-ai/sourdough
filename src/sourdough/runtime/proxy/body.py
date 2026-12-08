@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -27,6 +28,26 @@ MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 MAX_GIT_BODY_BYTES = 64 * 1024 * 1024
 MAX_LLM_BODY_BYTES = 16 * 1024 * 1024
 
+_CONTENT_LENGTH_RE = re.compile(r"^[0-9]+$")
+
+
+def validate_content_length_headers(
+    raw_values: Sequence[str],
+    *,
+    max_bytes: int,
+    label: str = "Request body",
+) -> None:
+    """Validate RFC 9110 Content-Length headers fail-closed against smuggling and overflow."""
+    if not raw_values:
+        return
+    if len(raw_values) > 1:
+        raise ValidationFailedError(f"Duplicate Content-Length headers on {label}.")
+    cleaned = raw_values[0].strip()
+    if not _CONTENT_LENGTH_RE.fullmatch(cleaned):
+        raise ValidationFailedError(f"Invalid Content-Length header on {label}.")
+    if int(cleaned) > max_bytes:
+        raise ValidationFailedError(f"{label} exceeds {max_bytes} byte limit.")
+
 
 async def read_bounded_body(
     request: Request,
@@ -35,16 +56,9 @@ async def read_bounded_body(
     label: str = "Request body",
 ) -> bytes:
     """Stream request body chunks with fast Content-Length pre-check and hard byte cap."""
-    raw_len = request.headers.get("content-length")
-    if raw_len is not None:
-        try:
-            declared = int(raw_len.strip())
-        except ValueError:
-            raise ValidationFailedError(f"Invalid Content-Length header on {label}.") from None
-        if declared < 0:
-            raise ValidationFailedError(f"Invalid Content-Length header on {label}.")
-        if declared > max_bytes:
-            raise ValidationFailedError(f"{label} exceeds {max_bytes} byte limit.")
+    validate_content_length_headers(
+        request.headers.getlist("content-length"), max_bytes=max_bytes, label=label
+    )
     buf = bytearray()
     async for chunk in request.stream():
         if not chunk:
@@ -75,19 +89,20 @@ async def read_json_object(
     return parsed
 
 
-def _to_json_value(value: Any) -> Any:
+def to_json_value(value: Any) -> Any:
+    """Recursively convert frozen dataclasses, mappings, and sequences to JSON-native values."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {f.name: _to_json_value(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        return {f.name: to_json_value(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, Mapping):
-        return {str(k): _to_json_value(v) for k, v in value.items()}
+        return {str(k): to_json_value(v) for k, v in value.items()}
     if isinstance(value, tuple | list):
-        return [_to_json_value(item) for item in value]
+        return [to_json_value(item) for item in value]
     return value
 
 
 def dataclass_to_json_response(payload: Any, *, status_code: int = 200) -> JSONResponse:
     """Serialize a frozen admin DTO (or mapping) cleanly into a JSONResponse."""
-    return JSONResponse(_to_json_value(payload), status_code=status_code)
+    return JSONResponse(to_json_value(payload), status_code=status_code)
 
 
 def problem_json(exc: SourdoughError, request: Request) -> JSONResponse:
@@ -100,6 +115,10 @@ def problem_json(exc: SourdoughError, request: Request) -> JSONResponse:
 
 
 def _http_exception_response(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    if isinstance(exc.__cause__, SourdoughError):
+        return problem_json(exc.__cause__, request)
+    if isinstance(exc.__cause__, UnicodeDecodeError):
+        return problem_json(ValidationFailedError("Invalid JSON body."), request)
     if exc.status_code == 404:
         return problem_json(NotFoundError(str(exc.detail or "Not found.")), request)
     code = ErrorCode.VALIDATION_ERROR if exc.status_code < 500 else ErrorCode.PRECONDITION_FAILED
