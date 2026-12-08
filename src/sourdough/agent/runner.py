@@ -417,7 +417,13 @@ class AgentShiftRunner:
             self._logger.warning(
                 "shift_finalize_deadline_expired_before_push", shift_id=shift.shift_id
             )
-            return "succeeded", None, repo_before, "finalize_deadline_expired", None
+            return (
+                "failed",
+                "finalize_deadline_expired",
+                repo_before,
+                "finalize_deadline_expired",
+                None,
+            )
         push = self._git_push(
             self._sandbox,
             handle,
@@ -472,6 +478,7 @@ class AgentShiftRunner:
         push_conflict = push.conflict_branch if push and push.status == "conflict" else None
         conflict_branch = ctx.sync_conflict or push_conflict
         summary = cons_divert or conflict_branch or receipt.outcome_summary or git_status
+        finalize_incomplete = git_status == "finalize_deadline_expired"
         result = ShiftExecutionResult(
             shift_id=shift.shift_id,
             status=status,
@@ -484,6 +491,7 @@ class AgentShiftRunner:
             receipt=receipt,
             sync_conflict_branch=conflict_branch,
             consolidation_diverted_branch=cons_divert,
+            cleanup_incomplete=finalize_incomplete,
         )
         self._sessions.append(
             shift.agent_id,
@@ -503,6 +511,9 @@ class AgentShiftRunner:
                 },
             ),
         )
+        if finalize_incomplete:
+            # Preserve the warm sandbox so unpushed/uncommitted employee edits are not destroyed.
+            return result, False
         should_destroy = (
             ctx.destroy_sandbox
             or exec_res.transport_error

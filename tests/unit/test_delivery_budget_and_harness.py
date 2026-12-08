@@ -2107,3 +2107,104 @@ async def test_multi_connector_view_render_provenance_source_has_no_double_prefi
         }
     finally:
         state.close()
+
+
+@pytest.mark.asyncio
+async def test_pass1_review_regressions_finalize_preserve_db_fallback_fields_and_wizard(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify finalize timeout preserves sandbox, DB errors degrade, fields keep spill & wizard."""
+    from dataclasses import replace
+
+    from sourdough.company.artifacts import MAX_ARTIFACT_BLOB_BYTES
+
+    # 1. Finalize expiry before _git_push marks failed + cleanup_incomplete and preserves sandbox.
+    release_flags: list[bool] = []
+
+    class _RecordingSandbox(_FailingReleaseSandbox):
+        def release(self, handle: SandboxHandle, *, destroy: bool = False) -> None:
+            del handle
+            release_flags.append(destroy)
+
+    git_push_called = False
+
+    def _push(*_args: object) -> GitPushResult:
+        nonlocal git_push_called
+        git_push_called = True
+        return GitPushResult(status="clean", commit_sha="a" * 40)
+
+    sbx = _RecordingSandbox()
+    runner = AgentShiftRunner(
+        sandbox=sbx,
+        adapter=_StubAdapter(),
+        sessions=JsonlSessionStore(tmp_path / "sessions_fin"),
+        git_pull=lambda *_: GitPullResult(commit_sha="a" * 40),
+        git_push=_push,
+    )
+    shift_zero_fin = replace(_sample_shift_input(), finalize_timeout_seconds=0.0)
+    res = await runner.run_shift(shift_zero_fin)
+    assert git_push_called is False
+    assert res.status == "failed"
+    assert res.error_code == "finalize_deadline_expired"
+    assert res.cleanup_incomplete is True
+    assert release_flags == [False]
+
+    # 2. Unexpected DB errors in shift lookup/store degrade non-refusingly to spill_unavailable.
+    class _BrokenArtifacts:
+        max_blob_bytes = MAX_ARTIFACT_BLOB_BYTES
+
+        def resolve_existing_shift_id(self, shift_id: str | None) -> str | None:
+            del shift_id
+            raise RuntimeError("sqlite database is locked")
+
+        def store_blob(self, *args: object, **kwargs: object) -> Any:
+            del args, kwargs
+            raise AssertionError("unreachable")
+
+    degraded = apply_delivery_budget(
+        {"ok": True, "action": "work.create", "data": {"body": "x" * 2048}, "meta": {}},
+        mutating=True,
+        artifacts=_BrokenArtifacts(),  # type: ignore[arg-type]
+        actor_id="agent:worker",
+        shift_id="sh-1",
+        action="work.create",
+        budget_bytes=1024,
+    )
+    assert degraded["ok"] is True
+    assert degraded["data"]["delivery"]["overflow_recovery"] == "committed"
+    assert degraded["data"]["delivery"]["spill_unavailable"] is True
+
+    # 3. SourdoughClient.call(..., fields=[...]) preserves spill recovery envelope intact.
+    spill_payload = {
+        "ok": True,
+        "action": "work.create",
+        "data": {
+            "summary": "preview...",
+            "delivery": {
+                "budget_bytes": 32768,
+                "complete_bytes": 50000,
+                "artifact_id": "art_abc_1",
+                "sha256": "a" * 64,
+                "overflow_recovery": "committed",
+                "next": 'sd call artifact.read --json \'{"artifact_id":"art_abc_1"}\'',
+            },
+        },
+        "meta": {"trace_id": "tr-1", "truncated": True},
+    }
+    client = SourdoughClient(gateway_url="http://127.0.0.1:8000", shift_token="tok")
+    client._request_json = lambda *a, **kw: spill_payload  # type: ignore[method-assign]
+    call_resp = client.call("work.create", {"title": "Big"}, fields=["work_id"])
+    assert call_resp.data["delivery"]["artifact_id"] == "art_abc_1"
+    assert call_resp.data["delivery"]["overflow_recovery"] == "committed"
+    assert call_resp.data["summary"] == "preview..."
+
+    # 4. Board FoundingWizard mirrors artifact.read across all 7 founding policies.
+    wizard_src = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "apps"
+        / "client"
+        / "src"
+        / "components"
+        / "FoundingWizard.tsx"
+    ).read_text(encoding="utf-8")
+    assert wizard_src.count('action_pattern: "artifact.read"') == 7

@@ -368,9 +368,17 @@ class SourdoughClient:
         if idempotency_key:
             payload["idempotency_key"] = idempotency_key
         result = self._request_json("POST", "/v1/actions/call", body=payload)
-        if fields and "data" in result:
+        if fields and "data" in result and not _is_delivery_spill_payload(result["data"]):
             result = {**result, "data": project_fields(result["data"], fields)}
         return _parse_action_response(result, ActionCallResponse)
+
+
+def _is_delivery_spill_payload(data: Any) -> bool:
+    return (
+        isinstance(data, Mapping)
+        and isinstance(data.get("delivery"), Mapping)
+        and "overflow_recovery" in data["delivery"]
+    )
 
 
 def _default_error_for_status(status: int) -> tuple[str, RetryClass]:

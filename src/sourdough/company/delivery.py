@@ -8,7 +8,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from sourdough.company.artifacts import MAX_ARTIFACT_BLOB_BYTES, ArtifactService
-from sourdough.foundation.errors import PreconditionFailedError
 from sourdough.foundation.scrubbing import scrub_value
 from sourdough.foundation.telemetry import get_logger
 
@@ -102,8 +101,8 @@ def _persist_spill_blob(
 ) -> tuple[str | None, str, bool]:
     if artifacts is None:
         return None, hashlib.sha256(blob_bytes).hexdigest(), False
-    eff_shift_id = artifacts.resolve_existing_shift_id(shift_id)
     try:
+        eff_shift_id = artifacts.resolve_existing_shift_id(shift_id)
         art = artifacts.store_blob(
             blob_bytes,
             kind="delivery_spill",
@@ -113,12 +112,13 @@ def _persist_spill_blob(
             shift_id=eff_shift_id,
             metadata=art_meta,
         )
-    except (PreconditionFailedError, OSError) as exc:
+    except Exception as exc:
         _log.warning(
             "delivery_spill_persist_failed",
             action=action,
             actor_id=actor_id,
             blob_bytes=len(blob_bytes),
+            error_type=type(exc).__name__,
             error=str(exc),
         )
         return None, hashlib.sha256(blob_bytes).hexdigest(), True
