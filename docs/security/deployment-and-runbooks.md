@@ -13,12 +13,13 @@ docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
 # 2. Start Control Plane (:8080 admin, :8000 internal sandbox network) + restricted docker-proxy
 docker compose -f deploy/docker-compose.yml up -d
 
-# 3. Verify health & initialize founding company (bundled template; pass --charter <path> to customize)
-sourdough health
-sourdough init
+# 3. Verify health & initialize founding company (uses bundled template; pass --charter <path> to customize)
+#    Invoke via the control-plane container, or install the host CLI with `pip install .` to run `sourdough` directly.
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough health
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough init
 
 # 4. Inspect status & connect optional Board Client at http://127.0.0.1:8080
-sourdough status
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough status
 ```
 
 ### Immutable OCI Packaging & Externalized Binding (`deploy/`)
@@ -36,7 +37,7 @@ Distinguish two distinct operations cleanly:
 | Operation | Mechanism | Included | Excluded |
 |---|---|---|---|
 | **Portable Company Template Export** | `sourdough export` (`POST /v1/admin/export`, `company/admin/export.py`) | Reusable company template (`team.yaml` policies/agents structure + `/repo` snapshot) | **Zero secrets**, zero runtime history, zero ledger/audit/transcript rows |
-| **Operational Backup & Restore** | Stop Control Plane (or run online `sqlite3 .backup` / `pg_dump`) + snapshot `<data_dir>/repo.git` + `config.json` | Full durable institutional state (`company.sqlite` / PG dump, `repo.git`, `events.sqlite`, `state/agents/`) | Ephemeral sandbox containers; handle `secrets/` under separate KMS/encrypted backup controls |
+| **Operational Backup & Restore** | Stop Control Plane (or run online `sqlite3 .backup` / `pg_dump`) + snapshot `<data_dir>/repo.git` + `config.json` + `<data_dir>/state/` | Full durable institutional state (`company.sqlite` / PG dump, `repo.git`, `events.sqlite`, `config.json`, `state/pause_state.json`, `state/agents/`) so restores preserve active `Operational Pause` kill switches | Ephemeral sandbox containers; handle `secrets/` under separate KMS/encrypted backup controls |
 
 ---
 

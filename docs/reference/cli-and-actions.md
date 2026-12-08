@@ -56,7 +56,7 @@ Stdlib-only Plane 2 CLI talking exclusively to `:8000 /v1/actions*`:
 | | `timer.set` | Yes | `company/handlers/scheduling.py` |
 | | `subscription.list` | No | `company/handlers/scheduling.py` |
 | | `subscription.set` | Yes | `company/handlers/scheduling.py` |
-| **Finance** | `ledger.accounts` | No | `company/handlers/finance.py` |
+| **Finance** | `ledger.accounts` | Yes *(list/create)* | `company/handlers/finance.py` |
 | | `ledger.post` | Yes | `company/handlers/finance.py` |
 | | `ledger.transactions` | No | `company/handlers/finance.py` |
 | | `ledger.report` | No | `company/handlers/finance.py` |

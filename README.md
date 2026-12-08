@@ -14,11 +14,12 @@ docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:dev .
 docker compose -f deploy/docker-compose.yml up -d
 
 # 3. Check liveness and bootstrap the founding company (uses bundled template; pass --charter <path> to customize)
-sourdough health
-sourdough init
+#    Run via the control-plane container, or install the host CLI with `pip install .` to invoke `sourdough` directly.
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough health
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough init
 
 # 4. Inspect company status or open the optional Board Client at :8080
-sourdough status
+docker compose -f deploy/docker-compose.yml exec control-plane sourdough status
 ```
 
 See [Deployment & Runbooks](docs/security/deployment-and-runbooks.md) for local Python, Kubernetes, PostgreSQL, and NATS setups.

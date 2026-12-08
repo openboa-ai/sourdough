@@ -31,9 +31,9 @@ flowchart LR
 - Co-batches queued sibling events sharing the same `session_scope` (e.g., `work-<id>`, `company`, `dreaming`) up to explicit `max_batch_size` and `max_shift_prompt_bytes` (`32 KiB`) bounds while enforcing **at most one active `Shift` per employee** (`WHERE state = 'running'`).
 
 ### 4. Built-In Standard Topics & Proactive Routines
-- Work lifecycle: `work.created`, `work.assigned`, `work.updated`, `work.commented`, `work.elicitation`, `work.review_requested`, `work.outcome_recorded`.
-- Connectors: `connector.ready`, `connector.updated`, `connector.<name>.schema_drift`, `connector.<name>.<event_type>`, `connector.<name>.financial.settled` (or `sandbox_settlement` when `environment != 'live'`).
-- Routines: `timer.due`, `memory.consolidation_due`, `agent.steer`, `budget.paused`.
+- **Work lifecycle:** `work.created`, `work.triaged_in`, `work.assigned`, `work.ready_unassigned`, `work.status_updated`, `work.commented`, `work.input_requested`, `work.input_provided`, `work.review_requested`, `work.changes_requested`, `work.unblocked`, `work.completed`, `work.children_completed`, `work.cancelled`, `work.outcome_recorded`.
+- **Connectors:** `connector.ready`, `connector.updated`, `connector.reconciled`, `connector.<name>.schema_drift`, `connector.<name>.outcome_unknown`, `connector.<name>.<event_type>`, `connector.<name>.financial.settled` (rewritten to `sandbox_settlement` when `environment != 'live'`).
+- **Governance, Finance, Alerts & Routines:** `timer.due`, `memory.consolidation_due`, `board.steer`, `board.escalation`, `company.health_alert` (including budget threshold alerts), `company.paused`, `company.resumed`, `company.published`, `company.charter_updated`, `agent.hired`, `agent.updated`, `agent.retired`, `agent.consolidation_flagged`, `agent.sync_conflict`, `policy.updated`, `ledger.posted`, `shift.started`, `shift.finished`.
 - Every hired employee automatically receives standing `work-checkin` and `dreaming` recurring timers so the company runs continuously with zero human nudges.
 
 ## Behavioral & Recovery Guarantees

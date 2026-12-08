@@ -8,7 +8,7 @@
 
 Today, Sourdough provides four foundational deterministic readiness and liveness primitives at `$0`:
 
-1. **Control Plane Liveness (`GET /healthz`):** Verifies the Plane 1 server process, database reachability, and basic port readiness (`sourdough health`).
+1. **Control Plane Process Liveness (`GET /healthz`):** Lightweight process liveness check (`HealthStatusDto(ok=True, service="sourdough-server")`, invoked by `sourdough health`) without querying backing storage. Use `GET /v1/admin/status` (`sourdough status`) to verify database reachability and live company state.
 2. **Operational Status (`company.status` / `GET /v1/admin/status`):** Reports active instance identity, pause state, agent counts, work queue depth, and connector inventory.
 3. **Repository Check Manifest (`/repo/.sourdough/checks.json`):** Declares deterministic repo checks executed inside an ephemeral read-only Plane 2 sandbox by Plane 1 (`SandboxBranchVerifier`) whenever `company.publish` merges a branch into `default_branch`.
 4. **Proactive Gray-Failure Watchdog (`HealthWatchdog`):** Periodically inspects authoritative state and raises deduplicated alerts for five operational fault classes:
