@@ -1149,6 +1149,61 @@ async def test_cw1_04_in_flight_board_rotation_fences_stale_oauth_refresh(
 
 
 @pytest.mark.asyncio
+async def test_cw1_04_nested_envelope_expiry_and_standard_oauth2_refresh(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Nested Codex expires_at_ns and nested StandardOAuth2 tokens MUST update on refresh."""
+    now_s = 1_700_000_000
+    clock = _FakeClock(now_s * 1_000_000_000)
+    secrets = FileSecretStore(tmp_path / "secrets")
+    stale_jwt, fresh_jwt, _ = _make_codex_auth_bundle(now_s)
+    codex_with_stale_exp = json.dumps(
+        {
+            "expires_at_ns": (now_s + 10) * 1_000_000_000,
+            "tokens": {"access_token": stale_jwt, "refresh_token": "rt-old"},
+        }
+    )
+    codex_ref = secrets.put_secret("codex_nested", codex_with_stale_exp)
+    std_nested = json.dumps({"tokens": {"access_token": "old-tok", "refresh_token": "rt-std-1"}})
+    std_ref = secrets.put_secret("std_nested", std_nested)
+    calls = 0
+
+    async def _handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"access_token": fresh_jwt, "refresh_token": "rt-new", "expires_in": 7200},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    mgr = LlmCredentialManager(secrets, http_client=client, clock=clock)
+    codex_ep = ProviderEndpoint(
+        provider="openai_codex",
+        upstream_base_url="https://chatgpt.com/backend-api/codex",
+        secret_ref=codex_ref,
+        oauth=LlmOAuthConfig(token_url="https://auth.openai.test/oauth/token", body_format="json"),
+    )
+    first = await mgr.resolve_credential(codex_ep)
+    second = await mgr.resolve_credential(codex_ep)
+    assert first == second and calls == 1  # updated expires_at_ns prevents proactive refresh loop
+    assert json.loads(first)["expires_at_ns"] == (now_s + 7200) * 1_000_000_000
+
+    std_ep = ProviderEndpoint(
+        provider="google_gemini",
+        upstream_base_url="https://generativelanguage.googleapis.com",
+        secret_ref=std_ref,
+        oauth=LlmOAuthConfig(token_url="https://oauth2.test/token", body_format="form"),
+    )
+    refreshed_std = await mgr.refresh_after_401(std_ep, failed_secret=std_nested)
+    assert refreshed_std is not None
+    parsed_std = json.loads(refreshed_std)
+    assert parsed_std["tokens"]["access_token"] == fresh_jwt
+    assert parsed_std["tokens"]["refresh_token"] == "rt-new"
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_cw1_05_startup_outbox_drains_older_pending_behind_many_unknowns(
     tmp_path: pathlib.Path,
 ) -> None:

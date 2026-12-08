@@ -159,12 +159,12 @@ def _merge_codex_payload(
     merged = (
         {**parsed, "tokens": src, "last_refresh": last_refresh}
         if nested
-        else {
-            **src,
-            "last_refresh": last_refresh,
-            **({"expires_at_ns": exp_ns} if exp_ns is not None else {}),
-        }
+        else {**src, "last_refresh": last_refresh}
     )
+    if exp_ns is not None:
+        merged["expires_at_ns"] = exp_ns
+    else:
+        merged.pop("expires_at_ns", None)
     return RefreshedLlmCredential(
         raw_secret=json.dumps(merged, sort_keys=True), expires_at_ns=exp_ns
     )
@@ -257,14 +257,21 @@ class StandardOAuth2LlmRefresher:
             )
         new_access = body["access_token"].strip()
         new_rt = body.get("refresh_token")
+        next_rt = new_rt.strip() if isinstance(new_rt, str) and new_rt.strip() else rt
         exp_ns = _compute_expiry_ns(body, new_access, now_ns)
         merged = dict(parsed)
-        merged["access_token"] = new_access
-        merged["refresh_token"] = (
-            new_rt.strip() if isinstance(new_rt, str) and new_rt.strip() else rt
-        )
+        if isinstance(parsed.get("tokens"), dict):
+            nested_tokens = dict(parsed["tokens"])
+            nested_tokens["access_token"] = new_access
+            nested_tokens["refresh_token"] = next_rt
+            merged["tokens"] = nested_tokens
+        else:
+            merged["access_token"] = new_access
+            merged["refresh_token"] = next_rt
         if exp_ns is not None:
             merged["expires_at_ns"] = exp_ns
+        else:
+            merged.pop("expires_at_ns", None)
         return RefreshedLlmCredential(
             raw_secret=json.dumps(merged, sort_keys=True), expires_at_ns=exp_ns
         )
