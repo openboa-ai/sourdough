@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import subprocess
+from collections.abc import Sequence
 from typing import Any
 
 import pytest
@@ -51,7 +52,7 @@ from sourdough.foundation.contracts.execution import (
     ConsolidationFeedbackInput,
     ConsolidationOutcomeInput,
     ConsolidationPlan,
-    ShiftReceipt,
+    SessionRecord,
 )
 from sourdough.foundation.contracts.proxy import ActionCallRequest, UsageRecordInput
 from sourdough.foundation.contracts.repos import (
@@ -105,7 +106,7 @@ class _StubVerifier:
         branch: str,
         commit_sha: str,
         checks_manifest_raw: bytes,
-        changed_files: tuple[str, ...],
+        changed_files: Sequence[str],
     ) -> BranchVerificationReport:
         del checks_manifest_raw, changed_files
         self.calls.append((branch, commit_sha))
@@ -128,21 +129,20 @@ class _StubVerifier:
 
 
 class _StubSessions:
-    def __init__(self, receipts: list[ShiftReceipt] | None = None) -> None:
-        self._receipts = receipts or []
+    def __init__(self, records: list[SessionRecord] | None = None) -> None:
+        self._records = records or []
 
-    def append_receipt(self, receipt: ShiftReceipt) -> None:
-        self._receipts.append(receipt)
-
-    def read_recent(self, agent_id: str, *, limit: int = 200) -> list[ShiftReceipt]:
+    def append(self, agent_id: str, record: SessionRecord) -> None:
         del agent_id
-        return self._receipts[-limit:]
+        self._records.append(record)
 
-    def read_recent_by_scope(
-        self, agent_id: str, session_scope: str, *, limit: int = 10
-    ) -> list[ShiftReceipt]:
-        del agent_id, session_scope, limit
-        return []
+    def read_recent(self, agent_id: str, *, limit: int = 50) -> Sequence[SessionRecord]:
+        del agent_id
+        return self._records[-limit:]
+
+    def read_shift(self, agent_id: str, shift_id: str) -> Sequence[SessionRecord]:
+        del agent_id
+        return [r for r in self._records if r.shift_id == shift_id]
 
 
 class _StubPlanner:
@@ -150,6 +150,10 @@ class _StubPlanner:
         self.outcomes = outcomes
         self.feedback = feedback
         self.shifts = shifts
+
+    def read_cursor(self, agent_id: str) -> str | None:
+        del agent_id
+        return None
 
     def read_outcome_cursor(self, agent_id: str) -> int:
         del agent_id
@@ -166,13 +170,13 @@ class _StubPlanner:
     def plan(
         self,
         agent_id: str,
-        receipts: list[ShiftReceipt],
+        recent_records: Sequence[SessionRecord],
         *,
-        recent_outcomes: tuple[ConsolidationOutcomeInput, ...] = (),
-        recent_feedback: tuple[ConsolidationFeedbackInput, ...] = (),
+        recent_outcomes: Sequence[ConsolidationOutcomeInput] = (),
+        recent_feedback: Sequence[ConsolidationFeedbackInput] = (),
         min_shifts: int = 1,
     ) -> ConsolidationPlan:
-        del agent_id, receipts, recent_outcomes, recent_feedback, min_shifts
+        del agent_id, recent_records, recent_outcomes, recent_feedback, min_shifts
         return ConsolidationPlan(
             should_run=True,
             newest_shift_id="sh-latest",
@@ -181,9 +185,27 @@ class _StubPlanner:
             feedback_count=self.feedback,
         )
 
-    def finalize_consolidation(self, *args: Any, **kwargs: Any) -> Any:
-        del args, kwargs
-        return None
+    def advance_cursor(
+        self,
+        agent_id: str,
+        shift_id: str | None,
+        *,
+        updated_at_ns: int,
+        outcome_entry_id: int | None = None,
+        feedback_entry_id: int | None = None,
+        audit_denied_ns: int | None = None,
+    ) -> None:
+        del agent_id, shift_id, updated_at_ns, outcome_entry_id, feedback_entry_id, audit_denied_ns
+
+    def record_diversion(
+        self,
+        agent_id: str,
+        branch: str,
+        *,
+        shift_id: str | None,
+        updated_at_ns: int,
+    ) -> None:
+        del agent_id, branch, shift_id, updated_at_ns
 
 
 def _build_wave3_env(tmp_path: pathlib.Path, *, clock: _FakeClock | None = None) -> dict[str, Any]:
